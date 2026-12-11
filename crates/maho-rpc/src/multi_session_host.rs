@@ -5930,10 +5930,10 @@ impl HostCore {
         {
             binding.set_answerer_presence(present);
         }
-        if let Some(workers) = &self.workers
-            && let Some(worker) = workers.worker(session_id)
-        {
-            worker.set_answerer_presence(present);
+        if let Some(workers) = &self.workers {
+            if let Some(worker) = workers.worker(session_id) {
+                worker.set_answerer_presence(present);
+            }
         }
     }
 

@@ -150,12 +150,12 @@ pub fn derive_session_status(
         record.insert("thinkingLevel".into(), level.clone().into());
     }
     // senpi#7583: a paused session reports its hold on open (non-terminal) entries.
-    if entry.state == crate::session_registry::RpcSessionState::Open
-        && terminal.is_none()
-        && let Some(hold) = runtime.and_then(|runtime| runtime.hold.as_ref())
-        && let Ok(value) = serde_json::to_value(hold)
-    {
-        record.insert("hold".into(), value);
+    if entry.state == crate::session_registry::RpcSessionState::Open && terminal.is_none() {
+        if let Some(hold) = runtime.and_then(|runtime| runtime.hold.as_ref()) {
+            if let Ok(value) = serde_json::to_value(hold) {
+                record.insert("hold".into(), value);
+            }
+        }
     }
     record.insert(
         "pendingQueue".into(),
