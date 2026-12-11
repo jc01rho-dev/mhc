@@ -156,6 +156,18 @@ pub const USER_ONLY_KEYS: &[&str] = &[
     "computer.audit_log.enabled",
 ];
 
+/// `task.*` keys that configured the in-process/host child runner and resident children; they
+/// stay loadable but do nothing (task-integration.md §16).
+pub const TASK_KEYS_WITHOUT_EFFECT: &[&str] = &[
+    "default_execution_mode",
+    "process_runner",
+    "host_engine_policy",
+    "host_idle_exit_ms",
+    "host_shard_prewarm",
+    "residency_max_children",
+    "resident_idle_timeout_ms",
+];
+
 /// The objects that hold sections: the document, each typed harness block, each
 /// `profiles.<name>` body and each typed harness block inside one.
 fn section_containers(layer: &Value) -> Vec<Vec<Seg>> {
@@ -217,6 +229,38 @@ fn strip_user_only_keys(layer: &mut Value) -> Vec<Vec<Seg>> {
         }
     }
     found
+}
+
+/// The dotted no-effect keys present in a layer: under the top-level `task`, under each harness
+/// block's `task`, and under the same places inside every `profiles.<name>`.
+fn present_without_effect(layer: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    collect_without_effect(layer, "", &mut found);
+    if let Some(profiles) = layer.get("profiles").and_then(Value::as_object) {
+        for (name, profile) in profiles {
+            collect_without_effect(profile, &format!("profiles.{name}."), &mut found);
+        }
+    }
+    found
+}
+
+fn collect_without_effect(section: &Value, prefix: &str, found: &mut Vec<String>) {
+    let blocks = std::iter::once((String::new(), Some(section))).chain(
+        TYPED_HARNESS_BLOCKS
+            .iter()
+            .map(|block| (format!("{block}."), section.get(*block))),
+    );
+    for (block, value) in blocks {
+        let Some(task) = value.and_then(|v| v.get("task")).and_then(Value::as_object) else {
+            continue;
+        };
+        found.extend(
+            TASK_KEYS_WITHOUT_EFFECT
+                .iter()
+                .filter(|key| task.contains_key(**key))
+                .map(|key| format!("{prefix}{block}task.{key}")),
+        );
+    }
 }
 
 /// Validates one parsed layer (§4.4), folding legacy fields (§4.5) and canonicalising legacy
@@ -340,7 +384,7 @@ pub fn validate_layer(
             let keys: Vec<String> = removed.iter().map(|path| dotted(path)).collect();
             diagnostics.push(Diagnostic::new(
                 DiagnosticKind::UserOnlyKeys,
-                target,
+                target.clone(),
                 format!(
                     "{shown}: ignored key(s) only the user config may set: {} (set them in the user config ~/.omo/omo.jsonc)",
                     keys.join(", ")
@@ -348,6 +392,16 @@ pub fn validate_layer(
                 keys,
             ));
         }
+    }
+    for key in present_without_effect(&value) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::DeprecatedKeys,
+            target.clone(),
+            format!(
+                "{shown}: {key} has no effect in this build (delegated tasks always run as one child process per run); the key can be removed"
+            ),
+            vec![key],
+        ));
     }
     LayerOutcome {
         value: Some(value),
@@ -531,5 +585,42 @@ mod tests {
         assert_eq!(value["agents"]["explore"]["model"], json!("p/m"));
         assert_eq!(value["categories"]["quick"]["prompt_append"], json!("C"));
         assert_eq!(value["categories"]["quick"]["model"], json!("p/m"));
+    }
+
+    // RevWiring L1: the same keys inside a harness block or a profile get the notice too.
+    #[test]
+    fn runner_keys_in_harness_blocks_and_profiles_get_the_notice() {
+        let target = DiagnosticTarget::File("/u/omo.jsonc".into());
+        let outcome = validate_layer(
+            Some(json!({
+                "[native]": {"task": {"process_runner": "host"}},
+                "[senpi]": {"task": {"host_idle_exit_ms": 5}},
+                "profiles": {"work": {
+                    "task": {"residency_max_children": 2},
+                    "[native]": {"task": {"host_engine_policy": "fallback"}}
+                }}
+            })),
+            target,
+            "~/.omo/omo.jsonc",
+            Scope::User,
+        );
+        let mut noticed: Vec<String> = outcome
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.kind == DiagnosticKind::DeprecatedKeys)
+            .flat_map(|diagnostic| diagnostic.issues.clone())
+            .collect();
+        noticed.sort();
+        assert_eq!(
+            noticed,
+            [
+                "[native].task.process_runner",
+                "[senpi].task.host_idle_exit_ms",
+                "profiles.work.[native].task.host_engine_policy",
+                "profiles.work.task.residency_max_children",
+            ],
+            "{:?}",
+            outcome.diagnostics
+        );
     }
 }
