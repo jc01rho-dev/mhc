@@ -260,6 +260,7 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             to: get(record, "to")?,
             chain_key: get(record, "chainKey")?,
             reason: get(record, "reason")?,
+            scope: get(record, "scope")?,
             limit: get(record, "limit"),
         }),
         "retry_fallback_exhausted" => Some(E::RetryFallbackExhausted {

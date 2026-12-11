@@ -3,6 +3,7 @@
 use maho_ai::types::UsageLimitScope;
 
 use super::controller::FallbackReason;
+use super::settings::FallbackRevertPolicy;
 
 /// `Pick<ActiveFallbackState, "originalSelector" | "pinnedByRefusal" | "pinnedByBilling" | "pinned">`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,24 +19,28 @@ pub struct FallbackSwitch<'a> {
     pub from_provider: &'a str,
     pub reason: FallbackReason,
     pub limit: Option<UsageLimitScope>,
+    pub revert_policy: FallbackRevertPolicy,
 }
 
-/// Pin provenance after one fallback switch away from `from`. A refusal pins (the same context refuses
-/// again). Billing pins only when the ORIGINAL cannot recover: the failure hit that model, or the whole
-/// account the original lives on. Billing on a fallback target from another account says nothing about
-/// the original, so it must not hold the session there (senpi#2376).
+/// Pin provenance after one fallback switch away from `from`. Under the default `turn` policy nothing pins: every
+/// fallback ends with its turn (senpi#7989). Under a staying policy a refusal pins (the same context refuses
+/// again) and billing pins only when the ORIGINAL cannot recover: the failure hit that model, or the whole account
+/// the original lives on. Billing on a fallback target from another account says nothing about the original, which
+/// failed for a different reason, so it must not hold the session there (senpi#2376).
 pub fn pin_after_switch(
     prior: Option<&PinProvenance>,
     switch: &FallbackSwitch<'_>,
 ) -> PinProvenance {
     let original_selector =
         prior.map_or_else(|| switch.from.to_owned(), |p| p.original_selector.clone());
-    let billing_hits_original = switch.reason == FallbackReason::Billing
+    let staying = switch.revert_policy != FallbackRevertPolicy::Turn;
+    let billing_hits_original = staying
+        && switch.reason == FallbackReason::Billing
         && (switch.from == original_selector
             || (switch.limit == Some(UsageLimitScope::Account)
                 && original_selector.starts_with(&format!("{}/", switch.from_provider))));
-    let pinned_by_refusal =
-        prior.is_some_and(|p| p.pinned_by_refusal) || switch.reason == FallbackReason::Refusal;
+    let pinned_by_refusal = staying
+        && (prior.is_some_and(|p| p.pinned_by_refusal) || switch.reason == FallbackReason::Refusal);
     let pinned_by_billing = prior.is_some_and(|p| p.pinned_by_billing) || billing_hits_original;
     PinProvenance {
         original_selector,
@@ -54,11 +59,21 @@ mod tests {
         reason: FallbackReason,
         limit: Option<UsageLimitScope>,
     ) -> FallbackSwitch<'_> {
+        staying(from, reason, limit, FallbackRevertPolicy::CooldownExpiry)
+    }
+
+    fn staying(
+        from: &str,
+        reason: FallbackReason,
+        limit: Option<UsageLimitScope>,
+        revert_policy: FallbackRevertPolicy,
+    ) -> FallbackSwitch<'_> {
         FallbackSwitch {
             from,
             from_provider: from.split('/').next().unwrap_or_default(),
             reason,
             limit,
+            revert_policy,
         }
     }
 
@@ -108,14 +123,39 @@ mod tests {
         assert!(!model_only.pinned_by_billing);
     }
 
+    /// senpi 7989-policy-refusal-turn-scoped-fallback.test.ts: "ends a billing failure fallback with its turn by
+    /// default" - under the `turn` policy a billing switch pins nothing, so the next turn-boundary revert runs.
     #[test]
-    fn refusal_pins_and_provenance_accumulates() {
-        let refusal = pin_after_switch(None, &switch("a/m1", FallbackReason::Refusal, None));
-        assert!(refusal.pinned_by_refusal && refusal.pinned);
-        let next = pin_after_switch(
-            Some(&refusal),
-            &switch("b/m2", FallbackReason::HardError, None),
+    fn the_turn_policy_never_pins_a_billing_switch() {
+        let pin = pin_after_switch(
+            None,
+            &staying(
+                "a/m1",
+                FallbackReason::Billing,
+                Some(UsageLimitScope::Account),
+                FallbackRevertPolicy::Turn,
+            ),
         );
-        assert!(next.pinned_by_refusal && next.pinned);
+        assert!(!pin.pinned_by_billing);
+        assert!(!pin.pinned);
+        assert_eq!(pin.original_selector, "a/m1");
+    }
+
+    /// senpi#7989: under the default `turn` policy a refusal pins nothing either, so every turn starts on the
+    /// chosen model; a staying policy keeps the refusal pin it had.
+    #[test]
+    fn a_refusal_pins_only_under_a_staying_policy() {
+        let turn = pin_after_switch(
+            None,
+            &staying(
+                "a/m1",
+                FallbackReason::Refusal,
+                None,
+                FallbackRevertPolicy::Turn,
+            ),
+        );
+        assert!(!turn.pinned_by_refusal && !turn.pinned);
+        let staying_pin = pin_after_switch(None, &switch("a/m1", FallbackReason::Refusal, None));
+        assert!(staying_pin.pinned_by_refusal && staying_pin.pinned);
     }
 }

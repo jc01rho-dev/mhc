@@ -13083,10 +13083,16 @@ impl InteractiveMode {
                 }
             }
             // senpi `retry_fallback_applied` / `_succeeded` / `_reverted` / `_exhausted` / `server_fallback_aborted`.
-            AgentSessionEvent::RetryFallbackApplied { from, to, reason, .. } => {
+            AgentSessionEvent::RetryFallbackApplied { from, to, reason, scope, .. } => {
                 self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {
                     title: format!("⇄ Model fallback · {from} → {to}"), tone: Some(crate::theme::ThemeColor::Warning),
-                    why: format!("Retry switched models ({reason}); the turn continues on {to}."), extra: Vec::new(), expanded_line: None,
+                    why: if scope == "turn" {
+                        // senpi#7989: a fallback ends with its turn unless the settings opt into staying.
+                        format!("Retry switched models ({reason}); the turn continues on {to} and the next turn starts on {from} again.")
+                    } else {
+                        format!("Retry switched models ({reason}); the turn continues on {to}.")
+                    },
+                    extra: Vec::new(), expanded_line: None,
                 });
                 self.fallback_applied_before_retry_start = true;
                 self.set_extension_status(FALLBACK_STATUS_KEY, Some(format!("fallback: {to}").as_str()));
