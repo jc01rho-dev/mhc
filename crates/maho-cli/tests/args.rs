@@ -456,6 +456,39 @@ fn registered_boolean_extension_flags_preserve_positional_messages_in_order() {
     );
 }
 #[test]
+fn a_known_switch_before_the_prompt_leaves_the_prompt_alone() {
+    // Given switches the parser knows before extensions load: a legacy kill switch, a current
+    // switch, an owner-registered legacy switch, a negated switch and compiled-in extension
+    // switches without a `no-`/`-disabled` shape
+    for switch in [
+        "--omo-senpi-lsp-disabled",
+        "--ulw-loop-disabled",
+        "--omo-senpi-onboarding-disabled",
+        "--no-omo-task",
+        "--no-omo-task-usage-hint",
+        "--eni",
+        "--side-panel",
+        "--omo-task",
+    ] {
+        // When the switch comes right before the prompt
+        let value = parse(&["-p", switch, "hello"]);
+        // Then the switch is on and the word stays the prompt
+        assert_eq!(value.messages, ["hello"], "{switch}");
+        assert!(
+            value.unknown_flags.get(&switch[2..]) == Some(&FlagValue::Boolean(true)),
+            "{switch}"
+        );
+    }
+}
+#[test]
+fn an_unknown_flag_before_a_word_still_takes_it_as_its_value() {
+    let value = parse(&["--pi-rules-mode", "static", "hello"]);
+    assert!(
+        value.unknown_flags.get("pi-rules-mode") == Some(&FlagValue::String("static".to_owned()))
+    );
+    assert_eq!(value.messages, ["hello"]);
+}
+#[test]
 fn legacy_provider_ids_are_rejected_when_typed() {
     for id in ["openai-codex", "claude-sdk-oauth"] {
         assert!(parse_args(&["--provider".to_owned(), id.to_owned()], false).is_err());
