@@ -308,6 +308,7 @@ fn a_wait_for_a_window_outside_the_scope_is_refused_before_it_waits() {
             "consent": { "scope": ["Mail"], "stopHotkey": null },
             "windows": [
                 {"id": "101", "title": "Untitled - Notes", "app": "Notes", "pid": 4242, "x": 100, "y": 120, "width": 800, "height": 600, "focused": true, "elevated": null},
+                {"id": "102", "title": "Save", "app": "Notes", "pid": 4242, "x": 300, "y": 300, "width": 300, "height": 200, "focused": false, "elevated": null},
                 {"id": "201", "title": "Inbox", "app": "Mail", "pid": 4343, "x": 0, "y": 0, "width": 400, "height": 300, "focused": false, "elevated": null}
             ]
         }),
