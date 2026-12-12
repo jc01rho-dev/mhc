@@ -515,10 +515,10 @@ mod tests {
         let (fake, session) = session("el-recorded");
         let ledger = EffectLedger::for_session(&session).await;
         let payload = json!({"provider":"anthropic","modelId":"claude"});
-        assert_eq!(
+        assert!(matches!(
             ledger.recorded(EffectCommandKind::SetModel, "e1", &payload),
             Ok(None)
-        );
+        ));
         assert!(fake.custom(RPC_EFFECT_ENTRY).is_empty());
         ledger
             .begin(EffectCommandKind::SetModel, "e1", &payload, actor())

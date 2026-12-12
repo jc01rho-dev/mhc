@@ -549,8 +549,9 @@ pub enum RpcCommandBody {
         capabilities: Option<Vec<String>>,
         /// Who this client is, the same on every connection it opens (senpi#6443): an opaque string of 1 to 256
         /// characters, compared byte for byte and never shown to a model. Holds of connections that share it are
-        /// this caller's own, for the `attached` refusal and the unload dry run. Capability `client_identity`. The
-        /// wire name stays `client_id`.
+        /// this caller's own, for the `attached` refusal of `release_session` and `unload_session` (a dry run
+        /// included). A cooperative claim, not an authenticated identity. Capability `client_identity`. The wire name
+        /// stays `client_id`.
         #[serde(rename = "client_id", skip_serializing_if = "Option::is_none")]
         client_id: Option<String>,
     },

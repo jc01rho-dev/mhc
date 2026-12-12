@@ -25,7 +25,9 @@ pub const UNLOAD_REFUSE_DELIVERIES_CAPABILITY: &str = "unload_refuse_deliveries"
 /// `unload_session { dryRun: true }`: what the unload would do now, and nothing else (senpi#6443).
 pub const UNLOAD_SESSION_DRY_RUN_CAPABILITY: &str = "unload_session_dry_run";
 /// `set_client_info { client_id }`: holds are counted per CLIENT, so a client's own second connection is not
-/// "another" (senpi#6443).
+/// "another" (senpi#6443). The id is the client's own claim, a cooperative identification and never an authenticated
+/// one: it decides how this host counts attachments for the `attached` refusal and the unload dry run, nothing else.
+/// Whoever may connect to the socket may name itself as any other client.
 pub const CLIENT_IDENTITY_CAPABILITY: &str = "client_identity";
 /// `get_subscription_limits` and the `subscription_limits` host record (senpi#3370).
 pub const SUBSCRIPTION_LIMITS_CAPABILITY: &str = "subscription_limits";

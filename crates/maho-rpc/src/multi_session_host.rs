@@ -6061,6 +6061,129 @@ mod handoff_tests {
         assert_eq!(answer["data"]["refused"], "foreign_agent_dir");
         assert!(core.handover.get().unwrap().handover.view().is_none());
     }
+    type ClientLines = tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>;
+    fn connect(core: &std::sync::Arc<HostCore>, id: &str) -> ClientLines {
+        use tokio::io::AsyncBufReadExt;
+        let (write, read) = tokio::io::duplex(1 << 16);
+        core.register_connection(
+            id,
+            crate::socket_event_fanout::SocketEventSinkActor::new(
+                write,
+                crate::socket_event_fanout::DEFAULT_QUEUE_BYTES,
+                crate::socket_event_fanout::DEFAULT_STALL_MS,
+                std::sync::Arc::clone(&core.blocked),
+                |_| {},
+            ),
+        );
+        tokio::io::BufReader::new(read).lines()
+    }
+    async fn declare(core: &std::sync::Arc<HostCore>, connection: &str, fields: serde_json::Value) {
+        let mut command = serde_json::json!({"type":"set_client_info","width":80});
+        for (key, value) in fields.as_object().into_iter().flatten() {
+            command[key] = value.clone();
+        }
+        core.handle(Some(connection), &command.to_string())
+            .await
+            .expect("set_client_info");
+    }
+    fn attach(core: &std::sync::Arc<HostCore>, connection: &str, session: &str) {
+        core.fanout
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .targets
+            .attach(connection, session);
+    }
+    /// The clients other than `caller` that `release_session` and `unload_session` would find attached.
+    fn others(core: &std::sync::Arc<HostCore>, caller: &str, session: &str) -> (u64, u64) {
+        use crate::session_release::SessionReleasePort;
+        use crate::session_unload::SessionUnloadPort;
+        let release = HostReleasePort {
+            core,
+            connection: Some(caller),
+        };
+        let released = release.other_attachments(session);
+        let unload = HostUnloadPort { release };
+        (released, unload.other_attachments(session))
+    }
+    fn named(core: &std::sync::Arc<HostCore>, connection: &str) -> Option<String> {
+        core.client_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(connection)
+            .cloned()
+    }
+    async fn line_containing(lines: &mut ClientLines, needle: &str) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(line) = lines.next_line().await.expect("read") {
+                if line.contains(needle) {
+                    return line;
+                }
+            }
+            panic!("the connection closed before a line named {needle}")
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no line named {needle} arrived"))
+    }
+    // senpi#6443: holds are counted per client, so one client's second connection is not another client's hold.
+    #[tokio::test]
+    async fn connections_that_declared_one_client_are_not_each_others_other_attachments() {
+        let core = idle_core();
+        let _lines = ["c1", "c2", "c3"].map(|id| connect(&core, id));
+        for id in ["c1", "c2", "c3"] {
+            attach(&core, id, "s1");
+        }
+        assert_eq!(others(&core, "c1", "s1"), (2, 2));
+        declare(&core, "c1", serde_json::json!({"client_id": "app"})).await;
+        declare(&core, "c2", serde_json::json!({"client_id": "app"})).await;
+        assert_eq!(others(&core, "c1", "s1"), (1, 1));
+        assert_eq!(others(&core, "c2", "s1"), (1, 1));
+        assert_eq!(others(&core, "c3", "s1"), (2, 2));
+        // A later declaration that names no client keeps the name this connection declared.
+        declare(&core, "c1", serde_json::json!({})).await;
+        assert_eq!(named(&core, "c1").as_deref(), Some("app"));
+        assert_eq!(others(&core, "c1", "s1"), (1, 1));
+    }
+    #[tokio::test]
+    async fn a_declaration_the_host_refused_names_no_client() {
+        let core = idle_core();
+        let mut lines = connect(&core, "c1");
+        let role = serde_json::json!({"capabilities": [crate::custom_capability::INTERACTIVE_USER_CAPABILITY]});
+        declare(&core, "c1", role).await;
+        declare(
+            &core,
+            "c1",
+            serde_json::json!({"capabilities": [], "client_id": "app"}),
+        )
+        .await;
+        line_containing(&mut lines, "connection_role_fixed").await;
+        assert_eq!(named(&core, "c1"), None);
+        declare(&core, "c1", serde_json::json!({"client_id": "app"})).await;
+        assert_eq!(named(&core, "c1").as_deref(), Some("app"));
+    }
+    #[tokio::test]
+    async fn a_connection_that_closes_or_detaches_forgets_its_client_and_is_counted_again() {
+        let core = idle_core();
+        let mut lines = connect(&core, "c2");
+        let _other = connect(&core, "c1");
+        for id in ["c1", "c2"] {
+            declare(&core, id, serde_json::json!({"client_id": "app"})).await;
+            attach(&core, id, "s1");
+        }
+        assert_eq!(others(&core, "c2", "s1"), (0, 0));
+        core.unregister_connection("c1");
+        assert_eq!(named(&core, "c1"), None);
+        let _reconnected = connect(&core, "c1");
+        attach(&core, "c1", "s1");
+        assert_eq!(others(&core, "c2", "s1"), (1, 1));
+        core.handle(
+            Some("c2"),
+            &serde_json::json!({"type":"detach_connection","id":"d"}).to_string(),
+        )
+        .await
+        .expect("detach_connection");
+        line_containing(&mut lines, "\"command\":\"detach_connection\"").await;
+        assert_eq!(named(&core, "c2"), None);
+    }
     /// senpi `withHostIdentity(response, runtimeBuildId, ...)`: the loaded runtime is reported with no idle handover
     /// installed (a Windows host has none).
     #[tokio::test]
