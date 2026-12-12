@@ -323,6 +323,7 @@ impl Extension for ConfigWatchComponent {
             maho_ext_api::ExtensionHandlerOptions {
                 preview_safe: true,
                 mutates_messages: None,
+                tools: None,
             },
         );
         let shutdown_subscriptions = Arc::clone(&self.subscriptions);

@@ -582,6 +582,7 @@ pub async fn prepare_project_skill_server_with_notices(
         } else {
             crate::config_schema::McpServerState::Enabled
         },
+        problem: None,
         transport: config.transport,
         config_hash: Some(declaration_digest(
             &serde_json::json!({"config":hash,"identity":authority.identity,"policy":authority.policy_digest,"provenance":authority.provenance_digest}),

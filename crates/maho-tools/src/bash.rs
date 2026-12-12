@@ -1,6 +1,6 @@
 use crate::{
     definition::*,
-    model_only_text::model_only_text,
+    model_only_text::{empty_output_placeholder, model_only_text},
     output_accumulator::{OutputAccumulator, OutputAccumulatorOptions, OutputSnapshot},
     truncate::*,
 };
@@ -458,10 +458,15 @@ fn format_output(
     } else {
         None
     };
-    let mut content = vec![ToolContent::text(format!(
-        "{text}{}",
-        if notice.is_some() { "\n" } else { "" }
-    ))];
+    let mut content = vec![if snapshot.content.is_empty() {
+        // senpi#7209: a silent run's place is the model-only placeholder, not output.
+        empty_output_placeholder()
+    } else {
+        ToolContent::text(format!(
+            "{text}{}",
+            if notice.is_some() { "\n" } else { "" }
+        ))
+    }];
     let combined = if let Some(notice) = notice {
         content.push(model_only_text(&notice));
         format!("{text}\n\n{notice}")

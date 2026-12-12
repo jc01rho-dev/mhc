@@ -477,6 +477,180 @@ async fn scenario(opts: Scenario) -> Result<(), Box<dyn std::error::Error + Send
 }
 
 #[tokio::test]
+async fn a_typed_message_with_an_image_settles_the_blocking_question_and_reaches_the_tool_result() {
+    // senpi#3774: the same path a human turn takes — Input handlers, not the UI's own response channel.
+    let root = tempfile::tempdir().expect("root");
+    let project = root.path();
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("faux provider");
+    let model = provider.get_model(Some("faux-1")).expect("faux model");
+    let streams = faux_streams(provider.core.clone());
+    let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+        maho_core::model_runtime::CreateModelRuntimeOptions {
+            models_path: Some(project.join("models.json")),
+            auth_path: Some(project.join("auth.json")),
+            providers: Some(vec![provider.provider.clone()]),
+            ..Default::default()
+        },
+    )
+    .expect("runtime");
+    let cwd = project.to_string_lossy().into_owned();
+    let session = AgentSession::new(AgentSessionConfig {
+        agent: maho_agent::Agent::new(maho_agent::AgentOptions {
+            initial_state: Some(maho_agent::agent::PartialAgentState {
+                model: Some(model),
+                ..Default::default()
+            }),
+            stream_fn: Some(Arc::new(move |model, context, options| {
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            })),
+            ..Default::default()
+        }),
+        session_manager: maho_core::session_manager::SessionManager::in_memory(&cwd, None, None),
+        settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
+            Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
+            true,
+        ),
+        cwd: cwd.clone(),
+        agent_dir: Some(cwd),
+        fallback_now: Some(Arc::new(|| 0.0)),
+        retry_random: Some(Arc::new(|| 0.5)),
+        scoped_models: Vec::new(),
+        favorite_models: Vec::new(),
+        flag_values: Default::default(),
+        custom_tools: Vec::new(),
+        model_runtime: Some(runtime),
+        model_registry: None,
+        uses_default_stream_function: Some(false),
+        initial_active_tool_names: None,
+        default_tool_names: None,
+        eval_only_tool_names: None,
+        allowed_tool_names: None,
+        excluded_tool_names: None,
+        base_tools_override: None,
+        session_start_event: None,
+        auto_title_sessions: Some(false),
+    })
+    .expect("session");
+    let loaded = load_extensions(
+        vec![NativeExtensionFactory {
+            path: "<ask-user-native>".into(),
+            source_info: SourceInfo::default(),
+            extension: Box::new(AskUser),
+        }],
+        project,
+        ExtensionSessionProfile::default(),
+    );
+    assert!(
+        loaded.errors.is_empty(),
+        "factory errors: {:?}",
+        loaded.errors
+    );
+    let (opened, mut opened_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_responses, response_rx) = tokio::sync::watch::channel(None);
+    let ui = Arc::new(context::DecisionUi {
+        opened,
+        responses: response_rx,
+        notices: Default::default(),
+    });
+    let mut event_context = context::create(&session, ui.clone());
+    event_context.mode = ExtensionMode::Tui;
+    let mut runner = ExtensionRunner::new(
+        loaded.extensions,
+        loaded.runtime,
+        loaded.events,
+        event_context,
+    );
+    session.set_extension_runner(runner.clone()).await;
+    session
+        .bind_extensions(ExtensionBindings {
+            ui_context: Some(ui.clone() as Arc<dyn ExtensionUi>),
+            mode: Some(ExtensionMode::Tui),
+            ..Default::default()
+        })
+        .await;
+    let tool = session
+        .get_active_tool_names()
+        .into_iter()
+        .find(|name| ["request_user_input", "ask_user_question"].contains(&name.as_str()))
+        .expect("an active question tool");
+    let args = if tool == "ask_user_question" {
+        json!({"waitForAnswer":true,"questions":[{"header":"Choice","question":"Pick?","multiSelect":false,"options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}]}]})
+    } else {
+        json!({"wait_for_answer":true,"questions":[{"id":"choice","header":"Choice","question":"Pick?","options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}]}]})
+    };
+    let work = session.execute_tool(&tool, args, ExecuteToolOptions::default());
+    let mut work = Box::pin(work);
+    // Poll once: the call stays pending on the question, it must not settle on its own.
+    assert!(
+        work.as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending(),
+        "a blocking question stays pending until it is answered"
+    );
+    let request = tokio::time::timeout(std::time::Duration::from_secs(5), opened_rx.recv())
+        .await
+        .expect("the question UI opens")
+        .expect("the question UI opens");
+    assert!(request.wait_for_answer);
+    let entry = get_pending_questions(&session.session_id())
+        .into_iter()
+        .next()
+        .expect("the pending question");
+    assert!(entry.request.wait_for_answer);
+    let image = maho_ai::types::ImageContent {
+        data: "aGVsbG8=".into(),
+        mime_type: "image/png".into(),
+    };
+    // A submitted message reaches the question through the Input event, as every surface sends it.
+    let handled = runner
+        .emit_input(maho_ext_api::InputEvent {
+            input_id: "typed-answer-1".into(),
+            text: "ship it".into(),
+            images: Some(vec![image.clone()]),
+            source: maho_ext_api::InputSource::Interactive,
+            streaming_behavior: None,
+        })
+        .await
+        .expect("the Input handlers run");
+    assert!(
+        matches!(handled, maho_ext_api::InputEventResult::Handled),
+        "the typed message is the question's answer, not a new turn: {handled:?}"
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), work)
+        .await
+        .expect("the tool call settles once the typed message lands")
+        .expect("the tool call succeeds");
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    for block in &result.content {
+        match block {
+            maho_ai::types::ContentBlock::Text(text) => texts.push(text.text.clone()),
+            maho_ai::types::ContentBlock::Image(image) => images.push(image.clone()),
+            _ => {}
+        }
+    }
+    assert!(
+        texts.iter().any(|text| text.contains("ship it")),
+        "the typed comment reaches the tool result: {texts:?}"
+    );
+    assert_eq!(
+        images.len(),
+        1,
+        "the attached image reaches the tool result: {:?}",
+        result.content
+    );
+    assert_eq!(images[0].data, image.data);
+    assert_eq!(images[0].mime_type, image.mime_type);
+    assert!(get_pending_questions(&session.session_id()).is_empty());
+    session.emit_session_shutdown(SessionReason::Quit).await;
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn registered_async_question_delivers_one_settlement() {
     scenario(Scenario::default())
         .await

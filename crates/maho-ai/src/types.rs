@@ -1469,8 +1469,32 @@ pub struct NestedToolCallRecord {
     pub status: NestedToolCallStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Stage times on instrumented sessions. A call blocked before execution spends all its time in preflight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execute_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_ms: Option<u64>,
+    /// The five slowest `tool_call`/`tool_result` hook runs of this call, slowest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slowest_handlers: Option<Vec<NestedSlowHandler>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NestedHookName {
+    PreToolUse,
+    PostToolUse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NestedSlowHandler {
+    pub hook_name: NestedHookName,
+    pub extension_path: String,
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

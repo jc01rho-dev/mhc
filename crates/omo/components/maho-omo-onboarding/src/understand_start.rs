@@ -95,12 +95,8 @@ pub fn start_onboarding_understanding(
                 },
             )
         }));
-        run.unwrap_or_else(|panic| {
-            let reason = panic
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                .unwrap_or_else(|| "understanding failed".into());
+        run.unwrap_or_else(|_| {
+            let reason = "understanding failed".to_owned();
             let (bytes_read, tool_calls) = *usage.lock().unwrap_or_else(PoisonError::into_inner);
             let done = OnboardingUnderstandEvent {
                 understand_id: id,
@@ -220,7 +216,7 @@ mod tests {
             (done.fallback, done.candidates),
             (Some(UnderstandFallback::ScanOnly), Some(vec![]))
         );
-        assert!(done.reason.is_some_and(|r| r.contains("launcher exploded")));
+        assert_eq!(done.reason.as_deref(), Some("understanding failed"));
         assert_eq!(
             seen.lock()
                 .unwrap_or_else(PoisonError::into_inner)

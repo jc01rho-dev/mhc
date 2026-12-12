@@ -185,7 +185,21 @@ impl ExtensionUi for LifecycleUi {
     ) -> ExtensionFuture<'a, Option<String>> {
         Box::pin(async move {
             let _guard = self.begin(UiPromptKind::Editor, Some(title))?;
+            // Default dialog options: the inner UI's own `editor`, so one that overrides only `editor` keeps working.
             let result = self.inner.editor(title, prefill).await?;
+            self.runtime.assert_active()?;
+            Ok(result)
+        })
+    }
+    fn editor_with_opts<'a>(
+        &'a self,
+        title: &'a str,
+        prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
+    ) -> ExtensionFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let _guard = self.begin(UiPromptKind::Editor, Some(title))?;
+            let result = self.inner.editor_with_opts(title, prefill, opts).await?;
             self.runtime.assert_active()?;
             Ok(result)
         })
@@ -322,8 +336,9 @@ impl ExtensionUiActions for LifecycleUi {
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
     ) -> ExtensionFuture<'a, Option<String>> {
-        ExtensionUi::editor(self, title, prefill)
+        ExtensionUi::editor_with_opts(self, title, prefill, opts)
     }
     fn on_terminal_input(&self, handler: TerminalInputHandler) -> UiUnsubscribe {
         self.active();

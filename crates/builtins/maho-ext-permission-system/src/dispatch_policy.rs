@@ -49,6 +49,9 @@ pub fn decide_dispatch_policy(
             let options = DecisionOptions {
                 rule_aliases: permission.rule_aliases.clone(),
                 original_paths: permission.original_paths.clone(),
+                auto_approve_ask: permission.auto_approve_ask,
+                preset_bound,
+                ..Default::default()
             };
             let rules: Vec<Value> = permission
                 .patterns
@@ -57,7 +60,7 @@ pub fn decide_dispatch_policy(
                     let decision = service.decide(&permission.permission, pattern, &options);
                     match decision.action {
                         Action::Deny => action = Action::Deny,
-                        Action::Ask if !permission.auto_approve_ask && action != Action::Deny => {
+                        Action::Ask if action != Action::Deny => {
                             action = Action::Ask;
                         }
                         _ => {}

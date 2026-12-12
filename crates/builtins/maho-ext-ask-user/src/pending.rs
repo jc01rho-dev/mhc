@@ -1,4 +1,6 @@
-use maho_ext_api::{QuestionAnswer, QuestionRequest, QuestionResponse, QuestionStatus};
+use maho_ext_api::{
+    QuestionAnswer, QuestionRequest, QuestionResolvedBy, QuestionResponse, QuestionStatus,
+};
 use std::collections::BTreeMap;
 pub struct PendingQuestion {
     request: QuestionRequest,
@@ -82,6 +84,14 @@ impl PendingQuestion {
         answers: BTreeMap<String, QuestionAnswer>,
         comment: Option<String>,
     ) -> Option<QuestionResponse> {
+        self.submit_with_resolved_by(answers, comment, None)
+    }
+    pub fn submit_with_resolved_by(
+        &mut self,
+        answers: BTreeMap<String, QuestionAnswer>,
+        comment: Option<String>,
+        resolved_by: Option<QuestionResolvedBy>,
+    ) -> Option<QuestionResponse> {
         if let Some(result) = &self.result {
             return Some(result.clone());
         }
@@ -93,8 +103,10 @@ impl PendingQuestion {
         } else {
             QuestionStatus::Answered
         };
-        let response = self.response(status, answers, comment, None);
+        let mut response = self.response(status, answers, comment, None);
+        response.resolved_by = resolved_by;
         if status == QuestionStatus::Answered
+            && resolved_by.is_none()
             && !response.unanswered.is_empty()
             && response.answers.is_empty()
         {
@@ -219,11 +231,19 @@ impl PendingTimer {
         answers: BTreeMap<String, QuestionAnswer>,
         comment: Option<String>,
     ) -> Option<QuestionResponse> {
+        self.submit_with_resolved_by(answers, comment, None)
+    }
+    pub fn submit_with_resolved_by(
+        &self,
+        answers: BTreeMap<String, QuestionAnswer>,
+        comment: Option<String>,
+        resolved_by: Option<QuestionResolvedBy>,
+    ) -> Option<QuestionResponse> {
         let response = self
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .submit(answers, comment);
+            .submit_with_resolved_by(answers, comment, resolved_by);
         if response.is_some() {
             self.disarm();
         }

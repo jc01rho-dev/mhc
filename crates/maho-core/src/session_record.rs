@@ -2,9 +2,45 @@
 
 use serde_json::Value;
 
+/// Where a nested call's time goes after it passed preflight (senpi `NestedCallRecorder.enter`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NestedStage {
+    Execute,
+    After,
+}
+
+/// Reports a nested call's stage boundaries to its recorder.
+pub(crate) type NestedStageSink = std::sync::Arc<dyn Fn(NestedStage) + Send + Sync>;
+
+/// Stage boundaries of one nested call, aligned with `NestedCallRecorder::calls`.
+struct StageClock {
+    started: std::time::Instant,
+    execute: Option<std::time::Instant>,
+    after: Option<std::time::Instant>,
+}
+
+impl StageClock {
+    /// `(preflight, execute, after)` in milliseconds, summing to `total_ms`. A boundary the call never reached
+    /// leaves its time in the stage before it, so a call blocked before execution is all preflight.
+    fn split(&self, now: std::time::Instant, total_ms: u64) -> (u64, u64, u64) {
+        let at = |boundary: Option<std::time::Instant>| {
+            let elapsed = boundary
+                .unwrap_or(now)
+                .saturating_duration_since(self.started);
+            u64::try_from(elapsed.as_millis())
+                .unwrap_or(u64::MAX)
+                .min(total_ms)
+        };
+        let preflight = at(self.execute);
+        let before_after = at(self.after).max(preflight);
+        (preflight, before_after - preflight, total_ms - before_after)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NestedCallRecorder {
     calls: Vec<maho_ai::types::NestedToolCallRecord>,
+    clocks: Vec<StageClock>,
     argument_bytes: usize,
     incomplete: bool,
     pub(crate) usage: Option<maho_ai::types::Usage>,
@@ -31,9 +67,59 @@ impl NestedCallRecorder {
             arguments_bytes: (!retained).then_some(bytes),
             status: maho_ai::types::NestedToolCallStatus::Unfinished,
             duration_ms: None,
+            preflight_ms: None,
+            execute_ms: None,
+            after_ms: None,
+            slowest_handlers: Some(Vec::new()),
             error: None,
         });
+        self.clocks.push(StageClock {
+            started: std::time::Instant::now(),
+            execute: None,
+            after: None,
+        });
         Some(index)
+    }
+
+    /// Marks the moment the call enters `stage`.
+    pub(crate) fn enter(&mut self, index: usize, stage: NestedStage) {
+        let Some(clock) = self.clocks.get_mut(index) else {
+            return;
+        };
+        let slot = match stage {
+            NestedStage::Execute => &mut clock.execute,
+            NestedStage::After => &mut clock.after,
+        };
+        *slot = Some(std::time::Instant::now());
+    }
+
+    /// Keeps the call's five slowest hook runs, slowest first; the call is found by its id.
+    pub(crate) fn record_hook(
+        &mut self,
+        tool_call_id: &str,
+        hook_name: maho_ai::types::NestedHookName,
+        extension_path: &str,
+        duration_ms: u64,
+    ) {
+        let Some(top) = self
+            .calls
+            .iter_mut()
+            .rev()
+            .find(|call| call.id == tool_call_id)
+            .and_then(|call| call.slowest_handlers.as_mut())
+        else {
+            return;
+        };
+        if top.len() == 5 && duration_ms <= top[4].duration_ms {
+            return;
+        }
+        top.push(maho_ai::types::NestedSlowHandler {
+            hook_name,
+            extension_path: extension_path.to_owned(),
+            duration_ms,
+        });
+        top.sort_by_key(|hook| std::cmp::Reverse(hook.duration_ms));
+        top.truncate(5);
     }
 
     pub(crate) fn finish(
@@ -56,7 +142,14 @@ impl NestedCallRecorder {
             } else {
                 maho_ai::types::NestedToolCallStatus::Ok
             };
-            record.duration_ms = Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
+            let total = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            record.duration_ms = Some(total);
+            if let Some(clock) = self.clocks.get(index) {
+                let (preflight, execute, after) = clock.split(std::time::Instant::now(), total);
+                record.preflight_ms = Some(preflight);
+                record.execute_ms = Some(execute);
+                record.after_ms = Some(after);
+            }
             if failed {
                 let text = maho_ai::utils::text::content_text(&result.content, "\n");
                 if !text.is_empty() {
@@ -204,6 +297,94 @@ mod tests {
             snapshot.calls[1].status,
             maho_ai::types::NestedToolCallStatus::Unfinished
         );
+    }
+
+    #[test]
+    fn nested_stage_times_split_a_finished_call_into_its_duration() {
+        // Given
+        let mut recorder = NestedCallRecorder::default();
+        let result = maho_agent::types::AgentToolResult::text("ok");
+        let record = recorder.start("root/1", "read", &json!({}));
+        let index = record.expect("recorded");
+        recorder.enter(index, NestedStage::Execute);
+        recorder.enter(index, NestedStage::After);
+        // When
+        recorder.finish(record, std::time::Duration::from_millis(40), &result);
+        // Then
+        let snapshot = recorder.snapshot().expect("nested calls");
+        let call = &snapshot.calls[0];
+        assert_eq!(call.duration_ms, Some(40));
+        let stages = [call.preflight_ms, call.execute_ms, call.after_ms];
+        assert!(stages.iter().all(Option::is_some));
+        assert_eq!(stages.iter().flatten().sum::<u64>(), 40);
+        assert_eq!(call.slowest_handlers, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_call_that_never_executed_is_all_preflight() {
+        // Given
+        let started = std::time::Instant::now();
+        let clock = StageClock {
+            started,
+            execute: None,
+            after: None,
+        };
+        // When
+        let split = clock.split(started + std::time::Duration::from_millis(30), 5);
+        // Then
+        assert_eq!(split, (5, 0, 0));
+    }
+
+    #[test]
+    fn stage_boundaries_split_the_duration_in_order() {
+        // Given
+        let started = std::time::Instant::now();
+        let at = |ms| started + std::time::Duration::from_millis(ms);
+        let clock = StageClock {
+            started,
+            execute: Some(at(10)),
+            after: Some(at(25)),
+        };
+        // When
+        let split = clock.split(at(40), 40);
+        // Then
+        assert_eq!(split, (10, 15, 15));
+    }
+
+    #[test]
+    fn the_five_slowest_hook_runs_stay_on_their_own_call() {
+        // Given
+        let mut recorder = NestedCallRecorder::default();
+        recorder.start("root/1", "read", &json!({}));
+        recorder.start("root/2", "write", &json!({}));
+        // When
+        for (index, duration) in [4, 9, 1, 7, 3, 8, 2].into_iter().enumerate() {
+            let hook = if index % 2 == 0 {
+                maho_ai::types::NestedHookName::PreToolUse
+            } else {
+                maho_ai::types::NestedHookName::PostToolUse
+            };
+            recorder.record_hook("root/1", hook, &format!("hook-{index}"), duration);
+        }
+        recorder.record_hook(
+            "root/unknown",
+            maho_ai::types::NestedHookName::PreToolUse,
+            "ignored",
+            99,
+        );
+        // Then
+        let snapshot = recorder.snapshot().expect("nested calls");
+        let durations: Vec<u64> = snapshot.calls[0]
+            .slowest_handlers
+            .iter()
+            .flatten()
+            .map(|hook| hook.duration_ms)
+            .collect();
+        assert_eq!(durations, [9, 8, 7, 4, 3]);
+        let first = &snapshot.calls[0].slowest_handlers.as_ref().expect("top")[0];
+        assert_eq!(first.extension_path, "hook-1");
+        assert_eq!(first.hook_name, maho_ai::types::NestedHookName::PostToolUse);
+        assert_eq!(snapshot.calls[1].slowest_handlers, Some(Vec::new()));
     }
 
     #[test]

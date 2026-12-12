@@ -313,6 +313,22 @@ async fn bash_runs_real_pty_and_reports_failure() {
     assert!(text(&result).contains("Command exited with code 7"));
     assert_eq!(result.structured_content.as_ref().unwrap()["exit_code"], 7);
 }
+/// senpi#7209: a silent success carries the model-only placeholder, so a programmatic caller's text is empty
+/// while the model still reads `(no output)`.
+#[tokio::test]
+async fn bash_silent_success_hides_the_empty_placeholder_from_programmatic_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_bash_tool_definition(dir.path().into(), BashToolOptions::default());
+    let result = execute(&tool, json!({"command":"true"})).await.unwrap();
+    assert_eq!(
+        result.content,
+        vec![maho_tools::model_only_text::empty_output_placeholder()]
+    );
+    assert!(maho_tools::model_only_text::is_empty_output_placeholder(
+        &result.content[0]
+    ));
+    assert!(result.is_error.is_none());
+}
 #[tokio::test]
 async fn bash_exposes_structured_result_for_nonzero_exit() {
     let dir = tempfile::tempdir().unwrap();
