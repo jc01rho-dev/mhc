@@ -482,7 +482,7 @@ async fn login_start_supplies_this_installations_device_id() {
     .await;
     assert_eq!(started["success"], true);
     let mut ended = None;
-    while (ended.is_none()) {
+    while ended.is_none() {
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv())
             .await
             .expect("the login settles")
@@ -520,10 +520,12 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     // recorded, and the second call notifies a watch so the test waits on that exact event.
     let calls = Arc::new(AtomicUsize::new(0));
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let first_started = Arc::new(tokio::sync::Notify::new());
     let second_started = Arc::new(tokio::sync::Notify::new());
     let stream_fn: maho_agent::types::StreamFn = {
         let calls = calls.clone();
         let seen = seen.clone();
+        let first_started = first_started.clone();
         let second_started = second_started.clone();
         Arc::new(move |_model, context, _options| {
             let index = calls.fetch_add(1, Ordering::SeqCst);
@@ -548,7 +550,9 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
             seen.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(last_text);
-            if index == 1 {
+            if index == 0 {
+                first_started.notify_one();
+            } else if index == 1 {
                 second_started.notify_one();
             }
             let stream = maho_ai::types::AssistantMessageEventStream::assistant();
@@ -557,10 +561,12 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
             stream.push(maho_ai::types::AssistantMessageEvent::Start {
                 partial: message.clone(),
             });
-            stream.push(maho_ai::types::AssistantMessageEvent::Done {
-                reason: maho_ai::types::DoneReason::Stop,
-                message,
-            });
+            if index != 0 {
+                stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                    reason: maho_ai::types::DoneReason::Stop,
+                    message,
+                });
+            }
             stream
         })
     };
@@ -584,66 +590,58 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     );
 
     // The first turn starts and hangs on its provider call.
-    let first_started = {
-        let calls = calls.clone();
-        async move {
-            while calls.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        }
-    };
-    let prompt = {
-        let handler = &handler;
-        tokio::spawn(async move {
-            let _handled = handler
-                .handle_input_line(
-                    &json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
-                        .to_string(),
-                )
-                .await;
-        })
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(10), first_started)
-        .await
-        .expect("the first turn started");
+    let prompt_line =
+        json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
+            .to_string();
+    let prompt = handler.handle_input_line(&prompt_line);
+    let control = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), first_started.notified())
+            .await
+            .expect("the first turn started");
 
-    // The person's input queues behind the running turn; the bot's does too, unmarked.
-    let person = send(
+        // The person's input queues behind the running turn; the bot's does too, unmarked.
+        let person = send(
         &handler,
         json!({"id":"q1","type":"follow_up","message":"run me next","clientMessageId":"kept-input","origin":"person"}),
     )
     .await;
-    assert_eq!(person["success"], true, "{person}");
-    let bot = send(
+        assert_eq!(person["success"], true, "{person}");
+        let bot = send(
         &handler,
         json!({"id":"q2","type":"follow_up","message":"automatic","clientMessageId":"bot-input"}),
     )
     .await;
-    assert_eq!(bot["success"], true, "{bot}");
+        assert_eq!(bot["success"], true, "{bot}");
 
-    // The Stop keeps only the person's input and names it.
-    let stopped = send(
-        &handler,
-        json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}),
-    )
-    .await;
-    assert_eq!(stopped["success"], true, "{stopped}");
-    assert_eq!(
-        stopped["data"]["keptClientMessageIds"],
-        json!(["kept-input"])
-    );
+        // The Stop keeps only the person's input and names it.
+        let stopped = send(
+            &handler,
+            json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}),
+        )
+        .await;
+        assert_eq!(stopped["success"], true, "{stopped}");
+        assert_eq!(
+            stopped["data"]["keptClientMessageIds"],
+            json!(["kept-input"])
+        );
 
-    // The kept run starts with the person's text, ahead of the automatic input.
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        second_started.notified(),
-    )
-    .await
-    .expect("the kept run started");
-    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+        // The kept run starts with the person's text, ahead of the automatic input.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            second_started.notified(),
+        )
         .await
-        .expect("the kept run settles");
-    let _prompt_done = prompt.await;
+        .expect("the kept run started");
+        tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+            .await
+            .expect("the kept run settles");
+    };
+    let (prompt_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(prompt, control)
+    })
+    .await
+    .expect("prompt and stop settle");
+    assert!(prompt_result.is_ok(), "{prompt_result:?}");
     let state = send(&handler, json!({"id":"state","type":"get_state"})).await;
     assert_eq!(state["data"]["paused"], true);
     let texts = seen
