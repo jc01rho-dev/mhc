@@ -38,6 +38,8 @@ pub enum HostRequest {
     Stop {
         target: HostTarget,
         drain: bool,
+        /// With `drain` and `instance_id`: the host refuses a busy or attached generation (senpi#6819).
+        if_idle: bool,
         force: bool,
         /// An owner's stop: no stall wait for the host child (senpi#7811).
         immediate: bool,
@@ -135,6 +137,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
         HostRequest::Stop {
             target,
             drain,
+            if_idle,
             force,
             immediate,
             expected_generation,
@@ -146,6 +149,7 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
                 &target.agent_dir,
                 StopOptions {
                     drain,
+                    if_idle,
                     force,
                     immediate,
                     expected_generation,
@@ -622,6 +626,7 @@ pub async fn stop_outcome(
 #[derive(Default)]
 pub struct StopOptions {
     pub drain: bool,
+    pub if_idle: bool,
     pub force: bool,
     pub immediate: bool,
     pub expected_generation: Option<HostStopGeneration>,
@@ -635,6 +640,7 @@ pub async fn stop_outcome_with(
 ) -> std::io::Result<HostOutcome> {
     let StopOptions {
         drain,
+        if_idle,
         force,
         immediate,
         expected_generation,
@@ -657,6 +663,22 @@ pub async fn stop_outcome_with(
             ]),
         ));
     }
+    // `if_idle` is a conditional DRAIN of a named generation: refused here too, not only in the CLI parser, so a caller
+    // that skips the parser cannot reach the hard-stop path with it and have that stop reported as a refusal.
+    if if_idle && (!drain || instance_id.is_none()) {
+        return Ok(refusal(
+            false,
+            None,
+            serde_json::Map::from_iter([
+                ("reason".into(), "invalid_argument".into()),
+                ("socket".into(), socket.into()),
+                (
+                    "detail".into(),
+                    "if_idle requires drain and an instance id".into(),
+                ),
+            ]),
+        ));
+    }
     if let Some(expected) = &expected_generation
         && let Some(reason) = stale_stop_generation(socket, agent_dir, expected)?
     {
@@ -669,6 +691,63 @@ pub async fn stop_outcome_with(
             ]),
         ));
     }
+    // A conditional drain has no client census: only the host can decide and close admission atomically
+    // (senpi#6819), so it is judged there, never from these reads.
+    if if_idle {
+        let outcome = crate::host_stop::stop_host_with(crate::host_stop::StopHostOptions {
+            socket: socket.into(),
+            agent_dir: Some(agent_dir.into()),
+            drain,
+            instance_id,
+            wait_ms,
+            if_idle,
+            timeout_ms: Some(HOST_PROBE_TIMEOUT_MS),
+            ..Default::default()
+        })
+        .await?;
+        let (action, reason, pid, instance, exited) = match outcome {
+            crate::host_stop::StopHostOutcome::Drain(
+                crate::host_stop_drain::DrainHostResult::Drained {
+                    pid,
+                    instance_id,
+                    exited,
+                },
+            ) => ("drained", None, Some(pid), instance_id, exited),
+            crate::host_stop::StopHostOutcome::Drain(
+                crate::host_stop_drain::DrainHostResult::Refuse { reason },
+            ) => ("refuse", Some(reason), None, None, None),
+            crate::host_stop::StopHostOutcome::Refuse { reason } => {
+                ("refuse", Some(reason), None, None, None)
+            }
+            // The guard above makes a conditional drain a drain request, which never hard-stops the host.
+            crate::host_stop::StopHostOutcome::Stopped { .. } => {
+                return Err(std::io::Error::other(
+                    "a conditional drain cannot end in a hard stop",
+                ));
+            }
+        };
+        let mut payload = serde_json::json!({"action": action, "socket": socket});
+        if let Some(reason) = reason {
+            payload["reason"] = reason.into();
+        }
+        if let Some(pid) = pid {
+            payload["pid"] = pid.into();
+        }
+        if let Some(instance_id) = instance {
+            payload["instanceId"] = instance_id.into();
+        }
+        if let Some(exited) = exited {
+            payload["exited"] = exited.into();
+        }
+        return Ok(HostOutcome {
+            exit_code: if action == "refuse" {
+                HOST_EXIT_REFUSED
+            } else {
+                HOST_EXIT_OK
+            },
+            payload,
+        });
+    }
     let host = crate::host_probe::probe_protocol_info(socket, 10000).await;
     let sessions = crate::host_status::read_session_counts(socket, true).await;
     let reason = if !drain && !force && sessions.foreign_attached + sessions.foreign_retained > 0 {
@@ -680,6 +759,7 @@ pub async fn stop_outcome_with(
             drain,
             instance_id,
             wait_ms,
+            if_idle,
             force,
             immediate,
             timeout_ms: Some(HOST_PROBE_TIMEOUT_MS),

@@ -68,6 +68,8 @@ pub struct StopHostOptions {
     pub instance_id: Option<String>,
     /// With `drain`: wait up to this long for the generation to exit, and report `exited`.
     pub wait_ms: Option<u64>,
+    /// With a named `drain`: the host refuses a busy or attached generation instead of draining it (senpi#6819).
+    pub if_idle: bool,
     /// Terminate even when the host still reports open sessions.
     pub force: bool,
     /// An owner's stop: the supervisor skips the stall wait for its child (senpi#7811). Not with `drain`.
@@ -253,6 +255,7 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
                 socket: options.socket.clone(),
                 instance_id: options.instance_id.clone(),
                 wait_ms: options.wait_ms,
+                if_idle: options.if_idle,
                 timeout_ms: Some(timeout_ms),
             },
         )
