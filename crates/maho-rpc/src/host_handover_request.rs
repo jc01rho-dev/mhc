@@ -6,7 +6,10 @@
 //! advertises the handover - then hands the operation to the HOST (`begin_handover`), which owns it from there
 //! (`host_idle_handover.rs`).
 //!
-//! Answers, exit 0: `handover_completed`, `handover_pending`. Exit 3: `stale_generation`, `handover_blocked`,
+//! Answers, exit 0: `handover_completed` (the successor now serves, or the target already serves the socket),
+//! `handover_pending` (a host before senpi#8345, which waits for its running work before it starts the successor;
+//! `host status` shows the operation). A request that joins an operation still starting its successor reads
+//! `handover_switching` and answers `handover_pending` too: the operation is in progress and exits 0. Exit 3: `stale_generation`, `handover_blocked`,
 //! `handover_in_progress`, `target_build_mismatch`, `handover_unsupported`, `no_host`, `upgrade_unsupported`.
 //! Exit 1 `handover_reply_lost`: the host did not answer and the socket does not serve the target.
 use crate::{
