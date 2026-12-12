@@ -118,7 +118,7 @@ impl NestedCallRecorder {
             extension_path: extension_path.to_owned(),
             duration_ms,
         });
-        top.sort_by(|a, b| b.duration_ms.cmp(&a.duration_ms));
+        top.sort_by_key(|hook| std::cmp::Reverse(hook.duration_ms));
         top.truncate(5);
     }
 

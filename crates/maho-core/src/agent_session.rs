@@ -1150,6 +1150,14 @@ type NestedHostCallSlot = (
     Arc<AtomicU64>,
 );
 
+/// How one tool execution is identified and observed: the call id it runs under, whether its arguments already
+/// passed the child's normalizer, and where its stage boundaries are reported.
+struct ExecutionIdentity<'a> {
+    tool_call_id: Option<&'a str>,
+    arguments_prepared: bool,
+    stage: Option<crate::session_record::NestedStageSink>,
+}
+
 /// What a tool body carries into work it moves onto another task: the call's id, its nested-call recorder and the
 /// counter behind its `<id>/<n>` ids (the value of `NESTED_TOOL_SCOPE`).
 type NestedToolScope = (
@@ -17643,9 +17651,14 @@ impl AgentSession {
                         params,
                         options,
                         on_update,
-                        nested.as_ref().map(|(id, _)| id.as_str()).or(tool_call_id),
-                        arguments_prepared,
-                        stage,
+                        ExecutionIdentity {
+                            tool_call_id: nested
+                                .as_ref()
+                                .map(|(id, _)| id.as_str())
+                                .or(tool_call_id),
+                            arguments_prepared,
+                            stage,
+                        },
                     ),
                 )
                 .await
@@ -17699,10 +17712,13 @@ impl AgentSession {
         params: Value,
         options: ExecuteToolOptions,
         on_update: Option<maho_agent::types::AgentToolUpdateCallback>,
-        tool_call_id: Option<&str>,
-        arguments_prepared: bool,
-        stage: Option<crate::session_record::NestedStageSink>,
+        identity: ExecutionIdentity<'_>,
     ) -> Result<AgentToolResult, ExecuteToolError> {
+        let ExecutionIdentity {
+            tool_call_id,
+            arguments_prepared,
+            stage,
+        } = identity;
         let (mut active_tools, mut tool) = self.agent.tool_names_and_find(tool_name);
         if tool.is_none() && self.is_eval_only_policy_armed() {
             let armed = self
