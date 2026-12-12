@@ -261,8 +261,8 @@ pub async fn execute_onboarding_memory_apply(input: MemoryApplyInput) -> AgentTo
     let response =
         match tokio::task::spawn_blocking(move || applier.apply(records, session_id)).await {
             Ok(response) => response,
-            Err(error) => MemoryFactsApplyResponse::Failed {
-                reason: error.to_string(),
+            Err(_) => MemoryFactsApplyResponse::Failed {
+                reason: "the memory write did not finish".into(),
             },
         };
     match &response {
