@@ -236,12 +236,6 @@ impl WorkerSessionRegistry {
             },
         );
     }
-    #[cfg(test)]
-    pub fn set_durable_for_test(&self, handle: &str, durable: &str) {
-        if let Some(entry) = lock(&self.state).entries.get_mut(handle) {
-            entry.durable_session_id = Some(durable.to_owned());
-        }
-    }
     /// senpi#7979 `adoptRuntimePersona`, worker side: the persona the session's file records, recovered by the host
     /// at admit, is the profile the entry carries, so the attach check and the host-side `bash` refusal see the
     /// persona the worker session actually runs under even when the open named none of it. The file and folder are

@@ -6011,6 +6011,10 @@ mod tests {
         manager.append_message(
             json!({ "role": "assistant", "content": "tail", "provider": "p", "model": "m" }),
         );
+        // Drop the persisted copy so only the resident tail can answer: a wrong tail offset must fail here.
+        let session_file = manager.session_file().expect("file backed").to_owned();
+        std::fs::remove_file(&session_file).ok();
+        assert!(!std::path::Path::new(&session_file).exists());
         assert!(crate::session_holders::was_flushed(&manager));
     }
 

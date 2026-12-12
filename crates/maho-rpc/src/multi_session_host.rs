@@ -9299,6 +9299,42 @@ mod tests {
         assert!(claimed["sessionId"].is_string(), "{claimed}");
     }
 
+    // Review MEDIUM 1: a `"none"` claim never takes the park (the open that follows the miss builds the memory-only
+    // session fresh), with or without a `sessionPath`, and the untouched park is still taken by a `"file"` claim.
+    #[tokio::test]
+    async fn a_none_persistence_claim_misses_and_leaves_the_park_for_a_file_claim() {
+        let directory = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(directory.path());
+        let cwd = directory.path().to_string_lossy().into_owned();
+        core.park_speculative_session(Some(&cwd), None, None)
+            .await
+            .expect("a parked session");
+        let session_path = directory.path().join("other.jsonl");
+        for claim in [
+            serde_json::json!({"id":"c","type":"claim_session","cwd":cwd,"persistence":"none"}),
+            serde_json::json!({"id":"c","type":"claim_session","cwd":cwd,"persistence":"none","sessionPath":session_path}),
+        ] {
+            let command: crate::rpc_types::RpcCommand =
+                serde_json::from_value(claim.clone()).unwrap();
+            let missed = core
+                .claim_speculative_session(None, &command, &claim)
+                .await
+                .unwrap();
+            assert_eq!(missed["claimed"], false, "{claim}: {missed}");
+        }
+        let file =
+            serde_json::json!({"id":"c","type":"claim_session","cwd":cwd,"persistence":"file"});
+        let command: crate::rpc_types::RpcCommand = serde_json::from_value(file.clone()).unwrap();
+        let claimed = core
+            .claim_speculative_session(None, &command, &file)
+            .await
+            .unwrap();
+        assert!(
+            claimed["sessionId"].is_string(),
+            "the park survived the none claims: {claimed}"
+        );
+    }
+
     // senpi#7580: an unknown persistence, or none with a sessionPath or retain_on_disconnect, is an invalid launch
     // profile; the host advertises session_persistence_none and session_tools_none_enforced.
     #[tokio::test]
