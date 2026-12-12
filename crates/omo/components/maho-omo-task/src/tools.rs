@@ -309,11 +309,7 @@ pub fn register_task_tools_with_sync(
                 let session = call
                     .context
                     .map(|context| context.session_manager().session_id());
-                native_result(run_task_cancel_as(
-                    deps.manager.as_ref(),
-                    &params,
-                    session.as_deref(),
-                ))
+                native_result(run_task_cancel_as(deps.manager.as_ref(), &params, session))
             })
         }),
     );
