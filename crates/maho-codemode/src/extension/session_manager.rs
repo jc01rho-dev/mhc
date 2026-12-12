@@ -5,9 +5,7 @@ use crate::tool::{
 };
 use crate::{
     bridge::{
-        http_server::{
-            BridgeCompletionHandler, BridgeServerHandle, BridgeServerOptions, start_bridge_server,
-        },
+        http_server::{BridgeCompletionHandler, BridgeServerOptions},
         protocol::BridgeConnectionConfig,
     },
     bridges::{
@@ -50,7 +48,8 @@ type RawJavaScriptSlot =
 pub struct CodemodeSessionManager {
     registrations: SharedRegistrations,
     options: CreateCodemodeSessionManagerOptions,
-    bridge: BridgeServerHandle,
+    /// senpi#8110: started on the first endpoint request; the JS kernel talks over its own pipe.
+    bridge: super::lazy_bridge::LazyBridge,
     /// The session's JS kernel as cells see it: wrapped by `park_when_idle` when `memory.idleParkMinutes` > 0.
     javascript: tokio::sync::Mutex<Option<Arc<dyn EvalKernel>>>,
     /// The JS kernel process currently backing `javascript`; empty while it is parked.
@@ -120,7 +119,12 @@ impl CodemodeSessionManager {
         let completion_session_context = session_context.clone();
         let completion_contexts = contexts.clone();
         let complete = options.complete.clone();
-        let bridge = start_bridge_server(BridgeServerOptions {
+        let BridgeServerOptions {
+            on_call,
+            on_emit,
+            on_completion,
+            ..
+        } = BridgeServerOptions {
             token: None,
             body_limit_bytes: None,
             on_emit: Arc::new(|_, _| Box::pin(async { Ok(()) })),
@@ -204,8 +208,14 @@ impl CodemodeSessionManager {
                     }
                 })
             }),
-        })
-        .await?;
+        };
+        let bridge = super::lazy_bridge::LazyBridge::new(Arc::new(move || BridgeServerOptions {
+            token: None,
+            body_limit_bytes: None,
+            on_call: on_call.clone(),
+            on_emit: on_emit.clone(),
+            on_completion: on_completion.clone(),
+        }));
         Ok(Self {
             registrations: Arc::new(std::sync::Mutex::new(
                 super::kernel_registration::SessionKernelRegistrations::new(
@@ -225,11 +235,17 @@ impl CodemodeSessionManager {
         })
     }
 
-    pub fn bridge_endpoint(&self) -> Result<(u16, &str), String> {
+    /// The bridge HTTP server's `(port, token)` when it runs; `None` until something asked for it.
+    pub fn bridge_endpoint(&self) -> Option<(u16, String)> {
+        self.bridge.current()
+    }
+
+    /// Starts the bridge HTTP server on first use and returns its `(port, token)`.
+    pub async fn ensure_bridge_endpoint(&self) -> Result<(u16, String), String> {
         if self.disposed.load(Ordering::SeqCst) {
             return Err("codemode session manager is disposed".into());
         }
-        Ok((self.bridge.port, &self.bridge.token))
+        self.bridge.ensure().await
     }
 
     /// The session's JS kernel process, started on first use; an error while it is parked after idling.
@@ -335,8 +351,11 @@ impl CodemodeSessionManager {
             settings: self.options.settings.clone(),
             list_tools: self.options.list_tools.clone(),
             session_env: self.options.session_env.clone(),
-            port: self.bridge.port,
-            token: self.bridge.token.clone(),
+            // The JS kernel reads only local roots and the artifacts dir from its connection; host
+            // calls travel over the kernel's own pipe, never the bridge HTTP server (senpi#8110).
+            // Same valid placeholder as `JavaScriptKernel::start`.
+            port: 1,
+            token: "worker-transport".into(),
             shutdown: self.javascript_shutdown.clone(),
         }
     }

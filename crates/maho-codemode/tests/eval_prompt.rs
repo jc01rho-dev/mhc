@@ -139,3 +139,40 @@ fn language_line_offers_only_javascript() {
     assert!(!prompt.description.contains("Ruby"));
     assert!(!prompt.description.contains("Julia"));
 }
+
+fn js_runtime(name: &str, version: &str) -> Option<maho_codemode::tool::types::EvalRuntimeInfo> {
+    Some(maho_codemode::tool::types::EvalRuntimeInfo {
+        name: name.into(),
+        version: version.into(),
+        path: None,
+        isolation: None,
+    })
+}
+
+#[test]
+fn bun_skill_pointer_appears_only_for_bun_with_an_active_skill() {
+    // senpi#8032: the bun runtime line points at the active skill; node and skill-less bun do not.
+    let bun_skill_path = "/skills/bun-1-4/SKILL.md";
+    let render = |runtime, skill: Option<&str>| {
+        build_eval_prompt(
+            &all_languages(),
+            &EvalPromptOptions {
+                js_runtime: runtime,
+                bun_skill_path: skill.map(str::to_owned),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .description
+    };
+    let bun_with_skill = render(js_runtime("bun", "1.4.0"), Some(bun_skill_path));
+    let bun_without_skill = render(js_runtime("bun", "1.3.9"), None);
+    let node = render(js_runtime("node", "24.0.0"), Some(bun_skill_path));
+
+    assert!(bun_with_skill.contains("Bun 1.4.0"));
+    assert!(bun_with_skill.contains(bun_skill_path));
+    assert!(!bun_with_skill.contains("Node.js worker"));
+    assert!(bun_without_skill.contains("Bun 1.3.9"));
+    assert!(!bun_without_skill.contains(bun_skill_path));
+    assert!(!node.contains(bun_skill_path));
+}

@@ -36,6 +36,10 @@ pub struct CellResultBuilder {
     memory: Option<Value>,
     kernel_state: Option<Value>,
     restart_notice: Option<String>,
+    /// senpi#8106: the globals a lost or restarted kernel took with it (`details.kernel.lostGlobals`).
+    lost_globals: Vec<String>,
+    /// Inline eval text cap, head + tail bytes (senpi#8092: 36,864 B by default).
+    inline_cap_bytes: usize,
 }
 
 impl CellResultBuilder {
@@ -43,7 +47,9 @@ impl CellResultBuilder {
         if state.status != "queued" {
             state.status = "running".into();
         }
+        let inline_cap_bytes = options.head_bytes.saturating_add(options.tail_bytes);
         let mut builder = Self {
+            inline_cap_bytes,
             state,
             output: EvalOutputCollector::new(options),
             finished: false,
@@ -52,6 +58,7 @@ impl CellResultBuilder {
             memory: None,
             kernel_state: None,
             restart_notice: None,
+            lost_globals: Vec::new(),
         };
         builder.emit_update(false);
         builder
@@ -101,6 +108,16 @@ impl CellResultBuilder {
         self.memory = result.get("memory").cloned();
         self.kernel_state = result.get("kernelState").cloned();
         self.restart_notice = result["notice"].as_str().map(str::to_owned);
+        self.lost_globals = result["lostGlobals"]
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let ok = result["ok"] == true;
         if ok {
             if let Some(value) = result["valueRepr"]
@@ -131,38 +148,18 @@ impl CellResultBuilder {
     }
 
     async fn finish(&mut self, is_error: bool) -> Result<AgentToolResult, String> {
-        let output = self.output.finish().await?;
+        let raw_output = self.output.finish().await?;
+        // senpi#8092: a dropped display image ends the cell as an error instead of a silent success.
+        let effective_error = is_error || raw_output.display_error.is_some();
+        if !is_error && let Some(error) = &raw_output.display_error {
+            self.state.error = Some(error.clone());
+            self.state.status = "error".into();
+        }
+        let (output, text) = fit_inline_result(raw_output, self.inline_cap_bytes);
         self.state.output = output.output.clone();
         self.finished = true;
-        let details = self.details(Some(&output), is_error);
-        self.emit_update(is_error);
-        let shown = if !output.output.is_empty() {
-            output.output.clone()
-        } else if !output.images.is_empty() {
-            format!(
-                "(displayed {} image{}; no text output)",
-                output.images.len(),
-                if output.images.len() == 1 { "" } else { "s" }
-            )
-        } else {
-            "(no output)".into()
-        };
-        // PERF-DIVERGENCE(senpi cell-runtime): upstream reads the meta object directly; this port deserializes TruncationMeta from a borrowed Value instead of cloning it. Result is identical.
-        let text = output
-            .meta
-            .as_ref()
-            .and_then(|meta| {
-                <crate::output::output_meta::TruncationMeta as serde::Deserialize>::deserialize(
-                    meta,
-                )
-                .ok()
-            })
-            .map_or(shown.clone(), |meta| {
-                format!(
-                    "{shown}\n{}",
-                    crate::output::output_meta::format_model_truncation_notice(&meta)
-                )
-            });
+        let details = self.details(Some(&output), effective_error);
+        self.emit_update(effective_error);
         let mut result = AgentToolResult::text(text);
         for notice in [
             self.restart_notice.clone(),
@@ -246,6 +243,10 @@ impl CellResultBuilder {
             details["memory"] = memory.clone();
         }
         if let Some(kernel_state) = self.kernel_state.as_ref() {
+            // senpi#8106 `EvalToolDetails.kernel`: whether the kernel restarted and what it lost.
+            if output.is_some() {
+                details["kernel"] = json!({"restarted":kernel_state == "restarted","lostGlobals":self.lost_globals});
+            }
             details["kernelState"] = kernel_state.clone();
         }
         if let Some(runtime) = &state.runtime {
@@ -269,6 +270,13 @@ impl CellResultBuilder {
             }
             if let Some(meta) = &output.meta {
                 details["meta"] = meta.clone();
+                // senpi#8079: kept and total byte counts plus the full-output artifact path.
+                let mut truncation =
+                    json!({"keptBytes":meta["outputBytes"],"totalBytes":meta["totalBytes"]});
+                if let Some(path) = meta.get("artifactId").and_then(Value::as_str) {
+                    truncation["artifactPath"] = json!(path);
+                }
+                details["truncation"] = truncation;
             }
         }
         details
@@ -322,6 +330,81 @@ impl CellResultBuilder {
             }
         )
     }
+}
+
+static INLINE_ELISION_MARKER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\n\[…[^\n]+elided…\](?:\n|$)").expect("elision marker pattern")
+});
+
+/// `fitInlineResult` (senpi#8092): the model-facing text plus its truncation notice stays within
+/// `inline_cap_bytes`; the kept body shrinks and `meta.outputBytes` reports what is shown.
+fn fit_inline_result(
+    mut output: EvalOutputResult,
+    inline_cap_bytes: usize,
+) -> (EvalOutputResult, String) {
+    use crate::output::output_meta::{TruncationMeta, format_model_truncation_notice};
+    let shown = if !output.output.is_empty() {
+        output.output.clone()
+    } else if !output.images.is_empty() {
+        format!(
+            "(displayed {} image{}; no text output)",
+            output.images.len(),
+            if output.images.len() == 1 { "" } else { "s" }
+        )
+    } else {
+        "(no output)".into()
+    };
+    // PERF-DIVERGENCE(senpi cell-runtime): upstream reads the meta object directly; this port deserializes TruncationMeta from a borrowed Value instead of cloning it. Result is identical.
+    let Some(mut meta) = output
+        .meta
+        .as_ref()
+        .and_then(|meta| <TruncationMeta as serde::Deserialize>::deserialize(meta).ok())
+    else {
+        return (output, shown);
+    };
+    let notice = format_model_truncation_notice(&meta);
+    let text = format!("{shown}\n{notice}");
+    if inline_cap_bytes == 0 || text.len() <= inline_cap_bytes {
+        return (output, text);
+    }
+    let mut max_body_bytes = inline_cap_bytes.saturating_sub(notice.len() + 1);
+    let mut body = trim_inline_body(&shown, max_body_bytes);
+    meta.output_bytes = body.len();
+    let mut notice = format_model_truncation_notice(&meta);
+    let total = body.len() + 1 + notice.len();
+    if total > inline_cap_bytes {
+        max_body_bytes = max_body_bytes.saturating_sub(total - inline_cap_bytes);
+        body = trim_inline_body(&shown, max_body_bytes);
+        meta.output_bytes = body.len();
+        notice = format_model_truncation_notice(&meta);
+    }
+    if let Some(value) = output.meta.as_mut() {
+        value["outputBytes"] = json!(meta.output_bytes);
+    }
+    let text = format!("{body}\n{notice}");
+    output.output = body;
+    (output, text)
+}
+
+/// `trimInlineBody`: keeps the head, elision marker and as much tail as fits; when the head alone
+/// does not fit, the head is cut and the marker kept; otherwise only the body's tail survives.
+fn trim_inline_body(body: &str, max_bytes: usize) -> String {
+    use crate::output::streaming_output_buffer::{truncate_head_bytes, truncate_tail_bytes};
+    if let Some(found) = INLINE_ELISION_MARKER.find(body) {
+        let head = &body[..found.start()];
+        let marker = found.as_str();
+        let tail = &body[found.end()..];
+        let prefix_bytes = head.len() + marker.len();
+        if prefix_bytes <= max_bytes {
+            let kept_tail = truncate_tail_bytes(tail, max_bytes - prefix_bytes).text;
+            return format!("{head}{marker}{kept_tail}");
+        }
+        if marker.len() <= max_bytes {
+            let kept_head = truncate_head_bytes(head, max_bytes - marker.len()).text;
+            return format!("{kept_head}{marker}");
+        }
+    }
+    truncate_tail_bytes(body, max_bytes).text.to_owned()
 }
 
 #[cfg(test)]
@@ -391,6 +474,7 @@ mod tests {
             EvalOutputOptions {
                 artifact_path: None,
                 head_bytes: 20480,
+                tail_bytes: crate::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES,
                 max_columns: 768,
                 provider: None,
                 api: None,

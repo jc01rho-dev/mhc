@@ -186,3 +186,66 @@ async fn artifact_errors_propagate() {
     });
     assert!(sink.push("x", 0).await.is_err());
 }
+
+/// senpi#8092 artifact-cap-and-inline-cap.test.ts (C8): a 100 MiB spill keeps at most 16 MiB on
+/// disk as the 3 MiB head, an omitted-bytes marker and the stream's tail.
+#[tokio::test]
+async fn spilled_artifact_is_capped_at_16_mib_with_head_tail_and_marker() {
+    const MIB: u64 = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("huge.log");
+    let mut sink = OutputSink::new(OutputSinkOptions {
+        artifact_path: Some(path.clone()),
+        head_bytes: 20_480,
+        spill_threshold: 16_384,
+        ..Default::default()
+    });
+    let head_tag = "HEAD-MARKER-START\n";
+    let tail_tag = "\nTAIL-MARKER-END\n";
+    sink.push(head_tag, 0).await.unwrap();
+    let one_mib = format!("{}\n", "a".repeat(1023)).repeat(1024);
+    for _ in 0..100 {
+        sink.push(&one_mib, 0).await.unwrap();
+    }
+    sink.push(tail_tag, 0).await.unwrap();
+
+    let summary = sink.dump(None).await.unwrap();
+
+    assert_eq!(summary.artifact_id.as_ref(), Some(&path));
+    let size = tokio::fs::metadata(&path).await.unwrap().len();
+    assert!(size <= 16 * MIB + 4 * 1024, "{size}");
+    assert!(size > 15 * MIB, "{size}");
+    let raw = tokio::fs::read_to_string(&path).await.unwrap();
+    assert!(raw.starts_with(head_tag));
+    assert!(raw.ends_with(tail_tag));
+    assert!(raw.contains("bytes omitted"));
+}
+
+/// senpi#8092 (C8): multibyte chunks crossing the artifact head limit keep UTF-8 boundaries and the tail.
+#[tokio::test]
+async fn capped_artifact_preserves_utf8_boundaries_and_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multibyte.log");
+    let mut sink = OutputSink::new(OutputSinkOptions {
+        artifact_path: Some(path.clone()),
+        head_bytes: 256,
+        spill_threshold: 128,
+        artifact_max_bytes: Some(2_048),
+        artifact_head_bytes: Some(512),
+        ..Default::default()
+    });
+    sink.push(&"a".repeat(510), 0).await.unwrap();
+    for _ in 0..400 {
+        sink.push("한글테스트\n", 0).await.unwrap();
+    }
+    sink.push("FINAL-ASCII-TAIL\n", 0).await.unwrap();
+
+    sink.dump(None).await.unwrap();
+
+    let raw =
+        String::from_utf8(tokio::fs::read(&path).await.unwrap()).expect("valid utf-8 artifact");
+    assert!(!raw.contains('\u{fffd}'));
+    assert!(raw.starts_with(&"a".repeat(510)));
+    assert!(raw.ends_with("FINAL-ASCII-TAIL\n"));
+    assert!(raw.contains("bytes omitted"));
+}

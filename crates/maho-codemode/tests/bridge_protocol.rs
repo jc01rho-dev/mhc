@@ -234,3 +234,27 @@ fn rejects_a_result_memory_report_with_a_negative_live_size() {
         assert_eq!(error.code, BridgeDecodeErrorCode::InvalidMessage, "{frame}");
     }
 }
+
+/// senpi#8106 resultGlobalsSchema: a result may carry the user globals it left defined (at most 64
+/// non-empty names plus the count); an empty or overlong list is an invalid frame.
+#[test]
+fn result_frames_carry_bounded_non_empty_global_names() {
+    let valid = json!({"type":"result","cellId":"c","ok":true,"durationMs":1,"globalCount":70,"globalNames":["alpha","beta"]});
+    assert_eq!(
+        decode_bridge_frame(&encode_bridge_frame(&valid).unwrap(), None).unwrap(),
+        valid
+    );
+    let names: Vec<String> = (0..65).map(|i| format!("g{i}")).collect();
+    for invalid in [
+        json!({"type":"result","cellId":"c","ok":true,"durationMs":1,"globalNames":[""]}),
+        json!({"type":"result","cellId":"c","ok":true,"durationMs":1,"globalNames":names}),
+        json!({"type":"result","cellId":"c","ok":true,"durationMs":1,"globalCount":-1}),
+    ] {
+        let error = decode_bridge_frame(&invalid.to_string(), None).expect_err("invalid globals");
+        assert_eq!(
+            error.code,
+            BridgeDecodeErrorCode::InvalidMessage,
+            "{invalid}"
+        );
+    }
+}

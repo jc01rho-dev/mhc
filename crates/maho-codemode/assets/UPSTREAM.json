@@ -6,10 +6,22 @@
   "note": "Provenance of every runtime asset embedded by src/kernels/shared/runtime_asset.rs. status: verbatim = byte-identical to upstreamCommit; patched = upstreamCommit plus the described mhc change; local = mhc-only; unported = exists upstream, not shipped; \"reason\" says why. A verbatim/patched entry with \"reviewedThrough\" (full upstream commit) and \"divergence\" has reviewed drift up to that commit, which the diff script reports as explained. Run scripts/codemode-upstream-diff.py <senpi checkout> to see upstream drift; update sha256 here when an asset changes.",
   "assets": [
     {
+      "path": "kernels/js/assignment-expression.js",
+      "status": "verbatim",
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "cf21e0695d75d585f8d23648571733680ab221e91d0454dc3479db581217828f"
+    },
+    {
       "path": "kernels/js/display-image.js",
       "status": "verbatim",
-      "upstreamCommit": "59d58cee59d76bbecc83be828b59ff5420eb74df",
-      "sha256": "94781932baeda78d73709f4f01f72a0869aa95afe87e3c19cdf2ba17e8f669b4"
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "bae8ba6f6f62a9291ce0e84ddd6a2583b4b6bdf95725d45430495056d75b6ffc"
+    },
+    {
+      "path": "kernels/js/image-payload-guard.js",
+      "status": "verbatim",
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "c69ea1c33be19e17ec8a9a0b82279883fff5c31ec0f3452e1dd78cc877d18836"
     },
     {
       "path": "kernels/js/handles.js",
@@ -17,6 +29,12 @@
       "upstreamCommit": null,
       "change": "in-cell wait()/handle() over the host handle tools",
       "sha256": "9bbc436534992a4c0b109bed72570c62546f01c63a91f546fdba9c65bcb61376"
+    },
+    {
+      "path": "kernels/js/js-source-scan.js",
+      "status": "verbatim",
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "52fa68f7e23231ca79d85478739aef238622a8a380e3a4025dfdb977f9598c29"
     },
     {
       "path": "kernels/js/inline-worker-entry.js",
@@ -36,8 +54,8 @@
     {
       "path": "kernels/js/kernel-tools-define.js",
       "status": "verbatim",
-      "upstreamCommit": "59d58cee59d76bbecc83be828b59ff5420eb74df",
-      "sha256": "4a77334aba7401ac69a08710a5c3bfe7fd9ffd9cc6d8eaa51dee11aab4d3532a"
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "05c8ac391141127d6a8d214f1df4a2776467444b0e486b05645574fea5b9a2b2"
     },
     {
       "path": "kernels/js/kernel-tools-errors.js",
@@ -85,6 +103,30 @@
       "sha256": "933867430cfde1116d72011f85565a305d2c866eb5514e2b1904b2007ed4ba19"
     },
     {
+      "path": "kernels/js/parallel-settle.js",
+      "status": "verbatim",
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "f34ae60f26e7515911c947a0f4469dbaccd0fd689c8f49dd349cdd0f536a6ac3"
+    },
+    {
+      "path": "kernels/js/promise-tracker.js",
+      "status": "verbatim",
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "2bd82112b79cbf03eb622e05d9a117afa3a4fde253367ce8fb43e8bcb6bb0ea1"
+    },
+    {
+      "path": "kernels/js/shell-error-detail.js",
+      "status": "verbatim",
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "8cc66c9635877492c5ab8151875589b9a55cd0221f2b14d4dc807167ab0c5933"
+    },
+    {
+      "path": "kernels/js/value-repr.js",
+      "status": "verbatim",
+      "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
+      "sha256": "eee2351658b175113a9d7f2951313ee46ec1a272b44c3c2228aadf76accd7ba7"
+    },
+    {
       "path": "kernels/js/process-tree.js",
       "status": "verbatim",
       "upstreamCommit": "59d58cee59d76bbecc83be828b59ff5420eb74df",
@@ -96,8 +138,8 @@
       "path": "kernels/js/worker-core.js",
       "status": "patched",
       "upstreamCommit": "e200aa063575c12f75feae42a0bf54f487bee0af",
-      "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989)",
-      "sha256": "697a78cea3654ea5ce16a13bdcb6cbbd253f4bef1a4513d6a50f0e3eb6bf9a5c",
+      "change": "bridge error.data, shell-wait and memory reporting; process-mode footprint reporting; webview-connect/webview-port bridge with installKernelWebView; SESSION_ENVIRONMENT_KEYS also carries OMO_BROWSER_ENGINE and SENPI_KERNEL_BASH so an unset kernel bash is deleted from the worker env instead of leaking the inherited value (senpi#3989); valueRepr is formatted by value-repr.js, which redacts image payloads (senpi#8092) and caps an auto-displayed value at 8,192 bytes with a total-bytes marker, leaving an explicit `return` unbounded (senpi#8077); results report globalNames (at most 64) and globalCount from userGlobalNames over the init baseline minus prelude exports (senpi#8106)",
+      "sha256": "b1ae56cb208024fd68ee4c125bdb10778f2cd85d4db4e387a7374e39720d9439",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): upstream's cell release lifecycle (cell-ownership.js, runInCell/releaseCell: 5d68b2faf9, 14d8a35324, ae45b67537, a81a155bee), unhandled-rejection reports (rejection-reports.js, eae861282a; in mhc an unhandled rejection still ends the worker), session cwd patching (worker-cwd.js, 65b03c7410; mhc runs each kernel in its own bun relay process started in the session cwd), kernelTools.enabled=false (92eb8db6ac) is not ported; of OMO_BROWSER_ENGINE (e8136d4435) only the SESSION_ENVIRONMENT_KEYS entry is ported, the engine-switch logic is not; the package resolver is installed by the local-module-loader prelude instead (25d8d2d20e); mhc adds process-mode footprint memory and error.data bridging. Later upstream changes (42e0e2707c, b4e76ace01) are after the senpi pin 59d58cee5 (v2026.10.27-2)"
     },
@@ -114,8 +156,8 @@
       "path": "kernels/js/worker-indirect-eval.js",
       "status": "patched",
       "upstreamCommit": "0eb6a7f5ac959c510f1059ccf739060b7e6aac2b",
-      "sha256": "5f369c2e9e135f0116e6b92c1fb4b001f337860d7d65b1a1f3df67f9fb8e5f02",
-      "change": "use shared isKernelGlobal predicate",
+      "sha256": "d31520c565dd54689f0f10ea74e583bc8da2699ea3a4d1e9457114bddd5f9f46",
+      "change": "use shared isKernelGlobal predicate; wrapUserCode returns { source, autoDisplay } so only the last expression the kernel returned on the cell's behalf counts as auto-displayed output, and a tail that is an assignment is not captured (assignment-expression.js, senpi#8077)",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range: upstream's per-kernel user scope for cells that shadow a kernel global (d34a1867a3) is not ported; mhc refuses such a top-level declaration instead (pairs with worker-runtime.js). The lint comments from b621a01c25 are applied"
     },
@@ -123,8 +165,8 @@
       "path": "kernels/js/worker-runtime.js",
       "status": "patched",
       "upstreamCommit": "0fade158c1adf4bc53e65ba7ccd5a9a985f7796f",
-      "change": "wait/handle globals, process-group ownership, shell-wait and memory reporting; cells bound to the kernel Bun via bindKernelBun; tool.defined()/tool.undefine() wired as upstream 4998e97f58; compile-time SyntaxError tagged js_cell_parse_error (senpi#7201); installProcessExitGuard in #installGlobals, so a cell or a module it imports calling process.exit throws ProcessExitInCell and the kernel keeps its globals (upstream 6a5b77206)",
-      "sha256": "0789a95bf03b4ca972ee17ae4ad03efb86ed5861e2a0379d64dc6ac98cf7f6c1",
+      "change": "wait/handle globals, process-group ownership, shell-wait and memory reporting; cells bound to the kernel Bun via bindKernelBun; tool.defined()/tool.undefine() wired as upstream 4998e97f58; compile-time SyntaxError tagged js_cell_parse_error (senpi#7201); installProcessExitGuard in #installGlobals, so a cell or a module it imports calling process.exit throws ProcessExitInCell and the kernel keeps its globals (upstream 6a5b77206); display JSON/inspect fallback and print/console formatting pass through redactImageValue (senpi#8092); preludeExports records the globals an extension prelude defined so they are not reported as user globals (senpi#8106); helper Promises are tracked (promise-tracker.js) so an un-awaited read()/tool call is reported in logs, display() and returned objects and once at cell end (senpi#8077); parallel() settles every thunk through parallel-settle.js and fails with one ParallelError carrying the settled error.results (senpi#8037)",
+      "sha256": "11d118b2b66b3d47fb65238b3a2600971d167a61250a6617d52311dac278642d",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range (unchanged upstream between f2354d970 and 59d58cee5): cell require/createRequire (worker-require.js, f61208eee8), shadowed-global user scope (d34a1867a3), stable prelude source URL (b755c442d2), release() split for stopped cells (5d68b2faf9, 14d8a35324), injected process-group marker (worker-cwd.js INJECTED_GROUP, 7bb160e2bf), %load source file names (1d37a776bd), completion handles (f56aebf74f) and kernelTools.enabled=false (92eb8db6ac) are not ported; packages.install lives in the local-module-loader prelude; mhc owns worker memory collection here and adds handles.js wait()/handle(). Later upstream change b4e76ace01 is after the senpi pin 59d58cee5 (v2026.10.27-2). The exit guard keeps upstream's code verbatim; the omo js-kernel-guard prelude stays as the guard for kernels that never load this file"
     },
@@ -138,8 +180,8 @@
       "path": "kernels/js/worker-shell-capture.js",
       "status": "patched",
       "upstreamCommit": "c44e259d177bc65b02e5912395dbc3f58ae5e741",
-      "sha256": "a728fe6092b3113bafebe358be0ef05cc14ce047e19922025f0942f6e0356e50",
-      "change": "track shell waits and process groups; env == null pin after cell settle (senpi#6830)",
+      "sha256": "196e8f9674040a5463f912ac3fc7286af56fe27ce9b1a3b8b29807478c407c39",
+      "change": "track shell waits and process groups; env == null pin after cell settle (senpi#6830); a failed Bun.$ is annotated by shell-error-detail.js with its command and a bounded stderr (or stdout) tail (senpi#8037)",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range: group-signal notices (group-signal-notice.js, 7bb160e2bf) and the released-cell guard assertCellLive (14d8a35324) are not ported; mhc normalizes spawn options for its process-group tracking. The lint comment from b621a01c25 is applied"
     },
@@ -220,8 +262,8 @@
       "path": "kernels/js/worker-global-sizes.js",
       "status": "patched",
       "upstreamCommit": "404fad8c621ef4a0b9f461c57afad43582f6af7b",
-      "change": "native-safe sampled global sizing implementation",
-      "sha256": "582689b3e50b0f904bec90c2923e2ba770f5698a0634353eae18cd065565e82e"
+      "change": "native-safe sampled global sizing implementation; userGlobalNames/REPORTED_GLOBAL_NAMES (senpi#8106) without the user-scope bindings, since this kernel persists top-level declarations on globalThis",
+      "sha256": "b13a4867fa64e19575f5fa3dddeaea9d61ea25672afab9221defbb2a63d3988e"
     },
     {
       "path": "kernels/js/worker-heap.js",

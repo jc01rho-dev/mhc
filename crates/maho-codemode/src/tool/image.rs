@@ -14,6 +14,9 @@ pub const MAX_JSON_OUTPUTS_PER_CELL: usize = 64;
 pub struct EvalOutputOptions {
     pub artifact_path: Option<PathBuf>,
     pub head_bytes: usize,
+    /// Inline tail budget and spill threshold (`outputSink.tailBytes`, default
+    /// [`crate::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES`]).
+    pub tail_bytes: usize,
     pub max_columns: usize,
     pub provider: Option<String>,
     pub api: Option<String>,
@@ -28,6 +31,8 @@ pub struct EvalOutputResult {
     pub truncated: bool,
     pub notice: Option<String>,
     pub meta: Option<Value>,
+    /// First dropped display image's reason (senpi#8092): the cell ends as an error.
+    pub display_error: Option<String>,
 }
 
 pub struct EvalOutputCollector {
@@ -42,6 +47,7 @@ pub struct EvalOutputCollector {
     json_outputs_elided: usize,
     has_markdown: bool,
     images_processed: bool,
+    display_error: Option<String>,
 }
 
 impl EvalOutputCollector {
@@ -49,6 +55,7 @@ impl EvalOutputCollector {
         let sink = OutputSink::new(OutputSinkOptions {
             artifact_path: options.artifact_path.clone(),
             head_bytes: options.head_bytes,
+            spill_threshold: options.tail_bytes,
             max_columns: options.max_columns,
             ..Default::default()
         });
@@ -64,6 +71,7 @@ impl EvalOutputCollector {
             json_outputs_elided: 0,
             has_markdown: false,
             images_processed: false,
+            display_error: None,
         }
     }
 
@@ -81,12 +89,16 @@ impl EvalOutputCollector {
     pub async fn display(&mut self, mime_type: &str, data_base64: &str) -> Result<(), String> {
         if mime_type.starts_with("image/") {
             let Some((data, detected_mime)) = validate_display_image(data_base64) else {
-                self.push("[display: image dropped — the image data is not valid base64 (truncated or corrupted?)]\n").await?;
-                return Ok(());
+                return self
+                    .drop_display_image(
+                        "the image data is not valid base64 (truncated or corrupted?)",
+                    )
+                    .await;
             };
             if detected_mime.is_empty() {
-                self.push("[display: image dropped — the image data is not a PNG, JPEG, GIF, or WebP image]\n").await?;
-                return Ok(());
+                return self
+                    .drop_display_image("the image data is not a PNG, JPEG, GIF, or WebP image")
+                    .await;
             }
             if self.display_images.len() >= MAX_DISPLAY_IMAGES_PER_CELL
                 || self.display_image_bytes + data.len() > MAX_DISPLAY_IMAGE_BYTES_PER_CELL
@@ -148,6 +160,16 @@ impl EvalOutputCollector {
         Ok(())
     }
 
+    async fn drop_display_image(&mut self, reason: impl Into<String>) -> Result<(), String> {
+        let reason = reason.into();
+        self.push(&format!("[display: image dropped — {reason}]\n"))
+            .await?;
+        if self.display_error.is_none() {
+            self.display_error = Some(reason);
+        }
+        Ok(())
+    }
+
     pub async fn push_value(&mut self, text: &str) -> Result<(), String> {
         self.aggregate.append(text);
         self.sink
@@ -168,6 +190,20 @@ impl EvalOutputCollector {
         if !self.images_processed {
             self.images_processed = true;
             for source in std::mem::take(&mut self.display_images) {
+                // senpi#8092 resizeEvalImage: a truncated or corrupted image is dropped before it is
+                // resized or retained, so it never reaches the provider or the session history.
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(&source.data)
+                    .map_err(|error| error.to_string())?;
+                if super::image_integrity::validate_encoded_image_bytes(&decoded, &source.mime_type)
+                    .is_some()
+                {
+                    self.drop_display_image(
+                        "the image could not be decoded (truncated or corrupted?)",
+                    )
+                    .await?;
+                    continue;
+                }
                 let resized = resize_eval_image(
                     source,
                     self.options.provider.as_deref(),
@@ -221,7 +257,11 @@ impl EvalOutputCollector {
             summary.output_lines = truncated.output_lines;
             summary.output_bytes = truncated.output_bytes;
         }
-        let meta = truncation_meta_from_summary(&summary, self.options.max_columns);
+        let meta = truncation_meta_from_summary(
+            &summary,
+            self.options.max_columns,
+            self.options.tail_bytes,
+        );
         Ok(EvalOutputResult {
             output: summary.output.trim_end().into(),
             images: self.images.clone(),
@@ -233,6 +273,7 @@ impl EvalOutputCollector {
                 .as_ref()
                 .map(|path| crate::output::output_meta::artifact_notice(&path.to_string_lossy())),
             meta,
+            display_error: self.display_error.clone(),
         })
     }
 }
@@ -270,6 +311,7 @@ fn validate_display_image(encoded: &str) -> Option<(String, String)> {
 fn truncation_meta_from_summary(
     summary: &crate::output::streaming_output::OutputSummary,
     max_columns: usize,
+    tail_bytes: usize,
 ) -> Option<Value> {
     use serde_json::json;
     if !summary.truncated {
@@ -304,7 +346,7 @@ fn truncation_meta_from_summary(
         let byte_capped = summary
             .total_bytes
             .saturating_sub(summary.column_dropped_bytes.unwrap_or(0))
-            > DEFAULT_MAX_BYTES;
+            > tail_bytes;
         meta["direction"] = json!("tail");
         meta["truncatedBy"] = json!(if column_only {
             "columns"
@@ -317,7 +359,7 @@ fn truncation_meta_from_summary(
             meta["maxColumns"] = json!(max_columns);
             meta["columnTruncatedLines"] = json!(clamped);
         } else if byte_capped {
-            meta["maxBytes"] = json!(DEFAULT_MAX_BYTES);
+            meta["maxBytes"] = json!(tail_bytes);
         }
         meta["shownRange"] = json!({"start":summary.total_lines.saturating_sub(summary.output_lines).saturating_add(1).max(1),"end":summary.total_lines});
     }

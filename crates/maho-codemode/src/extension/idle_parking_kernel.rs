@@ -7,7 +7,10 @@
 //! fails settles that cell with the reason, and the next cell tries again.
 
 use crate::kernels::js::kernel_tools_types::KERNEL_TOOLS_INVOKE_SCOPE;
-use crate::kernels::shared::kernel_death::{restart_notice, unstarted_result};
+use crate::kernels::shared::kernel_death::{
+    LostGlobals, append_loaded_path, has_lost_state, is_replaced_kernel_notice, lost_global_names,
+    restart_notice, unstarted_result,
+};
 use crate::tool::types::{
     EvalKernel, EvalKernelFuture, EvalKernelRunInput, EvalLanguage, KernelInterruptHandle,
 };
@@ -37,6 +40,18 @@ struct State {
     /// Present while a restart runs; carries its outcome to every cell that waited on it.
     starting: Option<watch::Receiver<Restarted>>,
     announce: Option<String>,
+    /// senpi#8106: the lost globals `announce` names, reported as `lostGlobals` with it.
+    announce_lost: Vec<String>,
+    /// senpi#8167: whether `announce` names globals or `%load` paths (it outranks an inherited notice).
+    announce_has_state: bool,
+    /// The globals the current kernel's newest result reported.
+    last_globals: Option<LostGlobals>,
+    /// Succeeded `%load` paths of the current kernel generation.
+    last_loaded_paths: Vec<String>,
+    /// What the parked kernel took with it, named by the restart notice.
+    lost_at_park: Option<LostGlobals>,
+    /// A reset arrived while parked: the restarted kernel is reset (clearing the session ledger) and silent.
+    reset_while_parked: bool,
     waiting: Vec<(String, oneshot::Sender<String>)>,
     closed: bool,
 }
@@ -108,6 +123,19 @@ fn language_name(language: EvalLanguage) -> &'static str {
     match language {
         EvalLanguage::Js => "js",
     }
+}
+
+/// A result's non-empty string names (`globalNames`, `lostGlobals`); `None` when the field is absent.
+fn string_list(value: &Value) -> Option<Vec<String>> {
+    Some(
+        value
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 /// Holds one unit of work on the kernel; dropping it re-arms the idle clock.
@@ -183,6 +211,16 @@ impl Inner {
             return;
         }
         state.kernel = None;
+        let globals = state.last_globals.take();
+        let loaded_paths = std::mem::take(&mut state.last_loaded_paths);
+        state.lost_at_park = (globals.is_some() || !loaded_paths.is_empty()).then(|| {
+            let globals = globals.unwrap_or_default();
+            LostGlobals {
+                names: globals.names,
+                count: globals.count,
+                loaded_paths,
+            }
+        });
         let (done, parking) = watch::channel(false);
         state.parking = Some(parking);
         drop(state);
@@ -242,13 +280,39 @@ impl Inner {
                 state.starting = Some(receiver.clone());
                 let inner = self.clone();
                 tokio::spawn(async move {
-                    let outcome = (inner.restart)().await;
+                    let mut outcome = (inner.restart)().await;
+                    let reset_first = outcome.is_ok() && inner.lock().reset_while_parked;
+                    if reset_first
+                        && let Ok(kernel) = outcome.clone()
+                        && let Err(error) = kernel.reset().await
+                    {
+                        if let Err(close_error) = kernel.close().await {
+                            maho_ext_api::diagnostic(&format!(
+                                "the restarted kernel could not be closed after its reset failed: {close_error}"
+                            ));
+                        }
+                        outcome = Err(error);
+                    }
                     {
                         let mut state = inner.lock();
                         if let Ok(kernel) = &outcome {
                             state.kernel = Some(kernel.clone());
-                            state.announce =
-                                Some(restart_notice(inner.language, &inner.park_reason()));
+                            if reset_first {
+                                state.reset_while_parked = false;
+                                state.lost_at_park = None;
+                                state.announce = None;
+                                state.announce_lost.clear();
+                                state.announce_has_state = false;
+                            } else {
+                                let lost = state.lost_at_park.take();
+                                state.announce = Some(restart_notice(
+                                    inner.language,
+                                    &inner.park_reason(),
+                                    lost.as_ref(),
+                                ));
+                                state.announce_lost = lost_global_names(lost.as_ref());
+                                state.announce_has_state = has_lost_state(lost.as_ref());
+                            }
                         }
                         state.starting = None;
                     }
@@ -265,16 +329,56 @@ impl Inner {
         outcome.expect("settled restart outcome")
     }
 
-    fn announced(&self, mut result: Value) -> Value {
-        let Some(notice) = self.lock().announce.take() else {
+    fn announced(&self, mut result: Value, loaded_path: Option<&str>) -> Value {
+        let mut state = self.lock();
+        // The inner kernel restarted on its own: its own notice named this generation's loads.
+        if result["kernelState"] == "restarted" {
+            state.last_loaded_paths.clear();
+        }
+        if let Some(names) = string_list(&result["globalNames"]) {
+            let count = result["globalCount"]
+                .as_u64()
+                .map_or(names.len(), |count| count as usize);
+            state.last_globals = Some(LostGlobals {
+                names,
+                count,
+                loaded_paths: Vec::new(),
+            });
+        }
+        if result["ok"] == true
+            && let Some(path) = loaded_path.filter(|path| !path.is_empty())
+        {
+            state.last_loaded_paths = append_loaded_path(&state.last_loaded_paths, Some(path));
+        }
+        let Some(notice) = state.announce.take() else {
             return result;
         };
+        let lost = std::mem::take(&mut state.announce_lost);
+        let has_state = std::mem::take(&mut state.announce_has_state);
+        drop(state);
+        // A fresh kernel inheriting the parked kernel's ledger reports it as a replaced kernel; the park
+        // notice says the same thing more precisely whenever it names something.
         let notice = match result["notice"].as_str() {
-            Some(existing) => format!("{notice}\n{existing}"),
             None => notice,
+            Some(existing) if is_replaced_kernel_notice(self.language, existing) => {
+                if has_state {
+                    notice
+                } else {
+                    existing.to_owned()
+                }
+            }
+            Some(existing) => format!("{notice}\n{existing}"),
+        };
+        let lost = if lost.is_empty() {
+            string_list(&result["lostGlobals"]).unwrap_or_default()
+        } else {
+            lost
         };
         result["notice"] = json!(notice);
         result["kernelState"] = json!("restarted");
+        if !lost.is_empty() {
+            result["lostGlobals"] = json!(lost);
+        }
         result
     }
 
@@ -307,9 +411,10 @@ impl Inner {
                 }
             }
         };
+        let loaded_path = input.loaded_path.clone();
         if let Some(kernel) = direct {
             let result = kernel.run(input).await?;
-            return Ok(self.announced(result));
+            return Ok(self.announced(result, loaded_path.as_deref()));
         }
         let cell_id = input.cell_id.clone();
         let mut cancelled = cancelled.expect("waiting cell");
@@ -331,7 +436,7 @@ impl Inner {
         match current {
             Ok(kernel) => {
                 let result = kernel.run(input).await?;
-                Ok(self.announced(result))
+                Ok(self.announced(result, loaded_path.as_deref()))
             }
             Err(error) => Ok(unstarted_result(&cell_id, &self.restart_failure(&error))),
         }
@@ -493,9 +598,29 @@ impl EvalKernel for IdleParkingKernel {
 
     fn reset(&self) -> EvalKernelFuture<'_, ()> {
         Box::pin(async move {
+            let (parking, starting) = {
+                let mut state = self.inner.lock();
+                state.announce = None;
+                state.announce_lost.clear();
+                state.announce_has_state = false;
+                state.last_globals = None;
+                state.last_loaded_paths.clear();
+                state.lost_at_park = None;
+                (state.parking.clone(), state.starting.clone())
+            };
+            if let Some(mut parking) = parking {
+                let _ = parking.wait_for(|done| *done).await;
+            }
+            if let Some(mut starting) = starting {
+                let _ = starting.wait_for(Option::is_some).await;
+            }
             let kernel = {
                 let mut state = self.inner.lock();
                 state.announce = None;
+                state.announce_lost.clear();
+                state.announce_has_state = false;
+                // senpi#8106: a reset while parked still clears the session ledger, on the next kernel.
+                state.reset_while_parked = state.kernel.is_none();
                 state.kernel.clone()
             };
             match kernel {

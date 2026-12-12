@@ -1,3 +1,4 @@
+import { isAssignmentExpression } from "./assignment-expression.js";
 import { isKernelGlobal } from "./worker-shadow-guard.js";
 
 export function indirectEval(source, filename) {
@@ -14,8 +15,12 @@ export async function awaitMaybePromise(value) {
 
 export function wrapUserCode(code) {
 	const persistentCode = persistTopLevelDeclarations(code);
-	if (scanTopLevelStatements(persistentCode).hasTopLevelReturn) return `(async () => {\n${persistentCode}\n})()`;
-	return `(async () => {\n${captureLastExpression(persistentCode)}\n})()`;
+	const explicitReturn = scanTopLevelStatements(persistentCode).hasTopLevelReturn;
+	const body = explicitReturn ? persistentCode : captureLastExpression(persistentCode);
+	// Only an expression the kernel returned on the user's behalf is auto-displayed, and only that value is bounded:
+	// an explicit `return` is what the cell asked for, and a bare assignment displays nothing (senpi#8077).
+	const autoDisplay = !explicitReturn && body !== persistentCode;
+	return { source: `(async () => {\n${body}\n})()`, autoDisplay };
 }
 
 const IDENTIFIER_START_RE = /[$_\p{ID_Start}]/u;
@@ -717,7 +722,7 @@ function captureLastExpression(code) {
 	const start = scanTopLevelStatements(code).lastStatementStart;
 	const head = code.slice(0, start);
 	const tail = code.slice(start).trim();
-	if (!tail || isStatementOnly(tail)) return code;
+	if (!tail || isStatementOnly(tail) || isAssignmentExpression(tail)) return code;
 	return `${head}return ${tail.replace(/;+$/u, "")};`;
 }
 
