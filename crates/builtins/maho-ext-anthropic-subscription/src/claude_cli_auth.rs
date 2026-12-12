@@ -25,6 +25,10 @@ pub enum ClaudeCliLoginMethod {
 pub enum ClaudeCliLoginFailure {
     OrgNotAllowed,
     ProviderNotAllowed,
+    /// Claude Code 2.1.336: a browser redirect that carries `error` (for example `account_on_hold`) instead of a
+    /// code ends the CLI with "No authorization code received" unless its own error page is enabled; the provider's
+    /// error never reaches this engine (senpi#8059).
+    NoAuthorizationCode,
     OAuthFailed,
     UnexpectedExit,
     SpawnFailed {
@@ -96,7 +100,10 @@ impl ClaudeCliCodeSubmitter {
 
 const LOGIN_IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
 const KILL_GRACE_MS: u64 = 5_000;
-const MANUAL_PREFIX: &str = "If the browser didn't open, visit: ";
+/// Claude Code 2.1.306 prints the copy-code URL after "visit: "; 2.1.337 (SDK 0.3.337) prints it on the next line
+/// (senpi#7173). Both are recognized: the URL is taken from the rest of the prompt line, or from the first
+/// following line when the prompt line carries none.
+const MANUAL_PREFIX: &str = "If the browser didn't open, visit:";
 static TERMINAL_SEQUENCE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]").ok());
 
@@ -126,6 +133,30 @@ pub fn normalize_pasted_code(input: &str) -> Option<String> {
         Some(state) if !state.is_empty() => Some(format!("{code}#{state}")),
         _ => Some(code.into_owned()),
     }
+}
+
+/// The copy-code URL a prompt line announces, or `None`. `awaiting_url` stays set while the prompt line ends without
+/// one, so the URL printed on its own line next is taken; any other line ends that window. The URL is the first
+/// whitespace-delimited token of that line, like upstream's `\s*(https:\\/\\/\S+)`.
+fn manual_url_from_line<'a>(line: &'a str, awaiting_url: &mut bool) -> Option<&'a str> {
+    let candidate = match line.split_once(MANUAL_PREFIX) {
+        Some((_, rest)) => {
+            *awaiting_url = true;
+            rest
+        }
+        None if *awaiting_url => line,
+        None => return None,
+    }
+    .trim_start();
+    let end = candidate
+        .find(char::is_whitespace)
+        .unwrap_or(candidate.len());
+    let url = &candidate[..end];
+    if url.is_empty() {
+        return None;
+    }
+    *awaiting_url = false;
+    url.starts_with("https://").then_some(url)
 }
 
 fn is_claude_sign_in_url(value: &str) -> bool {
@@ -253,7 +284,9 @@ async fn observe_output(
     let [mut out, mut err] = [Vec::new(), Vec::new()];
     let (mut stdout, mut stderr) = (BufReader::new(stdout), BufReader::new(stderr));
     let (mut out_eof, mut err_eof, mut manual_seen, mut success) = (false, false, false, false);
-    let (mut org_denied, mut provider_denied, mut oauth_failed) = (false, false, false);
+    let mut awaiting_manual_url = false;
+    let (mut org_denied, mut provider_denied, mut no_authorization_code, mut oauth_failed) =
+        (false, false, false, false);
     while !out_eof || !err_eof {
         tokio::select! {
             read = stdout.read_until(b'\n', &mut out), if !out_eof => {
@@ -265,13 +298,14 @@ async fn observe_output(
                 };
                 let line = visible.trim_end_matches(['\r', '\n']);
                 success |= matches!(line, "Login successful." | "Paste code here if prompted > Login successful.");
-                if !manual_seen && out.ends_with(b"\n")
-                    && let Some((_, url)) = line.split_once(MANUAL_PREFIX)
-                    && url.starts_with("https://") && !url.is_empty() && !url.contains(char::is_whitespace)
+                if out.ends_with(b"\n")
+                    && let Some(url) = manual_url_from_line(line, &mut awaiting_manual_url)
                 {
-                    manual_seen = true;
-                    if is_claude_sign_in_url(url) {
-                        let _ = events.send(ClaudeCliLoginEvent::ManualUrl(url.to_owned()));
+                    if !manual_seen {
+                        manual_seen = true;
+                        if is_claude_sign_in_url(url) {
+                            let _ = events.send(ClaudeCliLoginEvent::ManualUrl(url.to_owned()));
+                        }
                     }
                 }
                 out.clear();
@@ -281,6 +315,7 @@ async fn observe_output(
                 let line = String::from_utf8_lossy(&err);
                 org_denied |= line.contains("cli_auth_login_org_not_allowed");
                 provider_denied |= line.contains("cli_auth_login_provider_not_allowed");
+                no_authorization_code |= line.contains("No authorization code received");
                 oauth_failed |= line.contains("OAuth login failed");
                 err.clear();
             }
@@ -294,6 +329,8 @@ async fn observe_output(
         ClaudeCliLoginFailure::OrgNotAllowed
     } else if provider_denied {
         ClaudeCliLoginFailure::ProviderNotAllowed
+    } else if no_authorization_code {
+        ClaudeCliLoginFailure::NoAuthorizationCode
     } else if oauth_failed {
         ClaudeCliLoginFailure::OAuthFailed
     } else {

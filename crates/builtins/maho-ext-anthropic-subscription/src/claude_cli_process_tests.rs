@@ -74,7 +74,7 @@ async fn next_event(login: &mut ClaudeCliLogin) -> Option<ClaudeCliLoginEvent> {
 
 #[tokio::test]
 async fn captures_both_urls_and_requires_the_exact_success_line() {
-    for mode in ["browser", "inline", "terminal"] {
+    for mode in ["browser", "inline", "terminal", "split"] {
         let fixture = Fixture::new(mode);
         let login = start_claude_cli_login(fixture.options(ClaudeCliLoginMethod::Browser));
         let ClaudeCliLogin {
@@ -117,29 +117,33 @@ async fn delivers_browser_capture_without_waiting_for_stdout_or_exit() {
 
 #[tokio::test]
 async fn copy_code_discards_automatic_url_and_pastes_only_to_stdin() {
-    let fixture = Fixture::new("paste");
-    let mut login = start_claude_cli_login(fixture.options(ClaudeCliLoginMethod::CopyCode));
-    assert!(
-        matches!(next_event(&mut login).await, Some(ClaudeCliLoginEvent::ManualUrl(url)) if url == MANUAL)
-    );
-    assert!(
-        login.codes.submit_code(
+    // `paste` prints the URL on the prompt line; `paste-split` (Claude Code 2.1.337, senpi#7173) on the next one.
+    for mode in ["paste", "paste-split"] {
+        let fixture = Fixture::new(mode);
+        let mut login = start_claude_cli_login(fixture.options(ClaudeCliLoginMethod::CopyCode));
+        assert!(
+            matches!(next_event(&mut login).await, Some(ClaudeCliLoginEvent::ManualUrl(url)) if url == MANUAL),
+            "{mode}"
+        );
+        assert!(login.codes.submit_code(
             "https://platform.claude.com/oauth/code/callback?code=pasted&state=fixture"
-        )
-    );
-    assert_eq!(
-        timeout(TEST_TIMEOUT, &mut login.result).await.unwrap(),
-        ClaudeCliLoginResult::Success
-    );
-    assert!(login.events.recv().await.is_none());
-    assert!(!login.codes.submit_code("too-late"));
-    let record = fixture.record();
-    let dir = fixture.run().config_dir;
-    let dir = dir.to_str().unwrap();
-    assert_eq!(
-        record.lines().skip(1).collect::<Vec<_>>(),
-        ["auth", "login", "--claudeai", dir, dir, "pasted#fixture"]
-    );
+        ));
+        assert_eq!(
+            timeout(TEST_TIMEOUT, &mut login.result).await.unwrap(),
+            ClaudeCliLoginResult::Success,
+            "{mode}"
+        );
+        assert!(login.events.recv().await.is_none(), "{mode}");
+        assert!(!login.codes.submit_code("too-late"), "{mode}");
+        let record = fixture.record();
+        let dir = fixture.run().config_dir;
+        let dir = dir.to_str().unwrap();
+        assert_eq!(
+            record.lines().skip(1).collect::<Vec<_>>(),
+            ["auth", "login", "--claudeai", dir, dir, "pasted#fixture"],
+            "{mode}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -171,6 +175,7 @@ async fn maps_failure_without_treating_exit_zero_or_stdout_as_sufficient() {
         ("wrong-prefix", UnexpectedExit),
         ("org", OrgNotAllowed),
         ("provider", ProviderNotAllowed),
+        ("no-code", NoAuthorizationCode),
         ("oauth", OAuthFailed),
     ] {
         let fixture = Fixture::new(mode);
@@ -271,6 +276,56 @@ fn assert_reaped(fixture: &Fixture) {
         .expect("fake CLI recorded a numeric PID");
     assert!(pid > 0);
     assert_eq!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH));
+}
+
+#[test]
+fn a_manual_url_on_its_own_line_is_taken_after_the_prompt_line() {
+    // Claude Code 2.1.306 keeps both on one line; 2.1.337 prints the prompt, then the URL (senpi#7173).
+    let mut awaiting = false;
+    assert_eq!(
+        manual_url_from_line(
+            "If the browser didn't open, visit: https://claude.ai/oauth/authorize?state=a",
+            &mut awaiting
+        ),
+        Some("https://claude.ai/oauth/authorize?state=a")
+    );
+    assert!(!awaiting);
+    let mut awaiting = false;
+    assert_eq!(
+        manual_url_from_line("If the browser didn't open, visit:", &mut awaiting),
+        None
+    );
+    assert!(awaiting);
+    assert_eq!(
+        manual_url_from_line("https://claude.ai/oauth/authorize?state=b", &mut awaiting),
+        Some("https://claude.ai/oauth/authorize?state=b")
+    );
+    assert!(!awaiting);
+    // Trailing text after the URL is part of neither its value nor the window.
+    let mut awaiting = false;
+    assert_eq!(
+        manual_url_from_line(
+            "If the browser didn't open, visit: https://claude.ai/oauth/authorize?state=d now",
+            &mut awaiting
+        ),
+        Some("https://claude.ai/oauth/authorize?state=d")
+    );
+    assert!(!awaiting);
+    // An unrelated line between the prompt and the URL is not the copy-code URL, and ends the window.
+    let mut awaiting = false;
+    assert_eq!(
+        manual_url_from_line("If the browser didn't open, visit:", &mut awaiting),
+        None
+    );
+    assert_eq!(
+        manual_url_from_line("Opening browser to sign in…", &mut awaiting),
+        None
+    );
+    assert!(!awaiting);
+    assert_eq!(
+        manual_url_from_line("https://claude.ai/oauth/authorize?state=c", &mut awaiting),
+        None
+    );
 }
 
 #[test]
