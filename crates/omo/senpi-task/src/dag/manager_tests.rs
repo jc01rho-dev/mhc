@@ -1661,3 +1661,54 @@ fn given_a_failed_run_held_by_another_live_process_when_amended_then_it_is_refus
         error.message
     );
 }
+
+#[test]
+fn given_a_settled_run_that_owes_a_stop_when_amended_then_it_is_refused_until_the_stop_is_done() {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let mut failed = complete_diamond(&store, &run_id);
+    failed.status = DagRunStatus::Failed;
+    store
+        .write_checkpoint(&run_id, &failed)
+        .expect("failed checkpoint");
+    dag.set_outstanding_stop_source(Arc::new(|_record: &DagRunRecordV1| {
+        Some(crate::dag::types::DagOutstandingStop {
+            live_task_ids: vec!["task-live".to_string()],
+        })
+    }));
+
+    let error = dag
+        .amend(DagAmendParams {
+            run_id: Some(run_id.clone()),
+            key: None,
+            definition: diamond("changed", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+        })
+        .expect_err("a run that owes a stop refuses an amendment");
+    assert_eq!(error.code, DagManagerErrorCode::RunStillActive);
+    assert!(error.message.contains("task-live"), "{}", error.message);
+    let snapshot = dag.snapshot(&run_id, PARENT_SESSION_ID).expect("snapshot");
+    assert_eq!(
+        snapshot.outstanding_stop.map(|owed| owed.live_task_ids),
+        Some(vec!["task-live".to_string()])
+    );
+
+    dag.set_outstanding_stop_source(Arc::new(|_record: &DagRunRecordV1| None));
+    dag.amend(DagAmendParams {
+        run_id: Some(run_id),
+        key: None,
+        definition: diamond("changed", vec![]),
+        parent_session_id: PARENT_SESSION_ID.into(),
+    })
+    .expect("amend works once nothing is owed");
+}

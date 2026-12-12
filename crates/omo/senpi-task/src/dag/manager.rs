@@ -1032,6 +1032,23 @@ fn amend_run(
         .with_run_id(selected));
     }
     if old.status.is_terminal() {
+        // A settled run still owes the stop of a child no node runs: cancelling it again comes first.
+        let source = inner
+            .outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(owed) = source.and_then(|source| source(&old)) {
+            return Err(DagManagerError::new(
+                DagManagerErrorCode::RunStillActive,
+                format!(
+                    "dag run \"{selected}\" is {} but its children {} are still live; cancel the run again to finish stopping them",
+                    old.status.as_str(),
+                    owed.live_task_ids.join(", ")
+                ),
+            )
+            .with_run_id(selected));
+        }
         // A settled run a live process took over to run a revived node is not this call's to change.
         if let Some(pid) = live_foreign_lease_holder(&old) {
             return Err(DagManagerError::new(
