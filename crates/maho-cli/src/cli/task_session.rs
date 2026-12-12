@@ -429,6 +429,18 @@ impl NativeChild {
         }
     }
 
+    /// The session when it is open; never reopens one just to read its lifecycle.
+    fn live_session(&self) -> Option<Arc<maho_core::agent_session::AgentSession>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.disposed {
+            return None;
+        }
+        state.session.clone()
+    }
+
     fn ensure_session(&self) -> Result<Arc<maho_core::agent_session::AgentSession>, HostError> {
         {
             let state = self
@@ -538,6 +550,27 @@ impl ChildSession for NativeChild {
                 ))
                 .map_err(|message| HostError { message }),
         )
+    }
+    fn pending_async_work(&self) -> Option<senpi_task::runners::async_work_hold::PendingAsyncWork> {
+        use senpi_task::runners::async_work_hold::{
+            MEMBER_RESIDENCY_WAKE_SOURCE, PendingAsyncWork, PendingAsyncWorkSource,
+        };
+        let session = self.live_session()?;
+        let sources: Vec<PendingAsyncWorkSource> = session
+            .active_wake_sources()
+            .into_iter()
+            .filter(|source| source != MEMBER_RESIDENCY_WAKE_SOURCE)
+            .map(|source| PendingAsyncWorkSource {
+                source,
+                active_count: 1,
+                labels: Vec::new(),
+            })
+            .collect();
+        let children = session.wake_source_counts().children.max(0.0) as u32;
+        (!sources.is_empty() || children > 0).then_some(PendingAsyncWork { sources, children })
+    }
+    fn is_idle(&self) -> Option<bool> {
+        self.live_session().map(|session| session.is_idle())
     }
     fn session_id(&self) -> String {
         self.session_id.clone()

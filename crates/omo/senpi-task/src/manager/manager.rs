@@ -379,8 +379,6 @@ fn spawn_grant(grant: Grant) {
     });
 }
 
-/// Cheap cloneable handle onto one manager instance.
-#[derive(Clone)]
 /// Per-task listeners told that a settled task reopened itself (`subscribe_self_resumed`).
 #[derive(Default)]
 struct SelfResumedListeners {
@@ -388,6 +386,8 @@ struct SelfResumedListeners {
     by_task: HashMap<String, Vec<(u64, Arc<dyn Fn() + Send + Sync>)>>,
 }
 
+/// Cheap cloneable handle onto one manager instance.
+#[derive(Clone)]
 pub struct TaskManager {
     inner: Arc<Inner>,
 }

@@ -472,3 +472,107 @@ fn given_a_running_child_when_marked_stopping_then_queued_input_is_cleared_witho
     fake.resolve_prompt();
     assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("partial"));
 }
+
+fn pending_monitor() -> crate::runners::async_work_hold::PendingAsyncWork {
+    crate::runners::async_work_hold::PendingAsyncWork {
+        sources: vec![crate::runners::async_work_hold::PendingAsyncWorkSource {
+            source: "monitor".to_string(),
+            active_count: 1,
+            labels: vec!["build".to_string()],
+        }],
+        children: 0,
+    }
+}
+
+fn quick_hold(wake_grace_ms: u64) -> crate::runners::async_work_hold::HoldTiming {
+    crate::runners::async_work_hold::HoldTiming {
+        interval_ms: 5,
+        stale_limit_ms: 60_000,
+        wake_grace_ms,
+        max_unreadable: 3,
+    }
+}
+
+/// A child whose turn ends while its own background work runs is held, not completed with its
+/// progress note (omo#10487).
+fn start_held_child(
+    fake: &std::sync::Arc<FakeSession>,
+    wake_grace_ms: u64,
+) -> std::sync::Arc<InProcessChildHandle> {
+    fake.set_pending_work(Some(pending_monitor()));
+    fake.set_idle(Some(false));
+    fake.set_hold_timing(quick_hold(wake_grace_ms));
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("still watching the build", "stop", None));
+    fake.resolve_prompt();
+    crate::manager::manager_tests::fakes::wait_until("the turn to be held", || handle.holding());
+    handle
+}
+
+#[test]
+fn given_a_turn_ending_while_its_background_work_runs_when_the_work_wakes_the_child_then_the_woken_turn_answers()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 60_000);
+
+    fake.set_pending_work(None);
+    fake.emit(&json!({ "type": "agent_start" }));
+    fake.emit(&assistant_end("the build is green", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+
+    assert_eq!(
+        handle.wait_for_idle(),
+        RunnerOutcome::completed("the build is green")
+    );
+}
+
+#[test]
+fn given_a_turn_ending_while_its_background_work_runs_when_the_work_ends_without_waking_the_child_then_the_task_ends_as_async_work_pending()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 20);
+
+    fake.set_pending_work(None);
+    fake.set_idle(Some(true));
+
+    let outcome = handle.wait_for_idle();
+    let RunnerOutcome::Error { failure, .. } = outcome else {
+        panic!("expected async_work_pending, got {outcome:?}");
+    };
+    assert_eq!(failure.kind, RunnerFailureKind::AsyncWorkPending);
+    assert!(
+        failure.message.contains("nothing woke the child"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains("monitor: 1 [build]"),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
+fn given_a_turn_held_for_its_background_work_when_the_task_is_cancelled_then_the_child_ends_at_once()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 60_000);
+
+    handle.abort_turn().expect("abort");
+
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::Cancelled);
+    assert_eq!(fake.abort_calls(), 1);
+}
+
+#[test]
+fn given_a_turn_ending_with_no_background_work_when_it_completes_then_it_is_not_held() {
+    let fake = FakeSession::new("child-session-1");
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "review this");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("all done", "stop", None));
+    fake.resolve_prompt();
+
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("all done"));
+    assert!(!handle.holding());
+}

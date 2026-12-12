@@ -33,6 +33,10 @@ pub enum RunnerFailureKind {
     /// session closed (`child-unresponsive`).
     #[serde(rename = "child-unresponsive")]
     ChildUnresponsive,
+    /// The child ended its turn while its own async work was still pending and nothing woke it
+    /// into a turn that answers (omo#10487); its last reply was a progress note.
+    #[serde(rename = "async_work_pending")]
+    AsyncWorkPending,
 }
 
 impl RunnerFailureKind {
@@ -46,6 +50,7 @@ impl RunnerFailureKind {
             Self::ToolsUnavailable => "tools_unavailable",
             Self::SessionUnavailable => "session_unavailable",
             Self::ChildUnresponsive => "child-unresponsive",
+            Self::AsyncWorkPending => "async_work_pending",
         }
     }
 }
@@ -188,6 +193,19 @@ pub trait ChildSession: Send + Sync {
     fn clear_queued_input(&self) {}
     fn subscribe(&self, listener: ChildSessionListener) -> Unsubscribe;
     fn get_last_assistant_text(&self) -> Option<String>;
+    /// The child's own async work that outlives a turn (a detached eval cell, a background command,
+    /// a monitor, its own children), read from the session's lifecycle; `None`: nothing is pending, or
+    /// the session reports no lifecycle (omo#10487).
+    fn pending_async_work(&self) -> Option<crate::runners::async_work_hold::PendingAsyncWork> {
+        None
+    }
+    /// Whether the session is idle; `None` when its state cannot be read.
+    fn is_idle(&self) -> Option<bool> {
+        None
+    }
+    fn async_work_hold_timing(&self) -> crate::runners::async_work_hold::HoldTiming {
+        crate::runners::async_work_hold::HoldTiming::default()
+    }
     fn park_idle_memory(&self) {}
     fn dispose(&self);
 }
@@ -223,6 +241,13 @@ impl TurnObservation {
 struct TrackedState {
     aborted: bool,
     disposed: bool,
+    /// A completed turn is held while the child's own async work is pending.
+    holding: bool,
+    /// A turn started while held (the work's completion woke the child), and whether it ended.
+    woken: bool,
+    woken_done: bool,
+    /// Session events seen while held: the child is doing something, so the hold's bound restarts.
+    activity: u64,
     turn: u64,
     outcome: Option<RunnerOutcome>,
     outcomes: std::collections::HashMap<u64, RunnerOutcome>,
@@ -273,6 +298,107 @@ fn turn_outcome(
     }
 }
 
+/// How a hold ended: the work woke the child into a turn (its outcome is the result), the hold ran
+/// out (`async_work_pending`), or the turn was cancelled or the session went away.
+enum Held {
+    Woken(RunnerOutcome),
+    Failed(RunnerOutcome),
+    Gone,
+}
+
+/// Holds a completed turn while the child's own async work is pending (omo#10487): the held outcome
+/// is a progress note, never the result. A turn the work's completion starts replaces it, and every
+/// other way the hold ends is the typed `async_work_pending` failure.
+fn hold_for_async_work(
+    session: &dyn ChildSession,
+    tracked: &Tracked,
+    turn: u64,
+    completion: ChildCompletionPolicy,
+    completed: RunnerOutcome,
+) -> RunnerOutcome {
+    let mut outcome = completed;
+    loop {
+        let Some(work) = session.pending_async_work() else {
+            return outcome;
+        };
+        match hold_once(session, tracked, turn, completion, work) {
+            Held::Gone => return outcome,
+            Held::Failed(failure) => return failure,
+            // The woken turn can itself leave work pending.
+            Held::Woken(woken) => {
+                let completed = matches!(woken, RunnerOutcome::Completed { .. });
+                outcome = woken;
+                if !completed {
+                    return outcome;
+                }
+            }
+        }
+    }
+}
+
+fn hold_once(
+    session: &dyn ChildSession,
+    tracked: &Tracked,
+    turn: u64,
+    completion: ChildCompletionPolicy,
+    work: crate::runners::async_work_hold::PendingAsyncWork,
+) -> Held {
+    use crate::runners::async_work_hold::{AsyncWorkHold, HoldStep, async_work_pending_outcome};
+
+    let timing = session.async_work_hold_timing();
+    let mut hold = AsyncWorkHold::new(timing, work);
+    let baseline = session.get_last_assistant_text();
+    {
+        let mut state = tracked.lock();
+        if state.turn != turn || state.aborted || state.disposed {
+            return Held::Gone;
+        }
+        state.holding = true;
+        state.woken = false;
+        state.woken_done = false;
+        state.activity = 0;
+        state.observation = TurnObservation {
+            baseline,
+            ..TurnObservation::default()
+        };
+    }
+    let release = |tracked: &Tracked| tracked.lock().holding = false;
+    let mut seen_activity = 0;
+    loop {
+        {
+            let state = tracked.lock();
+            let (mut state, _) = tracked
+                .settled
+                .wait_timeout_while(
+                    state,
+                    std::time::Duration::from_millis(timing.interval_ms),
+                    |state| {
+                        !(state.woken_done || state.aborted || state.disposed || state.turn != turn)
+                    },
+                )
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.turn != turn || state.aborted || state.disposed {
+                state.holding = false;
+                return Held::Gone;
+            }
+            if state.woken_done {
+                state.holding = false;
+                let woken = turn_outcome(session, &state.observation, completion);
+                state.observation = TurnObservation::default();
+                return Held::Woken(woken);
+            }
+            if state.activity != seen_activity {
+                seen_activity = state.activity;
+                hold.activity();
+            }
+        }
+        if let HoldStep::Fail(why) = hold.confirm(session.pending_async_work(), session.is_idle()) {
+            release(tracked);
+            return Held::Failed(async_work_pending_outcome(hold.work(), &why));
+        }
+    }
+}
+
 fn settled_session_outcome(session: &dyn ChildSession) -> RunnerOutcome {
     match session.get_last_assistant_text() {
         Some(last) if !last.is_empty() => RunnerOutcome::completed(last),
@@ -305,6 +431,10 @@ impl InProcessChildHandle {
             state: Mutex::new(TrackedState {
                 aborted: false,
                 disposed: false,
+                holding: false,
+                woken: false,
+                woken_done: false,
+                activity: 0,
                 turn: 0,
                 outcome: Some(settled_session_outcome(session.as_ref())),
                 outcomes: std::collections::HashMap::new(),
@@ -314,7 +444,20 @@ impl InProcessChildHandle {
         });
         let observer = Arc::clone(&tracked);
         let unsubscribe = session.subscribe(Arc::new(move |event| {
-            observer.lock().observation.observe(event);
+            let mut state = observer.lock();
+            state.observation.observe(event);
+            if !state.holding {
+                return;
+            }
+            state.activity += 1;
+            match event.get("type").and_then(Value::as_str) {
+                Some("agent_start") => state.woken = true,
+                Some("agent_end") if state.woken => {
+                    state.woken_done = true;
+                    observer.settled.notify_all();
+                }
+                _ => {}
+            }
         }));
         let native_pause = session.hold_session().map(|hold| {
             let child = session.clone();
@@ -512,6 +655,11 @@ impl InProcessChildHandle {
                 state.observation = TurnObservation::default();
                 outcome
             };
+            let outcome = if matches!(outcome, RunnerOutcome::Completed { .. }) {
+                hold_for_async_work(session.as_ref(), &tracked, turn, completion, outcome)
+            } else {
+                outcome
+            };
             session.park_idle_memory();
             let mut state = tracked.lock();
             if state.turn != turn {
@@ -543,6 +691,12 @@ impl InProcessChildHandle {
                 }
             }),
         }
+    }
+
+    /// Whether a completed turn is held for the child's own async work.
+    #[cfg(test)]
+    pub(crate) fn holding(&self) -> bool {
+        self.tracked.lock().holding
     }
 
     fn turn_active(&self) -> bool {
@@ -587,6 +741,8 @@ impl InProcessChildHandle {
 
     pub fn abort_turn(&self) -> Result<(), HostError> {
         self.tracked.lock().aborted = true;
+        // A turn held for its own async work ends at once; no later turn runs.
+        self.tracked.settled.notify_all();
         self.session.abort()
     }
 
@@ -598,6 +754,7 @@ impl InProcessChildHandle {
             }
             state.disposed = true;
         }
+        self.tracked.settled.notify_all();
         let unsubscribe = self
             .unsubscribe_observer
             .lock()
