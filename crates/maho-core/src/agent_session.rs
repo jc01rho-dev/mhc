@@ -6893,7 +6893,7 @@ impl AgentSession {
         // replay, stale and hold checks: `resume_session_guarded` no longer reports, and a peer's resume
         // (interrupted, or unlessStopped without an expected seq) never counts as a person's input.
         let report_human_input =
-            !interrupted && !(unless_stopped && !request["expectedSeq"].is_number());
+            !interrupted && (!unless_stopped || request["expectedSeq"].is_number());
         let seq = self.pause_seq();
         if let Some(effect) = request["effectId"].as_str()
             && let Some(mut answer) = self.with_session_manager(|manager| {

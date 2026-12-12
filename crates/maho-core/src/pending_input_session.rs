@@ -24,8 +24,8 @@ use crate::pending_input_store::{
     PendingInputRead, PendingInputStore, PendingInputStoreOptions, SubmitRequest,
 };
 use crate::pending_input_types::{
-    CancelCause, MutationTarget, OperationOutcome, PendingInput, PendingInputEvent,
-    PendingInputMode, PendingInputOperationResult, PendingInputPhase,
+    CancelCause, MutationTarget, OperationOutcome, PendingInputEvent, PendingInputMode,
+    PendingInputOperationResult, PendingInputPhase,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -506,7 +506,7 @@ impl SessionPendingInputs {
         let Some(opening) = self.opening() else {
             return Ok(());
         };
-        let mut ids = client_message_ids;
+        let ids = client_message_ids;
         if ids.is_empty() {
             return Ok(());
         }
