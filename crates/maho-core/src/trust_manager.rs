@@ -260,7 +260,7 @@ pub fn has_trust_requiring_project_resources_for_agent_dir(
     let agent_dir = agent_dir
         .filter(|dir| !dir.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| crate::config::get_agent_dir());
+        .unwrap_or_else(crate::config::get_agent_dir);
     !list_trust_gated_project_content(cwd, &agent_dir, home_dir).is_empty()
 }
 
