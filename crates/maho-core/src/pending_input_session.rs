@@ -21,8 +21,7 @@ use crate::pending_input_session_port::{
 };
 use crate::pending_input_store::{
     PENDING_INPUT_TRANSITION, PendingInputChange, PendingInputError, PendingInputJournal,
-    PendingInputJournalRecord, PendingInputRead, PendingInputStore, PendingInputStoreOptions,
-    SubmitRequest,
+    PendingInputRead, PendingInputStore, PendingInputStoreOptions, SubmitRequest,
 };
 use crate::pending_input_types::{
     CancelCause, MutationTarget, OperationOutcome, PendingInputEvent, PendingInputMode,
@@ -781,7 +780,7 @@ mod tests {
     use super::*;
     use crate::pending_input_journal::JournalSession;
     use crate::pending_input_session_port::test_support::{id_by_text, queued_user};
-    use crate::pending_input_store::test_support::MemoryJournal;
+    use crate::pending_input_store::{PendingInputJournalRecord, test_support::MemoryJournal};
 
     /// An in-memory session (upstream `SessionManager.inMemory()`).
     #[derive(Default)]
