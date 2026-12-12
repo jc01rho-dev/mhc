@@ -88,6 +88,8 @@ pub struct EffectPatch {
     pub dropped: Option<EffectDeliveries>,
     /// A refused unload's unwritten deliveries (senpi#7004).
     pub pending: Option<EffectDeliveries>,
+    /// The child sessions an unload with `children: "detach"` left running (senpi#7480).
+    pub detached: Option<Vec<String>>,
 }
 
 pub struct EffectLedger {
@@ -363,6 +365,7 @@ impl EffectLedger {
             answer: None,
             dropped: None,
             pending: None,
+            detached: None,
             by,
             accepted_at: at.clone(),
             updated_at: at,
@@ -373,6 +376,29 @@ impl EffectLedger {
         drop(records);
         self.append(record.clone());
         Ok(EffectBegin::Record(record))
+    }
+
+    /// What `begin` answers for an id this ledger already holds, without recording anything: the stored status for
+    /// the same semantic payload, a conflict for another one, `None` for an id it has not seen. A dry run reads it,
+    /// so its effect id stays free for the real call (senpi#6443).
+    pub fn recorded(
+        &self,
+        command: EffectCommandKind,
+        effect_id: &str,
+        payload: &Value,
+    ) -> Result<Option<EffectStatus>, EffectLedgerError> {
+        let fingerprint = effect_fingerprint(command, payload);
+        let records = self.lock();
+        let Some(existing) = records.get(effect_id) else {
+            return Ok(None);
+        };
+        if existing.fingerprint != fingerprint {
+            return Err(EffectIdConflict {
+                effect_id: effect_id.to_owned(),
+            }
+            .into());
+        }
+        Ok(Some(project_effect(existing, None)))
     }
 
     pub fn transition(
@@ -393,6 +419,7 @@ impl EffectLedger {
             answer: patch.answer.or(current.answer.clone()),
             dropped: patch.dropped.or(current.dropped.clone()),
             pending: patch.pending.or(current.pending.clone()),
+            detached: patch.detached.or(current.detached.clone()),
             updated_at: now(),
             ..current
         });
@@ -487,6 +514,36 @@ mod tests {
         assert!(matches!(conflict, Err(EffectLedgerError::Conflict(_))));
         assert_eq!(fake.custom(RPC_EFFECT_ENTRY).len(), 1);
         forget("el-begin");
+    }
+
+    #[tokio::test]
+    async fn recorded_answers_what_begin_would_without_recording_anything() {
+        let (fake, session) = session("el-recorded");
+        let ledger = EffectLedger::for_session(&session).await;
+        let payload = json!({"provider":"anthropic","modelId":"claude"});
+        assert!(matches!(
+            ledger.recorded(EffectCommandKind::SetModel, "e1", &payload),
+            Ok(None)
+        ));
+        assert!(fake.custom(RPC_EFFECT_ENTRY).is_empty());
+        ledger
+            .begin(EffectCommandKind::SetModel, "e1", &payload, actor())
+            .await
+            .unwrap();
+        let status = ledger
+            .recorded(EffectCommandKind::SetModel, "e1", &payload)
+            .unwrap()
+            .expect("recorded status");
+        assert_eq!(status.effect_id, "e1");
+        assert_eq!(status.state, EffectState::Accepted);
+        let conflict = ledger.recorded(
+            EffectCommandKind::SetModel,
+            "e1",
+            &json!({"provider":"openai","modelId":"gpt"}),
+        );
+        assert!(matches!(conflict, Err(EffectLedgerError::Conflict(_))));
+        assert_eq!(fake.custom(RPC_EFFECT_ENTRY).len(), 1);
+        forget("el-recorded");
     }
 
     #[tokio::test]

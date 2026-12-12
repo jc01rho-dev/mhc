@@ -555,6 +555,13 @@ pub enum RpcCommandBody {
         width: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         capabilities: Option<Vec<String>>,
+        /// Who this client is, the same on every connection it opens (senpi#6443): an opaque string of 1 to 256
+        /// characters, compared byte for byte and never shown to a model. Holds of connections that share it are
+        /// this caller's own, for the `attached` refusal of `release_session` and `unload_session` (a dry run
+        /// included). A cooperative claim, not an authenticated identity. Capability `client_identity`. The wire name
+        /// stays `client_id`.
+        #[serde(rename = "client_id", skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
     },
     GetProtocolInfo,
     OpenSession {
@@ -1503,6 +1510,28 @@ mod tests {
             ));
             assert_eq!(serde_json::to_value(command).unwrap(), value);
         }
+    }
+    #[test]
+    fn set_client_info_keeps_the_snake_case_client_id_on_the_wire() {
+        let value = json!({"type":"set_client_info","width":80.0,"client_id":"app-1"});
+        let command: RpcCommand = serde_json::from_value(value.clone()).unwrap();
+        assert!(matches!(
+            &command.body,
+            RpcCommandBody::SetClientInfo {
+                client_id: Some(client),
+                ..
+            } if client == "app-1"
+        ));
+        assert_eq!(serde_json::to_value(command).unwrap(), value);
+        let unnamed: RpcCommand =
+            serde_json::from_value(json!({"type":"set_client_info","width":80.0})).unwrap();
+        assert!(matches!(
+            unnamed.body,
+            RpcCommandBody::SetClientInfo {
+                client_id: None,
+                ..
+            }
+        ));
     }
     #[test]
     fn open_session_carries_unattended_flag() {
