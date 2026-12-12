@@ -250,7 +250,7 @@ impl DagRecovery {
                 },
             ));
         }
-        let claim = claim_paused_run(&self.context, run_id, parent_session_id);
+        let claim = claim_paused_run(&self.context, run_id, parent_session_id, Some(pause_seq));
         match claim {
             ClaimedRun::Skipped(reason, holder_pid) => Ok(InstallResumedRunResult::Skipped(
                 DagRecoveryOutcome::Skipped {
@@ -433,7 +433,7 @@ fn visit_paused_runs(
         match if foreign {
             claim_orphaned_run(context, &observed, parent_session_id)
         } else {
-            claim_paused_run(context, &run_id, parent_session_id)
+            claim_paused_run(context, &run_id, parent_session_id, None)
         } {
             ClaimedRun::Skipped(DagRecoverySkipReason::LiveLease, holder_pid) if !foreign => {
                 outcomes.push(DagRecoveryOutcome::Skipped {
@@ -455,10 +455,14 @@ enum ClaimedRun {
     Skipped(DagRecoverySkipReason, Option<i64>),
 }
 
+/// `resume_pause_seq` is the Stop an explicit Resume was issued for. Automatic recovery passes
+/// `None` and never claims a run the user stopped, even when the Stop landed after the caller's
+/// scan; the check reads the checkpoint under the run lock, so it sees every Stop that committed.
 fn claim_paused_run(
     context: &RecoveryContext,
     run_id: &DagRunId,
     parent_session_id: &str,
+    resume_pause_seq: Option<u64>,
 ) -> ClaimedRun {
     context
         .store
@@ -468,6 +472,16 @@ fn claim_paused_run(
             };
             if fresh.record.status != DagRunStatus::Paused {
                 return ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None);
+            }
+            let pause = fresh.record.pause.as_ref();
+            match resume_pause_seq {
+                Some(seq) if pause.map(|pause| pause.pause_seq) != Some(seq) => {
+                    return ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None);
+                }
+                None if pause.is_some_and(|pause| pause.reason == "user_stop") => {
+                    return ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None);
+                }
+                _ => {}
             }
             if fresh.record.parent_session_id != parent_session_id {
                 return ClaimedRun::Skipped(DagRecoverySkipReason::ForeignSession, None);
@@ -515,6 +529,14 @@ fn claim_orphaned_run(
                 return ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None);
             };
             if fresh.record.status != DagRunStatus::Paused {
+                return ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None);
+            }
+            if fresh
+                .record
+                .pause
+                .as_ref()
+                .is_some_and(|pause| pause.reason == "user_stop")
+            {
                 return ClaimedRun::Skipped(DagRecoverySkipReason::NotPaused, None);
             }
             if fresh.record.parent_session_id != observed.record.parent_session_id {

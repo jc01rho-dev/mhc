@@ -179,3 +179,160 @@ fn retry_record() -> DagRunRecordV1 {
         pause: None,
     }
 }
+
+#[test]
+fn given_a_failed_run_whose_node_was_revived_by_a_message_when_retry_is_requested_then_it_is_refused_while_the_node_runs()
+ {
+    use crate::manager::manager_tests::fakes::{HarnessOptions, make_manager};
+
+    let harness = make_manager(HarnessOptions::default());
+    let store = Arc::new(
+        crate::dag::store::create_dag_file_store(
+            &crate::dag::store::DagStoreConfig::new(harness.project.dir.path()),
+            crate::dag::store::DagStoreOptions::default(),
+        )
+        .expect("store"),
+    );
+    let mut record = retry_record();
+    record.created_at = "2026-08-14T00:00:00.000Z".into();
+    record.updated_at = record.created_at.clone();
+    record.nodes[0].state = DagNodeState::Running;
+    store
+        .write_checkpoint(&record.run_id, &record)
+        .expect("checkpoint");
+    let options = DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::new(harness.manager.clone()),
+        initial_record: record.clone(),
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: Some(Arc::new(|| 0)),
+        resume_credential: None,
+    };
+
+    let error = match retry_dag_nodes(options, record.run_id.clone(), None, None) {
+        Ok(_) => panic!("a run with a running node must refuse a retry"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error.code, DagNodeControlErrorCode::RunStillActive);
+    assert!(
+        error.message.contains("still runs broken"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.node_ids, vec!["broken"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_failed_run_held_by_another_live_process_when_retry_is_requested_then_it_is_refused() {
+    use crate::manager::manager_tests::fakes::{HarnessOptions, make_manager};
+
+    let harness = make_manager(HarnessOptions::default());
+    let store = Arc::new(
+        crate::dag::store::create_dag_file_store(
+            &crate::dag::store::DagStoreConfig::new(harness.project.dir.path()),
+            crate::dag::store::DagStoreOptions::default(),
+        )
+        .expect("store"),
+    );
+    let other = i64::from(std::os::unix::process::parent_id());
+    let mut record = retry_record();
+    record.created_at = "2026-08-14T00:00:00.000Z".into();
+    record.updated_at = record.created_at.clone();
+    record.nodes[0].state = DagNodeState::Failed;
+    record.lease_holder_pid = Some(other);
+    store
+        .write_checkpoint(&record.run_id, &record)
+        .expect("checkpoint");
+    let options = DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::new(harness.manager.clone()),
+        initial_record: record.clone(),
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: Some(Arc::new(|| 0)),
+        resume_credential: None,
+    };
+
+    let error = match retry_dag_nodes(options, record.run_id.clone(), None, None) {
+        Ok(_) => panic!("a run another live process holds must refuse a retry"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error.code, DagNodeControlErrorCode::RunStillActive);
+    assert!(
+        error
+            .message
+            .contains(&format!("held by live process {other}")),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn given_a_failed_run_that_still_owns_a_live_child_when_retry_is_requested_then_it_is_refused_until_the_stop_finishes()
+ {
+    use crate::manager::manager_tests::fakes::{HarnessOptions, base_spec, make_manager};
+
+    let harness = make_manager(HarnessOptions::default());
+    let store = Arc::new(
+        crate::dag::store::create_dag_file_store(
+            &crate::dag::store::DagStoreConfig::new(harness.project.dir.path()),
+            crate::dag::store::DagStoreOptions::default(),
+        )
+        .expect("store"),
+    );
+    let owner = crate::dag::owner::DagTaskOwner {
+        kind: crate::dag::owner::DagOwnerKind::Dag,
+        run_id: "run".into(),
+        node_id: "broken".into(),
+        fingerprint: "fingerprint".into(),
+    };
+    let crate::dag::owner::OwnedStartResult::Started { task, .. } =
+        harness.manager.start_owned(&base_spec(), &owner)
+    else {
+        panic!("the owned child did not start");
+    };
+    let mut record = retry_record();
+    record.created_at = "2026-08-14T00:00:00.000Z".into();
+    record.updated_at = record.created_at.clone();
+    record.nodes[0].state = DagNodeState::Failed;
+    store
+        .write_checkpoint(&record.run_id, &record)
+        .expect("checkpoint");
+    let options = DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::new(harness.manager.clone()),
+        initial_record: record.clone(),
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: Some(Arc::new(|| 0)),
+        resume_credential: None,
+    };
+
+    let error = match retry_dag_nodes(options, record.run_id.clone(), None, None) {
+        Ok(_) => panic!("a settled run that owes a stop must refuse a retry"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error.code, DagNodeControlErrorCode::RunStillActive);
+    assert!(
+        error.message.contains("are still live") && error.message.contains(&task.task_id),
+        "{}",
+        error.message
+    );
+}
