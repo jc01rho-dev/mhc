@@ -489,16 +489,14 @@ fn spawn_and_capture(
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         let fd = activity.as_ref().map(|hold| hold.0.as_raw_fd());
-        cmd.pre_exec(move || {
-            // SAFETY: umask takes no pointer arguments; every call here is async-signal-safe.
-            #[allow(unsafe_code)]
-            unsafe {
+        // SAFETY: only async-signal-safe calls (umask, dup2, fcntl) run between fork and exec;
+        // umask takes no pointer, and fd is a live descriptor held by `activity` until the child
+        // is spawned.
+        #[allow(unsafe_code)]
+        unsafe {
+            cmd.pre_exec(move || {
                 libc::umask(OWNER_ONLY_UMASK);
-            }
-            if let Some(fd) = fd {
-                // SAFETY: fd is a live descriptor held by `activity` until the child is spawned.
-                #[allow(unsafe_code)]
-                unsafe {
+                if let Some(fd) = fd {
                     if fd != 3 && libc::dup2(fd, 3) < 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -506,9 +504,9 @@ fn spawn_and_capture(
                         return Err(std::io::Error::last_os_error());
                     }
                 }
-            }
-            Ok(())
-        });
+                Ok(())
+            });
+        }
     }
     #[cfg(windows)]
     {

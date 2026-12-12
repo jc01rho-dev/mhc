@@ -298,6 +298,7 @@ fn terminate_child(child: &mut std::process::Child) -> std::io::Result<()> {
 /// child alone when it has no group of its own (an injected executable in a test).
 #[cfg(unix)]
 #[allow(unsafe_code)]
+#[allow(unsafe_code)]
 fn signal_tree(pid: u32, signal: i32) {
     let pid = pid as libc::pid_t;
     // SAFETY: kill takes only a pid and a signal number; a stale pid answers ESRCH.
