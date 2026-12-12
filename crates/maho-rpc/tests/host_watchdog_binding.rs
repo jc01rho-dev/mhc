@@ -33,6 +33,7 @@ fn idle_host_core(agent_dir: &std::path::Path) -> Arc<HostCore> {
             create_runtime,
             capabilities: Vec::new(),
             close_grace_ms: 10_000,
+            on_telemetry_containment_lost: None,
         },
         writer,
     ))
@@ -141,8 +142,13 @@ async fn a_shared_host_answers_the_protocol_then_exits_on_its_empty_window() {
     // Subscribe to the host's answer, then to its exit.
     let protocol = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if let Some(protocol) =
-                maho_rpc::host_probe::probe_protocol_info(&socket_text, 2_000).await
+            // The host publishes its key record under its agent dir, so a client proves it from the same root
+            // (a host that challenges without a record it can be proven by is refused, senpi#7568).
+            if let Some(protocol) = maho_rpc::host_probe::with_rpc_key_root(
+                temp.path().to_path_buf(),
+                maho_rpc::host_probe::probe_protocol_info(&socket_text, 2_000),
+            )
+            .await
             {
                 return protocol;
             }
@@ -164,6 +170,8 @@ async fn a_shared_host_answers_the_protocol_then_exits_on_its_empty_window() {
 #[test]
 fn a_launch_profile_carries_the_session_cwd() {
     let profile = AgentSessionLaunchProfile {
+        telemetry_consent: None,
+        telemetry_callers: None,
         prompt_size_inventory: None,
         cwd: "/tmp/host-session".to_owned(),
         permission_preset: None,

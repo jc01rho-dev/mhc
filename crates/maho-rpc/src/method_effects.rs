@@ -1,10 +1,10 @@
-//! What each inbound record does to the host's work (senpi `method-effects.ts`, senpi#4324). Three host decisions
-//! read this one table instead of keeping lists of their own:
+//! What each inbound record does to the host's work (senpi `method-effects.ts`, senpi#4324). The host decisions
+//! that read an effect use this one table instead of keeping lists of their own:
 //! - `Read` answers without starting or changing work: it never refreshes a session's activity
 //!   (`session_command_activity`), and a client that marks it `observe: true` does not occupy the host
 //!   (`host_observe_request`).
-//! - `NewWork` starts, extends or queues model work: a host handing over at an idle point holds it back
-//!   (`host_idle_handover`).
+//! - `NewWork` starts, extends or queues model work. No host decision holds it back since senpi#8345 (a handover
+//!   refuses nothing); the table keeps upstream's classification.
 //! - `Other` is everything else.
 //!
 //! A type the table does not own has no effect: it refreshes activity and is never an observing read.

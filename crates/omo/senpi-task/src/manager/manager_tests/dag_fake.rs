@@ -206,10 +206,11 @@ impl TestTaskPort for FakeTaskManager {
                 .records
                 .values()
                 .find(|record| {
-                    record
-                        .owner
-                        .as_ref()
-                        .is_some_and(|existing| existing.node_id == *node_id)
+                    !record.status.is_terminal()
+                        && record
+                            .owner
+                            .as_ref()
+                            .is_some_and(|existing| existing.node_id == *node_id)
                 })
                 .cloned()
         {

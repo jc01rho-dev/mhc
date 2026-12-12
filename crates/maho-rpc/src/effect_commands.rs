@@ -113,6 +113,25 @@ pub async fn begin_effect(
     }
 }
 
+/// What a command carrying this effect id would be answered from the ledger, with nothing recorded (a dry run):
+/// `Ok(Some(status))` to replay, `Ok(None)` for a fresh id, `Err(response)` for the `effect_id_conflict` of another
+/// payload (senpi `recordedEffect`).
+pub async fn recorded_effect(
+    session: &Arc<dyn EffectSession>,
+    kind: EffectCommandKind,
+    command: &Value,
+    effect_id: &str,
+) -> Result<Result<Option<EffectStatus>, Value>, EffectLedgerError> {
+    let ledger = EffectLedger::for_session(session).await;
+    match ledger.recorded(kind, effect_id, command) {
+        Ok(status) => Ok(Ok(status)),
+        Err(EffectLedgerError::Conflict(conflict)) => {
+            Ok(Err(conflict_response(command, &conflict)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn conflict_response(command: &Value, conflict: &EffectIdConflict) -> Value {
     refuse(
         &command["id"],

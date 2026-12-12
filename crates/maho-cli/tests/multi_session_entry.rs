@@ -23,6 +23,8 @@ fn launch_profile(cwd: &str) -> AgentSessionLaunchProfile {
         creation_model: None,
         initial_thinking_level: None,
         auto_title: None,
+        telemetry_consent: None,
+        telemetry_callers: None,
         prompt_size_inventory: None,
     }
 }

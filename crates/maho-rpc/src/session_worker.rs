@@ -589,6 +589,14 @@ impl WorkerState {
                     error: None,
                 }))
             }
+            H::TelemetryCallers { request, verdict } => {
+                let session = self.current().ok_or("session_closing")?;
+                session.runtime.session().set_telemetry_callers(verdict);
+                Ok(Some(W::Result {
+                    request,
+                    error: None,
+                }))
+            }
             // senpi `entry.runtime.setPermissionPreset(preset)` sets the `permission-preset` extension flag and syncs
             // the Full-access trust; maho-core exposes no runtime seam for either, so the worker refuses instead of
             // pretending the preset moved.
@@ -754,6 +762,10 @@ pub async fn run_session_worker(configure: ConfigureSessionWorker) -> Result<(),
                     ..
                 }
                 | crate::session_worker_protocol::HostToSessionWorker::BrowserEngine {
+                    request,
+                    ..
+                }
+                | crate::session_worker_protocol::HostToSessionWorker::TelemetryCallers {
                     request,
                     ..
                 }
