@@ -5145,6 +5145,47 @@ fn reserving_queued_input_order_is_monotonic() {
     assert_eq!(session.reserve_queued_input_order(), 2);
 }
 
+/// An ahead order sorts below the smallest outstanding reservation, not just below the queue: the counter
+/// alone cannot tell it from the newest reservation it would otherwise collide with.
+#[test]
+fn an_ahead_order_sorts_below_the_smallest_outstanding_reservation() {
+    let session = test_session();
+    session.record_queued_input("queued", StreamingBehavior::FollowUp, Some(9), None, None);
+    assert_eq!(session.reserve_queued_input_order(), 10);
+    assert_eq!(session.reserve_queued_input_order(), 11);
+    let ahead = session.order_ahead_of_queued();
+    assert_eq!(ahead, 8, "below the queued floor, never a reserved order");
+    // Claiming a reservation moves it into the queue, where the floor still reads it.
+    session.record_queued_input("claimed", StreamingBehavior::FollowUp, Some(10), None, None);
+    assert_eq!(session.order_ahead_of_queued(), 7);
+}
+
+/// At the 0 floor the gap shift moves outstanding reservations with the queue and the counter, so a
+/// reservation issued before the shift keeps sorting after the ahead order it must follow.
+#[test]
+fn a_gap_shift_moves_outstanding_reservations_with_the_queue() {
+    let session = test_session();
+    session.record_queued_input("floor", StreamingBehavior::Steer, Some(0), None, None);
+    let reserved = session.reserve_queued_input_order();
+    assert_eq!(reserved, 1);
+    let ahead = session.order_ahead_of_queued();
+    assert_eq!(ahead, QUEUED_ORDER_GAP - 1);
+    let shifted: Vec<u64> = session
+        .get_queued_input_order()
+        .iter()
+        .map(|input| input.enqueue_order)
+        .collect();
+    assert_eq!(shifted, vec![QUEUED_ORDER_GAP]);
+    assert!(
+        ahead < reserved + QUEUED_ORDER_GAP,
+        "the ahead order still sorts before the shifted reservation"
+    );
+    assert_eq!(
+        session.reserve_queued_input_order(),
+        reserved + QUEUED_ORDER_GAP + 1
+    );
+}
+
 /// The carrier an external admission queues for `delivery_id`, built the way `delivery_message` shapes it.
 fn queued_delivery_carrier(delivery_id: &str) -> maho_agent::harness::messages::CustomMessage {
     let message = crate::external_admission::delivery_message(

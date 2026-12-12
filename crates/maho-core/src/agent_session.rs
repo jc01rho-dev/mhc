@@ -781,6 +781,10 @@ struct AgentSessionState {
     queued_input_order: Vec<QueuedInput>,
     queued_input_ages: crate::queued_input_age::QueuedInputAges,
     next_queued_input_order: u64,
+    /// Orders handed out by `reserve_queued_input_order` that no queued record has claimed yet, still held
+    /// by their caller (for example the compaction queue). An ahead order must sort below the smallest of
+    /// these as well as below the queued records, and a gap shift moves them with the queue.
+    reserved_queued_input_orders: BTreeSet<u64>,
     /// While a peer's guarded resume delivers held input (senpi#7104): asked again where that turn is finally
     /// admitted, so a Stop or pause that landed during the release refuses it and the input stays held.
     held_input_resume_guard: Option<ResumeGuard>,
@@ -4831,6 +4835,7 @@ impl AgentSession {
             queued_input_order: Vec::new(),
             queued_input_ages: Default::default(),
             next_queued_input_order: 0,
+            reserved_queued_input_orders: BTreeSet::new(),
             held_input_resume_guard: None,
             next_queued_id: 0,
             queued_messages: Vec::new(),
@@ -22300,28 +22305,31 @@ impl AgentSession {
         maho_tool_child::allocator::reclaim_unused_heap();
     }
 
-    /// An order that sorts before every input still queued, for input that goes ahead of it. Orders are
-    /// unsigned, so once the lowest one is 0 there is nothing below it: the queued orders and the shared
-    /// counter are first moved up by a gap, which keeps every reserved and queued order in the same relative
-    /// order, so every input that goes ahead still gets its own sortable order. A reserved order is only the
-    /// counter's value, so moving the counter moves the reservation with it; no separate list needs shifting.
+    /// An order that sorts before every input still queued and every order `reserve_queued_input_order`
+    /// has handed out, for input that goes ahead of them. Orders are unsigned, so once the floor is 0 there
+    /// is nothing below it: the queued orders, the outstanding reservations and the shared counter are first
+    /// moved up by a gap, which keeps their relative order, so every input that goes ahead still gets its
+    /// own sortable order. The floor is the smallest outstanding reservation, not the counter: the counter
+    /// only ever moves forward to the newest reservation, so it cannot tell an ahead order from a live one.
     fn order_ahead_of_queued(&self) -> u64 {
         let mut state = self.state();
-        // One space governs queued and reserved orders alike: the floor for an ahead order is the smaller of
-        // the lowest queued order and the next reserved order. A reserved order can sit below every queued
-        // order, so looking only at the queue could hand out the reservation's own value.
         let floor = state
             .queued_input_order
             .iter()
             .map(|input| input.enqueue_order)
-            .min()
-            .map(|lowest| lowest.min(state.next_queued_input_order));
+            .chain(state.reserved_queued_input_orders.iter().copied())
+            .min();
         match floor {
             Some(0) => {
                 state
                     .queued_input_order
                     .iter_mut()
                     .for_each(|input| input.enqueue_order += QUEUED_ORDER_GAP);
+                state.reserved_queued_input_orders =
+                    std::mem::take(&mut state.reserved_queued_input_orders)
+                        .into_iter()
+                        .map(|order| order + QUEUED_ORDER_GAP)
+                        .collect();
                 state.next_queued_input_order += QUEUED_ORDER_GAP;
                 QUEUED_ORDER_GAP - 1
             }
@@ -22333,11 +22341,15 @@ impl AgentSession {
         }
     }
 
-    /// Reserve a global order for input temporarily owned outside the native queues.
+    /// Reserve a global order for input temporarily owned outside the native queues. The reservation stays
+    /// tracked until a queued record claims that exact order, so `order_ahead_of_queued` can sort below it
+    /// and a gap shift can move it with the queue.
     pub fn reserve_queued_input_order(&self) -> u64 {
         let mut state = self.state();
         state.next_queued_input_order += 1;
-        state.next_queued_input_order
+        let order = state.next_queued_input_order;
+        state.reserved_queued_input_orders.insert(order);
+        order
     }
 
     fn queued_delivery_tickets(&self) -> Vec<String> {
@@ -22366,6 +22378,9 @@ impl AgentSession {
             state.next_queued_input_order
         });
         state.next_queued_input_order = state.next_queued_input_order.max(order);
+        // A queued record claiming a reserved order settles that reservation: the queued record itself now
+        // carries the order, so the ahead floor reads it from the queue.
+        state.reserved_queued_input_orders.remove(&order);
         let queued_id = admitted_queued_id.unwrap_or_else(|| mint_queued_id(&mut state));
         state
             .queued_input_ages

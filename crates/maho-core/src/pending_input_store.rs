@@ -195,8 +195,12 @@ struct StoreState {
     recovery_effects: Option<Vec<(PendingInputDecision, String)>>,
     /// Native-custody finishes armed under the gate for an uncertain append, before the store became
     /// unavailable: recovery runs them in registration order instead of letting a later command recover
-    /// while the finish is still being staged outside the gate (senpi#4045).
-    recovery_finishes: Vec<RecoveredHook>,
+    /// while the finish is still being staged outside the gate (senpi#4045). Each entry keeps the
+    /// transaction that armed it: a transaction leaves only its own finishes behind, so a settled append
+    /// (success, an ordinary journal error, or a replayed submit that enqueues nothing) cannot leak a
+    /// stale finish into a later recovery.
+    recovery_finishes: Vec<(u64, RecoveredHook)>,
+    next_recovery_transaction: u64,
 }
 
 /// The one owner of every pending input in a session: reduce, commit, then publish and dispatch (senpi#3549).
@@ -212,14 +216,19 @@ pub struct PendingInputStore {
 #[derive(Clone)]
 pub struct PendingInputTransaction {
     store: Arc<PendingInputStore>,
+    recovery_transaction: u64,
 }
 
 impl PendingInputTransaction {
     /// Arms one native-custody finish under the gate, for the uncertain append this transaction is about to
-    /// make: if that append lands but reports uncertain, recovery runs the finish once the journal is
-    /// replayed and synced, before any other command can rebuild the store.
+    /// make: if that append lands but reports uncertain, this transaction's finishes stay armed and recovery
+    /// runs them once the journal is replayed and synced, before any other command can rebuild the store.
+    /// The transaction drops the finishes it armed as soon as its outcome is settled.
     pub fn arm_recovery_finish(&self, finish: RecoveredHook) {
-        self.store.state().recovery_finishes.push(finish);
+        self.store
+            .state()
+            .recovery_finishes
+            .push((self.recovery_transaction, finish));
     }
 
     pub async fn submit(&self, request: SubmitRequest) -> OperationResult {
@@ -358,10 +367,28 @@ impl PendingInputStore {
         Fut: Future<Output = T>,
     {
         let _gate = self.enter().await?;
-        Ok(work(PendingInputTransaction {
+        let recovery_transaction = {
+            let mut state = self.state();
+            state.next_recovery_transaction += 1;
+            state.next_recovery_transaction
+        };
+        let outcome = work(PendingInputTransaction {
             store: self.clone(),
+            recovery_transaction,
         })
-        .await)
+        .await;
+        // Settle this transaction's armed finishes with its outcome: only an uncertain append leaves them
+        // armed for the recovery the next command runs under this same gate. A settled append (success, an
+        // ordinary journal error, or a replayed submit whose native enqueue never happened) drops its own
+        // finishes here instead of leaking them into a later recovery.
+        let keep_armed = matches!(outcome, Err(PendingInputError::AppendUncertain { .. }))
+            && self.state().unavailable.is_some();
+        if !keep_armed {
+            self.state()
+                .recovery_finishes
+                .retain(|(transaction, _)| *transaction != recovery_transaction);
+        }
+        Ok(outcome)
     }
 
     /// The full record of one input, for the session that owns this store.
@@ -492,7 +519,10 @@ impl PendingInputStore {
             if recover {
                 state.unavailable = None;
                 state.unsent_consumption.clear();
-                let finishes = std::mem::take(&mut state.recovery_finishes);
+                let finishes: Vec<RecoveredHook> = std::mem::take(&mut state.recovery_finishes)
+                    .into_iter()
+                    .map(|(_, finish)| finish)
+                    .collect();
                 (state.recovery_effects.take(), finishes)
             } else {
                 (None, Vec::new())
@@ -677,6 +707,8 @@ impl PendingInputStore {
             if matches!(error, PendingInputError::AppendUncertain { .. }) {
                 let mut state = self.state();
                 state.unavailable = Some(error.clone());
+                // This append's armed finishes belong to the recovery the next command runs under the gate:
+                // the transaction that armed them keeps them only because this branch set unavailable.
                 // The finish armed for this append stays in the state until the recovery below has run it under
                 // this same gate: a command that enters first cannot rebuild past it.
                 state.unsent_consumption = unsent.clone();

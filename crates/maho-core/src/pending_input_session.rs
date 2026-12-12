@@ -280,9 +280,9 @@ impl SessionPendingInputs {
                         attachments: input.images.iter().map(attachment_fingerprint).collect(),
                         requested_mode: input.mode,
                     };
-                    // Arm the native finish under the gate, before the submit append: if that append lands but
-                    // reports uncertain, the store is unavailable with the finish already armed, so the next
-                    // command's recovery runs it under this same gate instead of rebuilding past an empty slot.
+                    // Arm the native finish under the gate, before the submit append: only an uncertain
+                    // append keeps it armed (the transaction drops settled finishes), so a replayed submit
+                    // or an ordinary journal error never leaves a stale finish for a later recovery.
                     {
                         let inputs = self_for_recovery.clone();
                         let finish_id = input.client_message_id.clone();
@@ -378,8 +378,9 @@ impl SessionPendingInputs {
                 let recovery_effect = effect_id.clone();
                 let recovery_native_slot = native_slot.clone();
                 move |tx| async move {
-                    // Arm the native check under the gate before the journal append: an uncertain append leaves
-                    // the store unavailable with the finish already armed, so recovery runs it in this gate.
+                    // Arm the native check under the gate before the journal append: only an uncertain
+                    // append keeps it armed, so a settled change (whose native slot was already taken)
+                    // cannot leave a stale finish that later reports a false divergence.
                     {
                         let inputs = recovery_inputs.clone();
                         let client_message_id = recovery_id.clone();
@@ -860,6 +861,7 @@ mod tests {
     struct UncertainOnceJournal {
         inner: Arc<MemoryJournal>,
         fired: AtomicU64,
+        fail_from: u64,
     }
 
     #[async_trait::async_trait]
@@ -868,7 +870,8 @@ mod tests {
             &self,
             record: &PendingInputJournalRecord,
         ) -> Result<(), PendingInputError> {
-            if self.fired.swap(1, Ordering::SeqCst) == 0 {
+            let seen = self.fired.fetch_add(1, Ordering::SeqCst) + 1;
+            if seen == self.fail_from {
                 self.inner.append(record).await?;
                 return Err(PendingInputError::AppendUncertain {
                     cursor: record.cursor,
@@ -890,6 +893,7 @@ mod tests {
         let journal = Arc::new(UncertainOnceJournal {
             inner: Arc::new(MemoryJournal::default()),
             fired: AtomicU64::new(0),
+            fail_from: 1,
         });
         let inputs = inputs_over(Arc::default(), Some(journal.clone()));
         let enqueued = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -928,6 +932,141 @@ mod tests {
             vec!["q_1".to_owned()]
         );
         assert!(inputs.has_admitted("c-1"));
+    }
+
+    /// A settled admit drops the finish it armed: replaying the same client id enqueues nothing, and a later
+    /// uncertain append on another input must not resurrect that stale finish into a duplicate enqueue.
+    #[tokio::test]
+    async fn a_settled_replayed_admit_drops_its_armed_finish_before_a_later_uncertain_append() {
+        // Appends: 1 = first admit lands, 2 = the uncertain third admit lands but reports uncertain,
+        // 3 = the recovery checkpoint. The replay between them appends nothing.
+        let journal = Arc::new(UncertainOnceJournal {
+            inner: Arc::new(MemoryJournal::default()),
+            fired: AtomicU64::new(0),
+            fail_from: 2,
+        });
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        let enqueued = Arc::new(Mutex::new(Vec::<String>::new()));
+        let first_tracked = enqueued.clone();
+        assert!(
+            inputs
+                .admit(identified("c-1", "draft"), move |queued_id: &str| {
+                    if let Ok(mut queue) = first_tracked.lock() {
+                        queue.push(queued_id.to_owned());
+                    }
+                })
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            enqueued
+                .lock()
+                .map(|queue| queue.clone())
+                .unwrap_or_default(),
+            vec!["q_1".to_owned()]
+        );
+        // Replay: same id, same payload. It answers from the record and must take no native copy.
+        let replay_tracked = enqueued.clone();
+        let replay = inputs
+            .admit(identified("c-1", "draft"), move |queued_id: &str| {
+                if let Ok(mut queue) = replay_tracked.lock() {
+                    queue.push(queued_id.to_owned());
+                }
+            })
+            .await;
+        assert_eq!(
+            replay.expect("replay answers").map(|result| result.outcome),
+            Some(OperationOutcome::Replayed)
+        );
+        assert_eq!(
+            enqueued
+                .lock()
+                .map(|queue| queue.clone())
+                .unwrap_or_default(),
+            vec!["q_1".to_owned()],
+            "the replay took no native copy"
+        );
+        // A later uncertain append (another input) triggers a recovery: only its own finish may run.
+        let second_tracked = enqueued.clone();
+        let uncertain = inputs
+            .admit(identified("c-2", "second"), move |queued_id: &str| {
+                if let Ok(mut queue) = second_tracked.lock() {
+                    queue.push(queued_id.to_owned());
+                }
+            })
+            .await;
+        assert_eq!(
+            uncertain.err().map(|error| error.code()),
+            Some("pending_input_append_uncertain")
+        );
+        let recovery_tracked = enqueued.clone();
+        assert!(
+            inputs
+                .admit(identified("c-3", "third"), move |queued_id: &str| {
+                    if let Ok(mut queue) = recovery_tracked.lock() {
+                        queue.push(queued_id.to_owned());
+                    }
+                })
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            enqueued
+                .lock()
+                .map(|queue| queue.clone())
+                .unwrap_or_default(),
+            vec!["q_1".to_owned(), "q_2".to_owned(), "q_3".to_owned()],
+            "recovery enqueued only the uncertain input, never the replayed one again"
+        );
+    }
+
+    /// A settled change drops the finish it armed: its native slot was already taken, so a later recovery
+    /// must not run the stale finish and report a false divergence for the already-applied edit.
+    #[tokio::test]
+    async fn a_settled_change_drops_its_armed_finish_before_a_later_recovery() {
+        // Appends: 1 = admit, 2 = settled edit, 3 = uncertain admit of another input, 4 = recovery checkpoint.
+        let journal = Arc::new(UncertainOnceJournal {
+            inner: Arc::new(MemoryJournal::default()),
+            fired: AtomicU64::new(0),
+            fail_from: 3,
+        });
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        assert!(
+            inputs
+                .admit(identified("c-1", "draft"), |_| {})
+                .await
+                .is_ok()
+        );
+        let applied = Arc::new(AtomicU64::new(0));
+        let counted = applied.clone();
+        let changed = inputs
+            .change(edit_request("final"), move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                QueuedInputChangeOutcome::Edited
+            })
+            .await;
+        assert_eq!(changed, Ok(Some(QueuedInputChangeOutcome::Edited)));
+        assert_eq!(applied.load(Ordering::SeqCst), 1);
+        // The later uncertain admit + next-command recovery runs only that admit's own finish.
+        assert_eq!(
+            inputs
+                .admit(identified("c-9", "later"), |_| {})
+                .await
+                .err()
+                .map(|error| error.code()),
+            Some("pending_input_append_uncertain")
+        );
+        assert!(
+            inputs
+                .admit(identified("c-10", "trigger"), |_| {})
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            applied.load(Ordering::SeqCst),
+            1,
+            "the settled change's stale finish never ran again"
+        );
     }
 
     /// senpi#4087: only an input the opened store holds is in durable custody.
