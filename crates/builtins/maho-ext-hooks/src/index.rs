@@ -3,6 +3,7 @@ use crate::config_loader::{HookConfigLoaderOptions, load_hook_config_files};
 use crate::dispatcher::{
     HookDispatchDecision, HookDispatchResult, dispatch_hook_event_with_status,
 };
+use crate::hook_state_cache::HookStateCache;
 use crate::prompt_adapter::*;
 use crate::tool_adapter::*;
 use crate::trust::HookTrustStorageScope;
@@ -116,16 +117,51 @@ async fn refresh_notification_state(
         storage,
     })
 }
+/// The state a tool hook dispatch runs on: the turn's cached snapshot, so a tool call reads no file.
+fn cached_tool_state(
+    ctx: &ExtensionContext,
+    cache: &HookStateCache,
+) -> Result<HookRuntimeState, ExtensionFailure> {
+    let options = source_options(ctx)?;
+    let snapshot = cache
+        .for_tool_event(&options, ctx.is_project_trusted(), &|message| {
+            ctx.ui.notify(message, NotificationType::Warning)
+        })
+        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+    Ok(HookRuntimeState {
+        parsed: ParsedHookConfig {
+            executable_handlers: snapshot.handlers.clone(),
+            diagnostics: Vec::new(),
+        },
+        held_back: Vec::new(),
+        trust: snapshot.trust.clone(),
+        storage: FileHookStateStorage::new(
+            std::path::Path::new(&options.agent_dir),
+            std::path::Path::new(&options.cwd),
+        ),
+    })
+}
 async fn dispatch(
     ctx: &ExtensionContext,
     input: serde_json::Value,
 ) -> Result<HookDispatchResult, ExtensionFailure> {
-    let mut state =
-        if input.get("event").and_then(serde_json::Value::as_str) == Some("Notification") {
-            refresh_notification_state(ctx).await?
-        } else {
-            load_state(ctx, true)?
-        };
+    dispatch_with(ctx, input, None).await
+}
+async fn dispatch_with(
+    ctx: &ExtensionContext,
+    input: serde_json::Value,
+    cache: Option<&HookStateCache>,
+) -> Result<HookDispatchResult, ExtensionFailure> {
+    let event = input.get("event").and_then(serde_json::Value::as_str);
+    let mut state = if event == Some("Notification") {
+        refresh_notification_state(ctx).await?
+    } else if let Some(cache) = cache
+        && matches!(event, Some("PreToolUse" | "PostToolUse"))
+    {
+        cached_tool_state(ctx, cache)?
+    } else {
+        load_state(ctx, true)?
+    };
     if input.get("event").and_then(serde_json::Value::as_str) == Some("SessionStart")
         && let Some(notice) =
             untrusted_project_hooks_notice(&state.held_back, &ctx.cwd, ctx.is_project_trusted())
@@ -389,6 +425,46 @@ impl Extension for HooksExtension {
                 }),
             );
         }
+        let cache = Arc::new(HookStateCache::default());
+        {
+            let cache = Arc::clone(&cache);
+            api.on(
+                EventKind::SessionStart,
+                Arc::new(move |_, _| {
+                    cache.invalidate();
+                    Box::pin(async { Ok(EventResult::None) })
+                }),
+            );
+        }
+        {
+            let cache = Arc::clone(&cache);
+            api.on(
+                EventKind::TurnStart,
+                Arc::new(move |_, ctx| {
+                    let cache = Arc::clone(&cache);
+                    Box::pin(async move {
+                        // A failure here resurfaces at the first tool event, which refreshes on its own.
+                        if let Ok(options) = source_options(ctx) {
+                            let _ =
+                                cache.begin_turn(&options, ctx.is_project_trusted(), &|message| {
+                                    ctx.ui.notify(message, NotificationType::Warning)
+                                });
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+        }
+        for kind in [EventKind::TurnEnd, EventKind::AgentEnd] {
+            let cache = Arc::clone(&cache);
+            api.on(
+                kind,
+                Arc::new(move |_, _| {
+                    cache.end_turn();
+                    Box::pin(async { Ok(EventResult::None) })
+                }),
+            );
+        }
         for kind in [
             EventKind::Input,
             EventKind::BeforeAgentStart,
@@ -397,7 +473,8 @@ impl Extension for HooksExtension {
         ] {
             let pending = Arc::clone(&pending);
             let sender = Arc::clone(&sender);
-            api.on(kind,Arc::new(move |event,ctx| {let pending=Arc::clone(&pending);let sender=Arc::clone(&sender);Box::pin(async move {
+            let cache = Arc::clone(&cache);
+            api.on(kind,Arc::new(move |event,ctx| {let pending=Arc::clone(&pending);let sender=Arc::clone(&sender);let cache=Arc::clone(&cache);Box::pin(async move {
                 match event {
                     ExtensionEvent::Input(event) if event.source!=InputSource::Extension=> {
                         pending.lock().map_err(|_|ExtensionFailure::new("hooks pending state poisoned"))?.prompts.clear();
@@ -415,12 +492,12 @@ impl Extension for HooksExtension {
                     },
                     ExtensionEvent::ToolCall(event)=> {
                         pending.lock().map_err(|_|ExtensionFailure::new("hooks pending state poisoned"))?.pre_tools.remove(&event.tool_call_id);
-                        let result=dispatch(ctx,build_pre_tool_use_hook_input(event,&ctx.cwd.to_string_lossy(),ctx.session_manager.session_id())).await?;
+                        let result=dispatch_with(ctx,build_pre_tool_use_hook_input(event,&ctx.cwd.to_string_lossy(),ctx.session_manager.session_id()),Some(&cache)).await?;
                         let applied=apply_pre_tool_use_result(event,&result);
                         if applied.as_ref().is_none_or(|result|result.block!=Some(true)) {let contexts=tool_contexts_from_result(&result);if !contexts.is_empty() {pending.lock().map_err(|_|ExtensionFailure::new("hooks pending state poisoned"))?.pre_tools.insert(event.tool_call_id.clone(),contexts);}}
                         Ok(applied.map(EventResult::ToolCall).unwrap_or(EventResult::None))
                     },
-                    ExtensionEvent::ToolResult(event)=> {let contexts=pending.lock().map_err(|_|ExtensionFailure::new("hooks pending state poisoned"))?.pre_tools.remove(&event.tool_call_id).unwrap_or_default();let result=dispatch(ctx,build_post_tool_use_hook_input(event,&ctx.cwd.to_string_lossy(),ctx.session_manager.session_id())).await?;Ok(apply_post_tool_use_result(event,&result,&contexts).map(EventResult::ToolResult).unwrap_or(EventResult::None))},
+                    ExtensionEvent::ToolResult(event)=> {let contexts=pending.lock().map_err(|_|ExtensionFailure::new("hooks pending state poisoned"))?.pre_tools.remove(&event.tool_call_id).unwrap_or_default();let result=dispatch_with(ctx,build_post_tool_use_hook_input(event,&ctx.cwd.to_string_lossy(),ctx.session_manager.session_id()),Some(&cache)).await?;Ok(apply_post_tool_use_result(event,&result,&contexts).map(EventResult::ToolResult).unwrap_or(EventResult::None))},
                     _=>Ok(EventResult::None),
                 }
             })}));

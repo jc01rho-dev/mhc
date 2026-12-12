@@ -29,12 +29,40 @@ pub fn has_apply_patch_failures(details: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|failures| !failures.is_empty())
 }
+/// The session record that keeps the edit-family tools a GPT swap replaced across a reload or resume.
+pub const EDIT_TOOL_SWAP_ENTRY: &str = "gpt-apply-patch:edit-tool-swap";
+/// The edit tools the current branch's latest swap record names; only `write` and `edit` can be restored.
+pub fn restored_edit_swap(branch: &[maho_ext_api::SessionEntry]) -> Vec<String> {
+    branch
+        .iter()
+        .rev()
+        .find(|entry| {
+            entry.kind == "custom"
+                && entry.data.get("customType").and_then(Value::as_str)
+                    == Some(EDIT_TOOL_SWAP_ENTRY)
+        })
+        .and_then(|entry| entry.data.get("data"))
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| matches!(*name, "write" | "edit"))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
 pub fn register_failure_hook(api: &mut maho_ext_api::ExtensionApi) {
-    api.on(
+    api.on_with_options(
         maho_ext_api::EventKind::ToolResult,
         std::sync::Arc::new(|event, _context| {
             Box::pin(async move { Ok(failure_hook_result(event)) })
         }),
+        maho_ext_api::ExtensionHandlerOptions {
+            tools: Some(&["apply_patch"]),
+            ..Default::default()
+        },
     );
 }
 fn failure_hook_result(event: &maho_ext_api::ExtensionEvent) -> maho_ext_api::EventResult {
@@ -64,25 +92,25 @@ pub fn sync_tool_names(
             .filter(|name| matches!(name.as_str(), "write" | "edit"))
             .cloned()
             .collect();
-        if !active.is_empty() {
-            *removed_edit_tools = active;
+        for name in active {
+            if !removed_edit_tools.contains(&name) {
+                removed_edit_tools.push(name);
+            }
         }
         return Some(replace_edit_tools_with_apply_patch(current));
     }
-    if removed_edit_tools.is_empty() {
-        return current
-            .iter()
-            .any(|name| name == "apply_patch")
-            .then(|| without_apply_patch(current));
+    let replaced = std::mem::take(removed_edit_tools);
+    // Nothing was swapped in, so the current selection is the person's own: restore only after a swap.
+    if !current.iter().any(|name| name == "apply_patch") {
+        return None;
     }
     let mut restored = without_apply_patch(current);
     restored.extend(
-        removed_edit_tools
+        replaced
             .iter()
             .filter(|name| registered.contains(name))
             .cloned(),
     );
-    removed_edit_tools.clear();
     let mut unique = Vec::new();
     for name in restored {
         if !unique.contains(&name) {
@@ -237,6 +265,9 @@ pub fn register_apply_patch_extension(api: &mut maho_ext_api::ExtensionApi) {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.1 = mode;
+                    if kind == EventKind::SessionStart {
+                        state.2 = restored_edit_swap(&context.session_manager.get_branch());
+                    }
                     let current = api.get_active_tools()?;
                     if mode != ApplyPatchWireMode::None && state.0 != mode {
                         register_native_tool(&mut api, mode)?;
@@ -250,9 +281,32 @@ pub fn register_apply_patch_extension(api: &mut maho_ext_api::ExtensionApi) {
                     } else {
                         Vec::new()
                     };
+                    if mode != ApplyPatchWireMode::None
+                        && current
+                            .iter()
+                            .any(|name| matches!(name.as_str(), "write" | "edit"))
+                        && !current.iter().any(|name| name == "apply_patch")
+                    {
+                        // The host decides whether apply_patch may be active; edit and write stay available when it
+                        // is blocked.
+                        let mut requested = current.clone();
+                        requested.push("apply_patch".into());
+                        api.set_active_tools(requested)?;
+                        if !api
+                            .get_active_tools()?
+                            .iter()
+                            .any(|name| name == "apply_patch")
+                        {
+                            return Ok(EventResult::None);
+                        }
+                    }
+                    let swapped_before = state.2.clone();
                     if let Some(names) = sync_tool_names(mode, &current, &registered, &mut state.2)
                     {
                         api.set_active_tools(names)?;
+                    }
+                    if state.2 != swapped_before {
+                        api.append_entry(EDIT_TOOL_SWAP_ENTRY, Some(serde_json::json!(state.2)))?;
                     }
                     Ok(EventResult::None)
                 })
@@ -315,6 +369,49 @@ mod tests {
         .unwrap();
         assert_eq!(restored, ["read", "edit"]);
         assert!(removed.is_empty());
+    }
+    #[test]
+    fn a_swap_that_replaced_nothing_leaves_the_persons_selection_alone() {
+        let mut removed = vec!["edit".to_owned()];
+        assert_eq!(
+            sync_tool_names(
+                ApplyPatchWireMode::None,
+                &["read".into()],
+                &["edit".into()],
+                &mut removed,
+            ),
+            None
+        );
+        assert!(removed.is_empty());
+    }
+    #[test]
+    fn a_second_swap_keeps_the_tools_the_first_one_replaced() {
+        let mut removed = vec!["write".to_owned()];
+        let names = sync_tool_names(
+            ApplyPatchWireMode::Freeform,
+            &["read".into(), "edit".into()],
+            &[],
+            &mut removed,
+        )
+        .unwrap();
+        assert_eq!(names, ["read", "apply_patch"]);
+        assert_eq!(removed, ["write", "edit"]);
+    }
+    #[test]
+    fn the_latest_swap_record_of_the_branch_names_the_replaced_tools() {
+        let record = |names: serde_json::Value| maho_ext_api::SessionEntry {
+            id: "entry".into(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: "custom".into(),
+            data: serde_json::json!({"customType": EDIT_TOOL_SWAP_ENTRY, "data": names}),
+        };
+        let branch = [
+            record(serde_json::json!(["write"])),
+            record(serde_json::json!(["edit", "bash", 7])),
+        ];
+        assert_eq!(restored_edit_swap(&branch), ["edit"]);
+        assert!(restored_edit_swap(&[]).is_empty());
     }
     #[test]
     fn no_mode_no_removed_tools_leaves_active_list_untouched() {

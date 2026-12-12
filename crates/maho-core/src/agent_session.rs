@@ -1150,6 +1150,14 @@ type NestedHostCallSlot = (
     Arc<AtomicU64>,
 );
 
+/// What a tool body carries into work it moves onto another task: the call's id, its nested-call recorder and the
+/// counter behind its `<id>/<n>` ids (the value of `NESTED_TOOL_SCOPE`).
+type NestedToolScope = (
+    String,
+    Arc<Mutex<crate::session_record::NestedCallRecorder>>,
+    Arc<AtomicU64>,
+);
+
 #[doc(hidden)]
 pub struct AgentSessionInner {
     agent: Agent,
@@ -3595,30 +3603,40 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
                     message: error.message,
                     active_tools: Vec::new(),
                 })?;
-            session
-                .execute_tool_with_updates(
-                    name,
-                    params,
-                    ExecuteToolOptions {
-                        signal: options.signal,
-                        activate_inactive_tool: options.activate_inactive_tool,
-                    },
-                    options.on_update,
-                    None,
-                    false,
-                )
-                .await
-                .map_err(|error| maho_ext_api::ExecuteToolError {
-                    code: match error.code.as_str() {
-                        "unknown_tool" => maho_ext_api::ExecuteToolErrorCode::UnknownTool,
-                        "inactive_tool" => maho_ext_api::ExecuteToolErrorCode::InactiveTool,
-                        "invalid_params" => maho_ext_api::ExecuteToolErrorCode::InvalidParams,
-                        _ => maho_ext_api::ExecuteToolErrorCode::Blocked,
-                    },
-                    tool_name: error.tool_name,
-                    message: error.message,
-                    active_tools: error.active_tools,
-                })
+            // A tool body that moved this call onto another task (an eval cell does) lost the task-local scope; the
+            // invocation it carried over names the parent the call belongs to (senpi#8086).
+            let carried = if NESTED_TOOL_SCOPE.try_with(|_| ()).is_err() {
+                maho_ext_api::current_parent_invocation()
+                    .and_then(|parent| parent.0.downcast_ref::<NestedToolScope>().cloned())
+            } else {
+                None
+            };
+            let execution = session.execute_tool_with_updates(
+                name,
+                params,
+                ExecuteToolOptions {
+                    signal: options.signal,
+                    activate_inactive_tool: options.activate_inactive_tool,
+                },
+                options.on_update,
+                None,
+                false,
+            );
+            let outcome = match carried {
+                Some(scope) => NESTED_TOOL_SCOPE.scope(scope, execution).await,
+                None => execution.await,
+            };
+            outcome.map_err(|error| maho_ext_api::ExecuteToolError {
+                code: match error.code.as_str() {
+                    "unknown_tool" => maho_ext_api::ExecuteToolErrorCode::UnknownTool,
+                    "inactive_tool" => maho_ext_api::ExecuteToolErrorCode::InactiveTool,
+                    "invalid_params" => maho_ext_api::ExecuteToolErrorCode::InvalidParams,
+                    _ => maho_ext_api::ExecuteToolErrorCode::Blocked,
+                },
+                tool_name: error.tool_name,
+                message: error.message,
+                active_tools: error.active_tools,
+            })
         })
     }
     fn get_active_tools(&self) -> Result<Vec<String>, maho_ext_api::ExtensionFailure> {
@@ -17231,12 +17249,17 @@ impl AgentSession {
             Box::pin(async move {
                 let root = parent.is_none();
                 let recorder = parent.unwrap_or_else(|| Arc::new(Mutex::new(Default::default())));
+                let scope: NestedToolScope =
+                    (id.clone(), recorder.clone(), Arc::new(AtomicU64::new(1)));
+                let carried = maho_ext_api::ParentInvocation(Arc::new(scope.clone()));
                 let mut result = NESTED_TOOL_QUEUE_HELD
                     .scope(
                         queue_held,
                         NESTED_TOOL_SCOPE.scope(
-                            (id.clone(), recorder.clone(), Arc::new(AtomicU64::new(1))),
-                            async move { execute(id, args, signal, update).await },
+                            scope,
+                            maho_ext_api::with_parent_invocation(carried, async move {
+                                execute(id, args, signal, update).await
+                            }),
                         ),
                     )
                     .await;
@@ -17540,6 +17563,13 @@ impl AgentSession {
             .as_ref()
             .and_then(|(id, recorder)| lock(recorder).start(id, tool_name, &params));
         let started = std::time::Instant::now();
+        let stage: Option<crate::session_record::NestedStageSink> = match (&nested, record) {
+            (Some((_, recorder)), Some(index)) => {
+                let recorder = Arc::clone(recorder);
+                Some(Arc::new(move |stage| lock(&recorder).enter(index, stage)))
+            }
+            _ => None,
+        };
         let caller = NESTED_TOOL_SCOPE.try_with(|scope| scope.0.clone()).ok();
         let (updates, mut update_events) = tokio::sync::mpsc::unbounded_channel();
         let on_update = if let Some((id, _)) = &nested {
@@ -17615,6 +17645,7 @@ impl AgentSession {
                         on_update,
                         nested.as_ref().map(|(id, _)| id.as_str()).or(tool_call_id),
                         arguments_prepared,
+                        stage,
                     ),
                 )
                 .await
@@ -17670,6 +17701,7 @@ impl AgentSession {
         on_update: Option<maho_agent::types::AgentToolUpdateCallback>,
         tool_call_id: Option<&str>,
         arguments_prepared: bool,
+        stage: Option<crate::session_record::NestedStageSink>,
     ) -> Result<AgentToolResult, ExecuteToolError> {
         let (mut active_tools, mut tool) = self.agent.tool_names_and_find(tool_name);
         if tool.is_none() && self.is_eval_only_policy_armed() {
@@ -17795,6 +17827,9 @@ impl AgentSession {
                 message: "Tool execution cancelled".into(), active_tools });
         }
         let execution_signal = options.signal.clone();
+        if let Some(stage) = &stage {
+            stage(crate::session_record::NestedStage::Execute);
+        }
         let execution = (tool.execute)(
             prepared.id.clone(),
             input.clone(),
@@ -17809,6 +17844,9 @@ impl AgentSession {
                 result = execution => result,
             }
         } else { execution.await };
+        if let Some(stage) = &stage {
+            stage(crate::session_record::NestedStage::After);
+        }
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut()
             && runner.has_handlers(maho_ext_api::EventKind::ToolResult)
@@ -18612,6 +18650,32 @@ impl AgentSession {
                 listener(error);
             }
         })));
+        // senpi `_applyExtensionBindings`: a finished tool hook is attributed to the nested call it served, so the
+        // call's record names its slowest hook runs.
+        runner.set_tool_hook_lifecycle_observer(Some(Arc::new(
+            |event: &maho_ext_api::ToolHookLifecycleEvent| {
+                let maho_ext_api::ToolHookPhase::End { completed_at, .. } = &event.phase else {
+                    return;
+                };
+                let Ok(recorder) = NESTED_TOOL_SCOPE.try_with(|scope| Arc::clone(&scope.1)) else {
+                    return;
+                };
+                let hook_name = match event.hook_name {
+                    maho_ext_api::ToolHookName::PreToolUse => {
+                        maho_ai::types::NestedHookName::PreToolUse
+                    }
+                    maho_ext_api::ToolHookName::PostToolUse => {
+                        maho_ai::types::NestedHookName::PostToolUse
+                    }
+                };
+                lock(&recorder).record_hook(
+                    &event.tool_call_id,
+                    hook_name,
+                    &event.extension_path,
+                    completed_at.saturating_sub(event.started_at),
+                );
+            },
+        )));
         let weak = Arc::downgrade(&self.inner);
         runner.set_shutdown_budget_resolver(Arc::new(move || {
             let Some(inner) = weak.upgrade() else { return (2_000, 10_000); };
