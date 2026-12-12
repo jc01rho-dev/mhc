@@ -518,6 +518,7 @@ async fn login_start_supplies_this_installations_device_id() {
 /// ended; the answer names it in `keptClientMessageIds`, and non-person input stays held behind the Stop.
 #[tokio::test]
 async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
+    eprintln!("stop-test: entered");
     use std::sync::atomic::AtomicUsize;
 
     // The first provider call hangs (publishes nothing); later calls answer at once. Each call's last user text is
@@ -577,6 +578,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
 
     let temp = tempfile::tempdir().expect("root");
     let session = make_session(temp.path()).await;
+    eprintln!("stop-test: session ready");
     session.agent().set_stream_function(stream_fn);
     let handler = RpcConnectionHandler::create(
         session.clone(),
@@ -598,6 +600,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     )
     .await;
     assert_eq!(declared["success"], true, "{declared}");
+    eprintln!("stop-test: clients ready");
     let info = send(&handler, json!({"id":"info","type":"get_protocol_info"})).await;
     assert!(
         info["data"]["capabilities"]
@@ -616,6 +619,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
         tokio::time::timeout(std::time::Duration::from_secs(10), first_started.notified())
             .await
             .expect("the first turn started");
+        eprintln!("stop-test: first turn started");
 
         // The person's input queues behind the running turn; the bot's does too, unmarked.
         let person = send(
@@ -638,6 +642,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
         )
         .await;
         assert_eq!(stopped["success"], true, "{stopped}");
+        eprintln!("stop-test: stop accepted");
         assert_eq!(
             stopped["data"]["keptClientMessageIds"],
             json!(["kept-input"])
@@ -659,6 +664,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     })
     .await
     .expect("prompt and stop settle");
+    eprintln!("stop-test: prompt and stop settled");
     assert!(prompt_result.is_ok(), "{prompt_result:?}");
     let state = send(&handler, json!({"id":"state","type":"get_state"})).await;
     assert_eq!(state["data"]["paused"], true);
