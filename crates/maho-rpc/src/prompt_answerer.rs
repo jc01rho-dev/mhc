@@ -187,10 +187,14 @@ impl PromptAnswerers {
     }
 
     /// The connection's socket is gone: it is nobody's answerer any more, and a reconnect presents the key.
-    pub fn forget_connection(&self, connection: &str) {
-        for run in lock(&self.runs).values_mut() {
-            run.designated.remove(connection);
+    pub fn forget_connection(&self, connection: &str) -> Vec<String> {
+        let mut affected = Vec::new();
+        for (session_id, run) in lock(&self.runs).iter_mut() {
+            if run.designated.remove(connection) {
+                affected.push(session_id.clone());
+            }
         }
+        affected
     }
 
     pub fn forget_session(&self, session_id: &str) {
@@ -241,7 +245,7 @@ mod tests {
         assert!(!answerers.admits("s", Some("other"), true, Some("wrong")));
         assert!(answerers.present("s", Some("other"), Some(&key), true));
         assert!(answerers.is_answerer("s", Some("other"), true));
-        answerers.forget_connection("opener");
+        assert_eq!(answerers.forget_connection("opener"), vec!["s"]);
         assert!(!answerers.is_answerer("s", Some("opener"), true));
         assert_eq!(answerers.take_minted("s").as_deref(), Some(key.as_str()));
         assert_eq!(answerers.take_minted("s"), None);

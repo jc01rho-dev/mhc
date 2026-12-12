@@ -955,13 +955,8 @@ impl HostCore {
     }
     /// Unregisters a connection's sink, its capabilities and its render widths.
     pub fn unregister_connection(&self, connection: &str) {
-        let sessions = self
-            .attachments
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .owned_by(connection);
         // senpi#7572: the connection is nobody's answerer any more; a reconnect presents the key.
-        self.answerers.forget_connection(connection);
+        let sessions = self.answerers.forget_connection(connection);
         self.presenters.unregister_connection(connection);
         self.fanout
             .lock()
@@ -983,7 +978,7 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .release(connection);
-        for (session_id, _) in sessions {
+        for session_id in sessions {
             self.sync_answerer_presence(&session_id);
         }
     }
@@ -6997,6 +6992,7 @@ mod handoff_tests {
         Attachment,
         LockedBinding,
         AnotherAnswerer,
+        UnownedSocket,
     }
 
     async fn assert_answerer_departure_settles_prompt(departure: AnswererDeparture) {
@@ -7005,7 +7001,12 @@ mod handoff_tests {
         let directory = tempfile::tempdir().expect("temporary session");
         let core = idle_core_in(directory.path().to_owned());
         let session = crate::structured_session_records::tests::session_of(
-            maho_agent::Agent::new(maho_agent::AgentOptions::default()),
+            maho_agent::Agent::new(maho_agent::AgentOptions {
+                stream_fn: Some(std::sync::Arc::new(|_, _, _| {
+                    maho_ai::types::AssistantMessageEventStream::assistant()
+                })),
+                ..Default::default()
+            }),
             None,
             directory.path(),
         );
@@ -7035,10 +7036,12 @@ mod handoff_tests {
             .expect("fanout")
             .attach("owner", "rpc-1", 0.0)
             .expect("attach socket");
-        core.attachments
-            .lock()
-            .expect("attachments")
-            .attach("owner", "rpc-1");
+        if !matches!(departure, AnswererDeparture::UnownedSocket) {
+            core.attachments
+                .lock()
+                .expect("attachments")
+                .attach("owner", "rpc-1");
+        }
         let key = core
             .answerers
             .open("rpc-1", Some("owner"), true)
@@ -7086,6 +7089,7 @@ mod handoff_tests {
                 core.unregister_connection("owner");
             }
             AnswererDeparture::AnotherAnswerer => core.unregister_connection("owner"),
+            AnswererDeparture::UnownedSocket => core.unregister_connection("owner"),
         }
         if matches!(departure, AnswererDeparture::AnotherAnswerer) {
             tokio::time::advance(std::time::Duration::from_millis(
@@ -7127,6 +7131,11 @@ mod handoff_tests {
     #[tokio::test(start_paused = true)]
     async fn disconnect_keeps_the_prompt_when_another_answerer_remains() {
         assert_answerer_departure_settles_prompt(AnswererDeparture::AnotherAnswerer).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_syncs_a_designated_answerer_before_ownership_is_recorded() {
+        assert_answerer_departure_settles_prompt(AnswererDeparture::UnownedSocket).await;
     }
     /// The host advertises `move_session`, so the command reaches `session_move_commands` instead of the typed
     /// parse that answered `Unknown command: move_session`.
