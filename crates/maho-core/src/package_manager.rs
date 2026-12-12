@@ -8,6 +8,7 @@ use crate::skill_discovery::{
 };
 use crate::source_info::SourceOrigin;
 use crate::source_info::SourceScope;
+use crate::untrusted_project_skills::UntrustedSkill;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -2834,18 +2835,19 @@ impl DefaultPackageManager<'_> {
         // Keep that filesystem wait off the shared host's RPC executor.
         tokio::task::spawn_blocking(move || {
             let mut locations = Vec::new();
-            if trusted {
-                locations.push((project_base.clone(), SourceScope::Project, None));
-                for path in collect_ancestor_agents_skill_dirs(&cwd)
-                    .into_iter()
-                    .filter(|path| path != &user_agents)
-                {
-                    locations.push((
-                        parent_path(&path),
-                        SourceScope::Project,
-                        Some(SkillDiscoveryMode::Agents),
-                    ));
-                }
+            // senpi#8324: an untrusted project still brings its plain instruction-text skills; a
+            // skill that can run code or widen tools waits for trust, and is reported with why.
+            // Every other kind in the project config dir stays trust-gated below.
+            locations.push((project_base.clone(), SourceScope::Project, None));
+            for path in collect_ancestor_agents_skill_dirs(&cwd)
+                .into_iter()
+                .filter(|path| path != &user_agents)
+            {
+                locations.push((
+                    parent_path(&path),
+                    SourceScope::Project,
+                    Some(SkillDiscoveryMode::Agents),
+                ));
             }
             // The pinned legacy .pi discovery is independent of the current config-dir trust gate.
             if legacy != project_base {
@@ -2858,6 +2860,7 @@ impl DefaultPackageManager<'_> {
                 Some(SkillDiscoveryMode::Agents),
             ));
             let mut paths = paths;
+            let mut untrusted_skills: Vec<UntrustedSkill> = Vec::new();
             for (base, scope, agents) in locations {
                 let settings = if scope == SourceScope::Project {
                     &project_settings
@@ -2875,6 +2878,10 @@ impl DefaultPackageManager<'_> {
                     if agents.is_some() && kind != ResourceType::Skills {
                         continue;
                     }
+                    // The project config dir's non-skill resources stay trust-gated.
+                    if !trusted && kind != ResourceType::Skills && base == project_base {
+                        continue;
+                    }
                     let overrides: Vec<_> = strings(settings.get(kind.as_str()))
                         .into_iter()
                         .filter(|entry| is_override_pattern(entry))
@@ -2884,6 +2891,17 @@ impl DefaultPackageManager<'_> {
                         kind,
                         agents.unwrap_or(SkillDiscoveryMode::Pi),
                     ) {
+                        if kind == ResourceType::Skills && scope == SourceScope::Project && !trusted
+                        {
+                            let reasons =
+                                crate::untrusted_project_skills::untrusted_project_skill_blockers(
+                                    &path,
+                                );
+                            if !reasons.is_empty() {
+                                untrusted_skills.push(UntrustedSkill { path, reasons });
+                                continue;
+                            }
+                        }
                         let enabled = enabled_by_patterns(&path, &overrides, &base);
                         let mut selected = metadata.clone();
                         if kind == ResourceType::Skills {
@@ -2899,6 +2917,8 @@ impl DefaultPackageManager<'_> {
                     }
                 }
             }
+            untrusted_skills.sort_by(|left, right| left.path.cmp(&right.path));
+            paths.untrusted_skills = untrusted_skills;
             paths
         })
         .await
@@ -2933,6 +2953,9 @@ pub struct ResolvedPaths {
     pub prompts: Vec<ResolvedResource>,
     pub themes: Vec<ResolvedResource>,
     pub hooks: Vec<ResolvedResource>,
+    /// Project skills an untrusted project may not load, each with why: they can run code or
+    /// widen tools (senpi#8324).
+    pub untrusted_skills: Vec<UntrustedSkill>,
 }
 
 /// `MissingSourceAction`.

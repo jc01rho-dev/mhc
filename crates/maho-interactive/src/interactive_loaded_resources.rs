@@ -758,13 +758,19 @@ pub fn build_loaded_resources(
                     .push(build_notice_box(&spec, tool_output_expanded, theme));
                 view.children.push(Rc::new(RefCell::new(Spacer::new(1))));
             };
-        let (skill_conflicts, invalid_skills): (
+        let (skill_conflicts, remaining_skills): (
             Vec<&ResourceDiagnostic>,
             Vec<&ResourceDiagnostic>,
         ) = resources
             .skill_diagnostics
             .iter()
             .partition(|diagnostic| is_collision_diagnostic(diagnostic));
+        let (untrusted_skills, invalid_skills): (
+            Vec<&ResourceDiagnostic>,
+            Vec<&ResourceDiagnostic>,
+        ) = remaining_skills
+            .into_iter()
+            .partition(|diagnostic| diagnostic.category.as_deref() == Some("skill-untrusted"));
         let add_skill_notice =
             |view: &mut LoadedResourcesView,
              title: &str,
@@ -793,6 +799,12 @@ pub fn build_loaded_resources(
             "Skill conflicts",
             "Multiple skills claim the same name; only the first is loaded.",
             &skill_conflicts,
+        );
+        add_skill_notice(
+            &mut view,
+            "Project skills not loaded",
+            "This project is not trusted, so its skills that can run code or widen tools did not load. Use /trust to load them.",
+            &untrusted_skills,
         );
         add_skill_notice(
             &mut view,

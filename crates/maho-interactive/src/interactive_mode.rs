@@ -4832,7 +4832,7 @@ impl InteractiveMode {
         let text = self.theme.fg(
             crate::theme::ThemeColor::Warning,
             &format!(
-                "This project is not trusted. Project {} resources and packages are ignored. Use /trust to save a trust decision, then restart {}.",
+                "This project is not trusted. Project {} resources and packages are ignored, except skills that are only text. Use /trust to save a trust decision, then restart {}.",
                 maho_core::config::config_dir_name(),
                 maho_core::config::app_command()
             ),

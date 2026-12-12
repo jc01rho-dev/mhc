@@ -2362,6 +2362,9 @@ mod tests {
             "---\nname: project-skill\ndescription: probe\n---\nbody\n",
         )
         .expect("skill");
+        // A bundled script makes the skill project code that waits for trust; one that is only instruction text
+        // loads in an untrusted project too (senpi#8324).
+        std::fs::write(skill.join("probe.sh"), "echo probe\n").expect("skill script");
         if let Some(decision) = saved {
             trust_store(&runtime)
                 .set(runtime.cwd(), Some(decision))
@@ -2750,6 +2753,8 @@ mod tests {
             "---\nname: other-skill\ndescription: probe\n---\nbody\n",
         )
         .expect("skill");
+        // Project code that waits for trust (a bundled script), not instruction text an untrusted project loads.
+        std::fs::write(skill.join("probe.sh"), "echo probe\n").expect("skill script");
         let mut stored = crate::session_manager::SessionManager::create(
             &cwd,
             other.path().join("sessions").to_str(),

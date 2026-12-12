@@ -2144,6 +2144,9 @@ async fn switch_trust_fixture() -> SwitchTrustFixture {
         "---\nname: other-skill\ndescription: probe\n---\nbody",
     )
     .expect("skill");
+    // A bundled script makes the skill project code that waits for trust; one that is only instruction text loads in
+    // an untrusted project too (senpi#8324).
+    std::fs::write(skill.join("probe.sh"), "echo probe\n").expect("skill script");
     let start = start.to_string_lossy().into_owned();
     let other = other.to_string_lossy().into_owned();
     let other_session = dir.path().join("other.jsonl");

@@ -56,6 +56,7 @@ pub struct ResourceDiagnostic {
 pub enum ResourceDiagnosticCategory {
     SizeLimit,
     SkillLinkBlocked,
+    SkillUntrusted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
