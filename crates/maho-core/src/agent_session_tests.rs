@@ -5822,6 +5822,118 @@ async fn aborting_idle_compaction_emits_session_abort() {
     );
 }
 
+/// senpi#7861 rpc-abort-keep-queued.test.ts: `abort { keepQueued }` ends a hung run exactly as a plain abort, and
+/// the follow_up queued behind it starts the next turn by itself; without it the follow_up waits and no turn starts.
+#[tokio::test]
+async fn abort_keep_queued_runs_the_follow_up_queued_behind_the_aborted_run() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    for keep in [true, false] {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let started = Arc::new(Mutex::new(Some(started)));
+        let (release, released) = tokio::sync::watch::channel(false);
+        // The first request hangs until the test releases it after the abort; every later one answers at once.
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            scheduler_hook: Some(Arc::new(move || {
+                let started = started.clone();
+                let mut released = released.clone();
+                Box::pin(async move {
+                    let first = lock(&started).take();
+                    if let Some(started) = first {
+                        started.send(()).expect("observer");
+                        released
+                            .wait_for(|released| *released)
+                            .await
+                            .expect("release");
+                    }
+                })
+            })),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        provider.set_responses(vec![
+            maho_ai::providers::faux::faux_assistant_message("never answered", Default::default())
+                .into(),
+            maho_ai::providers::faux::faux_assistant_message(
+                "kept input answered",
+                Default::default(),
+            )
+            .into(),
+        ]);
+        let session = test_session_with_stream_function(false);
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        let mut runtime = session.model_runtime().clone();
+        runtime.register_native_provider(provider.provider.clone());
+        runtime
+            .register_provider(
+                "faux",
+                crate::provider_composer::ProviderConfigInput {
+                    config: crate::model_config_schema::ModelsJsonProvider {
+                        api_key: Some("faux-test".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("auth");
+        route_agent_stream_to_model_runtime(&session);
+        let (idle_tx, mut idle) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AgentIdle) {
+                let _sent = idle_tx.send(());
+            }
+        }));
+        let drive = async {
+            entered
+                .await
+                .expect("the first request reached the provider");
+            session
+                .follow_up("run me next", None, QueuedInputOptions::default())
+                .await
+                .expect("queued behind the run");
+            tokio::join!(
+                async {
+                    if keep {
+                        session.abort_keep_queued().await;
+                    } else {
+                        session.abort().await;
+                    }
+                },
+                async {
+                    tokio::task::yield_now().await;
+                    release.send_replace(true);
+                }
+            );
+        };
+        let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(session.prompt("hang", Default::default()), drive)
+        })
+        .await
+        .expect("the abort ends the hung run");
+        if keep {
+            let bound = std::time::Duration::from_secs(30);
+            while provider.get_call_log().len() < 2 || session.is_streaming() {
+                tokio::time::timeout(bound, idle.recv())
+                    .await
+                    .expect("the kept input's turn settles")
+                    .expect("idle channel");
+            }
+            assert_eq!(provider.get_call_log().len(), 2);
+            assert_eq!(session.pending_message_count(), 0);
+            let transcript =
+                serde_json::to_string(&session.with_session_manager(|manager| manager.entries()))
+                    .expect("entries");
+            assert!(transcript.contains("run me next"));
+            assert!(transcript.contains("kept input answered"));
+        } else {
+            assert_eq!(provider.get_call_log().len(), 1);
+            assert_eq!(session.pending_message_count(), 1);
+        }
+        session.dispose().await;
+    }
+}
+
 #[test]
 fn clamping_prefers_the_next_higher_available_level() {
     let available = [

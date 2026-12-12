@@ -30,6 +30,9 @@ pub struct PublicProxyOptions {
     pub require_token: bool,
     /// Shared authority for stopping, protocol replies and new-session admission.
     pub admission: Arc<HostAdmission>,
+    /// Keep one already-authenticated engine hop ready for the next public client (senpi#7055, opted in by the
+    /// supervisor).
+    pub spare_hop: bool,
 }
 
 /// Opens the internal side of one public client: `None` while stopping, the sealed stream when a key is set.
@@ -51,18 +54,44 @@ async fn open_internal(options: &PublicProxyOptions) -> std::io::Result<Option<B
     }))
 }
 
+/// Opens one engine hop through the same internal handshake a client hop uses (the spare's opener).
+#[cfg(unix)]
+async fn open_sealed_hop(options: &PublicProxyOptions) -> std::io::Result<BoxedHop> {
+    let internal = tokio::net::UnixStream::connect(&options.internal_socket).await?;
+    let key = options
+        .internal_key
+        .expect("a spare exists only with an internal key");
+    Ok(Box::new(
+        connect_internal_connection(internal, &key, None)
+            .await
+            .map_err(|error| std::io::Error::other(error.0))?,
+    ) as BoxedHop)
+}
+
 /// One accepted public client (senpi `createPublicProxy`'s connection handler).
 #[cfg(unix)]
-pub async fn proxy_public_client(
+pub async fn proxy_public_client_with_spare(
     client: tokio::net::UnixStream,
     options: PublicProxyOptions,
+    spare: Option<Arc<crate::host_spare_hop::SpareHop>>,
 ) -> std::io::Result<()> {
-    let hop = open_internal(&options).await;
+    // A ready spare is already authenticated: the challenge costs one engine turn, not three (senpi#7055).
+    let spare_hop = match spare {
+        Some(spare) if !options.admission.stopping() => spare.take().await,
+        _ => None,
+    };
+    let hop = match spare_hop {
+        Some(hop) => Ok(Some(hop)),
+        None => open_internal(&options).await,
+    };
     let client: BoxedHop = match &options.public_endpoint {
-        Some(endpoint) => Box::new(crate::rpc_public_auth::public_rpc_stream(
+        // The supervisor gives every public filter the challenge budget (senpi#7055): a challenge the engine
+        // has not answered within 1.5 s is refused typed, never left to the client's silent timeout.
+        Some(endpoint) => Box::new(crate::rpc_public_auth::public_rpc_stream_with_budget(
             client,
             endpoint.clone(),
             options.require_token,
+            Some(crate::socket_transport::CHALLENGE_BUDGET_MS),
         )),
         None => Box::new(client),
     };
@@ -102,6 +131,19 @@ pub async fn proxy_public_client(
     Ok(())
 }
 
+/// Disposes the spare hop when the proxy loop ends, on every path.
+#[cfg(unix)]
+struct DisposeSpareOnDrop(Option<Arc<crate::host_spare_hop::SpareHop>>);
+
+#[cfg(unix)]
+impl Drop for DisposeSpareOnDrop {
+    fn drop(&mut self) {
+        if let Some(spare) = &self.0 {
+            spare.dispose();
+        }
+    }
+}
+
 /// senpi `createPublicProxy` + its listener: accepts until draining, then waits for the clients it holds.
 #[cfg(unix)]
 pub async fn run_public_proxy(
@@ -110,7 +152,22 @@ pub async fn run_public_proxy(
     mut draining: tokio::sync::watch::Receiver<bool>,
     connections: tokio::sync::watch::Sender<usize>,
 ) -> std::io::Result<()> {
+    // The supervisor keeps one spare authenticated engine hop for the next public client (senpi#7055).
+    let spare = (options.spare_hop && options.internal_key.is_some()).then(|| {
+        let opener_options = options.clone();
+        crate::host_spare_hop::SpareHop::new(move || {
+            let opener_options = opener_options.clone();
+            Box::pin(async move { open_sealed_hop(&opener_options).await })
+        })
+    });
+    // The spare goes with this loop however it ends (an accept error returns early).
+    let _spare_guard = DisposeSpareOnDrop(spare.clone());
     let mut clients = tokio::task::JoinSet::new();
+    let address = listener
+        .local_addr()
+        .ok()
+        .and_then(|address| address.as_pathname().map(|path| path.display().to_string()))
+        .unwrap_or_default();
     loop {
         if *draining.borrow() {
             break;
@@ -120,12 +177,22 @@ pub async fn run_public_proxy(
             changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
             result = clients.join_next(), if !clients.is_empty() => { let _ = result; connections.send_replace(clients.len()); },
             accepted = listener.accept() => {
-                let (client, _) = accepted?;
+                // The listener ends with this loop: a failed accept outside a drain is a listener lost (senpi#7354).
+                let (client, _) = accepted.inspect_err(|error| {
+                    crate::host_listener_log::log_listener_loss(&address, Some(error), *draining.borrow());
+                })?;
                 if *draining.borrow() { break; }
-                clients.spawn(proxy_public_client(client, options.clone()));
+                clients.spawn(proxy_public_client_with_spare(
+                    client,
+                    options.clone(),
+                    spare.clone(),
+                ));
                 connections.send_replace(clients.len());
             }
         }
+    }
+    if let Some(spare) = &spare {
+        spare.dispose();
     }
     drop(listener);
     while clients.join_next().await.is_some() {
@@ -548,7 +615,11 @@ mod tests {
     /// One public client on a proxy whose hop fails: its reply to an open, as one JSON value.
     async fn open_through(options: &PublicProxyOptions, id: &str) -> serde_json::Value {
         let (mut client, accepted) = tokio::net::UnixStream::pair().expect("pair");
-        let proxy = tokio::spawn(proxy_public_client(accepted, options.clone()));
+        let proxy = tokio::spawn(proxy_public_client_with_spare(
+            accepted,
+            options.clone(),
+            None,
+        ));
         client
             .write_all(
                 format!("{{\"id\":\"{id}\",\"type\":\"open_session\",\"cwd\":\"/\"}}\n").as_bytes(),
@@ -589,6 +660,7 @@ mod tests {
                 public_endpoint: None,
                 require_token: false,
                 admission: admission.clone(),
+                spare_hop: false,
             };
             for id in ["open-1", "open-2"] {
                 let reply = open_through(&options, id).await;
@@ -677,5 +749,66 @@ mod tests {
             .expect("inject");
         let mut lines = tokio::io::BufReader::new(stream).lines();
         assert!(lines.next_line().await.is_err());
+    }
+
+    /// senpi#7425 (rpc-stopping-proxy.test.ts "occupancy of a refused connection"): a client whose hop to the host
+    /// cannot be opened can never reach the host, so it does not count toward the supervisor's idle occupancy; a
+    /// client whose hop works does, for as long as it stays connected.
+    #[tokio::test]
+    async fn a_client_the_host_cannot_be_reached_for_is_not_occupancy() {
+        use tokio::io::AsyncReadExt as _;
+        for host_listens in [false, true] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let internal_path = temp.path().join("i.sock");
+            let public_path = temp.path().join("p.sock");
+            let internal = host_listens
+                .then(|| tokio::net::UnixListener::bind(&internal_path).expect("internal"));
+            let (_drain_tx, draining) = tokio::sync::watch::channel(false);
+            let (connections_tx, mut connections) = tokio::sync::watch::channel(0usize);
+            let proxy = tokio::spawn(run_public_proxy(
+                listen(&public_path.to_string_lossy()).expect("public"),
+                PublicProxyOptions {
+                    internal_socket: internal_path.clone(),
+                    internal_key: None,
+                    public_endpoint: None,
+                    require_token: false,
+                    admission: Arc::new(HostAdmission::new(Map::new())),
+                    spare_hop: false,
+                },
+                draining,
+                connections_tx,
+            ));
+            let mut client = tokio::net::UnixStream::connect(&public_path)
+                .await
+                .expect("connect");
+            client
+                .write_all(b"{\"id\":\"open-1\",\"type\":\"open_session\",\"cwd\":\"/\"}\n")
+                .await
+                .expect("write");
+            let bound = std::time::Duration::from_secs(30);
+            if let Some(internal) = internal {
+                // The hop reached the host: the client holds the supervisor while it stays connected.
+                let (_hop, _) = tokio::time::timeout(bound, internal.accept())
+                    .await
+                    .expect("hop opened")
+                    .expect("accept");
+                tokio::time::timeout(bound, connections.wait_for(|count| *count == 1))
+                    .await
+                    .expect("counted")
+                    .expect("proxy alive");
+            } else {
+                // The proxy ends the refused client; it leaves the count while this side still holds its socket.
+                let mut rest = Vec::new();
+                tokio::time::timeout(bound, client.read_to_end(&mut rest))
+                    .await
+                    .expect("refused client ended")
+                    .expect("read");
+                tokio::time::timeout(bound, connections.wait_for(|count| *count == 0))
+                    .await
+                    .expect("not counted")
+                    .expect("proxy alive");
+            }
+            proxy.abort();
+        }
     }
 }

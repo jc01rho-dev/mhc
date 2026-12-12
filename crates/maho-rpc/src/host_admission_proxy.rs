@@ -110,6 +110,11 @@ fn filter_replies(batch: &[u8], state: &Mutex<Admitted>, admission: &HostAdmissi
     output
 }
 
+/// How long the proxy keeps a client whose FIN it forwarded, waiting for the host side to end (senpi
+/// `PROXY_CLIENT_END_GRACE_MS`, senpi#7354). Longer than the host's own bound on its last replies
+/// (`multi_session_host::PEER_END_REPLY_GRACE_MS`, 30 s), so a working host always ends first.
+pub const PROXY_CLIENT_END_GRACE_MS: u64 = 35_000;
+
 /// senpi `proxyWithAdmission`. Returns when the internal side ends (or, without one, when the client does), or as
 /// soon as either side fails outside a stop.
 pub async fn proxy_with_admission<C, I>(
@@ -180,6 +185,7 @@ async fn proxy_frames<C, I>(
                 } else {
                     lines.push(&chunk[..count])
                 };
+                let had_records = !records.is_empty();
                 for entry in records {
                     let line = match entry {
                         LineRecord::Oversized => {
@@ -240,6 +246,11 @@ async fn proxy_frames<C, I>(
                         internal.write_all(format!("{line}\n").as_bytes()).await?;
                         internal.flush().await?;
                     }
+                }
+                // A client whose hop failed can never reach the host: everything it sent was answered above, so its
+                // connection ends here and leaves the supervisor's occupancy count with it (senpi#7425).
+                if had_records && hop_failure.is_some() && internal_write.is_none() {
+                    return Ok::<(), std::io::Error>(());
                 }
                 if count == 0 {
                     if let Some(internal) = internal_write.as_mut() {
@@ -332,13 +343,18 @@ async fn proxy_frames<C, I>(
     tokio::pin!(responses);
     tokio::pin!(stop_listener);
     let mut requests_done = false;
+    // Armed at the client's FIN: a host side that never ends after it is cut here (senpi#7354).
+    let cut = tokio::time::sleep(std::time::Duration::MAX);
+    tokio::pin!(cut);
     loop {
         tokio::select! {
             result = &mut requests, if !requests_done => {
                 requests_done = true;
                 // The client is gone: its hop goes with it (senpi `client.once("close")`).
                 if result.is_err() || !has_internal || !half_close { return; }
+                cut.as_mut().reset(tokio::time::Instant::now() + std::time::Duration::from_millis(PROXY_CLIENT_END_GRACE_MS));
             }
+            () = &mut cut, if requests_done => return,
             result = &mut responses => {
                 let _ = result;
                 return;
@@ -487,6 +503,37 @@ mod tests {
         );
         drop(client);
         proxy.await.expect("proxy");
+    }
+
+    /// rpc-public-proxy-hop.test.ts (senpi#7354): the client's FIN is forwarded to the host, a reply the host sends
+    /// after it still reaches the client, and a host side that never ends is cut at `PROXY_CLIENT_END_GRACE_MS`.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_fin_waits_for_the_host_side_and_is_cut_at_the_grace() {
+        let (mut client, proxied) = tokio::io::duplex(4096);
+        let (mut host, hop) = tokio::io::duplex(4096);
+        let proxy = tokio::spawn(proxy_with_admission(proxied, Some(hop), admission()));
+        client
+            .write_all(b"{\"id\":\"r\",\"type\":\"list_sessions\"}\n")
+            .await
+            .expect("w");
+        client.shutdown().await.expect("fin");
+        // The host sees the request, then the forwarded FIN, and answers only after it.
+        let mut forwarded = Vec::new();
+        host.read_to_end(&mut forwarded)
+            .await
+            .expect("forwarded fin");
+        assert!(String::from_utf8_lossy(&forwarded).contains("\"id\":\"r\""));
+        host.write_all(b"{\"type\":\"response\",\"id\":\"r\",\"command\":\"list_sessions\",\"success\":true}\n")
+            .await
+            .expect("reply");
+        assert_eq!(read_line(&mut client).await["id"], "r");
+        // The host side never ends: the proxy cuts the client at its grace.
+        let fin_at = tokio::time::Instant::now();
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).await.expect("cut");
+        assert!(fin_at.elapsed() >= std::time::Duration::from_millis(PROXY_CLIENT_END_GRACE_MS));
+        proxy.await.expect("proxy");
+        drop(host);
     }
 
     // senpi#7388 review: a stopping host answers as stopping even when the hop also failed - `host_stopping`, never

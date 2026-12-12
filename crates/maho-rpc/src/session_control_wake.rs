@@ -172,11 +172,24 @@ const INBOX_ARM_ATTEMPT_MS: u64 = 200;
 pub struct InboxWatch {
     pub armed: BoxFuture<'static, ()>,
     stop: Arc<dyn Fn() + Send + Sync>,
+    /// Turns `true` once the arming task ended: its last sentinel write and the sentinel's removal are done.
+    arming_done: tokio::sync::watch::Receiver<bool>,
 }
 
 impl InboxWatch {
     pub fn stop(&self) {
         (self.stop)();
+    }
+
+    /// Settles once nothing this watch started still writes into the inbox directory (the arming sentinel's last
+    /// write and its removal), so a caller that removes the directory after it cannot race them (senpi#7892).
+    /// Arming ends on its own once [`stop`](Self::stop) ran, so after it this is bounded by one sentinel write.
+    pub fn stopped(&self) -> BoxFuture<'static, ()> {
+        let mut done = self.arming_done.clone();
+        Box::pin(async move {
+            // A dropped sender is an ended task too.
+            let _settled = done.wait_for(|done| *done).await;
+        })
     }
 
     pub fn stopper(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -241,8 +254,10 @@ pub async fn watch_inbox(
     let arm_error = on_error.clone();
     let directory = inbox_dir.display().to_string();
     let mut confirmed = confirm_rx.clone();
+    let (arming_done_tx, arming_done) = tokio::sync::watch::channel(false);
     let arming = tokio::spawn(async move {
         let seen = confirm_arm(&sentinel_path, &mut confirmed, &arm_stopped).await;
+        arming_done_tx.send_replace(true);
         match seen {
             Ok(false) if !arm_stopped.load(std::sync::atomic::Ordering::SeqCst) => {
                 arm_error(format!("inbox watch on {directory} was not confirmed"));
@@ -268,7 +283,11 @@ pub async fn watch_inbox(
         confirm_tx.send_replace(Some(false));
         drop(lock(&stop_watcher).take());
     });
-    Ok(InboxWatch { armed, stop })
+    Ok(InboxWatch {
+        armed,
+        stop,
+        arming_done,
+    })
 }
 
 async fn confirm_arm(

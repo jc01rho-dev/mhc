@@ -43,11 +43,24 @@ pub fn run_attached_tui(options: RunAttachedTuiOptions) -> Result<(), String> {
     maho_tui::keybindings::set_keybindings(manager.clone());
     let mut terminal = create_process_terminal();
     let host = Rc::new(AttachEditorHost::new(usize::from(terminal.rows())));
-    let view = Rc::new(RefCell::new(AttachedTui::new(
+    // The terminal user's own setting is this caller's answer; the host still decides with its own (senpi#7446).
+    let telemetry_settings = maho_core::settings_manager::SettingsManager::create(
+        &std::env::current_dir()
+            .map(|cwd| cwd.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        &agent_dir,
+        &maho_core::config::home_dir(),
+        false,
+    );
+    let telemetry_consent = maho_core::telemetry_consent::TelemetryConsent::from_permitted(
+        maho_core::telemetry::is_install_telemetry_enabled(&telemetry_settings, None),
+    );
+    let view = Rc::new(RefCell::new(AttachedTui::with_telemetry_consent(
         &options.theme,
         Arc::new(manager),
         host.clone(),
         None,
+        Some(telemetry_consent),
     )));
     view.borrow_mut().connect_with_startup(
         &options.address,
