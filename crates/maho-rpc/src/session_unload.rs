@@ -83,8 +83,12 @@ pub trait SessionUnloadPort: ReleaseSettlePort {
     fn other_requests(&self, session_id: &str) -> usize;
     /// Attachments held by connections other than the caller's.
     fn other_attachments(&self, session_id: &str) -> u64;
-    /// Open worker sessions on this host whose context names `durable_session_id` as parent or root.
-    async fn open_child_sessions(&self, durable_session_id: &str) -> usize;
+    /// The ids of the session rows registered on this host, in any lifecycle state, whose context names
+    /// `durable_session_id` as parent or root (senpi#7480): every such row, whether or not it names a session id.
+    async fn open_child_sessions(&self, durable_session_id: &str) -> Vec<String>;
+    /// How many such rows there are, counting rows with no session id too (the `children_live` refusal's count,
+    /// senpi#7480 review LOW 7).
+    async fn open_child_session_count(&self, durable_session_id: &str) -> usize;
     /// The park teardown, sealed `session_parked { reason: "unloaded" }`. `false` when another close owns it.
     async fn tear_down(&self, session_id: &str, session_path: &str) -> bool;
 }
@@ -252,6 +256,9 @@ fn replayed(replay: &EffectStatus, session_id: &str) -> Map<String, Value> {
     if let Some(dropped) = &replay.dropped {
         data.insert("dropped".into(), json!(dropped));
     }
+    if let Some(detached) = &replay.detached {
+        data.insert("detached".into(), json!(detached));
+    }
     extend(&mut data, effect_answer(replay, Some(session_id), true));
     data
 }
@@ -416,6 +423,7 @@ async fn claim_and_unload(
     if let Some(first) = still_blocked.first() {
         return fail(command, &ready, first, &handed_back).await;
     }
+    let wants_detached = command["children"] == "detach";
     if command["clearQueue"] == true {
         if let Some(effects) = ready.session.effect_session() {
             ClientAdmissions::clear_queued_for(&effects.effect_route());
@@ -454,10 +462,43 @@ async fn claim_and_unload(
         insert_dropped(&mut data, &handed_back);
         return answer(command, data);
     }
+    // Read only once this unload owns the close, so the answer names exactly the children it left running and
+    // none that opened and closed during the teardown (senpi#7480 review LOW 6). Only an unload that asked to
+    // detach names them: every other caller's answer keeps today's keys.
+    let detached = if wants_detached {
+        Some(port.open_child_sessions(&ready.durable_session_id).await)
+    } else {
+        None
+    };
+    // The children left running are recorded on the effect only by an unload that asked to detach: every other
+    // unload keeps its one `Done` transition.
+    let effect = match (
+        &effect,
+        command["effectId"].as_str(),
+        ready.session.effect_session(),
+        &detached,
+    ) {
+        (Some(_), Some(effect_id), Some(effects), Some(_)) => EffectLedger::for_session(&effects)
+            .await
+            .transition(
+                effect_id,
+                EffectState::Done,
+                EffectPatch {
+                    detached: detached.clone(),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .or(effect.clone()),
+        _ => effect,
+    };
     let mut data = Map::new();
     data.insert("outcome".into(), "unloaded".into());
     data.insert("sessionPath".into(), json!(ready.session_path));
     insert_dropped(&mut data, &handed_back);
+    if let Some(detached) = &detached {
+        data.insert("detached".into(), json!(detached));
+    }
     if let Some(closed) = &closed {
         data.insert(
             "graceful".into(),
@@ -559,7 +600,9 @@ async fn blockers(port: &dyn SessionUnloadPort, command: &Value, loaded: &Loaded
             ..Default::default()
         });
     }
-    let child_sessions = port.open_child_sessions(&loaded.durable_session_id).await;
+    let child_sessions = port
+        .open_child_session_count(&loaded.durable_session_id)
+        .await;
     if command["children"] != "detach" && (!child_sources.is_empty() || child_sessions > 0) {
         let what = if child_sessions > 0 {
             format!("{child_sessions} child session(s) open on this host")
@@ -864,6 +907,7 @@ mod tests {
         path: Option<String>,
         other_attachments: u64,
         children: usize,
+        children_after_teardown: Option<usize>,
         torn_down: AtomicUsize,
         tear_down_wins: bool,
     }
@@ -876,6 +920,7 @@ mod tests {
             path: Some("/s.jsonl".into()),
             other_attachments: 0,
             children: 0,
+            children_after_teardown: None,
             torn_down: AtomicUsize::new(0),
             tear_down_wins: true,
         }
@@ -917,9 +962,22 @@ mod tests {
         fn other_attachments(&self, _: &str) -> u64 {
             self.other_attachments
         }
-        async fn open_child_sessions(&self, durable: &str) -> usize {
+        async fn open_child_sessions(&self, durable: &str) -> Vec<String> {
             assert_eq!(durable, "durable");
-            self.children
+            let count = if self.torn_down.load(Ordering::SeqCst) > 0 {
+                self.children_after_teardown.unwrap_or(self.children)
+            } else {
+                self.children
+            };
+            (0..count).map(|n| format!("rpc-child-{n}")).collect()
+        }
+        async fn open_child_session_count(&self, durable: &str) -> usize {
+            assert_eq!(durable, "durable");
+            if self.torn_down.load(Ordering::SeqCst) > 0 {
+                self.children_after_teardown.unwrap_or(self.children)
+            } else {
+                self.children
+            }
         }
         async fn tear_down(&self, _: &str, path: &str) -> bool {
             assert_eq!(path, "/s.jsonl");
@@ -1007,6 +1065,64 @@ mod tests {
         let refused = unload_session(&port, &unload(json!({}))).await;
         assert_eq!(refused["data"]["reason"], "children_live");
         assert_eq!(refused["data"]["detail"], "child tasks still working");
+    }
+
+    // senpi#7480: a detaching unload names the children it left running (`[]` when none); any other unload adds no key.
+    #[tokio::test]
+    async fn a_detaching_unload_names_its_children_and_only_a_detaching_one() {
+        let mut port = port();
+        port.children = 2;
+        let detached = unload_session(&port, &unload(json!({"children":"detach"}))).await;
+        assert_eq!(detached["data"]["outcome"], "unloaded");
+        assert_eq!(
+            detached["data"]["detached"],
+            json!(["rpc-child-0", "rpc-child-1"])
+        );
+        port.children = 0;
+        let none = unload_session(&port, &unload(json!({"children":"detach"}))).await;
+        assert_eq!(none["data"]["outcome"], "unloaded");
+        assert_eq!(none["data"]["detached"], json!([]));
+        let plain = unload_session(&port, &unload(json!({}))).await;
+        assert_eq!(plain["data"]["outcome"], "unloaded");
+        assert!(plain["data"].get("detached").is_none());
+    }
+
+    // senpi#7480: the receipt names the same children, and a same-id retry replays them; a plain unload's has none.
+    #[tokio::test]
+    async fn a_detaching_unload_receipt_names_its_children_and_replays_them() {
+        let mut port = port();
+        port.children = 1;
+        *port.live.effects.lock().unwrap() = Some(Arc::new(FakeSession::new("unload-detach")));
+        let command = unload(json!({"effectId":"u-detach","children":"detach"}));
+        let first = unload_session(&port, &command).await;
+        assert_eq!(first["data"]["outcome"], "unloaded");
+        assert_eq!(first["data"]["detached"], json!(["rpc-child-0"]));
+        assert_eq!(first["data"]["effect"]["detached"], json!(["rpc-child-0"]));
+        let replay = unload_session(&port, &command).await;
+        assert_eq!(replay["data"]["outcome"], "unloaded");
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["data"]["detached"], json!(["rpc-child-0"]));
+        port.children = 0;
+        let plain = unload_session(&port, &unload(json!({"effectId":"u-plain"}))).await;
+        assert!(plain["data"].get("detached").is_none());
+        assert!(plain["data"]["effect"].get("detached").is_none());
+        let replay = unload_session(&port, &unload(json!({"effectId":"u-plain"}))).await;
+        assert_eq!(replay["data"]["replayed"], true);
+        assert!(replay["data"].get("detached").is_none());
+        EffectLedger::forget("unload-detach");
+        ClientAdmissions::forget("unload-detach");
+    }
+
+    // Review LOW 6: a child that opened and closed during the teardown is not named; the answer names the
+    // children still running once this unload owns the close.
+    #[tokio::test]
+    async fn a_detaching_unload_names_the_children_still_running_after_its_teardown() {
+        let mut port = port();
+        port.children = 2;
+        port.children_after_teardown = Some(1);
+        let answer = unload_session(&port, &unload(json!({"children":"detach"}))).await;
+        assert_eq!(answer["data"]["outcome"], "unloaded");
+        assert_eq!(answer["data"]["detached"], json!(["rpc-child-0"]));
     }
 
     #[tokio::test]

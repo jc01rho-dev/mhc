@@ -113,6 +113,9 @@ pub struct RpcEffectRecord {
     /// A refused unload's unwritten deliveries (senpi#7004), so a replay names them as the live refusal did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<EffectDeliveries>,
+    /// The child sessions an unload with `children: "detach"` left running (senpi#7480), so a replay names them too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached: Option<Vec<String>>,
     pub by: EffectActor,
     pub accepted_at: String,
     pub updated_at: String,
@@ -152,6 +155,9 @@ pub struct EffectStatus {
     /// A refused unload's admitted deliveries not yet written (`unload_session` `pending`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<EffectDeliveries>,
+    /// The child sessions an unload left running (`unload_session` `detached`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<EffectActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
