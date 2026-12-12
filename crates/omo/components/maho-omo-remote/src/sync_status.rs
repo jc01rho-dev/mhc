@@ -299,14 +299,28 @@ fn read_device(pin_dir: &Path, account: &str) -> Section<DeviceStatus> {
     }
 }
 
-/// The account's device rows, from the same local API read `mhc remote devices` uses.
-async fn read_devices(ctx: &RemoteContext) -> Section<Vec<StatusDevice>> {
+/// The account's device rows, from the same local API read `mhc remote devices` uses, sent only
+/// while the sign-in the report started with is still the stored one: a replaced sign-in's token
+/// must not ride beside the earlier sign-in's keys (#13138).
+async fn read_devices(
+    ctx: &RemoteContext,
+    sign_in: &crate::sync_sign_in::SyncSignIn,
+) -> Section<Vec<StatusDevice>> {
+    let store = store_of(ctx);
+    if let Some(refusal) = sign_in.check(&store).await.refusal() {
+        return Section::Failed(refusal.to_owned());
+    }
     let client = match ctx.connect().await {
         Ok(client) => client,
         Err(error) => return Section::Failed(error.reason),
     };
     let rows = client.devices().await;
     client.close().await;
+    // The sign-in can be replaced while the listing is in flight; the rows are then not this
+    // sign-in's either, so they are not reported.
+    if let Some(refusal) = sign_in.check(&store).await.refusal() {
+        return Section::Failed(refusal.to_owned());
+    }
     match rows {
         Ok(rows) => Section::Ok(
             rows.iter()
@@ -346,10 +360,13 @@ fn read_pending() -> Section<Vec<PendingJoin>> {
 }
 
 /// Collects every section. Each read is independent, so a failure in one leaves the others readable.
+///
+/// The account and the device listing are tied to one sign-in (#12945, #13138): the sign-in is
+/// snapshotted when the report starts, re-read before each of those reads, and the report names no
+/// account and lists no device when another sign-in replaced it meanwhile.
 pub async fn collect_sync_status(ctx: &RemoteContext) -> SyncStatusReport {
-    let account = mhc_relayd::RelaydConfig::load(&ctx.state_dir)
-        .unwrap_or_default()
-        .account;
+    let sign_in = crate::sync_sign_in::SyncSignIn::capture(&store_of(ctx)).await;
+    let account = read_account(ctx, &sign_in).await;
     let device_id = mhc_relayd::DeviceIdentity::load(&ctx.state_dir)
         .ok()
         .flatten()
@@ -359,7 +376,7 @@ pub async fn collect_sync_status(ctx: &RemoteContext) -> SyncStatusReport {
     let cwd = std::env::current_dir().unwrap_or_default();
     let pin_dir = sync_marks_dir(&env, &cwd);
     let device = read_device(&pin_dir, &account);
-    let devices = read_devices(ctx).await;
+    let devices = read_devices(ctx, &sign_in).await;
     let pending = read_pending();
     let engine = read_engine_sync_status(&ctx.agent_dir).await;
     SyncStatusReport {
@@ -370,6 +387,34 @@ pub async fn collect_sync_status(ctx: &RemoteContext) -> SyncStatusReport {
         pending,
         engine,
     }
+}
+
+/// This device's stored sign-in, where `mhc login` keeps it: the same home and origin the account
+/// verbs resolve.
+fn store_of(ctx: &RemoteContext) -> crate::account_store::FileAccountCredentialStore {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| ctx.state_dir.clone());
+    let api = maho_core::config::current_env()
+        .into_iter()
+        .find(|(key, _)| key == "OMO_SERVICE_API_URL")
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| "https://api.omo.dev".into());
+    crate::account_store::FileAccountCredentialStore::new(&home, &api)
+}
+
+/// The account this device is signed in to. A sign-in that another replaced while the report ran
+/// names no account here: the earlier sign-in's account must not be attributed to it (#13138).
+/// An unreadable sign-in store still shows the account - it is relayd.json's, not the credential's
+/// - and only the section that needs the sign-in reports that failure.
+async fn read_account(ctx: &RemoteContext, sign_in: &crate::sync_sign_in::SyncSignIn) -> String {
+    if sign_in.check(&store_of(ctx)).await == crate::sync_sign_in::SignInCheck::Replaced {
+        return String::new();
+    }
+    mhc_relayd::RelaydConfig::load(&ctx.state_dir)
+        .unwrap_or_default()
+        .account
 }
 
 const USAGE: &str = "usage: mhc sync <status> [--json]\n\n  status   this device's memory sync: the account, this device's join and switch, the\n           account's devices, pending join requests and whether an engine runs here";
