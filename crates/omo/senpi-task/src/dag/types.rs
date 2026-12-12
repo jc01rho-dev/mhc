@@ -366,9 +366,19 @@ impl TryFrom<u8> for SchemaVersion1 {
     }
 }
 
+/// The live children a settled run owes a stop; a repeated cancel is what clears it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DagOutstandingStop {
+    pub live_task_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DagRunSnapshot {
+    /// The children a settled run still owns that no node of it runs: the stop it owes (#11381).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outstanding_stop: Option<DagOutstandingStop>,
     pub schema_version: SchemaVersion1,
     pub run_id: DagRunId,
     pub run_key: String,

@@ -1781,3 +1781,119 @@ fn given_a_failed_run_that_owns_an_unattached_live_child_when_cancelled_then_the
     );
     assert_eq!(scheduler.snapshot().status, DagRunStatus::Failed);
 }
+
+/// omo#12134: a node whose child finishes and then resumes on its own is followed again: the node
+/// returns to running and folds the resumed run's outcome.
+#[test]
+fn given_a_completed_node_whose_child_resumes_on_its_own_then_the_node_follows_the_resumed_run() {
+    let (fixture, manager) = scripted(
+        definition(vec![node("a", &[]), node("b", &[])]),
+        FakeOptions {
+            manual: true,
+            ..Default::default()
+        },
+    );
+    let first = event_signal(&fixture.scheduler, |event| {
+        matches!(&event.payload, DagRunEventPayload::NodeTransitioned { node_id, to, .. }
+            if node_id == "a" && *to == DagNodeState::Completed)
+    });
+    let followed = event_signal(&fixture.scheduler, |event| {
+        matches!(&event.payload, DagRunEventPayload::NodeTransitioned {
+            node_id,
+            from,
+            to,
+            reason: DagNodeTransitionReason::Resumed,
+        } if node_id == "a" && *from == DagNodeState::Completed && *to == DagNodeState::Running)
+    });
+    let run = run_in_background(&fixture.scheduler);
+    manager.when_waiting("a");
+    manager.when_waiting("b");
+    manager.complete("a", TaskStatus::Completed);
+    recv_within(&first, "node a completes");
+    let task_id = attached_task_id(&fixture, "a").expect("attached task");
+
+    manager.reopen("a");
+    fixture
+        .scheduler
+        .options
+        .task_manager
+        .announce_self_resumed_for_test(&task_id);
+    recv_within(&followed, "node a follows the resumed run");
+    manager.complete("a", TaskStatus::Completed);
+    manager.complete("b", TaskStatus::Completed);
+
+    let record = recv_within(&run, "run settles").expect("run");
+    assert_eq!(record.status, DagRunStatus::Completed);
+    assert!(
+        record
+            .nodes
+            .iter()
+            .all(|node| node.state == DagNodeState::Completed),
+        "{:?}",
+        record.nodes
+    );
+}
+
+/// #10057: children that finish while later nodes are still being admitted are folded right away.
+#[test]
+fn given_a_child_that_finished_during_admission_when_the_batch_checks_then_its_node_folds_at_once()
+{
+    use crate::state::{TaskRecordInput, create_task_record};
+
+    let fixture = fixture(definition(vec![node("a", &[]), node("b", &["a"])]), 5);
+    let context = &fixture.scheduler;
+    context
+        .journal
+        .append(DagRunEventPayload::RunStarted { generation: 1 })
+        .expect("run started");
+    transition(
+        context,
+        &"a".to_string(),
+        DagNodeState::Running,
+        DagNodeTransitionReason::Started,
+    );
+    context
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap()
+        .insert("a".to_string(), "task-a".to_string());
+    let owner = owner(context, &"a".to_string());
+    let mut finished = create_task_record(
+        TaskRecordInput {
+            name: Some("a".into()),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+            depth: 1,
+            category: Some("quick".into()),
+            execution_mode: "in-process".into(),
+            model: "fake-model".into(),
+            owner: Some(owner),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("record");
+    finished.status = TaskStatus::Completed;
+    finished.final_response = Some("done a".into());
+    context
+        .state
+        .settlement_tx
+        .send(SchedulerWake::Settled(
+            "a".to_string(),
+            "task-a".to_string(),
+            AttachedTaskSettlement::Record(Box::new(finished)),
+        ))
+        .expect("settlement queued");
+
+    assert!(fold_finished_children(context).expect("fold"));
+
+    let snapshot = context.journal.snapshot();
+    assert_eq!(
+        node_by_id(&snapshot, &"a".to_string()).expect("node").state,
+        DagNodeState::Completed
+    );
+    assert!(attached_is_empty(context));
+    assert!(is_runnable(&snapshot, &"b".to_string()));
+    assert!(!fold_finished_children(context).expect("nothing left to fold"));
+}

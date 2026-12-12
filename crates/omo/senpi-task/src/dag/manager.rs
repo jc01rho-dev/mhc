@@ -316,7 +316,7 @@ impl DagRunHandle {
     pub fn snapshot(&self) -> Result<DagRunSnapshot, DagManagerError> {
         self.manager
             .owned_record(&self.run_id, &self.parent_session_id)
-            .map(|record| project_snapshot_with_state_dir(record, Some(&self.manager.state_dir)))
+            .map(|record| self.manager.project_snapshot(record))
     }
 }
 
@@ -380,9 +380,27 @@ struct DagManagerInner {
     materialize_skills: Option<DagMaterializeSkills>,
     summary_cache: std::sync::Mutex<HashMap<DagRunId, CachedRunSummary>>,
     state_dir: PathBuf,
+    outstanding_stop: std::sync::Mutex<Option<DagOutstandingStopSource>>,
 }
 
+/// Reads the stop a settled run owes from the task records the DAG layer does not own.
+pub type DagOutstandingStopSource =
+    Arc<dyn Fn(&DagRunRecordV1) -> Option<crate::dag::types::DagOutstandingStop> + Send + Sync>;
+
 impl DagManagerInner {
+    /// The snapshot of `record`, with the stop its run owes when a source for it is installed.
+    fn project_snapshot(&self, record: DagRunRecordV1) -> DagRunSnapshot {
+        let source = self
+            .outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let outstanding_stop = source.and_then(|source| source(&record));
+        let mut snapshot = project_snapshot_with_state_dir(record, Some(&self.state_dir));
+        snapshot.outstanding_stop = outstanding_stop;
+        snapshot
+    }
+
     fn owned_record(
         &self,
         run_id: &DagRunId,
@@ -450,6 +468,7 @@ pub fn create_dag_manager(options: DagManagerOptions) -> DagManager {
             materialize_skills: options.materialize_skills,
             summary_cache: std::sync::Mutex::new(HashMap::new()),
             state_dir,
+            outstanding_stop: std::sync::Mutex::new(None),
         }),
     }
 }
@@ -502,7 +521,16 @@ impl DagManager {
     ) -> Result<DagRunSnapshot, DagManagerError> {
         self.inner
             .owned_record(run_id, parent_session_id)
-            .map(|record| project_snapshot_with_state_dir(record, Some(&self.inner.state_dir)))
+            .map(|record| self.inner.project_snapshot(record))
+    }
+
+    /// Installs the reader of the stop a settled run owes (its live children no node runs).
+    pub fn set_outstanding_stop_source(&self, source: DagOutstandingStopSource) {
+        *self
+            .inner
+            .outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
     }
 
     pub fn record(
@@ -1692,6 +1720,7 @@ fn project_snapshot_with_state_dir(
         diagnostics: record.diagnostics,
         amend_history: record.amend_history,
         lease_holder_pid: record.lease_holder_pid,
+        outstanding_stop: None,
     }
 }
 

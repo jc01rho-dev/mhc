@@ -594,6 +594,7 @@ fn project_snapshot(record: DagRunRecordV1) -> DagRunSnapshot {
         diagnostics: record.diagnostics,
         amend_history: record.amend_history,
         lease_holder_pid: record.lease_holder_pid,
+        outstanding_stop: None,
     }
 }
 

@@ -273,6 +273,8 @@ struct Inner {
     child_pause: Arc<dyn crate::pause::ports::ChildPausePort>,
     held_callback: Option<crate::manager::start_admission::HeldCallback>,
     dag_send_gate: Mutex<Option<crate::manager::types::DagSendGate>>,
+    owner_resume_fence: Mutex<Option<crate::manager::types::OwnerResumeFence>>,
+    self_resumed_listeners: Mutex<SelfResumedListeners>,
     host_transport: Option<Arc<dyn crate::lifecycle::HostTransport>>,
     on_child_liveness: Option<crate::manager::types::ChildLivenessCallback>,
     liveness_notice_timer: Option<crate::manager::types::LivenessNoticeTimer>,
@@ -379,6 +381,13 @@ fn spawn_grant(grant: Grant) {
 
 /// Cheap cloneable handle onto one manager instance.
 #[derive(Clone)]
+/// Per-task listeners told that a settled task reopened itself (`subscribe_self_resumed`).
+#[derive(Default)]
+struct SelfResumedListeners {
+    next_id: u64,
+    by_task: HashMap<String, Vec<(u64, Arc<dyn Fn() + Send + Sync>)>>,
+}
+
 pub struct TaskManager {
     inner: Arc<Inner>,
 }
@@ -461,6 +470,28 @@ fn log(message: &str, task_id: &str, error: &dyn std::fmt::Display) {
     utils::logger::log(
         message,
         Some(&json!({ "taskId": task_id, "error": error.to_string() })),
+    );
+}
+
+/// The durable trace of a turn a settled child started on its own that its owner refused.
+fn refuse_self_resumed_turn(inner: &Inner, task_id: &str, reason: &str, disposition: &str) {
+    let result = inner.store.append_event(
+        task_id,
+        &PersistedTaskEvent {
+            event_type: "task_self_resume_refused".to_string(),
+            payload: json!({ "reason": reason, "disposition": disposition }),
+        },
+    );
+    if let Err(error) = result {
+        log(
+            "senpi-task self-resume refusal event failed",
+            task_id,
+            &error,
+        );
+    }
+    utils::logger::log(
+        "senpi-task refused a run a settled DAG child started on its own",
+        Some(&json!({ "taskId": task_id, "reason": reason, "disposition": disposition })),
     );
 }
 
@@ -587,6 +618,8 @@ impl TaskManager {
                 traceparent_for: options.traceparent_for,
                 held_callback: options.on_held_admission,
                 dag_send_gate: Mutex::new(None),
+                owner_resume_fence: Mutex::new(None),
+                self_resumed_listeners: Mutex::new(SelfResumedListeners::default()),
                 host_transport: options.host_transport,
                 on_child_liveness: options.on_child_liveness,
                 liveness_notice_timer: options.liveness_notice_timer,
@@ -1989,6 +2022,52 @@ impl TaskManager {
         *lock(&self.inner.dag_send_gate) = Some(gate);
     }
 
+    /// Installs the owner's fence on a turn a settled child starts on its own: it is asked before the
+    /// child's record reopens, and may stop the turn (retire the child, or hold it as it is).
+    pub fn set_owner_resume_fence(&self, fence: crate::manager::types::OwnerResumeFence) {
+        *lock(&self.inner.owner_resume_fence) = Some(fence);
+    }
+
+    /// Tells the self-resume listeners of `task_id` as the manager does after a reopen.
+    #[cfg(test)]
+    pub(crate) fn announce_self_resumed_for_test(&self, task_id: &str) {
+        self.inner.announce_self_resumed(task_id);
+    }
+
+    /// `listener` runs after the settled task `task_id` reopened itself with a turn it started on its
+    /// own, so an owner that folded the earlier outcome can watch the task for this run's end.
+    pub fn subscribe_self_resumed(
+        &self,
+        task_id: &str,
+        listener: Arc<dyn Fn() + Send + Sync>,
+    ) -> crate::manager::child_handle::Unsubscribe {
+        let id = {
+            let mut listeners = lock(&self.inner.self_resumed_listeners);
+            listeners.next_id += 1;
+            let id = listeners.next_id;
+            listeners
+                .by_task
+                .entry(task_id.to_string())
+                .or_default()
+                .push((id, listener));
+            id
+        };
+        let inner = Arc::downgrade(&self.inner);
+        let task_id = task_id.to_string();
+        Box::new(move || {
+            let Some(inner) = inner.upgrade() else {
+                return;
+            };
+            let mut listeners = lock(&inner.self_resumed_listeners);
+            if let Some(entries) = listeners.by_task.get_mut(&task_id) {
+                entries.retain(|(entry, _)| *entry != id);
+                if entries.is_empty() {
+                    listeners.by_task.remove(&task_id);
+                }
+            }
+        })
+    }
+
     pub fn send_to_task(&self, input: &SendInput) -> Result<SendOutcome, SteeringError> {
         if let Some(record) = self
             .inner
@@ -3343,6 +3422,22 @@ fn steering_port(
 }
 
 impl Inner {
+    fn announce_self_resumed(&self, task_id: &str) {
+        let listeners: Vec<Arc<dyn Fn() + Send + Sync>> = lock(&self.self_resumed_listeners)
+            .by_task
+            .get(task_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(_, listener)| Arc::clone(listener))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for listener in listeners {
+            listener();
+        }
+    }
+
     fn resolve_cancel_id(&self, id_or_name: &str) -> Option<String> {
         if let Some(record) = self.try_load(id_or_name) {
             return Some(record.task_id);
@@ -4915,6 +5010,35 @@ impl Inner {
             if !record.status.is_terminal() {
                 return;
             }
+            // The owner decides before the record reopens whether this turn may run at all (#11381).
+            let fence = lock(&inner.owner_resume_fence).clone();
+            let mut retire = false;
+            if record.owner.is_some()
+                && let Some(fence) = fence
+            {
+                match fence(&record) {
+                    crate::manager::types::OwnerResumeVerdict::Allow => {}
+                    crate::manager::types::OwnerResumeVerdict::Hold { reason } => {
+                        // The turn is stopped and the child stays as finished and revivable as it was.
+                        refuse_self_resumed_turn(&inner, &resumed_id, &reason, "hold");
+                        let aborting = Arc::clone(&handle);
+                        std::thread::spawn(move || {
+                            if let Err(error) = aborting.abort() {
+                                log(
+                                    "senpi-task self-resumed hold abort failed",
+                                    aborting.task_id(),
+                                    &error,
+                                );
+                            }
+                        });
+                        return;
+                    }
+                    crate::manager::types::OwnerResumeVerdict::Retire { reason } => {
+                        refuse_self_resumed_turn(&inner, &resumed_id, &reason, "retire");
+                        retire = true;
+                    }
+                }
+            }
             record.notification.run_epoch += 1;
             record.run_start_epoch = record.notification.run_epoch;
             record.status = TaskStatus::Running;
@@ -4946,12 +5070,9 @@ impl Inner {
             }
             drop(publication);
             inner.reacquire_for_revive(&resumed_id, record.notification.run_epoch);
-            // A finished workflow child that starts work on its own after its node moved to a newer
-            // attempt, its node was removed or its run was cancelled is stopped.
-            let gate = lock(&inner.dag_send_gate).clone();
-            if let (Some(owner), Some(gate)) = (record.owner.as_ref(), gate)
-                && gate(owner, &resumed_id).is_some()
-            {
+            if retire {
+                // A turn of a superseded or removed claim, or of a cancelled run, is stopped with the
+                // record it just reopened.
                 let epoch = record.notification.run_epoch;
                 let stop_id = resumed_id.clone();
                 let stopping = TaskManager { inner };
@@ -4976,7 +5097,10 @@ impl Inner {
                         Some(&json!({ "error": error.to_string() })),
                     );
                 }
+                return;
             }
+            // Owners that folded the earlier outcome (a DAG node) re-watch the task for this run's end.
+            inner.announce_self_resumed(&resumed_id);
         }));
         let liveness = self.subscribe_liveness(handle, task_id);
         Box::new(move || {
