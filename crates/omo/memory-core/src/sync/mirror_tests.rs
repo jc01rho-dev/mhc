@@ -530,4 +530,31 @@ mod lifecycle {
         assert!(git(&bare, &["log", "--oneline", "main"]).status.success());
         assert_eq!(mirror.status().ahead_count, 0);
     }
+
+    #[test]
+    fn given_a_push_log_past_the_cap_when_the_hook_pushes_then_only_the_newest_lines_remain() {
+        let root = tempdir().expect("tempdir");
+        let repo = create_repo(root.path());
+        let bare = create_bare(root.path(), "bare");
+        let mirror = MirrorSync::new(&repo);
+        let set = mirror
+            .set(&format!("file://{}", bare.display()))
+            .expect("set");
+        assert!(set.pushed, "{}", set.detail);
+        let old: Vec<String> = (0..PUSH_LOG_MAX_LINES + 500)
+            .map(|index| format!("old attempt {index}"))
+            .collect();
+        fs::write(mirror_log_path(&repo.dir), format!("{}\n", old.join("\n"))).expect("seed log");
+
+        let commit = commit_file(&repo.dir, "system/persona.md", "capped\n");
+
+        assert!(commit.status.success());
+        let log = read_log(&repo.dir);
+        let lines: Vec<&str> = log.lines().filter(|line| !line.is_empty()).collect();
+        assert!(lines.len() <= PUSH_LOG_MAX_LINES, "{} lines", lines.len());
+        assert_eq!(lines.last().copied(), Some("exit=0"));
+        assert!(!lines.contains(&"old attempt 0"));
+        let newest_old = format!("old attempt {}", old.len() - 1);
+        assert!(lines.contains(&newest_old.as_str()));
+    }
 }

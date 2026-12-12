@@ -16,6 +16,8 @@ pub struct GitMaintenanceOptions {
 pub enum GitMaintenanceResult {
     Skipped {
         loose_objects: usize,
+        packs_before: usize,
+        packs_after: usize,
     },
     IntervalSuppressed,
     Packed {
@@ -23,6 +25,28 @@ pub enum GitMaintenanceResult {
         loose_objects_after: usize,
     },
 }
+
+/// Packs loose objects, and folds the transfer packs a long-lived sync collects (#15139): each sync
+/// round can receive a full-size pack, and nothing else ever consolidates them, so a repo reached
+/// 29 GiB of 780 packs for a 112 MiB tree. Commits never run `gc --auto` (`gc.auto=0`, so a commit is
+/// never held up by a repack), so without this a long-lived repo collects tens of thousands of loose
+/// objects and every history walk slows down. git's `loose-objects` task writes them into a new pack
+/// (it deletes loose copies only of objects that were already packed before it ran), then
+/// `prune-packed` deletes the loose copies of everything now in a pack. The fold is a geometric
+/// repack (#15420): it rolls the packs that break a factor-2 size progression, so equal-sized
+/// duplicate transfer packs merge into one, and it carries every object of the packs it rolls
+/// (unreachable ones included, none loosened), so it is safe while other processes keep committing.
+/// Overlapping passes are kept apart by the caller's lock, not by git. (`incremental-repack` is left
+/// out: it needs a multi-pack-index and fails on a repo that never had one.)
+const MAX_PACKS_BEFORE_REPACK: usize = 16;
+
+/// Reflogs and unreachable objects are dropped only past these grace periods (#15418), so the fresh
+/// objects of a writer committing during the pass are never pruned. Pruning comes before the loose
+/// pass: that pass packs every loose object, unreachable ones included, and `git prune` deletes
+/// loose objects only.
+const REFLOG_EXPIRE: &str = "30.days.ago";
+const REFLOG_EXPIRE_UNREACHABLE: &str = "1.day.ago";
+const PRUNE_EXPIRE: &str = "2.weeks.ago";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitMaintenanceError {
@@ -52,7 +76,49 @@ pub fn run_memory_repo_maintenance(
     options: &GitMaintenanceOptions,
     cancelled: &AtomicBool,
 ) -> Result<GitMaintenanceResult, GitMaintenanceError> {
-    let loose_before = count_loose_objects(
+    let (_, packs_before) = count_objects(
+        repo,
+        options.timeout_ms,
+        cancelled,
+        options.executable.as_deref(),
+    )?;
+    if packs_before >= MAX_PACKS_BEFORE_REPACK {
+        run_git(
+            repo,
+            &["repack", "-d", "-l", "--geometric=2", "--quiet"],
+            options.timeout_ms,
+            cancelled,
+            options.executable.as_deref(),
+        )?;
+        ensure_not_cancelled(cancelled)?;
+    }
+    let reflog_expire = format!("--expire={REFLOG_EXPIRE}");
+    let reflog_expire_unreachable = format!("--expire-unreachable={REFLOG_EXPIRE_UNREACHABLE}");
+    run_git(
+        repo,
+        &[
+            "reflog",
+            "expire",
+            &reflog_expire,
+            &reflog_expire_unreachable,
+            "--all",
+        ],
+        options.timeout_ms,
+        cancelled,
+        options.executable.as_deref(),
+    )?;
+    ensure_not_cancelled(cancelled)?;
+    let prune_expire = format!("--expire={PRUNE_EXPIRE}");
+    run_git(
+        repo,
+        &["prune", &prune_expire],
+        options.timeout_ms,
+        cancelled,
+        options.executable.as_deref(),
+    )?;
+    ensure_not_cancelled(cancelled)?;
+    // Decided on the count after the fold (#15429): the fold can pack most of the loose objects.
+    let (loose_before, packs_after) = count_objects(
         repo,
         options.timeout_ms,
         cancelled,
@@ -61,6 +127,8 @@ pub fn run_memory_repo_maintenance(
     if loose_before < options.min_loose_objects {
         return Ok(GitMaintenanceResult::Skipped {
             loose_objects: loose_before,
+            packs_before,
+            packs_after,
         });
     }
     run_git(
@@ -70,9 +138,7 @@ pub fn run_memory_repo_maintenance(
         cancelled,
         options.executable.as_deref(),
     )?;
-    if cancelled.load(Ordering::Acquire) {
-        return Err(GitMaintenanceError::Aborted);
-    }
+    ensure_not_cancelled(cancelled)?;
     run_git(
         repo,
         &["prune-packed", "--quiet"],
@@ -124,12 +190,12 @@ pub fn maintain_repository(
     run_memory_repo_maintenance(repo, options, cancelled)
 }
 
-fn count_loose_objects(
+fn count_objects(
     repo: &Path,
     timeout_ms: u64,
     cancelled: &AtomicBool,
     executable: Option<&Path>,
-) -> Result<usize, GitMaintenanceError> {
+) -> Result<(usize, usize), GitMaintenanceError> {
     let output = run_git(
         repo,
         &["count-objects", "-v"],
@@ -137,14 +203,33 @@ fn count_loose_objects(
         cancelled,
         executable,
     )?;
-    let count = output
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("count: ")
-                .and_then(|value| value.parse::<usize>().ok())
-        })
-        .unwrap_or(0);
-    Ok(count)
+    let field = |name: &str| {
+        output
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(name)
+                    .and_then(|value| value.parse::<usize>().ok())
+            })
+            .unwrap_or(0)
+    };
+    Ok((field("count: "), field("packs: ")))
+}
+
+fn count_loose_objects(
+    repo: &Path,
+    timeout_ms: u64,
+    cancelled: &AtomicBool,
+    executable: Option<&Path>,
+) -> Result<usize, GitMaintenanceError> {
+    let (loose_objects, _) = count_objects(repo, timeout_ms, cancelled, executable)?;
+    Ok(loose_objects)
+}
+
+fn ensure_not_cancelled(cancelled: &AtomicBool) -> Result<(), GitMaintenanceError> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(GitMaintenanceError::Aborted);
+    }
+    Ok(())
 }
 
 fn run_git(
@@ -157,12 +242,23 @@ fn run_git(
     if cancelled.load(Ordering::Acquire) {
         return Err(GitMaintenanceError::Aborted);
     }
-    let mut child = Command::new(executable.unwrap_or_else(|| Path::new("git")))
+    let mut command = Command::new(executable.unwrap_or_else(|| Path::new("git")));
+    command
         .args(args)
         .current_dir(repo)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A maintenance pass owns its git: the repack it starts runs pack-objects as a grandchild, and a
+    // pass stopped on abort or timeout must stop that grandchild too, or it keeps writing a pack
+    // behind the next pass (#15429). Only maintenance does this; a commit's backgrounded mirror push
+    // must outlive the commit.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
         .spawn()
         .map_err(|error| GitMaintenanceError::Io(error.to_string()))?;
     CHILD_PID.store(u64::from(child.id()), Ordering::Release);
@@ -172,6 +268,45 @@ fn run_git(
 #[cfg(test)]
 pub fn child_pid_for_tests() -> u32 {
     CHILD_PID.load(Ordering::Acquire) as u32
+}
+
+/// Stop a maintenance git and everything it started: the repack it runs holds `pack-objects` as a
+/// grandchild, so a stopped pass signals the whole process group, gives git a grace period to
+/// remove its own lock and temporary files, and only then forces it.
+fn terminate_child(child: &mut std::process::Child) -> std::io::Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        signal_tree(child.id(), libc::SIGTERM);
+        let grace = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < grace {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        signal_tree(child.id(), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    child.kill()?;
+    Ok(())
+}
+
+/// Signal the child's process group (it leads one when spawned by `run_git`), falling back to the
+/// child alone when it has no group of its own (an injected executable in a test).
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn signal_tree(pid: u32, signal: i32) {
+    let pid = pid as libc::pid_t;
+    // SAFETY: kill takes only a pid and a signal number; a stale pid answers ESRCH.
+    if unsafe { libc::kill(-pid, signal) } != 0 {
+        // SAFETY: the same call, now aimed at the single child.
+        unsafe {
+            libc::kill(pid, signal);
+        }
+    }
 }
 
 pub fn run_child(
@@ -243,7 +378,7 @@ pub fn run_child_with_start<F: FnOnce()>(
     let status = match status {
         Some(status) => status,
         None => {
-            let kill_error = child.kill().err();
+            let kill_error = terminate_child(child).err();
             let wait_error = child.wait().err();
             let out_error = out_reader
                 .join()

@@ -105,8 +105,9 @@ pub fn mirror_log_path(repo_dir: &Path) -> PathBuf {
 }
 
 /// The post-commit snippet the hook installer embeds.
-pub fn get_post_commit_hook_script() -> &'static str {
-    "#!/bin/sh\n\
+pub fn get_post_commit_hook_script() -> String {
+    format!(
+        "#!/bin/sh\n\
 # Push memory commits to the configured memory-repository mirror.\n\
 # Installed by omo memory-core. Do not edit by hand - regenerated on startup.\n\
 url=$(git config --local --get omo.memoryRepository.url 2>/dev/null)\n\
@@ -124,6 +125,10 @@ push_to_mirror() {\n\
     git push --quiet \"$url\" \"$branch:$branch\" 2>&1\n\
     echo \"exit=$?\"\n\
   } >> \"$log\" 2>&1\n\
+  # A concurrent push's append can be lost to the trim; the log is diagnostics only.\n\
+  if [ $(( $(wc -l < \"$log\") )) -gt {} ]; then\n\
+    tail -n {} \"$log\" > \"$log.tmp.$$\" && mv -f \"$log.tmp.$$\" \"$log\"\n\
+  fi\n\
 }\n\
 \n\
 if [ \"$OMO_MEMORY_PUSH_SYNC\" = \"1\" ]; then\n\
@@ -135,7 +140,9 @@ fi\n\
 # commit wait for it (omo #10199). A bare exec redirects for good; a redirect on the function\n\
 # call would make dash keep saved copies of the originals open for the whole push.\n\
 ( exec </dev/null >/dev/null 2>&1; push_to_mirror ) &\n\
-exit 0\n"
+exit 0\n",
+        PUSH_LOG_MAX_LINES
+    )
 }
 
 fn describe(result: &GitExecResult) -> String {
