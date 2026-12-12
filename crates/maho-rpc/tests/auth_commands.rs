@@ -622,20 +622,24 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
         eprintln!("stop-test: first turn started");
 
         // The person's input queues behind the running turn; the bot's does too, unmarked.
+        eprintln!("stop-test: before person input");
         let person = send(
         &input_handler,
         json!({"id":"q1","type":"follow_up","message":"run me next","clientMessageId":"kept-input","origin":"person"}),
     )
     .await;
         assert_eq!(person["success"], true, "{person}");
+        eprintln!("stop-test: person input queued");
         let bot = send(
         &input_handler,
         json!({"id":"q2","type":"follow_up","message":"automatic","clientMessageId":"bot-input"}),
     )
     .await;
         assert_eq!(bot["success"], true, "{bot}");
+        eprintln!("stop-test: bot input queued");
 
         // The Stop keeps only the person's input and names it.
+        eprintln!("stop-test: before stop");
         let stopped = send(
             &handler,
             json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}),
