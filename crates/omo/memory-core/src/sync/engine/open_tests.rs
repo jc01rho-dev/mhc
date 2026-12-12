@@ -3,7 +3,7 @@ use crate::sync::engine::ports::*;
 
 struct Never;
 impl Transport for Never {
-    fn pull(&self, _: u64, _: usize) -> PortFuture<'_, PullPage> {
+    fn pull(&self, _: u64, _: usize, _: Option<u64>) -> PortFuture<'_, PullPage> {
         Box::pin(async { Err(EngineError::Network) })
     }
     fn download<'a>(&'a self, _: &'a str) -> PortFuture<'a, Vec<u8>> {

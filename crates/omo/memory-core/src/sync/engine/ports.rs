@@ -79,13 +79,18 @@ pub struct AppendRequest {
     pub epoch: u64,
     pub link: String,
     pub record_sig: String,
+    /// The sealed object itself, sent in the append instead of an upload (`upload_id` is then
+    /// ignored).
+    pub inline: Option<Vec<u8>>,
 }
 
 pub struct StreamHandlers {
     /// `sync.advanced` / `sync.keyring.changed`: a trigger carrying the advertised head, never data.
     pub on_advanced: Rc<dyn Fn(u64)>,
-    /// The stream connected (true) or dropped (false); while down the engine polls.
-    pub on_connected: Rc<dyn Fn(bool)>,
+    /// The stream connected (true), or it is down (false): it dropped, or a connect attempt
+    /// failed, `cause` naming why (the HTTP status and code, or the error). Sent again on every
+    /// failed retry; while down the engine polls.
+    pub on_connected: Rc<dyn Fn(bool, Option<&str>)>,
 }
 
 pub type Unsubscribe = Box<dyn FnOnce()>;
@@ -150,8 +155,10 @@ pub trait FreezeSettler {
 }
 
 pub trait Transport {
-    /// Entries with `seq > after`, in sequence order, at most `limit` of them.
-    fn pull(&self, after: u64, limit: usize) -> PortFuture<'_, PullPage>;
+    /// Entries with `seq > after`, in sequence order, at most `limit` of them. `advertised` is the
+    /// highest head the event stream announced: a transport may answer from the entries alone when
+    /// they reach it, instead of reading the head first.
+    fn pull(&self, after: u64, limit: usize, advertised: Option<u64>) -> PortFuture<'_, PullPage>;
     /// Object bytes, fetched through the Worker after the account check.
     fn download<'a>(&'a self, object_id: &'a str) -> PortFuture<'a, Vec<u8>>;
     /// Reserve exactly `size` bytes with this SHA-256; returns the upload id.
@@ -162,6 +169,11 @@ pub trait Transport {
     /// with a base that its own landed append has already moved, and answering "stale" there would
     /// duplicate it.
     fn append(&self, request: AppendRequest) -> PortFuture<'_, AppendResult>;
+    /// The largest batch the service takes inline in the append; 0 when it does not (send an
+    /// upload). Optional like upstream's `inlineBytes?()`: the default takes none.
+    fn inline_bytes(&self) -> usize {
+        0
+    }
     /// Subscribe to the account event stream; returns the unsubscribe.
     fn subscribe(&self, handlers: StreamHandlers) -> Unsubscribe;
 }
@@ -256,6 +268,19 @@ pub struct SealedBatch {
 // Binary record framing: type, space id, key length, and body length.
 const DEFAULT_RECORD_FRAMING_BYTES: usize = 1 + 16 + 2 + 4;
 
+/// This session's own sealed batch as the service appended it: what the chain needs to take it
+/// without reading it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendedBatch {
+    pub seq: u64,
+    pub base_seq: u64,
+    /// Hex SHA-256 of the object bytes, as the journal keeps it.
+    pub digest: String,
+    pub epoch: u64,
+    pub link: String,
+    pub record_sig: String,
+}
+
 /// The outgoing half of the crypto port: encrypt and sign a batch for upload.
 pub trait Sealer {
     /// Maximum plaintext payload accepted by receivers for a single batch.
@@ -276,6 +301,12 @@ pub trait Sealer {
         base_seq: u64,
         payload: &'a BatchPayload,
     ) -> PortFuture<'a, SealedBatch>;
+
+    /// The service appended this session's own sealed batch at `own.seq`: the chain may take it
+    /// without reading it back. Optional: a sealer without a chain ignores it.
+    fn appended(&self, _own: AppendedBatch) -> PortFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// The item model (device API) as the engine uses it.

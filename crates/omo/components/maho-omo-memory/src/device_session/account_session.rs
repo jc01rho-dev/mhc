@@ -12,7 +12,7 @@ use memory_core::sync::{
         anchor::ChainAnchor,
         build::{BuildBatchInput, build_batch, sign_record},
         chain::{AppendOutcome, ChainState, ChainStep, append_entries, empty_chain},
-        entry::SyncRecordFields,
+        entry::{BatchEntry, SyncAuthor, SyncEntry, SyncRecordFields},
         links::next_link,
         open::{BatchBinding, OpenOutcome, open_batch},
         rejection::RejectionCounter,
@@ -182,6 +182,28 @@ impl Chain {
             }
         }
         Ok(())
+    }
+    /// Walks this device's own batch, which the service just appended at `entry.seq`, onto the
+    /// verified chain without reading it back (#14476): the next seal on that base needs its link.
+    async fn accept_own(&mut self, entry: SyncEntry) {
+        let head = self.state.head().map_or(0, |head| head.seq);
+        if self.refused || head.checked_add(1) != Some(entry.seq()) {
+            return;
+        }
+        let mut trial = RejectionCounter::default();
+        let AppendOutcome::Accepted { state, steps } =
+            append_entries(&self.state, &[entry.wire()], &mut trial)
+        else {
+            return;
+        };
+        self.state = state;
+        for step in steps {
+            let seq = match &step {
+                ChainStep::Batch(batch) => batch.seq,
+                ChainStep::Keyring { seq, .. } | ChainStep::Vetoed { seq } => *seq,
+            };
+            self.positions.insert(seq, step);
+        }
     }
     fn epoch_key(&self, epoch: u64) -> Option<Vec<u8>> {
         let authority = self.state.authority()?;
@@ -411,6 +433,36 @@ impl Sealer for Crypto {
                 link,
                 record_sig,
             })
+        })
+    }
+
+    fn appended(&self, own: AppendedBatch) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            let keys = self.0.lock().await.keyring.public_keys();
+            let mut chain = self.0.lock().await;
+            let principal = chain.keyring.principal();
+            let account = chain.account.clone();
+            chain
+                .accept_own(SyncEntry::Batch(BatchEntry {
+                    seq: own.seq,
+                    fields: SyncRecordFields {
+                        account,
+                        base_seq: own.base_seq,
+                        // The engine keeps the digest as hex; the record carries base64url.
+                        digest: b64url_of_hex(&own.digest),
+                        epoch: own.epoch,
+                        link: own.link,
+                        keyring_link: None,
+                    },
+                    author: SyncAuthor::Device {
+                        id: principal.id,
+                        sealing_public_key: keys.sealing,
+                        signing_public_key: keys.signing,
+                    },
+                    record_sig: own.record_sig,
+                }))
+                .await;
+            Ok(())
         })
     }
 }

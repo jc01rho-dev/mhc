@@ -33,6 +33,9 @@ pub use storage::{Store, StoreError};
 pub const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 /// Rows a pull page returns at most, matching the client's own page bound.
 pub const MAX_PAGE: usize = 500;
+/// The largest sealed object an append takes inline (the client's `INLINE_BATCH_MAX_BYTES`,
+/// omo-service contract #1315); a larger batch goes through reserve and upload as before.
+pub const INLINE_BATCH_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceToken {
@@ -264,7 +267,11 @@ async fn state_route(
     headers: HeaderMap,
 ) -> Result<Json<Value>, Refusal> {
     let device = device_of(&state, &headers)?;
-    Ok(Json(state.store.summary(&device.account).map_err(stored)?))
+    let mut summary = state.store.summary(&device.account).map_err(stored)?;
+    // The client takes a batch inline in the append only when the service says it does
+    // (omo-service #1315); this server's append accepts one.
+    summary["accepts_inline_batches"] = Value::Bool(true);
+    Ok(Json(summary))
 }
 
 async fn batches_route(
@@ -384,7 +391,10 @@ async fn upload_route(
 
 #[derive(Deserialize)]
 struct BatchBody {
-    upload_id: String,
+    #[serde(default)]
+    upload_id: Option<String>,
+    #[serde(default)]
+    inline: Option<String>,
     #[serde(default)]
     digest: Option<String>,
     base_seq: u64,
@@ -412,12 +422,35 @@ async fn append_batch(
         return Err(Refusal::new(400, "malformed"));
     }
     let digest = body.digest.as_deref().map(decode_digest).transpose()?;
+    // The object arrives inline (one request instead of reserve, upload, append): store it under
+    // a fresh upload id so the append below is the same row as the upload form's.
+    let upload_id = match (&body.upload_id, &body.inline) {
+        (Some(upload_id), None) => upload_id.clone(),
+        (None, Some(inline)) => {
+            let bytes = URL_SAFE_NO_PAD
+                .decode(inline.trim_end_matches('='))
+                .map_err(|_| Refusal::new(400, "malformed_inline"))?;
+            if bytes.len() > INLINE_BATCH_MAX_BYTES {
+                return Err(Refusal::new(413, "too_large"));
+            }
+            let upload_id = state
+                .store
+                .reserve(&device.account, bytes.len(), digest.clone())
+                .map_err(stored)?;
+            state
+                .store
+                .upload(&device.account, &upload_id, &bytes)
+                .map_err(stored)?;
+            upload_id
+        }
+        _ => return Err(Refusal::new(400, "malformed")),
+    };
     let seq = state
         .store
         .append_batch(
             &device,
             storage::BatchAppend {
-                upload_id: body.upload_id,
+                upload_id,
                 digest,
                 base_seq: body.base_seq,
                 idempotency_key: body.idempotency_key,

@@ -160,6 +160,7 @@ fn append_request(upload_id: &str, digest: &str, base_seq: u64, batch_id: &str) 
         epoch: 1,
         link: format!("link-{batch_id}"),
         record_sig: format!("sig-{batch_id}"),
+        inline: None,
     }
 }
 
@@ -187,7 +188,7 @@ async fn two_devices_pair_push_and_pull_through_the_real_client()
             let a = transport(&base, "tok-a");
             let b = transport(&base, "tok-b");
 
-            let state = a.pull(0, 500).await?;
+            let state = a.pull(0, 500, None).await?;
             assert_eq!(state.entries.len(), 0);
             assert_eq!(state.head, 0);
 
@@ -201,7 +202,7 @@ async fn two_devices_pair_push_and_pull_through_the_real_client()
                 .await?;
             assert_eq!(appended, AppendResult::Ok { seq: 1 });
 
-            let page = b.pull(0, 500).await?;
+            let page = b.pull(0, 500, None).await?;
             assert_eq!(page.head, 1);
             assert_eq!(page.entries.len(), 1);
             let row = &page.entries[0];
@@ -220,7 +221,7 @@ async fn two_devices_pair_push_and_pull_through_the_real_client()
                 AppendResult::Ok { seq: 1 },
                 "a repost answers its original seq, never a second row"
             );
-            assert_eq!(b.pull(0, 500).await?.entries.len(), 1);
+            assert_eq!(b.pull(0, 500, None).await?.entries.len(), 1);
 
             let batch_two = bid("two");
             let moved = a
@@ -246,11 +247,11 @@ async fn two_devices_pair_push_and_pull_through_the_real_client()
                     .await?,
                 AppendResult::Ok { seq: 2 }
             );
-            assert_eq!(b.pull(0, 500).await?.entries.len(), 2);
+            assert_eq!(b.pull(0, 500, None).await?.entries.len(), 2);
 
             let other = transport(&base, "tok-x");
             assert_eq!(
-                other.pull(0, 500).await?.entries.len(),
+                other.pull(0, 500, None).await?.entries.len(),
                 0,
                 "another account reads none of it"
             );
@@ -262,7 +263,7 @@ async fn two_devices_pair_push_and_pull_through_the_real_client()
             }
 
             let unknown = transport(&base, "tok-not-issued");
-            match unknown.pull(0, 10).await {
+            match unknown.pull(0, 10, None).await {
                 Err(EngineError::Http(error)) => {
                     assert_eq!(
                         (error.code.as_str(), error.status),
@@ -419,7 +420,7 @@ async fn a_pending_rotation_freezes_batches_until_a_keyring_record_lands()
             assert_eq!(revoked["revoked"], true);
             assert_eq!(revoked["account"], "account-1");
 
-            match b.pull(0, 10).await {
+            match b.pull(0, 10, None).await {
                 Err(EngineError::Http(error)) => assert_eq!(error.code, "device_revoked"),
                 other => return Err(format!("expected device_revoked, got {other:?}").into()),
             }
@@ -427,7 +428,7 @@ async fn a_pending_rotation_freezes_batches_until_a_keyring_record_lands()
             // A repost of a batch that landed before the freeze still answers its original seq.
             let stale_state = account.state().await?.ok_or("missing state")?;
             assert!(stale_state.rotation_pending);
-            let page = a.pull(0, 10).await?;
+            let page = a.pull(0, 10, None).await?;
             assert_eq!(
                 a.append(AppendRequest {
                     upload_id: page.entries[0].object_id.clone(),
@@ -437,6 +438,7 @@ async fn a_pending_rotation_freezes_batches_until_a_keyring_record_lands()
                     epoch: 1,
                     link: "link-before".into(),
                     record_sig: "sig-before".into(),
+                    inline: None,
                 })
                 .await?,
                 AppendResult::Ok { seq: 1 }
@@ -601,7 +603,7 @@ async fn the_event_stream_announces_a_new_head() -> Result<(), Box<dyn std::erro
                 on_advanced: Rc::new(move |head| {
                     let _ = sender.try_send(head);
                 }),
-                on_connected: Rc::new(move |up| {
+                on_connected: Rc::new(move |up: bool, _cause: Option<&str>| {
                     if up && let Some(tx) = connected_tx.borrow_mut().take() {
                         let _ = tx.send(());
                     }
