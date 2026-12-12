@@ -407,6 +407,18 @@ pub fn discover_plugins(locations: &ClaudeLocations, cwd: &Path) -> PluginDiscov
 }
 
 /// Replace every plugin-root placeholder in every string value, at any depth.
+/// The files `discover_plugins` and `append_claude_hooks` read for the session's plugins: the plugin database and,
+/// per enabled plugin, its manifests and hooks file. A change to any of them changes the hooks a session runs.
+pub fn plugin_source_files(locations: &ClaudeLocations, cwd: &Path) -> Vec<PathBuf> {
+    let mut files = vec![locations.plugin_database_path()];
+    for plugin in discover_plugins(locations, cwd).plugins {
+        for relative in [PRIMARY_MANIFEST, FALLBACK_MANIFEST, PLUGIN_HOOKS_FILE] {
+            files.push(plugin.install_path.join(relative));
+        }
+    }
+    files
+}
+
 pub fn substitute_plugin_root(value: &mut Value, root: &str) {
     match value {
         Value::String(text) if text.contains(PLUGIN_ROOT_PLACEHOLDER) => {
