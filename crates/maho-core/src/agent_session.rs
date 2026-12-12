@@ -6889,9 +6889,11 @@ impl AgentSession {
     pub async fn begin_resume(&self, request: &Value) -> Result<Value, String> {
         let interrupted = request["mode"] == "interrupted";
         let unless_stopped = request["unlessStopped"] == true;
-        if !interrupted && !unless_stopped {
-            self.human_input_admitted(HumanInputKind::Resume);
-        }
+        // One human-input report for this whole explicit resume, made below once the request is past the
+        // replay, stale and hold checks: `resume_session_guarded` no longer reports, and a peer's resume
+        // (interrupted, or unlessStopped without an expected seq) never counts as a person's input.
+        let report_human_input =
+            !interrupted && !(unless_stopped && !request["expectedSeq"].is_number());
         let seq = self.pause_seq();
         if let Some(effect) = request["effectId"].as_str()
             && let Some(mut answer) = self.with_session_manager(|manager| {
@@ -6957,7 +6959,6 @@ impl AgentSession {
                 answer["reason"] = "not_paused".into();
                 return Ok(answer);
             }
-            self.human_input_admitted(HumanInputKind::Resume);
             let (session, request, refusal) = (self.clone(), request.clone(), refusal.clone());
             guard = Some(Arc::new(move || {
                 match session.guarded_resume_refusal(&request, seq) {
@@ -7007,6 +7008,9 @@ impl AgentSession {
         }
         if let Some(message) = request["message"].as_str() {
             self.hold_input(serde_json::json!({"inputId":format!("resume-{}",request["effectId"].as_str().map(str::to_owned).unwrap_or_else(||uuid::Uuid::new_v4().to_string())),"revision":0,"text":message}))?;
+        }
+        if report_human_input {
+            self.human_input_admitted(HumanInputKind::Resume);
         }
         let notices = self.paused_notice_count();
         let inputs = self.paused_held_input_count();
@@ -7090,7 +7094,6 @@ impl AgentSession {
     /// `resume_session` for a peer's guarded resume (senpi#7104): `guard` is asked again where the released wake is
     /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing.
     async fn resume_session_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
-        self.human_input_admitted(HumanInputKind::Resume);
         let mut hold =
             crate::engine_turn_hold::SharedEngineTurnHold(Arc::clone(&self.engine_turn_hold));
         let sender = self.clone();
@@ -22297,18 +22300,23 @@ impl AgentSession {
         maho_tool_child::allocator::reclaim_unused_heap();
     }
 
-    /// Reserve a global order for input temporarily owned outside the native queues.
-    /// An order that sorts before every input still queued, for input that goes ahead of it. Orders are unsigned, so
-    /// once the lowest one is 0 there is nothing below it: the queued orders (and the counter) are first moved up by
-    /// a gap, which keeps their relative order, so every input that goes ahead still gets its own sortable order.
+    /// An order that sorts before every input still queued, for input that goes ahead of it. Orders are
+    /// unsigned, so once the lowest one is 0 there is nothing below it: the queued orders and the shared
+    /// counter are first moved up by a gap, which keeps every reserved and queued order in the same relative
+    /// order, so every input that goes ahead still gets its own sortable order. A reserved order is only the
+    /// counter's value, so moving the counter moves the reservation with it; no separate list needs shifting.
     fn order_ahead_of_queued(&self) -> u64 {
         let mut state = self.state();
-        let lowest = state
+        // One space governs queued and reserved orders alike: the floor for an ahead order is the smaller of
+        // the lowest queued order and the next reserved order. A reserved order can sit below every queued
+        // order, so looking only at the queue could hand out the reservation's own value.
+        let floor = state
             .queued_input_order
             .iter()
             .map(|input| input.enqueue_order)
-            .min();
-        match lowest {
+            .min()
+            .map(|lowest| lowest.min(state.next_queued_input_order));
+        match floor {
             Some(0) => {
                 state
                     .queued_input_order
@@ -22317,7 +22325,7 @@ impl AgentSession {
                 state.next_queued_input_order += QUEUED_ORDER_GAP;
                 QUEUED_ORDER_GAP - 1
             }
-            Some(lowest) => lowest - 1,
+            Some(floor) => floor - 1,
             None => {
                 state.next_queued_input_order += 1;
                 state.next_queued_input_order
@@ -22325,6 +22333,7 @@ impl AgentSession {
         }
     }
 
+    /// Reserve a global order for input temporarily owned outside the native queues.
     pub fn reserve_queued_input_order(&self) -> u64 {
         let mut state = self.state();
         state.next_queued_input_order += 1;

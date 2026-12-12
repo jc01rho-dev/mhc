@@ -179,45 +179,14 @@ pub struct SessionPendingInputs {
     store_opening: Mutex<Option<StoreOpening>>,
     /// The store once its open finished; the synchronous guard in `AgentSession` reads it.
     opened_store: Arc<Mutex<Option<Arc<PendingInputStore>>>>,
-    /// How an uncertain append's native half is finished once recovery replays and syncs it (senpi#4045).
-    native_recovery: Mutex<Option<NativeRecovery>>,
     port: Mutex<Option<Arc<dyn QueuedInputPort>>>,
     attempts: Arc<AtomicU64>,
     /// Bumped synchronously by every clear, so a change can tell a clear it raced from a real divergence.
     clears: AtomicU64,
 }
 
-type NativeRecoveryFinish =
-    Box<dyn FnOnce(&[PendingInput]) -> Result<(), SessionPendingInputError> + Send>;
 type EnqueueSlot = Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>;
 type NativeSlot = Arc<Mutex<Option<Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>>>>;
-
-/// What an uncertain append still owes its native half after recovery: enqueue an admitted input, or check a
-/// recorded edit/remove against the native queue (senpi#4045).
-struct NativeRecovery {
-    client_message_id: String,
-    finish: NativeRecoveryFinish,
-}
-
-fn recovered_hook(inputs: &Arc<SessionPendingInputs>) -> crate::pending_input_store::RecoveredHook {
-    let inputs = inputs.clone();
-    Arc::new(move |recovered: &[PendingInput]| {
-        let native = inputs
-            .native_recovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(native) = native
-            && let Err(error) = (native.finish)(recovered)
-        {
-            crate::output_guard::maho_write_stderr(&format!(
-                "pending_input_recovery_failed {} {}",
-                native.client_message_id,
-                error.code()
-            ));
-        }
-    })
-}
 
 impl SessionPendingInputs {
     /// A session file that already holds pending inputs is recovered now: the agent's first drain must see
@@ -229,7 +198,6 @@ impl SessionPendingInputs {
             options,
             store_opening: Mutex::new(None),
             opened_store: Arc::new(Mutex::new(None)),
-            native_recovery: Mutex::new(None),
             port: Mutex::new(None),
             attempts: Arc::new(AtomicU64::new(0)),
             clears: AtomicU64::new(0),
@@ -297,13 +265,13 @@ impl SessionPendingInputs {
         let enqueue_slot: EnqueueSlot = Arc::new(Mutex::new(Some(
             Arc::new(enqueue) as Arc<dyn Fn(&str) + Send + Sync>
         )));
-        let client_message_id = input.client_message_id.clone();
         let result: Result<
             Result<Option<PendingInputOperationResult>, PendingInputError>,
             PendingInputError,
         > = store
             .transaction({
                 let enqueue_slot = enqueue_slot.clone();
+                let self_for_recovery = self.clone();
                 move |tx| async move {
                     let request = SubmitRequest {
                         client_message_id: input.client_message_id.clone(),
@@ -312,6 +280,32 @@ impl SessionPendingInputs {
                         attachments: input.images.iter().map(attachment_fingerprint).collect(),
                         requested_mode: input.mode,
                     };
+                    // Arm the native finish under the gate, before the submit append: if that append lands but
+                    // reports uncertain, the store is unavailable with the finish already armed, so the next
+                    // command's recovery runs it under this same gate instead of rebuilding past an empty slot.
+                    {
+                        let inputs = self_for_recovery.clone();
+                        let finish_id = input.client_message_id.clone();
+                        let enqueue_slot = enqueue_slot.clone();
+                        tx.arm_recovery_finish(Arc::new(move |recovered| {
+                            let admitted = recovered
+                                .iter()
+                                .find(|entry| entry.client_message_id == finish_id);
+                            if admitted
+                                .is_some_and(|entry| entry.phase == PendingInputPhase::Queued)
+                                && inputs.clears.load(Ordering::SeqCst) == clears_at_start
+                                && let Some(admitted) = admitted
+                            {
+                                let enqueue = enqueue_slot
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .take();
+                                if let Some(enqueue) = enqueue {
+                                    enqueue(&admitted.handle.queued_id);
+                                }
+                            }
+                        }));
+                    }
                     let result = match tx.submit(request).await {
                         Ok(result) => result,
                         Err(error) => return Err(error),
@@ -341,32 +335,6 @@ impl SessionPendingInputs {
         match result {
             Ok(result) => Ok(result),
             Err(error) => {
-                if matches!(error, PendingInputError::AppendUncertain { .. }) {
-                    // The append may have landed: recovery finishes the native half once it is replayed and synced.
-                    let inputs = self.clone();
-                    self.stage_native_recovery(
-                        client_message_id.clone(),
-                        Box::new(move |recovered| {
-                            let admitted = recovered
-                                .iter()
-                                .find(|entry| entry.client_message_id == client_message_id);
-                            if admitted
-                                .is_some_and(|entry| entry.phase == PendingInputPhase::Queued)
-                                && inputs.clears.load(Ordering::SeqCst) == clears_at_start
-                                && let Some(admitted) = admitted
-                            {
-                                let enqueue = enqueue_slot
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .take();
-                                if let Some(enqueue) = enqueue {
-                                    enqueue(&admitted.handle.queued_id);
-                                }
-                            }
-                            Ok::<_, SessionPendingInputError>(())
-                        }),
-                    );
-                }
                 if let PendingInputError::ClientMessageIdConflict { client_message_id } = &error {
                     return Err(SessionPendingInputError::ClientMessageIdConflict {
                         client_message_id: client_message_id.clone(),
@@ -375,18 +343,6 @@ impl SessionPendingInputs {
                 Err(SessionPendingInputError::Store(error))
             }
         }
-    }
-
-    /// Arms the recovery finish for an append that may have landed (senpi#4045): the store's `on_recovered` runs
-    /// it once the journal is replayed and synced.
-    fn stage_native_recovery(&self, client_message_id: String, finish: NativeRecoveryFinish) {
-        *self
-            .native_recovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(NativeRecovery {
-            client_message_id,
-            finish,
-        });
     }
 
     /// Edits or removes an identified input: the store transition is journaled first, and only when it answers
@@ -417,7 +373,51 @@ impl SessionPendingInputs {
                 let effect_id = effect_id.clone();
                 let inputs = self.clone();
                 let divergence = divergence.clone();
+                let recovery_inputs = self.clone();
+                let recovery_id = request.client_message_id.clone();
+                let recovery_effect = effect_id.clone();
+                let recovery_native_slot = native_slot.clone();
                 move |tx| async move {
+                    // Arm the native check under the gate before the journal append: an uncertain append leaves
+                    // the store unavailable with the finish already armed, so recovery runs it in this gate.
+                    {
+                        let inputs = recovery_inputs.clone();
+                        let client_message_id = recovery_id.clone();
+                        let effect_id = recovery_effect.clone();
+                        let native_slot = recovery_native_slot.clone();
+                        tx.arm_recovery_finish(Arc::new(move |recovered| {
+                            let input = recovered
+                                .iter()
+                                .find(|entry| entry.client_message_id == client_message_id);
+                            let outcome = input.and_then(|input| {
+                                input
+                                    .operations
+                                    .get(&effect_id)
+                                    .map(|recorded| legacy_outcome(Some(recorded.result.outcome)))
+                            });
+                            if inputs.clears.load(Ordering::SeqCst) != clears_at_start
+                                || !matches!(
+                                    outcome,
+                                    Some(QueuedInputChangeOutcome::Edited)
+                                        | Some(QueuedInputChangeOutcome::Removed)
+                                )
+                            {
+                                return;
+                            }
+                            let outcome = outcome.expect("edited or removed");
+                            let native = native_slot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take()
+                                .map_or(QueuedInputChangeOutcome::NotFound, |apply| apply());
+                            if native != outcome {
+                                crate::output_guard::maho_write_stderr(&format!(
+                                    "pending_input_recovery_failed {} pending_input_divergence",
+                                    client_message_id
+                                ));
+                            }
+                        }));
+                    }
                     let Some(current) = tx.current(&request.client_message_id) else {
                         return Ok::<_, PendingInputError>(None);
                     };
@@ -472,46 +472,6 @@ impl SessionPendingInputs {
             Ok(outcome) => Ok(outcome),
             Err(error) => {
                 if matches!(error, PendingInputError::AppendUncertain { .. }) {
-                    // The append may have landed: recovery checks the recorded outcome against the native queue.
-                    let inputs = self.clone();
-                    let client_message_id = client_message_id.clone();
-                    self.stage_native_recovery(
-                        client_message_id.clone(),
-                        Box::new(move |recovered| {
-                            let input = recovered
-                                .iter()
-                                .find(|entry| entry.client_message_id == client_message_id);
-                            let outcome = input.and_then(|input| {
-                                input
-                                    .operations
-                                    .get(&effect_id)
-                                    .map(|recorded| legacy_outcome(Some(recorded.result.outcome)))
-                            });
-                            if inputs.clears.load(Ordering::SeqCst) != clears_at_start
-                                || !matches!(
-                                    outcome,
-                                    Some(QueuedInputChangeOutcome::Edited)
-                                        | Some(QueuedInputChangeOutcome::Removed)
-                                )
-                            {
-                                return Ok(());
-                            }
-                            let outcome = outcome.expect("edited or removed");
-                            let native = native_slot
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .take()
-                                .map_or(QueuedInputChangeOutcome::NotFound, |apply| apply());
-                            if native != outcome {
-                                return Err(SessionPendingInputError::Divergence {
-                                    client_message_id: client_message_id.clone(),
-                                    recorded: outcome.as_str().to_owned(),
-                                    native: native.as_str().to_owned(),
-                                });
-                            }
-                            Ok(())
-                        }),
-                    );
                     return Err(SessionPendingInputError::Store(error));
                 }
                 let observed = divergence
@@ -547,15 +507,6 @@ impl SessionPendingInputs {
             return Ok(());
         };
         let mut ids = client_message_ids;
-        if let Some(recovering) = self
-            .native_recovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .map(|native| native.client_message_id.clone())
-        {
-            ids.push(recovering);
-        }
         if ids.is_empty() {
             return Ok(());
         }
@@ -669,7 +620,7 @@ impl SessionPendingInputs {
             next_queued_id: self.options.next_queued_id.clone(),
             dispatch: None,
             restore_to_draft: None,
-            on_recovered: Some(recovered_hook(self)),
+            on_recovered: None,
             // The agent port commits consumption before any provider sees an input, so an attempt left `sending`
             // by a crash was never sent and returns to the queue under its id (T28).
             uncommitted_attempts_are_unsent: true,
@@ -902,6 +853,81 @@ mod tests {
             expected_revision: None,
             effect_id: None,
         }
+    }
+
+    /// A journal that lands the append and then reports it uncertain once, then records normally: the shape
+    /// senpi#4045's recovery is built for.
+    struct UncertainOnceJournal {
+        inner: Arc<MemoryJournal>,
+        fired: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl PendingInputJournal for UncertainOnceJournal {
+        async fn append(
+            &self,
+            record: &PendingInputJournalRecord,
+        ) -> Result<(), PendingInputError> {
+            if self.fired.swap(1, Ordering::SeqCst) == 0 {
+                self.inner.append(record).await?;
+                return Err(PendingInputError::AppendUncertain {
+                    cursor: record.cursor,
+                    message: "EIO".into(),
+                });
+            }
+            self.inner.append(record).await
+        }
+
+        async fn read(&self) -> Result<Vec<PendingInputJournalRecord>, PendingInputError> {
+            self.inner.read().await
+        }
+    }
+
+    /// senpi#4045: an uncertain admit arms its native finish under the gate, so the next command's recovery
+    /// enqueues the native copy even though the first caller was told the append failed.
+    #[tokio::test]
+    async fn an_uncertain_admit_finishes_its_native_half_on_the_next_recovery() {
+        let journal = Arc::new(UncertainOnceJournal {
+            inner: Arc::new(MemoryJournal::default()),
+            fired: AtomicU64::new(0),
+        });
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        let enqueued = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tracked = enqueued.clone();
+        let result = inputs
+            .admit(identified("c-1", "draft"), move |queued_id: &str| {
+                if let Ok(mut queue) = tracked.lock() {
+                    queue.push(queued_id.to_owned());
+                }
+            })
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.code()),
+            Some("pending_input_append_uncertain")
+        );
+        assert!(
+            enqueued
+                .lock()
+                .map(|queue| queue.is_empty())
+                .unwrap_or(false),
+            "the failed admit enqueued nothing natively"
+        );
+        // The next command recovers under the gate: the armed finish runs, so the journalled input gets its
+        // native copy instead of being stranded in the journal alone.
+        assert!(
+            inputs
+                .admit(identified("c-2", "second"), |_| {})
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            enqueued
+                .lock()
+                .map(|queue| queue.clone())
+                .unwrap_or_default(),
+            vec!["q_1".to_owned()]
+        );
+        assert!(inputs.has_admitted("c-1"));
     }
 
     /// senpi#4087: only an input the opened store holds is in durable custody.
