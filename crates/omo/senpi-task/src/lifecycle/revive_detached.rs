@@ -44,7 +44,7 @@ pub fn rollback_detached_revival(
         next.revive_delivery_uncertain = None;
         next.residency_state = prior.residency_state;
         next.notification.run_epoch = prior.notification.run_epoch;
-        let restored = if running {
+        let mut restored = if running {
             burn_undone_run(next, fresh)
         } else {
             next
