@@ -269,12 +269,13 @@ fn upstream_evidence_gap_boundary_and_quotation() {
             },
         );
     }
+    // Quotation-like evidence is an example and does not corroborate (senpi#3883).
     matrix(
         &format!("```\n<|close|>\n{}\n```", "!".repeat(300)),
         |state| {
             let e = state.pending_evidence.as_ref().unwrap();
             assert!(e.quotation_like);
-            assert!(corroborates_control_leak(e, 14, state.current_offset));
+            assert!(!corroborates_control_leak(e, 14, state.current_offset));
         },
     );
 }

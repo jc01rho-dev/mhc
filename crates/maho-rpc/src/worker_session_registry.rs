@@ -37,6 +37,8 @@ pub struct WorkerSessionEntry {
     pub requested_path_key: Option<String>,
     /// Patches `set_session_context` applied over the frozen open-time context (senpi `contextOverlay`).
     pub context_overlay: Option<crate::session_context_patch::SessionContextOverlay>,
+    /// The opener's telemetry answer (senpi#7446 `profile.telemetryConsent`).
+    pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
     failure: Option<String>,
 }
 #[derive(Default)]
@@ -232,6 +234,7 @@ impl WorkerSessionRegistry {
                 last_command_at: 0.,
                 requested_path_key: None,
                 context_overlay: None,
+                telemetry_consent: None,
                 failure: None,
             },
         );
@@ -508,6 +511,7 @@ impl WorkerSessionRegistry {
                     last_command_at: now,
                     requested_path_key: None,
                     context_overlay: None,
+                    telemetry_consent: profile.telemetry_consent,
                     failure: None,
                 },
             );
@@ -769,6 +773,8 @@ impl WorkerSessionRegistry {
             row["idleMs"]=(now-entry.last_command_at).max(0.0).into();
             // senpi: a worker isolate's session has no tool child of its own yet (senpi#3566 todo 4 serves the in-process host), so the row stays `none`.
             row["retain_on_disconnect"]=entry.close.retain_on_disconnect.into();
+            // senpi#7580: a memory-only session's row says so; it still counts as a live session.
+            if entry.profile.memory_only{row["persistence"]="none".into();}
             if let Some(id)=state.and_then(|state|state["sessionId"].as_str()).map(str::to_owned).or_else(||entry.durable_session_id.clone()){row["durableSessionId"]=id.into();}
             if let Some(path)=state.and_then(|state|state["sessionFile"].as_str()).map(str::to_owned).or_else(||entry.session_path.clone()){row["sessionPath"]=path.into();}
             if let Some(name)=state.and_then(|state|state["sessionName"].as_str()){row["name"]=name.into();}
@@ -886,6 +892,7 @@ mod tests {
                 last_command_at: 0.,
                 requested_path_key: None,
                 context_overlay: None,
+                telemetry_consent: None,
                 failure: None,
             },
         );

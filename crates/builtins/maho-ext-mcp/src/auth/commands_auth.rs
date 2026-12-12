@@ -38,6 +38,11 @@ pub fn build_provider(
         provider.client_registration = oauth.client_registration;
         provider.client_name = oauth.client_name.clone();
         provider.scopes = oauth.scopes.clone();
+        // A per-server callback URL wins over the caller-provided redirect, as in
+        // `context.rs`: it names the redirect URI the authorization server must use.
+        if let Some(callback) = &oauth.callback_url {
+            provider.redirect_url = Some(callback.clone());
+        }
     }
     Ok(provider)
 }
@@ -120,14 +125,37 @@ where
     F: FnOnce(url::Url) -> Fut,
     Fut: std::future::Future<Output = Result<(), OAuthRequestError>>,
 {
+    // The listener binds where the provider's redirect URI points (`oauth.callbackUrl`, else the default
+    // `http://127.0.0.1:0/callback`), so the URI the authorization server redirects to is the one listening:
+    // its path as given (a root `/` included) and its port ahead of a caller port, which only fills an unset one.
+    let configured = provider
+        .redirect_url
+        .as_deref()
+        .and_then(|redirect| url::Url::parse(redirect).ok());
+    let host = configured
+        .as_ref()
+        .and_then(url::Url::host)
+        .map(|host| match host {
+            url::Host::Ipv6(address) => address.to_string(),
+            other => other.to_string(),
+        });
+    let path = configured
+        .as_ref()
+        .map(|redirect| redirect.path().to_owned())
+        .filter(|path| !path.is_empty());
+    let port = configured
+        .as_ref()
+        .and_then(url::Url::port)
+        .filter(|port| *port != 0)
+        .or(port);
     let shared = std::sync::Arc::new(std::sync::Mutex::new(None::<McpOAuthProvider>));
     let state = shared.clone();
     let mut channel = super::callback::open_callback_channel(
         super::callback::CallbackServerOptions {
             server_name: provider.store.server_name.clone(),
             port,
-            host: None,
-            path: None,
+            host,
+            path,
             timeout: None,
             validate_state: std::sync::Arc::new(move |candidate| {
                 state

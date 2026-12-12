@@ -1,18 +1,63 @@
-//! Opportunistic GC of other installs' leftover `senpi-rpc-host-internal-*` directories in the tmpdir and in the
-//! `/tmp` fallback root (senpi `host-internal-dir-reaper.ts`, senpi#3487).
+//! Opportunistic GC of leftover `senpi-rpc-host-internal-*` directories: in the endpoint daemon directories a
+//! caller names (where hops live since senpi#7452), in the tmpdir and in the `/tmp` fallback root (senpi#3487).
 //!
-//! Safe without any lock: a directory is removed only when older than 60 s, holding nothing but its `.owner`
-//! record, and owned by a provably dead process.
+//! Safe without any lock: a directory is removed only when it belongs to this user, is older than 60 s, holds
+//! nothing but its `.owner` record, is owned by a provably dead process, and no listening socket is still bound
+//! inside it. The last check matters when a hop's socket NAME was unlinked while its host keeps serving: the
+//! directory then looks empty and ownerless, yet it is the only route to a live host (senpi#7452).
 use crate::host_lifecycle::{INTERNAL_HOST_DIR_PREFIX, internal_host_dir_roots};
 use std::path::Path;
 
 const MIN_AGE_MS: u64 = 60_000;
 
-/// Reaps every root the internal hop directories may live in.
-pub fn reap_orphaned_internal_host_dirs() {
-    for root in internal_host_dir_roots() {
-        reap_orphaned_internal_host_dirs_in(&root, now_ms(), &owner_is_gone);
+/// Reaps every root the internal hop directories may live in, plus the endpoint daemon directories a caller names
+/// (`host_dirs`): where hops live since senpi#7452. The roots are each scanned with the bound socket list, so a hop
+/// whose socket name was unlinked while its host still serves is kept (senpi#7452).
+pub fn reap_orphaned_internal_host_dirs(host_dirs: &[&Path]) {
+    let served = listening_unix_socket_paths();
+    let roots = internal_host_dir_roots();
+    for root in host_dirs
+        .iter()
+        .copied()
+        .chain(roots.iter().map(std::path::PathBuf::as_path))
+    {
+        reap_orphaned_internal_host_dirs_in_served(root, now_ms(), &owner_is_gone, &served);
     }
+}
+/// Linux lists every bound unix socket in `/proc/net/unix` by the path it was bound at, and keeps that path after
+/// the name is unlinked. Flag `0x10000` (`__SO_ACCEPTCON`) marks a listener. Elsewhere nothing equivalent is cheap
+/// to read, and a served hop there keeps its socket entry.
+#[cfg(target_os = "linux")]
+pub fn listening_unix_socket_paths() -> Vec<String> {
+    match std::fs::read_to_string("/proc/net/unix") {
+        Ok(table) => parse_listening_unix_sockets(&table),
+        Err(_) => Vec::new(),
+    }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn listening_unix_socket_paths() -> Vec<String> {
+    Vec::new()
+}
+/// The bound, listening paths of a `/proc/net/unix` table (senpi `listeningUnixSocketPaths`): a row counts only
+/// when its flags carry `__SO_ACCEPTCON`.
+pub fn parse_listening_unix_sockets(table: &str) -> Vec<String> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let _num = fields.next()?;
+            let _refcount = fields.next()?;
+            let _protocol = fields.next()?;
+            let flags = fields.next()?;
+            let _type = fields.next()?;
+            let _state = fields.next()?;
+            let _inode = fields.next()?;
+            let accepting = u64::from_str_radix(flags, 16).is_ok_and(|flags| flags & 0x10000 != 0);
+            accepting.then(|| fields.collect::<Vec<_>>().join(" "))
+        })
+        .filter(|path| !path.is_empty())
+        .collect()
 }
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -33,6 +78,17 @@ pub fn reap_orphaned_internal_host_dirs_in(
     root: &Path,
     now: u64,
     gone: &dyn Fn(u32, &str) -> bool,
+) {
+    reap_orphaned_internal_host_dirs_in_served(root, now, gone, &[]);
+}
+/// [`reap_orphaned_internal_host_dirs_in`] also keeping a directory whose socket name is gone but whose listener
+/// still serves: a bound path under it (`served`) is evidence nothing else can give once the name is unlinked
+/// (senpi#7452).
+pub fn reap_orphaned_internal_host_dirs_in_served(
+    root: &Path,
+    now: u64,
+    gone: &dyn Fn(u32, &str) -> bool,
+    served: &[String],
 ) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
@@ -65,6 +121,13 @@ pub fn reap_orphaned_internal_host_dirs_in(
             continue;
         };
         if created >= now.saturating_sub(MIN_AGE_MS) {
+            continue;
+        }
+        let prefix = format!("{}/", dir.display());
+        let still_serving = served.iter().any(|path| path.starts_with(&prefix));
+        // A hop whose socket NAME was unlinked while its host keeps serving: the directory looks empty and
+        // ownerless, yet it is the only route to a live host (senpi#7452).
+        if still_serving {
             continue;
         }
         if std::fs::read_dir(&dir).is_ok_and(|inner| inner.count() == 1) && gone(pid, start) {
@@ -123,6 +186,84 @@ mod tests {
         reap_orphaned_internal_host_dirs_in(temp.path(), 10_000_000, &|_, _| true);
         assert!(dir.exists());
     }
+    /// issue-7452-rpc-hop-dir-ownership.test.ts "places the hop under the host's own daemon directory, not the
+    /// shared temp dir" (a daemon dir too deep for sun_path keeps the temp-dir placement).
+    #[test]
+    fn the_hop_lives_under_the_daemon_directory_when_it_fits() {
+        let temp = tempfile::tempdir().unwrap();
+        let daemon_dir = temp.path().join("agent/rpc-host-daemon/0123456789abcdef");
+        let internal =
+            crate::host_lifecycle::create_internal_socket_path(&daemon_dir, std::env::consts::OS)
+                .expect("internal path");
+        let dir = internal.dir.expect("a hop directory");
+        assert!(
+            dir.parent() == Some(daemon_dir.as_path()),
+            "{dir:?} under {daemon_dir:?}"
+        );
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(INTERNAL_HOST_DIR_PREFIX)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let deep = temp.path().join("d".repeat(120));
+        let fallback = crate::host_lifecycle::create_internal_socket_path(&deep, "linux")
+            .expect("falls back to the temp roots");
+        let fallback_dir = fallback.dir.expect("a hop directory");
+        assert!(!fallback_dir.starts_with(&deep));
+        let _ = std::fs::remove_dir_all(&fallback_dir);
+    }
+
+    /// issue-7452 "keeps a dead-owner hop whose socket name is gone but whose listener still serves": Linux lists
+    /// the bound path in `/proc/net/unix` even after the name is unlinked.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_serving_hop_whose_name_is_gone_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let hop = temp.path().join(format!("{INTERNAL_HOST_DIR_PREFIX}7452"));
+        std::fs::create_dir(&hop).unwrap();
+        let socket_path = hop.join("host.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        std::fs::remove_file(&socket_path).unwrap();
+        // Written last: until then the directory is never an ownerless, listener-free hop another run's reaper
+        // could take.
+        std::fs::write(
+            hop.join(".owner"),
+            serde_json::json!({"pid":2_147_483_000,"processStartTime":"2000-01-01T00:00:00Z","createdAt":now_ms().saturating_sub(120_000)}).to_string(),
+        )
+        .unwrap();
+        // Only this test's own directory is scanned: the real temp roots are never touched.
+        reap_orphaned_internal_host_dirs_in_served(
+            temp.path(),
+            now_ms(),
+            &owner_is_gone,
+            &listening_unix_socket_paths(),
+        );
+        assert!(hop.join(".owner").exists(), "the serving hop is kept");
+        drop(listener);
+        reap_orphaned_internal_host_dirs_in_served(
+            temp.path(),
+            now_ms(),
+            &owner_is_gone,
+            &listening_unix_socket_paths(),
+        );
+        assert!(
+            !hop.join(".owner").exists() || !hop.exists(),
+            "the unserved hop is reaped"
+        );
+    }
+
+    /// The `/proc/net/unix` row shape: only `__SO_ACCEPTCON` rows are listeners, and the path keeps a space.
+    #[test]
+    fn only_accepting_rows_name_a_bound_listener() {
+        let table = "Num       RefCount Protocol Flags    Type St Inode Path\n            ffff0001: 00000002 00000000 00010000 0001 01  1234 /tmp/hop/host.sock\n            ffff0002: 00000003 00000000 00000000 0002 03  1235 /tmp/other.sock\n            ffff0003: 00000002 00000000 00010004 0001 01  1236 /tmp/with space.sock\n";
+        assert_eq!(
+            parse_listening_unix_sockets(table),
+            ["/tmp/hop/host.sock", "/tmp/with space.sock"]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_real_liveness_proof_keeps_this_process_and_releases_a_dead_pid() {

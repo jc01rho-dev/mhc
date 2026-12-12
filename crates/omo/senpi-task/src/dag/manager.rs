@@ -1003,6 +1003,29 @@ fn amend_run(
         )
         .with_run_id(selected));
     }
+    if old.status.is_terminal() {
+        // A settled run a live process took over to run a revived node is not this call's to change.
+        if let Some(pid) = live_foreign_lease_holder(&old) {
+            return Err(DagManagerError::new(
+                DagManagerErrorCode::RunStillActive,
+                format!("dag run \"{selected}\" is held by live process {pid}"),
+            )
+            .with_run_id(selected));
+        }
+        // A settled run whose node was revived by a message is Running only at that node.
+        if let Some(running) = old
+            .nodes
+            .iter()
+            .find(|node| node.state == DagNodeState::Running)
+        {
+            return Err(DagManagerError::new(
+                DagManagerErrorCode::RunStillActive,
+                format!("dag run \"{selected}\" still runs {}", running.id),
+            )
+            .with_run_id(selected)
+            .with_node_ids(vec![running.id.clone()]));
+        }
+    }
     let mut dependents: HashMap<String, Vec<String>> = HashMap::new();
     for edge in &compiled.edges {
         dependents
@@ -1264,6 +1287,13 @@ pub fn paused_amendment_unsafe(record: &DagRunRecordV1, node_id: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The pid of a live process other than this one that holds the run's lease.
+pub fn live_foreign_lease_holder(record: &DagRunRecordV1) -> Option<i64> {
+    record
+        .lease_holder_pid
+        .filter(|pid| *pid != i64::from(std::process::id()) && process_is_alive(*pid))
 }
 
 pub fn live_lease_holder(record: &DagRunRecordV1) -> bool {

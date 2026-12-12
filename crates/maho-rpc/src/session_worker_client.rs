@@ -1160,6 +1160,19 @@ impl SessionWorkerClient {
         }
         Ok(())
     }
+    /// The callers' half of the worker session's telemetry decision (senpi#7446), as the host recomputes it.
+    pub async fn set_telemetry_callers(
+        &self,
+        verdict: maho_core::telemetry_consent::TelemetryCallersVerdict,
+    ) -> Result<(), String> {
+        let result = self
+            .request(serde_json::json!({"type":"telemetry_callers","verdict":verdict}))
+            .await?;
+        if result["type"] != "result" {
+            return Err("Invalid worker telemetry_callers response".into());
+        }
+        Ok(())
+    }
     /// senpi `setPermissionPreset`.
     pub async fn set_permission_preset(&self, preset: &str) -> Result<(), String> {
         let result = self
@@ -1262,6 +1275,17 @@ impl SessionWorkerClient {
     }
     pub fn dispose(&self) {
         self.inner.post(WorkerControl::CancelUi);
+    }
+    /// Ends this worker because the host cannot prove it runs the stricter telemetry policy its callers now require
+    /// (senpi#7446 `failClosed`): a stopped worker collects and delivers nothing, the deny-safe outcome.
+    pub fn fail_closed(&self, reason: &str) {
+        self.inner.fail(reason);
+    }
+    /// Whether this client's process has exited (senpi `worker.exited`): the end of a fail-closed worker counts
+    /// only once this settles.
+    pub async fn wait_exited(&self) {
+        let mut exited = self.inner.exited.clone();
+        let _seen = exited.wait_for(|exited| *exited).await;
     }
     /// The host's acceptance lane for this incarnation (senpi `acceptance`); the binding registers it.
     pub fn acceptance(&self) -> Option<crate::session_registry::SharedAcceptanceLane> {

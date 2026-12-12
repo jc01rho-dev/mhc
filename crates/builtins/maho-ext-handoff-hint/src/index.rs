@@ -522,7 +522,9 @@ impl Extension for HandoffHint {
                             }
                             arm(&shared);
                         }
-                        ExtensionEvent::Input(input) => {
+                        ExtensionEvent::Input(input)
+                            if input.source != InputSource::SessionControl =>
+                        {
                             lock(&shared.state).human_started_turn =
                                 input.source != InputSource::Extension;
                             shared.disarm();

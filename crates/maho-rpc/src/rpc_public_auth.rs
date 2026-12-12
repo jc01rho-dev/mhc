@@ -11,6 +11,7 @@ use crate::rpc_auth_proof::{
     RPC_AUTH_CAPABILITY, is_rpc_auth_hex, rpc_auth_proof, rpc_proof_matches,
 };
 use crate::rpc_public_key::RpcPublicEndpoint;
+use crate::socket_auth::{RPC_HOST_OVERLOADED, auth_refusal};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -46,13 +47,25 @@ pub struct PublicRpcConnection {
     first: bool,
     challenge: Option<Challenge>,
     protocol_pending: bool,
+    /// The supervisor's bound on the engine answering the challenge (senpi#7055); absent on a bare host.
+    challenge_budget_ms: Option<u64>,
 }
 
 impl PublicRpcConnection {
     pub fn new(endpoint: Arc<RpcPublicEndpoint>, require_token: bool) -> Self {
+        Self::with_challenge_budget(endpoint, require_token, None)
+    }
+
+    /// With the supervisor's challenge budget (senpi#7055): the engine has `budget_ms` to answer the challenge.
+    pub fn with_challenge_budget(
+        endpoint: Arc<RpcPublicEndpoint>,
+        require_token: bool,
+        budget_ms: Option<u64>,
+    ) -> Self {
         Self {
             endpoint,
             require_token,
+            challenge_budget_ms: budget_ms,
             bytes: 0,
             active: false,
             failed: false,
@@ -215,6 +228,41 @@ impl PublicRpcConnection {
         );
     }
 
+    /// Whether a challenge is in flight (its answer still outstanding).
+    pub fn challenge_pending(&self) -> bool {
+        self.protocol_pending
+    }
+
+    /// senpi `overloaded()`: the engine did not answer the challenge within the budget. The typed refusal is
+    /// written by the pump (this filter's `Reply`), the late answer dropped, and the connection ends.
+    pub fn overloaded(&mut self) -> Option<PublicLine> {
+        if self.failed || !self.protocol_pending {
+            return None;
+        }
+        let retry_after_ms = self.challenge_budget_ms?;
+        self.failed = true;
+        self.log_drop(RPC_HOST_OVERLOADED);
+        let request = self.challenge.as_ref().map(|challenge| {
+            let mut request = Map::new();
+            if let Some(id) = &challenge.id {
+                request.insert("id".into(), id.clone());
+            }
+            request.insert("command".into(), "get_protocol_info".into());
+            request
+        });
+        Some(self.refusal_reply(request.as_ref(), RPC_HOST_OVERLOADED, Some(retry_after_ms)))
+    }
+
+    fn refusal_reply(
+        &self,
+        request: Option<&Map<String, Value>>,
+        code: &str,
+        retry_after_ms: Option<u64>,
+    ) -> PublicLine {
+        let response = auth_refusal(request, code, retry_after_ms);
+        PublicLine::Reply(line_of(&response))
+    }
+
     fn refuse(&mut self, request: Option<&Map<String, Value>>, code: &str) -> PublicLine {
         self.failed = true;
         self.log_drop(code);
@@ -374,9 +422,27 @@ pub fn public_rpc_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
+    public_rpc_stream_with_budget(socket, endpoint, require_token, None)
+}
+
+/// `public_rpc_stream` with the supervisor's challenge budget (senpi#7055): a challenge the engine has not
+/// answered within the budget is refused `host_overloaded` with `errorData.retry_after_ms`.
+pub fn public_rpc_stream_with_budget<S>(
+    socket: S,
+    endpoint: Arc<RpcPublicEndpoint>,
+    require_token: bool,
+    challenge_budget_ms: Option<u64>,
+) -> tokio::io::DuplexStream
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let (view, far) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let mut auth = PublicRpcConnection::new(endpoint, require_token);
+        let mut auth = PublicRpcConnection::with_challenge_budget(
+            endpoint,
+            require_token,
+            challenge_budget_ms,
+        );
         let (mut socket_read, socket_write) = tokio::io::split(socket);
         let (mut far_read, far_write) = tokio::io::split(far);
         let socket_output = public_writer(socket_write);
@@ -385,21 +451,44 @@ where
             Ok(lines) => lines,
             Err(_) => return,
         };
-        let deadline = tokio::time::sleep(std::time::Duration::from_millis(
-            crate::socket_transport::SOCKET_HANDSHAKE_TIMEOUT_MS,
-        ));
+        // Judges the client's lateness, not a starved host's stall (senpi#7717).
+        let deadline = crate::socket_transport::pre_auth_deadline(
+            std::time::Duration::from_millis(crate::socket_transport::SOCKET_HANDSHAKE_TIMEOUT_MS),
+        );
         tokio::pin!(deadline);
         let mut deadline_done = false;
+        // The challenge budget: armed when a challenge is in flight, cancelled when its answer lands (senpi#7055). It
+        // is built once for the pin and set again when it is armed, so it counts from the challenge and not from
+        // the connection.
+        let budget = crate::socket_transport::pre_auth_deadline(std::time::Duration::from_millis(
+            challenge_budget_ms.unwrap_or_default(),
+        ));
+        tokio::pin!(budget);
+        let mut budget_armed = false;
         let mut input_open = true;
         let mut outgoing: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 16 * 1024];
         let mut back = vec![0u8; 16 * 1024];
         'pump: loop {
+            if let Some(budget_ms) = challenge_budget_ms
+                && !budget_armed
+                && auth.challenge_pending()
+            {
+                budget.set(crate::socket_transport::pre_auth_deadline(
+                    std::time::Duration::from_millis(budget_ms),
+                ));
+                budget_armed = true;
+            }
             tokio::select! {
                 () = &mut deadline, if !deadline_done => {
                     deadline_done = true;
                     if auth.active { continue; }
                     if let Err(reason) = auth.deadline() { auth.drop_connection(reason); break 'pump; }
+                }
+                () = &mut budget, if budget_armed && auth.challenge_pending() => {
+                    if let Some(PublicLine::Reply(reply)) = auth.overloaded()
+                        && socket_output.try_send(reply.into_bytes()).is_err() { break 'pump; }
+                    break 'pump;
                 }
                 () = socket_output.closed() => break 'pump,
                 read = socket_read.read(&mut chunk), if input_open => {
@@ -568,5 +657,28 @@ mod tests {
             PublicLine::Forward(r#"{"id":"l","type":"list_sessions"}"#.into())
         );
         assert_eq!(auth.response("{\"x\":1}\n"), "{\"x\":1}\n");
+    }
+    /// 7055-auth-overloaded.test.ts: a challenge the engine has not answered within the budget is refused
+    /// `host_overloaded` with `errorData.retry_after_ms`, and the late answer is dropped.
+    #[test]
+    fn an_unanswered_challenge_is_refused_host_overloaded_with_the_budget() {
+        let (_temp, endpoint) = endpoint();
+        let mut auth = PublicRpcConnection::with_challenge_budget(endpoint, true, Some(1_500));
+        let client = "0a".repeat(32);
+        let first =
+            json!({"id":"p","type":"get_protocol_info","auth":{"client_nonce":client}}).to_string();
+        assert!(matches!(auth.line(&first), PublicLine::Forward(_)));
+        assert!(auth.challenge_pending());
+        assert_eq!(
+            auth.overloaded(),
+            Some(PublicLine::Reply(
+                "{\"id\":\"p\",\"type\":\"response\",\"command\":\"get_protocol_info\",\"success\":false,\"error\":\"host_overloaded\",\"errorCode\":\"host_overloaded\",\"errorData\":{\"retry_after_ms\":1500}}\n".into()
+            ))
+        );
+        assert_eq!(
+            auth.response("{\"id\":\"p\",\"type\":\"response\",\"command\":\"get_protocol_info\",\"success\":true,\"data\":{}}\n"),
+            ""
+        );
+        assert_eq!(crate::socket_transport::CHALLENGE_BUDGET_MS, 1_500);
     }
 }

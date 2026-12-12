@@ -258,7 +258,7 @@ pub fn register(
                         &context,
                         options.kernel_shell_windows,
                         options.kernel_shell_is_file.as_deref(),
-                    ),
+                    )?,
                 )?;
                 let runtime = extension::runtime_factory::create_runtime(prepared, runtime_host)
                     .await

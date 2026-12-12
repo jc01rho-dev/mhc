@@ -1051,6 +1051,246 @@ async fn prompt_admission_receipt_precedes_provider_completion() {
     assert_eq!(admitted, [PromptDisposition::Started]);
 }
 
+type SeenInput = (
+    maho_ext_api::InputSource,
+    Option<maho_ext_api::StreamingBehavior>,
+    String,
+);
+
+/// Installs an `input` handler that takes session-control text (`handled`) or lets it through, and returns what it
+/// saw plus a channel that receives once per `input_disposition` event.
+async fn answer_session_control_inputs(
+    session: &AgentSession,
+    handled: bool,
+) -> (
+    Arc<Mutex<Vec<SeenInput>>>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let (settled, settled_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:session-control-offer>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Input,
+        vec![Arc::new(move |event, _| {
+            let recorded = recorded.clone();
+            Box::pin(async move {
+                let mut result = maho_ext_api::InputEventResult::Continue;
+                if let maho_ext_api::ExtensionEvent::Input(input) = event
+                    && input.source == maho_ext_api::InputSource::SessionControl
+                {
+                    lock(&recorded).push((
+                        input.source,
+                        input.streaming_behavior,
+                        input.text.clone(),
+                    ));
+                    if handled {
+                        result = maho_ext_api::InputEventResult::Handled;
+                    }
+                }
+                Ok(maho_ext_api::EventResult::Input(result))
+            })
+        })],
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::InputDisposition,
+        vec![Arc::new(move |event, _| {
+            // Only the offer's own outcome: the prompt that opened the run reports `Started` first.
+            if matches!(
+                event,
+                maho_ext_api::ExtensionEvent::InputDisposition {
+                    disposition: maho_ext_api::InputDisposition::Queued,
+                    ..
+                }
+            ) {
+                let _ = settled.send(());
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(session),
+        ))
+        .await;
+    (seen, settled_rx)
+}
+
+/// How many session-control deliveries still wait for the turn to end, wherever admission stored them.
+fn waiting_deliveries(session: &AgentSession) -> Vec<String> {
+    let mut waiting: Vec<String> = session
+        .state()
+        .pending_custom_messages
+        .iter()
+        .filter_map(custom_delivery_id)
+        .collect();
+    for queue in [
+        maho_agent::types::PendingQueue::Steering,
+        maho_agent::types::PendingQueue::FollowUp,
+    ] {
+        waiting.extend(
+            session
+                .agent
+                .queued_messages(queue)
+                .iter()
+                .filter_map(queued_delivery_id),
+        );
+    }
+    waiting
+}
+
+fn pending_provider_session() -> AgentSession {
+    let session = retry_session(Vec::new(), 0);
+    session.agent.set_stream_function(Arc::new(|_, _, _| {
+        maho_ai::utils::event_stream::create_assistant_message_event_stream()
+    }));
+    session
+}
+
+#[tokio::test]
+async fn a_delivery_admitted_while_a_question_waits_is_taken_as_its_answer() {
+    use std::{future::Future, task::Poll};
+    let session = pending_provider_session();
+    let (seen, _dispositions) = answer_session_control_inputs(&session, true).await;
+    let mut prompt = Box::pin(session.prompt(
+        "input",
+        PromptOptions {
+            session_title_prompt: Some(SessionTitlePrompt::Disabled),
+            ..Default::default()
+        },
+    ));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(prompt.as_mut().poll(cx).is_pending())).await;
+    assert!(
+        pending && session.is_streaming(),
+        "a run waits on its provider"
+    );
+    let retire_reader =
+        maho_ext_api::register_blocking_question_reader(&session.session_id(), Arc::new(|| true));
+    let (emitted, mut emitted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session
+        .external_admission
+        .on_emitted(Arc::new(move |id: &str| {
+            let _ = emitted.send(id.to_owned());
+        }));
+    let mut input = json!({"delivery_id":"ctl-1","text":"answer it","deliverAs":"steer"});
+    input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+    let admitted = session
+        .admit_external_message(&input, &json!({}))
+        .expect("admit");
+    assert_eq!(admitted["kind"], "steered");
+    assert_eq!(waiting_deliveries(&session), ["ctl-1"]);
+    // Custody opens a ticket for the delivery and stamps it on the stored message, as the queue path does.
+    let ticket = session
+        .with_work_obligations(|registry| {
+            let token = registry.open(
+                "delivery:ctl-1",
+                crate::work_custody_record::ObligationKind::Background,
+                None,
+            );
+            token.ticket(registry)
+        })
+        .expect("ticket");
+    {
+        let mut state = session.state();
+        let stored = state
+            .pending_custom_messages
+            .first_mut()
+            .expect("the delivery waits among the pending custom messages");
+        stored.details.as_mut().expect("delivery details")["ticketId"] = json!(ticket);
+    }
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), emitted_rx.recv())
+        .await
+        .expect("the handled delivery settles");
+    assert_eq!(settled.as_deref(), Some("ctl-1"));
+    assert_eq!(
+        *lock(&seen),
+        vec![(
+            maho_ext_api::InputSource::SessionControl,
+            Some(maho_ext_api::StreamingBehavior::Steer),
+            "answer it".to_owned()
+        )]
+    );
+    assert!(
+        waiting_deliveries(&session).is_empty(),
+        "an answer is not also a steer"
+    );
+    assert!(!session.external_admission.holds_queued("ctl-1"));
+    assert!(matches!(
+        session.with_work_obligations(|registry| registry.admission(&ticket)),
+        crate::work_obligations::TicketAdmission::Closed
+    ));
+    drop(prompt);
+    retire_reader();
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn an_unhandled_delivery_returns_to_the_place_it_left() {
+    use std::{future::Future, task::Poll};
+    let session = pending_provider_session();
+    let (seen, mut dispositions) = answer_session_control_inputs(&session, false).await;
+    let mut prompt = Box::pin(session.prompt(
+        "input",
+        PromptOptions {
+            session_title_prompt: Some(SessionTitlePrompt::Disabled),
+            ..Default::default()
+        },
+    ));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(prompt.as_mut().poll(cx).is_pending())).await;
+    assert!(
+        pending && session.is_streaming(),
+        "a run waits on its provider"
+    );
+    // Only the first delivery is admitted while a question waits, so only it is offered; the second must keep
+    // its place behind it.
+    let question_waits = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reading = question_waits.clone();
+    let retire_reader = maho_ext_api::register_blocking_question_reader(
+        &session.session_id(),
+        Arc::new(move || reading.load(Ordering::SeqCst)),
+    );
+    for (id, text) in [("ctl-2", "first"), ("ctl-3", "second")] {
+        let mut input = json!({"delivery_id":id,"text":text,"deliverAs":"steer"});
+        input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+        let admitted = session
+            .admit_external_message(&input, &json!({}))
+            .expect("admit");
+        assert_eq!(admitted["kind"], "steered");
+        question_waits.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(waiting_deliveries(&session), ["ctl-2", "ctl-3"]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), dispositions.recv())
+        .await
+        .expect("the unhandled delivery is reported queued");
+    assert_eq!(
+        *lock(&seen),
+        vec![(
+            maho_ext_api::InputSource::SessionControl,
+            Some(maho_ext_api::StreamingBehavior::Steer),
+            "first".to_owned()
+        )]
+    );
+    assert_eq!(
+        waiting_deliveries(&session),
+        ["ctl-2", "ctl-3"],
+        "the offered delivery is back in front of the one admitted after it"
+    );
+    assert!(session.external_admission.holds_queued("ctl-2"));
+    assert!(session.external_admission.holds_queued("ctl-3"));
+    drop(prompt);
+    retire_reader();
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn queued_prompt_admission_receipt_settles_once_without_provider_completion() {
     let session = retry_session(Vec::new(), 0);
@@ -5820,6 +6060,118 @@ async fn aborting_idle_compaction_emits_session_abort() {
             .count(),
         1
     );
+}
+
+/// senpi#7861 rpc-abort-keep-queued.test.ts: `abort { keepQueued }` ends a hung run exactly as a plain abort, and
+/// the follow_up queued behind it starts the next turn by itself; without it the follow_up waits and no turn starts.
+#[tokio::test]
+async fn abort_keep_queued_runs_the_follow_up_queued_behind_the_aborted_run() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    for keep in [true, false] {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let started = Arc::new(Mutex::new(Some(started)));
+        let (release, released) = tokio::sync::watch::channel(false);
+        // The first request hangs until the test releases it after the abort; every later one answers at once.
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            scheduler_hook: Some(Arc::new(move || {
+                let started = started.clone();
+                let mut released = released.clone();
+                Box::pin(async move {
+                    let first = lock(&started).take();
+                    if let Some(started) = first {
+                        started.send(()).expect("observer");
+                        released
+                            .wait_for(|released| *released)
+                            .await
+                            .expect("release");
+                    }
+                })
+            })),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        provider.set_responses(vec![
+            maho_ai::providers::faux::faux_assistant_message("never answered", Default::default())
+                .into(),
+            maho_ai::providers::faux::faux_assistant_message(
+                "kept input answered",
+                Default::default(),
+            )
+            .into(),
+        ]);
+        let session = test_session_with_stream_function(false);
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        let mut runtime = session.model_runtime().clone();
+        runtime.register_native_provider(provider.provider.clone());
+        runtime
+            .register_provider(
+                "faux",
+                crate::provider_composer::ProviderConfigInput {
+                    config: crate::model_config_schema::ModelsJsonProvider {
+                        api_key: Some("faux-test".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("auth");
+        route_agent_stream_to_model_runtime(&session);
+        let (idle_tx, mut idle) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AgentIdle) {
+                let _sent = idle_tx.send(());
+            }
+        }));
+        let drive = async {
+            entered
+                .await
+                .expect("the first request reached the provider");
+            session
+                .follow_up("run me next", None, QueuedInputOptions::default())
+                .await
+                .expect("queued behind the run");
+            tokio::join!(
+                async {
+                    if keep {
+                        session.abort_keep_queued().await;
+                    } else {
+                        session.abort().await;
+                    }
+                },
+                async {
+                    tokio::task::yield_now().await;
+                    release.send_replace(true);
+                }
+            );
+        };
+        let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(session.prompt("hang", Default::default()), drive)
+        })
+        .await
+        .expect("the abort ends the hung run");
+        if keep {
+            let bound = std::time::Duration::from_secs(30);
+            while provider.get_call_log().len() < 2 || session.is_streaming() {
+                tokio::time::timeout(bound, idle.recv())
+                    .await
+                    .expect("the kept input's turn settles")
+                    .expect("idle channel");
+            }
+            assert_eq!(provider.get_call_log().len(), 2);
+            assert_eq!(session.pending_message_count(), 0);
+            let transcript =
+                serde_json::to_string(&session.with_session_manager(|manager| manager.entries()))
+                    .expect("entries");
+            assert!(transcript.contains("run me next"));
+            assert!(transcript.contains("kept input answered"));
+        } else {
+            assert_eq!(provider.get_call_log().len(), 1);
+            assert_eq!(session.pending_message_count(), 1);
+        }
+        session.dispose().await;
+    }
 }
 
 #[test]

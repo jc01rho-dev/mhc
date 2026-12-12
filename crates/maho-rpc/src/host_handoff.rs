@@ -238,8 +238,20 @@ pub async fn prepare_handoff(
     let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
     // Created before the agent-dir guard on purpose: realpath needs the caller's dir to exist.
     crate::host_daemon_paths::create_daemon_directories(&paths).map_err(|error| error.source)?;
-    let Some(host) = crate::host_probe::probe_protocol_info(socket, HANDOFF_PROBE_TIMEOUT_MS).await
-    else {
+    // A host that answered but could not be proven is a typed refusal, never asked anything more (senpi#7568).
+    let probed =
+        crate::host_probe::probe_protocol_info_or_refusal(socket, HANDOFF_PROBE_TIMEOUT_MS).await;
+    let probed = match probed {
+        Ok(probed) => probed,
+        Err(refusal) => {
+            return Ok(Err(HandoffRefusal {
+                reason: refusal.code,
+                upgradeable: false,
+                detail: Some(refusal.detail),
+            }));
+        }
+    };
+    let Some(host) = probed else {
         return Ok(Err(HandoffRefusal {
             reason: "no_host",
             upgradeable: false,

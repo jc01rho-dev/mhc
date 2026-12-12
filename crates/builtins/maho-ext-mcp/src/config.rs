@@ -575,15 +575,41 @@ fn stable_stringify(value: &Value) -> String {
 /// pi runs a whole `!command` value of an env variable or header; this client never runs one, and sending it as
 /// literal text (an Authorization header holding a command line) would fail silently. Everywhere else `!` and `$(`
 /// are plain text.
+///
+/// The path is dot-joined, so a server name or a key may itself contain dots (`my.server`, `X.Trace`): any `env`
+/// or `headers` segment after the server name, followed by a non-empty key, marks an env or header value.
 fn is_command_value_path(path: &str) -> bool {
     let path = path.strip_prefix("mcp.").unwrap_or(path);
-    let path = path
-        .strip_prefix("mcpServers.")
-        .and_then(|rest| rest.split_once('.'))
-        .map_or(path, |(_, field)| field);
-    path.split_once('.').is_some_and(|(slot, key)| {
-        matches!(slot, "env" | "headers") && !key.is_empty() && !key.contains('.')
-    })
+    let (field, first) = match path.strip_prefix("mcpServers.") {
+        Some(rest) => (rest, 1),
+        None => (path, 0),
+    };
+    let segments: Vec<&str> = field.split('.').collect();
+    segments
+        .iter()
+        .enumerate()
+        .skip(first)
+        .any(|(index, segment)| {
+            matches!(*segment, "env" | "headers")
+                && segments[index + 1..].iter().any(|part| !part.is_empty())
+        })
+}
+/// Whether the whole value is a single `${VAR}` or `${VAR:-default}` interpolation (the same
+/// grammar `interpolate_value` recognizes).
+fn is_single_env_reference(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("${") else {
+        return false;
+    };
+    let Some((inner, tail)) = rest.split_once('}') else {
+        return false;
+    };
+    if !tail.is_empty() {
+        return false;
+    }
+    let name = inner.split(":-").next().unwrap_or(inner);
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.as_bytes()[0].is_ascii_digit()
 }
 /// A reference is one opaque leaf, including its literal concat parts and path.
 pub fn interpolate_value(
@@ -853,6 +879,12 @@ fn parse_mcp_entry(
             }
             known
         });
+        // DIVERGENCE: the URL is validated (see `connection_problem`) but discovery still starts from the server URL.
+        if oauth.contains_key("authServerMetadataUrl") {
+            diagnostics.push(format!(
+                "mcpServers.{name}.oauth.authServerMetadataUrl: not used yet; authorization server discovery starts from the server URL"
+            ));
+        }
     }
     let wrapped = serde_json::json!({"mcpServers": {name: server}});
     if source != McpServerSource::Global
@@ -881,12 +913,14 @@ fn parse_mcp_entry(
         return ParsedMcpEntry::Invalid(without_prefix(error));
     }
     // A repository file (project, Claude import) must not carry a secret: checked on the value as written.
+    // Only a whole-value single `${VAR}` (or `${VAR:-default}`) interpolation counts as a reference;
+    // a secret merely containing `${` among literal text is still a literal secret.
     if source != McpServerSource::Global
         && server
             .get("oauth")
             .and_then(|oauth| oauth.get("clientSecret"))
             .and_then(Value::as_str)
-            .is_some_and(|secret| !secret.contains("${"))
+            .is_some_and(|secret| !is_single_env_reference(secret))
     {
         return ParsedMcpEntry::Invalid(format!(
             "mcpServers.{name}.oauth.clientSecret is a literal secret in a {source} config; use {{\"$env\": \"NAME\"}} or {{\"$file\": \"path\"}}"

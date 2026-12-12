@@ -119,6 +119,9 @@ pub fn rpc_command_payload_error(command: &Value) -> Option<&'static str> {
         Some("append_session_entry") if !command.get("entry").is_some_and(valid_entry) => {
             Some("append_session_entry entry is malformed.")
         }
+        Some("set_client_info") if command.get("client_id").is_some_and(invalid_client_id) => {
+            Some("client_id must be a string of 1 to 256 characters.")
+        }
         Some("unload_session") => unload_session_error(command),
         Some("dequeue_message" | "edit_queued_message") => queued_input_change_error(command),
         Some("get_effect_status") => effect_status_error(command),
@@ -183,6 +186,12 @@ fn pending_inputs_error(command: &Value) -> Option<&'static str> {
         "knownClientMessageIds must be an array of at most 64 non-empty strings of at most 256 characters.",
     )
 }
+/// A `set_client_info.client_id` that is not a string of 1 to 256 UTF-16 units (senpi#6443).
+fn invalid_client_id(value: &Value) -> bool {
+    !value
+        .as_str()
+        .is_some_and(|id| !id.is_empty() && id.encode_utf16().count() <= 256)
+}
 /// senpi rpc-input-validation.ts `unload_session`: `children` is `refuse`/`detach`, `deliveries` is `refuse`, the flags
 /// are booleans.
 fn unload_session_error(command: &Value) -> Option<&'static str> {
@@ -204,11 +213,42 @@ fn unload_session_error(command: &Value) -> Option<&'static str> {
         ("interrupt", "interrupt must be a boolean."),
         ("clearQueue", "clearQueue must be a boolean."),
         ("force", "force must be a boolean."),
+        ("dryRun", "dryRun must be a boolean."),
     ]
     .into_iter()
     .find(|(flag, _)| command.get(*flag).is_some_and(|value| !value.is_boolean()))
     .map(|(_, error)| error)
 }
+/// senpi `sessionTelemetryConsentError` (senpi#7446): the refusal text of a malformed telemetry answer on
+/// `open_session`, `attach_session` or `set_telemetry_consent` (its `consent` field, or the raw value for the
+/// bare command).
+pub fn session_telemetry_consent_error(value: &serde_json::Value) -> Option<&'static str> {
+    maho_core::telemetry_consent::telemetry_consent_error(value)
+}
+
+/// The answer a telemetry declaration carries, when it is a well-formed one (senpi#7446).
+/// The answer a `set_telemetry_consent` carries: the answer string itself (`"declined"`). The nested form
+/// `{ "consent": "declined" }` of `open_session.telemetry` is tolerated; an absent or unknown answer is refused, never
+/// recorded as `unanswered`.
+pub fn set_telemetry_consent_answer(
+    value: Option<&serde_json::Value>,
+) -> Result<maho_core::telemetry_consent::TelemetryConsent, &'static str> {
+    const REFUSAL: &str = "telemetry.consent must be granted, declined or unanswered.";
+    let value = value.ok_or(REFUSAL)?;
+    let answer = value.get("consent").unwrap_or(value);
+    serde_json::from_value::<maho_core::telemetry_consent::TelemetryConsent>(answer.clone())
+        .map_err(|_| REFUSAL)
+}
+
+pub fn telemetry_consent_of(
+    value: Option<&serde_json::Value>,
+) -> Option<maho_core::telemetry_consent::TelemetryConsent> {
+    let value = value?;
+    serde_json::from_value::<maho_core::telemetry_consent::TelemetryDeclaration>(value.clone())
+        .ok()
+        .map(|declaration| declaration.consent)
+}
+
 pub fn rpc_message_length_error(command: &Value) -> Option<String> {
     let kind = command.get("type")?.as_str()?;
     if !matches!(kind, "prompt" | "steer" | "follow_up") {
@@ -428,6 +468,31 @@ pub fn retry_fallback_error(value: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    /// senpi#7446: `set_telemetry_consent` carries the answer string itself; an absent or unknown answer is refused,
+    /// never recorded as `unanswered`.
+    #[test]
+    fn a_set_telemetry_consent_answer_is_the_string_itself() {
+        use maho_core::telemetry_consent::TelemetryConsent;
+        assert_eq!(
+            set_telemetry_consent_answer(Some(&json!("declined"))),
+            Ok(TelemetryConsent::Declined)
+        );
+        assert_eq!(
+            set_telemetry_consent_answer(Some(&json!({"consent": "granted"}))),
+            Ok(TelemetryConsent::Granted)
+        );
+        for refused in [
+            None,
+            Some(json!("maybe")),
+            Some(json!({"x": 1})),
+            Some(json!(42)),
+        ] {
+            assert!(
+                set_telemetry_consent_answer(refused.as_ref()).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
     #[test]
     fn context_limits_struct_matches_the_constants() {
         assert_eq!(
@@ -467,6 +532,40 @@ mod tests {
                 Some(
                     "deliveries must be \"refuse\"; omit it to hand unwritten deliveries back on an interrupt."
                 )
+            );
+        }
+    }
+    // senpi#6443: a dry run is never taken for a real unload because its flag was mistyped.
+    #[test]
+    fn unload_session_dry_run_must_be_a_boolean() {
+        let check = |command: Value| rpc_command_payload_error(&command);
+        assert_eq!(check(json!({"type":"unload_session","dryRun":true})), None);
+        for dry_run in [json!("yes"), json!(1), json!(null)] {
+            assert_eq!(
+                check(json!({"type":"unload_session","dryRun":dry_run})),
+                Some("dryRun must be a boolean.")
+            );
+        }
+    }
+    // senpi#6443: a client names itself with 1 to 256 UTF-16 units.
+    #[test]
+    fn set_client_info_client_id_is_validated() {
+        let check = |command: Value| rpc_command_payload_error(&command);
+        assert_eq!(check(json!({"type":"set_client_info","width":80})), None);
+        assert_eq!(
+            check(json!({"type":"set_client_info","width":80,"client_id":"c"})),
+            None
+        );
+        let longest = "c".repeat(256);
+        assert_eq!(
+            check(json!({"type":"set_client_info","client_id":longest})),
+            None
+        );
+        let too_long = "c".repeat(257);
+        for client_id in [json!(""), json!(too_long), json!(7), json!(null)] {
+            assert_eq!(
+                check(json!({"type":"set_client_info","client_id":client_id})),
+                Some("client_id must be a string of 1 to 256 characters.")
             );
         }
     }

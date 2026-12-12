@@ -68,6 +68,8 @@ pub struct StopHostOptions {
     pub instance_id: Option<String>,
     /// With `drain`: wait up to this long for the generation to exit, and report `exited`.
     pub wait_ms: Option<u64>,
+    /// With a named `drain`: the host refuses a busy or attached generation instead of draining it (senpi#6819).
+    pub if_idle: bool,
     /// Terminate even when the host still reports open sessions.
     pub force: bool,
     /// An owner's stop: the supervisor skips the stall wait for its child (senpi#7811). Not with `drain`.
@@ -253,6 +255,7 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
                 socket: options.socket.clone(),
                 instance_id: options.instance_id.clone(),
                 wait_ms: options.wait_ms,
+                if_idle: options.if_idle,
                 timeout_ms: Some(timeout_ms),
             },
         )
@@ -273,7 +276,17 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
             reason: "unknown_owner",
         });
     }
-    let host = crate::host_probe::probe_protocol_info(&options.socket, timeout_ms).await;
+    // A host that answered but could not be proven is never signalled (senpi#7568).
+    let host = match crate::host_probe::probe_protocol_info_or_refusal(&options.socket, timeout_ms)
+        .await
+    {
+        Ok(host) => host,
+        Err(refusal) => {
+            return Ok(StopHostOutcome::Refuse {
+                reason: refusal.code,
+            });
+        }
+    };
     // A hard stop ends whatever the host is doing, including work that belongs to other clients: it is allowed only
     // against a host that reports nothing open, or by an explicit override.
     let sessions = crate::host_probe::probe_session_count(&options.socket, timeout_ms).await;

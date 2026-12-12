@@ -171,11 +171,13 @@ impl McpOAuthProvider {
         expected.as_deref().is_some_and(|s| Some(s) == candidate)
     }
     /// Upstream `selectClient`: a configured client wins; `cimd` refuses a server that does not support metadata
-    /// documents; the document is used only where the server advertises support.
+    /// documents (or a config without `clientMetadataUrl`); the document is used only where the server advertises
+    /// support. `metadata` is the authorization server metadata of the discovery validated now; without it (no
+    /// discovery yet) the configured document URL is the client id, as before `selectClient` existed.
     pub fn configured_client_information(
         &self,
         metadata: Option<&Value>,
-    ) -> Result<Option<Value>, crate::auth::oauth_errors::OAuthFlowError> {
+    ) -> Result<Option<Value>, OAuthFlowError> {
         use crate::config_schema::ClientRegistration;
         if let Some(id) = &self.client_id {
             if self.client_secret.is_some() {
@@ -190,7 +192,7 @@ impl McpOAuthProvider {
                         )
                     })
                 {
-                    return Err(crate::auth::oauth_errors::OAuthFlowError::needs_auth(
+                    return Err(OAuthFlowError::needs_auth(
                         format!(
                             "MCP server {} authorization server accepts no client secret at its token endpoint.",
                             self.server_name
@@ -199,17 +201,37 @@ impl McpOAuthProvider {
                     ));
                 }
             }
-            return Ok(Some(self.client_with(Some(id.as_str()))));
+            return Ok(Some(self.client_with(id)));
         }
+        if self.client_registration == Some(ClientRegistration::Cimd)
+            && self.client_metadata_url.is_none()
+        {
+            return Err(OAuthFlowError::needs_auth(
+                format!(
+                    "MCP server {} sets oauth.clientRegistration to cimd without oauth.clientMetadataUrl.",
+                    self.server_name
+                ),
+                Some(self.server_name.clone()),
+            ));
+        }
+        if self.client_registration == Some(ClientRegistration::Dcr) {
+            return Ok(None);
+        }
+        let Some(document) = &self.client_metadata_url else {
+            return Ok(None);
+        };
+        let Some(metadata) = metadata else {
+            return Ok(Some(self.client_with(document)));
+        };
         let document_supported = metadata
-            .and_then(|m| m.get("client_id_metadata_document_supported"))
+            .get("client_id_metadata_document_supported")
             .and_then(Value::as_bool)
             == Some(true);
-        if self.client_registration == Some(ClientRegistration::Cimd)
-            && metadata.is_some()
-            && !document_supported
-        {
-            return Err(crate::auth::oauth_errors::OAuthFlowError::needs_auth(
+        if document_supported {
+            return Ok(Some(self.client_with(document)));
+        }
+        if self.client_registration == Some(ClientRegistration::Cimd) {
+            return Err(OAuthFlowError::needs_auth(
                 format!(
                     "MCP server {} authorization server does not support client metadata documents (oauth.clientRegistration is cimd).",
                     self.server_name
@@ -217,49 +239,56 @@ impl McpOAuthProvider {
                 Some(self.server_name.clone()),
             ));
         }
-        if self.client_registration != Some(ClientRegistration::Dcr)
-            && document_supported
-            && let Some(document) = &self.client_metadata_url
-        {
-            return Ok(Some(self.client_with(Some(document.as_str()))));
-        }
         Ok(None)
     }
-    fn client_with(&self, id: Option<&str>) -> Value {
-        let mut info = json!({"client_id": id});
-        if let Some(secret) = &self.client_secret {
-            info["client_secret"] = secret.clone().into();
+    fn client_with(&self, id: &str) -> Value {
+        Self::with_configured_secret(json!({ "client_id": id }), self.client_secret.as_deref())
+    }
+    /// A configured secret wins over a stored one; every other field of the record (a dynamic registration's
+    /// `token_endpoint_auth_method`, `issuer`, ...) survives untouched.
+    fn with_configured_secret(mut info: Value, secret: Option<&str>) -> Value {
+        if let (Some(secret), Some(object)) = (secret, info.as_object_mut()) {
+            object.insert("client_secret".into(), Value::String(secret.into()));
         }
         info
     }
-    pub fn client_information(&self) -> Result<Option<Value>, TokenStoreError> {
-        if let Some(configured) = self.configured_client_information(None).ok().flatten() {
-            return Ok(Some(configured));
-        }
-        Ok(self.store.read()?.and_then(|r| r.client_info))
-    }
-    /// `client_information` on a blocking thread: the stored-record read may wait on the legacy
-    /// migration lock.
+    /// The client to authenticate as against the authorization server whose `metadata` was discovered: the
+    /// configured client (`configured_client_information`), else the stored registration.
     pub fn client_information_for_metadata(
         &self,
         metadata: Option<&Value>,
-    ) -> Result<Option<Value>, crate::auth::oauth_errors::OAuthFlowError> {
-        match self.configured_client_information(metadata)? {
-            Some(info) => Ok(Some(info)),
-            None => Ok(self
-                .store
-                .read()
-                .map_err(crate::auth::oauth_errors::OAuthFlowError::from_token_store)?
-                .and_then(|r| r.client_info)
-                .map(|info| self.client_with(info.get("client_id").and_then(Value::as_str)))),
+    ) -> Result<Option<Value>, OAuthFlowError> {
+        if let Some(info) = self.configured_client_information(metadata)? {
+            return Ok(Some(info));
         }
+        Ok(self
+            .store
+            .read()
+            .map_err(OAuthFlowError::from_token_store)?
+            .and_then(|r| r.client_info)
+            .map(|info| Self::with_configured_secret(info, self.client_secret.as_deref())))
     }
-    pub async fn client_information_async(&self) -> Result<Option<Value>, OAuthRequestError> {
-        if let Some(configured) = self.configured_client_information(None).ok().flatten() {
-            return Ok(Some(configured));
+    /// `client_information_for_metadata` with the stored-record read on a blocking thread: it may wait on the
+    /// legacy migration lock.
+    pub async fn client_information_async(
+        &self,
+        metadata: &Value,
+    ) -> Result<Option<Value>, OAuthRequestError> {
+        if let Some(info) = self
+            .configured_client_information(Some(metadata))
+            .map_err(|error| OAuthRequestError::Flow(Box::new(error)))?
+        {
+            return Ok(Some(info));
         }
         let store = self.store.clone();
-        spawn_store(move || Ok(store.read()?.and_then(|r| r.client_info))).await
+        let secret = self.client_secret.clone();
+        spawn_store(move || {
+            Ok(store
+                .read()?
+                .and_then(|r| r.client_info)
+                .map(|info| Self::with_configured_secret(info, secret.as_deref())))
+        })
+        .await
     }
     /// Persists a registration stamped with the validated issuer that registered it (senpi#4194).
     pub fn save_client_information(

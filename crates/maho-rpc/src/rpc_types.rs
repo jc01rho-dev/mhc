@@ -236,7 +236,12 @@ pub enum RpcCommandBody {
         data: Option<Value>,
         error: Option<String>,
     },
-    Abort,
+    /// senpi `{ type: "abort"; keepQueued? }`: `keep_queued` keeps the input queued behind the ended run for the next
+    /// turn (capability `abort_keep_queued`, senpi#7861).
+    Abort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_queued: Option<bool>,
+    },
     AbortCompaction,
     Reload,
     CheckReloadVeto,
@@ -384,6 +389,9 @@ pub enum RpcCommandBody {
         intent: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         background: Option<String>,
+        /// As on `abort`; refused with `intent: "stop"` (senpi#7861).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_queued: Option<bool>,
     },
     RequestSelfSettle,
     GetModelThinkingLevel {
@@ -547,6 +555,13 @@ pub enum RpcCommandBody {
         width: f64,
         #[serde(skip_serializing_if = "Option::is_none")]
         capabilities: Option<Vec<String>>,
+        /// Who this client is, the same on every connection it opens (senpi#6443): an opaque string of 1 to 256
+        /// characters, compared byte for byte and never shown to a model. Holds of connections that share it are
+        /// this caller's own, for the `attached` refusal of `release_session` and `unload_session` (a dry run
+        /// included). A cooperative claim, not an authenticated identity. Capability `client_identity`. The wire name
+        /// stays `client_id`.
+        #[serde(rename = "client_id", skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
     },
     GetProtocolInfo,
     OpenSession {
@@ -604,6 +619,18 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         attended: Option<Value>,
+        /// The opener's telemetry answer (senpi#7446, capability `telemetry_consent`): `{ consent }`, kept raw so a
+        /// malformed value is refused with `invalid_telemetry_consent` rather than a parse error.
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        telemetry: Option<Value>,
+        /// Explicitly reopen the retired identity (senpi#7577, capability `session_retirement`): ordinary opens of a
+        /// retired session are refused `session_retired`; only this admits it, and the marker is consumed on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reopen_retired: Option<bool>,
         /// Where this session's replies render: `terminal`, `app` or `chat` (validated at the router).
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_surface: Option<Value>,
@@ -632,6 +659,14 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         persona: Option<Value>,
+        /// `"none"` is THIS session's `--no-session` (senpi#7580, host capability `session_persistence_none`): it
+        /// lives in memory only. Kept raw so any other value is refused with `invalid_launch_profile`.
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        persistence: Option<Value>,
     },
     ParkSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -734,6 +769,13 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         persona: Option<Value>,
+        /// Claiming a park persists it, so a memory-only open never takes one (senpi#7580).
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        persistence: Option<Value>,
     },
     /// Hands a session over to a runtime outside this host (senpi `release_session`). The session id travels in
     /// the routing envelope. `reason` and `moveId` stay raw so a malformed value is refused with
@@ -792,6 +834,10 @@ pub enum RpcCommandBody {
     AttachSession {
         #[serde(default)]
         durable_session_id: Value,
+        /// The attacher's telemetry answer (senpi#7446): kept raw so a malformed value is refused
+        /// `invalid_telemetry_consent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<Value>,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         expected_host_instance: Value,
         #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -801,6 +847,13 @@ pub enum RpcCommandBody {
     },
     /// Gives up one attachment of the requesting connection (senpi `release_attachment`).
     ReleaseAttachment,
+    /// This connection's own live telemetry answer for the session it is attached to (senpi#7446): the one
+    /// command that changes an answer after the open/attach, refused `session_not_attached` from any other
+    /// connection and `invalid_telemetry_consent` for a malformed one.
+    SetTelemetryConsent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consent: Option<Value>,
+    },
     /// Ends the live session holding a path once nobody else is attached (senpi `reclaim_session`).
     ReclaimSession {
         #[serde(default)]
@@ -816,7 +869,12 @@ pub enum RpcCommandBody {
     RecordUserActivity {
         kind: UserActivityKind,
     },
-    CloseSession,
+    CloseSession {
+        /// Also retire the session when this close is its final one (senpi#7577): a plain close still reopens from
+        /// its file. Requires `session_retirement`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retire: Option<bool>,
+    },
     ListSessions {
         #[serde(rename = "include_workers", skip_serializing_if = "Option::is_none")]
         include_workers: Option<bool>,
@@ -1159,6 +1217,12 @@ pub struct RpcHostSuccessor {
 )]
 pub enum RpcSessionLifecycleEvent {
     SessionReplaced {
+        /// The previous durable identity; hosts before `session_replaced_origin` omit this pair (senpi#6505).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_session_id: Option<String>,
+        /// The previous backing file, if the session had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_session_file: Option<String>,
         durable_session_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_file: Option<String>,
@@ -1342,7 +1406,7 @@ mod tests {
         let command: RpcCommand =
             serde_json::from_value(json!({"type":"close_session","sessionId":"route"})).unwrap();
         assert_eq!(command.session_id.as_deref(), Some("route"));
-        assert!(matches!(command.body, RpcCommandBody::CloseSession));
+        assert!(matches!(command.body, RpcCommandBody::CloseSession { .. }));
     }
     #[test]
     fn list_workers_remains_snake_case() {
@@ -1446,6 +1510,28 @@ mod tests {
             ));
             assert_eq!(serde_json::to_value(command).unwrap(), value);
         }
+    }
+    #[test]
+    fn set_client_info_keeps_the_snake_case_client_id_on_the_wire() {
+        let value = json!({"type":"set_client_info","width":80.0,"client_id":"app-1"});
+        let command: RpcCommand = serde_json::from_value(value.clone()).unwrap();
+        assert!(matches!(
+            &command.body,
+            RpcCommandBody::SetClientInfo {
+                client_id: Some(client),
+                ..
+            } if client == "app-1"
+        ));
+        assert_eq!(serde_json::to_value(command).unwrap(), value);
+        let unnamed: RpcCommand =
+            serde_json::from_value(json!({"type":"set_client_info","width":80.0})).unwrap();
+        assert!(matches!(
+            unnamed.body,
+            RpcCommandBody::SetClientInfo {
+                client_id: None,
+                ..
+            }
+        ));
     }
     #[test]
     fn open_session_carries_unattended_flag() {

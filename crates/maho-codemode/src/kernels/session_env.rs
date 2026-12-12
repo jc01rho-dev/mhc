@@ -98,7 +98,7 @@ pub fn session_environment_from_context(
 /// worker's `applySessionEnvironment` deletes any inherited `SENPI_KERNEL_BASH`.
 pub fn session_environment_from_extension_context(
     context: &maho_ext_api::ExtensionContext,
-) -> SessionEnvironment {
+) -> Result<SessionEnvironment, maho_ext_api::ExtensionFailure> {
     session_environment_from_extension_context_opts(context, None, None)
 }
 
@@ -107,20 +107,30 @@ pub fn session_environment_from_extension_context_opts(
     context: &maho_ext_api::ExtensionContext,
     windows: Option<bool>,
     is_file: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
-) -> SessionEnvironment {
+) -> Result<SessionEnvironment, maho_ext_api::ExtensionFailure> {
     let mut env = session_environment_from_context(context);
     let process_env: HashMap<String, String> =
         maho_ext_api::process_env::vars().into_iter().collect();
+    // senpi: a kernel is a shell the agent spawns, so it runs under the kill-guard layer of this session's own
+    // agent dir; a layer that cannot be resolved for that dir refuses the environment here rather than starting
+    // the kernel unguarded (senpi#7311). The kernel's base environment is the session's shell environment, so
+    // the overlay starts from it, not from the nine session variables above.
+    let shell_base: std::collections::BTreeMap<String, String> = process_env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let kill_guard = context.get_kill_guard_session_env(&shell_base)?;
+    let kill_guard: HashMap<String, String> = kill_guard.into_iter().collect();
     let shell_entry = crate::kernels::kernel_path_env::kernel_shell_env(
         &crate::kernels::kernel_path_env::KernelShellEnvOptions {
             read_shell_path: Some(&|| {
                 crate::kernels::kernel_path_env::session_shell_path_from_context(context)
             }),
-            env: Some(&process_env),
+            env: Some(&kill_guard),
             is_file,
             windows,
         },
     );
     env.extend(shell_entry);
-    env
+    Ok(env)
 }
