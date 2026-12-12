@@ -71,6 +71,7 @@ impl Session {
         else {
             unreachable!("read_wait_for always reads a waitFor");
         };
+        self.admit_window_read(&target)?;
         let timeout_ms = timeout_ms.unwrap_or(self.settle.regime.numbers().cap_ms);
         let mut settled = None;
         let mut notification = None;

@@ -129,6 +129,12 @@ pub struct Rig {
 impl Rig {
     /// The base scenario with `extra`'s top-level keys added.
     pub fn new(extra: Value) -> Self {
+        Self::with_object(extra, true)
+    }
+
+    /// A session whose report mode the consent view names (the scope-out tests refuse at the
+    /// read admission), so the scope is built against the listed windows.
+    pub fn with_object(extra: Value, object: bool) -> Self {
         let mut scenario: Value = serde_json::from_str(BASE).expect("base scenario JSON");
         if let (Some(map), Value::Object(extra)) = (scenario.as_object_mut(), extra) {
             map.extend(extra);
@@ -152,7 +158,9 @@ impl Rig {
         };
         let mut session = Session::new(Box::new(backend));
         session
-            .open(params(json!({"reportMode": "object"})))
+            .open(params(json!({
+                "reportMode": if object { "object" } else { "null" }
+            })))
             .expect("open");
         session.stop_path_start(params(json!({})));
         Self {

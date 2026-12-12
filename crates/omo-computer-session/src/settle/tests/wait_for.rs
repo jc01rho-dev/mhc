@@ -1,5 +1,6 @@
 //! `waitFor({window})` resolves from the observer event, never from a listing.
 
+use omo_computer_core::error::Reason;
 use omo_computer_core::observation::SettleOutcome;
 use omo_computer_core::results::WaitOutcome;
 use serde_json::json;
@@ -293,4 +294,31 @@ fn a_failed_confirming_read_answers_its_own_refusal_unchanged() {
         })))
         .expect_err("the refused confirming read is answered");
     assert_eq!(refused.refusal, revoked, "the listing's refusal, unchanged");
+}
+
+/// Review M (PR #304 re-review): a waitFor aimed at a window outside the consent scope is refused
+/// at admission, before any settle or observation reads that window's tree.
+#[test]
+fn a_wait_for_a_window_outside_the_scope_is_refused_before_it_waits() {
+    let mut rig = Rig::with_object(
+        json!({ "consent": { "scope": ["Mail"], "stopHotkey": null } }),
+        true,
+    );
+    let refused = rig
+        .session
+        .wait_for(params(json!({
+            "target": "101",
+            "predicate": {"text": "Bold"},
+            "timeout": 100
+        })))
+        .expect_err("the target app is not in the scope");
+    assert_eq!(
+        (refused.refusal.code.wire(), refused.refusal.reason),
+        ("ControlRequired", Some(Reason::AppScope))
+    );
+    assert_eq!(
+        rig.listings(),
+        2,
+        "the scope bind at open and the read admission; the wait never ran"
+    );
 }
