@@ -126,7 +126,8 @@ where
     Fut: std::future::Future<Output = Result<(), OAuthRequestError>>,
 {
     // The listener binds where the provider's redirect URI points (`oauth.callbackUrl`, else the default
-    // `http://127.0.0.1:0/callback`), so the URI the authorization server redirects to is the one listening.
+    // `http://127.0.0.1:0/callback`), so the URI the authorization server redirects to is the one listening:
+    // its path as given (a root `/` included) and its port ahead of a caller port, which only fills an unset one.
     let configured = provider
         .redirect_url
         .as_deref()
@@ -141,13 +142,12 @@ where
     let path = configured
         .as_ref()
         .map(|redirect| redirect.path().to_owned())
-        .filter(|path| !path.is_empty() && path != "/");
-    let port = port.or_else(|| {
-        configured
-            .as_ref()
-            .and_then(url::Url::port)
-            .filter(|port| *port != 0)
-    });
+        .filter(|path| !path.is_empty());
+    let port = configured
+        .as_ref()
+        .and_then(url::Url::port)
+        .filter(|port| *port != 0)
+        .or(port);
     let shared = std::sync::Arc::new(std::sync::Mutex::new(None::<McpOAuthProvider>));
     let state = shared.clone();
     let mut channel = super::callback::open_callback_channel(

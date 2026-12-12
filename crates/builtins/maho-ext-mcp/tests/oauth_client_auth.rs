@@ -521,21 +521,55 @@ fn a_stored_registration_keeps_its_fields_and_takes_the_configured_secret() {
     assert_eq!(merged["token_endpoint_auth_method"], "client_secret_post");
 }
 
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
 // Review MEDIUM (a): `oauth.callbackUrl` is the redirect URI of `build_provider`, and the loopback flow listens
 // exactly there.
 #[tokio::test]
 async fn a_per_server_callback_url_is_the_redirect_and_the_listener() {
+    let port = free_loopback_port();
+    assert_callback_url_is_the_redirect_and_the_listener(
+        format!("http://127.0.0.1:{port}/oauth/cb"),
+        None,
+    )
+    .await;
+}
+
+// A root-path `oauth.callbackUrl` keeps its `/` path instead of falling back to `/callback`.
+#[tokio::test]
+async fn a_root_path_callback_url_is_the_redirect_and_the_listener() {
+    let port = free_loopback_port();
+    assert_callback_url_is_the_redirect_and_the_listener(format!("http://127.0.0.1:{port}/"), None)
+        .await;
+}
+
+// The port of `oauth.callbackUrl` wins over a caller port (`oauth.callbackPort`), which only fills an unset one.
+#[tokio::test]
+async fn the_callback_url_port_wins_over_a_caller_port() {
+    let port = free_loopback_port();
+    let other = free_loopback_port();
+    assert_callback_url_is_the_redirect_and_the_listener(
+        format!("http://127.0.0.1:{port}/oauth/cb"),
+        Some(other),
+    )
+    .await;
+}
+
+async fn assert_callback_url_is_the_redirect_and_the_listener(
+    callback: String,
+    caller_port: Option<u16>,
+) {
     use maho_ext_mcp::{
         auth::commands_auth::{build_provider, run_loopback_auth},
         config_schema::{McpServerConfig, OAuthConfig, Transport},
     };
     let server = mock_authorization_server(true).await;
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let callback = format!("http://127.0.0.1:{port}/oauth/cb");
     let config = McpServerConfig {
         transport: Some(Transport::Http),
         url: Some(server.resource()),
@@ -559,7 +593,7 @@ async fn a_per_server_callback_url_is_the_redirect_and_the_listener() {
     let client = reqwest::Client::new();
     let probe = client.clone();
     let expected = callback.clone();
-    let result = run_loopback_auth(provider, None, &client, |authorization| async move {
+    let result = run_loopback_auth(provider, caller_port, &client, |authorization| async move {
         let redirect = authorization
             .query_pairs()
             .find(|(name, _)| name == "redirect_uri")
