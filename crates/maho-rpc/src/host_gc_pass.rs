@@ -164,8 +164,16 @@ pub async fn gc_host_endpoints_opportunistically(
         }
         examined += 1;
         cursor = Some(endpoint.name.clone());
-        // senpi host-gc-pass.ts: `gcEndpoint(socket, dir, { staleEngine: {} })`.
-        match gc_endpoint(&endpoint.socket, &endpoint.dir, Some(&Default::default())).await {
+        // senpi host-gc-pass.ts: `gcEndpoint(socket, dir, { staleEngine: {}, keepDeadNamingSessions: true })`: an
+        // uncleanly exited terminal that still names its session survives automatic reaping (senpi#2680).
+        match gc_endpoint(
+            &endpoint.socket,
+            &endpoint.dir,
+            Some(&Default::default()),
+            true,
+        )
+        .await
+        {
             Ok(Judged::Removed { .. }) => {
                 removed += 1;
                 skip.remove(&endpoint.name);

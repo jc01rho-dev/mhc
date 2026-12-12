@@ -56,6 +56,8 @@ pub struct ReopenHolder<'a> {
     pub should_reopen: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
     pub paths: Option<crate::host_daemon_paths::HostDaemonPaths>,
     pub on_progress: Option<&'a (dyn Fn(Option<InheritedHandover>) + Send + Sync)>,
+    /// The successor's agent directory, whose retirement store decides what may be restored (senpi#7577).
+    pub agent_dir: Option<std::path::PathBuf>,
 }
 impl ReopenHolder<'_> {
     fn reopening_stopped(&self) -> bool {
@@ -173,6 +175,35 @@ pub async fn reopen_handover_parked_sessions(
         report(parked.len());
         for entry in parked {
             saw_any_park = true;
+            // senpi#7577: a retired session is never restored - its park is cleared instead of reopened. A
+            // broken store refuses the whole restore (`retirement_store_unavailable` ends the watch).
+            if let Some(agent_dir) = holder.and_then(|holder| holder.agent_dir.as_deref()) {
+                let id = maho_core::session_retirement::session_id_from_file(&entry.session_path)
+                    .or_else(|| entry.durable_session_id.clone());
+                let retired = id.as_deref().and_then(|id| {
+                    maho_core::session_retirement::read_session_retirement(agent_dir, id).ok()
+                });
+                match retired {
+                    Some(Some(_)) => {
+                        store.clear(&entry.session_path).await;
+                        continue;
+                    }
+                    Some(None) => {}
+                    // The read failed: a broken store ends the whole restore, any other failure skips this park.
+                    None => {
+                        if let Some(id) = id.as_deref() {
+                            match maho_core::session_retirement::read_session_retirement(agent_dir, id) {
+                                Err(maho_core::session_retirement::RetirementFault::StoreUnavailable { .. }) => {
+                                    done();
+                                    return;
+                                }
+                                Err(_) => continue,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
             reopen_one(store, open, entry, &mut attempts, &mut held_polls, holder).await;
         }
         let remaining = inherited_parks(store, holder).await.len();
@@ -378,6 +409,7 @@ mod tests {
             should_reopen: Some(&check),
             paths: None,
             on_progress: None,
+            agent_dir: None,
         };
         tokio::time::pause();
         reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
@@ -499,6 +531,7 @@ mod tests {
             should_reopen: None,
             paths: Some(paths),
             on_progress: Some(&on_progress),
+            agent_dir: None,
         };
         tokio::time::pause();
         reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;

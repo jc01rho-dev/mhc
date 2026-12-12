@@ -688,6 +688,9 @@ impl ExtensionContextActions for ContextSessionManager {
     fn get_browser_engine(&self) -> Option<&'static str> {
         self.actions.get_browser_engine()
     }
+    fn get_telemetry_permitted(&self) -> bool {
+        self.actions.get_telemetry_permitted()
+    }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.actions.get_session_env()
     }

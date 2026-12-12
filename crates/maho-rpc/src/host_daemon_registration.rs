@@ -199,21 +199,12 @@ pub fn write_host_registration(
     })?;
     let (generation, writer) = write_generation_record(paths, registration)?;
     let writer = serde_json::json!({"pid":writer.pid,"startTime":writer.start_time});
-    let temporary = std::path::PathBuf::from(format!(
-        "{}.{}.tmp",
-        paths.pointer_file.display(),
-        std::process::id()
-    ));
+    // The pointer is replaced by rename (`write_state_file`): a reader either sees the generation that owned the
+    // socket before this call or the one that owns it now, never a half-written pointer.
     crate::host_daemon_state::write_state_file(
-        &temporary,
+        &paths.pointer_file,
         &serde_json::json!({"layout":crate::host_daemon_paths::HOST_DAEMON_LAYOUT,"instance_id":registration.instance_id,"generation_dir":generation.relative_dir,"writer":writer}),
-    )?;
-    std::fs::rename(&temporary, &paths.pointer_file).map_err(|source| {
-        crate::host_daemon_paths::HostDaemonStateError {
-            path: paths.pointer_file.clone(),
-            source,
-        }
-    })
+    )
 }
 pub fn release_generation(
     paths: &HostDaemonPaths,

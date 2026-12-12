@@ -290,6 +290,38 @@ impl SocketEventSinkActor {
                 .map_err(|_| "Socket drain actor closed".to_owned())?;
         }
     }
+    /// [`Self::flush`] without borrowing the actor: settles once everything queued so far is written, or with the
+    /// actor's failure (a peer that went away).
+    pub fn drained(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send + 'static {
+        let queue = self.queue.clone();
+        let mut completion = self.completion.clone();
+        async move {
+            loop {
+                let empty = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .queued_bytes()
+                    == 0;
+                let state = completion.borrow_and_update().clone()?;
+                if empty && state {
+                    return Ok(());
+                }
+                completion
+                    .changed()
+                    .await
+                    .map_err(|_| "Socket drain actor closed".to_owned())?;
+            }
+        }
+    }
+    /// Settles once this actor's writer failed (or the actor is gone).
+    pub fn failed(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut completion = self.completion.clone();
+        async move {
+            let _failed = completion.wait_for(Result::is_err).await;
+        }
+    }
     /// Opt a peer that advertised `event_resync` into shedding instead of being cut (senpi `enableRecovery`).
     pub fn enable_recovery(&self, snapshot: SnapshotFactory) {
         self.queue
