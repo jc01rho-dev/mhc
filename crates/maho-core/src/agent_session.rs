@@ -11125,6 +11125,7 @@ impl AgentSession {
                     }),
                 }).await?;
                 if should_continue && can_continue && !self.state().user_aborted {
+                    self.flush_model_switch_markers();
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
                         self.settle_refused_continuation(error);
                         return Ok(());
@@ -12053,6 +12054,9 @@ impl AgentSession {
                 },
             );
             deferred_by_retry = plan.options.defer_queued_messages == Some(true);
+            // senpi `_continueAgentAfterCurrentRun` (senpi#6524): the fallback switch this retry made is
+            // written before the request the fallback model answers.
+            self.flush_model_switch_markers();
             // Match the primary prompt's heap boundary: retry continuations also embed the
             // large agent loop future. Keep ownership here so the watchdog still aborts and
             // awaits this same run rather than dropping it or detaching its completion.

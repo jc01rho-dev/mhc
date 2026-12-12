@@ -1168,6 +1168,7 @@ async fn rejected_and_cancelled_prompt_never_publish_success_admission() {
             test_extension_context(&session),
         ))
         .await;
+    clear_request_prefix(&session);
     let observed = receipts.clone();
     let rejected = session
         .prompt(
@@ -2831,6 +2832,13 @@ async fn run_resume_cutoff_cannot_release_a_newer_stop_or_another_parent() {
 
 fn test_session() -> AgentSession {
     test_session_with_stream_function(true)
+}
+
+/// Empties what the next request carries ahead of the transcript (system prompt and tool schemas), for a fixture
+/// whose tiny context window measures something else: senpi#3159 counts that prefix when no usage measured it.
+fn clear_request_prefix(session: &AgentSession) {
+    session.agent.set_system_prompt(String::new());
+    session.agent.set_tools(Vec::new());
 }
 
 /// A session whose catalog resolves `agreements` (the extension-style command a typo'd `/agreement`
@@ -12671,6 +12679,7 @@ async fn continuation_uses_post_compaction_usage_by_persistence_order() {
                 test_extension_context(&session),
             ))
             .await;
+        clear_request_prefix(&session);
         assert_eq!(
             session
                 .revalidate_scheduled_continuation_admission()
@@ -12831,6 +12840,7 @@ async fn continuation_admission_only_hard_failure_blocks() {
                 test_extension_context(&session),
             ))
             .await;
+        clear_request_prefix(&session);
         let result = session.revalidate_scheduled_continuation_admission().await;
         assert_eq!(result.is_err(), hard_limit && reject && !cooldown);
         assert_eq!(session.compaction_state().generation(), 1);
@@ -19678,13 +19688,34 @@ mod model_switch_marker {
             .credentials
             .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
             .expect("stored auth");
+        // Seeded before the session applies its flags, as senpi's harness does: a later `set` clears the
+        // `retry` override a `--no-model-fallback` flag puts there.
+        let mut settings_manager = SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        );
+        settings_manager
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(json!({"retry": retry})).expect("settings"),
+            )
+            .expect("save settings");
+        settings_manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            json!({"keepRecentTokens": 1, "reserveTokens": 0}),
+        )]));
+        // senpi's harness hands the agent the SDK's conversion, so a custom message reaches the provider as a
+        // user turn; the agent-core default drops it.
+        let agent = Agent::new(maho_agent::AgentOptions {
+            convert_to_llm: Some(Arc::new(|messages: Vec<AgentMessage>| {
+                Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+            })),
+            ..Default::default()
+        });
         let session = AgentSession::new(AgentSessionConfig {
-            agent: stub_agent(),
+            agent,
             session_manager: SessionManager::in_memory("/tmp", None, None),
-            settings_manager: SettingsManager::from_storage(
-                Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
-                false,
-            ),
+            settings_manager,
             cwd: "/tmp".to_owned(),
             agent_dir: Some("/tmp/maho-agent".to_owned()),
             fallback_now: now,
@@ -19715,18 +19746,6 @@ mod model_switch_marker {
                 lock(&recorded).push((model.id.clone(), context.clone()));
                 streams.stream_simple(model, context, options.map(|options| options.simple))
             }));
-        session.with_settings_manager_mut(|manager| {
-            manager
-                .set(
-                    crate::settings_manager::SettingsScope::Global,
-                    &serde_json::from_value(json!({"retry": retry})).expect("settings"),
-                )
-                .expect("save settings");
-            manager.apply_overrides(&Map::from_iter([(
-                "compaction".to_owned(),
-                json!({"keepRecentTokens": 1, "reserveTokens": 0}),
-            )]))
-        });
         let core = provider.core.clone();
         (session, calls, core)
     }
@@ -20211,4 +20230,33 @@ mod request_prefix_admission {
     // senpi's "compacts before the prompt when a context edit invalidated usage" case asserts a
     // `pre_prompt` compaction_start through its harness's compaction extension; the admission figure it
     // depends on is an_invalidated_usage_is_reprojected_with_the_prefix.
+
+    /// senpi `_revalidateScheduledContinuationAdmission` measures through `_estimatePrePromptContextTokens`: a
+    /// continuation no usage measured counts the request prefix, so the ~12k schema forces a compaction attempt
+    /// on a transcript whose own text is a few tokens.
+    #[tokio::test]
+    async fn a_scheduled_continuation_without_usage_counts_the_request_prefix() {
+        let (session, _calls) = prefix_session();
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"user","content":"queued task","timestamp":0}))
+        });
+        session.rebuild_session_context().expect("context");
+        let compactions = Arc::new(Mutex::new(0u32));
+        let observed = compactions.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::CompactionStart { .. }) {
+                *lock(&observed) += 1;
+            }
+        }));
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.revalidate_scheduled_continuation_admission(),
+        )
+        .await
+        .expect("bounded admission");
+        assert!(
+            *lock(&compactions) > 0,
+            "the request prefix must count toward the continuation's admission"
+        );
+    }
 }
