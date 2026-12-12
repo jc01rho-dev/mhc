@@ -314,6 +314,8 @@ impl CliRuntimeConfiguration {
             },
             initial_thinking_level: self.thinking.clone(),
             auto_title: self.auto_title_sessions,
+            telemetry_consent: None,
+            telemetry_callers: None,
             prompt_size_inventory: None,
         }
     }
@@ -1233,6 +1235,7 @@ pub fn create_host_core(
                     .as_deref(),
                 ),
                 close_grace_ms: host_close_grace_ms(),
+                on_telemetry_containment_lost: None,
             },
             writer,
         )
@@ -1289,6 +1292,7 @@ pub fn create_worker_host_core(
                     .as_deref(),
                 ),
                 close_grace_ms,
+                on_telemetry_containment_lost: None,
             },
             writer,
         )
@@ -1592,6 +1596,11 @@ fn apply_launch_profile(
     }
     if let Some(env) = &profile.session_env {
         runtime.set_session_env(env.clone());
+    }
+    // senpi#7446: the opener's telemetry answer is the session's first verdict (or the callers' last confirmed one
+    // when it is reopened), so a session opened `declined` or unanswered never starts exporting.
+    if let Some(verdict) = profile.runtime.opening_telemetry_verdict() {
+        runtime.set_telemetry_callers(verdict);
     }
     // senpi#7570 `appendSystemPromptText`: the persona's instructions are literal text, never read as a file path.
     if let Some(text) = profile

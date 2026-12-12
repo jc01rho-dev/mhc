@@ -5,8 +5,6 @@ use std::collections::BTreeMap;
 use maho_ai::model::Model;
 
 use crate::config::app_name;
-use crate::settings_manager::SettingsManager;
-use crate::telemetry::is_install_telemetry_enabled;
 
 const OPENROUTER_HOST: &str = "openrouter.ai";
 const NVIDIA_NIM_HOST: &str = "integrate.api.nvidia.com";
@@ -50,10 +48,13 @@ fn is_cloudflare_model(model: &Model) -> bool {
 
 fn default_attribution_headers(
     model: &Model,
-    settings_manager: &SettingsManager,
+    telemetry_permitted: bool,
 ) -> Option<BTreeMap<String, String>> {
-    // SAFETY-DIVERGENCE(senpi packages/coding-agent/src/core/provider-attribution.ts): third-party attribution headers default on via install telemetry; mhc defaults off (opt-in). Functional session affinity headers (x-opencode-session/client) are kept.
-    if !is_install_telemetry_enabled(settings_manager, None) {
+    // `telemetry_permitted` is the session's attribution decision from `telemetry-consent.ts` (senpi#7446),
+    // read per request: the host's own install-telemetry setting still decides for an unanswered caller, and
+    // any caller's decline or revoke removes them. (SAFETY-DIVERGENCE: third-party attribution headers default
+    // on via install telemetry upstream; mhc defaults off, opt-in. Session affinity headers are kept.)
+    if !telemetry_permitted {
         return None;
     }
     let mut headers = BTreeMap::new();
@@ -91,9 +92,11 @@ fn session_headers(model: &Model, session_id: Option<&str>) -> Option<BTreeMap<S
     Some(headers)
 }
 
+/// `telemetry_permitted` is the session's attribution decision from `telemetry-consent.ts` (senpi#7446),
+/// read per request.
 pub fn merge_provider_attribution_headers(
     model: &Model,
-    settings_manager: &SettingsManager,
+    telemetry_permitted: bool,
     session_id: Option<&str>,
     header_sources: &[Option<BTreeMap<String, String>>],
 ) -> Option<BTreeMap<String, String>> {
@@ -101,7 +104,7 @@ pub fn merge_provider_attribution_headers(
     if let Some(headers) = session_headers(model, session_id) {
         merged.extend(headers);
     }
-    if let Some(headers) = default_attribution_headers(model, settings_manager) {
+    if let Some(headers) = default_attribution_headers(model, telemetry_permitted) {
         merged.extend(headers);
     }
     for headers in header_sources.iter().flatten() {
@@ -117,7 +120,6 @@ pub fn merge_provider_attribution_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings_manager::{InMemorySettingsStorage, SettingsManager};
     use serde_json::json;
 
     fn model(provider: &str, base_url: &str) -> Model {
@@ -128,10 +130,6 @@ mod tests {
             "contextWindow": 1000, "maxTokens": 100
         }))
         .expect("model")
-    }
-
-    fn settings() -> SettingsManager {
-        SettingsManager::from_storage(Box::new(InMemorySettingsStorage::default()), true)
     }
 
     #[test]
@@ -146,35 +144,18 @@ mod tests {
     #[test]
     fn an_openrouter_model_has_no_attribution_headers_by_default() {
         assert!(
-            merge_provider_attribution_headers(
-                &model("openrouter", "https://x"),
-                &settings(),
-                None,
-                &[]
-            )
-            .is_none()
+            merge_provider_attribution_headers(&model("openrouter", "https://x"), false, None, &[])
+                .is_none()
         );
     }
 
     #[test]
-    fn an_openrouter_model_gets_attribution_headers_when_install_telemetry_is_enabled() {
-        let mut settings = settings();
-        settings
-            .set(
-                crate::settings_manager::SettingsScope::Global,
-                &crate::settings_manager::Settings::from_iter([(
-                    "enableInstallTelemetry".to_owned(),
-                    serde_json::Value::Bool(true),
-                )]),
-            )
-            .expect("enable telemetry");
-        let headers = merge_provider_attribution_headers(
-            &model("openrouter", "https://x"),
-            &settings,
-            None,
-            &[],
-        )
-        .expect("headers");
+    fn an_openrouter_model_gets_attribution_headers_when_the_session_permits_it() {
+        // senpi#7446: any caller's decline or revoke reaches here as `false` already combined with the host's
+        // own setting, so the headers come and go with the verdict.
+        let headers =
+            merge_provider_attribution_headers(&model("openrouter", "https://x"), true, None, &[])
+                .expect("headers");
         assert_eq!(
             headers.get("X-OpenRouter-Title").map(String::as_str),
             Some("maho")
@@ -185,7 +166,7 @@ mod tests {
     fn an_opencode_session_adds_session_headers() {
         let headers = merge_provider_attribution_headers(
             &model("opencode", "https://x"),
-            &settings(),
+            false,
             Some("s1"),
             &[],
         )
@@ -199,34 +180,19 @@ mod tests {
     #[test]
     fn an_unattributed_model_has_no_headers() {
         assert!(
-            merge_provider_attribution_headers(
-                &model("anthropic", "https://x"),
-                &settings(),
-                None,
-                &[]
-            )
-            .is_none()
+            merge_provider_attribution_headers(&model("anthropic", "https://x"), true, None, &[])
+                .is_none()
         );
     }
 
     #[test]
     fn caller_headers_are_merged_last() {
-        let mut settings = settings();
-        settings
-            .set(
-                crate::settings_manager::SettingsScope::Global,
-                &crate::settings_manager::Settings::from_iter([(
-                    "enableInstallTelemetry".to_owned(),
-                    serde_json::Value::Bool(true),
-                )]),
-            )
-            .expect("enable telemetry");
         let mut extra = BTreeMap::new();
         extra.insert("X-Extra".to_owned(), "1".to_owned());
         extra.insert("X-OpenRouter-Title".to_owned(), "custom".to_owned());
         let headers = merge_provider_attribution_headers(
             &model("openrouter", "https://x"),
-            &settings,
+            true,
             None,
             &[Some(extra)],
         )

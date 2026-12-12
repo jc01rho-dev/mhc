@@ -111,7 +111,7 @@ async fn read_host_status_in_key_root(
 ) -> std::io::Result<HostStatusProbe> {
     let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
     // Both reads observe: looking at a host must never be what keeps it from idling out.
-    let answered = crate::host_probe::request_on_socket(
+    let observed = crate::host_probe::request_on_socket_outcome(
         socket,
         &serde_json::json!({
             "type": "get_protocol_info",
@@ -120,6 +120,10 @@ async fn read_host_status_in_key_root(
         timeout_ms,
     )
     .await;
+    // A host that answered but could not be proven is reachable with its refusal; nothing else is read from it
+    // (senpi#7568).
+    let refusal = observed.refusal;
+    let answered = observed.answer;
     let host = answered
         .as_ref()
         .and_then(crate::host_protocol_info::parse_host_protocol_info);
@@ -163,7 +167,7 @@ async fn read_host_status_in_key_root(
     let sessions = count_sessions(&listing);
     let claims = crate::host_status_rows::read_claim_rows(&paths, &generations);
     let env_keys = crate::host_daemon_env::read_daemon_env_keys(&paths)?;
-    let mut report = serde_json::json!({"reachable":host.is_some(),"socket":socket,"pid":current.map(|row|row.pid),"processStartTime":process_start_time,"instanceId":host.as_ref().and_then(|host|host.instance_id.as_deref()).or_else(||current.map(|row|row.instance_id.as_str())),"generation":host.as_ref().and_then(|host|host.generation).or_else(||current.map(|row|row.generation)),"engineVersion":host.as_ref().and_then(|host|host.engine_version.as_deref()).or_else(||current.and_then(|row|row.engine_version.as_deref())),"capabilities":host.as_ref().map(|host|host.capabilities.as_slice()).unwrap_or(&[]),"launchProfile":host.as_ref().and_then(|host|host.launch_profile.as_ref()),"sessions":sessions,"zombies":metrics.zombies,"rss_mb":metrics.rss_mb,"host_rss_mb":metrics.host_rss_mb,"host_footprint_mb":metrics.host_footprint_mb,"open_fds":metrics.open_fds,"env_keys":env_keys,"generations":generation_status_rows(&generations),"pointer":pointer});
+    let mut report = serde_json::json!({"reachable":host.is_some()||refusal.is_some(),"refusal":refusal.as_ref().map(|refusal|serde_json::json!({"code":refusal.code,"detail":refusal.detail})),"socket":socket,"pid":current.map(|row|row.pid),"processStartTime":process_start_time,"instanceId":host.as_ref().and_then(|host|host.instance_id.as_deref()).or_else(||current.map(|row|row.instance_id.as_str())),"generation":host.as_ref().and_then(|host|host.generation).or_else(||current.map(|row|row.generation)),"engineVersion":host.as_ref().and_then(|host|host.engine_version.as_deref()).or_else(||current.and_then(|row|row.engine_version.as_deref())),"capabilities":host.as_ref().map(|host|host.capabilities.as_slice()).unwrap_or(&[]),"launchProfile":host.as_ref().and_then(|host|host.launch_profile.as_ref()),"sessions":sessions,"zombies":metrics.zombies,"rss_mb":metrics.rss_mb,"host_rss_mb":metrics.host_rss_mb,"host_footprint_mb":metrics.host_footprint_mb,"open_fds":metrics.open_fds,"env_keys":env_keys,"generations":generation_status_rows(&generations),"pointer":pointer});
     report["lifecycle"] = host_lifecycle(host.as_ref()).into();
     report["runtimeBuildId"] = host
         .as_ref()

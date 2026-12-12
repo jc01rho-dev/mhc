@@ -37,6 +37,8 @@ pub struct WorkerSessionEntry {
     pub requested_path_key: Option<String>,
     /// Patches `set_session_context` applied over the frozen open-time context (senpi `contextOverlay`).
     pub context_overlay: Option<crate::session_context_patch::SessionContextOverlay>,
+    /// The opener's telemetry answer (senpi#7446 `profile.telemetryConsent`).
+    pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
     failure: Option<String>,
 }
 #[derive(Default)]
@@ -232,6 +234,7 @@ impl WorkerSessionRegistry {
                 last_command_at: 0.,
                 requested_path_key: None,
                 context_overlay: None,
+                telemetry_consent: None,
                 failure: None,
             },
         );
@@ -508,6 +511,7 @@ impl WorkerSessionRegistry {
                     last_command_at: now,
                     requested_path_key: None,
                     context_overlay: None,
+                    telemetry_consent: profile.telemetry_consent,
                     failure: None,
                 },
             );
@@ -886,6 +890,7 @@ mod tests {
                 last_command_at: 0.,
                 requested_path_key: None,
                 context_overlay: None,
+                telemetry_consent: None,
                 failure: None,
             },
         );

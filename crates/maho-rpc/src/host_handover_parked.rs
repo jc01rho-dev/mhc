@@ -72,6 +72,11 @@ pub struct HandoverParkedEntry {
     pub retry_fallback: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_env: Option<std::collections::BTreeMap<String, String>>,
+    /// The session's standing telemetry answer (senpi#7446): a parked session keeps it across a handover, so a
+    /// revocation that ended its worker is still in effect when the successor reopens it, with nobody answering
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
     /// The session's instructions and tool policy (senpi#7570): a successor never reopens it with a wider tool surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persona: Option<crate::session_persona::SessionPersona>,

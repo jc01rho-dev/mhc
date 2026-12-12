@@ -200,7 +200,11 @@ pub async fn run_socket_proxy(
             changed=draining.changed()=>{if changed.is_err()||*draining.borrow(){break;}},
             result=clients.join_next(),if !clients.is_empty()=>{let _=result;connections.send_replace(clients.len());},
             accepted=listener.accept()=>{
-                let(mut client,_)=accepted?;
+                // The listener ends with this loop: a failed accept outside a drain is a listener lost (senpi#7354).
+                let(mut client,_)=accepted.inspect_err(|error|{
+                    let address=listener.local_addr().ok().and_then(|address|address.as_pathname().map(|path|path.display().to_string())).unwrap_or_default();
+                    crate::host_listener_log::log_listener_loss(&address,Some(error),*draining.borrow());
+                })?;
                 if *draining.borrow(){break;}
                 let path=internal_socket.clone();let public=public_secret.clone();let internal=internal_secret.clone();
                 clients.spawn(async move{
@@ -232,8 +236,22 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     let owner_pipe = launch
         .owner_fd
         .and_then(crate::host_lifecycle_activity::adopt_owner_pipe_fd);
-    // senpi `reapOrphanedInternalHostDirs`: scratch dirs of supervisors that died without cleanup.
-    crate::host_internal_dir_reaper::reap_orphaned_internal_host_dirs();
+    // senpi `reapOrphanedInternalHostDirs([paths.dir])`: scratch dirs of supervisors that died without cleanup, in
+    // the endpoint's own daemon directory too (senpi#7452).
+    let daemon_dir = launch.agent_dir.as_ref().map(|agent_dir| {
+        crate::host_daemon_paths::create_host_daemon_paths(
+            &launch.socket,
+            std::path::Path::new(agent_dir),
+        )
+        .dir
+    });
+    crate::host_internal_dir_reaper::reap_orphaned_internal_host_dirs(
+        daemon_dir
+            .as_deref()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .as_slice(),
+    );
     let platform = if cfg!(windows) {
         "win32"
     } else {
@@ -884,6 +902,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             public_endpoint: public_endpoint.clone(),
             require_token: crate::rpc_public_auth::PublicRpcConnection::require_token_from_env(),
             admission: admission.clone(),
+            // senpi#7055: the supervisor keeps one spare authenticated engine hop (`spareHop: true`).
+            spare_hop: true,
         },
         draining_rx.clone(),
         connections_tx,
@@ -1244,20 +1264,38 @@ pub fn internal_host_dir_roots() -> Vec<std::path::PathBuf> {
         vec![primary, shorter]
     }
 }
-fn internal_host_dir_root(name: &str) -> std::io::Result<std::path::PathBuf> {
-    let roots = internal_host_dir_roots();
-    for root in &roots {
+fn internal_host_dir_root_dir(
+    name: &str,
+    base_dir: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    // The endpoint's own daemon directory first (senpi#7452): no temp sweep owns it. The OS temp directory and then
+    // `/tmp` remain the fallbacks for a base too deep for sun_path (senpi#3487).
+    let mut candidates = if base_dir.as_os_str().is_empty() {
+        Vec::new()
+    } else {
+        vec![base_dir.to_path_buf()]
+    };
+    candidates.extend(internal_host_dir_roots());
+    for root in &candidates {
         if root.join(name).join("host.sock").as_os_str().len()
             <= crate::socket_ownership::MAX_SOCKET_PATH_BYTES
         {
             return Ok(root.clone());
         }
     }
+    let tried = candidates
+        .iter()
+        .map(|root| root.join(name).join("host.sock"))
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     Err(std::io::Error::other(format!(
-        "internal_socket_path_too_long: {} exceeds {} bytes and /tmp cannot hold it either; set TMPDIR to a shorter directory",
-        std::env::temp_dir().join(name).join("host.sock").display(),
+        "internal_socket_path_too_long: every candidate exceeds {} bytes ({tried}); use a shorter agent directory or TMPDIR",
         crate::socket_ownership::MAX_SOCKET_PATH_BYTES
     )))
+}
+fn internal_host_dir_root(name: &str) -> std::io::Result<std::path::PathBuf> {
+    internal_host_dir_root_dir(name, std::path::Path::new(""))
 }
 /// The private directory a supervisor's internal hop lives in (senpi `createInternalSocketPath`).
 #[derive(Debug, Clone, PartialEq)]
@@ -1286,19 +1324,45 @@ pub fn create_internal_socket_path(
         });
     }
     let name = format!("{INTERNAL_HOST_DIR_PREFIX}{}", random_short_id());
-    let dir = internal_host_dir_root(&name)?.join(&name);
+    let parent = if base_dir.as_os_str().is_empty() {
+        internal_host_dir_root(&name)?
+    } else {
+        internal_host_dir_root_dir(&name, base_dir)?
+    };
+    let dir = parent.join(&name);
     crate::host_daemon_paths::create_private_directory(&dir)?;
-    let created_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64);
-    let owner = serde_json::json!({"pid":std::process::id(),"processStartTime":crate::host_reservations::read_process_start_time(std::process::id()),"createdAt":created_at});
-    crate::host_daemon_state::write_state_file(&dir.join(".owner"), &owner)
-        .map_err(|error| error.source)?;
+    write_internal_hop_owner(
+        &dir,
+        InternalHopOwner {
+            pid: std::process::id(),
+            process_start_time: crate::host_reservations::read_process_start_time(
+                std::process::id(),
+            ),
+        },
+    )?;
     Ok(InternalSocketPath {
         socket: dir.join("host.sock").to_string_lossy().into_owned(),
         dir: Some(dir.clone()),
         secret_path: Some(dir.join(".secret")),
     })
+}
+/// Whose hop a directory is: the supervisor that serves through it, read by the reaper as its liveness record.
+pub struct InternalHopOwner {
+    pub pid: u32,
+    pub process_start_time: Option<String>,
+}
+
+/// The one writer of a hop directory's `.owner` record (senpi `writeInternalHopOwner`).
+pub fn write_internal_hop_owner(
+    dir: &std::path::Path,
+    owner: InternalHopOwner,
+) -> std::io::Result<()> {
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let record = serde_json::json!({"pid":owner.pid,"processStartTime":owner.process_start_time,"createdAt":created_at});
+    crate::host_daemon_state::write_state_file(&dir.join(".owner"), &record)
+        .map_err(|error| error.source)
 }
 const CHILD_START_TIME_WAIT_MS: u64 = 10_000;
 fn write_child_pid_record(
@@ -1936,7 +2000,7 @@ mod tests {
         let long = "x".repeat(120);
         let error = internal_host_dir_root(&long).unwrap_err().to_string();
         assert!(error.starts_with("internal_socket_path_too_long: "));
-        assert!(error.contains("set TMPDIR to a shorter directory"));
+        assert!(error.contains("use a shorter agent directory or TMPDIR"));
     }
     #[tokio::test]
     async fn child_pid_is_recorded_with_its_start_time_only_while_it_runs() {

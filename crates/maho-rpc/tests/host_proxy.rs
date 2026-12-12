@@ -31,6 +31,7 @@ async fn draining_public_proxy_preserves_attached_connection_over_the_sealed_int
         admission: std::sync::Arc::new(maho_rpc::host_admission::HostAdmission::new(
             serde_json::Map::new(),
         )),
+        spare_hop: false,
     };
     let proxy = tokio::spawn(maho_rpc::host_lifecycle_proxy::run_public_proxy(
         listener, options, draining, count,
