@@ -195,7 +195,7 @@ async fn first_device(
         // The account already has a chain: this device joins it, and no phrase is ever shown.
         return Ok(EnableVerbOutcome::JoinRequired);
     }
-    let Some(mut surface) = input.surface else {
+    let Some(surface) = input.surface else {
         return Ok(EnableVerbOutcome::PhraseUnavailable {
             reason: PhraseGateRefusal::Disabled,
             devices: Vec::new(),
@@ -208,9 +208,7 @@ async fn first_device(
     };
     match method {
         EnableMethod::Passkey => Ok(EnableVerbOutcome::PasskeyUnavailable),
-        EnableMethod::Phrase => {
-            create_phrase_genesis(context, chain, pairing, surface.as_mut()).await
-        }
+        EnableMethod::Phrase => create_phrase_genesis(context, chain, pairing, surface).await,
     }
 }
 
