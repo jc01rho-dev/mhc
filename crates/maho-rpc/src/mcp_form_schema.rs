@@ -214,6 +214,51 @@ pub fn valid_value(property: &Map<String, Value>, value: &Value) -> bool {
 }
 
 /// A complete submitted form, including unknown keys and omitted required fields (senpi `validMcpFormContent`).
+pub const MCP_FORM_CONTENT_MAX_BYTES: usize = 1024 * 1024;
+pub const MCP_FORM_CONTENT_MAX_DEPTH: usize = 8;
+
+/// senpi#8337: whether a submitted answer stays within the depth and size caps, checked before any schema
+/// walk, clone or serialization. The walk is iterative, so a deeply nested answer cannot overflow the
+/// stack, and every child is at least one character of JSON, so more children than the byte cap is
+/// refused before any is read.
+pub fn mcp_form_content_within_limits(content: &Value) -> bool {
+    let is_container = |value: &&Value| matches!(value, Value::Array(_) | Value::Object(_));
+    let mut children = MCP_FORM_CONTENT_MAX_BYTES;
+    let mut pending: Vec<(&Value, usize)> = std::iter::once(content)
+        .filter(is_container)
+        .map(|value| (value, 1))
+        .collect();
+    while let Some((value, depth)) = pending.pop() {
+        if depth > MCP_FORM_CONTENT_MAX_DEPTH {
+            return false;
+        }
+        let count = match value {
+            Value::Array(items) => items.len(),
+            Value::Object(map) => map.len(),
+            _ => 0,
+        };
+        let Some(left) = children.checked_sub(count) else {
+            return false;
+        };
+        children = left;
+        match value {
+            Value::Array(items) => pending.extend(
+                items
+                    .iter()
+                    .filter(is_container)
+                    .map(|child| (child, depth + 1)),
+            ),
+            Value::Object(map) => pending.extend(
+                map.values()
+                    .filter(is_container)
+                    .map(|child| (child, depth + 1)),
+            ),
+            _ => {}
+        }
+    }
+    serde_json::to_string(content).is_ok_and(|json| json.len() <= MCP_FORM_CONTENT_MAX_BYTES)
+}
+
 pub fn valid_mcp_form_content(schema: &Value, content: &Value) -> bool {
     let (Some(content), Some(properties)) = (
         content.as_object(),
@@ -379,6 +424,35 @@ mod tests {
             &json!({"value":"ok","extra":"forbidden"})
         ));
     }
+    fn nested(depth: usize) -> Value {
+        let mut value = json!("leaf");
+        for _ in 0..depth {
+            value = json!([value]);
+        }
+        value
+    }
+
+    // senpi#8337: an oversized, deeply nested or too-wide answer is refused before its schema is walked.
+    #[test]
+    fn content_limits_refuse_oversized_deep_and_wide_answers() {
+        let oversized = "x".repeat(MCP_FORM_CONTENT_MAX_BYTES + 1);
+        assert!(!mcp_form_content_within_limits(
+            &json!({ "value": oversized })
+        ));
+        assert!(!mcp_form_content_within_limits(
+            &json!({ "value": nested(64) })
+        ));
+        assert!(!mcp_form_content_within_limits(&nested(64)));
+        let wide = Value::Array(vec![json!(0); MCP_FORM_CONTENT_MAX_BYTES + 1]);
+        assert!(!mcp_form_content_within_limits(&json!({ "value": wide })));
+        let fits = Value::Array(vec![json!(0); 1024]);
+        assert!(mcp_form_content_within_limits(&json!({ "value": fits })));
+        assert!(mcp_form_content_within_limits(&json!({ "value": "ok" })));
+        assert!(mcp_form_content_within_limits(
+            &json!({ "value": nested(6) })
+        ));
+    }
+
     #[test]
     fn schema_rejects_unsupported_constraints_and_bad_defaults() {
         assert!(validate_mrtr_form(&schema()));

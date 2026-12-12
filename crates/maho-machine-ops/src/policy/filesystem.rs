@@ -181,13 +181,45 @@ where
     F: FnOnce(PathBuf) -> Fut,
     Fut: Future<Output = io::Result<PathBuf>>,
 {
+    canonicalize_with_resolvers(
+        file_path,
+        deadline,
+        open_resolver,
+        realpath_without_open_strict_blocking,
+    )
+    .await
+}
+
+async fn canonicalize_with_resolvers<F, Fut, W, WalkFut>(
+    file_path: &Path,
+    deadline: Duration,
+    open_resolver: F,
+    walk_resolver: W,
+) -> Result<PathBuf, MachineOpError>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = io::Result<PathBuf>>,
+    W: FnOnce(PathBuf) -> WalkFut,
+    WalkFut: Future<Output = Result<PathBuf, MachineOpError>>,
+{
     let absolute_path = resolve(Path::new(""), file_path);
     if automount_trigger_path(&absolute_path).await.is_some() {
         return canonicalize_under_automount(&absolute_path).await;
     }
-    match with_resolution_deadline(open_resolver(absolute_path.clone()), deadline).await {
-        Ok(result) => result.map_err(MachineOpError::from),
-        Err(ResolutionTimedOut) => realpath_without_open_strict_blocking(absolute_path).await,
+    if let Ok(result) =
+        with_resolution_deadline(open_resolver(absolute_path.clone()), deadline).await
+    {
+        return result.map_err(MachineOpError::from);
+    }
+    // The open-free walk still lstats each component, which a wedged mount can hold just as long: it gets
+    // the same deadline, and a path that resolves within neither is unknown, so it is refused rather than
+    // waited on (senpi 939d578bcb).
+    match with_resolution_deadline(walk_resolver(absolute_path.clone()), deadline).await {
+        Ok(walked) => walked,
+        Err(ResolutionTimedOut) => Err(MachineOpError::policy_denied(format!(
+            "{} did not resolve before its deadline, so where it leads is unknown; refused",
+            absolute_path.display()
+        ))),
     }
 }
 
@@ -198,8 +230,8 @@ where
 /// the on-disk case of a case-insensitive name, applies `..` the way the following I/O will, and fails
 /// closed on `EACCES`/`EIO`/`ELOOP` instead of guessing. Because this runs before every operation and
 /// `canonicalize` never returns on a wedged mount, the traversal is bounded by
-/// [`RESOLUTION_DEADLINE`]; past it the open-free walker answers, which still refuses to guess past a
-/// non-missing error.
+/// [`RESOLUTION_DEADLINE`]; past it the open-free walker answers under a deadline of its own, and still
+/// refuses to guess past a non-missing error; a path neither answers in time is refused.
 pub async fn canonicalize_filesystem_path(file_path: &Path) -> Result<PathBuf, MachineOpError> {
     canonicalize_filesystem_path_with(file_path, RESOLUTION_DEADLINE, canonicalize_by_opening).await
 }
@@ -283,6 +315,29 @@ mod tests {
     }
 
     #[cfg(unix)]
+    // Security read of senpi#5533 (N2): the open-free walk gets the same deadline; a path that resolves
+    // within neither is refused.
+    #[tokio::test(start_paused = true)]
+    async fn refuses_a_path_whose_fallback_walk_also_outlives_its_deadline() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("logs").join("out.log");
+        let never_opens = |_path: PathBuf| std::future::pending::<std::io::Result<PathBuf>>();
+        let never_walks =
+            |_path: PathBuf| std::future::pending::<Result<PathBuf, MachineOpError>>();
+        let error =
+            canonicalize_with_resolvers(&target, RESOLUTION_DEADLINE, never_opens, never_walks)
+                .await
+                .expect_err("a path neither resolver answers is refused");
+        assert_eq!(error.code, OpErrorCode::PolicyDenied);
+        assert!(
+            error.message.contains(
+                "did not resolve before its deadline, so where it leads is unknown; refused"
+            ),
+            "{}",
+            error.message
+        );
+    }
+
     #[tokio::test]
     async fn a_missing_tail_is_appended_to_the_canonical_parent_through_a_symlink() {
         let dir = tempfile::tempdir().unwrap();

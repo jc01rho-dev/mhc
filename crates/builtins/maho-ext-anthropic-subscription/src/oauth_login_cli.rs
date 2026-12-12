@@ -16,7 +16,9 @@ use crate::{
         run_connection_test_with_profile,
     },
     claude_cli_login_outcome::{ClaudeCliLoginOutcome, record_claude_cli_login_outcome},
-    claude_cli_login_slots::{signed_in_slot, with_check, with_slot, without_this_login},
+    claude_cli_login_slots::{
+        connected_as, signed_in_slot, with_check, with_slot, without_this_login,
+    },
     claude_cli_process::{ClaudeCliRun, DEFAULT_SHORT_COMMAND_TIMEOUT_MS},
     oauth_login::AnthropicSubscriptionOAuth,
     provider_id::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID as PROVIDER,
@@ -406,7 +408,15 @@ async fn conduct_login(
                         ),
                         None => empty_credential(),
                     };
-                    let previous = stored_slots(&base)?
+                    let accounts = stored_slots(&base)?;
+                    // The browser's claude.ai session picked an account this pool already holds
+                    // (senpi#3928): the login is refused, and the transaction rollback undoes it.
+                    if let Some(holder) = connected_as(&accounts, &name, &profile) {
+                        anyhow::bail!(
+                            "That Claude account is already connected as '{holder}'. To add a different account, sign out of claude.ai in your browser (or use a private window) and try again; to sign '{holder}' in again, type its name at the account prompt."
+                        );
+                    }
+                    let previous = accounts
                         .into_iter()
                         .find(|candidate| candidate.name == name);
                     let written = signed_in_slot(previous.as_ref(), name, dir_id, profile);

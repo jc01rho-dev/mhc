@@ -24,6 +24,7 @@ pub mod form_types;
 pub mod guard;
 pub mod health;
 pub mod host_registry;
+pub mod http_retry;
 pub mod idle;
 pub mod index;
 pub mod instructions;

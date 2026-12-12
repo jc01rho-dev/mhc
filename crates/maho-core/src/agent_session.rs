@@ -686,6 +686,10 @@ pub fn provider_retry_watchdog_abort_message(
 pub type ExtensionCommandGate =
     Arc<dyn Fn(&str, &str, &maho_ext_api::SourceInfo) -> Option<String> + Send + Sync>;
 
+const fn host_only_telemetry() -> crate::telemetry_consent::TelemetryCallersVerdict {
+    crate::telemetry_consent::HOST_ONLY_VERDICT
+}
+
 // Staged for slices S2..S8: each field is populated by construction and consumed by the slice that
 // owns the corresponding TS member; the attribute is dropped once every slice lands.
 #[allow(dead_code)]
@@ -727,6 +731,9 @@ struct AgentSessionState {
     base_system_prompt: String,
     custom_system_prompt_source: Option<String>,
     append_system_prompt_sources: Vec<String>,
+    /// A session's own literal instructions (senpi `appendSystemPromptText`, `open_session.persona`): appended after
+    /// the append sources and never read as a file path.
+    append_system_prompt_text: Option<String>,
     context_files_enabled: bool,
     /// senpi `DefaultResourceLoader.agentsFiles` / `systemPrompt` / `appendSystemPrompt`: resolved
     /// once per resource load (or source change) and read by every prompt rebuild until `/reload`.
@@ -737,6 +744,8 @@ struct AgentSessionState {
     prompt_surface: Option<maho_ext_api::PromptSurface>,
     /// senpi `_browserEngine` (`connected` / `builtin` / `none`).
     browser_engine: Option<String>,
+    /// What this session's callers permit, per use (senpi#7446); a classic launch has no caller but the host.
+    telemetry_callers: crate::telemetry_consent::TelemetryCallersVerdict,
     session_env: Option<BTreeMap<String, String>>,
     wake_sources: WakeSourceTracker,
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
@@ -2327,6 +2336,13 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             session.with_settings_manager(|manager| manager.is_project_trusted())
         })
     }
+    fn refresh_project_trust(&self) -> maho_ext_api::ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.session()?
+                .with_settings_manager_mut(SettingsManager::refresh_project_trust)
+                .map_err(maho_ext_api::ExtensionFailure::new)
+        })
+    }
     fn get_signal(&self) -> Option<maho_ext_api::AbortSignal> {
         EXTENSION_EVENT_SIGNAL
             .try_with(Clone::clone)
@@ -2992,6 +3008,10 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
             "none" => Some("none"),
             _ => None,
         }
+    }
+    fn get_telemetry_permitted(&self) -> bool {
+        self.session()
+            .is_ok_and(|session| session.telemetry_permitted())
     }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session().ok()?.session_env()
@@ -4552,6 +4572,11 @@ impl AgentSession {
             .agent_dir
             .clone()
             .unwrap_or_else(crate::config::get_agent_dir);
+        // senpi `SettingsManager.create`'s trust folder: what the store holds for the folder now is the basis the
+        // session's gated actions compare later looks with.
+        config.settings_manager.set_project_trust_folder(
+            crate::project_trust_folder::ProjectTrustFolder::open(&config.cwd, &agent_dir),
+        );
         let fallback_logger_dir = agent_dir.clone();
         let fallback_validation_warnings =
             crate::retry_fallback::validate::validate_fallback_chains(
@@ -4740,12 +4765,14 @@ impl AgentSession {
             base_system_prompt: String::new(),
             custom_system_prompt_source: None,
             append_system_prompt_sources: Vec::new(),
+            append_system_prompt_text: None,
             context_files_enabled: true,
             loaded_context_files: None,
             resolved_system_prompt: None,
             system_prompt_override: None,
             prompt_surface: None,
             browser_engine: None,
+            telemetry_callers: host_only_telemetry(),
             session_env: None,
             wake_sources: WakeSourceTracker::default(),
             security_notices: Default::default(),
@@ -13134,7 +13161,11 @@ impl AgentSession {
         &self,
         reason: maho_ext_api::SessionReason,
         previous: Option<String>,
+        previous_id: String,
     ) -> Result<(), String> {
+        // The outgoing identity as it was before the switch: an in-memory fork already reads the new one here, and a
+        // replacement announcement names both so a client can match it to the session it was bound to (senpi#6505).
+        let previous_file = previous.clone();
         self.clear_queue(false);
         *lock(&self.work_obligations) = Some(crate::work_obligations::SessionWorkObligations::new(
             Box::new(SessionCustodyStore(Arc::downgrade(&self.inner))),
@@ -13166,7 +13197,11 @@ impl AgentSession {
         };
         self.event_bus.emit(
             SESSION_REBIND_CHANNEL,
-            &serde_json::json!({"reason": reason}),
+            &serde_json::json!({
+                "reason": reason,
+                "previousSessionId": previous_id,
+                "previousSessionFile": previous_file,
+            }),
         );
         self.resume_parked_engine_wakes();
         Ok(())
@@ -13191,12 +13226,13 @@ impl AgentSession {
         self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous = self.session_file();
+        let previous_id = self.session_id();
         self.emit_session_shutdown(maho_ext_api::SessionReason::New)
             .await;
         self.run_before_session_replace();
         self.invalidate_extension_runtime().await;
         self.with_session_manager_mut(|manager| manager.new_session(options));
-        self.finish_session_replacement(maho_ext_api::SessionReason::New, previous)
+        self.finish_session_replacement(maho_ext_api::SessionReason::New, previous, previous_id)
             .await?;
         Ok(true)
     }
@@ -13265,6 +13301,7 @@ impl AgentSession {
         self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous = self.session_file();
+        let previous_id = self.session_id();
         let previous_cwd = self.cwd();
         self.emit_session_shutdown(maho_ext_api::SessionReason::Resume)
             .await;
@@ -13294,7 +13331,7 @@ impl AgentSession {
                 self.load_resources().await?;
             }
         }
-        self.finish_session_replacement(maho_ext_api::SessionReason::Resume, previous)
+        self.finish_session_replacement(maho_ext_api::SessionReason::Resume, previous, previous_id)
             .await?;
         if cwd_changed {
             self.extend_resources_from_extensions(maho_ext_api::SessionReason::Resume)
@@ -13477,7 +13514,15 @@ impl AgentSession {
             state.loaded_context_files = None;
             state.resolved_system_prompt = None;
         }
-        self.with_settings_manager_mut(|manager| manager.rebind_cwd(&cwd));
+        let agent_dir = self.agent_dir();
+        self.with_settings_manager_mut(|manager| {
+            manager.rebind_cwd(&cwd);
+            // senpi `createServices` opens the target cwd's trust folder too: what the store holds for it now, right
+            // after its trust was decided, is the basis its later looks compare with.
+            manager.set_project_trust_folder(
+                crate::project_trust_folder::ProjectTrustFolder::open(&cwd, &agent_dir),
+            );
+        });
         let weak = self.weak_accessor();
         let context: maho_tools::tool_definition_wrapper::ContextFactory = Arc::new(move |_, _| {
             let session = weak().expect("Session retained during tool execution");
@@ -13632,6 +13677,7 @@ impl AgentSession {
             }
         });
         let previous = self.session_file();
+        let previous_id = self.session_id();
         let forked_from_leaf_id = leaf.map(str::to_owned).or_else(|| {
             entries
                 .last()
@@ -13653,7 +13699,7 @@ impl AgentSession {
                 manager.append_entry_raw(entry);
             }
         });
-        self.finish_session_replacement(maho_ext_api::SessionReason::Fork, previous)
+        self.finish_session_replacement(maho_ext_api::SessionReason::Fork, previous, previous_id)
             .await?;
         Ok(AssistantEditResult {
             editor_text: (!include_entry)
@@ -14839,6 +14885,43 @@ impl AgentSession {
     /// senpi `setBrowserEngine`: the next tool call sees it.
     pub fn set_browser_engine(&self, engine: String) {
         self.state().browser_engine = Some(engine);
+    }
+
+    /// senpi `setTelemetryCallers` (senpi#7446): the callers' half of this session's telemetry decision.
+    pub fn set_telemetry_callers(
+        &self,
+        verdict: crate::telemetry_consent::TelemetryCallersVerdict,
+    ) {
+        self.state().telemetry_callers = verdict;
+    }
+
+    /// The callers' half of this session's telemetry decision, as it runs now.
+    pub fn telemetry_callers_verdict(&self) -> crate::telemetry_consent::TelemetryCallersVerdict {
+        self.state().telemetry_callers
+    }
+
+    /// Whether this session's telemetry events may be collected or delivered right now; read at each use
+    /// (senpi#7446): the host permits it AND every caller granted it.
+    pub fn telemetry_permitted(&self) -> bool {
+        // The verdict is copied before settings are read: no state lock is held under the settings lock.
+        let events = self.telemetry_callers_verdict().events;
+        self.with_settings_manager(|manager| {
+            crate::telemetry_consent::telemetry_permitted(
+                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                events,
+            )
+        })
+    }
+
+    /// Whether this session's next provider request may carry the provider attribution headers (senpi#7446).
+    pub fn attribution_permitted(&self) -> bool {
+        let attribution = self.telemetry_callers_verdict().attribution;
+        self.with_settings_manager(|manager| {
+            crate::telemetry_consent::telemetry_permitted(
+                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                attribution,
+            )
+        })
     }
 
     /// senpi `browserEngine` getter.
@@ -16370,6 +16453,7 @@ impl AgentSession {
             return resolved;
         }
         let (custom, append) = self.system_prompt_sources();
+        let text = self.append_system_prompt_text();
         let resolved = (
             crate::resource_loader::resolve_prompt_input(custom.as_deref(), "system prompt"),
             append
@@ -16380,10 +16464,25 @@ impl AgentSession {
                         "append system prompt",
                     )
                 })
+                .chain(text)
                 .collect(),
         );
         self.state().resolved_system_prompt = Some(resolved.clone());
         resolved
+    }
+
+    /// senpi `appendSystemPromptText`: the session's own literal instructions (`open_session.persona.appendSystemPrompt`),
+    /// appended after the append sources and never resolved as a file path.
+    pub fn set_append_system_prompt_text(&self, text: Option<String>) {
+        let mut state = self.state();
+        state.append_system_prompt_text = text;
+        state.resolved_system_prompt = None;
+        drop(state);
+        self.rebuild_system_prompt();
+    }
+
+    pub fn append_system_prompt_text(&self) -> Option<String> {
+        self.state().append_system_prompt_text.clone()
     }
 
     pub fn system_prompt_sources(&self) -> (Option<String>, Vec<String>) {
@@ -18140,24 +18239,23 @@ impl AgentSession {
             .service_tier
     }
 
-    /// senpi `mergeProviderAttributionHeaders(model, settingsManager, sessionId, requestHeaders)`:
-    /// session and attribution defaults first, the assembled request headers (including `None`
-    /// deletions) last.
+    /// senpi `mergeProviderAttributionHeaders(model, telemetryPermitted, sessionId, requestHeaders)`
+    /// (senpi#7446): session and attribution defaults first, the assembled request headers (including `None`
+    /// deletions) last. The verdict is this session's attribution decision, read per request.
     fn merge_request_attribution_headers(
         &self,
         model: &Model,
         session_id: Option<&str>,
         request_headers: ProviderHeaders,
     ) -> ProviderHeaders {
-        let mut merged: ProviderHeaders = self
-            .with_settings_manager(|manager| {
-                crate::provider_attribution::merge_provider_attribution_headers(
-                    model,
-                    manager,
-                    session_id,
-                    &[],
-                )
-            })
+        let permitted = self.attribution_permitted();
+        let mut merged: ProviderHeaders =
+            crate::provider_attribution::merge_provider_attribution_headers(
+                model,
+                permitted,
+                session_id,
+                &[],
+            )
             .unwrap_or_default()
             .into_iter()
             .map(|(name, value)| (name, Some(value)))
@@ -23129,7 +23227,7 @@ impl AgentSession {
         // read a spent provider as usable while another task holds the lock.
         let spent = self.state().spent_accounts.clone();
         let now = self.fallback_now();
-        let usable = |model: &Model| !spent.is_spent(&model.provider, now);
+        let usable = |model: &Model| !spent.is_model_spent(model, now);
         // Preserve the explicit override and original-model geometry on healthy sessions.
         // A held downswitch uses its target only when the original account cannot serve.
         if usable(session_model) {
@@ -23199,7 +23297,8 @@ impl AgentSession {
         }) {
             return Ok(available);
         }
-        let raw = spent.account_error(&session_model.provider, now);
+        // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
+        let raw = spent.spent_error(session_model, now);
         Err(
             crate::retry_fallback::usage_limit::account_usage_limit_error(
                 &session_model.provider,

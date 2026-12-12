@@ -99,6 +99,7 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                     for name in server.keys() {
                         if ![
                             "type",
+                            "protocol",
                             "command",
                             "args",
                             "cwd",
@@ -127,6 +128,7 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                     }
                     for field in [
                         "type",
+                        "protocol",
                         "url",
                         "command",
                         "args",
@@ -178,6 +180,9 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                                 }
                             }
                             "type" => check_literals(value, &path, &["stdio", "http", "sse"])?,
+                            "protocol" => {
+                                check_literals(value, &path, &["auto", "legacy", "2026-07-28"])?
+                            }
                             "lifecycle" => {
                                 check_literals(value, &path, &["lazy", "eager", "keep-alive"])?
                             }
@@ -426,6 +431,8 @@ pub fn validate_mcp_server_declaration(name: &str, raw: Value) -> Option<String>
         )
     })
 }
+/// The request timeout of a server that sets none (upstream `normalizeServer`, the SDK default).
+pub const MCP_DEFAULT_REQUEST_TIMEOUT_MS: f64 = 60_000.0;
 pub fn normalize_server(mut server: ServerConfigWire) -> McpServerConfig {
     server
         .transport
@@ -441,7 +448,9 @@ pub fn normalize_server(mut server: ServerConfigWire) -> McpServerConfig {
     server.idle_timeout_min.get_or_insert(10.0);
     server.lifecycle.get_or_insert(Lifecycle::Lazy);
     server.log_level.get_or_insert(LogLevel::Info);
-    server.request_timeout_ms.get_or_insert(30000.0);
+    server
+        .request_timeout_ms
+        .get_or_insert(MCP_DEFAULT_REQUEST_TIMEOUT_MS);
     server.startup_timeout_ms.get_or_insert(250.0);
     server
 }

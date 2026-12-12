@@ -20,12 +20,12 @@ fn skill_timeout_is_numeric_bounded_and_secondary_to_native_policy() {
             Some(f64::from(i32::MAX)),
             f64::from(i32::MAX),
         ),
-        (json!(2147483648_u64), None, 30000.0),
-        (json!(-1), None, 30000.0),
-        (json!(0), None, 30000.0),
-        (json!(true), None, 30000.0),
-        (json!("$(invalid)"), None, 30000.0),
-        (json!({"bad":1}), None, 30000.0),
+        (json!(2147483648_u64), None, 60000.0),
+        (json!(-1), None, 60000.0),
+        (json!(0), None, 60000.0),
+        (json!(true), None, 60000.0),
+        (json!("$(invalid)"), None, 60000.0),
+        (json!({"bad":1}), None, 60000.0),
     ] {
         let raw = json!({"command":"fixture","timeout":value});
         assert_eq!(

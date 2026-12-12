@@ -78,7 +78,7 @@ pub struct AuthNotice {
 
 /// One notice per provider whose stored credential holds slots its type cannot use (senpi#3448).
 /// Nothing is changed: which credential pays stays the user's choice.
-pub fn unused_login_notices(data: &AuthStorageData) -> Vec<AuthNotice> {
+pub fn unused_login_notices(data: &AuthStorageData) -> Vec<crate::auth_notices::AuthNoticeSource> {
     let mut notices = Vec::new();
     for (provider, credential) in data {
         let Some(in_use_kind) = credential_kind(credential) else {
@@ -89,15 +89,16 @@ pub fn unused_login_notices(data: &AuthStorageData) -> Vec<AuthNotice> {
         };
         for pool_kind in maho_ai::auth::pool::kinds::unused_slot_kinds(Some(&pooled)) {
             let kind = from_pool_kind(pool_kind);
-            let names: Vec<String> = maho_ai::auth::pool::slots::list_slots(Some(&pooled))
-                .iter()
-                .filter(|slot| maho_ai::auth::pool::kinds::slot_kind(slot) == Some(pool_kind))
-                .map(|slot| slot.name.clone())
-                .collect();
+            let slots: Vec<maho_ai::auth::pool::slots::CredentialSlot> =
+                maho_ai::auth::pool::slots::list_slots(Some(&pooled))
+                    .into_iter()
+                    .filter(|slot| maho_ai::auth::pool::kinds::slot_kind(slot) == Some(pool_kind))
+                    .collect();
+            let names: Vec<String> = slots.iter().map(|slot| slot.name.clone()).collect();
             let in_use = kind_label(in_use_kind);
-            notices.push(AuthNotice {
-                // Slot names, never key material: a new unused login gets a new id and is shown again.
-                id: format!("{provider}:{}:{}", if kind == CredentialKind::Oauth { "oauth" } else { "api_key" }, names.join(",")),
+            notices.push(crate::auth_notices::AuthNoticeSource {
+                base_id: format!("{provider}:{}:{}", if kind == CredentialKind::Oauth { "oauth" } else { "api_key" }, names.join(",")),
+                material: serde_json::to_string(&slots).ok(),
                 provider: provider.clone(),
                 message: format!(
                     "{provider}: an {} saved earlier is stored next to your {in_use} but is never used; the {in_use} stays in use. It is still in auth.json ({}); to switch to it, save it again with /login (the {in_use} is backed up first).",
@@ -913,8 +914,8 @@ pub struct AuthStorage {
     runtime_overrides: std::sync::Mutex<HashMap<String, String>>,
     extension_oauth_providers: std::sync::Mutex<HashMap<String, Arc<dyn OAuthAuth>>>,
     errors: std::sync::Mutex<Vec<String>>,
-    notices: std::sync::Mutex<Vec<AuthNotice>>,
-    seen_in_memory: std::sync::Mutex<std::collections::HashSet<String>>,
+    notices: std::sync::Mutex<Vec<crate::auth_notices::AuthNoticeSource>>,
+    seen_notices: crate::auth_notices::SeenCredentialNotices,
     taken_notices: std::sync::Mutex<std::collections::HashSet<String>>,
     replacements: std::sync::Mutex<HashMap<String, CredentialReplacement>>,
     pub(crate) account_mutation: tokio::sync::Mutex<()>,
@@ -931,13 +932,18 @@ impl AuthStorage {
         let normalized = normalize_path(auth_path, &crate::paths::PathInputOptions::default());
         let mut storage = Self {
             storage: AuthStorageBackend::File(FileAuthStorageBackend::new(&normalized)),
+            seen_notices: crate::auth_notices::SeenCredentialNotices::new(Some(
+                Path::new(&normalized)
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .join("auth-notices-seen.json"),
+            )),
             auth_path: Some(normalized),
             data: std::sync::Mutex::new(AuthStorageData::new()),
             runtime_overrides: std::sync::Mutex::new(HashMap::new()),
             extension_oauth_providers: std::sync::Mutex::new(HashMap::new()),
             errors: std::sync::Mutex::new(Vec::new()),
             notices: std::sync::Mutex::new(Vec::new()),
-            seen_in_memory: std::sync::Mutex::new(std::collections::HashSet::new()),
             taken_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             replacements: std::sync::Mutex::new(HashMap::new()),
             account_mutation: tokio::sync::Mutex::new(()),
@@ -968,13 +974,13 @@ impl AuthStorage {
         let _ = backend.with_lock(|_| Ok(((), Some(serialize_auth_data(&data)))));
         let mut storage = Self {
             storage: AuthStorageBackend::InMemory(backend),
+            seen_notices: crate::auth_notices::SeenCredentialNotices::new(None),
             auth_path: None,
             data: std::sync::Mutex::new(AuthStorageData::new()),
             runtime_overrides: std::sync::Mutex::new(HashMap::new()),
             extension_oauth_providers: std::sync::Mutex::new(HashMap::new()),
             errors: std::sync::Mutex::new(Vec::new()),
             notices: std::sync::Mutex::new(Vec::new()),
-            seen_in_memory: std::sync::Mutex::new(std::collections::HashSet::new()),
             taken_notices: std::sync::Mutex::new(std::collections::HashSet::new()),
             replacements: std::sync::Mutex::new(HashMap::new()),
             account_mutation: tokio::sync::Mutex::new(()),
@@ -1024,91 +1030,48 @@ impl AuthStorage {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn seen_notices_path(&self) -> Option<std::path::PathBuf> {
-        let auth_path = self.auth_path.as_deref()?;
-        Some(
-            Path::new(auth_path)
-                .parent()
-                .unwrap_or_else(|| Path::new(""))
-                .join("auth-notices-seen.json"),
-        )
+    fn record_notice_error(&self, message: String) {
+        Self::lock_set(&self.errors).push(message);
     }
 
-    fn seen_notice_ids(&self) -> std::collections::HashSet<String> {
-        let Some(path) = self.seen_notices_path() else {
-            return Self::lock_set(&self.seen_in_memory).clone();
-        };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return std::collections::HashSet::new();
-        };
-        match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Array(ids)) => ids
-                .iter()
-                .filter_map(|id| id.as_str().map(str::to_owned))
-                .collect(),
-            _ => std::collections::HashSet::new(),
-        }
+    fn notice_sources(&self) -> Vec<crate::auth_notices::AuthNoticeSource> {
+        Self::lock_set(&self.notices).clone()
     }
 
     /// Credential notices not yet marked seen; a changed problem gets a new id and shows again.
     pub fn pending_notices(&self) -> Vec<AuthNotice> {
-        let seen = self.seen_notice_ids();
-        Self::lock_set(&self.notices)
-            .iter()
-            .filter(|notice| !seen.contains(&notice.id))
-            .cloned()
-            .collect()
+        let sources = self.notice_sources();
+        self.seen_notices
+            .pending(&sources, &|message| self.record_notice_error(message))
     }
 
     /// Hands out each pending notice once per process (senpi#3486). With `persist_seen` the notices are
     /// also recorded as seen; a run nobody reads (RPC) leaves them pending.
     pub fn take_pending_notices(&self, persist_seen: bool) -> Vec<AuthNotice> {
+        let pending = self.pending_notices();
+        let pending_ids: Vec<String> = pending.iter().map(|notice| notice.id.clone()).collect();
         let taken: Vec<AuthNotice> = {
             let mut already = Self::lock_set(&self.taken_notices);
-            self.pending_notices()
+            pending
                 .into_iter()
                 .filter(|notice| already.insert(notice.id.clone()))
                 .collect()
         };
         if persist_seen {
-            let ids: Vec<String> = taken.iter().map(|notice| notice.id.clone()).collect();
-            self.mark_notices_seen(&ids);
+            // A notice an earlier non-persisting call already handed out is still pending on disk: this run
+            // shows it too, so it is recorded here rather than skipped with the once-per-process filter.
+            self.mark_notices_seen(&pending_ids);
         }
         taken
     }
 
-    /// Records notices as shown. Ids of problems that no longer exist are dropped. A failed write never
+    /// Records notices as shown, so the next launch stays quiet until the problem changes, and drops ids
+    /// of problems that no longer exist even when nothing new is marked (senpi#3499). A failed write never
     /// aborts startup: it is recorded as an error and the notice may be shown once more.
     pub fn mark_notices_seen(&self, ids: &[String]) {
-        if ids.is_empty() {
-            return;
-        }
-        let Some(path) = self.seen_notices_path() else {
-            Self::lock_set(&self.seen_in_memory).extend(ids.iter().cloned());
-            return;
-        };
-        let current: std::collections::HashSet<String> = Self::lock_set(&self.notices)
-            .iter()
-            .map(|notice| notice.id.clone())
-            .collect();
-        let mut seen: Vec<String> = Vec::new();
-        for id in self
-            .seen_notice_ids()
-            .into_iter()
-            .chain(ids.iter().cloned())
-        {
-            if current.contains(&id) && !seen.contains(&id) {
-                seen.push(id);
-            }
-        }
-        seen.sort();
-        let path_text = path.to_string_lossy().into_owned();
-        let body = serde_json::to_string_pretty(&seen).unwrap_or_else(|_| "[]".to_owned());
-        if let Err(reason) = write_auth_file(&path_text, &body) {
-            Self::lock_set(&self.errors).push(format!(
-                "Could not record which credential notices were shown ({path_text}): {reason}. They may be shown again on the next start; check that the file is writable."
-            ));
-        }
+        let sources = self.notice_sources();
+        self.seen_notices
+            .mark(&sources, ids, &|message| self.record_notice_error(message));
     }
 
     /// The last replacement a login made for this provider, once; the caller shows it to the user.

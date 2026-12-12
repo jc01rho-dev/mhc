@@ -67,7 +67,7 @@ pub fn create_session_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-fn is_valid_session_id(id: &str) -> bool {
+pub fn is_valid_session_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     let alnum = |b: u8| b.is_ascii_alphanumeric();
     !bytes.is_empty()

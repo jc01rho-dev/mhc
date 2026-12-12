@@ -13,12 +13,14 @@ pub enum McpMrtrErrorCode {
     Cancelled,
     Timeout,
     TransportFailed,
+    ServerError,
+    ToolUnavailable,
     TaskTimeout,
     TaskFailed,
     TaskCancelled,
 }
 impl McpMrtrErrorCode {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::RoundLimit,
         Self::InputLimit,
         Self::InvalidInput,
@@ -29,6 +31,8 @@ impl McpMrtrErrorCode {
         Self::Cancelled,
         Self::Timeout,
         Self::TransportFailed,
+        Self::ServerError,
+        Self::ToolUnavailable,
         Self::TaskTimeout,
         Self::TaskFailed,
         Self::TaskCancelled,
@@ -45,6 +49,8 @@ impl McpMrtrErrorCode {
             Self::Cancelled => "MCP_MRTR_CANCELLED",
             Self::Timeout => "MCP_MRTR_TIMEOUT",
             Self::TransportFailed => "MCP_MRTR_TRANSPORT_FAILED",
+            Self::ServerError => "MCP_MRTR_SERVER_ERROR",
+            Self::ToolUnavailable => "MCP_MRTR_TOOL_UNAVAILABLE",
             Self::TaskTimeout => "MCP_TASK_TIMEOUT",
             Self::TaskFailed => "MCP_TASK_FAILED",
             Self::TaskCancelled => "MCP_TASK_CANCELLED",
@@ -68,6 +74,10 @@ impl McpMrtrErrorCode {
             Self::TransportFailed => {
                 "Request could not complete; it was not automatically replayed."
             }
+            Self::ServerError => "MCP server returned an error.",
+            Self::ToolUnavailable => {
+                "The server no longer offers this tool; it is no longer available and its catalog is being refreshed."
+            }
             Self::TaskTimeout => {
                 "Task exceeded SENPI_MCP_TASK_TIMEOUT_MS; cancellation was requested."
             }
@@ -88,7 +98,18 @@ impl McpMrtrErrorCode {
 pub struct McpMrtrError {
     pub code: McpMrtrErrorCode,
     pub remote_code: Option<i64>,
+    /// The server's own error text, already bounded and redacted; set only for an operation that never sent a
+    /// private answer (upstream `remoteMessage`).
+    pub remote_message: Option<String>,
+    /// The HTTP status of a failure that carried no JSON-RPC body (upstream `httpStatus`).
+    pub http_status: Option<u16>,
     pub message: String,
+}
+/// Server-facing details of an MRTR failure (upstream `McpMrtrErrorDetails`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpMrtrErrorDetails {
+    pub remote_message: Option<String>,
+    pub http_status: Option<u16>,
 }
 impl McpMrtrError {
     pub const SOURCE: &'static str = "local";
@@ -97,12 +118,29 @@ impl McpMrtrError {
         Self::with(code, None, None)
     }
     pub fn with(code: McpMrtrErrorCode, remote_code: Option<i64>, task_id: Option<&str>) -> Self {
+        Self::with_details(code, remote_code, task_id, McpMrtrErrorDetails::default())
+    }
+    pub fn with_details(
+        code: McpMrtrErrorCode,
+        remote_code: Option<i64>,
+        task_id: Option<&str>,
+        details: McpMrtrErrorDetails,
+    ) -> Self {
         let prefix = task_id.map_or_else(String::new, |id| format!("Task {id}: "));
-        let suffix = remote_code.map_or_else(String::new, |code| format!(" (remote code {code})"));
+        let remote = remote_code.map_or_else(String::new, |code| format!(" (remote code {code})"));
+        let status = details
+            .http_status
+            .map_or_else(String::new, |status| format!(" (HTTP {status})"));
+        let text = details
+            .remote_message
+            .as_deref()
+            .map_or_else(String::new, |text| format!(": {text}"));
         Self {
             code,
             remote_code,
-            message: format!("{prefix}{}{suffix}", code.message()),
+            remote_message: details.remote_message,
+            http_status: details.http_status,
+            message: format!("{prefix}{}{remote}{status}{text}", code.message()),
         }
     }
 }
@@ -116,6 +154,8 @@ impl From<McpMrtrError> for crate::errors::McpError {
             "source": McpMrtrError::SOURCE,
             "code": error.code.as_str(),
             "remoteCode": error.remote_code,
+            "remoteMessage": error.remote_message,
+            "httpStatus": error.http_status,
         })));
         mapped
     }
@@ -130,6 +170,14 @@ pub fn as_mcp_mrtr_error(error: &crate::errors::McpError) -> Option<McpMrtrError
     Some(McpMrtrError {
         code,
         remote_code: cause.get("remoteCode").and_then(Value::as_i64),
+        remote_message: cause
+            .get("remoteMessage")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        http_status: cause
+            .get("httpStatus")
+            .and_then(Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok()),
         message: error.message.clone(),
     })
 }

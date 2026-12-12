@@ -435,14 +435,111 @@ async fn drops_only_the_unsupported_definition(schema: Value, code: SchemaErrorC
 }
 
 /// 4191-modern-schema-validation.test.ts: "drops only the unsupported definition at discovery: $code"
-/// (draft-07 $schema, MCP_SCHEMA_UNSUPPORTED_DIALECT)
+/// (draft-04 $schema, MCP_SCHEMA_UNSUPPORTED_DIALECT)
 #[tokio::test]
-async fn drops_only_the_unsupported_definition_at_discovery_draft_07_dialect() {
+async fn drops_only_the_unsupported_definition_at_discovery_draft_04_dialect() {
     drops_only_the_unsupported_definition(
-        json!({"$schema": "http://json-schema.org/draft-07/schema#"}),
+        json!({"$schema": "http://json-schema.org/draft-04/schema#"}),
         SchemaErrorCode::UnsupportedDialect,
     )
     .await;
+}
+
+/// 4191-modern-schema-validation.test.ts: "lists and validates tools that declare draft-07, draft-06 or 2019-09
+/// and skips other dialects" (D-40: 2020-12 is the default, not the only dialect).
+#[tokio::test]
+async fn lists_and_validates_tools_that_declare_draft_07_draft_06_or_2019_09() {
+    let card = |dialect: &str, dependency_key: &str| {
+        let mut schema = json!({
+            "$schema": dialect,
+            "type": "object",
+            "properties": {"card": {"type": "string"}, "billing": {"type": "string"}},
+        });
+        if !dependency_key.is_empty() {
+            schema[dependency_key] = json!({"card": ["billing"]});
+        }
+        schema
+    };
+    let peer = connect(
+        vec![],
+        Some(vec![
+            json!({"name": "draft7", "inputSchema": card("http://json-schema.org/draft-07/schema#", "dependencies")}),
+            json!({"name": "draft6", "inputSchema": card("http://json-schema.org/draft-06/schema#", "dependencies")}),
+            json!({"name": "draft2019", "inputSchema": card("https://json-schema.org/draft/2019-09/schema", "dependentRequired")}),
+            json!({"name": "draft4", "inputSchema": card("http://json-schema.org/draft-04/schema#", "")}),
+        ]),
+    )
+    .await;
+    let entries = collect_tool_catalog(
+        "fixture",
+        peer.connection.client().expect("client"),
+        TIMEOUT,
+    )
+    .await
+    .expect("collectToolCatalog");
+    let tools = definitions(&entries, &peer.root);
+    let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "mcp_fixture_draft2019",
+            "mcp_fixture_draft6",
+            "mcp_fixture_draft7"
+        ]
+    );
+    for tool in &tools {
+        assert!(
+            validate_tool_arguments(tool, &json!({"card": "4111"})).is_err(),
+            "{}",
+            tool.name
+        );
+        assert!(
+            validate_tool_arguments(tool, &json!({"card": "4111", "billing": "addr"})).is_ok(),
+            "{}",
+            tool.name
+        );
+    }
+    peer.close().await;
+}
+
+/// Tuple `items` (with `additionalItems`) is read by 2019-09, draft-07 and draft-06; `dependencies` only by draft-07 and
+/// draft-06 (2019-09 split it into `dependentRequired`/`dependentSchemas`). Under 2020-12, the default, neither compiles.
+#[test]
+fn tuple_items_compile_under_2019_09_and_the_drafts_but_dependencies_only_under_the_drafts() {
+    let tuple = json!({"type": "array", "items": [{"type": "integer"}], "additionalItems": false});
+    let dependencies = json!({
+        "type": "object",
+        "properties": {"card": {"type": "string"}, "billing": {"type": "string"}},
+        "dependencies": {"card": ["billing"]},
+    });
+    for dialect in [
+        "https://json-schema.org/draft/2019-09/schema",
+        "http://json-schema.org/draft-07/schema#",
+        "http://json-schema.org/draft-06/schema#",
+    ] {
+        let mut declared = tuple.clone();
+        declared["$schema"] = json!(dialect);
+        let validator = compile_modern_schema(&declared).expect("a tuple compiles");
+        assert!(validator.validate(&json!([1])), "{dialect}");
+        assert!(!validator.validate(&json!(["x"])), "{dialect}");
+        assert!(!validator.validate(&json!([1, 2])), "{dialect}");
+    }
+    for dialect in [
+        "http://json-schema.org/draft-07/schema#",
+        "http://json-schema.org/draft-06/schema#",
+    ] {
+        let mut declared = dependencies.clone();
+        declared["$schema"] = json!(dialect);
+        assert!(compile_modern_schema(&declared).is_ok(), "{dialect}");
+    }
+    let mut declared = dependencies.clone();
+    declared["$schema"] = json!("https://json-schema.org/draft/2019-09/schema");
+    assert!(compile_modern_schema(&declared).is_err());
+    for schema in [&tuple, &dependencies] {
+        let error = compile_modern_schema(schema).expect_err("2020-12 has neither");
+        assert_eq!(error.code, SchemaErrorCode::Invalid, "{schema}");
+    }
 }
 
 /// 4191-modern-schema-validation.test.ts: "drops only the unsupported definition at discovery: $code"

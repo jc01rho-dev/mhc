@@ -1,8 +1,9 @@
 //! Port of senpi mcp/modern/dispatch.ts: dual-era materialization.
 use super::{
     era::{EraOutcome, ProbeHttpRequest, probe_http_era},
+    era_memory::{McpEra, McpEraMode, McpEraSelection, select_era_mode},
     http_fetch::modern_http_fetch,
-    stdio_probe::{StdioProbeResult, probe_stdio_transport},
+    stdio_probe::{StdioProbeResult, probe_stdio_transport, stdio_probe_window},
     transport::ModernHttpTransport,
 };
 use crate::{
@@ -26,6 +27,71 @@ pub struct NegotiationInputs<'a> {
     /// The connection's readiness provider (a pooled connection's lease aggregate).
     pub readiness: Option<crate::elicitation::McpFormReadiness>,
     pub elicitation_enabled: bool,
+    /// The server's `protocol` setting and its owner's remembered era (D-36); `None` probes as `auto` and remembers
+    /// nothing.
+    pub era: Option<McpEraSelection>,
+}
+
+/// Longest a silently probed child gets to answer `initialize` before it is restarted without a probe (D-35).
+pub const SILENT_INITIALIZE_MS: u64 = 5_000;
+
+/// Upstream `modernRequired`: a modern connect that cannot complete discovery fails, and a remembered modern era is
+/// dropped so the next connect probes.
+fn modern_required(
+    era: Option<&McpEraSelection>,
+    server: &str,
+    reason: &str,
+    cause: Option<String>,
+) -> McpError {
+    if let Some(memory) = era.and_then(McpEraSelection::remembering) {
+        memory.forget();
+    }
+    let setting =
+        if era.is_some_and(|era| era.protocol == crate::config_schema::ProtocolSetting::Modern) {
+            "protocol \"2026-07-28\" requires the 2026-07-28 revision"
+        } else {
+            "the server stopped speaking the modern revision it used before"
+        };
+    connect_error(
+        server,
+        format!("MCP server {server}: {setting}; {reason}"),
+        cause,
+    )
+}
+
+/// Replaces a probed child that is unusable for the legacy handshake with a fresh, unprobed process.
+async fn restart_unprobed<F, Fut>(
+    client: Arc<McpClient>,
+    inputs: &NegotiationInputs<'_>,
+    materialize: &F,
+) -> Result<Arc<McpClient>, McpError>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<Arc<McpClient>, McpError>>,
+{
+    // Kill the probed tree outright: a silent child may ignore a graceful stdin close for seconds.
+    if let Some(pid) = client.root_pid {
+        crate::process_tree::reap_process_tree(
+            pid,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .await;
+    }
+    let _ = client.close().await;
+    let fresh = materialize().await?;
+    super::client::create_mcp_request_client(
+        &fresh,
+        inputs.ui.as_ref(),
+        inputs.readiness.as_ref(),
+        inputs.elicitation_enabled,
+    );
+    fresh
+        .protocol
+        .legacy
+        .store(true, std::sync::atomic::Ordering::Release);
+    fresh.protocol.resolve_stdio_diagnostics(false);
+    Ok(fresh)
 }
 
 fn connect_error(server: &str, message: String, cause: Option<String>) -> McpError {
@@ -68,12 +134,20 @@ where
     Fut: std::future::Future<Output = Result<Arc<McpClient>, McpError>>,
 {
     let options = mcp_probe_options();
+    let era = inputs.era.as_ref();
+    let mode = era.map_or(McpEraMode::Auto, select_era_mode);
+    let remembers = era.and_then(McpEraSelection::remembering);
+    // `Modern` mode comes from the explicit `protocol` setting, which requires modern, or from a remembered modern
+    // era under `auto`, which is only a hint: what discovery cannot confirm is then handled as `auto` would, and the
+    // hint is dropped.
+    let remembered_modern = mode == McpEraMode::Modern && remembers.is_some();
     if let McpTransportSpec::Http { url, headers } = inputs.spec {
         let fetch = |_url: url::Url, request: ProbeHttpRequest| {
             modern_http_fetch(inputs.spec, inputs.auth.as_ref(), request, timeout, true)
         };
-        // An explicit skill SSE URL is an EventSource, not a streamable HTTP discovery endpoint.
-        let outcome = if inputs.skill_sse {
+        // An explicit skill SSE URL is an EventSource, not a streamable HTTP discovery endpoint; `legacy` starts
+        // with `initialize`.
+        let outcome = if inputs.skill_sse || mode == McpEraMode::Legacy {
             None
         } else {
             Some(probe_http_era(url, fetch, &options).await?)
@@ -119,6 +193,9 @@ where
                     }),
                 )?;
                 client.speak_modern(&discovery, &version, Some(transport))?;
+                if let Some(memory) = remembers {
+                    memory.remember(McpEra::Modern(version.clone()));
+                }
                 log_version(&inputs.logger, server_name, Some(&version), None);
                 return Ok(client);
             }
@@ -135,8 +212,35 @@ where
                     cause,
                 ));
             }
+            // An explicit modern setting fails on a discovery that cannot be completed, except an auth challenge
+            // (401/403), which is an authentication problem and keeps its legacy diagnostics below.
+            Some(EraOutcome::Indeterminate {
+                reason,
+                cause,
+                status,
+                ..
+            }) if mode == McpEraMode::Modern
+                && !remembered_modern
+                && !matches!(status, Some(401 | 403)) =>
+            {
+                return Err(modern_required(era, server_name, &reason, cause));
+            }
+            Some(EraOutcome::LegacyFallback { .. }) if mode == McpEraMode::Modern => {
+                return Err(modern_required(
+                    era,
+                    server_name,
+                    "discovery found a legacy server",
+                    None,
+                ));
+            }
             // Unknown endpoints (including legacy session-required 404s and auth challenges) retain legacy diagnostics.
-            _ => {}
+            // A remembered modern era that discovery could not confirm (an auth challenge, a transport or status
+            // failure) is dropped here and the connect proceeds as `auto`.
+            _ => {
+                if remembered_modern && let Some(memory) = remembers {
+                    memory.forget();
+                }
+            }
         }
         let client = materialize().await?;
         super::client::create_mcp_request_client(
@@ -158,6 +262,14 @@ where
         inputs.readiness.as_ref(),
         inputs.elicitation_enabled,
     );
+    if mode == McpEraMode::Legacy {
+        client
+            .protocol
+            .legacy
+            .store(true, std::sync::atomic::Ordering::Release);
+        client.protocol.resolve_stdio_diagnostics(false);
+        return Ok(client);
+    }
     // A modern stdio child is detected when it starts, before its local initialize answer sets the version.
     match probe_stdio_transport(
         &client,
@@ -171,8 +283,64 @@ where
     {
         StdioProbeResult::Modern(version) => {
             client.protocol.resolve_stdio_diagnostics(true);
+            if let Some(memory) = remembers {
+                memory.remember(McpEra::Modern(version.clone()));
+            }
             log_version(&inputs.logger, server_name, Some(&version), None);
             Ok(client)
+        }
+        // A remembered modern child that stays silent after the probe (a cold start, a slow renew) is not refused: its
+        // memory is dropped below and it takes the `auto` silent path.
+        probed @ (StdioProbeResult::Legacy { .. } | StdioProbeResult::Restart)
+            if mode == McpEraMode::Modern
+                && !(remembered_modern
+                    && probed == (StdioProbeResult::Legacy { silent: true })) =>
+        {
+            // A silent child may ignore a graceful stdin close for seconds: kill its tree first.
+            if let Some(pid) = client.root_pid {
+                crate::process_tree::reap_process_tree(
+                    pid,
+                    Duration::from_millis(200),
+                    Duration::from_millis(200),
+                )
+                .await;
+            }
+            let _ = client.close().await;
+            let reason = if probed == (StdioProbeResult::Legacy { silent: true }) {
+                "no discovery answer in time"
+            } else {
+                "discovery found a legacy server"
+            };
+            let mut error = modern_required(era, server_name, reason, None);
+            error.phase = Some("modern-stdio".into());
+            Err(error)
+        }
+        StdioProbeResult::Legacy { silent: true } => {
+            if remembered_modern && let Some(memory) = remembers {
+                memory.forget();
+            }
+            // A legacy server that went silent for good after the probe never answers; restart it once, unprobed.
+            let window = stdio_probe_window(timeout, None);
+            let wait =
+                Duration::from_millis(SILENT_INITIALIZE_MS).min(timeout.saturating_sub(window) / 2);
+            if client.initialize_within(wait).await {
+                return Ok(client);
+            }
+            let _ = inputs
+                .logger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .log(
+                    "info",
+                    &format!(
+                        "MCP server {server_name}: no initialize answer after a silent probe; restarting it without a probe"
+                    ),
+                    None,
+                    None,
+                );
+            // The legacy era is remembered by `connect_mcp_transport` once the restarted child's `initialize`
+            // succeeds (`track_legacy_initialize`), not before.
+            restart_unprobed(client, &inputs, &materialize).await
         }
         StdioProbeResult::Legacy { silent } => {
             // stdio-probe.ts: a silent child is classified by its initialize reply (late discovery may still
@@ -186,31 +354,7 @@ where
             }
             Ok(client)
         }
-        StdioProbeResult::Restart => {
-            // Kill the probed tree outright: a silent child may ignore a graceful stdin close for seconds.
-            if let Some(pid) = client.root_pid {
-                crate::process_tree::reap_process_tree(
-                    pid,
-                    Duration::from_millis(200),
-                    Duration::from_millis(200),
-                )
-                .await;
-            }
-            let _ = client.close().await;
-            let fresh = materialize().await?;
-            super::client::create_mcp_request_client(
-                &fresh,
-                inputs.ui.as_ref(),
-                inputs.readiness.as_ref(),
-                inputs.elicitation_enabled,
-            );
-            fresh
-                .protocol
-                .legacy
-                .store(true, std::sync::atomic::Ordering::Release);
-            fresh.protocol.resolve_stdio_diagnostics(false);
-            Ok(fresh)
-        }
+        StdioProbeResult::Restart => restart_unprobed(client, &inputs, &materialize).await,
     }
 }
 

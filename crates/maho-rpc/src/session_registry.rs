@@ -27,8 +27,13 @@ pub struct RpcSessionLaunchProfile {
     /// The `session_start` reason the open's runtime starts with (senpi `buildOpeningEntry` `sessionStartEvent`):
     /// `Resume` when the open names an existing file, `Startup` for an unattended create, `None` otherwise.
     pub session_start_reason: Option<maho_ext_api::SessionReason>,
+    /// This session's own instructions and tool policy (senpi `persona`, senpi#7570); it narrows the host's flags.
+    pub persona: Option<crate::session_persona::SessionPersona>,
     /// Router-owned park construction; never accepted directly from the wire.
     pub speculative: bool,
+    /// The opener's telemetry answer (senpi#7446 `profile.telemetryConsent`); the standing answer a handover
+    /// reopens this session with.
+    pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
 }
 pub struct SessionIdentity {
     pub kind: maho_ext_api::SessionKind,
@@ -521,6 +526,15 @@ impl RpcSessionRegistry {
             entry.durable_session_id = Some(runtime.session().session_id());
         }
         entry.session_path = runtime.session().session_file();
+        // senpi#7979 `adoptRuntimePersona`: an open that named no persona of a file that records one runs under the
+        // recorded one, and the attach check and a park record read it off the entry's profile.
+        if entry.profile.persona.is_none()
+            && let Some(Ok((persona, _))) = runtime.session().with_session_manager(|manager| {
+                crate::session_persona::recorded_session_persona(&manager.entries())
+            })
+        {
+            entry.profile.persona = Some(persona);
+        }
         // senpi `openSession`: the lane bootstraps from the manager's journal before admission.
         let compact_updates = self
             .compact_updates

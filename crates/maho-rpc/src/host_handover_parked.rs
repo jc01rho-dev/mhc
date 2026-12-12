@@ -74,6 +74,14 @@ pub struct HandoverParkedEntry {
     pub retry_fallback: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_env: Option<std::collections::BTreeMap<String, String>>,
+    /// The session's standing telemetry answer (senpi#7446): a parked session keeps it across a handover, so a
+    /// revocation that ended its worker is still in effect when the successor reopens it, with nobody answering
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
+    /// The session's instructions and tool policy (senpi#7570): a successor never reopens it with a wider tool surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<crate::session_persona::SessionPersona>,
     /// The host instance that wrote the park. Its own reopen watch skips it: the park is for the NEXT
     /// generation (senpi#3485). Absent on entries an older generation wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +154,8 @@ pub fn parse_entry(value: &Value) -> Option<HandoverParkedEntry> {
         && session_auto_title_error(record.get("autoTitle")).is_none()
         && retry_fallback_error(record.get("retryFallback")).is_none()
         && crate::session_caller_env::session_env_shape_error(record.get("sessionEnv")).is_none()
+        // A park whose persona is malformed is not reopenable: the session never comes back without it (senpi#7570).
+        && crate::session_persona::session_persona_error(record.get("persona")).is_none()
         && absent_or(record, "model", |model| {
             model.as_object().is_some_and(|model| {
                 model.get("provider").is_some_and(Value::is_string)

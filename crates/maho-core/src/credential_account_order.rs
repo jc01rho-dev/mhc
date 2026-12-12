@@ -15,6 +15,9 @@ use crate::provider_account_events::emit_provider_accounts_changed;
 pub struct CredentialAccountListing {
     pub accounts: Vec<CredentialAccountSummary>,
     pub ordered: bool,
+    /// When the pool next gets a blocked account back: the earliest `blocked_until` listed, absent when none
+    /// (senpi#4092).
+    pub soonest_unblock_at: Option<u64>,
 }
 
 fn stored_order(credential: Option<&Value>) -> Vec<String> {
@@ -41,7 +44,16 @@ pub async fn list_credential_accounts(
     let accounts = get_credential_accounts(storage, provider, env, repository, now).await?;
     let order = stored_order(storage.get(provider).as_ref());
     let ordered = accounts.iter().any(|account| order.contains(&account.name));
-    Ok(CredentialAccountListing { accounts, ordered })
+    let soonest_unblock_at = accounts
+        .iter()
+        .filter(|account| account.blocked)
+        .filter_map(|account| account.blocked_until)
+        .min();
+    Ok(CredentialAccountListing {
+        accounts,
+        ordered,
+        soonest_unblock_at,
+    })
 }
 
 fn assert_order_names(names: &[String], known: &[CredentialAccountSummary]) -> Result<(), String> {

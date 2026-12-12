@@ -66,6 +66,7 @@ pub fn verify_claude_cli_initialization(
     }
     Ok(ClaudeCliAccountProfile {
         email: text(account.get("email")),
+        org_id: None,
         org_name: text(account.get("organization")),
         subscription_type: text(account.get("subscriptionType")),
         checked_at: None,

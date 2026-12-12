@@ -92,6 +92,7 @@ struct HandleState {
     liveness: Option<crate::state::host_liveness::HostLivenessStatus>,
     liveness_listeners:
         Vec<Arc<dyn Fn(crate::state::host_liveness::HostLivenessStatus) + Send + Sync>>,
+    self_resumed_listeners: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) struct FakeHandle {
@@ -199,6 +200,14 @@ impl FakeHandle {
         }
     }
 
+    /// The child starts a turn on its own after it finished (`onSelfResumed`).
+    pub fn publish_self_resumed(&self) {
+        let listeners = lock(&self.state).self_resumed_listeners.clone();
+        for listener in listeners {
+            listener();
+        }
+    }
+
     pub fn steer_calls(&self) -> Vec<String> {
         lock(&self.state).steer_calls.clone()
     }
@@ -276,6 +285,11 @@ impl ManagedChildHandle for FakeHandle {
 
     fn liveness(&self) -> Option<crate::state::host_liveness::HostLivenessStatus> {
         lock(&self.state).liveness
+    }
+
+    fn on_self_resumed(&self, listener: Arc<dyn Fn() + Send + Sync>) -> Option<Unsubscribe> {
+        lock(&self.state).self_resumed_listeners.push(listener);
+        Some(Box::new(|| {}))
     }
 
     fn on_liveness(

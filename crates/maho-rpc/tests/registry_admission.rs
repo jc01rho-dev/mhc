@@ -446,6 +446,7 @@ async fn host_close_waits_for_draining_runtime_disposal_before_acknowledging() {
             create_runtime,
             capabilities: Vec::new(),
             close_grace_ms: 0,
+            on_telemetry_containment_lost: None,
         },
         Arc::new(SessionWriterActor::new(writer)),
     ));

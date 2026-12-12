@@ -9,6 +9,19 @@ pub enum Transport {
     #[serde(alias = "sse")]
     Http,
 }
+/// Which protocol revision a server is spoken to with; `auto` probes `server/discover` first (upstream
+/// `McpProtocolSetting`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProtocolSetting {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Starts with `initialize`, as pi does.
+    #[serde(rename = "legacy")]
+    Legacy,
+    #[serde(rename = "2026-07-28")]
+    Modern,
+}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Lifecycle {
@@ -102,6 +115,8 @@ pub struct ServerConfigWire {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub transport: Option<Transport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<ProtocolSetting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
@@ -186,6 +201,7 @@ impl From<&maho_ext_api::McpServerDeclaration> for ServerConfigWire {
                 McpTransport::Stdio => Transport::Stdio,
                 McpTransport::Http => Transport::Http,
             }),
+            protocol: None,
             url: value.url.clone(),
             command: value.command.clone(),
             args: value.args.clone(),

@@ -3,7 +3,7 @@
 use pretty_assertions::assert_eq;
 
 use crate::manager::manager_tests::fakes::{
-    HarnessOptions, base_spec, make_manager, started, wait_terminal, wait_until,
+    HarnessOptions, base_spec, make_manager, started, wait_until,
 };
 use crate::manager::types::ManagerStartSpec;
 use crate::tools::control::send::run_task_send;
@@ -65,7 +65,15 @@ fn given_a_completed_resident_child_when_task_send_sends_another_message_then_th
     assert_eq!(revived.details.kind(), "revived");
 
     fake.complete("revived final response");
-    let completed = wait_terminal(manager, &task_id);
+    // The record still reads the first turn's `completed` until the revived turn settles, so a terminal wait can
+    // return the stale record; wait for the revived turn's own outcome instead.
+    wait_until("the revived turn completes", || {
+        manager.get(&task_id).is_some_and(|record| {
+            record.status.as_str() == "completed"
+                && record.final_response.as_deref() == Some("revived final response")
+        })
+    });
+    let completed = manager.get(&task_id).expect("record present");
     assert_eq!(completed.status.as_str(), "completed");
     assert_eq!(
         completed.final_response.as_deref(),

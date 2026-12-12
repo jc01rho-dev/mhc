@@ -167,7 +167,18 @@ async fn authorize_tool_call(
                 id: Some(request.id.clone()),
             };
             let reply = if ctx.has_ui {
-                prompt::show_permission_prompt(ctx, &request).await
+                // A "Deny" refuses every other pending request of the session too (`PermissionService::reply`).
+                let other_pending = lock_state(state).as_ref().map_or(0, |policy| {
+                    policy
+                        .service
+                        .list()
+                        .iter()
+                        .filter(|pending| {
+                            pending.session_id == request.session_id && pending.id != request.id
+                        })
+                        .count()
+                });
+                prompt::show_permission_prompt_with_pending(ctx, &request, other_pending).await
             } else {
                 // The service already emitted asked; a private bus keeps it from being emitted twice.
                 non_interactive::handle_no_ui(

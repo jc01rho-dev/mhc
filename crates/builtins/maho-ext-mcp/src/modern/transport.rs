@@ -1,7 +1,9 @@
 //! Port of senpi mcp/modern/transport.ts: the stateless modern HTTP POST transport.
 use super::{
-    diagnostics::sanitize_modern_message,
-    errors::{McpMrtrError, McpMrtrErrorCode},
+    diagnostics::{
+        SERVER_ERROR_TEXT_LIMIT, bound_server_text, sanitize_modern_message, take_modern_privacy,
+    },
+    errors::{McpMrtrError, McpMrtrErrorCode, McpMrtrErrorDetails},
     parameter_headers::{ModernParameterHeaders, clear_mcp_parameter_headers},
     request::DispatchGuard,
     wire::{ModernClientInfo, derive_modern_headers, modernize_request},
@@ -40,6 +42,37 @@ pub fn within_origin_client() -> Result<reqwest::Client, reqwest::Error> {
 
 fn transport_failed() -> McpError {
     McpMrtrError::new(McpMrtrErrorCode::TransportFailed).into()
+}
+/// An HTTP failure without a JSON-RPC body: its status always, a short text body only for an open operation.
+fn http_failure(status: u16, text: Option<String>) -> McpError {
+    McpMrtrError::with_details(
+        McpMrtrErrorCode::TransportFailed,
+        None,
+        None,
+        McpMrtrErrorDetails {
+            remote_message: text.and_then(|text| bound_server_text(&text, SERVER_ERROR_TEXT_LIMIT)),
+            http_status: Some(status),
+        },
+    )
+    .into()
+}
+/// The most bytes of a failed response's body that are read; `SERVER_ERROR_TEXT_LIMIT` characters of it are kept, so
+/// four bytes per character covers any of them.
+const ERROR_BODY_READ_LIMIT: usize = SERVER_ERROR_TEXT_LIMIT * 4;
+/// At most `ERROR_BODY_READ_LIMIT` bytes of `response`'s body as text; a body that cannot be read gives none.
+async fn read_error_text(mut response: reqwest::Response) -> Option<String> {
+    let mut body = Vec::new();
+    while body.len() < ERROR_BODY_READ_LIMIT {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = ERROR_BODY_READ_LIMIT - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&body).into_owned())
 }
 fn invalid_result() -> McpError {
     McpMrtrError::new(McpMrtrErrorCode::InvalidResult).into()
@@ -107,6 +140,9 @@ impl ModernHttpTransport {
         guard: Option<&DispatchGuard>,
         on_message: &(dyn Fn(Value) + Send + Sync),
     ) -> Result<Option<Value>, McpError> {
+        let mut message = message.clone();
+        let private = take_modern_privacy(&mut message);
+        let message = &message;
         let method = message.get("method").and_then(Value::as_str);
         if method == Some("notifications/cancelled") {
             return Ok(None);
@@ -193,7 +229,14 @@ impl ModernHttpTransport {
             for (name, value) in &headers {
                 builder = builder.header(name, value);
             }
-            let response = builder.send().await.map_err(|_| transport_failed())?;
+            // Transient failures before the server ran the request are resent; a 401/403 is never retried.
+            let class = crate::http_retry::classify_mcp_request(
+                headers.get("Mcp-Method").map(String::as_str),
+                &body,
+            );
+            let response = crate::http_retry::send_with_mcp_retry(builder, Some(class))
+                .await
+                .map_err(|_| transport_failed())?;
             let status = response.status().as_u16();
             if status == 401 || status == 403 {
                 let mut failure = McpError::new(
@@ -223,15 +266,39 @@ impl ModernHttpTransport {
                     let incoming = jsonrpc_message(incoming)?;
                     // Protocol errors (including modern negotiation errors on HTTP 400) stay on the RPC channel.
                     if !ok && incoming.get("error").is_none() {
-                        return Err(transport_failed());
+                        return Err(http_failure(status, None));
                     }
-                    self.deliver(incoming, id.as_ref(), tool_list_first_page, on_message)
+                    self.deliver(
+                        incoming,
+                        id.as_ref(),
+                        tool_list_first_page,
+                        private,
+                        on_message,
+                    )
                 }
                 Some("text/event-stream") if response.status().is_success() => {
-                    self.consume_sse(response, id.as_ref(), tool_list_first_page, on_message)
-                        .await
+                    self.consume_sse(
+                        response,
+                        id.as_ref(),
+                        tool_list_first_page,
+                        private,
+                        on_message,
+                    )
+                    .await
                 }
-                _ => Err(transport_failed()),
+                other => {
+                    // Only a short plain-text body is ever surfaced, so only that much is read; an event stream
+                    // never ends on its own and is never read as text.
+                    let text = if !private
+                        && other.is_some_and(|media| {
+                            media.starts_with("text/") && media != "text/event-stream"
+                        }) {
+                        read_error_text(response).await
+                    } else {
+                        None
+                    };
+                    Err(http_failure(status, text))
+                }
             }
         }
         .await;
@@ -253,6 +320,7 @@ impl ModernHttpTransport {
         mut incoming: Value,
         expected: Option<&Value>,
         tool_list_first_page: Option<bool>,
+        private: bool,
         on_message: &(dyn Fn(Value) + Send + Sync),
     ) -> Result<Option<Value>, McpError> {
         let is_reply = incoming.get("method").is_none();
@@ -275,7 +343,7 @@ impl ModernHttpTransport {
                 .filter_tools(tools, first_page, &|message| warn(message));
             incoming["result"]["tools"] = Value::Array(filtered);
         }
-        let Some(safe) = sanitize_modern_message(&incoming)? else {
+        let Some(safe) = sanitize_modern_message(&incoming, private)? else {
             return Ok(None);
         };
         if is_reply && safe.get("id").is_some() {
@@ -290,6 +358,7 @@ impl ModernHttpTransport {
         mut response: reqwest::Response,
         request_id: Option<&Value>,
         tool_list_first_page: Option<bool>,
+        private: bool,
         on_message: &(dyn Fn(Value) + Send + Sync),
     ) -> Result<Option<Value>, McpError> {
         let mut buffer = String::new();
@@ -344,9 +413,13 @@ impl ModernHttpTransport {
                         let incoming = serde_json::from_str::<Value>(&data.join("\n"))
                             .map_err(|_| transport_failed())
                             .and_then(jsonrpc_message)?;
-                        if let Some(reply) =
-                            self.deliver(incoming, request_id, tool_list_first_page, on_message)?
-                            && Some(&reply["id"]) == request_id
+                        if let Some(reply) = self.deliver(
+                            incoming,
+                            request_id,
+                            tool_list_first_page,
+                            private,
+                            on_message,
+                        )? && Some(&reply["id"]) == request_id
                         {
                             return Ok(Some(reply));
                         }

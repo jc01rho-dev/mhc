@@ -14,6 +14,8 @@ pub const CLIENT_CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabil
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ModernClientInfo {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     pub version: String,
 }
 

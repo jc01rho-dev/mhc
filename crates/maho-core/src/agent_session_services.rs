@@ -282,14 +282,17 @@ pub async fn create_agent_session_services(
         SettingsManager::create(&options.cwd, &agent_dir, &crate::config::home_dir(), true)
     });
     // A runtime built for these services refreshes everything it composed (offline); a runtime
-    // shared across a host's sessions was already refreshed by earlier opens (senpi#1844).
+    // shared across a host's sessions was already refreshed by earlier opens (senpi#1844). A
+    // models.json edited while the host had no open session (so no config-reload watcher saw it) is
+    // read here, and only then is every provider rebuilt (senpi#7645).
+    let offline = || maho_ai::models::ModelsRefreshOptions {
+        allow_network: Some(false),
+        ..Default::default()
+    };
     if owns_model_runtime {
-        model_runtime
-            .refresh(maho_ai::models::ModelsRefreshOptions {
-                allow_network: Some(false),
-                ..Default::default()
-            })
-            .await;
+        model_runtime.refresh(offline()).await;
+    } else {
+        model_runtime.refresh_if_config_changed(offline()).await;
     }
     model_runtime.set_settings_manager(&settings_manager);
     let model_registry = ModelRegistry::new(model_runtime);
@@ -433,6 +436,86 @@ mod tests {
         assert_eq!(
             credentials.get("fixture"),
             services.model_runtime().credentials.get("fixture")
+        );
+    }
+
+    fn write_late_provider(agent_dir: &std::path::Path, api_key: &str) {
+        std::fs::create_dir_all(agent_dir).expect("agent dir");
+        std::fs::write(
+            agent_dir.join("models.json"),
+            serde_json::json!({"providers":{"late-provider":{
+                "baseUrl":"https://late-provider.test/v1",
+                "api":"openai-completions",
+                "apiKey":api_key,
+                "models":[{
+                    "id":"late-model",
+                    "name":"Late model",
+                    "reasoning":false,
+                    "input":["text"],
+                    "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},
+                    "contextWindow":128000,
+                    "maxTokens":4096
+                }]
+            }}})
+            .to_string(),
+        )
+        .expect("models.json");
+    }
+
+    /// 7645-shared-runtime-models-json.test.ts (senpi#7645): the host builds one ModelRuntime at start and shares it;
+    /// a provider written to models.json while it had no open session must reach the next session.
+    #[tokio::test]
+    async fn a_session_on_a_shared_runtime_reads_the_current_models_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent_dir = dir.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        // The host's construction.
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(agent_dir.join("models.json")),
+            auth_path: Some(agent_dir.join("auth.json")),
+            agent_dir: Some(agent_dir.clone()),
+            ..Default::default()
+        })
+        .expect("host runtime");
+        write_late_provider(&agent_dir, "late-key");
+        let options = |runtime: ModelRuntime| CreateAgentSessionServicesOptions {
+            cwd: dir.path().to_string_lossy().into_owned(),
+            agent_dir: Some(agent_dir.to_string_lossy().into_owned()),
+            model_runtime: Some(runtime),
+            ..Default::default()
+        };
+        let services = create_agent_session_services(options(runtime.clone()))
+            .await
+            .expect("services");
+        let model = services
+            .model_registry
+            .find("late-provider", "late-model")
+            .expect("the late provider is listed");
+        assert_eq!(model.id, "late-model");
+
+        // A key changed in models.json after an earlier session opened is read by the next one.
+        write_late_provider(&agent_dir, "second-key");
+        let mut shared = runtime.clone();
+        assert!(
+            shared
+                .refresh_if_config_changed(maho_ai::models::ModelsRefreshOptions::default())
+                .await
+        );
+        assert!(
+            !shared
+                .refresh_if_config_changed(maho_ai::models::ModelsRefreshOptions::default())
+                .await
+        );
+
+        // An unchanged file rebuilds nothing.
+        let again = create_agent_session_services(options(runtime))
+            .await
+            .expect("services");
+        assert!(
+            again
+                .model_registry
+                .find("late-provider", "late-model")
+                .is_some()
         );
     }
 

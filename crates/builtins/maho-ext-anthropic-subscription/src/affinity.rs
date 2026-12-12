@@ -190,6 +190,11 @@ fn unblock_at(account: &AccountSlot, now: f64, model: Option<&str>) -> Option<f6
 }
 /// Account blocks that need the user (top-up, organization access, a new login), not a wait.
 const OUT_OF_POOL_REASONS: [&str; 3] = ["billing", "org_not_allowed", "auth_error"];
+
+/// Whether a block needs the user to act: its deadline is a re-probe time, never when the account is back.
+pub fn is_user_action_block(reason: &str) -> bool {
+    OUT_OF_POOL_REASONS.contains(&reason)
+}
 fn pool_rate_limited_until(accounts: &[AccountSlot], now: f64, model: Option<&str>) -> Option<f64> {
     let mut resets = Vec::new();
     for account in accounts {

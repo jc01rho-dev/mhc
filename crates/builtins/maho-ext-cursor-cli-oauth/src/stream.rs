@@ -41,27 +41,21 @@ pub fn cursor_cli_diagnostic(
         ProviderDiagnostic, ProviderDiagnosticCategory, ProviderDiagnosticEvidence,
         sanitize_provider_diagnostic,
     };
-    // senpi#8286: name every account and the typed next step beside the pool code.
-    let listed: Vec<maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount> = blocked
-        .accounts
-        .iter()
-        .map(
-            |account| maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount {
-                name: account.name.clone(),
-                reason: account.reason.clone(),
-                blocked_until: account.until.map(|until| until as i64),
-            },
-        )
-        .collect();
-    let account_pool = maho_ai::provider_diagnostic_account_pool::account_pool_next_step(
-        &listed,
+    // senpi#8286: name every account and the typed next step beside the pool code; a pool past the detail bound keeps
+    // its flat diagnostic.
+    let account_pool = maho_ai::provider_diagnostic_account_pool::account_pool_detail(
+        blocked
+            .accounts
+            .iter()
+            .map(
+                |account| maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount {
+                    name: account.name.clone(),
+                    reason: account.reason.clone(),
+                    blocked_until: account.until.map(|until| until as i64),
+                },
+            )
+            .collect(),
         blocked.soonest_unblock_at.map(|until| until as i64),
-    )
-    .map(
-        |next_step| maho_ai::provider_diagnostic_account_pool::AccountPoolDiagnostic {
-            accounts: listed,
-            next_step,
-        },
     );
     match blocked.soonest_unblock_at {
         None => sanitize_provider_diagnostic(&ProviderDiagnostic {
@@ -736,5 +730,25 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[test]
+    fn a_cursor_pool_larger_than_the_detail_bound_keeps_its_flat_diagnostic() {
+        // senpi#8286 review: past the 16-account detail bound only the detail is omitted.
+        let reset = 1_796_734_800_000.0;
+        let diagnostic = cursor_cli_diagnostic(&crate::affinity::AllCursorAccountsBlockedError {
+            soonest_unblock_at: Some(reset),
+            accounts: (0..17)
+                .map(|index| crate::affinity::CursorBlockedAccountState {
+                    name: format!("acct-{index}"),
+                    reason: "rate_limit".into(),
+                    until: Some(reset),
+                })
+                .collect(),
+        })
+        .expect("rate limit diagnostic");
+        assert_eq!(diagnostic.code.as_deref(), Some("account_pool_blocked"));
+        assert_eq!(diagnostic.resets_at, Some(1_796_734_800_000));
+        assert_eq!(diagnostic.account_pool, None);
     }
 }

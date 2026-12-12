@@ -82,6 +82,10 @@ pub const RPC_ERROR_RELEASE_UNSUPPORTED: &str = "release_unsupported";
 pub const RPC_ERROR_RELEASE_FAILED: &str = "release_failed";
 /// A draining host parks every session itself; `release_session` and `open_session` are refused meanwhile.
 pub const RPC_ERROR_HOST_DRAINING: &str = "host_draining";
+/// `release_session.expectSessionId` names another session than the one behind the route now (it was replaced):
+/// nothing was released. `errorData.expected` repeats the caller's id; after an interrupt, `taken_from` says the input
+/// in `dropped` came out of that session, which the handle no longer names (senpi#6484).
+pub const RPC_ERROR_SESSION_MISMATCH: &str = "session_mismatch";
 /// Wire contract v1.1 identity-fenced attachment refusals (senpi `rpc-error-types.ts`).
 pub const RPC_ERROR_SESSION_IDENTITY_MISMATCH: &str = "session_identity_mismatch";
 pub const RPC_ERROR_SESSION_BUSY_LIFECYCLE: &str = "session_busy_lifecycle";
@@ -232,7 +236,12 @@ pub enum RpcCommandBody {
         data: Option<Value>,
         error: Option<String>,
     },
-    Abort,
+    /// senpi `{ type: "abort"; keepQueued? }`: `keep_queued` keeps the input queued behind the ended run for the next
+    /// turn (capability `abort_keep_queued`, senpi#7861).
+    Abort {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_queued: Option<bool>,
+    },
     AbortCompaction,
     Reload,
     CheckReloadVeto,
@@ -380,6 +389,9 @@ pub enum RpcCommandBody {
         intent: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         background: Option<String>,
+        /// As on `abort`; refused with `intent: "stop"` (senpi#7861).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_queued: Option<bool>,
     },
     RequestSelfSettle,
     GetModelThinkingLevel {
@@ -600,6 +612,18 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         attended: Option<Value>,
+        /// The opener's telemetry answer (senpi#7446, capability `telemetry_consent`): `{ consent }`, kept raw so a
+        /// malformed value is refused with `invalid_telemetry_consent` rather than a parse error.
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        telemetry: Option<Value>,
+        /// Explicitly reopen the retired identity (senpi#7577, capability `session_retirement`): ordinary opens of a
+        /// retired session are refused `session_retired`; only this admits it, and the marker is consumed on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reopen_retired: Option<bool>,
         /// Where this session's replies render: `terminal`, `app` or `chat` (validated at the router).
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_surface: Option<Value>,
@@ -619,6 +643,15 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         env: Option<Value>,
+        /// This session's own instructions and tool policy `{ appendSystemPrompt?, tools?, excludeTools? }` (senpi
+        /// `persona`, host capability `session_persona`). Kept raw so a malformed value is refused with
+        /// `invalid_launch_profile` rather than a parse error.
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        persona: Option<Value>,
     },
     ParkSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -714,6 +747,13 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         env: Option<Value>,
+        /// A parked session was built without any persona, so a claim naming one never takes it (senpi#7570).
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        persona: Option<Value>,
     },
     /// Hands a session over to a runtime outside this host (senpi `release_session`). The session id travels in
     /// the routing envelope. `reason` and `moveId` stay raw so a malformed value is refused with
@@ -729,6 +769,14 @@ pub enum RpcCommandBody {
         interrupt: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         force: Option<bool>,
+        /// The DURABLE id of the session the caller means (`get_state`'s `sessionId`), never the handle. Raw so a
+        /// malformed value is refused `invalid_session_id`; only an absent field means no expectation (senpi#6484).
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expect_session_id: Option<Value>,
     },
     /// Frees a session this host keeps loaded, keeping its transcript for a later reopen (senpi `unload_session`,
     /// senpi#3225). The session id travels in the routing envelope; the flags are validated before parsing.
@@ -764,6 +812,10 @@ pub enum RpcCommandBody {
     AttachSession {
         #[serde(default)]
         durable_session_id: Value,
+        /// The attacher's telemetry answer (senpi#7446): kept raw so a malformed value is refused
+        /// `invalid_telemetry_consent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<Value>,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         expected_host_instance: Value,
         #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -773,6 +825,13 @@ pub enum RpcCommandBody {
     },
     /// Gives up one attachment of the requesting connection (senpi `release_attachment`).
     ReleaseAttachment,
+    /// This connection's own live telemetry answer for the session it is attached to (senpi#7446): the one
+    /// command that changes an answer after the open/attach, refused `session_not_attached` from any other
+    /// connection and `invalid_telemetry_consent` for a malformed one.
+    SetTelemetryConsent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consent: Option<Value>,
+    },
     /// Ends the live session holding a path once nobody else is attached (senpi `reclaim_session`).
     ReclaimSession {
         #[serde(default)]
@@ -788,7 +847,12 @@ pub enum RpcCommandBody {
     RecordUserActivity {
         kind: UserActivityKind,
     },
-    CloseSession,
+    CloseSession {
+        /// Also retire the session when this close is its final one (senpi#7577): a plain close still reopens from
+        /// its file. Requires `session_retirement`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retire: Option<bool>,
+    },
     ListSessions {
         #[serde(rename = "include_workers", skip_serializing_if = "Option::is_none")]
         include_workers: Option<bool>,
@@ -1131,6 +1195,12 @@ pub struct RpcHostSuccessor {
 )]
 pub enum RpcSessionLifecycleEvent {
     SessionReplaced {
+        /// The previous durable identity; hosts before `session_replaced_origin` omit this pair (senpi#6505).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_session_id: Option<String>,
+        /// The previous backing file, if the session had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_session_file: Option<String>,
         durable_session_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_file: Option<String>,
@@ -1314,7 +1384,7 @@ mod tests {
         let command: RpcCommand =
             serde_json::from_value(json!({"type":"close_session","sessionId":"route"})).unwrap();
         assert_eq!(command.session_id.as_deref(), Some("route"));
-        assert!(matches!(command.body, RpcCommandBody::CloseSession));
+        assert!(matches!(command.body, RpcCommandBody::CloseSession { .. }));
     }
     #[test]
     fn list_workers_remains_snake_case() {
@@ -1393,6 +1463,33 @@ mod tests {
         );
     }
     #[test]
+    fn release_session_keeps_a_malformed_expect_session_id_for_the_refusal_and_omits_an_absent_one()
+    {
+        let base = json!({"type":"release_session","sessionId":"h1","reason":"takeover"});
+        let absent: RpcCommand = serde_json::from_value(base.clone()).unwrap();
+        assert!(matches!(
+            &absent.body,
+            RpcCommandBody::ReleaseSession {
+                expect_session_id: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(absent).unwrap(), base);
+        for expected in [json!("s-1"), json!(""), json!(42), Value::Null] {
+            let mut value = base.clone();
+            value["expectSessionId"] = expected.clone();
+            let command: RpcCommand = serde_json::from_value(value.clone()).unwrap();
+            assert!(matches!(
+                &command.body,
+                RpcCommandBody::ReleaseSession {
+                    expect_session_id: Some(kept),
+                    ..
+                } if *kept == expected
+            ));
+            assert_eq!(serde_json::to_value(command).unwrap(), value);
+        }
+    }
+    #[test]
     fn open_session_carries_unattended_flag() {
         let value = json!({"type":"open_session","attended":false});
         let command: RpcCommand = serde_json::from_value(value.clone()).unwrap();
@@ -1400,6 +1497,20 @@ mod tests {
             command.body,
             RpcCommandBody::OpenSession {
                 attended: Some(Value::Bool(false)),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(command).unwrap(), value);
+    }
+    // senpi#7570: `persona` stays raw on the wire so the router refuses a malformed one with invalid_launch_profile.
+    #[test]
+    fn open_session_carries_the_persona_raw() {
+        let value = json!({"type":"open_session","persona":{"tools":"read"}});
+        let command: RpcCommand = serde_json::from_value(value.clone()).unwrap();
+        assert!(matches!(
+            &command.body,
+            RpcCommandBody::OpenSession {
+                persona: Some(Value::Object(_)),
                 ..
             }
         ));

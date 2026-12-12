@@ -5,8 +5,13 @@ use std::sync::Arc;
 
 use crate::dag::graph::{DagDefinition, DagNodeInput};
 use crate::dag::journal::DagJournal;
-use crate::dag::manager::{DagAmendParams, DagManagerOptions, DagRunRecordV1, create_dag_manager};
-use crate::dag::node_control_context::{control_journal, owned_record, read_record};
+use crate::dag::manager::{
+    DagAmendParams, DagManagerOptions, DagRunRecordV1, create_dag_manager,
+    live_foreign_lease_holder,
+};
+use crate::dag::node_control_context::{
+    control_journal, outstanding_stop_refusal, owned_record, read_record,
+};
 use crate::dag::scheduler::{
     DagNodeControlError, DagNodeControlErrorCode, DagSchedulerOptions, create_dag_scheduler,
 };
@@ -123,6 +128,41 @@ pub fn retry_dag_nodes(
             &run_id,
             vec![],
         ));
+    }
+    if record.status.is_terminal() {
+        if let Some(message) = outstanding_stop_refusal(&options, &record, None) {
+            return Err(control_error(
+                DagNodeControlErrorCode::RunStillActive,
+                message,
+                &run_id,
+                vec![],
+            ));
+        }
+        // Another live process took the run over to run a revived node.
+        if let Some(pid) = live_foreign_lease_holder(&record) {
+            return Err(control_error(
+                DagNodeControlErrorCode::RunStillActive,
+                format!("dag run \"{run_id}\" is held by live process {pid}"),
+                &run_id,
+                vec![],
+            ));
+        }
+        // A failed or cancelled run stays settled while a node revived by a message runs again.
+        if let Some(running) = record
+            .nodes
+            .iter()
+            .find(|node| node.state == DagNodeState::Running)
+        {
+            return Err(control_error(
+                DagNodeControlErrorCode::RunStillActive,
+                format!(
+                    "dag run \"{run_id}\" still runs {}; wait for it to finish before retrying a node",
+                    running.id
+                ),
+                &run_id,
+                vec![running.id.clone()],
+            ));
+        }
     }
     if retry_options
         .as_ref()

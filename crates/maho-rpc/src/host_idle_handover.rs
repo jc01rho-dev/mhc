@@ -13,6 +13,7 @@
 //! with other terms is refused (`operation_conflict`). Another id for the same target joins the pending
 //! operation; another target is refused (`handover_in_progress`) until the pending operation ends.
 use crate::host_launch_spec::HostLifecyclePolicyInput;
+use crate::method_effects::{MethodEffect, method_effect};
 use futures::future::BoxFuture;
 use std::{
     collections::BTreeMap,
@@ -113,21 +114,6 @@ pub type HandoverLog = Box<dyn Fn(&str) + Send + Sync>;
 /// Whether the runtime this host runs is still on disk, read anew for each request (senpi#7086).
 pub type InstallPresence = Box<dyn Fn() -> Option<bool> + Send + Sync>;
 
-/// Commands that would start, extend or queue model work. Everything else stays admitted.
-pub const NEW_WORK_COMMANDS: [&str; 12] = [
-    "prompt",
-    "steer",
-    "follow_up",
-    "send_custom_message",
-    "continue_from_leaf",
-    "resume_session",
-    "append_user_message",
-    "bash",
-    "compact",
-    "wake",
-    "edit_assistant_message",
-    "edit_user_message",
-];
 const DEFAULT_POLL_MS: u64 = 200;
 /// senpi#7427: a pending handover that has not found an idle point by then is abandoned and admits work again.
 pub const IDLE_HANDOVER_WAIT_LIMIT_MS: u64 = 10 * 60_000;
@@ -185,7 +171,8 @@ impl HostIdleHandover {
             .as_ref()
             .map(|operation| operation.view.state);
         state.is_none_or(|state| {
-            state == HandoverState::Blocked || !NEW_WORK_COMMANDS.contains(&command_type)
+            state == HandoverState::Blocked
+                || method_effect(command_type) != Some(MethodEffect::NewWork)
         })
     }
     pub async fn begin(&self, request: IdleHandoverRequest) -> HandoverAnswer {
@@ -447,7 +434,7 @@ mod tests {
     }
     #[test]
     fn resume_session_is_new_work_and_everything_else_stays_admitted() {
-        assert!(NEW_WORK_COMMANDS.contains(&"resume_session"));
+        assert_eq!(method_effect("resume_session"), Some(MethodEffect::NewWork));
         let held = handover(Arc::new(AtomicBool::new(false)), Ok(successor()));
         assert!(held.admits("resume_session"));
     }

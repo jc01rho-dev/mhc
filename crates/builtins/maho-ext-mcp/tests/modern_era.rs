@@ -7,6 +7,7 @@ fn options() -> ProbeOptions {
     ProbeOptions {
         client_info: maho_ext_mcp::modern::wire::ModernClientInfo {
             name: "senpi".into(),
+            title: None,
             version: "test".into(),
         },
         client_capabilities: json!({"elicitation":{}}),
@@ -508,4 +509,72 @@ async fn asks_for_a_fresh_process_after_a_transport_failure_or_exit() {
     )
     .await;
     assert!(is_legacy(&outcome, true, false));
+}
+
+// era.test.ts "discovery without server identity" (MCP conformance D-24): serverInfo in a discover result is a
+// SHOULD; a modern server that omits it is still modern.
+fn anonymous_discovery() -> Value {
+    let mut reply = discovery();
+    reply["result"].as_object_mut().unwrap().remove("_meta");
+    reply
+}
+
+#[tokio::test]
+async fn http_selects_the_modern_era_without_server_identity() {
+    let reply200 = anonymous_discovery();
+    let (_, fetch) = scripted(vec![Ok(reply(&reply200, 200))]);
+    let outcome = probe_http_era(&url(), fetch, &options()).await.unwrap();
+    let EraOutcome::Modern {
+        retry: false,
+        discovery: Some(found),
+        ..
+    } = outcome
+    else {
+        panic!("expected modern-OK, got {outcome:?}");
+    };
+    assert_eq!(Value::Object(found), reply200["result"]);
+}
+
+#[tokio::test]
+async fn stdio_selects_the_modern_era_without_server_identity() {
+    let reply200 = anonymous_discovery();
+    let outcome = probe_stdio_era(answer_with(reply200.clone()), &options()).await;
+    let EraOutcome::Modern {
+        retry: false,
+        discovery: Some(found),
+        ..
+    } = outcome
+    else {
+        panic!("expected modern-OK, got {outcome:?}");
+    };
+    assert_eq!(Value::Object(found), reply200["result"]);
+}
+
+#[tokio::test]
+async fn still_rejects_a_server_info_that_is_present_but_malformed() {
+    let mut malformed = anonymous_discovery();
+    malformed["result"]["_meta"] = json!({"io.modelcontextprotocol/serverInfo": {"name": 1}});
+    let (_, fetch) = scripted(vec![Ok(reply(&malformed, 200))]);
+    let http = probe_http_era(&url(), fetch, &options()).await.unwrap();
+    assert!(
+        matches!(&http, EraOutcome::Indeterminate { reason, .. } if reason == "invalid-discovery")
+    );
+    let stdio = probe_stdio_era(answer_with(malformed), &options()).await;
+    assert!(!matches!(
+        stdio,
+        EraOutcome::Modern {
+            discovery: Some(_),
+            ..
+        }
+    ));
+}
+
+// modern-discover-no-serverinfo.test.ts: a server that reports no identity keeps none.
+#[test]
+fn the_local_initialize_answer_reports_no_identity_for_an_anonymous_server() {
+    let discovery = anonymous_discovery()["result"].as_object().unwrap().clone();
+    let result =
+        maho_ext_mcp::modern::sdk_bridge::modern_initialize_result(&discovery, "2026-07-28")
+            .unwrap();
+    assert_eq!(result["serverInfo"], json!({"name": "", "version": ""}));
 }

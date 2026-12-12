@@ -757,6 +757,11 @@ pub struct SettingsManager {
     trust_from_full_access: bool,
     /// senpi `trustEpoch`: counts project-trust changes; a reload compares it before installing what it loaded (#3420).
     trust_epoch: u64,
+    /// senpi `trustFolder`: the folder this manager decides trust for, bound by the session that owns the manager. A
+    /// throwaway reader has none and answers from its decision.
+    trust_folder: Option<crate::project_trust_folder::ProjectTrustFolder>,
+    /// senpi `projectTrustLocked`: the launch named the project trust, so a "Do not trust" saved later never withdraws it.
+    project_trust_locked: bool,
     global_settings_load_error: Option<String>,
     project_settings_load_error: Option<String>,
     /// Load diagnostics only (parse errors and misplaced-key warnings per scope); a reload rebuilds them and
@@ -838,6 +843,8 @@ impl SettingsManager {
             project_trusted,
             trust_from_full_access: false,
             trust_epoch: 0,
+            trust_folder: None,
+            project_trust_locked: false,
             global_settings_load_error: global_load.1,
             project_settings_load_error: project_load.1,
             errors,
@@ -971,6 +978,8 @@ impl SettingsManager {
         &self.project_settings
     }
 
+    /// The trust decision as cached; it never reads the trust store. An action the trust gates runs
+    /// [`Self::refresh_project_trust`] instead.
     pub fn is_project_trusted(&self) -> bool {
         self.project_trusted
     }
@@ -995,6 +1004,34 @@ impl SettingsManager {
     /// senpi `getTrustEpoch`.
     pub fn trust_epoch(&self) -> u64 {
         self.trust_epoch
+    }
+
+    /// senpi `projectTrustLocked`: the launch named the project trust, so a "Do not trust" saved later never withdraws it.
+    pub fn set_project_trust_locked(&mut self, locked: bool) {
+        self.project_trust_locked = locked;
+    }
+
+    /// senpi `trustFolder`: binds the folder [`Self::refresh_project_trust`] reads the trust store for.
+    pub fn set_project_trust_folder(
+        &mut self,
+        folder: crate::project_trust_folder::ProjectTrustFolder,
+    ) {
+        self.trust_folder = Some(folder);
+    }
+
+    /// senpi `refreshProjectTrust`: the trust decision read fresh, run by an action the trust gates before it acts.
+    /// The trust store is read again, and a "Do not trust" for the folder saved since the last look, by this process
+    /// or another one, withdraws the trust unless the launch named it. A failed read is an error, so the action
+    /// refuses. A manager with no folder answers from its decision.
+    pub fn refresh_project_trust(&mut self) -> Result<bool, String> {
+        let withdrawn = match self.trust_folder.as_mut() {
+            Some(folder) => folder.refresh_store()?,
+            None => false,
+        };
+        if withdrawn && !self.project_trust_locked {
+            self.set_project_trusted(false);
+        }
+        Ok(self.is_project_trusted())
     }
 
     /// senpi `getTodoFirstTurnPlan`: the user's `todo.firstTurnPlan`, else `fallback`.
@@ -3592,6 +3629,79 @@ mod tests {
         manager.set_project_trusted(true);
         assert!(manager.is_trust_from_full_access());
         assert_eq!(manager.trust_epoch(), 2);
+    }
+
+    fn project_and_agent_dirs() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (project, agent) = (tmp.path().join("proj"), tmp.path().join("agent"));
+        std::fs::create_dir_all(&project).expect("mkdir project");
+        std::fs::create_dir_all(&agent).expect("mkdir agent");
+        (tmp, project, agent)
+    }
+
+    fn trusted_session_settings(
+        project: &std::path::Path,
+        agent: &std::path::Path,
+    ) -> SettingsManager {
+        let mut manager = SettingsManager::in_memory(Settings::new(), true);
+        manager.set_project_trust_folder(crate::project_trust_folder::ProjectTrustFolder::open(
+            &project.to_string_lossy(),
+            &agent.to_string_lossy(),
+        ));
+        manager
+    }
+
+    fn save_project_trust(
+        project: &std::path::Path,
+        agent: &std::path::Path,
+        decision: Option<bool>,
+    ) {
+        crate::trust_manager::ProjectTrustStore::new(&agent.to_string_lossy())
+            .set(&project.to_string_lossy(), decision)
+            .expect("save the trust decision");
+    }
+
+    #[test]
+    fn a_do_not_trust_saved_after_the_folder_opened_withdraws_the_trust_at_the_next_refresh() {
+        let (_tmp, project, agent) = project_and_agent_dirs();
+        let mut manager = trusted_session_settings(&project, &agent);
+        assert_eq!(manager.refresh_project_trust(), Ok(true));
+        save_project_trust(&project, &agent, Some(false));
+        assert!(
+            manager.is_project_trusted(),
+            "the cached decision never reads the store"
+        );
+        assert_eq!(manager.refresh_project_trust(), Ok(false));
+        assert!(!manager.is_project_trusted());
+    }
+
+    #[test]
+    fn a_do_not_trust_already_saved_when_the_folder_opened_keeps_a_trust_given_over_it() {
+        let (_tmp, project, agent) = project_and_agent_dirs();
+        save_project_trust(&project, &agent, Some(false));
+        let mut manager = trusted_session_settings(&project, &agent);
+        assert_eq!(manager.refresh_project_trust(), Ok(true));
+    }
+
+    #[test]
+    fn a_trust_the_launch_named_is_not_withdrawn_by_a_later_do_not_trust() {
+        let (_tmp, project, agent) = project_and_agent_dirs();
+        let mut manager = trusted_session_settings(&project, &agent);
+        manager.set_project_trust_locked(true);
+        save_project_trust(&project, &agent, Some(false));
+        assert_eq!(manager.refresh_project_trust(), Ok(true));
+    }
+
+    #[test]
+    fn a_failed_read_refuses_and_the_next_look_still_sees_a_do_not_trust_saved_across_it() {
+        let (_tmp, project, agent) = project_and_agent_dirs();
+        let mut manager = trusted_session_settings(&project, &agent);
+        let trust_path = agent.join("trust.json");
+        std::fs::write(&trust_path, "{torn").expect("tear the trust store");
+        assert!(manager.refresh_project_trust().is_err());
+        std::fs::remove_file(&trust_path).expect("drop the torn store");
+        save_project_trust(&project, &agent, Some(false));
+        assert_eq!(manager.refresh_project_trust(), Ok(false));
     }
 
     #[test]

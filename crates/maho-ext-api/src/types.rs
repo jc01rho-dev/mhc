@@ -1765,6 +1765,11 @@ pub trait ExtensionContextActions: Send + Sync {
     fn get_browser_engine(&self) -> Option<&'static str> {
         None
     }
+    /// senpi `getTelemetryPermitted` (senpi#7446): whether telemetry attributed to this session may be collected
+    /// or delivered now - the host permits it AND every caller granted it. `false` when no session backs it.
+    fn get_telemetry_permitted(&self) -> bool {
+        false
+    }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         None
     }
@@ -1828,6 +1833,13 @@ pub trait ExtensionContextActions: Send + Sync {
         None
     }
     fn is_project_trusted(&self) -> bool;
+    /// senpi `refreshProjectTrust`: the trust decision read fresh, so a trust withdrawn mid-turn (a "Do not trust"
+    /// saved by this or another process) is seen at once. An action the project trust gates awaits it before acting,
+    /// and a failed read rejects so the action refuses. A host with no trust store answers from its cached decision.
+    fn refresh_project_trust(&self) -> ExtensionFuture<'_, bool> {
+        let trusted = self.is_project_trusted();
+        Box::pin(async move { Ok(trusted) })
+    }
     fn get_signal(&self) -> Option<AbortSignal>;
     fn get_steering_signal(&self) -> Option<AbortSignal> {
         None
@@ -1934,9 +1946,69 @@ pub struct ExtensionUiDialogOptions {
     pub tool_call_id: Option<String>,
     /// Set with `tool_call_id` when another tool (a codemode script) issued that call.
     pub parent_tool_call_id: Option<String>,
+    /// A permission prompt's request as fields, sent to RPC clients as is so they never parse the title (senpi#2710).
+    /// Boxed: these options ride inside UI request enums, and the request inline would make every variant that large.
+    pub permission_request: Option<Box<PermissionPromptRequest>>,
     /// The key a host hands `maho_core::mcp_form_types::mark_mcp_form_presented` once this dialog is
     /// actually on screen (senpi keys the callback by the dialog options object). Not an RPC field.
     pub presented: Option<DialogPresentedKey>,
+}
+/// What a permission prompt asks, as fields (senpi `PermissionPromptRequest`, senpi#2710). The prompt's title says the
+/// same in prose.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionPromptRequest {
+    /// The permission asked for: `read`, `edit`, `bash`, `eval`, `external_directory`, or a tool's own name.
+    pub permission: String,
+    /// The patterns this call needs; "Allow once" approves exactly these.
+    pub patterns: Vec<String>,
+    /// The patterns "Allow always" approves.
+    pub always: Vec<String>,
+    /// A wider "always" option the prompt offers: its option label and the patterns it approves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wider_always: Option<PermissionPromptWiderAlways>,
+    /// What the call acts on; `values` is empty when the call did not say.
+    pub target: PermissionPromptTarget,
+    /// `bash`: the description the call gave its command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `external_directory`: the paths as the call spelled them, before resolving.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_paths: Option<Vec<String>>,
+    /// The command or code the call runs (`bash`, `eval`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PermissionPromptPreview>,
+    /// The session's other requests pending when this prompt was raised; a "Deny" refuses them too.
+    pub pending_reject_count: usize,
+}
+/// The wider "always" option of a [`PermissionPromptRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PermissionPromptWiderAlways {
+    pub label: String,
+    pub patterns: Vec<String>,
+}
+/// What a [`PermissionPromptRequest`] acts on.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PermissionPromptTarget {
+    pub kind: PermissionPromptTargetKind,
+    pub values: Vec<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionPromptTargetKind {
+    File,
+    Path,
+    Pattern,
+    Command,
+    Query,
+    Directory,
+    Tool,
+}
+/// The code or command a permission prompt's call runs; `language` is empty when the call did not say.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PermissionPromptPreview {
+    pub language: String,
+    pub text: String,
 }
 /// Guarded input options alias matching senpi's `ExtensionUIInputOptions`.
 pub type ExtensionUiInputOptions = ExtensionUiDialogOptions;
@@ -2904,6 +2976,14 @@ impl ExtensionContext {
                 ExtensionContextActions::is_project_trusted,
             )
     }
+    /// senpi `ctx.refreshProjectTrust`, see [`ExtensionContextActions::refresh_project_trust`]. Optional like upstream's:
+    /// `None` for a context built outside a session runner (no bound actions), which has no fresh read to offer.
+    pub fn refresh_project_trust(&self) -> Option<ExtensionFuture<'_, bool>> {
+        self.assert_active_or_panic();
+        self.session_manager
+            .extension_context_actions()
+            .map(ExtensionContextActions::refresh_project_trust)
+    }
     pub fn is_compacting(&self) -> bool {
         self.assert_active_or_panic();
         self.session_manager
@@ -2957,6 +3037,14 @@ impl ToolContext for ExtensionContext {
         self.session_manager
             .extension_context_actions()
             .and_then(ExtensionContextActions::get_browser_engine)
+    }
+    /// senpi#7446 `ctx.telemetryPermitted`: read it when an event is collected and again before a buffered
+    /// event is delivered, because a revocation changes it while the session runs.
+    fn telemetry_permitted(&self) -> bool {
+        self.assert_active_or_panic();
+        self.session_manager
+            .extension_context_actions()
+            .is_some_and(ExtensionContextActions::get_telemetry_permitted)
     }
     fn session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session_manager

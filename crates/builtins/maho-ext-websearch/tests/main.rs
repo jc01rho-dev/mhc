@@ -13,6 +13,8 @@ mod native_execute;
 mod native_registry;
 #[path = "native_render.rs"]
 mod native_render;
+#[path = "project_trust.rs"]
+mod project_trust;
 #[path = "provider_source_config.rs"]
 mod provider_source_config;
 #[path = "public_and_paged_search.rs"]

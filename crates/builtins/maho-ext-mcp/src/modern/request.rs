@@ -4,11 +4,13 @@
 //! keeps the plain request until negotiation positively selects modern (or private forms are enforced).
 use super::{
     consent_queue::queued_form,
+    diagnostics::{MODERN_PRIVACY_KEY, read_modern_server_error},
     elicitation::{MrtrInputResponse, collect_mrtr_form},
-    errors::{McpMrtrError, McpMrtrErrorCode, as_mcp_mrtr_error},
+    errors::{McpMrtrError, McpMrtrErrorCode, McpMrtrErrorDetails, as_mcp_mrtr_error},
     form_schema::validate_mrtr_form,
     inputs::parse_inputs,
     tasks::{MCP_TASK_EXTENSION, McpTaskOptions, follow_mcp_task, mcp_task_timeout_ms},
+    wire::HEADER_MISMATCH,
 };
 use crate::{
     connection::ServerConnectionState,
@@ -407,6 +409,58 @@ fn remote_code(error: &McpError) -> Option<i64> {
         .and_then(|cause| cause.get("code"))
         .and_then(Value::as_i64)
 }
+/// The most `tools/list` pages one header-mismatch re-list reads.
+const MAX_RELIST_PAGES: usize = 100;
+/// Upstream `relistForHeaderMismatch`: lists every page of tools through the same transport, which rebuilds its
+/// Mcp-Param header map. A tool that is no longer offered (or whose annotations became invalid and were filtered
+/// out) is announced to the catalog as a list change, and the call fails instead of being resent. A server that keeps
+/// offering another page cannot hold the call past `timeout` (the whole walk's budget) or past
+/// `MAX_RELIST_PAGES` pages.
+async fn relist_for_header_mismatch(
+    client: &Arc<McpClient>,
+    name: Option<&Value>,
+    signal: &AbortSignal,
+    timeout: Duration,
+) -> Result<(), Fail> {
+    let started = tokio::time::Instant::now();
+    let mut cursor: Option<Value> = None;
+    let mut offered = false;
+    let mut pages = 0;
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(code(McpMrtrErrorCode::Timeout));
+        }
+        if pages >= MAX_RELIST_PAGES {
+            return Err(code(McpMrtrErrorCode::InputLimit));
+        }
+        pages += 1;
+        let params = cursor
+            .take()
+            .map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
+        let page = client
+            .request_guarded("tools/list", params, remaining, Some(signal), None)
+            .await?;
+        offered |= page
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().any(|tool| tool.get("name") == name));
+        cursor = page
+            .get("nextCursor")
+            .filter(|cursor| cursor.as_str().is_some_and(|cursor| !cursor.is_empty()))
+            .cloned();
+        if cursor.is_none() {
+            break;
+        }
+    }
+    if offered {
+        return Ok(());
+    }
+    let _ = client
+        .notifications
+        .send(json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+    Err(code(McpMrtrErrorCode::ToolUnavailable))
+}
 fn is_parameter_header_error(error: &McpError) -> bool {
     error
         .cause
@@ -568,8 +622,15 @@ pub async fn mcp_request_with_clock(
         .and_then(|meta| meta.as_object().cloned())
         .unwrap_or_default();
     let mut continuation = Map::new();
+    // Private from the first request that carries an input answer, for the rest of the operation: server text
+    // that could echo that answer is never surfaced.
+    let mut private = false;
+    let streamable_http = client
+        .modern_route()
+        .is_some_and(|route| route.http.is_some());
     let result: Result<Value, Fail> = async {
         let mut round = 0u32;
+        let mut relisted = false;
         loop {
             operation.resolve_authority().await?;
             let remaining = *state.deadline.lock().unwrap_or_else(std::sync::PoisonError::into_inner) - clock.now();
@@ -585,13 +646,35 @@ pub async fn mcp_request_with_clock(
                 (token, client.notifications.subscribe())
             });
             outgoing.insert("_meta".into(), Value::Object(meta));
+            if private {
+                outgoing.insert(MODERN_PRIVACY_KEY.into(), Value::Bool(true));
+            }
             operation.check()?;
-            let attempt_timeout = Duration::from_secs_f64((timeout_ms.min(remaining).max(0.0)) / 1000.0);
+            // With `reset_timeout_on_progress` the attempt runs to the operation deadline and its progress watch
+            // enforces the per-attempt timeout, restarting it on each report.
+            let idle = (options.reset_timeout_on_progress && operation.on_progress.is_some())
+                .then(|| Duration::from_secs_f64(timeout_ms.max(0.0) / 1000.0));
+            let attempt_ms = if idle.is_some() { remaining } else { timeout_ms.min(remaining) };
+            let attempt_timeout = Duration::from_secs_f64(attempt_ms.max(0.0) / 1000.0);
             let request = client.request_guarded(method, Value::Object(outgoing), attempt_timeout, Some(&attempt.signal), Some(operation.guard(true)));
             let response = match (progress_token, operation.on_progress.as_deref()) {
-                (Some((token, updates)), Some(on_progress)) => forward_progress(request, updates, &token, &operation, on_progress).await,
+                (Some((token, updates)), Some(on_progress)) => forward_progress(request, updates, &token, &operation, on_progress, idle).await,
                 _ => request.await,
-            }?;
+            };
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    // HeaderMismatch before any input round: re-list once so the header map is current, then resend once.
+                    let replayable = round == 0 && !relisted && method == "tools/call" && streamable_http;
+                    if !replayable || read_modern_server_error(&error).is_none_or(|(code, _)| code != Some(HEADER_MISMATCH)) {
+                        return Err(error.into());
+                    }
+                    relisted = true;
+                    drop(attempt);
+                    relist_for_header_mismatch(client, params.get("name"), &state.signal, Duration::from_secs_f64(timeout_ms.min(remaining).max(0.0) / 1000.0)).await?;
+                    continue;
+                }
+            };
             drop(attempt);
             let Value::Object(mut result) = response else {
                 return Err(code(McpMrtrErrorCode::InvalidResult));
@@ -713,6 +796,7 @@ pub async fn mcp_request_with_clock(
             let responses = operation.collect_inputs(&result, &state.signal, round).await?;
             if result.contains_key("inputRequests") {
                 continuation.insert("inputResponses".into(), Value::Object(responses));
+                private = true;
             }
             round += 1;
         }
@@ -735,6 +819,22 @@ pub async fn mcp_request_with_clock(
                 {
                     Err(error)
                 }
+                // A server JSON-RPC error keeps its code and, for an open operation, its bounded text: after a private
+                // answer the sanitizer has already dropped the text, so the class and code stay and the message is none.
+                Fail::Other(error) if read_modern_server_error(&error).is_some() => {
+                    let (remote_code, remote_message) =
+                        read_modern_server_error(&error).unwrap_or_default();
+                    Err(McpMrtrError::with_details(
+                        McpMrtrErrorCode::ServerError,
+                        remote_code,
+                        None,
+                        McpMrtrErrorDetails {
+                            remote_message,
+                            http_status: None,
+                        },
+                    )
+                    .into())
+                }
                 Fail::Other(error) => Err(McpMrtrError::with(
                     McpMrtrErrorCode::TransportFailed,
                     remote_code(&error),
@@ -749,19 +849,26 @@ pub async fn mcp_request_with_clock(
 static NEXT_PROGRESS_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Upstream attempt `onprogress`: progress for this attempt reaches the caller only while the operation is
-/// still live, finite, and stripped to `{progress, total?}`; it never extends the operation deadline.
+/// still live, finite, and stripped to `{progress, total?}`; it never extends the operation deadline. With `idle`
+/// (upstream `resetTimeoutOnProgress`) the attempt times out after `idle` without a report.
 async fn forward_progress(
     request: impl std::future::Future<Output = Result<Value, McpError>>,
     mut updates: tokio::sync::broadcast::Receiver<Value>,
     token: &Value,
     operation: &Operation,
     on_progress: &(dyn Fn(Value) + Send + Sync),
+    idle: Option<Duration>,
 ) -> Result<Value, McpError> {
     tokio::pin!(request);
     let mut open = true;
+    let silence = tokio::time::sleep(idle.unwrap_or(Duration::from_secs(86_400)));
+    tokio::pin!(silence);
     loop {
         tokio::select! {
             biased;
+            () = &mut silence, if idle.is_some() => {
+                return Err(McpMrtrError::new(McpMrtrErrorCode::Timeout).into());
+            }
             update = updates.recv(), if open => match update {
                 Ok(message) => {
                     let Some(params) = message.get("params").filter(|_| {
@@ -777,6 +884,9 @@ async fn forward_progress(
                         || params.get("total").is_some_and(|total| !finite(total))
                     {
                         continue;
+                    }
+                    if let Some(idle) = idle {
+                        silence.as_mut().reset(tokio::time::Instant::now() + idle);
                     }
                     let mut progress = Map::new();
                     progress.insert("progress".into(), params["progress"].clone());

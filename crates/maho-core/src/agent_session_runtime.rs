@@ -260,8 +260,25 @@ pub struct AgentSessionLaunchProfile {
     pub creation_model: Option<(String, String)>,
     pub initial_thinking_level: Option<String>,
     pub auto_title: Option<bool>,
+    /// The wire opener's telemetry answer (senpi#7446); the runtime applies the callers' permit to its session.
+    pub telemetry_consent: Option<crate::telemetry_consent::TelemetryConsent>,
+    /// The verdict the callers last confirmed for this session; a replacement runs it (senpi#7446).
+    pub telemetry_callers: Option<crate::telemetry_consent::TelemetryCallersVerdict>,
     pub prompt_size_inventory:
         Option<std::sync::Arc<dyn crate::prompt_size_inventory::PromptSizeInventory>>,
+}
+
+impl AgentSessionLaunchProfile {
+    /// The telemetry verdict a session of this profile starts with (senpi#7446): the verdict its callers last
+    /// confirmed, else its opener's answer alone. `None` for a host-owned launch, whose own settings decide.
+    pub fn opening_telemetry_verdict(
+        &self,
+    ) -> Option<crate::telemetry_consent::TelemetryCallersVerdict> {
+        self.telemetry_callers.or_else(|| {
+            self.telemetry_consent
+                .map(|consent| crate::telemetry_consent::opening_callers_verdict(Some(consent)))
+        })
+    }
 }
 
 impl PartialEq for AgentSessionLaunchProfile {
@@ -271,6 +288,8 @@ impl PartialEq for AgentSessionLaunchProfile {
             && self.creation_model == other.creation_model
             && self.initial_thinking_level == other.initial_thinking_level
             && self.auto_title == other.auto_title
+            && self.telemetry_consent == other.telemetry_consent
+            && self.telemetry_callers == other.telemetry_callers
             && match (&self.prompt_size_inventory, &other.prompt_size_inventory) {
                 (None, None) => true,
                 (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
@@ -588,6 +607,21 @@ impl AgentSessionRuntime {
 
     pub fn browser_engine(&self) -> Option<&str> {
         self.browser_engine.as_deref()
+    }
+
+    /// senpi `setTelemetryCallers` (the runtime half, senpi#7446): takes the callers' verdict live, and it is
+    /// kept on the launch profile so a replacement runs it too.
+    pub fn set_telemetry_callers(
+        &mut self,
+        verdict: crate::telemetry_consent::TelemetryCallersVerdict,
+    ) {
+        self.session.set_telemetry_callers(verdict);
+        self.launch_profile
+            .get_or_insert_with(|| AgentSessionLaunchProfile {
+                cwd: self.services.cwd.clone(),
+                ..Default::default()
+            })
+            .telemetry_callers = Some(verdict);
     }
 
     pub fn set_session_env(&mut self, env: std::collections::BTreeMap<String, String>) {
@@ -1124,6 +1158,8 @@ impl AgentSessionRuntime {
             project_trusted,
         );
         settings.set_trust_from_full_access(trust_from_full_access);
+        // senpi `createServices`: `--approve` / `--no-approve` name the trust of every runtime this process builds.
+        settings.set_project_trust_locked(self.project_trust_override.is_some());
         if let Some(profile) = &self.retry_fallback {
             apply_retry_fallback_profile(&mut settings, profile);
         }
@@ -1175,6 +1211,8 @@ impl AgentSessionRuntime {
         let options = crate::sdk::CreateAgentSessionOptions {
             system_prompt,
             append_system_prompt,
+            // A session's own persona instructions follow it through every replacement (senpi launch profile).
+            append_system_prompt_text: self.session.append_system_prompt_text(),
             cwd: Some(cwd.clone()),
             agent_dir: Some(self.services.agent_dir.clone()),
             model_runtime: Some(self.services.model_runtime().clone()),
@@ -1214,6 +1252,8 @@ impl AgentSessionRuntime {
         };
         let command_gate = self.session.extension_command_gate();
         let user_bash_denied = self.session.user_bash_denied();
+        // The verdict the replaced session ran, whoever set it, so a revocation never reverts at a replacement.
+        let telemetry_callers = self.session.telemetry_callers_verdict();
         self.session.abort().await;
         self.session
             .runtime_shutdown_to(reason, target_session_file)
@@ -1246,6 +1286,8 @@ impl AgentSessionRuntime {
         if let Some(env) = &self.session_env {
             created.session.set_session_env(env.clone());
         }
+        // senpi `apply`: the callers' telemetry verdict follows the session replacement (senpi#7446).
+        created.session.set_telemetry_callers(telemetry_callers);
         created.session.set_extension_command_gate(command_gate);
         created.session.set_user_bash_denied(user_bash_denied);
         for (custom_type, data) in &self.replacement_entries {
@@ -2765,6 +2807,26 @@ mod tests {
         assert!(!project_trusted(&runtime));
         assert!(!has_skill(&runtime, "other-skill"));
         assert_eq!(trust_store(&runtime).get(&other), Ok(None));
+    }
+
+    // senpi `createServices` locks the trust of every runtime the process builds once `--approve` / `--no-approve`
+    // named it: a "Do not trust" saved after a switch does not withdraw the switched-into project's trust.
+    #[tokio::test]
+    async fn a_switch_under_a_launch_named_trust_keeps_it_against_a_later_do_not_trust() {
+        let (_dir, mut runtime) = runtime_fixture().await;
+        runtime.set_project_trust_override(Some(true));
+        let (_other, other, path) = other_project_session();
+        switch_into(&mut runtime, &other, &path).await;
+        trust_store(&runtime)
+            .set(&other, Some(false))
+            .expect("save do not trust");
+
+        let refreshed = runtime.session().with_settings_manager_mut(
+            crate::settings_manager::SettingsManager::refresh_project_trust,
+        );
+
+        assert_eq!(refreshed, Ok(true));
+        assert!(project_trusted(&runtime));
     }
 
     #[tokio::test]

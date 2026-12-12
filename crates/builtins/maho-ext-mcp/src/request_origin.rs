@@ -82,6 +82,9 @@ pub struct McpRequestOptions {
     pub origin: Option<Arc<McpRequestOrigin>>,
     pub signal: Option<AbortSignal>,
     pub max_total_timeout: Option<std::time::Duration>,
+    /// Upstream `resetTimeoutOnProgress`: each progress report of an attempt restarts its timeout (the operation's
+    /// total still caps it). Effective only with `on_progress`.
+    pub reset_timeout_on_progress: bool,
     /// Upstream `onprogress`, for task status the engine synthesizes.
     pub on_progress: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }

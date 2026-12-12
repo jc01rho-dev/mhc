@@ -314,6 +314,8 @@ impl CliRuntimeConfiguration {
             },
             initial_thinking_level: self.thinking.clone(),
             auto_title: self.auto_title_sessions,
+            telemetry_consent: None,
+            telemetry_callers: None,
             prompt_size_inventory: None,
         }
     }
@@ -367,15 +369,19 @@ pub struct LaunchProjectTrust {
     /// Something decided `trusted`; `false` only when the project needs trust, nothing answered, and no
     /// prompt could run (senpi `resolveProjectTrusted` falling through to `!hasUI`).
     pub decided: bool,
+    /// senpi `projectTrustLocked`: the launch named the trust (`--approve`/`--no-approve`), so a "Do not trust" saved
+    /// later never withdraws it. Hand it to `SettingsManager::set_project_trust_locked`.
+    pub project_trust_locked: bool,
     pub warnings: Vec<String>,
 }
 
 impl LaunchProjectTrust {
-    /// `SettingsManager.create(cwd, agentDir, { projectTrusted, trustFromFullAccess })`.
+    /// `SettingsManager.create(cwd, agentDir, { projectTrusted, trustFromFullAccess, projectTrustLocked })`.
     pub fn settings_manager(&self, cwd: &str, agent_dir: &str) -> SettingsManager {
         let mut settings =
             SettingsManager::create(cwd, agent_dir, &maho_core::config::home_dir(), self.trusted);
         settings.set_trust_from_full_access(self.trust_from_full_access);
+        settings.set_project_trust_locked(self.project_trust_locked);
         settings
     }
 }
@@ -441,11 +447,13 @@ pub async fn resolve_launch_project_trust_with(
         && cached.is_none()
         && config.project_trust_override.is_none()
         && saved != Some(true);
+    let project_trust_locked = config.project_trust_override.is_some();
     if let Some(trusted) = cached {
         return LaunchProjectTrust {
             trusted,
             trust_from_full_access,
             decided: true,
+            project_trust_locked,
             warnings: Vec::new(),
         };
     }
@@ -454,6 +462,7 @@ pub async fn resolve_launch_project_trust_with(
             trusted: true,
             trust_from_full_access,
             decided: true,
+            project_trust_locked,
             warnings: Vec::new(),
         };
     }
@@ -578,6 +587,7 @@ pub async fn resolve_launch_project_trust_with(
         trusted,
         trust_from_full_access: false,
         decided,
+        project_trust_locked,
         warnings,
     }
 }
@@ -1225,6 +1235,7 @@ pub fn create_host_core(
                     .as_deref(),
                 ),
                 close_grace_ms: host_close_grace_ms(),
+                on_telemetry_containment_lost: None,
             },
             writer,
         )
@@ -1281,6 +1292,7 @@ pub fn create_worker_host_core(
                     .as_deref(),
                 ),
                 close_grace_ms,
+                on_telemetry_containment_lost: None,
             },
             writer,
         )
@@ -1393,7 +1405,46 @@ pub fn host_runtime_factory_with_mcp_registry(
             let model_runtime = model_runtime.clone();
             let mcp_registry = mcp_registry.clone();
             Box::pin(async move {
-                let session_manager = open_profile_session_manager(&config, &profile)?;
+                let mut profile = profile;
+                let mut session_manager = open_profile_session_manager(&config, &profile)?;
+                // senpi main.ts `createServices`: the open's `permissionPreset` decides Full-access trust.
+                let resolved = resolve_launch_project_trust(
+                    &config,
+                    &profile.runtime.cwd,
+                    to_project_trust_mode(config.app_mode),
+                    false,
+                    Box::new(|_, _| None),
+                    Some(&profile.runtime),
+                )
+                .await;
+                for warning in &resolved.warnings {
+                    maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
+                }
+                let settings = resolved.settings_manager(&profile.runtime.cwd, &config.agent_dir);
+                // senpi#7570 `personaToolsUnsupported`: settings `defaultTools` restrict the built-ins at registration,
+                // which the persona's narrowing does not see, so an allowlist there is refused instead of widened.
+                // The persona that will apply is the one the file records, else the opener's: an open naming none
+                // of a recorded allowlist persona still runs under it, so the check reads the record first.
+                let recorded =
+                    maho_rpc::session_persona::recorded_session_persona(&session_manager.entries());
+                let applied_persona = match &recorded {
+                    Some(Ok((persona, _))) => Some(persona),
+                    _ => profile.persona.as_ref(),
+                };
+                if maho_rpc::session_persona::persona_tools_unsupported(
+                    applied_persona,
+                    None,
+                    settings.get_value("defaultTools").is_some(),
+                ) {
+                    return Err("persona_tools_unsupported: this host restricts its built-in tools by default (settings defaultTools), so open_session.persona.tools cannot be applied without risking a wider tool set".to_owned());
+                }
+                // senpi#7979 `durableSessionPersona`: the persona the session file records, else the opener's,
+                // recorded now; an open naming none of a persona session's file still runs under it.
+                profile.persona = maho_rpc::session_persona::durable_session_persona(
+                    &mut session_manager,
+                    profile.persona.as_ref(),
+                    &profile.runtime.cwd,
+                )?;
                 let is_continuing = !session_manager.current_context().messages.is_empty();
                 // The profile's per-session startup choices feed the same resolver as
                 // `--provider/--model/--thinking`: an open that names none keeps the CLI's own
@@ -1422,20 +1473,11 @@ pub fn host_runtime_factory_with_mcp_registry(
                     &config.models,
                     &scope_models,
                 );
-                // senpi main.ts `createServices`: the open's `permissionPreset` decides Full-access trust.
-                let resolved = resolve_launch_project_trust(
-                    &config,
-                    &profile.runtime.cwd,
-                    to_project_trust_mode(config.app_mode),
-                    false,
-                    Box::new(|_, _| None),
-                    Some(&profile.runtime),
-                )
-                .await;
-                for warning in &resolved.warnings {
-                    maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
-                }
-                let settings = resolved.settings_manager(&profile.runtime.cwd, &config.agent_dir);
+                // The session's own tool policy narrows the host's (senpi `withSessionPersona`).
+                let persona_tools = maho_rpc::session_persona::with_session_persona(
+                    maho_rpc::session_persona::PersonaToolFlags::default(),
+                    profile.persona.as_ref(),
+                );
                 let initial = resolve_cli_initial_model(
                     creation_model,
                     thinking,
@@ -1481,6 +1523,11 @@ pub fn host_runtime_factory_with_mcp_registry(
                         session_context: profile.session_context.clone().unwrap_or_default(),
                     },
                     mcp_registry: Some(mcp_registry),
+                    tools: persona_tools.tools,
+                    exclude_tools: persona_tools.exclude_tools,
+                    no_tools: persona_tools
+                        .no_tools
+                        .then_some(maho_core::sdk::NoToolsMode::All),
                     // senpi main.ts `sessionExtensionFlagValues(parsed.unknownFlags, launchProfile)`: the
                     // open's preset is the session's, so the trust resolved from it is enforced by it.
                     extension_flag_values: profile
@@ -1549,6 +1596,19 @@ fn apply_launch_profile(
     }
     if let Some(env) = &profile.session_env {
         runtime.set_session_env(env.clone());
+    }
+    // senpi#7446: the opener's telemetry answer is the session's first verdict (or the callers' last confirmed one
+    // when it is reopened), so a session opened `declined` or unanswered never starts exporting.
+    if let Some(verdict) = profile.runtime.opening_telemetry_verdict() {
+        runtime.set_telemetry_callers(verdict);
+    }
+    // senpi#7570 `appendSystemPromptText`: the persona's instructions are literal text, never read as a file path.
+    if let Some(text) = profile
+        .persona
+        .as_ref()
+        .and_then(|persona| persona.append_system_prompt.clone())
+    {
+        runtime.session().set_append_system_prompt_text(Some(text));
     }
     runtime.set_holder_endpoint(profile.holder_endpoint.clone())
 }

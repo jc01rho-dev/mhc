@@ -51,10 +51,11 @@ pub fn without_bare_mode(parent: &BTreeMap<String, String>) -> BTreeMap<String, 
 }
 
 /// The ambient lane's child environment: the host's own Claude Code setup (its login, `CLAUDE_CODE_OAUTH_TOKEN`, the
-/// Bedrock/Vertex/Foundry switches) minus the SENPI_* namespace and the host's API and gateway auth. Claude Code
-/// prefers an `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` over the claude.ai login, so a stale host key billed the
-/// key on every subscription turn (senpi#1195). A host gateway URL and its headers go with them: kept without their
-/// credential, the gateway would receive the claude.ai bearer.
+/// Bedrock/Vertex/Foundry switches) minus the SENPI_* namespace and the host's API and gateway auth (an API-key
+/// descriptor and the gateway switch included). Claude Code prefers an `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`
+/// over the claude.ai login, so a stale host key billed the key on every subscription turn (senpi#1195). A host
+/// gateway URL and its headers go with them: kept without their credential, the gateway would receive the claude.ai
+/// bearer, and a gateway switch kept without its URL and token would route the turn nowhere (senpi#8135).
 pub fn strip_ambient_auth_environment(
     parent: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
@@ -69,6 +70,8 @@ pub fn strip_ambient_auth_environment(
                     "ANTHROPIC_AUTH_TOKEN",
                     "ANTHROPIC_BASE_URL",
                     "ANTHROPIC_CUSTOM_HEADERS",
+                    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+                    "CLAUDE_CODE_USE_GATEWAY",
                 ]
                 .iter()
                 .any(|stripped| name.eq_ignore_ascii_case(stripped))
@@ -90,7 +93,6 @@ pub fn strip_managed_auth_environment(
                     && ![
                         "CLAUDE_CODE_USE_BEDROCK",
                         "CLAUDE_CODE_USE_FOUNDRY",
-                        "CLAUDE_CODE_USE_GATEWAY",
                         "CLAUDE_CODE_USE_VERTEX",
                     ]
                     .iter()
@@ -241,6 +243,88 @@ mod tests {
         assert_eq!(
             strip_managed_auth_environment(&parent),
             environment(&[("PATH", "/usr/bin")])
+        );
+    }
+    /// Host API and gateway auth the ambient lane never hands Claude Code; the inherited API-key descriptor and the
+    /// gateway switch belong to it (senpi#8135 review).
+    fn ambient_host_auth() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("ANTHROPIC_API_KEY", "dummy-api-key"),
+            ("ANTHROPIC_AUTH_TOKEN", "dummy-auth-token"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.invalid"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "x-gateway-key: dummy-header"),
+            ("CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "3"),
+            ("CLAUDE_CODE_USE_GATEWAY", "1"),
+            ("SENPI_SEED", "dummy-seed"),
+        ]
+    }
+    const AMBIENT_KEPT: [(&str, &str); 6] = [
+        ("PATH", "/usr/bin"),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "dummy-oauth"),
+        ("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", "4"),
+        ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        ("CLAUDE_CODE_USE_VERTEX", "1"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+    ];
+    #[test]
+    fn ambient_strip_drops_the_api_key_descriptor_and_the_gateway_switch() {
+        let mut parent = environment(&AMBIENT_KEPT);
+        parent.extend(environment(&ambient_host_auth()));
+        assert_eq!(
+            strip_ambient_auth_environment(&parent),
+            environment(&AMBIENT_KEPT)
+        );
+    }
+    /// Windows environment names are case-insensitive: Claude Code reads `anthropic_api_key` as `ANTHROPIC_API_KEY`
+    /// there, so every differently cased host auth name and `SENPI_*` name is dropped too (senpi#8135).
+    #[test]
+    fn ambient_strip_drops_differently_cased_host_auth_and_senpi_names() {
+        let mut parent = environment(&AMBIENT_KEPT);
+        for (index, (name, value)) in ambient_host_auth().into_iter().enumerate() {
+            let cased = if index % 2 == 0 {
+                name.to_lowercase()
+            } else {
+                format!("{}{}", &name[..1], name[1..].to_lowercase())
+            };
+            parent.insert(cased, value.to_owned());
+        }
+        assert_eq!(
+            strip_ambient_auth_environment(&parent),
+            environment(&AMBIENT_KEPT)
+        );
+    }
+    #[test]
+    fn managed_strip_drops_differently_cased_logins_and_cloud_switches() {
+        let parent = environment(&[
+            ("PATH", "/usr/bin"),
+            ("claude_code_oauth_token", "dummy-oauth"),
+            ("Claude_Code_OAuth_Token_2", "dummy-oauth-2"),
+            ("claude_code_use_bedrock", "1"),
+            ("Anthropic_Api_Key", "dummy-api-key"),
+        ]);
+        assert_eq!(
+            strip_managed_auth_environment(&parent),
+            environment(&[("PATH", "/usr/bin")])
+        );
+    }
+    #[test]
+    fn request_token_replaces_differently_cased_host_tokens() {
+        let host = environment(&[
+            ("PATH", "/usr/bin"),
+            ("claude_code_oauth_token", "host-oauth"),
+        ]);
+        assert_eq!(
+            merge_request_auth_environment(
+                &host,
+                Some(&environment(&[(
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                    "request-oauth"
+                )]))
+            ),
+            environment(&[
+                ("PATH", "/usr/bin"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "request-oauth")
+            ])
         );
     }
     #[test]

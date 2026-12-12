@@ -88,6 +88,64 @@ fn child_ownership() {
     assert_eq!(count_running_child_tasks(directory.path(), "root"), 2);
 }
 
+// senpi#8168: an unchanged record is never parsed again, and a changed one is.
+const RECORD_TIME_SECS: u64 = 1_800_000_000;
+
+fn set_record_time(path: &Path) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open record")
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(RECORD_TIME_SECS))
+        .expect("set record mtime");
+}
+
+fn child_task_directory(records: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().expect("dir");
+    let tasks = directory.path().join(".omo/senpi-task/tasks");
+    std::fs::create_dir_all(&tasks).expect("mkdir");
+    for index in 0..records {
+        let record = if index == 0 {
+            serde_json::json!({"status":"running","root_session_id":"s0"})
+        } else {
+            serde_json::json!({"status":"completed","root_session_id":"other"})
+        };
+        let path = tasks.join(format!("st_{index}.json"));
+        std::fs::write(&path, record.to_string()).expect("fixture");
+        set_record_time(&path);
+    }
+    (directory, tasks)
+}
+
+#[test]
+fn an_unchanged_record_is_never_parsed_again() {
+    let (directory, tasks) = child_task_directory(50);
+    assert_eq!(count_running_child_tasks(directory.path(), "s0"), 1);
+
+    let record = tasks.join("st_0.json");
+    let size = std::fs::metadata(&record).expect("record").len();
+    std::fs::write(&record, "!".repeat(usize::try_from(size).expect("size"))).expect("corrupt");
+    set_record_time(&record);
+    assert_eq!(count_running_child_tasks(directory.path(), "s0"), 1);
+
+    std::fs::rename(&tasks, tasks.with_extension("moved")).expect("move tasks");
+    std::fs::write(&tasks, "not a directory").expect("file in place of the directory");
+    assert_eq!(count_running_child_tasks(directory.path(), "s0"), 0);
+}
+
+#[test]
+fn a_record_is_parsed_again_once_it_changes() {
+    let (directory, tasks) = child_task_directory(3);
+    assert_eq!(count_running_child_tasks(directory.path(), "s1"), 0);
+
+    std::fs::write(
+        tasks.join("st_2.json"),
+        serde_json::json!({"status":"running","parent_session_id":"s1"}).to_string(),
+    )
+    .expect("rewrite");
+    assert_eq!(count_running_child_tasks(directory.path(), "s1"), 1);
+}
+
 struct Session {
     id: String,
     file: Option<std::path::PathBuf>,

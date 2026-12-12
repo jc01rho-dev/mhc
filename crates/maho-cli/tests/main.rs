@@ -24,6 +24,8 @@ pub mod clipboard_image;
 pub mod codemode_services;
 #[path = "config.rs"]
 pub mod config;
+#[path = "credential_notice_keyed_ids.rs"]
+pub mod credential_notice_keyed_ids;
 #[path = "credentials.rs"]
 pub mod credentials;
 #[cfg(feature = "omo")]

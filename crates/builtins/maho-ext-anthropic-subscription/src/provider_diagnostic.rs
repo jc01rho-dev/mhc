@@ -16,32 +16,25 @@ fn structured_with_pool(
     accounts: Option<&[crate::affinity::BlockedAccountState]>,
     pool_resets_at: Option<i64>,
 ) -> Option<ProviderDiagnostic> {
-    // senpi#8286: the pool detail names every account; a failed login is listed with no deadline.
+    // senpi#8286: the pool detail names every account. A failed login, billing or organization block is stored with a
+    // re-probe deadline but lasts until someone acts, so it is listed with no deadline.
     let account_pool = accounts.and_then(|accounts| {
-        let listed: Vec<maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount> =
+        maho_ai::provider_diagnostic_account_pool::account_pool_detail(
             accounts
                 .iter()
                 .map(|account| {
                     maho_ai::provider_diagnostic_account_pool::AccountPoolBlockedAccount {
                         name: account.name.clone(),
                         reason: account.reason.clone(),
-                        blocked_until: if account.reason == "auth_error" {
+                        blocked_until: if crate::affinity::is_user_action_block(&account.reason) {
                             None
                         } else {
                             account.until.map(|until| until as i64)
                         },
                     }
                 })
-                .collect();
-        let next_step = maho_ai::provider_diagnostic_account_pool::account_pool_next_step(
-            &listed,
+                .collect(),
             pool_resets_at,
-        )?;
-        Some(
-            maho_ai::provider_diagnostic_account_pool::AccountPoolDiagnostic {
-                accounts: listed,
-                next_step,
-            },
         )
     });
     sanitize_provider_diagnostic(&ProviderDiagnostic {
@@ -70,12 +63,18 @@ pub fn pool_refusal_diagnostic(error: &anyhow::Error) -> Option<ProviderDiagnost
     {
         return None;
     }
+    // A refusal with account fallback off speaks for its one account, not the pool: it keeps that account's own
+    // guidance and carries no pool detail (senpi#8286 review).
+    let accounts = pool
+        .unavailable_account
+        .is_none()
+        .then_some(&pool.accounts[..]);
     if pool.block_reason == Some("auth_error") {
         return structured_with_pool(
             Category::Auth,
             "account_pool_auth_blocked",
             None,
-            Some(&pool.accounts),
+            accounts,
             None,
         );
     }
@@ -89,7 +88,7 @@ pub fn pool_refusal_diagnostic(error: &anyhow::Error) -> Option<ProviderDiagnost
             Category::Unknown,
             "account_pool_unavailable",
             None,
-            Some(&pool.accounts),
+            accounts,
             None,
         );
     }
@@ -98,7 +97,7 @@ pub fn pool_refusal_diagnostic(error: &anyhow::Error) -> Option<ProviderDiagnost
         Category::RateLimit,
         "account_pool_blocked",
         resets_at,
-        Some(&pool.accounts),
+        accounts,
         resets_at,
     )
 }
@@ -193,21 +192,114 @@ mod tests {
         assert_eq!(diagnostic.code.as_deref(), Some("account_pool_unavailable"));
         assert_eq!(diagnostic.resets_at, None);
         let pool = diagnostic.account_pool.expect("pool detail");
+        // A billing block's stored deadline is a re-probe time, not when the account is back (senpi#8286 review).
         assert_eq!(
             pool.accounts
                 .iter()
                 .map(|a| (a.name.as_str(), a.reason.as_str(), a.blocked_until))
                 .collect::<Vec<_>>(),
-            vec![
-                ("work", "billing", Some(BILLING_PROBE as i64)),
-                ("home", "auth_error", None)
-            ]
+            vec![("work", "billing", None), ("home", "auth_error", None)]
         );
         assert_eq!(
             pool.next_step,
             maho_ai::provider_diagnostic_account_pool::AccountPoolNextStep::Unblock {
                 account: "work".into()
             }
+        );
+    }
+
+    /// 2026-12-08T13:00:00Z: when a rate-limited account of senpi's 8286 fixtures is back.
+    const LIMITED_UNTIL: f64 = 1_796_734_800_000.0;
+
+    fn listed(
+        pool: &maho_ai::provider_diagnostic_account_pool::AccountPoolDiagnostic,
+    ) -> Vec<(&str, &str, Option<i64>)> {
+        pool.accounts
+            .iter()
+            .map(|a| (a.name.as_str(), a.reason.as_str(), a.blocked_until))
+            .collect()
+    }
+
+    #[test]
+    fn billing_and_organization_re_probe_times_stay_out_of_the_accounts_availability() {
+        // senpi#8286 review: a billing or organization block lasts until someone acts.
+        let manual = pool_refusal_diagnostic(&refusal_of(&[
+            blocked("work", "billing", BILLING_PROBE),
+            blocked("team", "org_not_allowed", BILLING_PROBE),
+        ]))
+        .expect("unavailable diagnostic");
+        assert_eq!(
+            listed(&manual.account_pool.expect("pool detail")),
+            vec![("work", "billing", None), ("team", "org_not_allowed", None)]
+        );
+        let mixed = pool_refusal_diagnostic(&refusal_of(&[
+            blocked("work", "rate_limit", LIMITED_UNTIL),
+            blocked("home", "billing", BILLING_PROBE),
+        ]))
+        .expect("rate limit diagnostic");
+        assert_eq!(mixed.code.as_deref(), Some("account_pool_blocked"));
+        assert_eq!(mixed.resets_at, Some(LIMITED_UNTIL as i64));
+        let pool = mixed.account_pool.expect("pool detail");
+        assert_eq!(
+            listed(&pool),
+            vec![
+                ("work", "rate_limit", Some(LIMITED_UNTIL as i64)),
+                ("home", "billing", None)
+            ]
+        );
+        assert_eq!(
+            pool.next_step,
+            maho_ai::provider_diagnostic_account_pool::AccountPoolNextStep::Wait {
+                resets_at: LIMITED_UNTIL as i64
+            }
+        );
+    }
+
+    #[test]
+    fn a_pool_larger_than_the_detail_bound_keeps_its_flat_diagnostic() {
+        let accounts: Vec<_> = (0..17)
+            .map(|index| blocked(&format!("acct-{index}"), "rate_limit", LIMITED_UNTIL))
+            .collect();
+        assert_eq!(
+            pool_refusal_diagnostic(&refusal_of(&accounts)),
+            Some(ProviderDiagnostic {
+                category: Category::RateLimit,
+                http_status: None,
+                code: Some("account_pool_blocked".to_owned()),
+                evidence: Evidence::StructuredCode,
+                resets_at: Some(LIMITED_UNTIL as i64),
+                account_pool: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_blocked_pin_with_account_fallback_off_keeps_its_single_account_guidance() {
+        // senpi#8286 review: the refusal speaks for the pinned account, not for the healthy account beside it.
+        let healthy = crate::accounts::AccountSlot {
+            name: "home".into(),
+            ..Default::default()
+        };
+        let refused = crate::affinity::select_account(
+            &[blocked("work", "rate_limit", LIMITED_UNTIL), healthy],
+            &crate::affinity::AffinityOptions {
+                pinned_account: Some("work"),
+                account_fallback: Some(false),
+                ..Default::default()
+            },
+            NOW,
+        )
+        .expect_err("the pinned account is blocked");
+        assert_eq!(
+            pool_refusal_diagnostic(&anyhow::Error::new(refused)),
+            Some(ProviderDiagnostic {
+                category: Category::RateLimit,
+                http_status: None,
+                code: Some("account_pool_blocked".to_owned()),
+                evidence: Evidence::StructuredCode,
+                resets_at: Some(LIMITED_UNTIL as i64),
+                account_pool: None,
+            })
         );
     }
 

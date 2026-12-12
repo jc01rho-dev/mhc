@@ -641,6 +641,14 @@ impl ExtensionContextActions for ContextSessionManager {
         self.active();
         self.actions.is_project_trusted()
     }
+    fn refresh_project_trust(&self) -> ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            let trusted = self.actions.refresh_project_trust().await?;
+            self.runtime.assert_active()?;
+            Ok(trusted)
+        })
+    }
     fn get_signal(&self) -> Option<AbortSignal> {
         self.active();
         self.actions.get_signal()
@@ -679,6 +687,9 @@ impl ExtensionContextActions for ContextSessionManager {
     }
     fn get_browser_engine(&self) -> Option<&'static str> {
         self.actions.get_browser_engine()
+    }
+    fn get_telemetry_permitted(&self) -> bool {
+        self.actions.get_telemetry_permitted()
     }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.actions.get_session_env()

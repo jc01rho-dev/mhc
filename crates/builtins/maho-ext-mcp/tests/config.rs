@@ -20,7 +20,7 @@ fn stable_config_hash_uses_javascript_utf16_key_order() {
         legacy_hash_config(resolved.config.as_ref().unwrap())
             .ok()
             .as_deref(),
-        Some("7533ba6028cfde24e67709df8267a172c9d492dbfc079fd87d41f570a5a0fb56")
+        Some("dab63da22434f6a7ab3a825bdae9ed4aec3a8db66c0d12d6869622eddc383c98")
     );
 }
 fn write(path: &Path, data: Value) {
@@ -351,7 +351,7 @@ fn keep_alive_is_supported() {
 fn default_timeouts_are_normalized() {
     let config = normalize_server(ServerConfigWire::default());
     assert_eq!(config.idle_timeout_min, Some(10.0));
-    assert_eq!(config.request_timeout_ms, Some(30000.0));
+    assert_eq!(config.request_timeout_ms, Some(60000.0));
     assert_eq!(config.startup_timeout_ms, Some(250.0));
 }
 #[test]

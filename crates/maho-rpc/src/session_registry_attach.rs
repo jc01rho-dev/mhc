@@ -110,6 +110,17 @@ pub fn attach_to_open_session(
             })),
         ));
     };
+    // senpi#7570: an attach naming another persona would hand the caller a tool surface it did not ask for.
+    if crate::session_persona::attach_persona_mismatch(
+        profile.persona.as_ref(),
+        entry.profile.persona.as_ref(),
+    ) {
+        return Err(RpcSessionRegistryError::new(
+            "session_path_in_use",
+            Some("the session runs under another persona"),
+            Some(crate::session_persona::persona_mismatch_detail()),
+        ));
+    }
     // An open entry always carries its durable id (set before `state = "open"`). Refused before any attachment
     // is counted, and never bare, so the caller always knows to retry (senpi#3491).
     let Some(durable_session_id) = entry.durable_session_id.clone() else {
@@ -249,6 +260,48 @@ mod tests {
         entry.close.state = RpcSessionState::Open;
         entry.durable_session_id = Some("durable".into());
         entry
+    }
+
+    // senpi#7570: an attach naming another persona is refused `session_path_in_use` (`persona_mismatch`) and takes no
+    // attachment; the same persona, or none, attaches.
+    #[test]
+    fn an_attach_naming_another_persona_is_refused_and_the_same_one_attaches() {
+        let held = crate::session_persona::SessionPersona {
+            exclude_tools: Some(vec![]),
+            ..Default::default()
+        };
+        let mut entry = open_entry("/p");
+        entry.profile.persona = Some(held.clone());
+        let mut attach = |persona: Option<crate::session_persona::SessionPersona>| {
+            let requested = RpcSessionLaunchProfile {
+                persona,
+                ..Default::default()
+            };
+            attach_to_open_session(
+                vec![AttachCandidate {
+                    handle: "rpc-1",
+                    entry: &mut entry,
+                    open_completion: None,
+                }],
+                "/p",
+                &requested,
+                false,
+                None,
+                1.,
+            )
+        };
+        let refused = attach(Some(crate::session_persona::SessionPersona::default())).unwrap_err();
+        assert_eq!(refused.code, "session_path_in_use");
+        assert_eq!(
+            refused
+                .detail
+                .as_ref()
+                .map(|detail| detail["reason"].clone()),
+            Some(serde_json::json!("persona_mismatch"))
+        );
+        assert!(attach(Some(held)).is_ok());
+        assert!(attach(None).is_ok());
+        assert_eq!(entry.close.attachments, 3);
     }
 
     #[test]

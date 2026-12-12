@@ -43,6 +43,34 @@ pub fn is_retriable_mcp_error(error: &Value) -> bool {
         .any(|s| text.contains(s))
         || has_status_word(&text, &["404", "502", "503"])
 }
+/// A retriable failure of the connection itself (refused, closed, flagged retriable), not a gateway status the server
+/// answered with. The HTTP retry layer already decides what a 502 or 503 allows (a `tools/call` is resent only
+/// where it cannot have run), so an outer replay on top of a status would resend a call that may have run, or
+/// multiply the sends.
+pub fn is_connection_failure_mcp_error(error: &Value) -> bool {
+    is_retriable_mcp_error(error)
+        && !is_mcp_session_expired_error(error)
+        && !answered_with_gateway_status(error)
+}
+fn answered_with_gateway_status(error: &Value) -> bool {
+    if let Some(object) = error.as_object() {
+        for key in ["status", "statusCode"] {
+            if number(object.get(key)).is_some_and(|status| status == 502.0 || status == 503.0) {
+                return true;
+            }
+        }
+        if ["response", "cause"]
+            .iter()
+            .any(|key| object.get(*key).is_some_and(answered_with_gateway_status))
+        {
+            return true;
+        }
+    }
+    has_status_word(
+        &collect_text(error).join(" ").to_lowercase(),
+        &["502", "503"],
+    )
+}
 pub fn is_mcp_session_expired_error(error: &Value) -> bool {
     if numeric_signal(error, true) {
         return true;

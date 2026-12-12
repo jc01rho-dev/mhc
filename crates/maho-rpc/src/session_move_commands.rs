@@ -693,38 +693,48 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             json!({"id":command["id"],"type":"response","command":"move_session","success":true,"data":data})
         }
         Err(error) => {
-            let code = error
-                .split(':')
-                .next()
-                .filter(|code| {
-                    matches!(
-                        *code,
-                        "invalid_move_request"
-                            | "session_open_here"
-                            | "move_not_released"
-                            | "move_mismatch"
-                            | "move_bundle_invalid"
-                            | "move_repository_mismatch"
-                            | "move_target_occupied"
-                            | "move_already_moved"
-                            | "move_fenced"
-                    )
-                })
-                .unwrap_or(if error.contains("can no longer be imported") {
-                    "move_fenced"
-                } else if error.contains("could not be verified") {
-                    "move_bundle_invalid"
-                } else {
-                    "move_failed"
-                });
+            let (code, detail) = refusal_for(&error);
             let extra = if code == "move_fenced" {
                 landed_when_fenced(&ledger, &error).await
             } else {
                 None
             };
-            refusal_with_extra(command, code, &error, extra)
+            refusal_with_extra(command, code, detail, extra)
         }
     }
+}
+
+/// The wire code and detail a failed move step is refused with. The move core's `ESESSIONHELD` is the wire's
+/// `session_held` (senpi `RENAMED_CODES`); its detail is the message after the core code.
+fn refusal_for(error: &str) -> (&str, &str) {
+    if let Some(detail) = error.strip_prefix("ESESSIONHELD: ") {
+        return (crate::session_held::RPC_ERROR_SESSION_HELD, detail);
+    }
+    let code = error
+        .split(':')
+        .next()
+        .filter(|code| {
+            matches!(
+                *code,
+                "invalid_move_request"
+                    | "session_open_here"
+                    | "move_not_released"
+                    | "move_mismatch"
+                    | "move_bundle_invalid"
+                    | "move_repository_mismatch"
+                    | "move_target_occupied"
+                    | "move_already_moved"
+                    | "move_fenced"
+            )
+        })
+        .unwrap_or(if error.contains("can no longer be imported") {
+            "move_fenced"
+        } else if error.contains("could not be verified") {
+            "move_bundle_invalid"
+        } else {
+            "move_failed"
+        });
+    (code, error)
 }
 
 /// senpi `orderedRealPath`: resolves a session file's real path off the async workers, serialized per resolved path so
@@ -788,6 +798,36 @@ async fn load_entries(path: &Path) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_core::session_move::session_lock::HELD_HERE_STILL_STOPPING;
+
+    #[test]
+    fn a_session_this_host_still_holds_is_refused_session_held_with_the_still_stopping_detail() {
+        let error = format!("ESESSIONHELD: {HELD_HERE_STILL_STOPPING}");
+        assert_eq!(
+            refusal_for(&error),
+            ("session_held", HELD_HERE_STILL_STOPPING)
+        );
+    }
+
+    #[test]
+    fn a_session_another_process_holds_is_refused_session_held_naming_it() {
+        assert_eq!(
+            refusal_for("ESESSIONHELD: /s/a.jsonl is held by 9"),
+            ("session_held", "/s/a.jsonl is held by 9")
+        );
+    }
+
+    #[test]
+    fn other_failed_steps_keep_their_code_and_the_whole_message() {
+        assert_eq!(
+            refusal_for("move_fenced: gone"),
+            ("move_fenced", "move_fenced: gone")
+        );
+        assert_eq!(
+            refusal_for("disk exploded"),
+            ("move_failed", "disk exploded")
+        );
+    }
 
     #[tokio::test]
     async fn ordered_real_path_preserves_call_order_and_drops_its_chain() {

@@ -99,6 +99,22 @@ pub fn account_pool_next_step(
     })
 }
 
+/// The pool detail a refusal carries: none when it names no account, or when the pool is larger than the bound
+/// [`parse_account_pool_diagnostic`] keeps, so an oversized pool still carries its flat category, code and reset.
+pub fn account_pool_detail(
+    accounts: Vec<AccountPoolBlockedAccount>,
+    resets_at: Option<i64>,
+) -> Option<AccountPoolDiagnostic> {
+    if accounts.len() > MAX_ACCOUNTS {
+        return None;
+    }
+    let next_step = account_pool_next_step(&accounts, resets_at)?;
+    Some(AccountPoolDiagnostic {
+        accounts,
+        next_step,
+    })
+}
+
 fn parse_account(value: &serde_json::Value) -> Option<AccountPoolBlockedAccount> {
     let object = value.as_object()?;
     let name = object.get("name")?.as_str()?;
@@ -326,5 +342,25 @@ mod tests {
         assert!(parse_account_pool_diagnostic(&bad_reason).is_none());
         let empty = json!({"accounts": [], "nextStep": {"kind": "wait", "resetsAt": UNTIL}});
         assert!(parse_account_pool_diagnostic(&empty).is_none());
+    }
+
+    /// senpi#8286 review: a pool larger than the detail bound carries no detail, so its flat diagnostic survives.
+    #[test]
+    fn the_pool_detail_is_omitted_past_the_account_bound_and_without_accounts() {
+        let detail = account_pool_detail(sample_accounts(), Some(UNTIL)).expect("pool detail");
+        assert_eq!(detail.accounts, sample_accounts());
+        assert_eq!(
+            detail.next_step,
+            AccountPoolNextStep::Wait { resets_at: UNTIL }
+        );
+        assert_eq!(account_pool_detail(Vec::new(), Some(UNTIL)), None);
+        let oversized = (0..=MAX_ACCOUNTS)
+            .map(|index| AccountPoolBlockedAccount {
+                name: format!("acct-{index}"),
+                reason: "rate_limit".into(),
+                blocked_until: Some(UNTIL),
+            })
+            .collect();
+        assert_eq!(account_pool_detail(oversized, Some(UNTIL)), None);
     }
 }

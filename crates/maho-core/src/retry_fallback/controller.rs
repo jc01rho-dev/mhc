@@ -233,6 +233,52 @@ mod tests {
         assert!(!controller.is_provider_spent("p"));
         assert_eq!(controller.account_error("p"), None);
     }
+    /// senpi 4577-gateway-upstream-hold.test.ts "holds only the failing upstream on a multi-upstream gateway": a
+    /// vendor-named billing failure on a gateway reports a model-scoped limit and leaves the provider usable.
+    #[tokio::test]
+    async fn a_vendor_named_billing_failure_on_a_gateway_holds_only_that_upstream() {
+        let mut opus = maho_ai::providers::all::get_builtin_models("openai").remove(0);
+        opus.provider = "gw".into();
+        opus.id = "anthropic/claude-opus-5-5".into();
+        let mut sol = opus.clone();
+        sol.id = "gpt-6.1-sol".into();
+        let deps = Deps {
+            models: vec![opus.clone(), sol.clone()],
+            current: (opus.clone(), Some(ModelThinkingLevel::Off)),
+            chains: FallbackChains::from([(
+                "gw/anthropic/claude-opus-5-5".into(),
+                vec!["gw/gpt-6.1-sol".into()],
+            )]),
+            events: Vec::new(),
+        };
+        let mut controller = RetryFallbackController::new(
+            deps,
+            SelectorCooldowns::new(|| 0.0, || 0.0).expect("cooldowns"),
+        );
+        let billing = "400 Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+        let failure = SelectorFailure {
+            retry_after_ms: None,
+            error_message: Some(billing),
+        };
+        controller.note_unusable(&opus, failure);
+        assert!(
+            controller
+                .try_fallback(FallbackReason::Billing, failure)
+                .await
+                .expect("switch")
+        );
+        assert_eq!(controller.deps.current.0.id, "gpt-6.1-sol");
+        assert!(!controller.is_provider_spent("gw"));
+        assert!(controller.is_spent(&opus));
+        assert!(!controller.is_spent(&sol));
+        assert!(matches!(
+            controller.deps.events.as_slice(),
+            [FallbackEvent::Applied {
+                limit: Some(maho_ai::types::UsageLimitScope::Model),
+                ..
+            }]
+        ));
+    }
 }
 #[derive(Debug, Clone)]
 pub enum FallbackEvent {
@@ -293,6 +339,8 @@ pub struct RetryFallbackController<D> {
     refused_providers: HashSet<String>,
     /// senpi `UnusableEntries.accountErrors`: the raw provider error that spent each account.
     account_errors: HashMap<String, String>,
+    /// senpi `UnusableEntries.upstreamErrors`: the failure text behind each gateway upstream hold (senpi#4577).
+    upstream_errors: HashMap<String, String>,
 }
 impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     pub fn new(deps: D, cooldowns: SelectorCooldowns) -> Self {
@@ -305,6 +353,7 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             cache: None,
             refused_providers: HashSet::new(),
             account_errors: HashMap::new(),
+            upstream_errors: HashMap::new(),
         }
     }
     pub fn reset_turn(&mut self) {
@@ -464,8 +513,12 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         };
         let from = format_selector(&current, None);
         let to = format_selector(&model, None);
-        // senpi `usageLimitScope(failure.errorMessage)`: who the limit that caused the switch binds.
-        let limit = super::usage_limit::usage_limit_scope_text(failure.error_message);
+        // senpi `unusable.scope(current.model, failure.errorMessage)`: who the limit that caused the switch
+        // binds; an upstream hold on a gateway binds only that model's upstream (senpi#4577).
+        let models = self.deps.models();
+        let limit = self
+            .unusable()
+            .scope(&current, failure.error_message, &models);
         if matches!(
             reason,
             FallbackReason::Transient | FallbackReason::HardError | FallbackReason::Billing
@@ -534,12 +587,17 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         Ok(true)
     }
     fn unusable(&mut self) -> super::unusable::UnusableEntries<'_> {
-        super::unusable::UnusableEntries::new(&mut self.cooldowns, &mut self.account_errors)
+        super::unusable::UnusableEntries::new(
+            &mut self.cooldowns,
+            &mut self.account_errors,
+            &mut self.upstream_errors,
+        )
     }
     /// senpi `noteHealthFailure` (unusable half): an account limit spends the whole provider, a model limit
     /// or billing/quota exhaustion parks that entry, on the session's own cooldown clock.
     pub fn note_unusable(&mut self, model: &Model, failure: SelectorFailure<'_>) {
-        self.unusable().note(model, failure);
+        let models = self.deps.models();
+        self.unusable().note(model, failure, &models);
     }
     /// senpi `isProviderSpent`: the provider's account hit a usage limit that has not yet reset.
     pub fn is_provider_spent(&mut self, provider: &str) -> bool {
@@ -548,6 +606,10 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     /// senpi `accountError`: the raw error that spent a still-spent provider.
     pub fn account_error(&mut self, provider: &str) -> Option<String> {
         self.unusable().account_error(provider)
+    }
+    /// senpi `isSpent`: whether `model`'s account, or the upstream serving it, is held (senpi#4577).
+    pub fn is_spent(&mut self, model: &Model) -> bool {
+        self.unusable().is_spent(model)
     }
     /// The spent accounts as of now, for readers that cannot await this controller.
     pub fn spent_accounts(&mut self) -> super::unusable::SpentAccounts {

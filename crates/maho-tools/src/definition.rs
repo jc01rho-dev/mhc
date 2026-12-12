@@ -61,6 +61,11 @@ pub trait ToolContext: Send + Sync {
     fn browser_engine(&self) -> Option<&str> {
         None
     }
+    /// senpi#7446 `ctx.telemetryPermitted`: whether telemetry attributed to this session may be collected or
+    /// delivered now. Defaults to `false` for contexts with no session behind them.
+    fn telemetry_permitted(&self) -> bool {
+        false
+    }
     fn session_env(&self) -> Option<std::collections::BTreeMap<String, String>> {
         None
     }

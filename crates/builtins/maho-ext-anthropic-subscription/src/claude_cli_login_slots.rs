@@ -23,6 +23,7 @@ pub(crate) fn signed_in_slot(
         signed_in_at: Some(at.clone()),
         profile: Some(ClaudeCliAccountProfile {
             email: profile.email,
+            org_id: profile.org_id,
             org_name: profile.org_name,
             subscription_type: profile.subscription_type,
             checked_at: Some(at),
@@ -30,6 +31,41 @@ pub(crate) fn signed_in_slot(
         model_blocks: previous.and_then(|slot| slot.model_blocks.clone()),
         ..Default::default()
     }
+}
+
+/// The same Claude account: one email (case-insensitive) in one organization, by id when both have it.
+fn same_claude_account(held: &ClaudeCliAccountProfile, signed_in: &ClaudeCliProfile) -> bool {
+    let (Some(held_email), Some(email)) = (held.email.as_deref(), signed_in.email.as_deref())
+    else {
+        return false;
+    };
+    if held_email.to_lowercase() != email.to_lowercase() {
+        return false;
+    }
+    match (held.org_id.as_deref(), signed_in.org_id.as_deref()) {
+        (Some(held_org), Some(org)) => held_org == org,
+        _ => held.org_name == signed_in.org_name,
+    }
+}
+
+/// The name of another slot that already holds the account a login under `name` signed in as (senpi#3928). A
+/// slot without a known email never matches, so an unproven identity never refuses a login.
+pub(crate) fn connected_as(
+    accounts: &[AccountSlot],
+    name: &str,
+    profile: &ClaudeCliProfile,
+) -> Option<String> {
+    accounts
+        .iter()
+        .find(|slot| {
+            slot.name != name
+                && matches!(slot.store, Some(AccountStore::ClaudeCli))
+                && slot
+                    .profile
+                    .as_ref()
+                    .is_some_and(|held| same_claude_account(held, profile))
+        })
+        .map(|slot| slot.name.clone())
 }
 
 pub(crate) fn with_slot(
@@ -156,6 +192,55 @@ mod tests {
         assert_eq!(slot.display_name, concurrent.display_name);
         assert_eq!(slot.blocked_until, concurrent.blocked_until);
         assert_eq!(slot.block_reason, concurrent.block_reason);
+    }
+
+    fn cli_slot(name: &str, email: &str, org_id: Option<&str>, org_name: &str) -> AccountSlot {
+        AccountSlot {
+            name: name.into(),
+            store: Some(AccountStore::ClaudeCli),
+            profile: Some(ClaudeCliAccountProfile {
+                email: Some(email.into()),
+                org_id: org_id.map(str::to_owned),
+                org_name: Some(org_name.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn signed_in_as(email: Option<&str>, org_id: Option<&str>, org_name: &str) -> ClaudeCliProfile {
+        ClaudeCliProfile {
+            email: email.map(str::to_owned),
+            org_id: org_id.map(str::to_owned),
+            org_name: Some(org_name.into()),
+            subscription_type: None,
+        }
+    }
+
+    // senpi 4436-login-via-cli.test.ts "senpi#3928 adding an account that is already connected".
+    #[test]
+    fn a_login_as_an_account_another_slot_holds_names_that_slot() {
+        let accounts = [cli_slot(
+            "default",
+            "User@Example.com",
+            Some("org-fixture"),
+            "Fixture Org",
+        )];
+        let same = signed_in_as(Some("user@example.com"), Some("org-fixture"), "Fixture Org");
+        assert_eq!(
+            connected_as(&accounts, "account-2", &same).as_deref(),
+            Some("default")
+        );
+        assert_eq!(connected_as(&accounts, "default", &same), None);
+        let other_org = signed_in_as(Some("user@example.com"), Some("org-other"), "Other Org");
+        assert_eq!(connected_as(&accounts, "account-2", &other_org), None);
+        let unknown = signed_in_as(None, Some("org-fixture"), "Fixture Org");
+        assert_eq!(connected_as(&accounts, "account-2", &unknown), None);
+        let by_name = [cli_slot("default", "user@example.com", None, "Fixture Org")];
+        assert_eq!(
+            connected_as(&by_name, "account-2", &same).as_deref(),
+            Some("default")
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
 use maho_ext_api::{ExtensionApi, ExtensionContext, NotificationType};
 use std::sync::Arc;
 
-pub const SUBCOMMANDS: [&str; 11] = [
+pub const SUBCOMMANDS: [&str; 12] = [
     "status",
     "add",
     "enable",
@@ -16,11 +16,12 @@ pub const SUBCOMMANDS: [&str; 11] = [
     "logs",
     "reconnect",
     "auth",
+    "login",
     "auth-start",
     "auth-complete",
     "logout",
 ];
-const AUTH_SUBCOMMANDS: [&str; 4] = ["auth", "auth-start", "auth-complete", "logout"];
+const AUTH_SUBCOMMANDS: [&str; 5] = ["auth", "login", "auth-start", "auth-complete", "logout"];
 pub const MCP_AUTH_ENTRY_TYPE: &str = "mcp-auth";
 
 /// What the `/mcp` handler needs from the session beyond its command context.

@@ -38,9 +38,19 @@ pub type ControlDrain =
 
 /// `SessionControlRegistration`.
 pub enum ControlRegistration {
-    Registered { socket: String, registration: u64 },
-    Unsupported { reason: &'static str },
-    Failed { reason: String },
+    Registered {
+        socket: String,
+        registration: u64,
+        /// Settles once this registration's inbox watch, released by whoever released it, no longer writes into the
+        /// inbox directory (senpi#7892).
+        stopped: futures::future::Shared<BoxFuture<'static, ()>>,
+    },
+    Unsupported {
+        reason: &'static str,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 struct Active {
@@ -181,6 +191,7 @@ impl HostSessionControl {
         }
         state.next_id += 1;
         let id = state.next_id;
+        let stopped = futures::FutureExt::shared(inbox.stopped());
         let armed = std::mem::replace(&mut inbox.armed, Box::pin(async {}));
         if let Some(previous) = state.active.replace(Active {
             id,
@@ -203,6 +214,7 @@ impl HostSessionControl {
         ControlRegistration::Registered {
             socket,
             registration: id,
+            stopped,
         }
     }
 
@@ -325,15 +337,23 @@ impl maho_core::session_control_actions::ControlEndpointHost for HostSessionCont
                 ControlRegistration::Registered {
                     socket,
                     registration,
+                    stopped,
                 } => {
                     let state = Arc::downgrade(&self.state);
                     SessionControlRegistration::Registered {
                         socket,
+                        // Whoever released it (this call, a later registration, or the host's dispose), it resolves
+                        // once the inbox watch stopped writing, so the registrant may remove the inbox directory
+                        // after it (senpi#7892).
                         dispose: Arc::new(move || {
                             if let Some(state) = state.upgrade() {
                                 Self::dispose_state(&state, registration);
                             }
-                            Box::pin(async { Ok(()) })
+                            let stopped = stopped.clone();
+                            Box::pin(async move {
+                                stopped.await;
+                                Ok(())
+                            })
                         }),
                     }
                 }
@@ -468,6 +488,41 @@ mod tests {
         release_tx.send(()).unwrap();
         assert_eq!(next(&mut started).await, "inbox");
         control.dispose();
+    }
+
+    /// senpi#7892 (3246-rpc-drain-notice-cap.test.ts): the registration's `dispose` resolves only once its inbox watch
+    /// stopped writing, so the registrant may remove the inbox directory right after it - here before the watch
+    /// could confirm its arming, while the sentinel is being written.
+    #[tokio::test]
+    async fn dispose_resolves_once_the_inbox_watch_stopped_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let inbox = temp.path().join("inbox");
+        let (control, _session, _) = control(Some("/tmp/host.sock"));
+        let options =
+            maho_core::extensions::session_control_types::RegisterControlEndpointOptions {
+                inbox_dir: inbox.to_string_lossy().into_owned(),
+                drain: Arc::new(|_| Box::pin(async { Ok(None) })),
+                is_session_referenced: None,
+            };
+        let maho_core::extensions::session_control_types::SessionControlRegistration::Registered {
+            dispose,
+            ..
+        } = maho_core::session_control_actions::ControlEndpointHost::register(&control, options)
+            .await
+        else {
+            panic!("a host with a public socket registers");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), dispose())
+            .await
+            .expect("dispose settles")
+            .unwrap();
+        let leftovers: Vec<String> = std::fs::read_dir(&inbox)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, Vec::<String>::new());
+        std::fs::remove_dir_all(&inbox).unwrap();
+        assert!(control.state().active.is_none());
     }
 
     #[test]

@@ -21,6 +21,26 @@ fn progress_text_omits_an_undefined_total_and_message() {
     );
 }
 
+// senpi#4376: an MCP task's status line is a status-only update, not a progress counter.
+#[test]
+fn a_status_only_update_shows_no_counter() {
+    assert_eq!(
+        format_progress(
+            "fx/tool_1",
+            &json!({"progress":0,"message":"MCP task t: working"})
+        ),
+        "fx/tool_1 MCP task t: working"
+    );
+    assert_eq!(
+        format_progress("fx/tool_1", &json!({"progress":0})),
+        "fx/tool_1 progress 0"
+    );
+    assert_eq!(
+        format_progress("fx/tool_1", &json!({"progress":0,"total":3,"message":"m"})),
+        "fx/tool_1 progress 0/3 m"
+    );
+}
+
 #[tokio::test]
 async fn a_call_without_any_connection_fails_as_a_tool_exec_error() {
     let entry = McpToolCatalogEntry {

@@ -5,6 +5,26 @@ pub const SOCKET_SECRET_BYTES: usize = maho_socket_secret::SOCKET_SECRET_BYTES;
 pub const SOCKET_SECRET_SUFFIX: &str = ".secret";
 pub const SOCKET_SECRET_FILE_ENV: &str = "SENPI_RPC_SOCKET_SECRET_FILE";
 pub const SOCKET_HANDSHAKE_TIMEOUT_MS: u64 = 2000;
+
+/// The supervisor's bound on its engine answering a client's challenge (senpi#7055). The supervisor's loop stays
+/// idle while the engine's is busy, so this fires on time and the client hears a typed `host_overloaded` before
+/// its own handshake deadline, never a silent timeout.
+pub const CHALLENGE_BUDGET_MS: u64 = SOCKET_HANDSHAKE_TIMEOUT_MS - 500;
+
+/// A pre-auth deadline that judges the client's lateness, not this process's (senpi `preAuthDeadline`, omo#15004).
+/// After a stall (a starved runtime on a loaded host) due timers can run before the sockets are read, so a frame the
+/// client sent in time may still be unread when an ordinary timer fires. A fire later than half a window past its due
+/// time therefore grants the client a fresh window instead of expiring it; an on-time fire expires as before. The
+/// returned future settles when the deadline expired; dropping it cancels the deadline.
+pub async fn pre_auth_deadline(window: std::time::Duration) {
+    loop {
+        let due = tokio::time::Instant::now() + window;
+        tokio::time::sleep_until(due).await;
+        if tokio::time::Instant::now().saturating_duration_since(due) <= window / 2 {
+            return;
+        }
+    }
+}
 pub const WINDOWS_PIPE_PREFIX: &str = "\\\\.\\pipe\\senpi-rpc-";
 /// `path.win32.normalize` for the forms this transport accepts: separators unified, `.`/`..`
 /// resolved, and a drive or UNC prefix preserved.
@@ -133,12 +153,12 @@ pub async fn authenticate_socket(
     secret: &[u8],
 ) -> io::Result<()> {
     let mut received = vec![0; secret.len()];
-    tokio::time::timeout(
-        std::time::Duration::from_millis(SOCKET_HANDSHAKE_TIMEOUT_MS),
-        socket.read_exact(&mut received),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RPC socket handshake timed out"))??;
+    tokio::select! {
+        read = socket.read_exact(&mut received) => { read?; }
+        () = pre_auth_deadline(std::time::Duration::from_millis(SOCKET_HANDSHAKE_TIMEOUT_MS)) => {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "RPC socket handshake timed out"));
+        }
+    }
     if bool::from(received.ct_eq(secret)) {
         Ok(())
     } else {
@@ -157,6 +177,66 @@ pub async fn send_socket_handshake(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WINDOW: std::time::Duration =
+        std::time::Duration::from_millis(SOCKET_HANDSHAKE_TIMEOUT_MS);
+    /// The host's loop was starved this long: the clock moved on while no timer ran.
+    const STALL: std::time::Duration =
+        std::time::Duration::from_millis(5 * SOCKET_HANDSHAKE_TIMEOUT_MS);
+    const PAST: std::time::Duration = std::time::Duration::from_millis(1);
+
+    /// senpi#7717 rpc-preauth-deadline-starved.test.ts: a deadline that fires on time expires; one that fires a stall
+    /// late grants a fresh window, and expires once that window passes on time.
+    #[tokio::test]
+    async fn a_late_fire_grants_a_fresh_window_and_an_on_time_fire_expires() {
+        tokio::time::pause();
+        let mut on_time = Box::pin(pre_auth_deadline(WINDOW));
+        assert!(futures::poll!(&mut on_time).is_pending());
+        // The timer rounds a deadline up to the next millisecond, so on time means within `PAST` of the window.
+        tokio::time::advance(WINDOW + PAST).await;
+        assert!(futures::poll!(&mut on_time).is_ready());
+
+        let mut starved = Box::pin(pre_auth_deadline(WINDOW));
+        assert!(futures::poll!(&mut starved).is_pending());
+        tokio::time::advance(STALL + WINDOW + PAST).await;
+        assert!(futures::poll!(&mut starved).is_pending());
+        tokio::time::advance(WINDOW + PAST).await;
+        assert!(futures::poll!(&mut starved).is_ready());
+    }
+
+    /// senpi#7717 "socket secret: a secret that arrived during the stall authenticates the connection".
+    #[tokio::test]
+    async fn a_secret_that_arrived_during_a_stall_authenticates() {
+        tokio::time::pause();
+        let (mut client, mut server) = tokio::io::duplex(64);
+        let secret = [7u8; 32];
+        let mut authenticated =
+            Box::pin(async move { authenticate_socket(&mut server, &secret).await });
+        assert!(futures::poll!(&mut authenticated).is_pending());
+        client.write_all(&secret).await.unwrap();
+        tokio::time::advance(STALL + WINDOW + PAST).await;
+        let futures::task::Poll::Ready(result) = futures::poll!(&mut authenticated) else {
+            panic!("the secret that arrived in time is read");
+        };
+        result.unwrap();
+    }
+
+    /// senpi#7717 "socket secret: a client still silent a full window after the stall is disconnected".
+    #[tokio::test]
+    async fn a_client_still_silent_a_window_after_the_stall_times_out() {
+        tokio::time::pause();
+        let (_client, mut server) = tokio::io::duplex(64);
+        let mut authenticated =
+            Box::pin(async move { authenticate_socket(&mut server, &[7u8; 32]).await });
+        assert!(futures::poll!(&mut authenticated).is_pending());
+        tokio::time::advance(STALL + WINDOW + PAST).await;
+        assert!(futures::poll!(&mut authenticated).is_pending());
+        tokio::time::advance(WINDOW + PAST).await;
+        let futures::task::Poll::Ready(result) = futures::poll!(&mut authenticated) else {
+            panic!("the deadline expired");
+        };
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
     /// senpi's UNC form needs a character after the two backslashes, and that character is not a slash.
     #[test]
     fn a_bare_or_slashed_unc_prefix_is_refused() {
