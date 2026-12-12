@@ -586,7 +586,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     .await;
     let declared = send(
         &handler,
-        json!({"id":"client","type":"set_client_info","capabilities":["interactive_user"]}),
+        json!({"id":"client","type":"set_client_info","width":80,"capabilities":["interactive_user"]}),
     )
     .await;
     assert_eq!(declared["success"], true, "{declared}");
@@ -594,7 +594,7 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
         RpcConnectionHandler::create(session.clone(), Arc::new(|_| {}), Vec::new()).await;
     let declared = send(
         &input_handler,
-        json!({"id":"inputs","type":"set_client_info","capabilities":["person_inputs"]}),
+        json!({"id":"inputs","type":"set_client_info","width":80,"capabilities":["person_inputs"]}),
     )
     .await;
     assert_eq!(declared["success"], true, "{declared}");
