@@ -287,9 +287,25 @@ pub fn write_auth_file(path: &str, content: &str) -> Result<(), String> {
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
+        return Err(rename_failure_message(&error, cfg!(windows)));
     }
     Ok(())
+}
+
+/// On Windows a rename onto a file another process holds open fails with access denied or a
+/// sharing/lock violation. Say that the file may be in use and that nothing was saved, and keep
+/// the original error (with its OS code) at the end instead of a bare `rename` failure
+/// (senpi#6860). Any other failure keeps its own text.
+fn rename_failure_message(error: &std::io::Error, windows: bool) -> String {
+    let held_open = windows
+        && (error.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(error.raw_os_error(), Some(5 | 32 | 33)));
+    if !held_open {
+        return error.to_string();
+    }
+    format!(
+        "Could not replace auth.json: it may be in use, so this change was not saved. Retry after closing the file; if the error persists, check write permissions. {error}"
+    )
 }
 
 /// Unix applies `mode` best-effort. Windows ignores the mode bits and always makes a file
@@ -2007,6 +2023,20 @@ mod tests {
         );
         let (_again, flag) = repair_poisoned_pool_slots(&repaired);
         assert!(!flag);
+    }
+
+    #[test]
+    fn windows_rename_onto_a_held_file_keeps_the_original_error_and_says_it_was_not_saved() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let sharing_violation = std::io::Error::from_raw_os_error(32);
+        for error in [denied, sharing_violation] {
+            let message = rename_failure_message(&error, true);
+            assert_ne!(message, error.to_string());
+            assert!(message.ends_with(&error.to_string()), "{message}");
+            assert_eq!(rename_failure_message(&error, false), error.to_string());
+        }
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(rename_failure_message(&missing, true), missing.to_string());
     }
 
     #[test]
