@@ -21,7 +21,8 @@ use crate::pending_input_session_port::{
 };
 use crate::pending_input_store::{
     PENDING_INPUT_TRANSITION, PendingInputChange, PendingInputError, PendingInputJournal,
-    PendingInputRead, PendingInputStore, PendingInputStoreOptions, SubmitRequest,
+    PendingInputJournalRecord, PendingInputRead, PendingInputStore, PendingInputStoreOptions,
+    SubmitRequest,
 };
 use crate::pending_input_types::{
     CancelCause, MutationTarget, OperationOutcome, PendingInputEvent, PendingInputMode,
