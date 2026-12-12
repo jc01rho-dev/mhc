@@ -558,6 +558,60 @@ async fn a_task_carrying_the_parent_invocation_records_its_tool_calls_on_the_par
 }
 
 #[tokio::test]
+async fn a_carried_call_inside_a_sequential_nested_call_does_not_wait_on_its_own_queue() {
+    // Given
+    let session = test_session();
+    session
+        .agent
+        .set_tool_execution(maho_agent::types::ToolExecutionMode::Sequential);
+    let mut leaf = test_tool("leaf");
+    leaf.execute = Arc::new(|_, _, _, _| Box::pin(async { AgentToolResult::text("leaf") }));
+    session.register_tool_definition(test_definition("leaf"), empty_source_info(), leaf);
+    for (name, child) in [("middle", "leaf"), ("root", "middle")] {
+        let weak = session.weak_accessor();
+        let mut tool = test_tool(name);
+        tool.execute = Arc::new(move |_, _, _, _| {
+            let session = weak().expect("live session");
+            Box::pin(async move {
+                let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+                let parent = maho_ext_api::current_parent_invocation()
+                    .expect("the running tool's invocation");
+                let called =
+                    tokio::spawn(maho_ext_api::with_parent_invocation(parent, async move {
+                        maho_ext_api::ExtensionSessionActions::execute_tool(
+                            &actions,
+                            child,
+                            serde_json::json!({}),
+                            Default::default(),
+                        )
+                        .await
+                        .is_ok()
+                    }))
+                    .await
+                    .expect("spawned call");
+                assert!(called);
+                AgentToolResult::text(name)
+            })
+        });
+        session.register_tool_definition(test_definition(name), empty_source_info(), tool);
+    }
+    session.set_active_tools_by_name(vec!["root".into(), "middle".into(), "leaf".into()]);
+    // When
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.execute_tool("root", serde_json::json!({}), Default::default()),
+    )
+    .await
+    .expect("the carried calls finish")
+    .expect("root");
+    // Then
+    let nested = result.nested_calls.expect("nested record");
+    assert_eq!(nested.calls.len(), 2);
+    assert_eq!(nested.calls[1].id, format!("{}/1", nested.calls[0].id));
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn nested_execute_tool_records_real_calls_and_persists_parent_result() {
     // Given
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());

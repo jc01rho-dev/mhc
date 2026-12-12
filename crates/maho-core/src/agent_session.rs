@@ -3615,7 +3615,7 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
             // invocation it carried over names the parent the call belongs to (senpi#8086).
             let carried = if NESTED_TOOL_SCOPE.try_with(|_| ()).is_err() {
                 maho_ext_api::current_parent_invocation()
-                    .and_then(|parent| parent.0.downcast_ref::<NestedToolScope>().cloned())
+                    .and_then(|parent| parent.0.downcast_ref::<(NestedToolScope, bool)>().cloned())
             } else {
                 None
             };
@@ -3631,7 +3631,11 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
                 false,
             );
             let outcome = match carried {
-                Some(scope) => NESTED_TOOL_SCOPE.scope(scope, execution).await,
+                Some((scope, queue_held)) => {
+                    NESTED_TOOL_QUEUE_HELD
+                        .scope(queue_held, NESTED_TOOL_SCOPE.scope(scope, execution))
+                        .await
+                }
                 None => execution.await,
             };
             outcome.map_err(|error| maho_ext_api::ExecuteToolError {
@@ -17259,7 +17263,7 @@ impl AgentSession {
                 let recorder = parent.unwrap_or_else(|| Arc::new(Mutex::new(Default::default())));
                 let scope: NestedToolScope =
                     (id.clone(), recorder.clone(), Arc::new(AtomicU64::new(1)));
-                let carried = maho_ext_api::ParentInvocation(Arc::new(scope.clone()));
+                let carried = maho_ext_api::ParentInvocation(Arc::new((scope.clone(), queue_held)));
                 let mut result = NESTED_TOOL_QUEUE_HELD
                     .scope(
                         queue_held,

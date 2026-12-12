@@ -1,7 +1,7 @@
 //! Port of senpi builtin/hooks/hook-state-cache.ts: the hook configuration and trust state, cached by file
 //! modification time, so `tool_call` and `tool_result` hooks read no file within a turn.
 
-use crate::claude_plugins::ClaudeLocations;
+use crate::claude_plugins::{ClaudeLocations, plugin_source_files};
 use crate::config_loader::{HookConfigLoaderOptions, load_hook_config_files};
 use crate::trust::HookTrustStorageScope;
 use crate::trust_state_json::empty_hook_trust_state;
@@ -199,12 +199,14 @@ fn fingerprint(options: &HookConfigLoaderOptions, project_trusted: bool) -> Stri
         ("trust", trust_files),
         (
             "claude",
-            vec![
+            [
                 claude.user_settings_path(),
                 cwd.join(".claude").join("settings.json"),
                 cwd.join(".claude").join("settings.local.json"),
-                claude.claude_dir.join("plugins"),
-            ],
+            ]
+            .into_iter()
+            .chain(plugin_source_files(&claude, cwd))
+            .collect(),
         ),
     ];
     let mut parts = vec![
