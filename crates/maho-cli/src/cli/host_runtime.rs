@@ -1697,7 +1697,8 @@ pub fn open_profile_session_manager(
             Some(profile.runtime.cwd.as_str()),
             identity,
         ),
-        None if profile.speculative => Ok(SessionManager::in_memory(
+        // senpi#7580: `persistence: "none"` is this session's `--no-session`.
+        None if profile.speculative || profile.memory_only => Ok(SessionManager::in_memory(
             &profile.runtime.cwd,
             identity,
             None,

@@ -312,6 +312,7 @@ mod tests {
             spawned_by: None,
             session_start_reason: None,
             persona: None,
+            memory_only: false,
             speculative: false,
             telemetry_consent: None,
         }
