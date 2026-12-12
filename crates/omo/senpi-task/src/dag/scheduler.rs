@@ -933,7 +933,7 @@ fn cancel_run(
             | crate::dag::types::DagRunStatus::Failed
             | crate::dag::types::DagRunStatus::Cancelled
     ) {
-        return Ok(());
+        return cancel_revived_children(context, &snapshot, reason);
     }
     {
         let mut started = context
@@ -961,6 +961,37 @@ fn cancel_run(
         .unwrap_or_else(PoisonError::into_inner) = Some(result.clone());
     context.state.cancellation_completed_condvar.notify_all();
     result
+}
+
+/// A settled run keeps its status when cancelled, but it can still own live children: the child of
+/// a node a message revived (the revival watcher records how it ended), and a finished node's child
+/// that resumed on its own, which no node runs. Cancelling stops every one of them, and a repeated
+/// cancel is what finishes a stop that was refused.
+fn cancel_revived_children(
+    context: &DagSchedulerContext,
+    snapshot: &DagRunRecordV1,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    let mut task_ids: Vec<String> = snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.state == DagNodeState::Running)
+        .filter_map(|node| node.task_id.clone())
+        .collect();
+    for task in context.task_manager.live_owned_tasks(&snapshot.run_id) {
+        if !task_ids.contains(&task.task_id) {
+            task_ids.push(task.task_id);
+        }
+    }
+    let mut failure: Option<String> = None;
+    for task_id in &task_ids {
+        if let Err(error) = cancel_task(context, task_id, reason)
+            && failure.is_none()
+        {
+            failure = Some(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// `await context.cancellationCompleted`: blocks until the in-flight cancellation has stored its
@@ -994,6 +1025,19 @@ fn perform_cancellation(context: &DagSchedulerContext, reason: Option<&str>) -> 
     let mut cancellation_failure: Option<String> = None;
     for task_id in &attached_task_ids {
         if let Err(error) = cancel_task(context, task_id, reason)
+            && cancellation_failure.is_none()
+        {
+            cancellation_failure = Some(error.to_string());
+        }
+    }
+    // The run also owns children no node is attached to any more: a finished node's child that
+    // resumed on its own, and the child of a node an amendment removed.
+    let run_id = context.journal.snapshot().run_id;
+    for task in context.task_manager.live_owned_tasks(&run_id) {
+        if attached_task_ids.contains(&task.task_id) {
+            continue;
+        }
+        if let Err(error) = cancel_task(context, &task.task_id, reason)
             && cancellation_failure.is_none()
         {
             cancellation_failure = Some(error.to_string());
@@ -1352,6 +1396,13 @@ fn admit_frontier(
                         attach_or_fail(context, &node_id, result)?;
                     }
                 }
+                Ok(OwnedStartResult::OwnerConflict { task_id, .. }) => {
+                    if supersede_leftover_child(context, &node_id, &task_id)? {
+                        // The leftover is gone: the node starts afresh in the next pass.
+                        lease_denied = true;
+                        next_denied.push(node_id);
+                    }
+                }
                 Ok(OwnedStartResult::NotStarted(StartResult::ResidencyDenied {
                     reason,
                     cause,
@@ -1511,6 +1562,49 @@ fn emit_completed_waves(
     Ok(())
 }
 
+/// A live child of an earlier attempt of this node (its owner stamp differs from the node's
+/// current one) is never adopted, reused or run beside: it is stopped, and the node starts afresh
+/// only once it is gone. A child that cannot be stopped fails the node instead. Returns whether the
+/// node may start again.
+fn supersede_leftover_child(
+    context: &DagSchedulerContext,
+    node_id: &DagNodeId,
+    task_id: &str,
+) -> Result<bool, crate::dag::store::DagStoreError> {
+    let stopped = cancel_task(
+        context,
+        task_id,
+        Some("superseded by the run's current definition"),
+    )
+    .is_ok()
+        && task_record(context, task_id).is_none_or(|record| record.status.is_terminal());
+    if !stopped {
+        fail_node(
+            context,
+            node_id,
+            DagNodeErrorCode::StartFailed,
+            &format!(
+                "task {task_id} of a superseded attempt or removed node is still live and could not be stopped"
+            ),
+        )?;
+    }
+    Ok(stopped)
+}
+
+fn task_record(context: &DagSchedulerContext, task_id: &str) -> Option<TaskRecord> {
+    #[cfg(test)]
+    if let Some(record) = context
+        .task_port
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|port| port.get_task(task_id))
+    {
+        return Some(record);
+    }
+    context.task_manager.get(task_id)
+}
+
 fn attach_or_fail(
     context: &DagSchedulerContext,
     node_id: &DagNodeId,
@@ -1520,39 +1614,16 @@ fn attach_or_fail(
         OwnedStartResult::Started { task, reused } => {
             attach_started(context, node_id, &task, reused)
         }
-        OwnedStartResult::OwnerConflict { task_id, .. } => {
-            #[cfg(test)]
-            let record = context
-                .task_port
-                .lock()
-                .unwrap()
-                .as_ref()
-                .and_then(|port| port.get_task(&task_id))
-                .or_else(|| context.task_manager.get(&task_id));
-            #[cfg(not(test))]
-            let record = context.task_manager.get(&task_id);
-            let Some(record) = record else {
-                return fail_node(
-                    context,
-                    node_id,
-                    DagNodeErrorCode::StartFailed,
-                    &format!("DAG owner-conflict task {task_id} is unavailable"),
-                );
-            };
-            attach_started(
-                context,
-                node_id,
-                &crate::manager::types::StartedTask {
-                    task_id,
-                    status: record.status,
-                    name: record.name.unwrap_or_default(),
-                    resolved_model: record.resolved_model,
-                    queue_position: None,
-                    name_warning: None,
-                },
-                true,
-            )
-        }
+        // `admit_frontier` stops a leftover child of an earlier attempt before a result gets here;
+        // one that still arrives is never adopted.
+        OwnedStartResult::OwnerConflict { task_id, .. } => fail_node(
+            context,
+            node_id,
+            DagNodeErrorCode::StartFailed,
+            &format!(
+                "task {task_id} of a superseded attempt or removed node is still live and could not be stopped"
+            ),
+        ),
         OwnedStartResult::Held { pause_seq } => {
             context.journal.append(DagRunEventPayload::RunPaused {
                 reason: Some("user_stop".into()),
@@ -1993,7 +2064,7 @@ fn owner(context: &DagSchedulerContext, node_id: &DagNodeId) -> DagTaskOwner {
     owner_of(&context.journal.snapshot(), node_id)
 }
 
-fn owner_of(record: &DagRunRecordV1, node_id: &DagNodeId) -> DagTaskOwner {
+pub(crate) fn owner_of(record: &DagRunRecordV1, node_id: &DagNodeId) -> DagTaskOwner {
     let exec_attempt = node_by_id(record, node_id)
         .ok()
         .and_then(|node| node.exec_attempt);
