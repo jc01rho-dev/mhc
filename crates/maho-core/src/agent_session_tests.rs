@@ -5395,9 +5395,10 @@ fn an_ahead_order_sorts_below_the_smallest_outstanding_reservation() {
     assert_eq!(session.reserve_queued_input_order(), 11);
     let ahead = session.order_ahead_of_queued();
     assert_eq!(ahead, 8, "below the queued floor, never a reserved order");
-    // Claiming a reservation moves it into the queue, where the floor still reads it.
+    // Claiming a reservation moves it into the queue, where the floor still reads it: the floor stays the
+    // queued 9 (the claimed 10 sits above it), so the next ahead order is still 8.
     session.record_queued_input("claimed", StreamingBehavior::FollowUp, Some(10), None, None);
-    assert_eq!(session.order_ahead_of_queued(), 7);
+    assert_eq!(session.order_ahead_of_queued(), 8);
 }
 
 /// At the 0 floor the gap shift moves outstanding reservations with the queue and the counter, so a
