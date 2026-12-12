@@ -40,12 +40,22 @@ fn is_text_name(name: &str) -> bool {
         .is_some_and(|extension| TEXT_EXTENSIONS.contains(&extension.as_str()))
 }
 
-/// `firstNonTextFile`: the first file under `dir` that is not instruction text, relative to `dir`;
-/// `None` when there is none. Entries come in Node `readdirSync` order.
+/// `firstNonTextFile`: why `dir` (under `root`) is not only instruction text, from its first offending entry in
+/// Node `readdirSync` order: a symlink (it can point anywhere, so nothing proves it is text), the `mcp.json`
+/// sidecar, or another bundled file. `None` when everything is text.
 fn first_non_text_file(dir: &Path, root: &Path) -> std::io::Result<Option<String>> {
     for entry in crate::utils::read_dir_sorted(dir)? {
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
+        let relative = path
+            .strip_prefix(root)
+            .map(|stripped| stripped.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+            .replace('\\', "/");
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            return Ok(Some(format!("symlink {relative}")));
+        }
+        if file_type.is_dir() {
             if let Some(found) = first_non_text_file(&path, root)? {
                 return Ok(Some(found));
             }
@@ -55,11 +65,11 @@ fn first_non_text_file(dir: &Path, root: &Path) -> std::io::Result<Option<String
         if is_text_name(&name) {
             continue;
         }
-        let relative = path
-            .strip_prefix(root)
-            .map(|stripped| stripped.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
-        return Ok(Some(relative.replace('\\', "/")));
+        return Ok(Some(if relative == "mcp.json" {
+            relative
+        } else {
+            format!("bundled file {relative}")
+        }));
     }
     Ok(None)
 }
@@ -95,8 +105,7 @@ pub fn untrusted_project_skill_blockers(skill_file: &str) -> Vec<String> {
         return reasons;
     };
     match first_non_text_file(dir, dir) {
-        Ok(Some(bundled)) if bundled == "mcp.json" => reasons.push("mcp.json".to_owned()),
-        Ok(Some(bundled)) => reasons.push(format!("bundled file {bundled}")),
+        Ok(Some(reason)) => reasons.push(reason),
         Ok(None) => {}
         Err(_) => reasons.push("unreadable skill folder".to_owned()),
     }
@@ -125,7 +134,7 @@ pub fn untrusted_project_skill_diagnostics(skills: &[UntrustedSkill]) -> Vec<Res
                 kind: None,
                 hint: None,
                 message: format!(
-                    "Skill not loaded: {display} can run code or widen tools ({}) and this project is not trusted. Trust the project with /trust (or start with --approve) to load it.",
+                    "Skill not loaded: {display} can run code or widen tools ({}) and this project is not trusted. Trust the project with /trust and restart (or start with --approve) to load it.",
                     reasons.join(", ")
                 ),
                 path: Some(path.clone()),
@@ -219,6 +228,21 @@ mod tests {
         assert_eq!(
             untrusted_project_skill_blockers(&permission.to_string_lossy()),
             vec!["permission frontmatter".to_owned()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_entry_blocks_as_a_symlink() {
+        let dir = crate::test_support::isolated_tempdir();
+        let file = skill(dir.path().join("skills").as_path(), "linked", "", &[]);
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&target).expect("target");
+        std::os::unix::fs::symlink(&target, file.parent().expect("skill dir").join("refs.md"))
+            .expect("symlink");
+        assert_eq!(
+            untrusted_project_skill_blockers(&file.to_string_lossy()),
+            vec!["symlink refs.md".to_owned()]
         );
     }
 

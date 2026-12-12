@@ -15975,6 +15975,11 @@ impl AgentSession {
         self.state().cwd.clone()
     }
 
+    /// The trust decision as cached on the settings manager; it never reads the trust store.
+    pub fn is_project_trusted(&self) -> bool {
+        self.with_settings_manager(|settings| settings.is_project_trusted())
+    }
+
     pub fn session_id(&self) -> String {
         self.with_session_manager(|manager| manager.session_id().to_owned())
     }

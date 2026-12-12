@@ -174,8 +174,12 @@ pub async fn run(
                         Some(session_id),
                     );
                     // senpi `resolveAccountPin`: the project's settings count only when the session trusted it.
-                    let project_trusted = trusted_session
-                        .with_settings_manager(|settings| settings.is_project_trusted());
+                    // The bare captured session can be a different project than `cwd` (the session was replaced, or
+                    // the mode now serves another folder), so a cwd that is not the active session's own counts as
+                    // untrusted and the project's settings file is not read at all.
+                    let project_trusted = active_session_cwd(&trusted_session)
+                        == Some(cwd.to_owned())
+                        && trusted_session.is_project_trusted();
                     let settings_pin = maho_ext_anthropic_subscription::settings::load_from_disk(
                         std::path::Path::new(cwd),
                         std::path::Path::new(&agent_dir),
@@ -1115,10 +1119,30 @@ fn startup_theme_settings_manager(
         false,
     )
 }
+/// The cwd the active session's manager was opened for, so a pin resolver must not read another project's
+/// settings through a replaced session. (Named unlike the local `session_cwd` above so the closure can call it.)
+fn active_session_cwd(session: &maho_core::agent_session::AgentSession) -> Option<String> {
+    Some(session.with_session_manager(|manager| manager.cwd().to_owned()))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_session_cwd_names_the_folder_the_session_was_built_for() {
+        let dir = tempfile::tempdir().expect("project");
+        let session = theme_session(maho_core::settings_manager::Settings::default(), dir.path());
+        // The pin resolver gates on this equality, so another folder must never compare equal.
+        assert_eq!(
+            active_session_cwd(&session),
+            Some(dir.path().to_string_lossy().into_owned())
+        );
+        assert_ne!(
+            active_session_cwd(&session),
+            Some("another/project".to_owned())
+        );
+    }
 
     /// A real `AgentSession` whose settings manager holds `global` **in memory**
     /// (`SettingsManager::in_memory`), with `agent_dir` on an isolated temp dir. Building the real

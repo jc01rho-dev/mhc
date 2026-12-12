@@ -572,7 +572,10 @@ pub async fn resolve_launch_project_trust_with(
     }
     // Undecided: no override, extension answer, saved decision or always/never default decided it, and the prompt
     // could not run (no UI) or was dismissed. A host that can ask later (a mid-session switch) may.
+    // A folder with nothing gated has nothing to ask: it is untrusted unless a "yes" is saved, and no prompt or
+    // warning follows (senpi 243828491f keeps `shouldResolveProjectTrust` false there).
     let decided = config.project_trust_override.is_some()
+        || !has_trust_requiring_resources
         || extension_decided
         || store_failed
         || saved.is_some()

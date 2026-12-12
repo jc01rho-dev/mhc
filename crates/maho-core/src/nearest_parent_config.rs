@@ -60,7 +60,7 @@ static ACCOUNT_HOME_DIR: std::sync::LazyLock<Option<PathBuf>> =
 /// True when `path` is a folder any local user may write to (its mode's others-write bit), which makes an ancestor
 /// `<cfg>` inside it untrustworthy: anyone could have created it (senpi `projectSettingsDirectory`).
 #[cfg(unix)]
-fn is_world_writable_dir(path: &Path) -> bool {
+pub(crate) fn is_world_writable_dir(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(path)
         .map(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o002 != 0)
@@ -68,8 +68,13 @@ fn is_world_writable_dir(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_world_writable_dir(_path: &Path) -> bool {
+pub(crate) fn is_world_writable_dir(_path: &Path) -> bool {
     false
+}
+
+/// [`is_world_writable_dir`] for a stored path string, so the skill walk need not rebuild a `Path`.
+pub(crate) fn is_world_writable_dir_str(path: &str) -> bool {
+    is_world_writable_dir(Path::new(path))
 }
 
 pub fn find_nearest_parent_config_dir(

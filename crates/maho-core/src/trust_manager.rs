@@ -593,6 +593,49 @@ mod tests {
     }
 
     #[test]
+    fn a_permissions_approved_only_folder_asks_for_trust() {
+        let found = gated_with(".omo/permissions-approved.jsonl");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].ends_with("permissions-approved.jsonl"),
+            "{found:?}"
+        );
+    }
+
+    // The legacy config dirs (`.pi`, `.senpi`) gate the same files and folders as the current one.
+    #[test]
+    fn legacy_config_dirs_gate_the_same_content() {
+        for relative in [
+            ".pi/settings.json",
+            ".senpi/settings.json",
+            ".pi/mcp.json",
+            ".senpi/codemode.json",
+            ".pi/loop.md",
+            ".senpi/permissions-approved.jsonl",
+        ] {
+            let found = gated_with(relative);
+            assert!(
+                found.iter().any(|path| path.ends_with(relative)),
+                "{relative}: {found:?}"
+            );
+        }
+        for relative in [
+            ".pi/skills/",
+            ".senpi/extensions/",
+            ".pi/prompts/",
+            ".senpi/themes/",
+        ] {
+            let found = gated_with(relative);
+            assert!(
+                found
+                    .iter()
+                    .any(|path| path.ends_with(relative.trim_end_matches('/'))),
+                "{relative}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_codemode_json_only_folder_asks_for_trust() {
         let found = gated_with(".omo/codemode.json");
         assert_eq!(found.len(), 1, "{found:?}");

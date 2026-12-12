@@ -238,7 +238,12 @@ pub fn load_from_disk(
         global_path,
         revision(&global_path),
         project_path,
-        revision(&project_path)
+        // An untrusted load never reads the project's settings, not even to fingerprint them.
+        if project_trusted {
+            revision(&project_path)
+        } else {
+            "untrusted".to_owned()
+        }
     );
     let mut cache = disk_cache().lock().expect("settings disk cache");
     if cache.as_ref().is_none_or(|cached| cached.key != key) {

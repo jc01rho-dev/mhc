@@ -2839,7 +2839,7 @@ impl DefaultPackageManager<'_> {
             // skill that can run code or widen tools waits for trust, and is reported with why.
             // Every other kind in the project config dir stays trust-gated below.
             locations.push((project_base.clone(), SourceScope::Project, None));
-            for path in collect_ancestor_agents_skill_dirs(&cwd)
+            for path in collect_ancestor_agents_skill_dirs(&cwd, trusted)
                 .into_iter()
                 .filter(|path| path != &user_agents)
             {
@@ -3233,22 +3233,34 @@ pub fn find_git_repo_root(start_dir: &str) -> Option<String> {
     }
 }
 
-/// senpi collectAncestorAgentsSkillDirs.
-pub fn collect_ancestor_agents_skill_dirs(start_dir: &str) -> Vec<String> {
+/// senpi `collectAncestorAgentsSkillDirs`. Upstream applies no world-writable skip here (its `projectSettingsDirectory`
+/// skip is settings-only), but an untrusted project also loads ancestors above the git root, so a world-writable
+/// ancestor above the root contributes its `<dir>/.agents/skills` only when trusted; at or below the root it counts
+/// either way (docs/divergences.md SD-24).
+pub fn collect_ancestor_agents_skill_dirs(start_dir: &str, project_trusted: bool) -> Vec<String> {
     let mut skill_dirs: Vec<String> = Vec::new();
     let resolved_start_dir = crate::paths::lexical_resolve(start_dir);
     let git_repo_root = find_git_repo_root(&resolved_start_dir);
 
     let mut dir = resolved_start_dir;
     loop {
-        skill_dirs.push(
-            std::path::Path::new(&dir)
-                .join(".agents")
-                .join("skills")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        if git_repo_root.as_deref() == Some(dir.as_str()) {
+        let is_git_root = git_repo_root.as_deref() == Some(dir.as_str());
+        // senpi `projectSettingsDirectory`: an ancestor inside a world-writable folder can be created by any local
+        // user, so for an untrusted project the walk above the git root skips it (below the root the folder is the
+        // project's own tree either way).
+        let skip_world_writable = !project_trusted
+            && !is_git_root
+            && crate::nearest_parent_config::is_world_writable_dir_str(&dir);
+        if !skip_world_writable {
+            skill_dirs.push(
+                std::path::Path::new(&dir)
+                    .join(".agents")
+                    .join("skills")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        if is_git_root {
             break;
         }
         let parent = std::path::Path::new(&dir)
@@ -3397,10 +3409,44 @@ mod discovery_tests {
         let nested = repo.join("a").join("b");
         std::fs::create_dir_all(&nested).expect("mkdir");
         std::fs::create_dir_all(repo.join(".git")).expect("mkdir");
-        let dirs = collect_ancestor_agents_skill_dirs(&nested.to_string_lossy());
+        let dirs = collect_ancestor_agents_skill_dirs(&nested.to_string_lossy(), true);
         assert_eq!(dirs.len(), 3);
         assert!(dirs[0].replace('\\', "/").ends_with("a/b/.agents/skills"));
         assert!(dirs[2].replace('\\', "/").ends_with("repo/.agents/skills"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_walk_skips_a_world_writable_ancestor_above_the_git_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writable = dir.path().join("writable");
+        let repo = writable.join("repo");
+        let nested = repo.join("a");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir");
+        std::fs::create_dir_all(writable.join(".agents/skills")).expect("skills");
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let nested = nested.to_string_lossy().into_owned();
+        // The world-writable ancestor above the root drops out for an untrusted project; the root and below stay.
+        // (CI's temp root is world-writable itself, so it drops for the untrusted walk too.)
+        let untrusted = collect_ancestor_agents_skill_dirs(&nested, false);
+        assert!(
+            !untrusted
+                .iter()
+                .any(|d| d.replace('\\', "/").ends_with("writable/.agents/skills"))
+        );
+        assert!(
+            untrusted
+                .iter()
+                .any(|d| d.replace('\\', "/").ends_with("repo/.agents/skills"))
+        );
+        let trusted = collect_ancestor_agents_skill_dirs(&nested, true);
+        assert!(
+            trusted
+                .iter()
+                .any(|d| d.replace('\\', "/").ends_with("writable/.agents/skills"))
+        );
     }
 }
 

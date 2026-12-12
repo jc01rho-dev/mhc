@@ -803,7 +803,7 @@ pub fn build_loaded_resources(
         add_skill_notice(
             &mut view,
             "Project skills not loaded",
-            "This project is not trusted, so its skills that can run code or widen tools did not load. Use /trust to load them.",
+            "This project is not trusted, so its skills that can run code or widen tools did not load. Use /trust and restart to load them.",
             &untrusted_skills,
         );
         add_skill_notice(

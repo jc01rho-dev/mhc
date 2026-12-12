@@ -115,6 +115,23 @@ fn save_project_trust_prompt_result(trust_store: &ProjectTrustStore, result: &Pr
     }
 }
 
+/// An unreadable trust store fails closed and says why (senpi `trustStore.get` throws).
+fn report_unreadable_trust_store(
+    options: &ResolveProjectTrustedOptions<'_>,
+    error: impl std::fmt::Display,
+) {
+    let message = format!(
+        "Project trust store unreadable; not trusting {}: {error}",
+        options.cwd
+    );
+    match options.on_trust_store_error {
+        Some(report) => report(&message),
+        None => {
+            let _ = crate::output_guard::maho_write_stderr(&format!("Warning: {message}\n"));
+        }
+    }
+}
+
 pub async fn resolve_project_trusted(options: ResolveProjectTrustedOptions<'_>) -> bool {
     if let Some(trust_override) = options.trust_override {
         return trust_override;
@@ -123,7 +140,13 @@ pub async fn resolve_project_trusted(options: ResolveProjectTrustedOptions<'_>) 
         // senpi `resolveProjectTrusted` after 243828491f: a folder with nothing gated is trusted only by a saved
         // "yes". The dynamic "vacuous" basis that would ask again when content appears mid-session is out of scope
         // for the static trust model; such a folder waits for its next launch. An unreadable store fails closed.
-        return matches!(options.trust_store.get(options.cwd), Ok(Some(true)));
+        return match options.trust_store.get(options.cwd) {
+            Ok(saved) => saved == Some(true),
+            Err(error) => {
+                report_unreadable_trust_store(&options, error);
+                false
+            }
+        };
     }
 
     if let Some(emit) = options.emit_project_trust {
@@ -150,17 +173,7 @@ pub async fn resolve_project_trusted(options: ResolveProjectTrustedOptions<'_>) 
         Ok(Some(decision)) => return decision,
         Ok(None) => {}
         Err(error) => {
-            let message = format!(
-                "Project trust store unreadable; not trusting {}: {error}",
-                options.cwd
-            );
-            match options.on_trust_store_error {
-                Some(report) => report(&message),
-                None => {
-                    let _ =
-                        crate::output_guard::maho_write_stderr(&format!("Warning: {message}\n"));
-                }
-            }
+            report_unreadable_trust_store(&options, error);
             return false;
         }
     }
@@ -303,6 +316,31 @@ mod tests {
             })
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_store_reports_and_does_not_trust_a_clean_folder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let trust_store = ProjectTrustStore::new(&tmp.path().to_string_lossy());
+        std::fs::write(trust_store.trust_path(), "not json").expect("corrupt trust.json");
+        let seen = std::sync::Mutex::new(Vec::<String>::new());
+        let report = |message: &str| {
+            seen.lock().expect("reports").push(message.to_owned());
+        };
+        assert!(
+            !resolve_project_trusted(ResolveProjectTrustedOptions {
+                cwd: "/definitely/not/a/project",
+                trust_store: &trust_store,
+                trust_override: None,
+                default_project_trust: None,
+                emit_project_trust: None,
+                project_trust_context: &NoUi,
+                on_extension_error: None,
+                on_trust_store_error: Some(&report),
+            })
+            .await
+        );
+        assert_eq!(seen.lock().expect("reports").len(), 1);
     }
 
     #[tokio::test]

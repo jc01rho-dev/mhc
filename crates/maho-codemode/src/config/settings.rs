@@ -135,18 +135,9 @@ pub struct LoadedCodemodeSettings {
     pub warnings: Vec<String>,
 }
 
-/// The session's codemode settings (senpi `loadCodemodeSettingsFromDisk`): the project file first, then the
-/// user's.
-pub async fn load_codemode_settings(
-    cwd: &Path,
-    home_dir: &Path,
-) -> Result<LoadedCodemodeSettings, std::io::Error> {
-    load_codemode_settings_for_project(cwd, home_dir, true).await
-}
-
-/// [`load_codemode_settings`] under the caller's decided project trust (senpi codemode `settings.ts`
-/// `projectTrusted` option, 243828491f): the project's `codemode.json` is project content, so an untrusted
-/// project does not read it and falls back to the user's own file.
+/// The session's codemode settings (senpi `loadCodemodeSettingsFromDisk`) under the caller's decided project trust for
+/// 243828491f: the project's `codemode.json` is project content, so an untrusted project does not read it and
+/// falls back to the user's own file.
 pub async fn load_codemode_settings_for_project(
     cwd: &Path,
     home_dir: &Path,

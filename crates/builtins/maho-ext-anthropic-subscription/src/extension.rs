@@ -3,16 +3,20 @@ use maho_ext_api::{
 };
 use std::sync::Arc;
 
-/// senpi `projectTrusted()` from `session-project-trust.ts`: the session's decided project trust. The fork keeps a
-/// static trust fixed at session creation, so the value captured at `session_start` is the decision for the whole
-/// session. `None` means no session has bound yet, and nothing trusts the project then.
-pub type ProjectTrustSource = Arc<std::sync::Mutex<Option<bool>>>;
+/// The session's live project trust (its `is_project_trusted` closure).
+pub type ProjectTrustFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// senpi `projectTrusted()` from `session-project-trust.ts`: the bound session's live project trust, read on every
+/// turn, so a trust withdrawn mid-session (leaving Full access) stops the project settings at once, as the loop and
+/// codemode lanes read it. `None` means no session has bound yet, and nothing trusts the project then.
+pub type ProjectTrustSource = Arc<std::sync::Mutex<Option<ProjectTrustFn>>>;
 
 fn read_project_trust(source: &ProjectTrustSource) -> bool {
-    *source
+    let trusted = source
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        == Some(true)
+        .clone();
+    trusted.is_some_and(|trusted| trusted())
 }
 
 pub struct AnthropicSubscriptionExtension {
@@ -21,8 +25,8 @@ pub struct AnthropicSubscriptionExtension {
     pub settings: Arc<dyn Fn() -> crate::settings::ProviderSettings + Send + Sync>,
     pub registry: Arc<tokio::sync::Mutex<crate::session_stream::SessionRegistry>>,
     pub watch: Arc<std::sync::Mutex<crate::tool_watch::ToolWatch>>,
-    /// senpi `projectTrusted()`: the session's decided project trust, written at `session_start`. Empty until a
-    /// session binds, and for a host that never binds one.
+    /// senpi `projectTrusted()`: the session's live project trust, bound at `session_start`. Empty until a session
+    /// binds, and for a host that never binds one.
     pub project_trusted: ProjectTrustSource,
 }
 
@@ -67,7 +71,7 @@ impl AnthropicSubscriptionExtension {
         cwd: std::path::PathBuf,
         agent_dir: std::path::PathBuf,
         environment: std::collections::BTreeMap<String, String>,
-        project_trusted: Option<bool>,
+        project_trusted: Option<ProjectTrustFn>,
     ) -> Self {
         let oauth = Arc::new(crate::oauth_login::AnthropicSubscriptionOAuth {
             cli: crate::oauth_login::ClaudeCliLoginContext {
@@ -213,7 +217,7 @@ pub fn models_for(long_context: bool) -> Vec<ProviderModelConfig> {
 
 impl Extension for AnthropicSubscriptionExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        // The bound session's decided trust, captured from its `session_start` (senpi `projectTrusted()`).
+        // The bound session's live trust closure, taken from its `session_start` (senpi `projectTrusted()`).
         let session_trusted = self.project_trusted.clone();
         api.on(
             EventKind::SessionStart,
@@ -224,7 +228,7 @@ impl Extension for AnthropicSubscriptionExtension {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) =
                         // The raw host closure, as the compaction lane reads it: no active-runtime assertion here.
-                        Some((ctx.is_project_trusted_fn)());
+                        Some(ctx.is_project_trusted_fn.clone());
                     Ok(EventResult::None)
                 })
             }),
@@ -294,6 +298,21 @@ impl Extension for AnthropicSubscriptionExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The disk-settings fallback reads the bound session's trust on every turn: leaving Full access withdraws it
+    /// mid-session, and the next turn no longer reads the project's settings.
+    #[test]
+    fn the_bound_project_trust_is_read_live_on_every_turn() {
+        let trusted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let source: ProjectTrustSource = Arc::default();
+        assert!(!read_project_trust(&source), "no session bound yet");
+        let live = trusted.clone();
+        *source.lock().expect("trust source") = Some(Arc::new(move || {
+            live.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        assert!(read_project_trust(&source));
+        trusted.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!read_project_trust(&source));
+    }
     #[test]
     fn a_refused_long_context_plans_legacy_ids_at_the_standard_window() {
         let window = |long_context: bool, id: &str| {

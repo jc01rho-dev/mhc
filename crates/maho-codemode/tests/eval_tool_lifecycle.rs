@@ -373,7 +373,7 @@ async fn resolved_file_and_environment_capacity_is_enforced_by_callable() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join(".omo")).unwrap();
         std::fs::write(root.path().join(".omo/codemode.json"), file.to_string()).unwrap();
-        let mut loaded = load_codemode_settings(root.path(), root.path())
+        let mut loaded = load_codemode_settings_for_project(root.path(), root.path(), true)
             .await
             .unwrap();
         assert!(loaded.warnings.is_empty());
