@@ -179,13 +179,15 @@ impl AccountHttp {
             .as_array()
             .cloned())
     }
+    fn keyring_body(request: KeyringAppendRequest) -> Value {
+        json!({"record":request.record,"base_seq":request.base_seq,"link":request.link,"keyring_link":request.keyring_link,"record_sig":request.record_sig,"wraps":request.wraps})
+    }
     async fn append(
         &self,
         path: &str,
         method: &'static str,
-        request: KeyringAppendRequest,
+        body: Value,
     ) -> EngineResult<AppendResult> {
-        let body = json!({"record":request.record,"base_seq":request.base_seq,"link":request.link,"keyring_link":request.keyring_link,"record_sig":request.record_sig,"wraps":request.wraps});
         let (status, body) = self.send(method, path, Some(body)).await?;
         if (200..300).contains(&status) {
             return body["seq"]
@@ -210,10 +212,26 @@ impl AccountHttp {
         }))
     }
     pub async fn append_keys(&self, request: KeyringAppendRequest) -> EngineResult<AppendResult> {
-        self.append("/v1/sync/keys", "PUT", request).await
+        self.append("/v1/sync/keys", "PUT", Self::keyring_body(request))
+            .await
+    }
+    /// The first device's genesis (#13335, #14433): the same keyring route, carrying the genesis
+    /// body and its two wraps.
+    pub async fn append_genesis(
+        &self,
+        request: &crate::sync::genesis::GenesisAppend,
+    ) -> EngineResult<AppendResult> {
+        let body =
+            serde_json::to_value(request).map_err(|error| EngineError::Other(error.to_string()))?;
+        self.append("/v1/sync/keys", "PUT", body).await
     }
     pub async fn recovery_join(&self, request: KeyringAppendRequest) -> EngineResult<AppendResult> {
-        self.append("/v1/sync/recovery/join", "POST", request).await
+        self.append(
+            "/v1/sync/recovery/join",
+            "POST",
+            Self::keyring_body(request),
+        )
+        .await
     }
     pub async fn state(&self) -> EngineResult<Option<AccountState>> {
         let body = self.read("/v1/sync/state").await?;

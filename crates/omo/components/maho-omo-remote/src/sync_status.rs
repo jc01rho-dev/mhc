@@ -417,7 +417,22 @@ async fn read_account(ctx: &RemoteContext, sign_in: &crate::sync_sign_in::SyncSi
         .account
 }
 
-const USAGE: &str = "usage: mhc sync <status|ownership> [args]\n\n  status      this device's memory sync: the account, this device's join and switch, the\n              account's devices, pending join requests and whether an engine runs here\n  ownership   the memories waiting for an account choice (see `mhc sync ownership --help`)";
+const USAGE: &str = "usage: mhc sync <status|enable|disable|ownership> [args]\n\n  status      this device's memory sync: the account, this device's join and switch, the\n              account's devices, pending join requests and whether an engine runs here\n  enable      turn memory sync on for this device; the first device creates the recovery phrase\n  disable     turn memory sync off for this device only; its memory stays\n  ownership   the memories waiting for an account choice (see `mhc sync ownership --help`)";
+
+/// The signed-in sync context the switch verbs run against, or the product line saying why there is
+/// none (local mode, not signed in, unreadable sign-in).
+async fn switch_context(ctx: &RemoteContext) -> Result<crate::sync_context::SyncContext, String> {
+    let env: crate::sync_context::SyncEnv = maho_core::config::current_env().into_iter().collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let client = crate::sync_context::ReqwestSyncClient::new()?;
+    crate::sync_context::signed_in_sync_context(
+        &store_of(ctx),
+        std::rc::Rc::new(client),
+        &env,
+        &cwd,
+    )
+    .await
+}
 
 /// Runs `mhc sync <args>`; the process exit code.
 pub async fn run_sync(ctx: &RemoteContext, args: &[String]) -> i32 {
@@ -431,6 +446,20 @@ pub async fn run_sync(ctx: &RemoteContext, args: &[String]) -> i32 {
     }
     if first == "ownership" {
         return crate::sync_ownership::run_ownership(ctx, &args[1..]);
+    }
+    if first == "enable" || first == "disable" {
+        let context = match switch_context(ctx).await {
+            Ok(context) => context,
+            Err(error) => {
+                ctx.err(&error);
+                return RemoteExit::Failed.code();
+            }
+        };
+        return if first == "enable" {
+            crate::sync_enable::run_enable_verb(ctx, &context, &args[1..]).await
+        } else {
+            crate::sync_disable::run_disable(ctx, &context, &args[1..]).await
+        };
     }
     if first != "status" {
         ctx.err(&format!("mhc sync: unknown command {first}"));
