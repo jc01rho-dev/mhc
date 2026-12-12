@@ -99,6 +99,21 @@ pub enum HostSessionAction {
     State {
         reference: SessionRef,
     },
+    /// The session's connected provider accounts, copied field by field: never a credential (senpi#7900).
+    Accounts {
+        reference: SessionRef,
+    },
+    /// Signs one provider out of the session's auth storage.
+    Logout {
+        reference: SessionRef,
+        provider: String,
+    },
+    /// Removes one named account of a provider.
+    RemoveAccount {
+        reference: SessionRef,
+        provider: String,
+        name: String,
+    },
     List,
     Wait {
         reference: SessionRef,
@@ -118,6 +133,9 @@ impl HostSessionAction {
             | Self::Abort { reference }
             | Self::Read { reference, .. }
             | Self::State { reference }
+            | Self::Accounts { reference }
+            | Self::Logout { reference, .. }
+            | Self::RemoveAccount { reference, .. }
             | Self::Wait { reference, .. } => Some(reference.as_str()),
         }
     }
@@ -532,6 +550,21 @@ async fn act(
         }
         HostSessionAction::Wait { wait, .. } => {
             return wait_for_host_session(client, sid, *wait).await;
+        }
+        HostSessionAction::Accounts { .. } => {
+            let providers =
+                crate::host_session_accounts::list_host_session_accounts(client).await?;
+            ok(json!({"action": "accounts", "sessionId": sid, "providers": providers}))
+        }
+        HostSessionAction::Logout { provider, .. } => {
+            client.logout(provider).await?;
+            ok(json!({"action": "logout", "sessionId": sid, "provider": provider}))
+        }
+        HostSessionAction::RemoveAccount { provider, name, .. } => {
+            client.remove_provider_account(provider, name).await?;
+            ok(
+                json!({"action": "remove-account", "sessionId": sid, "provider": provider, "name": name}),
+            )
         }
         HostSessionAction::Unload {
             interrupt,
@@ -985,6 +1018,18 @@ mod tests {
                     vec![ok(json!({}))]
                 }
                 "unload_session" => vec![ok(self.unload_answer.clone())],
+                "get_auth_providers" => vec![ok(json!({"providers": [
+                    {"id": "openai", "status": {"configured": true}},
+                    {"id": "google", "status": {"configured": false}}
+                ]}))],
+                "get_provider_accounts" => vec![ok(json!({"ordered": false, "accounts": [
+                    {"name": "work", "source": "oauth", "blocked": false, "pinned": true, "access": "secret-token"}
+                ]}))],
+                "account_remove" if command["name"] == "missing" => vec![refuse(
+                    "Provider account not found: missing",
+                    Some("account_not_found"),
+                )],
+                "account_remove" | "logout" => vec![ok(Value::Null)],
                 _ => vec![refuse("unknown_command", Some("unknown_command"))],
             }
         }
@@ -1107,6 +1152,59 @@ mod tests {
 
     fn reference(id: &str) -> SessionRef {
         id.into()
+    }
+
+    // senpi#7900: `accounts` lists each configured provider's accounts copied field by field (never a credential);
+    // `remove-account` removes one, and an engine refusal exits 3 with its code.
+    #[tokio::test]
+    async fn account_commands_list_remove_and_refuse_with_the_engine_code() {
+        let rig = Rig::new(|fake| fake.seed("rpc-1", None, 0));
+        let listed = rig
+            .run(HostSessionAction::Accounts {
+                reference: reference("rpc-1"),
+            })
+            .await;
+        assert_eq!(listed.exit_code, HOST_EXIT_OK);
+        assert_eq!(
+            listed.payload["providers"],
+            json!([{"provider": "openai", "accounts": [{"name": "work", "source": "oauth", "blocked": false, "pinned": true}]}])
+        );
+        assert!(!listed.payload.to_string().contains("secret-token"));
+        assert_eq!(rig.seen("get_provider_accounts").len(), 1);
+
+        let removed = rig
+            .run(HostSessionAction::RemoveAccount {
+                reference: reference("rpc-1"),
+                provider: "openai".into(),
+                name: "work".into(),
+            })
+            .await;
+        assert_eq!(removed.exit_code, HOST_EXIT_OK);
+        assert_eq!(
+            (
+                removed.payload["action"].clone(),
+                removed.payload["name"].clone()
+            ),
+            (json!("remove-account"), json!("work"))
+        );
+        let refused = rig
+            .run(HostSessionAction::RemoveAccount {
+                reference: reference("rpc-1"),
+                provider: "openai".into(),
+                name: "missing".into(),
+            })
+            .await;
+        assert_eq!(refused.exit_code, HOST_EXIT_REFUSED);
+        assert_eq!(refused.payload["reason"], "account_not_found");
+
+        let signed_out = rig
+            .run(HostSessionAction::Logout {
+                reference: reference("rpc-1"),
+                provider: "openai".into(),
+            })
+            .await;
+        assert_eq!(signed_out.exit_code, HOST_EXIT_OK);
+        assert_eq!(rig.seen("logout")[0]["provider"], "openai");
     }
 
     // The `find_session_too_many` refusal `act` answers for a `TooMany` resolution: the reason, the reference, the
