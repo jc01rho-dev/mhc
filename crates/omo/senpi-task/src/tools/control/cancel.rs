@@ -82,6 +82,16 @@ pub struct TaskCancelDeps {
 }
 
 pub fn run_task_cancel(manager: &dyn CancelManager, params: &TaskCancelInput) -> CancelToolResult {
+    run_task_cancel_as(manager, params, None)
+}
+
+/// `task_cancel` for the calling session: only that session's own tasks are cancelled (the rule
+/// `task_send` uses); a task outside it reads as not found.
+pub fn run_task_cancel_as(
+    manager: &dyn CancelManager,
+    params: &TaskCancelInput,
+    caller_session_id: Option<&str>,
+) -> CancelToolResult {
     let Some(id_or_name) = params.task_id.as_deref().or(params.name.as_deref()) else {
         return tool_result(
             MISSING_TARGET_REASON,
@@ -91,7 +101,11 @@ pub fn run_task_cancel(manager: &dyn CancelManager, params: &TaskCancelInput) ->
         );
     };
 
-    match manager.cancel_task(id_or_name, params.reason.as_deref()) {
+    let outcome = match caller_session_id {
+        Some(caller) => manager.cancel_task_as(caller, id_or_name, params.reason.as_deref()),
+        None => manager.cancel_task(id_or_name, params.reason.as_deref()),
+    };
+    match outcome {
         CancelOutcome::Cancelled {
             task_id,
             previous_status,

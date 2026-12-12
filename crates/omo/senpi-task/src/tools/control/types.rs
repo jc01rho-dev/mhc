@@ -155,6 +155,16 @@ pub enum CancelOutcome {
 /// The engine surface the cancel tool drives (`Pick<TaskManager, "cancelTask" | "get">`).
 pub trait CancelManager: Send + Sync {
     fn cancel_task(&self, id_or_name: &str, reason: Option<&str>) -> CancelOutcome;
+    /// `cancel_task` for a calling session: only that session's own tasks are reachable. A manager
+    /// that does not know sessions answers like `cancel_task`.
+    fn cancel_task_as(
+        &self,
+        _caller_session_id: &str,
+        id_or_name: &str,
+        reason: Option<&str>,
+    ) -> CancelOutcome {
+        self.cancel_task(id_or_name, reason)
+    }
     /// `manager.get(task_id)?.status`.
     fn get_status(&self, task_id: &str) -> Option<TaskStatus>;
 }
@@ -303,7 +313,39 @@ impl SendManager for TaskManager {
 
 impl CancelManager for TaskManager {
     fn cancel_task(&self, id_or_name: &str, reason: Option<&str>) -> CancelOutcome {
-        match TaskManager::cancel_task(self, id_or_name, reason, CancelOptions::default()) {
+        to_cancel_outcome(TaskManager::cancel_task(
+            self,
+            id_or_name,
+            reason,
+            CancelOptions::default(),
+        ))
+    }
+
+    fn cancel_task_as(
+        &self,
+        caller_session_id: &str,
+        id_or_name: &str,
+        reason: Option<&str>,
+    ) -> CancelOutcome {
+        to_cancel_outcome(TaskManager::cancel_task_scoped(
+            self,
+            caller_session_id,
+            id_or_name,
+            reason,
+            CancelOptions::default(),
+        ))
+    }
+
+    fn get_status(&self, task_id: &str) -> Option<TaskStatus> {
+        self.get(task_id).map(|record| record.status)
+    }
+}
+
+fn to_cancel_outcome(
+    outcome: Result<SteeringCancelOutcome, crate::steering::SteeringError>,
+) -> CancelOutcome {
+    {
+        match outcome {
             Ok(SteeringCancelOutcome::Cancelled {
                 task_id,
                 previous_status,
@@ -345,10 +387,6 @@ impl CancelManager for TaskManager {
                 reason: error.to_string(),
             },
         }
-    }
-
-    fn get_status(&self, task_id: &str) -> Option<TaskStatus> {
-        self.get(task_id).map(|record| record.status)
     }
 }
 

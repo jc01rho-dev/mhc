@@ -8,7 +8,7 @@ use crate::manager::manager_tests::fakes::{Harness, base_spec, default_manager, 
 use crate::manager::types::ManagerStartSpec;
 use crate::tools::control::cancel::{
     TaskCancelDeps, TaskCancelInput, TaskCancelTool, create_task_cancel_tool, run_task_cancel,
-    with_dropped_steering_notice,
+    run_task_cancel_as, with_dropped_steering_notice,
 };
 use crate::tools::control::send::run_task_send;
 use crate::tools::control::send_schema::{TaskSendInput, TaskSendMessage};
@@ -178,4 +178,22 @@ fn given_the_task_cancel_tool_when_reading_its_description_then_it_names_the_ter
     assert!(description.contains("NOT resumable"));
     assert!(!description.contains("task_interrupt"));
     assert!(!description.to_lowercase().contains("revive"));
+}
+
+#[test]
+fn given_a_task_of_another_session_when_the_caller_cancels_it_then_it_reads_as_not_found() {
+    let harness = default_manager();
+    let task_id = start_running(&harness);
+    let by_id = TaskCancelInput {
+        task_id: Some(task_id.clone()),
+        ..TaskCancelInput::default()
+    };
+
+    let foreign = run_task_cancel_as(&harness.manager, &by_id, Some("intruder"));
+    assert_eq!(foreign.details.kind(), "not_found");
+    assert_eq!(status_str(&harness, &task_id), Some("running"));
+
+    let own = run_task_cancel_as(&harness.manager, &by_id, Some("p1"));
+    assert_eq!(own.details.kind(), "cancelled");
+    assert_eq!(status_str(&harness, &task_id), Some("cancelled"));
 }
