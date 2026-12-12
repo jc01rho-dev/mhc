@@ -8,7 +8,7 @@ use serde_json::json;
 use super::{params, Rig};
 
 #[test]
-fn wait_for_window_appeared_uses_zero_listing_calls() {
+fn wait_for_window_appeared_lists_only_for_the_consent_admission() {
     let call = json!({
         "target": "101",
         "predicate": {"window": {"state": "appeared", "title": "Save"}},
@@ -19,11 +19,13 @@ fn wait_for_window_appeared_uses_zero_listing_calls() {
     }));
     let result = rig.session.wait_for(params(call.clone())).expect("waitFor");
     assert_eq!(result.outcome, WaitOutcome::Matched);
-    assert_eq!(rig.listings(), 0, "no windows() listing in the wait");
+    // The one listing is the consent admission of the target before the call waits (the app key
+    // of a window is only known from the listing); the wait itself lists nothing.
+    assert_eq!(rig.listings(), 1, "no windows() listing in the wait");
     let mut withheld = Rig::new(json!({}));
     let result = withheld.session.wait_for(params(call)).expect("waitFor");
     assert_eq!(result.outcome, WaitOutcome::Timeout);
-    assert!(withheld.clock.now_ms() >= 1_000 && withheld.listings() == 0);
+    assert!(withheld.clock.now_ms() >= 1_000 && withheld.listings() == 1);
 }
 
 /// Review M1 (#13370): the call's `timeout` bounds a `waitFor({settle})`, and the busy wait and
@@ -192,11 +194,12 @@ fn a_gone_wait_is_confirmed_by_the_listing() {
         "matched at the close: {}",
         closed.clock.now_ms()
     );
-    // The tracking read (the first listing) succeeds; the confirming read (the second) fails.
+    // The consent admission (the first listing) and the tracking read (the second) succeed; the
+    // confirming read (the third) fails.
     let mut failing = Rig::new(json!({"ax_notification_timeline": [
         {"t_ms": 100, "window": "102", "kind": "AXUIElementDestroyed", "closes": true}
     ]}));
-    failing.fail_listings_after(2);
+    failing.fail_listings_after(3);
     let refused = failing
         .session
         .wait_for(params(gone))
@@ -301,7 +304,13 @@ fn a_failed_confirming_read_answers_its_own_refusal_unchanged() {
 #[test]
 fn a_wait_for_a_window_outside_the_scope_is_refused_before_it_waits() {
     let mut rig = Rig::with_object(
-        json!({ "consent": { "scope": ["Mail"], "stopHotkey": null } }),
+        json!({
+            "consent": { "scope": ["Mail"], "stopHotkey": null },
+            "windows": [
+                {"id": "101", "title": "Untitled - Notes", "app": "Notes", "pid": 4242, "x": 100, "y": 120, "width": 800, "height": 600, "focused": true, "elevated": null},
+                {"id": "201", "title": "Inbox", "app": "Mail", "pid": 4343, "x": 0, "y": 0, "width": 400, "height": 300, "focused": false, "elevated": null}
+            ]
+        }),
         true,
     );
     let refused = rig
