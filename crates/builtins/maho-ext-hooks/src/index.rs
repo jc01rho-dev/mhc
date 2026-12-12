@@ -399,7 +399,7 @@ impl Extension for HooksExtension {
             let sender = Arc::clone(&sender);
             api.on(kind,Arc::new(move |event,ctx| {let pending=Arc::clone(&pending);let sender=Arc::clone(&sender);Box::pin(async move {
                 match event {
-                    ExtensionEvent::Input(event) if event.source!=InputSource::Extension=> {
+                    ExtensionEvent::Input(event) if event.source!=InputSource::Extension && event.source!=InputSource::SessionControl=> {
                         pending.lock().map_err(|_|ExtensionFailure::new("hooks pending state poisoned"))?.prompts.clear();
                         pending.lock().map_err(|_|ExtensionFailure::new("hooks pending state poisoned"))?.stop_tracker.reset();
                         let transcript=ctx.session_manager.session_file().map(|path|path.to_string_lossy().into_owned());

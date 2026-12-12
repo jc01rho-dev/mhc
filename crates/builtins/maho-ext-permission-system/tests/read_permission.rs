@@ -14,6 +14,7 @@ use std::{
 
 fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
+        preset: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action,
@@ -56,7 +57,12 @@ fn bundled_resource_reads_are_auto_approved_but_still_deniable() {
     assert_eq!(read.patterns, std::slice::from_ref(&doc_text));
     assert_eq!(read.rule_aliases.as_deref(), Some(&[doc_text.clone()][..]));
 
-    // An ask-only ruleset approves the bundled read without prompting.
+    // A ruleset that only asks because its preset does (senpi#6918: autoApproveAsk never approves a user's own ask)
+    // approves the bundled read without prompting.
+    let preset_ask = || Rule {
+        preset: true,
+        ..rule("*", "*", Action::Ask)
+    };
     let ask = |rules: Vec<Rule>| {
         let mut service = PermissionService::new(rules, vec![], PermissionEventEmitter::default());
         let request = Request::new(
@@ -72,15 +78,17 @@ fn bundled_resource_reads_are_auto_approved_but_still_deniable() {
             AskOptions {
                 auto_approve_ask: read.auto_approve_ask,
                 rule_aliases: read.rule_aliases.clone(),
+                preset_bound: false,
+                ..Default::default()
             },
         ));
         (result, service.list().len())
     };
-    let (allowed, pending) = ask(vec![rule("*", "*", Action::Ask)]);
+    let (allowed, pending) = ask(vec![preset_ask()]);
     assert!(allowed.is_ok() && pending == 0);
     // A deny on the file still refuses it.
     let (denied, _) = ask(vec![
-        rule("*", "*", Action::Ask),
+        preset_ask(),
         rule("read", &bundled.join("*").to_string_lossy(), Action::Deny),
     ]);
     assert!(matches!(denied, Err(PermissionError::Denied(_))));

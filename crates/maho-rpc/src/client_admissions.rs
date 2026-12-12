@@ -136,7 +136,8 @@ impl ClientAdmissions {
     fn new(session: Arc<dyn EffectSession>) -> Self {
         let durable_session_id = session.durable_session_id();
         let mut records = HashMap::new();
-        for entry in session.entries() {
+        // senpi#7967: only the receipts are read back, never the rest of the transcript.
+        for entry in session.entries_of_types(&["custom"]) {
             if entry["type"] != "custom" || entry["customType"] != CLIENT_ADMISSION_ENTRY {
                 continue;
             }

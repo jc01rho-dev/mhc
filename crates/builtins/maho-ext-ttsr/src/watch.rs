@@ -4,7 +4,7 @@ use crate::{
         collapse::{COLLAPSE_DETECTOR, CollapseState, create_collapse_state},
         control_leak::{
             ControlLeakDetector, ControlLeakState, corroborates_control_leak,
-            create_control_leak_detector,
+            create_control_leak_detector, evidence_at,
         },
     },
     manager::{TtsrManager, TtsrMatchContext},
@@ -65,29 +65,37 @@ impl StreamWatcher {
             generation,
         };
         let units = delta.encode_utf16().collect::<Vec<_>>();
-        let leak = if self.disabled_builtin.contains(CONTROL_LEAK_RULE_NAME) {
+        let leak_latch = if self.disabled_builtin.contains(CONTROL_LEAK_RULE_NAME) {
             None
         } else {
             self.leak_detector
                 .check_delta(&mut track.leak, &units, &context)
         };
-        let collapse = if self.disabled_builtin.contains(COLLAPSE_RULE_NAME) {
+        let collapse_latch = if self.disabled_builtin.contains(COLLAPSE_RULE_NAME) {
             None
         } else {
             COLLAPSE_DETECTOR.check_delta(&mut track.collapse, &units, &context)
         };
+        // Both detectors scan the whole delta, but the stream would have stopped at whichever event came first, so a
+        // later one in the same delta is dropped; same-offset events stay together, as they do fed one char at a time
+        // (senpi#3883).
+        let event_offset = track.collapse.latched_at;
+        let both_latched = leak_latch.is_some() && collapse_latch.is_some();
+        let leak = if both_latched && track.leak.latched_at > event_offset {
+            None
+        } else {
+            leak_latch
+        };
+        let collapse = if both_latched && event_offset > track.leak.latched_at {
+            None
+        } else {
+            collapse_latch
+        };
+        // Judge the evidence the stream held at the collapse event, not whatever the rest of this delta left (senpi#3883).
         let corroborated = collapse.as_ref().filter(|matched| {
-            track
-                .leak
-                .pending_evidence
-                .as_ref()
-                .is_some_and(|evidence| {
-                    corroborates_control_leak(
-                        evidence,
-                        matched.anomaly_start_offset,
-                        track.leak.current_offset,
-                    )
-                })
+            evidence_at(&track.leak, event_offset).is_some_and(|evidence| {
+                corroborates_control_leak(evidence, matched.anomaly_start_offset, event_offset)
+            })
         });
         let resolution = resolve_detection(leak.as_ref(), collapse.as_ref(), corroborated);
         let rule_matches = self.manager.check_delta(
@@ -158,6 +166,112 @@ mod tests {
             result.resolution.unwrap().owner,
             DetectionOwner::ControlTokenLeak
         );
+    }
+    fn watch_chunks(chunks: &[String]) -> Option<crate::types::DetectionOwner> {
+        let mut watcher = StreamWatcher::new(TtsrManager::new(Default::default()), &[]);
+        let mut owner = None;
+        for chunk in chunks {
+            if let Some(resolution) = watcher
+                .handle_delta(TtsrStreamSource::Text, "fixture", chunk, 1, None)
+                .resolution
+            {
+                owner = Some(resolution.owner);
+                break;
+            }
+        }
+        owner
+    }
+    fn chunks_of(text: &str, size: usize) -> Vec<String> {
+        text.chars()
+            .collect::<Vec<_>>()
+            .chunks(size)
+            .map(|chunk| chunk.iter().collect())
+            .collect()
+    }
+    fn splits_of(text: &str, every_two_way: bool) -> Vec<Vec<String>> {
+        let mut splits = vec![
+            vec![text.to_owned()],
+            chunks_of(text, 1),
+            chunks_of(text, 7),
+            chunks_of(text, 64),
+        ];
+        if every_two_way {
+            let chars: Vec<char> = text.chars().collect();
+            for cut in 1..chars.len() {
+                splits.push(vec![
+                    chars[..cut].iter().collect(),
+                    chars[cut..].iter().collect(),
+                ]);
+            }
+        }
+        splits
+    }
+    fn expect_same_owner_everywhere(
+        text: &str,
+        owner: crate::types::DetectionOwner,
+        every_two_way: bool,
+    ) {
+        for chunks in splits_of(text, every_two_way) {
+            assert_eq!(watch_chunks(&chunks), Some(owner));
+        }
+    }
+    #[test]
+    fn bracket_label_before_collapse_stays_collapse_every_split() {
+        let text = format!("The rendering ends here: [MASK]{}", "!".repeat(256));
+        expect_same_owner_everywhere(
+            &text,
+            crate::types::DetectionOwner::CollapseRepetition,
+            true,
+        );
+    }
+    #[test]
+    fn quoted_control_token_does_not_corroborate() {
+        let text = format!("```\n<|close|>\n{}\n```", "!".repeat(300));
+        expect_same_owner_everywhere(
+            &text,
+            crate::types::DetectionOwner::CollapseRepetition,
+            true,
+        );
+    }
+    #[test]
+    fn genuine_control_token_corroborates_every_split() {
+        let text = format!("The rendering ends here: <|close|>{}", "!".repeat(256));
+        expect_same_owner_everywhere(&text, crate::types::DetectionOwner::ControlTokenLeak, true);
+    }
+    #[test]
+    fn evidence_age_measured_at_collapse_event() {
+        let text = format!("The rendering ends here: <|close|>{}", "!".repeat(2300));
+        expect_same_owner_everywhere(&text, crate::types::DetectionOwner::ControlTokenLeak, false);
+    }
+    #[test]
+    fn later_token_in_delta_does_not_replace_evidence() {
+        let text = format!(
+            "The rendering ends here: <|close|>{} then [PAD] tail",
+            "!".repeat(256)
+        );
+        expect_same_owner_everywhere(&text, crate::types::DetectionOwner::ControlTokenLeak, true);
+    }
+    #[test]
+    fn direct_run_after_collapse_does_not_take_over() {
+        let text = format!(
+            "The rendering ends here: [MASK]{} then {}",
+            "!".repeat(256),
+            "<|close|>".repeat(4)
+        );
+        expect_same_owner_everywhere(
+            &text,
+            crate::types::DetectionOwner::CollapseRepetition,
+            true,
+        );
+    }
+    #[test]
+    fn collapse_after_direct_run_stays_with_leak() {
+        let text = format!(
+            "The rendering ends here: {} then {}",
+            "<|close|>".repeat(4),
+            "!".repeat(256)
+        );
+        expect_same_owner_everywhere(&text, crate::types::DetectionOwner::ControlTokenLeak, true);
     }
     fn feed_tool(watcher: &mut StreamWatcher, stream_key: &str, text: &str) -> bool {
         let mut fired = false;

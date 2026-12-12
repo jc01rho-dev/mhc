@@ -142,6 +142,7 @@ fn headless_cli_override_allows_external_access() {
     // The CLI override is merged into the session rules, so the service never asks and no-UI is not reached.
     let mut rules = guarded();
     rules.push(Rule {
+        preset: false,
         permission: "external_directory".into(),
         pattern: "*".into(),
         action: Action::Allow,

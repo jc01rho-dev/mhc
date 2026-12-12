@@ -268,7 +268,8 @@ fn todo_state_of_signature(signature: &str) -> &str {
 /// above the guard's 60, so rotating through a fixed set of calls earns at most one progress turn
 /// per distinct call.
 pub const GOAL_TOOL_EFFECT_WINDOW: usize = 256;
-// Tools whose arguments are the change itself; masking their numbers would merge distinct edits.
+// The tool kind decides, not the shape of the arguments: for these tools the arguments are the
+// change itself, so masking their numbers would merge distinct edits into one fingerprint.
 const MUTATING_TOOL_NAMES: [&str; 4] = ["edit", "write", "apply_patch", "todo"];
 fn static_regex(
     cell: &'static std::sync::OnceLock<regex::Regex>,
@@ -279,15 +280,49 @@ fn static_regex(
         Err(error) => panic!("invalid static tool-effect expression: {error}"),
     })
 }
-/// Run-to-run noise in a result: ISO timestamps, clock times, durations, pids, long numbers and
-/// long hex ids. Small counters ("12/200 modules") stay visible. `\b` and digits are ASCII as in
-/// the JavaScript source.
+/// Candidate run-to-run noise in a result: ISO timestamps, clock times, durations with the unit
+/// attached, pids, numbers of ten or more digits, and hex ids that mix digits with a-f letters.
+/// Small counters ("12/200 modules"), file positions ("parser.ts:12:30") and spaced counts
+/// ("3 m remaining") stay visible because [`mask_volatile_result_noise`] checks the context the
+/// regex crate cannot express. `\b` and digits are ASCII as in the JavaScript source.
 fn volatile_result_token() -> &'static regex::Regex {
     static CELL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static_regex(
         &CELL,
-        r"(?i)[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?Z?|(?-u:\b)[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?-u:\b)|(?-u:\b)[0-9]+(?:\.[0-9]+)?\s?(?:ns|µs|us|ms|s|m|h)(?-u:\b)|(?-u:\b)pid[ =:]?[0-9]+|(?-u:\b)[0-9]{6,}(?-u:\b)|(?-u:\b)[0-9a-f]{8,}(?-u:\b)",
+        r"(?i)([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?Z?)|([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?)|(?-u:\b)[0-9]+(?:\.[0-9]+)?(?:ns|µs|us|ms|s|m|h)(?-u:\b)|(?-u:\b)pid[ =:]?[0-9]+|(?-u:\b)[0-9]{10,}(?-u:\b)|((?-u:\b)[0-9a-f]{8,}(?-u:\b))",
     )
+}
+/// Masks the noise [`volatile_result_token`] finds. Two of the alternatives need a guard the regex
+/// crate has no look-around for: a clock time is noise only when it stands alone, and a hex id
+/// only when it mixes digits with a-f letters.
+fn mask_volatile_result_noise(text: &str) -> String {
+    volatile_result_token()
+        .replace_all(text, |captures: &regex::Captures<'_>| {
+            let Some(token) = captures.get(0) else {
+                return "#".to_owned();
+            };
+            if captures.get(2).is_some() && !stands_alone(text, &token) {
+                return token.as_str().to_owned();
+            }
+            if captures.get(3).is_some() && !mixes_digits_and_hex_letters(token.as_str()) {
+                return token.as_str().to_owned();
+            }
+            "#".to_owned()
+        })
+        .into_owned()
+}
+/// A clock time stands alone when no word character, `:` or `.` precedes it and no word character
+/// or `:` follows it, so `parser.ts:12:30` keeps its line and column while `at 12:30` is masked.
+fn stands_alone(text: &str, token: &regex::Match<'_>) -> bool {
+    let before = text[..token.start()].chars().next_back();
+    let after = text[token.end()..].chars().next();
+    !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '.')
+        && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+}
+/// The candidate token is `[0-9a-f]{8,}`, so any byte that is not a digit is a letter.
+fn mixes_digits_and_hex_letters(token: &str) -> bool {
+    token.bytes().any(|byte| byte.is_ascii_digit())
+        && token.bytes().any(|byte| !byte.is_ascii_digit())
 }
 /// Any number or long hex id in a non-mutating call's arguments.
 fn volatile_argument_token() -> &'static regex::Regex {
@@ -337,7 +372,7 @@ pub fn tool_effect_fingerprint(messages: &[maho_agent::types::AgentMessage]) -> 
                 "result:{}:{}:{}",
                 result.tool_name,
                 if result.is_error { "error" } else { "ok" },
-                volatile_result_token().replace_all(&text, "#")
+                mask_volatile_result_noise(&text)
             ));
         }
     }
@@ -885,6 +920,85 @@ mod tests {
         assert_eq!(
             tool_effect_fingerprint(&sleep(1)),
             tool_effect_fingerprint(&sleep(7))
+        );
+    }
+    #[test]
+    fn narrowed_mask_keeps_positions_spaced_counts_and_small_numbers_visible() {
+        let position = |line: u32| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("parser.ts:{line}:30 failed"),
+                false,
+            )
+        };
+        assert_ne!(
+            tool_effect_fingerprint(&position(12)),
+            tool_effect_fingerprint(&position(13))
+        );
+        let spaced = |left: u32| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("{left} m remaining"),
+                false,
+            )
+        };
+        assert_ne!(
+            tool_effect_fingerprint(&spaced(3)),
+            tool_effect_fingerprint(&spaced(4))
+        );
+        let attached = |ms: u32| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("done in {ms}ms"),
+                false,
+            )
+        };
+        assert_eq!(
+            tool_effect_fingerprint(&attached(250)),
+            tool_effect_fingerprint(&attached(251))
+        );
+        let counter = |rows: u32| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("{rows} rows written"),
+                false,
+            )
+        };
+        assert_ne!(
+            tool_effect_fingerprint(&counter(1234567)),
+            tool_effect_fingerprint(&counter(1234568))
+        );
+        let epoch = |at: u64| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("at {at}"),
+                false,
+            )
+        };
+        assert_eq!(
+            tool_effect_fingerprint(&epoch(1_700_000_000)),
+            tool_effect_fingerprint(&epoch(1_700_000_001))
+        );
+        let word = |word: &str| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("branch {word}"),
+                false,
+            )
+        };
+        assert_ne!(
+            tool_effect_fingerprint(&word("deadbeef")),
+            tool_effect_fingerprint(&word("cafebabe"))
+        );
+        assert_eq!(
+            tool_effect_fingerprint(&word("abc12345")),
+            tool_effect_fingerprint(&word("def67890"))
         );
     }
 }

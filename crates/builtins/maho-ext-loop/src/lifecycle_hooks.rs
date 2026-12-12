@@ -43,7 +43,10 @@ pub fn register_loop_lifecycle_hooks(
                     let mut persist = false;
                     let mut paused = false;
                     match event {
-                        ExtensionEvent::Input(input) if input.source != InputSource::Extension => {
+                        ExtensionEvent::Input(input)
+                            if input.source != InputSource::Extension
+                                && input.source != InputSource::SessionControl =>
+                        {
                             runtime.attribution.clear()
                         }
                         ExtensionEvent::SessionCompact(

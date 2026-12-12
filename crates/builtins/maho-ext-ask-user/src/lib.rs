@@ -9,6 +9,7 @@ pub mod render;
 pub mod resume;
 pub mod schema;
 pub mod tool;
+pub mod typed_message;
 pub mod user_words;
 pub use extension::AskUser;
 pub use notify::{AskUserAskedEvent, AskUserSettledEvent};

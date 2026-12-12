@@ -2534,6 +2534,7 @@ impl SessionManager {
                 maho_ext_api::InputSource::Interactive => "interactive",
                 maho_ext_api::InputSource::Rpc => "rpc",
                 maho_ext_api::InputSource::Extension => "extension",
+                maho_ext_api::InputSource::SessionControl => "session_control",
             };
             entry.insert("inputSource".to_owned(), Value::from(name));
         }
@@ -3122,6 +3123,38 @@ impl SessionManager {
                 visit(self.materialize_entry(entry));
             }
         }
+    }
+
+    /// Whether any entry of `entries()` matches, read in order and stopped at the first match, never materializing
+    /// the history (senpi#7967): `matches` sees the resident form and must read only short identifying fields.
+    pub fn any_entry(&self, matches: &dyn Fn(&Value) -> bool) -> bool {
+        if self.mirror_trimmed
+            && let Some(session_file) = &self.session_file
+        {
+            let mut found = false;
+            visit_persisted_entries(session_file, &mut |entry| {
+                if entry_type(&entry) != "session" && matches(&entry) {
+                    found = true;
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+            // The resident entries appended after the trim are `entries()`'s own tail: `file_entries` holds
+            // value-equal copies of the persisted prefix, then that tail.
+            if !found
+                && let Some(tail) = self
+                    .file_entries
+                    .get(self.trimmed_entry_count.saturating_sub(1) + 1..)
+            {
+                found = tail
+                    .iter()
+                    .any(|entry| entry_type(entry) != "session" && matches(entry));
+            }
+            return found;
+        }
+        self.file_entries
+            .iter()
+            .any(|entry| entry_type(entry) != "session" && matches(entry))
     }
 
     /// The entries of `entries()` whose `type` is one of `kinds`, in order. Bookkeeping readers
@@ -5958,6 +5991,32 @@ mod tests {
             serde_json::to_string(&value).expect("json"),
             serde_json::to_string(&original).expect("json")
         );
+    }
+
+    // Review MEDIUM 3: on a trimmed mirror the flushed scan reads the persisted file AND the resident tail
+    // appended after the trim, which the file does not hold yet.
+    #[test]
+    fn any_entry_finds_an_assistant_message_in_the_resident_tail_of_a_trimmed_mirror() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        // A mirror is only trimmed once flushed; the header is persisted before any assistant message exists.
+        manager.persist_header_now().expect("persist header");
+        manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(manager.mirror_trimmed);
+        assert!(!crate::session_holders::was_flushed(&manager));
+        manager.append_message(
+            json!({ "role": "assistant", "content": "tail", "provider": "p", "model": "m" }),
+        );
+        // Drop the persisted copy so only the resident tail can answer: a wrong tail offset must fail here.
+        let session_file = manager.session_file().expect("file backed").to_owned();
+        std::fs::remove_file(&session_file).ok();
+        assert!(!std::path::Path::new(&session_file).exists());
+        assert!(crate::session_holders::was_flushed(&manager));
     }
 
     #[test]

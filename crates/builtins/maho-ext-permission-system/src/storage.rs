@@ -42,6 +42,7 @@ fn stored_into_rule(stored: StoredRule) -> Option<Rule> {
         return None;
     }
     Some(Rule {
+        preset: false,
         permission: stored.permission,
         pattern: stored.pattern,
         action: stored.action,
@@ -129,6 +130,7 @@ fn read_stored(path: &Path, require_source: bool) -> Ruleset {
                     return None;
                 }
                 Some(Rule {
+                    preset: false,
                     permission: stored.permission,
                     pattern: stored.pattern,
                     action: stored.action,
