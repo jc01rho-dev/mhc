@@ -88,6 +88,12 @@ pub fn resolve_mcp_config_generation(
                     .get_or_insert_with(BTreeMap::new)
                     .insert(key.into(), resolved);
             }
+            (Some("oauth"), Some("clientSecret")) => {
+                config
+                    .oauth
+                    .get_or_insert_with(Default::default)
+                    .client_secret = Some(resolved);
+            }
             _ => {}
         }
     }

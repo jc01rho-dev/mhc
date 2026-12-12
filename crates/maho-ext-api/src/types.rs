@@ -1790,6 +1790,14 @@ pub trait ExtensionContextActions: Send + Sync {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         None
     }
+    /// senpi: the shell environment a kernel child of this session gets, with the kill-guard layer for this
+    /// session's own agent dir already applied; `Err` refuses the layer instead of starting unguarded (senpi#7311).
+    fn get_kill_guard_session_env(
+        &self,
+        base: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        Ok(base.clone())
+    }
     fn get_model(&self) -> Option<Model>;
     fn get_service_tier(&self) -> Option<ServiceTier>;
     fn get_effective_service_tier(&self) -> Option<ServiceTier> {
@@ -2124,6 +2132,7 @@ pub enum QuestionResolvedBy {
     LocalUi,
     RpcConnection,
     ControlEndpoint,
+    TypedMessage,
 }
 
 impl QuestionResolvedBy {
@@ -2132,6 +2141,7 @@ impl QuestionResolvedBy {
             Self::LocalUi => "local_ui",
             Self::RpcConnection => "rpc_connection",
             Self::ControlEndpoint => "control_endpoint",
+            Self::TypedMessage => "typed_message",
         }
     }
 }
@@ -2247,6 +2257,7 @@ pub trait ExtensionUiActions: Send + Sync {
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
     ) -> ExtensionFuture<'a, Option<String>>;
     fn add_autocomplete_provider(&self, factory: AutocompleteProviderFactory);
     fn set_editor_component(&self, factory: Option<EditorFactory>);
@@ -2511,8 +2522,22 @@ pub trait ExtensionUi: Send + Sync {
         title: &'a str,
         prefill: Option<&'a str>,
     ) -> ExtensionFuture<'a, Option<String>> {
+        self.editor_with_opts(title, prefill, ExtensionUiDialogOptions::default())
+    }
+    /// The editor dialog with its dialog options (signal, timeout, tool call identity), mirroring senpi
+    /// `editor(title, prefill, opts)`; an aborted or timed-out dialog settles with `None`. `editor` delegates here,
+    /// so an implementation overriding only `editor` still needs the host to return it from `actions()`.
+    /// senpi's only three-argument caller is its session dialog API (`createSessionDialogApi`), which this port has
+    /// no counterpart of; every host UI (interactive, RPC, lifecycle) implements this method, and an extension calls
+    /// it directly when it needs the signal or timeout.
+    fn editor_with_opts<'a>(
+        &'a self,
+        title: &'a str,
+        prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
+    ) -> ExtensionFuture<'a, Option<String>> {
         match self.actions() {
-            Some(actions) => actions.editor(title, prefill),
+            Some(actions) => actions.editor(title, prefill, opts),
             None => Box::pin(async { Err(ExtensionFailure::new("Editor is not available")) }),
         }
     }
@@ -2973,6 +2998,24 @@ impl ExtensionContext {
         self.actions()?
             .take_approved_monitor_parent(tool_call_id, input)
     }
+    /// senpi: the shell environment a kernel child of this session gets, with the kill-guard layer for this
+    /// session's own agent dir already applied; `Err` refuses the layer instead of starting unguarded (senpi#7311).
+    pub fn get_kill_guard_session_env(
+        &self,
+        base: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, ExtensionFailure> {
+        self.assert_active_or_panic();
+        self.session_manager
+            .extension_context_actions()
+            .map_or_else(
+                || Ok(base.clone()),
+                |actions| {
+                    actions
+                        .get_kill_guard_session_env(base)
+                        .map_err(ExtensionFailure::new)
+                },
+            )
+    }
     pub fn is_idle(&self) -> bool {
         self.assert_active_or_panic();
         self.session_manager
@@ -3166,6 +3209,10 @@ pub enum InputSource {
     Interactive,
     Rpc,
     Extension,
+    /// A message another sender delivered through external admission while the agent waited on a blocking
+    /// question; it reaches `input` handlers only for interception (`handled`), and a `transform` result is
+    /// ignored for it (senpi#3786).
+    SessionControl,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamingBehavior {

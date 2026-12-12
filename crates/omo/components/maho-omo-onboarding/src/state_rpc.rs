@@ -9,6 +9,7 @@ use maho_ext_api::{ExtensionApi, ExtensionFailure, ExtensionFuture};
 use serde_json::{Value, json};
 
 use crate::claim_owner::{ClaimOwnerSeams, read_onboarding_state};
+use crate::failure_kind::describe_io_failure;
 
 pub const ONBOARDING_STATE_GET_RPC_METHOD: &str = "omo.onboarding.state.get";
 pub const ONBOARDING_STATE_COMPLETE_RPC_METHOD: &str = "omo.onboarding.state.complete";
@@ -57,13 +58,13 @@ pub fn register_onboarding_state_rpc(
     api.rpc_handle(
         ONBOARDING_STATE_COMPLETE_RPC_METHOD,
         handler(store.clone(), |store| {
-            (store.complete_onboarding)(&store.state_dir).map_err(|e| e.to_string())
+            (store.complete_onboarding)(&store.state_dir).map_err(|e| describe_io_failure(&e))
         }),
     )?;
     api.rpc_handle(
         ONBOARDING_STATE_RESET_RPC_METHOD,
         handler(store, |store| {
-            (store.reset_onboarding)(&store.state_dir).map_err(|e| e.to_string())?;
+            (store.reset_onboarding)(&store.state_dir).map_err(|e| describe_io_failure(&e))?;
             (store.on_reset)();
             Ok(())
         }),

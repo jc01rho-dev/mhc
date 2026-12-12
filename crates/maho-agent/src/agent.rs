@@ -792,6 +792,31 @@ impl Agent {
             || lock(&self.inner.follow_up_queue).remove(message)
     }
 
+    /// Take the first message of either pending queue that `pick` selects, with the queue and the place it held,
+    /// so a caller that cannot use it can give it back where it was (`restore_queued_message`). The queued message
+    /// itself is returned, not a rebuilt copy, so whatever was stamped on it at enqueue time comes with it.
+    pub fn take_queued_message(
+        &self,
+        pick: impl Fn(&AgentMessage) -> bool,
+    ) -> Option<(PendingQueue, usize, AgentMessage)> {
+        for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
+            let mut pending = lock(self.pending_queue(queue));
+            if let Some(index) = pending.messages.iter().position(&pick) {
+                let message = pending.messages.remove(index);
+                return Some((queue, index, message));
+            }
+        }
+        None
+    }
+
+    /// Put a message `take_queued_message` took back into `queue` at `index`, or at the end when the queue has
+    /// shrunk meanwhile.
+    pub fn restore_queued_message(&self, queue: PendingQueue, index: usize, message: AgentMessage) {
+        let mut pending = lock(self.pending_queue(queue));
+        let at = index.min(pending.messages.len());
+        pending.messages.insert(at, message);
+    }
+
     /// senpi `removeQueuedMessage` / `replaceQueuedMessage`: remove (`next: None`) or replace, keeping its place,
     /// one queued message; false once it was drained into a turn. Replacing a message with itself is a read-only
     /// probe of whether it is still queued.

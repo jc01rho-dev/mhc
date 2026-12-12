@@ -111,6 +111,7 @@ fn properties(prompt: PendingPrompt, disposition: Option<InputDisposition>) -> V
         InputSource::Interactive => "interactive",
         InputSource::Rpc => "rpc",
         InputSource::Extension => "extension",
+        InputSource::SessionControl => "session_control",
     };
     let disposition = disposition.map(|d| match d {
         InputDisposition::Started => "started",

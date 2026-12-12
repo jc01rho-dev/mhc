@@ -694,6 +694,12 @@ impl ExtensionContextActions for ContextSessionManager {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.actions.get_session_env()
     }
+    fn get_kill_guard_session_env(
+        &self,
+        base: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        self.actions.get_kill_guard_session_env(base)
+    }
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
         Box::pin(async move {
             self.runtime.assert_active()?;

@@ -88,6 +88,8 @@ pub struct EffectPatch {
     pub dropped: Option<EffectDeliveries>,
     /// A refused unload's unwritten deliveries (senpi#7004).
     pub pending: Option<EffectDeliveries>,
+    /// The child sessions an unload with `children: "detach"` left running (senpi#7480).
+    pub detached: Option<Vec<String>>,
 }
 
 pub struct EffectLedger {
@@ -129,7 +131,9 @@ impl EffectLedger {
         let mut records = HashMap::new();
         let mut switched_by = HashSet::new();
         let mut thinking_by = HashSet::new();
-        for entry in session.entries() {
+        // senpi#7967: only the receipts and the model and thinking changes are read back, never the transcript.
+        for entry in session.entries_of_types(&["custom", "model_change", "thinking_level_change"])
+        {
             if let Some(effect) = entry["effectId"].as_str() {
                 if entry["type"] == "model_change" {
                     switched_by.insert(effect.to_owned());
@@ -361,6 +365,7 @@ impl EffectLedger {
             answer: None,
             dropped: None,
             pending: None,
+            detached: None,
             by,
             accepted_at: at.clone(),
             updated_at: at,
@@ -414,6 +419,7 @@ impl EffectLedger {
             answer: patch.answer.or(current.answer.clone()),
             dropped: patch.dropped.or(current.dropped.clone()),
             pending: patch.pending.or(current.pending.clone()),
+            detached: patch.detached.or(current.detached.clone()),
             updated_at: now(),
             ..current
         });

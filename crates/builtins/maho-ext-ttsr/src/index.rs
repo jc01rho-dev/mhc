@@ -295,19 +295,8 @@ fn handle(
                 ctx.abort(Some(AbortSource::System))?;
                 return Ok(EventResult::None);
             }
-            if delta.source == TtsrStreamSource::Text
-                && state.repetitive_turns.observe_text_delta(
-                    delta.delta,
-                    state.pending_rule.is_none() && !state.generation_state.abort_claimed,
-                )
-                && !state.generation_state.abort_claimed
-            {
-                state.generation_state.abort_claimed = true;
-                state.generation_state.abort_owner = Some(DetectionOwner::CollapseRepetition);
-                state.generation_state.self_abort_at = Some(now());
-                ctx.abort(Some(AbortSource::System))?;
-                return Ok(EventResult::None);
-            }
+            // Explicit interrupting stream rules (e.g. fabricated-unavailable-tool-call) take precedence over
+            // the generic cross-turn repetitive-turns heuristic when both match on the same delta (senpi#8255).
             if state.pending_rule.is_none()
                 && !state.generation_state.abort_claimed
                 && let Some(rule) = outcome
@@ -320,6 +309,20 @@ fn handle(
                 state.generation_state.self_abort_at = Some(now());
                 state.pending_rule = Some(rule);
                 ctx.abort(Some(AbortSource::System))?;
+                return Ok(EventResult::None);
+            }
+            if delta.source == TtsrStreamSource::Text
+                && state.repetitive_turns.observe_text_delta(
+                    delta.delta,
+                    state.pending_rule.is_none() && !state.generation_state.abort_claimed,
+                )
+                && !state.generation_state.abort_claimed
+            {
+                state.generation_state.abort_claimed = true;
+                state.generation_state.abort_owner = Some(DetectionOwner::CollapseRepetition);
+                state.generation_state.self_abort_at = Some(now());
+                ctx.abort(Some(AbortSource::System))?;
+                return Ok(EventResult::None);
             }
         }
         ExtensionEvent::MessageEnd { message } => {

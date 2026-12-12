@@ -120,6 +120,11 @@ impl EffectSession for AgentEffectSession {
             .with_session_manager(|manager| manager.entries())
     }
 
+    fn entries_of_types(&self, kinds: &[&str]) -> Vec<Value> {
+        self.session
+            .with_session_manager(|manager| manager.entries_of_types(kinds))
+    }
+
     fn append_custom_entry(&self, custom_type: &str, data: Value) {
         let entry = self
             .session

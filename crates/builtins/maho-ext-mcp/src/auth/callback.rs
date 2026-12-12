@@ -146,7 +146,12 @@ pub async fn open_callback_channel(
         .local_addr()
         .map_err(|e| OAuthFlowError::new(OAuthFailureKind::NeedsAuth, e.to_string()))?;
     let path = options.path.unwrap_or_else(|| "/callback".into());
-    let redirect_url = format!("http://{host}:{}{path}", address.port());
+    let shown_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    let redirect_url = format!("http://{shown_host}:{}{path}", address.port());
     let state = HandlerState {
         name: options.server_name.clone(),
         path,

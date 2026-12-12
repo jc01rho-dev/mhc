@@ -572,6 +572,18 @@ mod tests {
             .map(|e| e.retrying)
             .collect();
         assert_eq!(retrying, vec![Some(true), None]);
+        let reasons: Vec<Option<&str>> = events
+            .iter()
+            .filter(|e| e.kind == EventKind::StepFailed)
+            .map(|e| e.reason.as_deref())
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                Some("the model call could not start"),
+                Some("the model call could not start")
+            ]
+        );
     }
 
     #[test]
