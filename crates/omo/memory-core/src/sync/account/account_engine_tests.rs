@@ -108,6 +108,7 @@ async fn engine_pauses_with_server_inconsistent_at_a_disagreeing_keyring()
                 None,
                 Rc::new(|| 0),
             )),
+            account: None,
             freeze: None,
         },
         machine_id: Some("fixed".into()),

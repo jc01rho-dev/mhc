@@ -104,6 +104,7 @@ pub async fn open_account_session(
         sleep: None,
     });
     Ok(AccountSessionOutcome::Session(SyncSession {
+        account: Some(account.clone()),
         freeze: Some(Rc::new(freeze)),
         transport: Rc::new(create_http_transport(options.http)),
         verifier: Rc::new(create_chain_verifier(

@@ -112,3 +112,65 @@ fn base64_round_trips() -> Result<(), EngineError> {
     assert_eq!(from_base64(&to_base64(&[0, 255, 7]))?, vec![0, 255, 7]);
     Ok(())
 }
+
+#[test]
+fn a_state_file_without_an_account_still_loads() -> Result<(), Box<dyn std::error::Error>> {
+    let git = tempfile::tempdir()?;
+    let journal = SyncJournal::new(git.path());
+    super::super::atomic::write_atomic(
+        &journal.dir.join("state.json"),
+        br#"{"applied":3,"peer":"device:x"}"#,
+    )?;
+    let state = journal.state()?;
+    assert_eq!(state.applied, 3);
+    assert_eq!(state.peer.as_deref(), Some("device:x"));
+    assert_eq!(state.account, None);
+    Ok(())
+}
+
+fn sealed_pending() -> PendingOps {
+    PendingOps {
+        items: vec![WireItem {
+            key: "notes.md".into(),
+            ops: "b3Bz".into(),
+        }],
+        outgoing: Some(OutgoingBatch {
+            batch_id: "b1".into(),
+            base_seq: 4,
+            digest: "d".into(),
+            bytes: "eA==".into(),
+            upload_id: None,
+            epoch: 2,
+            link: "l".into(),
+            record_sig: "s".into(),
+            stage: OutgoingStage::Sealed,
+            items: vec![],
+        }),
+    }
+}
+
+#[test]
+fn an_account_switch_parks_the_previous_accounts_sealed_batch_and_a_switch_back_restores_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let git = tempfile::tempdir()?;
+    let journal = SyncJournal::new(git.path());
+    journal.claim_account(Some("acc_a"))?;
+    journal.set_pending(&sealed_pending())?;
+    journal.claim_account(Some("acc_b"))?;
+    assert_eq!(journal.state()?.account.as_deref(), Some("acc_b"));
+    assert_eq!(journal.pending()?, PendingOps::default());
+    journal.claim_account(Some("acc_a"))?;
+    assert_eq!(journal.state()?.account.as_deref(), Some("acc_a"));
+    assert_eq!(journal.pending()?, sealed_pending());
+    Ok(())
+}
+
+#[test]
+fn a_retired_journal_keeps_the_account_stamp() -> Result<(), Box<dyn std::error::Error>> {
+    let git = tempfile::tempdir()?;
+    let journal = SyncJournal::new(git.path());
+    journal.claim_account(Some("acc_a"))?;
+    journal.retire()?;
+    assert_eq!(journal.state()?.account.as_deref(), Some("acc_a"));
+    Ok(())
+}

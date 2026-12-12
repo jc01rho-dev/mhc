@@ -499,6 +499,7 @@ pub fn open_account_session(
             transport: Rc::new(create_http_transport(http)),
             verifier: crypto.clone(),
             sealer: crypto,
+            account: Some(account.clone()),
             freeze: Some(Rc::new(freeze)),
         }))
     })

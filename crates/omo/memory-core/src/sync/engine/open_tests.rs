@@ -51,11 +51,86 @@ fn options(dir: &std::path::Path) -> OpenDeviceSyncOptions {
             transport: never.clone(),
             verifier: never.clone(),
             sealer: never,
+            account: None,
             freeze: None,
         },
         machine_id: Some("fixed".into()),
         log: None,
     }
+}
+
+#[test]
+fn an_account_switch_sets_the_sealed_outgoing_batch_aside_and_a_switch_back_restores_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::sync::engine::journal::{
+        OutgoingBatch, OutgoingStage, PendingOps, SyncJournal, WireItem,
+    };
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join("repo/.git"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let sealed = PendingOps {
+        items: vec![WireItem {
+            key: "notes.md".into(),
+            ops: "b3Bz".into(),
+        }],
+        outgoing: Some(OutgoingBatch {
+            batch_id: "b1".into(),
+            base_seq: 4,
+            digest: "d".into(),
+            bytes: "eA==".into(),
+            upload_id: None,
+            epoch: 2,
+            link: "l".into(),
+            record_sig: "s".into(),
+            stage: OutgoingStage::Sealed,
+            items: vec![],
+        }),
+    };
+    let journal = SyncJournal::new(&dir.path().join("repo/.git"));
+    {
+        let mut a = options(dir.path());
+        a.session.account = Some("acc_a".into());
+        let device = open_device_sync(a)?.ok_or("lease")?;
+        device.engine.journal().set_pending(&sealed)?;
+        runtime.block_on(device.close())?;
+    }
+    {
+        let mut b = options(dir.path());
+        b.session.account = Some("acc_b".into());
+        let device = open_device_sync(b)?.ok_or("lease")?;
+        assert_eq!(
+            device.engine.journal().state()?.account.as_deref(),
+            Some("acc_b")
+        );
+        assert_eq!(device.engine.journal().pending()?, PendingOps::default());
+        assert!(
+            parked_pending(&journal) > 0,
+            "the sealed batch is set aside"
+        );
+        runtime.block_on(device.close())?;
+    }
+    {
+        let mut a = options(dir.path());
+        a.session.account = Some("acc_a".into());
+        let device = open_device_sync(a)?.ok_or("lease")?;
+        assert_eq!(device.engine.journal().pending()?, sealed);
+        assert_eq!(parked_pending(&journal), 0, "the parked copy is restored");
+        runtime.block_on(device.close())?;
+    }
+    Ok(())
+}
+
+fn parked_pending(journal: &crate::sync::engine::journal::SyncJournal) -> usize {
+    crate::fs::resilient::read_dir_names(&journal.dir)
+        .map(|names| {
+            names
+                .iter()
+                .filter(|name| name.starts_with("pending.account-"))
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 #[test]
