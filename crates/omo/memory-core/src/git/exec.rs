@@ -182,6 +182,14 @@ struct RuntimeGitExec {
 /// and reaches hooks too.
 const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
 
+/// Creation mask of every git child (omo#15455 S22). git creates objects, refs, the index and
+/// checked-out files with the process umask, so a memory store would be readable by others under
+/// the usual 022. Setting the mask before exec keeps even the first byte owner-only, unlike a
+/// chmod afterwards; the store an older version left readable is repaired on open
+/// (`repo_config_defaults::ensure_repo_config_defaults`). Windows has no such modes.
+#[cfg(unix)]
+const OWNER_ONLY_UMASK: libc::mode_t = 0o077;
+
 fn with_no_fsmonitor(caller_argv: &[String]) -> Vec<String> {
     NO_FSMONITOR
         .iter()
@@ -477,23 +485,30 @@ fn spawn_and_capture(
 
     let activity = super::git_activity_lock::hold_git_activity_shared(&options.cwd)?;
     #[cfg(unix)]
-    if let Some(ref hold) = activity {
+    {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let fd = hold.0.as_raw_fd();
-        // SAFETY: only async-signal-safe descriptor operations run between fork and exec.
-        #[allow(unsafe_code)]
-        unsafe {
-            cmd.pre_exec(move || {
-                if fd != 3 && libc::dup2(fd, 3) < 0 {
-                    return Err(std::io::Error::last_os_error());
+        let fd = activity.as_ref().map(|hold| hold.0.as_raw_fd());
+        cmd.pre_exec(move || {
+            // SAFETY: umask takes no pointer arguments; every call here is async-signal-safe.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::umask(OWNER_ONLY_UMASK);
+            }
+            if let Some(fd) = fd {
+                // SAFETY: fd is a live descriptor held by `activity` until the child is spawned.
+                #[allow(unsafe_code)]
+                unsafe {
+                    if fd != 3 && libc::dup2(fd, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
                 }
-                if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+            }
+            Ok(())
+        });
     }
     #[cfg(windows)]
     {

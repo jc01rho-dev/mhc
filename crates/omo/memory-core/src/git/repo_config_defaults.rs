@@ -4,6 +4,10 @@ use std::path::Path;
 
 type Runner<'a> = dyn Fn(&[String], Option<&[u8]>) -> Result<GitExecResult, GitError> + 'a;
 
+/// Marks that the owner-only walk below finished, so every later open skips it (upstream
+/// `omo.ownerOnly`).
+const OWNER_ONLY_KEY: &str = "omo.ownerOnly";
+
 pub fn ensure_repo_config_defaults(
     dir: &Path,
     agent_id: &str,
@@ -31,7 +35,44 @@ pub fn ensure_repo_config_defaults(
     {
         set("core.autocrlf", "false")?;
     }
+    // omo#15455 (S22): a repository created before the store was owner-only may hold files and
+    // directories that others can read (git objects, hooks, notes). One walk drops those bits; an
+    // incomplete walk leaves the key unset so the next open retries. New git writes are owner-only
+    // already (the git child runs under umask 077, `exec.rs`).
+    if get(OWNER_ONLY_KEY)?.as_deref() != Some("1") && restrict_to_owner(dir).unwrap_or(false) {
+        set(OWNER_ONLY_KEY, "1")?;
+    }
     Ok(())
+}
+
+/// Drops every group/other bit under `path`, never following a symlink.
+///
+/// `false` when any entry could not be read or changed, so the caller records no marker and the
+/// next open walks again.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let info = std::fs::symlink_metadata(path)?;
+    if info.file_type().is_symlink() {
+        return Ok(true);
+    }
+    let mode = info.permissions().mode();
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode & 0o700))?;
+    }
+    if !info.is_dir() {
+        return Ok(true);
+    }
+    for entry in std::fs::read_dir(path)? {
+        restrict_to_owner(&entry?.path())?;
+    }
+    Ok(true)
+}
+
+/// Windows has no POSIX mode bits to restrict, so the walk is a no-op there.
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) -> std::io::Result<bool> {
+    Ok(true)
 }
 
 pub fn restore_converted_checkouts(dir: &Path, run: &Runner<'_>) -> Result<bool, GitError> {
