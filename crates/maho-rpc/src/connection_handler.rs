@@ -4732,9 +4732,17 @@ mod new_session_tests {
         assert_eq!(response["command"], "login_api_key");
         assert_eq!(response["success"], true);
         assert!(response.get("data").is_none());
-        assert_eq!(
-            session.model_registry().auth_storage.get("fixture"),
-            Some(serde_json::json!({"type":"api_key","key":"secret"}))
+        let credential = session
+            .model_registry()
+            .auth_storage
+            .get("fixture")
+            .expect("credential");
+        assert_eq!(credential["type"], "api_key");
+        assert_eq!(credential["key"], "secret");
+        assert!(
+            credential["loginId"]
+                .as_str()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
         );
     }
     #[tokio::test]
@@ -4840,13 +4848,21 @@ mod new_session_tests {
         )
         .unwrap();
         assert_eq!(ok["success"], true);
+        let credential = sess
+            .model_registry()
+            .auth_storage
+            .get("kimi-coding")
+            .expect("credential");
+        assert_eq!(credential["type"], "api_key");
+        assert_eq!(credential["key"], "sk-kimi-synthetic");
         assert_eq!(
-            sess.model_registry().auth_storage.get("kimi-coding"),
-            Some(serde_json::json!({
-                "type": "api_key",
-                "key": "sk-kimi-synthetic",
-                "env": { "KIMI_CODE_REGION": "global" }
-            }))
+            credential["env"],
+            serde_json::json!({ "KIMI_CODE_REGION": "global" })
+        );
+        assert!(
+            credential["loginId"]
+                .as_str()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
         );
     }
     #[tokio::test]
