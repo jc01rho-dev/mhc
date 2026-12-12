@@ -87,6 +87,7 @@ pub fn parked_entry_from_profile(
             .clone()
             .or_else(|| profile.and_then(|profile| profile.retry_fallback.clone())),
         session_env: profile.and_then(|profile| profile.session_env.clone()),
+        telemetry_consent: profile.and_then(|profile| profile.telemetry_consent),
         persona: profile.and_then(|profile| profile.persona.clone()),
         parked_by: None,
         designated_answerer: profile
@@ -155,6 +156,13 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
             .map(|designated| json!(designated)),
     );
     put(
+        "telemetry",
+        entry.telemetry_consent.map(|consent| {
+            serde_json::to_value(maho_core::telemetry_consent::TelemetryDeclaration { consent })
+                .unwrap_or_default()
+        }),
+    );
+    put(
         "persona",
         entry.persona.as_ref().map(|persona| json!(persona)),
     );
@@ -178,6 +186,8 @@ mod tests {
                 creation_model: Some(("anthropic".into(), "m".into())),
                 initial_thinking_level: Some("high".into()),
                 auto_title: Some(false),
+                telemetry_consent: None,
+                telemetry_callers: None,
                 prompt_size_inventory: None,
             },
             session_path: None,
@@ -199,6 +209,7 @@ mod tests {
             session_start_reason: None,
             persona: None,
             speculative: false,
+            telemetry_consent: None,
         }
     }
 

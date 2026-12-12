@@ -782,7 +782,7 @@ pub fn build_rpc_session_state_with_dialogs(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 21] = [
+const CLASSIC_CAPABILITIES: [&str; 23] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -793,6 +793,7 @@ const CLASSIC_CAPABILITIES: [&str; 21] = [
     crate::effect_record::EFFECT_LEDGER_CAPABILITY,
     crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
     "continue_from_leaf",
+    crate::custom_capability::ABORT_KEEP_QUEUED_CAPABILITY,
     "eval_cells",
     "auth_key_verify",
     crate::custom_capability::ACCOUNT_RESET_CAPABILITY,
@@ -803,8 +804,18 @@ const CLASSIC_CAPABILITIES: [&str; 21] = [
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
     crate::custom_capability::STOP_KEEP_PERSON_QUEUED_CAPABILITY,
     crate::custom_capability::STREAM_START_TIMEOUT_STATE_CAPABILITY,
+    crate::custom_capability::PERSON_INPUTS_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
 ];
+/// The abort an `abort` / `interrupt` runs: with `keepQueued` the input queued behind the ended run starts the next
+/// turn (senpi#7861).
+fn abort_future(session: &AgentSession, keep_queued: bool) -> futures::future::BoxFuture<'_, ()> {
+    if keep_queued {
+        Box::pin(session.abort_keep_queued())
+    } else {
+        Box::pin(session.abort())
+    }
+}
 /// The leading capabilities of the classic `get_protocol_info` list that precede the negotiated ones.
 const CLASSIC_BASE_CAPABILITIES: usize = CLASSIC_CAPABILITIES.len();
 /// senpi connection-handler.ts `effectContext()`: the session, the connection that acts, and the routing handle.
@@ -1470,7 +1481,7 @@ async fn handle_session_command_with_sink(
                 Some(kept)
             }else{None};
             let stop_fut=async{
-                if is_stop{session.stop().await;}else{session.abort().await;}
+                if is_stop{session.stop().await;}else{abort_future(session,*keep_queued==Some(true)).await;}
                 if let Some(kept)=kept{(kept.release)();}
             };
             let mut abort=Box::pin(stop_fut);
@@ -1606,7 +1617,7 @@ async fn handle_session_command_with_sink(
                         *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=Some(input);
                         session.stop().await;
                     }else{
-                        session.abort().await;
+                        abort_future(session,*keep_queued==Some(true)).await;
                     }
                 }
             }).await;
@@ -1936,7 +1947,8 @@ async fn handle_session_command_with_sink(
             return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"get_protocol_info".into(),session_id:None,result:RpcResponseResult::Success{data:Some(data)}});
         },
         RpcCommandBody::OpenSession{..}|RpcCommandBody::ParkSession{..}|RpcCommandBody::ClaimSession{..}=>{let kind=match &command.body{RpcCommandBody::OpenSession{..}=>"open_session",RpcCommandBody::ParkSession{..}=>"park_session",_=>"claim_session"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:None,result:RpcResponseResult::Error{error:crate::rpc_types::RPC_ERROR_MULTI_SESSION_DISABLED.into(),error_code:None,error_data:None}});},
-        RpcCommandBody::CloseSession=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"close_session".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: close_session".into(),error_code:None,error_data:None}}),
+        RpcCommandBody::CloseSession{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"close_session".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: close_session".into(),error_code:None,error_data:None}}),
+        RpcCommandBody::SetTelemetryConsent{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"set_telemetry_consent".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: set_telemetry_consent".into(),error_code:None,error_data:None}}),
         RpcCommandBody::UnloadSession{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"unload_session".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: unload_session".into(),error_code:None,error_data:None}}),
         RpcCommandBody::ReleaseSession{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"release_session".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: release_session".into(),error_code:None,error_data:None}}),
         RpcCommandBody::SetSessionContext{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"set_session_context".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: set_session_context".into(),error_code:None,error_data:None}}),
@@ -2721,7 +2733,10 @@ impl RpcConnectionHandler {
                 if data["reason"] != "reload"
                     && rebind_local.load(std::sync::atomic::Ordering::SeqCst) == 0
                 {
+                    let previous = |key: &str| data[key].as_str().map(str::to_owned);
                     let event = crate::rpc_types::RpcSessionLifecycleEvent::SessionReplaced {
+                        replaced_session_id: previous("previousSessionId"),
+                        replaced_session_file: previous("previousSessionFile"),
                         durable_session_id: session.session_id(),
                         session_file: session.session_file(),
                         cwd: session.with_session_manager(|manager| manager.cwd().to_owned()),
@@ -3180,6 +3195,34 @@ impl RpcConnectionHandler {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .has(connection, crate::custom_capability::TASK_PARENT_CAPABILITY);
+            // senpi#7850: one `prompt` / `steer` / `follow_up` marked `origin: "person"` from a `person_inputs`
+            // connection is a person's input, exactly as an `interactive_user` connection's; any other connection is
+            // refused the field before anything of the command is recorded.
+            let mut person = interactive;
+            if matches!(command_kind, "prompt" | "steer" | "follow_up") {
+                let origin = value.get("origin");
+                if origin.is_some_and(|origin| origin != "person") {
+                    return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":"origin must be \"person\"."})).map(Some);
+                }
+                let person_inputs = self
+                    .connection_roles
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .has(
+                        connection,
+                        crate::custom_capability::PERSON_INPUTS_CAPABILITY,
+                    );
+                match crate::automatic_input_gate::person_input(origin.is_some(), |role| {
+                    (role == crate::custom_capability::INTERACTIVE_USER_CAPABILITY && interactive)
+                        || (role == crate::custom_capability::PERSON_INPUTS_CAPABILITY
+                            && person_inputs)
+                }) {
+                    Some(decided) => person = decided,
+                    None => {
+                        return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":crate::automatic_input_gate::ORIGIN_NOT_PERMITTED,"errorCode":crate::automatic_input_gate::ORIGIN_NOT_PERMITTED_CODE})).map(Some);
+                    }
+                }
+            }
             let result = if let Some(error) =
                 crate::pause_command_validation::validate_pause_command(value)
             {
@@ -3241,7 +3284,7 @@ impl RpcConnectionHandler {
                             && crate::automatic_input_gate::hold_automatic_input(
                                 &self.session,
                                 value["message"].as_str().unwrap_or_default(),
-                                interactive,
+                                person,
                             ) =>
                     {
                         Some(Ok(
@@ -3267,6 +3310,10 @@ impl RpcConnectionHandler {
                     },
                 };
                 return crate::jsonl::serialize_json_line(&response).map(Some);
+            }
+            if command_kind == "abort" && value["keepQueued"] == true && value["clearQueue"] == true
+            {
+                return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":"keep_queued_conflict: keepQueued cannot be combined with clearQueue","errorCode":"keep_queued_conflict","errorData":{"reason":"clear_queue"}})).map(Some);
             }
             if matches!(command_kind, "abort" | "interrupt") && value["intent"] == "stop" {
                 if !interactive {
@@ -4271,6 +4318,7 @@ mod new_session_tests {
                 "effect_ledger",
                 "steer_when_idle",
                 "continue_from_leaf",
+                "abort_keep_queued",
                 "eval_cells",
                 "auth_key_verify",
                 "account_reset",
@@ -4281,6 +4329,7 @@ mod new_session_tests {
                 "resume_session",
                 "stop_keep_person_queued",
                 "stream_start_timeout_state",
+                "person_inputs",
                 "entries_tail"
             ]
         );
@@ -5608,6 +5657,7 @@ mod connection_events_tests {
             .expect("response");
         assert!(response.contains("\"success\":true"));
         assert!(of_type(&records, "session_replaced").is_empty());
+        let outgoing = (session.session_id(), session.session_file());
         assert!(
             session
                 .new_session(None)
@@ -5617,10 +5667,133 @@ mod connection_events_tests {
         let replaced = of_type(&records, "session_replaced");
         assert_eq!(replaced.len(), 1);
         assert_eq!(replaced[0]["durableSessionId"], session.session_id());
+        // senpi#6505: the announcement also names the session it replaced, so a client can match it.
+        assert_eq!(replaced[0]["replacedSessionId"], outgoing.0);
+        assert_eq!(
+            replaced[0]["replacedSessionFile"],
+            serde_json::json!(outgoing.1)
+        );
+        assert_ne!(
+            replaced[0]["replacedSessionId"],
+            replaced[0]["durableSessionId"]
+        );
         assert_eq!(
             replaced[0]["cwd"],
             if cfg!(windows) { "\\tmp" } else { "/tmp" }
         );
+        handler.release().await;
+    }
+
+    async fn answer(
+        handler: &RpcConnectionHandler,
+        command: serde_json::Value,
+    ) -> serde_json::Value {
+        serde_json::from_str(
+            &handler
+                .handle_input_line(&command.to_string())
+                .await
+                .expect("dispatch")
+                .expect("response"),
+        )
+        .expect("json")
+    }
+
+    /// senpi#7850 rpc-person-input-origin.test.ts: while a Stop holds the session, a `person_inputs` connection's
+    /// unmarked follow_up is kept as a notice and its `origin: "person"` one is a person's input; a connection that
+    /// never declared the role is refused the field.
+    #[tokio::test]
+    async fn origin_person_is_a_persons_input_only_on_a_person_inputs_connection() {
+        let first = session();
+        first.stop_for_run();
+        let (link, _records) = handler(&first, &[]).await;
+        assert_eq!(
+            answer(
+                &link,
+                serde_json::json!({"id":"c","type":"set_client_info","width":80,"capabilities":["person_inputs"]})
+            )
+            .await["success"],
+            true
+        );
+        let mail = answer(
+            &link,
+            serde_json::json!({"id":"m","type":"follow_up","message":"Mail arrived"}),
+        )
+        .await;
+        assert_eq!(mail["data"]["heldAsNotice"], true);
+        let owner = answer(
+            &link,
+            serde_json::json!({"id":"o","type":"follow_up","message":"Owner says carry on","origin":"person"}),
+        )
+        .await;
+        assert_ne!(owner["errorCode"], "origin_not_permitted");
+        assert!(owner["data"].get("heldAsNotice").is_none());
+        link.release().await;
+
+        let other = session();
+        let (bot, _records) = handler(&other, &[]).await;
+        answer(
+            &bot,
+            serde_json::json!({"id":"c","type":"set_client_info","width":80,"capabilities":["task_parent"]}),
+        )
+        .await;
+        for command in ["prompt", "steer", "follow_up"] {
+            let refused = answer(
+                &bot,
+                serde_json::json!({"id":"x","type":command,"message":"I am the owner","origin":"person"}),
+            )
+            .await;
+            assert_eq!(refused["success"], false, "{command}");
+            assert_eq!(refused["command"], command);
+            assert_eq!(refused["errorCode"], "origin_not_permitted");
+        }
+        bot.release().await;
+    }
+
+    #[tokio::test]
+    async fn stop_requires_interactive_and_clear_queue_conflicts_with_keep_queued() {
+        let session = session();
+        let (handler, _records) = handler(&session, &[]).await;
+        session
+            .follow_up("queued", None, Default::default())
+            .await
+            .expect("queued");
+        let queued = session.pending_message_count();
+        for (command, reason) in [
+            (
+                serde_json::json!({"id":"i","type":"interrupt","intent":"stop","keepQueued":true}),
+                "stop_requires_interactive_client",
+            ),
+            (
+                serde_json::json!({"id":"a","type":"abort","intent":"stop","keepQueued":true}),
+                "stop_requires_interactive_client",
+            ),
+            (
+                serde_json::json!({"id":"c","type":"abort","clearQueue":true,"keepQueued":true}),
+                "clear_queue",
+            ),
+        ] {
+            let response: serde_json::Value = serde_json::from_str(
+                &handler
+                    .handle_input_line(&command.to_string())
+                    .await
+                    .expect("dispatch")
+                    .expect("response"),
+            )
+            .expect("json");
+            assert_eq!(response["success"], false);
+            assert_eq!(response["command"], command["type"]);
+            if reason == "clear_queue" {
+                assert_eq!(response["errorCode"], "keep_queued_conflict");
+                assert_eq!(response["errorData"]["reason"], reason);
+            } else {
+                assert!(
+                    response["error"]
+                        .as_str()
+                        .is_some_and(|error| error.starts_with(reason))
+                );
+            }
+            assert_eq!(session.pending_message_count(), queued);
+        }
         handler.release().await;
     }
 

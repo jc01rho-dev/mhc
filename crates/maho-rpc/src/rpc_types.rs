@@ -633,6 +633,18 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         attended: Option<Value>,
+        /// The opener's telemetry answer (senpi#7446, capability `telemetry_consent`): `{ consent }`, kept raw so a
+        /// malformed value is refused with `invalid_telemetry_consent` rather than a parse error.
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        telemetry: Option<Value>,
+        /// Explicitly reopen the retired identity (senpi#7577, capability `session_retirement`): ordinary opens of a
+        /// retired session are refused `session_retired`; only this admits it, and the marker is consumed on success.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reopen_retired: Option<bool>,
         /// Where this session's replies render: `terminal`, `app` or `chat` (validated at the router).
         #[serde(skip_serializing_if = "Option::is_none")]
         prompt_surface: Option<Value>,
@@ -827,6 +839,10 @@ pub enum RpcCommandBody {
         answer_key: Option<String>,
         #[serde(default)]
         durable_session_id: Value,
+        /// The attacher's telemetry answer (senpi#7446): kept raw so a malformed value is refused
+        /// `invalid_telemetry_consent`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        telemetry: Option<Value>,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         expected_host_instance: Value,
         #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -836,6 +852,13 @@ pub enum RpcCommandBody {
     },
     /// Gives up one attachment of the requesting connection (senpi `release_attachment`).
     ReleaseAttachment,
+    /// This connection's own live telemetry answer for the session it is attached to (senpi#7446): the one
+    /// command that changes an answer after the open/attach, refused `session_not_attached` from any other
+    /// connection and `invalid_telemetry_consent` for a malformed one.
+    SetTelemetryConsent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consent: Option<Value>,
+    },
     /// Ends the live session holding a path once nobody else is attached (senpi `reclaim_session`).
     ReclaimSession {
         #[serde(default)]
@@ -851,7 +874,12 @@ pub enum RpcCommandBody {
     RecordUserActivity {
         kind: UserActivityKind,
     },
-    CloseSession,
+    CloseSession {
+        /// Also retire the session when this close is its final one (senpi#7577): a plain close still reopens from
+        /// its file. Requires `session_retirement`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retire: Option<bool>,
+    },
     ListSessions {
         #[serde(rename = "include_workers", skip_serializing_if = "Option::is_none")]
         include_workers: Option<bool>,
@@ -1194,6 +1222,12 @@ pub struct RpcHostSuccessor {
 )]
 pub enum RpcSessionLifecycleEvent {
     SessionReplaced {
+        /// The previous durable identity; hosts before `session_replaced_origin` omit this pair (senpi#6505).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_session_id: Option<String>,
+        /// The previous backing file, if the session had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_session_file: Option<String>,
         durable_session_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         session_file: Option<String>,
@@ -1377,7 +1411,7 @@ mod tests {
         let command: RpcCommand =
             serde_json::from_value(json!({"type":"close_session","sessionId":"route"})).unwrap();
         assert_eq!(command.session_id.as_deref(), Some("route"));
-        assert!(matches!(command.body, RpcCommandBody::CloseSession));
+        assert!(matches!(command.body, RpcCommandBody::CloseSession { .. }));
     }
     #[test]
     fn list_workers_remains_snake_case() {
