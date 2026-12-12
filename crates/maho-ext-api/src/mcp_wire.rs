@@ -18,6 +18,8 @@ pub enum McpServerState {
     Enabled,
     Disabled,
     Untrusted,
+    /// The entry can never connect; its `problem` says why.
+    Invalid,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum McpWireAuthStatus {

@@ -63,10 +63,17 @@ pub fn resolve_server_auth_with(deps: ServerAuthDeps<'_>) -> ServerAuthPlan {
             .unwrap_or("http://127.0.0.1:0/callback")
             .into(),
     );
+    provider.server_name = deps.server_name.into();
     if let Some(oauth) = &deps.config.oauth {
         provider.scopes = oauth.scopes.clone();
         provider.client_id = oauth.client_id.clone();
+        provider.client_secret = oauth.client_secret.clone();
         provider.client_metadata_url = oauth.client_metadata_url.clone();
+        provider.client_registration = oauth.client_registration;
+        provider.client_name = oauth.client_name.clone();
+        if let Some(callback) = &oauth.callback_url {
+            provider.redirect_url = Some(callback.clone());
+        }
     }
     provider.logger = deps.logger;
     provider.on_redirect = deps.on_redirect;

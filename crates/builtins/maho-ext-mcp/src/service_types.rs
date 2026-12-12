@@ -20,6 +20,7 @@ pub enum McpSnapshotConfigState {
     Enabled,
     Disabled,
     Untrusted,
+    Invalid,
     Removed,
 }
 impl From<McpServerState> for McpSnapshotConfigState {
@@ -28,6 +29,7 @@ impl From<McpServerState> for McpSnapshotConfigState {
             McpServerState::Enabled => Self::Enabled,
             McpServerState::Disabled => Self::Disabled,
             McpServerState::Untrusted => Self::Untrusted,
+            McpServerState::Invalid => Self::Invalid,
         }
     }
 }
