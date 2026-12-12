@@ -691,9 +691,9 @@ mod tests {
         ] {
             assert_eq!(api.registered.handlers[&event].len(), 1);
         }
-        for event in [EventKind::AgentEnd, EventKind::AgentStart] {
-            assert_eq!(api.registered.handlers[&event].len(), 1);
-        }
+        assert_eq!(api.registered.handlers[&EventKind::AgentStart].len(), 1);
+        // The stop lifecycle and the turn snapshot release each hold one.
+        assert_eq!(api.registered.handlers[&EventKind::AgentEnd].len(), 2);
         assert_eq!(api.registered.commands[0].name, "hooks");
         assert!(
             api.registered

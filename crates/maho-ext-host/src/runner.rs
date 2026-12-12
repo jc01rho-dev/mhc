@@ -1866,7 +1866,7 @@ impl ExtensionRunner {
         let accepts = |options: Option<&ExtensionHandlerOptions>| {
             options
                 .and_then(|options| options.tools)
-                .is_none_or(|tools| tools.iter().any(|name| *name == tool_name))
+                .is_none_or(|tools| tools.contains(&tool_name))
         };
         let mut out: Vec<(String, ExtensionHandler)> = Vec::new();
         for e in self.extensions.iter() {
