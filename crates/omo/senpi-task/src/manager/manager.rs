@@ -272,6 +272,7 @@ struct Inner {
     admission_barrier: crate::pause::admission_barrier::AdmissionBarrier,
     child_pause: Arc<dyn crate::pause::ports::ChildPausePort>,
     held_callback: Option<crate::manager::start_admission::HeldCallback>,
+    dag_send_gate: Mutex<Option<crate::manager::types::DagSendGate>>,
     host_transport: Option<Arc<dyn crate::lifecycle::HostTransport>>,
     on_child_liveness: Option<crate::manager::types::ChildLivenessCallback>,
     liveness_notice_timer: Option<crate::manager::types::LivenessNoticeTimer>,
@@ -585,6 +586,7 @@ impl TaskManager {
                 fallible_admit: options.fallible_admit,
                 traceparent_for: options.traceparent_for,
                 held_callback: options.on_held_admission,
+                dag_send_gate: Mutex::new(None),
                 host_transport: options.host_transport,
                 on_child_liveness: options.on_child_liveness,
                 liveness_notice_timer: options.liveness_notice_timer,
@@ -1328,6 +1330,22 @@ impl TaskManager {
             .ok()?
     }
 
+    /// Every unfinished task a DAG run owns, whichever node attempt it belongs to: a finished
+    /// node's child that resumed on its own and a removed node's child included.
+    pub fn live_owned_tasks(&self, run_id: &str) -> Vec<TaskRecord> {
+        self.inner
+            .store
+            .list_matching(|record| {
+                !crate::manager::helpers::is_terminal_record(record)
+                    && record
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.run_id == run_id)
+            })
+            .map(|listed| listed.records)
+            .unwrap_or_default()
+    }
+
     fn owned_result(&self, owner: &DagTaskOwner) -> Option<OwnedStartResult> {
         let record = self.find_owned_task(&owner.run_id, &owner.node_id)?;
         let existing = record
@@ -1965,6 +1983,12 @@ impl TaskManager {
         Ok(to_continue_result(outcome))
     }
 
+    /// Installs the DAG layer's check on messages to workflow children (`task_send` to a child that
+    /// is no longer its node's current attempt is refused before anything is delivered).
+    pub fn set_dag_send_gate(&self, gate: crate::manager::types::DagSendGate) {
+        *lock(&self.inner.dag_send_gate) = Some(gate);
+    }
+
     pub fn send_to_task(&self, input: &SendInput) -> Result<SendOutcome, SteeringError> {
         if let Some(record) = self
             .inner
@@ -1979,6 +2003,17 @@ impl TaskManager {
                     task_id: record.task_id,
                     run_epoch: record.notification.run_epoch,
                     reason: "task run epoch changed".into(),
+                });
+            }
+            let gate = lock(&self.inner.dag_send_gate).clone();
+            if let Some(owner) = record.owner.as_ref()
+                && let Some(gate) = gate
+                && let Some(reason) = gate(owner, &record.task_id)
+            {
+                return Ok(SendOutcome::NotContinuable {
+                    task_id: record.task_id,
+                    reason,
+                    suggestion: "Retry the node to run it again.".into(),
                 });
             }
             if record.status != TaskStatus::Paused
@@ -4911,6 +4946,37 @@ impl Inner {
             }
             drop(publication);
             inner.reacquire_for_revive(&resumed_id, record.notification.run_epoch);
+            // A finished workflow child that starts work on its own after its node moved to a newer
+            // attempt, its node was removed or its run was cancelled is stopped.
+            let gate = lock(&inner.dag_send_gate).clone();
+            if let (Some(owner), Some(gate)) = (record.owner.as_ref(), gate)
+                && gate(owner, &resumed_id).is_some()
+            {
+                let epoch = record.notification.run_epoch;
+                let stop_id = resumed_id.clone();
+                let stopping = TaskManager { inner };
+                let spawned = std::thread::Builder::new()
+                    .name("dag-self-resume-stop".into())
+                    .spawn(move || {
+                        let options = CancelOptions {
+                            expected_run_epoch: Some(epoch),
+                            ..CancelOptions::default()
+                        };
+                        if let Err(error) = stopping.cancel_task(
+                            &stop_id,
+                            Some("the child resumed after its workflow node moved on"),
+                            options,
+                        ) {
+                            log("senpi-task self-resumed stop failed", &stop_id, &error);
+                        }
+                    });
+                if let Err(error) = spawned {
+                    utils::logger::log(
+                        "senpi-task could not start the self-resumed stop",
+                        Some(&json!({ "error": error.to_string() })),
+                    );
+                }
+            }
         }));
         let liveness = self.subscribe_liveness(handle, task_id);
         Box::new(move || {

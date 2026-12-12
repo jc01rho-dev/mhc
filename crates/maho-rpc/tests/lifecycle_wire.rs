@@ -23,6 +23,8 @@ fn closed_reason_remains_open_to_future_members() {
 #[test]
 fn replacement_identity_does_not_use_the_routing_handle_field() {
     let event = RpcSessionLifecycleEvent::SessionReplaced {
+        replaced_session_id: None,
+        replaced_session_file: None,
         durable_session_id: "durable".into(),
         session_file: None,
         cwd: "/work".into(),

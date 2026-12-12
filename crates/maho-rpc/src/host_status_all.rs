@@ -97,24 +97,36 @@ async fn endpoint_status(
                 .filter(|record| crate::host_crash_record::is_host_crash(record))
                 .count();
             (
-                json!({"reachable":false,"lifecycle":null,"socket":null,"pid":null,"processStartTime":null,"instanceId":null,"generation":null,"engineVersion":null,"capabilities":[],"launchProfile":null,"runtimeBuildId":null,"binaryPath":null,"installPresent":null,"handover":null,"sessions":HostSessionCounts::default(),"zombies":null,"rss_mb":null,"host_rss_mb":null,"host_footprint_mb":null,"open_fds":null,"memory_pressure":null,"env_keys":[],"generations":generation_status_rows(&generations),"pointer":pointer,"crashes":crashes,"shard":null,"session_rows":[],"claims_live":claims_live,"claims":[]}),
+                json!({"reachable":false,"refusal":null,"lifecycle":null,"socket":null,"pid":null,"processStartTime":null,"instanceId":null,"generation":null,"engineVersion":null,"capabilities":[],"launchProfile":null,"runtimeBuildId":null,"binaryPath":null,"installPresent":null,"handover":null,"sessions":HostSessionCounts::default(),"zombies":null,"rss_mb":null,"host_rss_mb":null,"host_footprint_mb":null,"open_fds":null,"memory_pressure":null,"env_keys":[],"generations":generation_status_rows(&generations),"pointer":pointer,"crashes":crashes,"shard":null,"session_rows":[],"claims_live":claims_live,"claims":[]}),
                 None,
                 Vec::new(),
             )
         }
     };
+    // A host that answered but could not be proven is alive, never `dead`; it named no instance anyone could trust
+    // (senpi#7568).
     let verdict = judge_endpoint_liveness(
         &paths,
-        answered.as_ref().map(|host| host.instance_id.as_deref()),
+        if report["refusal"].is_null() {
+            answered.as_ref().map(|host| host.instance_id.as_deref())
+        } else {
+            Some(None)
+        },
     );
     let tui = endpoint.endpoint_kind == EndpointKind::Tui;
     let owner = if tui {
-        let row = listing.first();
-        json!({
-            "pid":report["generations"].as_array().and_then(|rows|rows.iter().find(|row|row["current"]==true)).and_then(|row|row["pid"].as_u64()),
-            "cwd":row.and_then(|row|row.cwd.as_deref()),
-            "session":row.map(|row|json!({"id":row.id,"path":row.session_path,"name":row.name})),
-        })
+        let pid = report["generations"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["current"] == true))
+            .and_then(|row| row["pid"].as_u64());
+        match listing.first() {
+            Some(row) => json!({
+                "pid":pid,
+                "cwd":row.cwd.as_deref(),
+                "session":{"id":row.id,"path":row.session_path,"name":row.name},
+            }),
+            None => recorded_tui_owner(&paths, pid),
+        }
     } else {
         Value::Null
     };
@@ -142,6 +154,38 @@ async fn endpoint_status(
     };
     report["stale_old_engine"] = stale.into();
     Ok(report)
+}
+
+/// A terminal that does not answer is named by the session record its registration wrote - and only when that
+/// record's pid and processStartTime match the current generation, so a socket path a new terminal reuses never
+/// inherits the session the previous one held (senpi#2680).
+fn recorded_tui_owner(
+    paths: &crate::host_daemon_paths::HostDaemonPaths,
+    pid: Option<u64>,
+) -> Value {
+    let registered = crate::host_daemon_registration::read_host_registration(paths)
+        .ok()
+        .flatten();
+    let record = registered
+        .as_ref()
+        .and_then(|_| crate::host_tui_session_record::read_tui_session_record(paths));
+    match (registered, record) {
+        (Some(registered), Some(record))
+            if crate::host_tui_session_record::tui_session_record_matches(
+                &record,
+                registered.pid,
+                registered.process_start_time.as_deref(),
+            ) =>
+        {
+            let session = record.session;
+            json!({
+                "pid":pid,
+                "cwd":session.cwd,
+                "session":{"id":session.id,"path":session.path,"name":session.name},
+            })
+        }
+        _ => json!({"pid":pid,"cwd":null,"session":null}),
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +242,201 @@ mod tests {
         assert_eq!(nameless["session_rows"], json!([]));
         assert_eq!(nameless["claims"], json!([]));
         assert!(paths.dir.exists(), "status --all must remove nothing");
+    }
+
+    const GENERATION_START: &str = "2026-01-01T00:00:00.000Z";
+
+    /// senpi 2680-dead-tui-endpoint-owns-session.test.ts `deadTuiEndpoint`: a `tui` endpoint directory whose terminal
+    /// exited without unregistering.
+    #[cfg(unix)]
+    fn dead_tui_endpoint(
+        agent_dir: &Path,
+        label: &str,
+    ) -> (crate::host_daemon_paths::HostDaemonPaths, u32) {
+        let socket = agent_dir
+            .join("rpc/tui")
+            .join(format!("{label}.sock"))
+            .to_string_lossy()
+            .into_owned();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, agent_dir);
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let pid = exited.id();
+        exited.wait().unwrap();
+        crate::host_daemon_paths::create_daemon_directories_as(&paths, Some(EndpointKind::Tui))
+            .unwrap();
+        crate::host_daemon_registration::write_host_registration(
+            &paths,
+            &crate::host_daemon_registration::HostRegistration {
+                pid,
+                process_start_time: Some(GENERATION_START.into()),
+                socket,
+                instance_id: "gen-a".into(),
+                generation: 0.0,
+                launch_profile_id: "fixture".into(),
+                build: None,
+            },
+        )
+        .unwrap();
+        (paths, pid)
+    }
+
+    #[cfg(unix)]
+    fn write_session_record(
+        paths: &crate::host_daemon_paths::HostDaemonPaths,
+        id: &str,
+        cwd: &str,
+        pid: u32,
+        start: &str,
+    ) {
+        crate::host_tui_session_record::write_tui_session_record(
+            paths,
+            &crate::host_tui_session_record::TuiEndpointSession {
+                id: id.into(),
+                path: Some(format!("/sessions/{id}.jsonl")),
+                name: Some("the-name".into()),
+                cwd: Some(cwd.into()),
+            },
+            pid,
+            Some(start),
+        )
+        .unwrap();
+    }
+
+    /// senpi#2680 "reports the recorded session on a dead row".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dead_tui_row_reports_the_recorded_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, pid) = dead_tui_endpoint(temp.path(), "gone");
+        write_session_record(&paths, "s-dead", "/w/dead", pid, GENERATION_START);
+        let rows = read_all_host_status(temp.path(), false, Some(500))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(
+            (
+                row["endpoint_kind"].clone(),
+                row["dir"].clone(),
+                row["alive"].clone()
+            ),
+            (json!("tui"), json!(paths.dir), json!(false))
+        );
+        assert_eq!(
+            row["owner"],
+            json!({"pid":pid,"cwd":"/w/dead","session":{"id":"s-dead","path":"/sessions/s-dead.jsonl","name":"the-name"}})
+        );
+    }
+
+    /// senpi#2680 "never uses a record whose pid belongs to another generation" and "never uses a record whose
+    /// processStartTime differs from the current generation".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_record_of_another_pid_or_start_names_no_session() {
+        for (label, pid_offset, start) in [
+            ("gone", 1, GENERATION_START),
+            ("reused", 0, "2000-01-01T00:00:00.000Z"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, pid) = dead_tui_endpoint(temp.path(), label);
+            write_session_record(&paths, "s-other", "/w/other", pid + pid_offset, start);
+            let rows = read_all_host_status(temp.path(), false, Some(500))
+                .await
+                .unwrap();
+            assert_eq!(rows[0]["dir"], json!(paths.dir));
+            assert_eq!(rows[0]["alive"], false);
+            assert_eq!(
+                rows[0]["owner"],
+                json!({"pid":pid,"cwd":null,"session":null}),
+                "{label}"
+            );
+        }
+    }
+
+    /// senpi#2680 "keeps a dead endpoint that names a session in the registration sweep; host gc still removes it".
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_sweep_keeps_a_dead_endpoint_naming_a_session_and_host_gc_removes_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, pid) = dead_tui_endpoint(temp.path(), "gone");
+        write_session_record(&paths, "s-dead", "/w/dead", pid, GENERATION_START);
+        let sweep = crate::host_gc::gc_host_endpoints(
+            temp.path(),
+            &crate::host_gc::HostGcOptions {
+                kinds: Some(vec![EndpointKind::Tui]),
+                keep_dead_naming_sessions: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(sweep.removed.is_empty());
+        assert_eq!(
+            sweep
+                .kept
+                .iter()
+                .map(|entry| (entry.dir.clone(), entry.reason.clone()))
+                .collect::<Vec<_>>(),
+            vec![(paths.dir.clone(), "session_record".to_owned())]
+        );
+        let removed = crate::host_gc::gc_host_endpoints(
+            temp.path(),
+            &crate::host_gc::HostGcOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            removed
+                .removed
+                .iter()
+                .map(|entry| entry.dir.clone())
+                .collect::<Vec<_>>(),
+            vec![paths.dir.clone()]
+        );
+        assert!(
+            read_all_host_status(temp.path(), false, Some(500))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// senpi#7568: a host that answered but could not be proven is `reachable` with its `refusal`, judged alive
+    /// (`live_unresponsive`), never `dead`; a handoff of it is a typed refusal, never a thrown error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unproven_host_reports_its_refusal_and_is_judged_alive() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket_path = temp.path().join("rpc.sock");
+        let (serve, _) = crate::host_probe::tests::challenging_host(
+            tokio::net::UnixListener::bind(&socket_path).unwrap(),
+            crate::host_probe::tests::CHALLENGE_LAUNCH,
+        );
+        let socket = socket_path.to_string_lossy().into_owned();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let key_root = temp.path().join("no-keys-here");
+        let rows = crate::host_probe::with_rpc_key_root(
+            key_root.clone(),
+            read_all_host_status(temp.path(), false, Some(2_000)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["reachable"], true);
+        assert_eq!(rows[0]["refusal"]["code"], "host_identity_unproven");
+        assert_eq!(rows[0]["alive"], false);
+        assert_eq!(rows[0]["reason"], "live_unresponsive");
+        let handoff = crate::host_probe::with_rpc_key_root(
+            key_root,
+            crate::host_handoff::prepare_handoff(&socket, temp.path(), "linux"),
+        )
+        .await
+        .unwrap();
+        let Err(refusal) = handoff else {
+            panic!("an unproven host is refused");
+        };
+        assert_eq!(refusal.reason, "host_identity_unproven");
+        assert!(!refusal.upgradeable);
+        serve.abort();
     }
 
     #[cfg(unix)]

@@ -97,6 +97,8 @@ pub struct AttachedTui {
     abort: Rc<Cell<bool>>,
     reported_width: Rc<Cell<Option<usize>>>,
     answer_deadline_ms: Option<u64>,
+    /// This terminal user's own telemetry answer, sent as a caller of the session it attaches to (senpi#7446).
+    telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
     status_value: String,
     state: Option<Value>,
     width: Option<usize>,
@@ -114,6 +116,17 @@ impl AttachedTui {
         keys: Arc<KeybindingsManager>,
         host: Rc<AttachEditorHost>,
         answer_deadline_ms: Option<u64>,
+    ) -> Self {
+        Self::with_telemetry_consent(theme, keys, host, answer_deadline_ms, None)
+    }
+
+    /// `new` with this terminal user's own telemetry answer (senpi#7446).
+    pub fn with_telemetry_consent(
+        theme: &Theme,
+        keys: Arc<KeybindingsManager>,
+        host: Rc<AttachEditorHost>,
+        answer_deadline_ms: Option<u64>,
+        telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
     ) -> Self {
         let (outgoing, incoming) = mpsc::channel();
         let link: Rc<RefCell<Link>> = Rc::default();
@@ -203,6 +216,7 @@ impl AttachedTui {
             abort,
             reported_width,
             answer_deadline_ms,
+            telemetry_consent,
             status_value: "Connecting".to_owned(),
             state: None,
             width: None,
@@ -359,10 +373,16 @@ impl AttachedTui {
         let session_id = row["sessionId"].as_str().unwrap_or_default().to_owned();
         let durable = row["durableSessionId"].clone();
         self.link.borrow_mut().session_id = Some(session_id.clone());
-        ask(
-            json!({"type": "attach_session", "sessionId": session_id, "durableSessionId": durable}),
-            "attach_session",
-        )?;
+        let mut attach =
+            json!({"type": "attach_session", "sessionId": session_id, "durableSessionId": durable});
+        if let Some(consent) = self.telemetry_consent {
+            attach["telemetry"] =
+                serde_json::to_value(maho_core::telemetry_consent::TelemetryDeclaration {
+                    consent,
+                })
+                .unwrap_or(serde_json::Value::Null);
+        }
+        ask(attach, "attach_session")?;
         self.attached = true;
         let subscribed = ask(
             // senpi#5638: settles carry who answered, so a dialog another device answered

@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::dag::manager::DagRunRecordV1;
-use crate::dag::node_control_context::{control_journal, current_record, owned_record};
+use crate::dag::node_control_context::{
+    claim_revival_lease, control_journal, current_record, outstanding_stop_refusal, owned_record,
+    release_revival_lease,
+};
 use crate::dag::results::{
     DagNodeResultPersistInput, DagNodeResultPersistOutcome, persist_dag_node_result,
 };
@@ -111,24 +114,85 @@ pub fn send_to_dag_node(
             node_id,
         ));
     }
-    let outcome = options
-        .task_manager
-        .send_to_task(&SendInput {
-            id_or_name: task_id.clone(),
-            message: message.to_string(),
-            caller_session_id: Some(record.parent_session_id.clone()),
-            all_scope: true,
-            ..SendInput::default()
-        })
-        .map_err(|error| {
-            control_error(
+    // A send to that very child starts nothing beside it; any other live child is a stop owed.
+    if let Some(message) = outstanding_stop_refusal(options, &record, Some(&task_id)) {
+        return Err(control_error(
+            DagNodeControlErrorCode::NodeNotContinuable,
+            message,
+            run_id,
+            node_id,
+        ));
+    }
+    // A message to a finished node of a failed run may revive it; the run is this process's
+    // until the revived node finishes, and a revive the task refuses leaves it unheld.
+    let leased = record.status == crate::dag::types::DagRunStatus::Failed
+        && claim_revival_lease(options, run_id)?;
+    let outcome = match options.task_manager.send_to_task(&SendInput {
+        id_or_name: task_id.clone(),
+        message: message.to_string(),
+        caller_session_id: Some(record.parent_session_id.clone()),
+        all_scope: true,
+        ..SendInput::default()
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            if leased {
+                release_revival_lease(options, run_id);
+            }
+            return Err(control_error(
                 DagNodeControlErrorCode::NodeNotContinuable,
                 error.to_string(),
                 run_id,
                 node_id,
-            )
-        })?;
-    fold_send_outcome(options, &record, &node, &task_id, outcome)
+            ));
+        }
+    };
+    let revived = matches!(outcome, SendOutcome::Revived { .. });
+    let folded = fold_send_outcome(options, &record, &node, &task_id, outcome);
+    // Only the revival watcher of a revive that folded gives the run back later.
+    if leased && (!revived || folded.is_err()) {
+        release_revival_lease(options, run_id);
+    }
+    folded
+}
+
+/// Why a workflow child no longer takes a `task_send`, or `None` when it does: it is no longer its
+/// node's current attempt, its node was removed, or its run was cancelled. A child of a failed or
+/// completed run keeps answering an explicit send, and a run this store does not know is not judged.
+pub fn dag_send_refusal(
+    store: &crate::dag::store::DagFileStore,
+    owner: &crate::dag::owner::DagTaskOwner,
+    task_id: &str,
+) -> Option<String> {
+    let record = store
+        .read_checkpoint::<DagRunRecordV1>(&owner.run_id)
+        .ok()??;
+    if record.status == crate::dag::types::DagRunStatus::Cancelled {
+        return Some(format!(
+            "workflow run \"{}\" was cancelled, so node \"{}\" no longer takes messages.",
+            owner.run_id, owner.node_id
+        ));
+    }
+    let Some(node) = record.nodes.iter().find(|node| node.id == owner.node_id) else {
+        return Some(format!(
+            "node \"{}\" was removed from workflow run \"{}\".",
+            owner.node_id, owner.run_id
+        ));
+    };
+    // The owner stamp carries the attempt the child was started for, so a node a retry or an
+    // amendment moved on supersedes the child even while the node names no task.
+    let current_fingerprint = crate::dag::scheduler::owner_of(&record, &owner.node_id).fingerprint;
+    let superseded = current_fingerprint != owner.fingerprint
+        || node
+            .task_id
+            .as_deref()
+            .is_some_and(|current| current != task_id);
+    superseded.then(|| {
+        format!(
+            "this child is no longer the current attempt of node \"{}\" in workflow run \"{}\".",
+            owner.node_id, owner.run_id
+        )
+    })
 }
 
 pub fn fold_send_outcome(
@@ -315,6 +379,16 @@ pub fn watch_revived_task(
     node_id: DagNodeId,
     task_id: String,
 ) -> Result<(), String> {
+    let settled = settle_revived_task(&options, node_id, task_id);
+    release_revival_lease(&options, &options.initial_record.run_id);
+    settled
+}
+
+fn settle_revived_task(
+    options: &DagSchedulerOptions,
+    node_id: DagNodeId,
+    task_id: String,
+) -> Result<(), String> {
     let run_id = options.initial_record.run_id.clone();
     let now = options.now.clone().unwrap_or_else(|| {
         Arc::new(|| i64::try_from(crate::state::system_now_ms()).unwrap_or(i64::MAX))
@@ -323,7 +397,7 @@ pub fn watch_revived_task(
         Ok(task) => task,
         Err(error) => {
             fail_revived_node(
-                &options,
+                options,
                 &node_id,
                 DagNodeErrorCode::TaskError,
                 error.to_string(),
@@ -337,7 +411,7 @@ pub fn watch_revived_task(
         TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
     ) {
         fail_revived_node(
-            &options,
+            options,
             &node_id,
             DagNodeErrorCode::TaskError,
             format!("revived task {task_id} settled nonterminal"),
@@ -347,7 +421,7 @@ pub fn watch_revived_task(
     }
     if task.status != TaskStatus::Completed {
         let (code, message) = revived_failure(task.status, task.error_message.as_deref());
-        fail_revived_node(&options, &node_id, code, message, &now)?;
+        fail_revived_node(options, &node_id, code, message, &now)?;
         return Ok(());
     }
     match persist_dag_node_result(DagNodeResultPersistInput {
@@ -362,9 +436,9 @@ pub fn watch_revived_task(
         }
         DagNodeResultPersistOutcome::Persisted { .. } => {}
     }
-    let current = current_record(&options, &run_id).map_err(|error| error.to_string())?;
+    let current = current_record(options, &run_id).map_err(|error| error.to_string())?;
     let journal =
-        control_journal(&options, current, BTreeMap::new()).map_err(|error| error.to_string())?;
+        control_journal(options, current, BTreeMap::new()).map_err(|error| error.to_string())?;
     journal
         .append(DagRunEventPayload::NodeTransitioned {
             node_id,
