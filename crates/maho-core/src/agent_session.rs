@@ -988,12 +988,24 @@ fn queued_delivery_id(message: &AgentMessage) -> Option<String> {
     else {
         return None;
     };
+    custom_delivery_id(custom)
+}
+
+fn custom_delivery_id(custom: &maho_agent::harness::messages::CustomMessage) -> Option<String> {
     let carrier = json!({
         "role": "custom",
         "customType": custom.custom_type,
         "details": custom.details,
     });
     crate::external_admission::delivery_id_of(&carrier).map(str::to_owned)
+}
+
+/// Where a delivery sat before an input handler was offered it, so one nobody handled goes back to the same place.
+enum DeliveryHome {
+    /// The agent's steering or follow-up queue, at this index.
+    Queue(maho_agent::types::PendingQueue, usize),
+    /// The session's custom messages waiting for the turn to end, at this index.
+    Pending(usize),
 }
 
 /// Changes whenever a message's content grows or its usage is filled in, without walking other messages.
@@ -1239,6 +1251,9 @@ pub struct AgentSessionInner {
     settling_with_background_work: std::sync::atomic::AtomicBool,
     /// senpi `_isAgentRunActive`: set right before the agent run starts, cleared when it settles.
     agent_run_active: std::sync::atomic::AtomicBool,
+    /// One delivery is offered to input handlers at a time, so the one out of its place is always the only one and
+    /// an unhandled one goes back to exactly the index it left.
+    delivery_offer_turn: tokio::sync::Mutex<()>,
     /// senpi `_runBackgroundJobs`: the background jobs each turn started, for `interrupt { background: "stop" }`.
     run_background_jobs: maho_ext_api::RunBackgroundJobs,
     /// senpi `_runtimeMessagesTokenized`: the idle release tokenized the agent's runtime messages
@@ -3015,6 +3030,14 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session().ok()?.session_env()
+    }
+    fn get_kill_guard_session_env(
+        &self,
+        base: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let session = self.session().map_err(|error| error.message)?;
+        let agent_dir = session.agent_dir();
+        crate::kill_guard::kill_guard_session_environment_for(base, Path::new(&agent_dir))
     }
     fn get_system_prompt_options(&self) -> maho_ext_api::BuildSystemPromptOptions {
         let Ok(session) = self.session() else {
@@ -4975,6 +4998,7 @@ impl AgentSession {
                 ),
                 settling_with_background_work: std::sync::atomic::AtomicBool::new(false),
                 agent_run_active: std::sync::atomic::AtomicBool::new(false),
+                delivery_offer_turn: tokio::sync::Mutex::new(()),
                 run_background_jobs: maho_ext_api::RunBackgroundJobs::default(),
                 runtime_messages_tokenized: std::sync::atomic::AtomicBool::new(false),
                 idle_park_generation: Mutex::new(0),
@@ -6137,7 +6161,7 @@ impl AgentSession {
             &self.holds(),
             self.requires_human_continuation(),
         );
-        self.external_admission.admit_with_holds(
+        let admitted = self.external_admission.admit_with_holds(
             input,
             editor,
             self.is_streaming(),
@@ -6159,7 +6183,139 @@ impl AgentSession {
                 )
                 .map_err(|e| e.message)
             },
-        )
+        );
+        // While a blocking question waits, a delivery admitted into the run is offered to input handlers with
+        // source session_control (senpi#3786): detached so admission itself stays synchronous.
+        if maho_ext_api::has_blocking_question(&self.session_id())
+            && let Ok(result) = &admitted
+            && matches!(result["kind"].as_str(), Some("steered" | "queued"))
+            && let Some(delivery_id) = input["delivery_id"].as_str().map(str::to_owned)
+        {
+            let session = self.clone();
+            let lane = crate::external_admission::ledger_lane_for_kind(
+                result["kind"].as_str().unwrap_or_default(),
+            )
+            .to_owned();
+            self.spawn_session_task(async move {
+                session.offer_delivery_as_input(&delivery_id, &lane).await;
+            });
+        }
+        admitted
+    }
+
+    /// Takes the admitted delivery `delivery_id` out of where admission put it: the session's custom messages waiting
+    /// for the turn to end while a run streams, or one of the agent's queues. It is the message admission actually
+    /// stored (not a rebuilt copy), so its own custody ticket travels with it.
+    fn take_queued_delivery(
+        &self,
+        delivery_id: &str,
+    ) -> Option<(maho_agent::harness::messages::CustomMessage, DeliveryHome)> {
+        let is_text_delivery = |custom: &maho_agent::harness::messages::CustomMessage| {
+            matches!(
+                custom.content,
+                maho_agent::harness::messages::CustomMessageContent::Text(_)
+            ) && custom_delivery_id(custom).as_deref() == Some(delivery_id)
+        };
+        {
+            let mut state = self.state();
+            if let Some(index) = state
+                .pending_custom_messages
+                .iter()
+                .position(is_text_delivery)
+            {
+                let custom = state.pending_custom_messages.remove(index);
+                return Some((custom, DeliveryHome::Pending(index)));
+            }
+        }
+        let (queue, index, message) = self.agent.take_queued_message(|message| {
+            matches!(
+                message,
+                AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom))
+                    if is_text_delivery(custom)
+            )
+        })?;
+        match message {
+            AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom)) => {
+                Some((custom, DeliveryHome::Queue(queue, index)))
+            }
+            other => {
+                self.agent.restore_queued_message(queue, index, other);
+                None
+            }
+        }
+    }
+
+    /// A delivery admitted while the agent waits on a blocking question reaches the same `input` interception as
+    /// typed input (senpi#3786), so the question can take it as its answer instead of leaving it queued behind the
+    /// tool. It leaves its place while handlers decide, so it is never both an answer and a steer. One nobody handled
+    /// goes back to the place it left; if the run ended meanwhile it waits as a follow-up, as an unlaunched delivery
+    /// start does. Only offered while such a question waits: the loop cannot drain the queue then, so taking a
+    /// delivery out never reorders it.
+    async fn offer_delivery_as_input(&self, delivery_id: &str, lane: &str) {
+        let _turn = self.delivery_offer_turn.lock().await;
+        let Some((custom, home)) = self.take_queued_delivery(delivery_id) else {
+            return;
+        };
+        let maho_agent::harness::messages::CustomMessageContent::Text(content) =
+            custom.content.clone()
+        else {
+            return;
+        };
+        let message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+            custom.clone(),
+        ));
+        let input_id = format!(
+            "{}:{}",
+            self.session_id(),
+            self.reserve_queued_input_order()
+        );
+        let handled = matches!(
+            self.run_input_handlers(
+                &content,
+                None,
+                Some(maho_ext_api::InputSource::SessionControl),
+                Some(if lane == "steer" {
+                    maho_ext_api::StreamingBehavior::Steer
+                } else {
+                    maho_ext_api::StreamingBehavior::FollowUp
+                }),
+            )
+            .await,
+            Ok(None)
+        );
+        if handled {
+            if let Some(ticket) = message_ticket(&message) {
+                let _ = self.with_work_obligations(|registry| registry.cancel(&ticket));
+            }
+            self.external_admission.observe_handled(delivery_id);
+        } else if self.external_admission.holds_queued(delivery_id) {
+            self.external_admission
+                .restore_queued_lane(delivery_id, lane);
+            let running =
+                self.agent_run_active.load(Ordering::SeqCst) || self.state().prompt_start_pending;
+            if running {
+                match home {
+                    DeliveryHome::Queue(queue, index) => {
+                        self.agent.restore_queued_message(queue, index, message);
+                    }
+                    DeliveryHome::Pending(index) => {
+                        let mut state = self.state();
+                        let at = index.min(state.pending_custom_messages.len());
+                        state.pending_custom_messages.insert(at, custom);
+                    }
+                }
+            } else {
+                self.agent.follow_up(message);
+            }
+        }
+        if !handled {
+            let _ = self
+                .dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
+                    input_id,
+                    disposition: maho_ext_api::InputDisposition::Queued,
+                })
+                .await;
+        }
     }
 
     pub fn external_admission(&self) -> &crate::external_admission::ExternalAdmission {

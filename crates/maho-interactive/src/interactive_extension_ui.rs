@@ -509,12 +509,16 @@ impl ExtensionUi for InteractiveExtensionUi {
         self.send(UiRequest::HiddenThinkingLabel(label.map(str::to_owned)));
         Ok(())
     }
-    fn editor<'a>(
+    fn editor_with_opts<'a>(
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
     ) -> ExtensionFuture<'a, Option<String>> {
-        let blocked = self.block_host_dialog(title, &ExtensionUiDialogOptions::default());
+        if Self::settled_ephemeral(&opts) {
+            return Box::pin(async { Ok(None) });
+        }
+        let blocked = self.block_host_dialog(title, &opts);
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.send(UiRequest::Editor {
             title: title.into(),
@@ -523,7 +527,7 @@ impl ExtensionUi for InteractiveExtensionUi {
         });
         Box::pin(async move {
             let _blocked = blocked;
-            Ok(receiver.await.unwrap_or_default())
+            Ok(Self::wait(receiver, opts).await)
         })
     }
     fn set_working_message(&self, message: Option<&str>) -> Result<(), ExtensionFailure> {
@@ -754,8 +758,9 @@ impl ExtensionUiActions for InteractiveExtensionUi {
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
     ) -> ExtensionFuture<'a, Option<String>> {
-        ExtensionUi::editor(self, title, prefill)
+        ExtensionUi::editor_with_opts(self, title, prefill, opts)
     }
     fn add_autocomplete_provider(&self, factory: AutocompleteProviderFactory) {
         self.send(UiRequest::Autocomplete(factory));
