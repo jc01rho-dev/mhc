@@ -300,12 +300,11 @@ async fn observe_output(
                 success |= matches!(line, "Login successful." | "Paste code here if prompted > Login successful.");
                 if out.ends_with(b"\n")
                     && let Some(url) = manual_url_from_line(line, &mut awaiting_manual_url)
+                    && !manual_seen
                 {
-                    if !manual_seen {
-                        manual_seen = true;
-                        if is_claude_sign_in_url(url) {
-                            let _ = events.send(ClaudeCliLoginEvent::ManualUrl(url.to_owned()));
-                        }
+                    manual_seen = true;
+                    if is_claude_sign_in_url(url) {
+                        let _ = events.send(ClaudeCliLoginEvent::ManualUrl(url.to_owned()));
                     }
                 }
                 out.clear();

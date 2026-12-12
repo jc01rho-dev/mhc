@@ -21,7 +21,8 @@ pub fn marshal_tool_result(result: &AgentToolResult) -> Value {
             ContentBlock::Image(content) => {
                 images.push(json!({"mimeType": content.mime_type, "dataBase64": content.data}))
             }
-            ContentBlock::Thinking(_)
+            ContentBlock::Text(_)
+            | ContentBlock::Thinking(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => {}
         }
