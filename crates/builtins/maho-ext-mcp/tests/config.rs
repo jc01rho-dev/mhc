@@ -851,3 +851,72 @@ fn an_endpoint_less_project_entry_overrides_exposure_only() {
             .any(|line| line.contains("lonely") && line.contains("no other trusted file defines"))
     );
 }
+
+// Review LOW: an unknown `oauth` key is dropped with a diagnostic naming its path, and the entry still loads;
+// an `oauth.authServerMetadataUrl` that discovery does not use yet says so.
+#[test]
+fn an_unknown_oauth_key_is_ignored_with_a_diagnostic() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"fx":{"url":"https://x.example/mcp","oauth":{"clientId":"c","foo":1,"authServerMetadataUrl":"https://idp.example/.well-known/oauth-authorization-server"}}}}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["fx"].state, McpServerState::Enabled);
+    let oauth = result.servers["fx"]
+        .config
+        .as_ref()
+        .and_then(|config| config.oauth.as_ref())
+        .expect("oauth");
+    assert_eq!(oauth.client_id.as_deref(), Some("c"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("mcpServers.fx.oauth.foo: unknown field ignored"))
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("mcpServers.fx.oauth.authServerMetadataUrl: not used yet"))
+    );
+}
+
+// Review LOW: a dotted server name or env/header key still has its whole `!` value refused.
+#[test]
+fn a_bang_value_is_refused_under_dotted_names_and_keys() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{
+            "my.server":{"command":"node","env":{"TOKEN":"!cat secret"}},
+            "dotted":{"url":"https://x.example/mcp","headers":{"X.Trace":"!echo id"}},
+            "plain.name":{"command":"node","env":{"TOKEN":"value"}},
+        }}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["my.server"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["dotted"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["plain.name"].state, McpServerState::Enabled);
+}
+
+// Review LOW: only a whole-value single `${VAR}` counts as a reference in a project `oauth.clientSecret`; a
+// literal that merely contains one is still a literal secret.
+#[test]
+fn a_project_secret_with_literal_text_around_an_interpolation_is_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join(".omo/mcp.json"),
+        json!({"mcpServers":{
+            "partial":{"url":"https://p.example/mcp","oauth":{"clientId":"p","clientSecret":"s3cr3t-${I_SECRET}"}},
+            "defaulted":{"url":"https://d.example/mcp","oauth":{"clientId":"d","clientSecret":"${I_SECRET:-fallback}"}},
+        }}),
+    );
+    let mut env = BTreeMap::new();
+    env.insert("I_SECRET".to_owned(), "from-env".to_owned());
+    let result = load(root.path(), true, &env).unwrap();
+    assert_eq!(result.servers["partial"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["defaulted"].state, McpServerState::Enabled);
+    assert!(!result.diagnostics.join("\n").contains("s3cr3t"));
+}
