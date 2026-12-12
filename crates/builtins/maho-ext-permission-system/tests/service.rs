@@ -14,6 +14,7 @@ fn request(id: &str, session: &str) -> Request {
 }
 fn rule(action: Action) -> Rule {
     Rule {
+        preset: false,
         permission: "bash".into(),
         pattern: "*".into(),
         action,
@@ -174,6 +175,7 @@ async fn generated_id() {
 async fn denied_subset() {
     let mut s = PermissionService::new(
         vec![Rule {
+            preset: false,
             permission: "bash".into(),
             pattern: "rm *".into(),
             action: Action::Deny,

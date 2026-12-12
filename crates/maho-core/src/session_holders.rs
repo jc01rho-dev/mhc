@@ -11,7 +11,8 @@ use serde_json::Value;
 /// A persisted session is written to disk with its first assistant message, so one that has an assistant
 /// message and no file was moved away after it was read (senpi `wasFlushed`).
 pub fn was_flushed(session_manager: &SessionManager) -> bool {
-    session_manager.entries().iter().any(is_assistant_message)
+    // senpi#7967: stops at the first assistant message instead of holding every body of the session at once.
+    session_manager.any_entry(&is_assistant_message)
 }
 
 fn is_assistant_message(entry: &Value) -> bool {
@@ -75,6 +76,29 @@ mod tests {
         assert!(!is_assistant_message(
             &json!({"type":"custom","customType":"x"})
         ));
+    }
+
+    // senpi#7967: the flushed check reads to the first assistant message and no further.
+    #[test]
+    fn the_flushed_check_stops_at_the_first_assistant_message() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({"role":"user","content":"one","timestamp":1}));
+        assert!(!was_flushed(&manager));
+        manager.append_message(json!({"role":"assistant","content":"two","timestamp":2}));
+        manager.append_message(json!({"role":"user","content":"three","timestamp":3}));
+        manager.append_message(json!({"role":"assistant","content":"four","timestamp":4}));
+        assert!(was_flushed(&manager));
+        let read = std::cell::Cell::new(0usize);
+        assert!(manager.any_entry(&|entry| {
+            read.set(read.get() + 1);
+            is_assistant_message(entry)
+        }));
+        let messages_before_first_assistant = manager
+            .entries()
+            .iter()
+            .position(is_assistant_message)
+            .expect("an assistant message");
+        assert_eq!(read.get(), messages_before_first_assistant + 1);
     }
 
     #[test]

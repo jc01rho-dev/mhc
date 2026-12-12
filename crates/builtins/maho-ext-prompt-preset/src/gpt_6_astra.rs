@@ -22,6 +22,7 @@ const PERCEIVED_STATE_LOOP: &str = "When the result must be seen rather than rea
 const BUN_RUNTIME: &str =
     "Default to js on Bun and reach for Bun builtins before adding a dependency.";
 const STAY_DIRECT_EXCEPTIONS: &str = "Skip the cell when it buys nothing: a lone call, an already-small result, a result you must read before choosing the next call, a judgment call between steps, or an action that needs approval.";
+const READ_WIDE_ONCE: &str = "Read the whole region a question touches in one call - the whole file when it fits the read limit - and work from that copy; re-read a file only after it changed, never page back through it a few dozen lines at a time.";
 const LSP_SYMBOL_ROUTING: &str = "Where LSP tools exist, let the language server answer symbol questions - a definition, its callers, the blast radius of a rename, the diagnostics on a file you just touched. Plain text search earns its place on literal strings, filenames, and commit history.";
 const DELEGATION: &str = "Do the work yourself by default: reading, lookups, and checks on your own change are yours however many calls they take, and a follow-up on work you delegated is yours to take back, not to forward. A subagent is for a track that runs beside yours and lands the task sooner - a wide investigation across many files, or an implementation unit beyond one coherent edit in files you are not touching; spawn such tracks together in the background, each brief naming its output, allowed edit paths, stop condition, and returned evidence.";
 const LEGIBLE_MESSAGES: &str = "Messages to other agents and your final answer are read by people: full sentences, proper spaces between words and numbers, no private shorthand.";
@@ -170,6 +171,11 @@ pub const GPT6_ASTRA_RULES: &[ExecutionRule] = &[
         directive: STAY_DIRECT_EXCEPTIONS,
     },
     ExecutionRule {
+        id: "read-wide-once",
+        concern: "tool-orchestration",
+        directive: READ_WIDE_ONCE,
+    },
+    ExecutionRule {
         id: "lsp-symbol-routing",
         concern: "symbol-routing",
         directive: LSP_SYMBOL_ROUTING,
@@ -288,6 +294,8 @@ fn build_gpt6_astra_core(context: &DynamicPromptCoreContext) -> String {
         " ".into(),
         crate::gpt_eval_routing::build_gpt_eval_routing_tuning().to_owned(),
         " Without a code-execution tool, send the independent calls in one message, one command per call. Never fill a missing parameter with a placeholder.\n\nRead a file before claiming what it contains. ".into(),
+        READ_WIDE_ONCE.to_owned(),
+        " ".into(),
         LSP_SYMBOL_ROUTING.to_owned(),
         " Stop searching once a wave answers the question or two waves add nothing new, and fix the root cause rather than the symptom.\n\n".into(),
         DELEGATION.to_owned(),

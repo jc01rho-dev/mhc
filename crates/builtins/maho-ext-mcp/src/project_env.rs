@@ -128,7 +128,7 @@ pub fn project_mcp_environment(
     };
     let mut expand =
         |text: &str, field: &str| -> Result<String, McpConfigValidationError> {
-            if !remote && trusted && (text.trim_start().starts_with('!') || text.contains("$(")) {
+            if !remote && trusted && text.trim_start().starts_with('!') {
                 crate::config::interpolate_value(&Value::String(text.into()), field, &empty)?;
             }
             let mut result = String::new();
@@ -359,7 +359,7 @@ mod upstream_policy_cases {
         assert_eq!(granted.withheld, ["PATH_PART"]);
     }
     #[test]
-    fn trusted_stdio_uses_caller_and_rejects_command_substitution() {
+    fn trusted_stdio_uses_caller_and_rejects_a_whole_bang_env_value() {
         let policy = project_mcp_environment(
             &serde_json::json!({"command":"synthetic","env":{"REF":"${VALUE}"}}),
             true,
@@ -369,6 +369,17 @@ mod upstream_policy_cases {
         )
         .unwrap();
         assert_eq!(policy.env["REF"], "caller");
+        // D-57: only a whole `!` env or headers value is refused; `$(` elsewhere is literal text.
+        assert!(
+            project_mcp_environment(
+                &serde_json::json!({"command":"synthetic","env":{"TOKEN":"!cat secret"}}),
+                true,
+                &[],
+                None,
+                &BTreeMap::new()
+            )
+            .is_err()
+        );
         assert!(
             project_mcp_environment(
                 &serde_json::json!({"command":"$(synthetic)"}),
@@ -377,7 +388,7 @@ mod upstream_policy_cases {
                 None,
                 &BTreeMap::new()
             )
-            .is_err()
+            .is_ok()
         );
     }
     #[test]

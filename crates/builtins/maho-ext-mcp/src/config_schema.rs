@@ -70,11 +70,33 @@ pub enum OAuthFlow {
     Code,
     ClientCredentials,
 }
+/// `oauth.clientRegistration`: how a client without a configured `clientId` is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientRegistration {
+    /// A client metadata document where the authorization server supports one, else dynamic registration.
+    Auto,
+    /// Only the client metadata document (`oauth.clientMetadataUrl`).
+    Cimd,
+    /// Only dynamic client registration; `oauth.clientMetadataUrl` is not used.
+    Dcr,
+}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OAuthConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// A reference object is recommended; the resolved text of a reference lives in `references`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_registration: Option<ClientRegistration>,
+    /// A per-server loopback redirect URI, instead of `settings.oauthCallbackUrl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_url: Option<String>,
+    /// The `client_name` a dynamic registration sends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callback_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -83,6 +105,8 @@ pub struct OAuthConfig {
     pub client_metadata_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flow: Option<OAuthFlow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_server_metadata_url: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -120,6 +144,8 @@ pub struct ServerConfigWire {
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +230,7 @@ impl From<&maho_ext_api::McpServerDeclaration> for ServerConfigWire {
             protocol: None,
             url: value.url.clone(),
             command: value.command.clone(),
+            description: None,
             args: value.args.clone(),
             env: value.env.clone(),
             cwd: value.cwd.clone(),
@@ -216,6 +243,11 @@ impl From<&maho_ext_api::McpServerDeclaration> for ServerConfigWire {
             bearer_token_env: value.bearer_token_env.clone(),
             oauth: value.oauth.as_ref().map(|v| OAuthConfig {
                 client_id: v.client_id.clone(),
+                client_secret: None,
+                client_registration: None,
+                callback_url: None,
+                client_name: None,
+                auth_server_metadata_url: None,
                 callback_port: v.callback_port,
                 scopes: v.scopes.clone(),
                 client_metadata_url: v.client_metadata_url.clone(),
@@ -322,6 +354,8 @@ impl std::fmt::Display for McpServerSource {
     }
 }
 pub use maho_ext_api::mcp_wire::McpServerState;
+/// Why an entry of type `sse` never connects (upstream `MCP_SSE_UNSUPPORTED_PROBLEM`).
+pub const MCP_SSE_UNSUPPORTED_PROBLEM: &str = "type sse (HTTP+SSE) is not supported; most servers also serve Streamable HTTP, usually on the same host at path /mcp: set type http and that url";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedMcpServer {
@@ -329,6 +363,9 @@ pub struct ResolvedMcpServer {
     pub source: McpServerSource,
     pub source_path: PathBuf,
     pub state: McpServerState,
+    /// Set when `state` is `invalid`: why the entry is never connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
     pub transport: Option<Transport>,
     pub config_hash: Option<String>,
     pub config: Option<McpServerConfig>,

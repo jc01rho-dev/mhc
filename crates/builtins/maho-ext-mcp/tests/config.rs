@@ -212,14 +212,28 @@ fn the_users_claude_files_are_found_through_the_given_environment() {
     assert!(load_with(&[]).servers.is_empty());
 }
 #[test]
-fn explicit_sse_configuration_resolves_to_http() {
+// config.test.ts D-38: a `type: "sse"` entry is invalid with one diagnostic and the rest of the file loads.
+fn explicit_sse_configuration_is_invalid_and_the_rest_loads() {
     let root = tempfile::tempdir().unwrap();
     write(
         &root.path().join("agent/mcp.json"),
-        json!({"mcpServers":{"events":{"type":"sse","url":"https://example.test/mcp","command":"ignored"}}}),
+        json!({"mcpServers":{"events":{"type":"sse","url":"https://example.test/mcp","command":"ignored"},"fs":{"command":"node","args":["s.js"]}}}),
     );
     let result = load(root.path(), true, &BTreeMap::new()).unwrap();
-    assert_eq!(result.servers["events"].transport, Some(Transport::Http));
+    assert_eq!(result.servers["events"].state, McpServerState::Invalid);
+    assert!(
+        result.servers["events"]
+            .problem
+            .as_deref()
+            .is_some_and(|problem| problem.contains("/mcp"))
+    );
+    assert_eq!(result.servers["fs"].state, McpServerState::Enabled);
+    let diagnostics: Vec<&String> = result
+        .diagnostics
+        .iter()
+        .filter(|line| line.contains("events"))
+        .collect();
+    assert_eq!(diagnostics.len(), 1);
 }
 #[test]
 fn invalid_arrays_are_rejected() {
@@ -244,9 +258,9 @@ fn typebox_boundary_errors_preserve_machine_consumed_paths_and_kinds() {
             "must be string",
         ),
         (
-            json!({"mcpServers":{"x":{"command":"node","oauth":{"foo":1}}}}),
-            "mcpServers.x.oauth.foo",
-            "schema is false",
+            json!({"mcpServers":{"outputGuard":{"command":"node","enabled":"yes"}}}),
+            "mcpServers.outputGuard.enabled",
+            "must be boolean",
         ),
         (
             json!({"settings":{"outputGuard":{"maxBytes":"ten"}}}),
@@ -402,13 +416,45 @@ fn skill_server_starts_with_zero_active_tools() {
     assert_eq!(config.exposure, Some(Exposure::Search));
     assert_eq!(config.direct_tools, Some(DirectTools::Patterns(Vec::new())));
 }
+// config-security.test.ts (audit D-57): nothing in config is executed; only a whole-value '!' in env or headers is
+// refused, and `$(` and `!` elsewhere are passed as written.
 #[test]
-fn command_substitution_is_rejected() {
-    for value in [" !curl example", "$(touch forbidden)"] {
-        assert!(
-            interpolate_value(&json!(value), "mcp.mcpServers.x.command", &BTreeMap::new()).is_err()
+fn only_a_whole_bang_env_or_header_value_is_refused() {
+    for path in [
+        "mcp.mcpServers.x.env.TOKEN",
+        "mcp.mcpServers.x.headers.Authorization",
+    ] {
+        let error = interpolate_value(&json!(" !curl example"), path, &BTreeMap::new())
+            .expect_err("a whole ! value is refused");
+        assert!(error.0.contains(path.trim_start_matches("mcp.")));
+        assert!(!error.0.contains("curl"));
+    }
+    for (value, path) in [
+        (" !curl example", "mcp.mcpServers.x.command"),
+        ("echo $(date)", "mcp.mcpServers.x.args.1"),
+        ("$(touch forbidden)", "mcp.mcpServers.x.env.TOKEN"),
+        ("Bearer x!", "mcp.mcpServers.x.headers.Authorization"),
+    ] {
+        assert_eq!(
+            interpolate_value(&json!(value), path, &BTreeMap::new()).unwrap(),
+            json!(value)
         );
     }
+}
+// config-security.test.ts "loads a literal $( argument as written".
+#[test]
+fn a_literal_command_substitution_argument_loads_as_written() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"a":{"command":"sh","args":["-c","echo $(date)"]}}}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["a"].state, McpServerState::Enabled);
+    assert_eq!(
+        result.servers["a"].config.as_ref().unwrap().args,
+        Some(vec!["-c".to_owned(), "echo $(date)".to_owned()])
+    );
 }
 #[test]
 fn missing_endpoints_are_rejected() {
@@ -417,22 +463,36 @@ fn missing_endpoints_are_rejected() {
     }
 }
 #[test]
-fn empty_interpolated_command_is_rejected() {
+fn empty_interpolated_command_marks_the_entry_invalid() {
     let root = tempfile::tempdir().unwrap();
     write(
         &root.path().join("agent/mcp.json"),
         json!({"mcpServers":{"x":{"command":"${MISSING}"}}}),
     );
-    assert!(load(root.path(), true, &BTreeMap::new()).is_err());
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["x"].state, McpServerState::Invalid);
+    assert!(
+        result.servers["x"]
+            .problem
+            .as_deref()
+            .is_some_and(|problem| problem.contains("command"))
+    );
 }
 #[test]
-fn empty_interpolated_url_is_rejected() {
+fn empty_interpolated_url_marks_the_entry_invalid() {
     let root = tempfile::tempdir().unwrap();
     write(
         &root.path().join("agent/mcp.json"),
         json!({"mcpServers":{"x":{"type":"http","url":"${MISSING:-}"}}}),
     );
-    assert!(load(root.path(), true, &BTreeMap::new()).is_err());
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["x"].state, McpServerState::Invalid);
+    assert!(
+        result.servers["x"]
+            .problem
+            .as_deref()
+            .is_some_and(|problem| problem.contains("url"))
+    );
 }
 #[test]
 fn disabled_placeholder_is_valid() {
@@ -587,4 +647,276 @@ fn identical_declarations_have_stable_hashes() {
     )
     .unwrap();
     assert_eq!(first.config_hash, result.servers["x"].config_hash);
+}
+
+// config-security.test.ts "marks only an entry with a '!' header invalid, without echoing or running it" (D-57).
+#[test]
+fn a_bang_header_marks_only_its_entry_invalid_without_echoing_it() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"a":{"command":"node"},"b":{"url":"https://x.example/mcp","headers":{"Authorization":"!echo Bearer x > marker"}}}}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["a"].state, McpServerState::Enabled);
+    assert_eq!(result.servers["b"].state, McpServerState::Invalid);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains("b.headers.Authorization"));
+    assert!(!result.diagnostics[0].contains("echo"));
+    assert!(!root.path().join("marker").exists());
+}
+
+// config.test.ts D-08: a literal `oauth.clientSecret` makes a project entry invalid; references, interpolated
+// values and global literals load.
+#[test]
+fn a_literal_project_client_secret_marks_the_entry_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"globalLiteral":{"url":"https://g.example/mcp","oauth":{"clientId":"g","clientSecret":"s3cr3t-g"}}}}),
+    );
+    write(
+        &root.path().join(".omo/mcp.json"),
+        json!({"mcpServers":{
+            "leaked":{"url":"https://p.example/mcp","oauth":{"clientId":"p","clientSecret":"s3cr3t-p"}},
+            "referenced":{"url":"https://r.example/mcp","oauth":{"clientId":"r","clientSecret":{"$env":"R_SECRET"}}},
+            "interpolated":{"url":"https://i.example/mcp","oauth":{"clientId":"i","clientSecret":"${I_SECRET}"}},
+        }}),
+    );
+    let mut env = BTreeMap::new();
+    env.insert("I_SECRET".to_owned(), "from-env".to_owned());
+    let result = load(root.path(), true, &env).unwrap();
+    assert_eq!(result.servers["leaked"].state, McpServerState::Invalid);
+    assert_eq!(
+        result.servers["interpolated"].state,
+        McpServerState::Enabled
+    );
+    assert_eq!(result.servers["referenced"].state, McpServerState::Enabled);
+    assert_eq!(
+        result.servers["globalLiteral"].state,
+        McpServerState::Enabled
+    );
+    assert!(!result.diagnostics.join("\n").contains("s3cr3t-p"));
+}
+
+// config.test.ts D-12: a non-loopback `oauth.callbackUrl` makes the entry invalid at load.
+#[test]
+fn a_non_loopback_callback_url_marks_the_entry_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{
+            "remote":{"url":"https://a.example/mcp","oauth":{"callbackUrl":"https://example.com/cb"}},
+            "malformed":{"url":"https://b.example/mcp","oauth":{"callbackUrl":"not a url"}},
+            "loopback":{"url":"https://c.example/mcp","oauth":{"callbackUrl":"http://localhost:8123/oauth/cb"}},
+        }}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["remote"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["malformed"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["loopback"].state, McpServerState::Enabled);
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|line| line.contains("is invalid"))
+            .count(),
+        2
+    );
+}
+
+// config.test.ts D-13: a cleartext non-loopback `oauth.authServerMetadataUrl` makes the entry invalid at load.
+#[test]
+fn a_cleartext_metadata_url_marks_the_entry_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{
+            "cleartext":{"url":"https://a.example/mcp","oauth":{"authServerMetadataUrl":"http://idp.example/.well-known/oauth-authorization-server"}},
+            "malformed":{"url":"https://b.example/mcp","oauth":{"authServerMetadataUrl":"not a url"}},
+            "secure":{"url":"https://c.example/mcp","oauth":{"authServerMetadataUrl":"https://idp.example/.well-known/oauth-authorization-server"}},
+            "loopback":{"url":"https://d.example/mcp","oauth":{"authServerMetadataUrl":"http://127.0.0.1:9000/.well-known/oauth-authorization-server"}},
+        }}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["cleartext"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["malformed"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["secure"].state, McpServerState::Enabled);
+    assert_eq!(result.servers["loopback"].state, McpServerState::Enabled);
+}
+
+// config.test.ts (audit D-54): one unknown key is ignored with a diagnostic and only the bad entry is invalid.
+#[test]
+fn one_unknown_key_does_not_disable_the_file() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"bogusSetting":true,"searchThreshold":2},
+        "mcpServers":{
+            "good":{"command":"node","bogusKey":1},
+            "bad":{"command":1},
+            "alsoGood":{"command":"node"},
+        }}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["good"].state, McpServerState::Enabled);
+    assert_eq!(result.servers["alsoGood"].state, McpServerState::Enabled);
+    assert_eq!(result.servers["bad"].state, McpServerState::Invalid);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("mcpServers.good.bogusKey: unknown field ignored"))
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("settings.bogusSetting: unknown field ignored"))
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("mcpServers.bad.command"))
+    );
+}
+
+// config.test.ts (D-55): pi's server keys are read.
+#[test]
+fn pi_server_keys_are_rewritten() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{
+            "pi":{"command":"node","timeout":5,"description":"a pi server","type":"streamable-http","url":"https://x.example/mcp","exposure":"deferred","oauth":{"scope":"read write","clientName":"my client"}},
+            "codemode":{"command":"node","exposure":"codemode","toolExposure":{"x":1}},
+            "typed":{"command":"node","timeout":"5"},
+        }}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    let pi = result.servers["pi"].config.as_ref().expect("pi config");
+    assert_eq!(pi.request_timeout_ms, Some(5000.0));
+    assert_eq!(pi.description.as_deref(), Some("a pi server"));
+    assert_eq!(pi.transport, Some(Transport::Http));
+    assert_eq!(pi.exposure, Some(Exposure::Search));
+    let oauth = pi.oauth.as_ref().expect("oauth");
+    assert_eq!(
+        oauth.scopes,
+        Some(vec!["read".to_owned(), "write".to_owned()])
+    );
+    assert_eq!(oauth.client_name.as_deref(), Some("my client"));
+    let codemode = result.servers["codemode"]
+        .config
+        .as_ref()
+        .expect("codemode config");
+    assert_eq!(codemode.exposure, Some(Exposure::Auto));
+    assert_eq!(result.servers["typed"].state, McpServerState::Invalid);
+}
+
+// config.test.ts (D-56): a project entry without command, url or type overrides only the exposure fields of a
+// global server; one that also sets other fields is ignored with a diagnostic.
+#[test]
+fn an_endpoint_less_project_entry_overrides_exposure_only() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"fx":{"command":"node","exposure":"direct","includeTools":["a"]}}}),
+    );
+    write(
+        &root.path().join(".omo/mcp.json"),
+        json!({"mcpServers":{
+            "fx":{"exposure":"search","includeTools":["b"]},
+            "tooMuch":{"exposure":"search","cwd":"/tmp"},
+            "lonely":{"exposure":"search"},
+        }}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["fx"].source, McpServerSource::Global);
+    let config = result.servers["fx"].config.as_ref().expect("fx config");
+    assert_eq!(config.exposure, Some(Exposure::Search));
+    assert_eq!(config.include_tools, Some(vec!["b".to_owned()]));
+    assert!(!result.servers.contains_key("tooMuch"));
+    assert!(!result.servers.contains_key("lonely"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("tooMuch") && line.contains("only overrides"))
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("lonely") && line.contains("no other trusted file defines"))
+    );
+}
+
+// Review LOW: an unknown `oauth` key is dropped with a diagnostic naming its path, and the entry still loads;
+// an `oauth.authServerMetadataUrl` that discovery does not use yet says so.
+#[test]
+fn an_unknown_oauth_key_is_ignored_with_a_diagnostic() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"fx":{"url":"https://x.example/mcp","oauth":{"clientId":"c","foo":1,"authServerMetadataUrl":"https://idp.example/.well-known/oauth-authorization-server"}}}}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["fx"].state, McpServerState::Enabled);
+    let oauth = result.servers["fx"]
+        .config
+        .as_ref()
+        .and_then(|config| config.oauth.as_ref())
+        .expect("oauth");
+    assert_eq!(oauth.client_id.as_deref(), Some("c"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("mcpServers.fx.oauth.foo: unknown field ignored"))
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("mcpServers.fx.oauth.authServerMetadataUrl: not used yet"))
+    );
+}
+
+// Review LOW: a dotted server name or env/header key still has its whole `!` value refused.
+#[test]
+fn a_bang_value_is_refused_under_dotted_names_and_keys() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{
+            "my.server":{"command":"node","env":{"TOKEN":"!cat secret"}},
+            "dotted":{"url":"https://x.example/mcp","headers":{"X.Trace":"!echo id"}},
+            "plain.name":{"command":"node","env":{"TOKEN":"value"}},
+        }}),
+    );
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["my.server"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["dotted"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["plain.name"].state, McpServerState::Enabled);
+}
+
+// Review LOW: only a whole-value single `${VAR}` counts as a reference in a project `oauth.clientSecret`; a
+// literal that merely contains one is still a literal secret.
+#[test]
+fn a_project_secret_with_literal_text_around_an_interpolation_is_invalid() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join(".omo/mcp.json"),
+        json!({"mcpServers":{
+            "partial":{"url":"https://p.example/mcp","oauth":{"clientId":"p","clientSecret":"s3cr3t-${I_SECRET}"}},
+            "defaulted":{"url":"https://d.example/mcp","oauth":{"clientId":"d","clientSecret":"${I_SECRET:-fallback}"}},
+        }}),
+    );
+    let mut env = BTreeMap::new();
+    env.insert("I_SECRET".to_owned(), "from-env".to_owned());
+    let result = load(root.path(), true, &env).unwrap();
+    assert_eq!(result.servers["partial"].state, McpServerState::Invalid);
+    assert_eq!(result.servers["defaulted"].state, McpServerState::Enabled);
+    assert!(!result.diagnostics.join("\n").contains("s3cr3t"));
 }
