@@ -119,6 +119,9 @@ pub fn rpc_command_payload_error(command: &Value) -> Option<&'static str> {
         Some("append_session_entry") if !command.get("entry").is_some_and(valid_entry) => {
             Some("append_session_entry entry is malformed.")
         }
+        Some("set_client_info") if command.get("client_id").is_some_and(invalid_client_id) => {
+            Some("client_id must be a string of 1 to 256 characters.")
+        }
         Some("unload_session") => unload_session_error(command),
         Some("dequeue_message" | "edit_queued_message") => queued_input_change_error(command),
         Some("get_effect_status") => effect_status_error(command),
@@ -183,6 +186,12 @@ fn pending_inputs_error(command: &Value) -> Option<&'static str> {
         "knownClientMessageIds must be an array of at most 64 non-empty strings of at most 256 characters.",
     )
 }
+/// A `set_client_info.client_id` that is not a string of 1 to 256 UTF-16 units (senpi#6443).
+fn invalid_client_id(value: &Value) -> bool {
+    !value
+        .as_str()
+        .is_some_and(|id| !id.is_empty() && id.encode_utf16().count() <= 256)
+}
 /// senpi rpc-input-validation.ts `unload_session`: `children` is `refuse`/`detach`, `deliveries` is `refuse`, the flags
 /// are booleans.
 fn unload_session_error(command: &Value) -> Option<&'static str> {
@@ -204,6 +213,7 @@ fn unload_session_error(command: &Value) -> Option<&'static str> {
         ("interrupt", "interrupt must be a boolean."),
         ("clearQueue", "clearQueue must be a boolean."),
         ("force", "force must be a boolean."),
+        ("dryRun", "dryRun must be a boolean."),
     ]
     .into_iter()
     .find(|(flag, _)| command.get(*flag).is_some_and(|value| !value.is_boolean()))
@@ -522,6 +532,40 @@ mod tests {
                 Some(
                     "deliveries must be \"refuse\"; omit it to hand unwritten deliveries back on an interrupt."
                 )
+            );
+        }
+    }
+    // senpi#6443: a dry run is never taken for a real unload because its flag was mistyped.
+    #[test]
+    fn unload_session_dry_run_must_be_a_boolean() {
+        let check = |command: Value| rpc_command_payload_error(&command);
+        assert_eq!(check(json!({"type":"unload_session","dryRun":true})), None);
+        for dry_run in [json!("yes"), json!(1), json!(null)] {
+            assert_eq!(
+                check(json!({"type":"unload_session","dryRun":dry_run})),
+                Some("dryRun must be a boolean.")
+            );
+        }
+    }
+    // senpi#6443: a client names itself with 1 to 256 UTF-16 units.
+    #[test]
+    fn set_client_info_client_id_is_validated() {
+        let check = |command: Value| rpc_command_payload_error(&command);
+        assert_eq!(check(json!({"type":"set_client_info","width":80})), None);
+        assert_eq!(
+            check(json!({"type":"set_client_info","width":80,"client_id":"c"})),
+            None
+        );
+        let longest = "c".repeat(256);
+        assert_eq!(
+            check(json!({"type":"set_client_info","client_id":longest})),
+            None
+        );
+        let too_long = "c".repeat(257);
+        for client_id in [json!(""), json!(too_long), json!(7), json!(null)] {
+            assert_eq!(
+                check(json!({"type":"set_client_info","client_id":client_id})),
+                Some("client_id must be a string of 1 to 256 characters.")
             );
         }
     }
