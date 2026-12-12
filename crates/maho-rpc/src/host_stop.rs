@@ -273,7 +273,17 @@ async fn stop_host_locked(options: StopHostOptions) -> std::io::Result<StopHostO
             reason: "unknown_owner",
         });
     }
-    let host = crate::host_probe::probe_protocol_info(&options.socket, timeout_ms).await;
+    // A host that answered but could not be proven is never signalled (senpi#7568).
+    let host = match crate::host_probe::probe_protocol_info_or_refusal(&options.socket, timeout_ms)
+        .await
+    {
+        Ok(host) => host,
+        Err(refusal) => {
+            return Ok(StopHostOutcome::Refuse {
+                reason: refusal.code,
+            });
+        }
+    };
     // A hard stop ends whatever the host is doing, including work that belongs to other clients: it is allowed only
     // against a host that reports nothing open, or by an explicit override.
     let sessions = crate::host_probe::probe_session_count(&options.socket, timeout_ms).await;

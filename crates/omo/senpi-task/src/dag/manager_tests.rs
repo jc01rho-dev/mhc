@@ -1550,3 +1550,114 @@ fn given_a_parent_model_when_the_run_starts_then_the_checkpoint_keeps_it_for_eve
     let spec = crate::dag::recovery::start_spec_for_tests(&persisted, &"plan".to_string(), 0);
     assert_eq!(spec.parent_model.as_deref(), Some("openai/parent"));
 }
+
+#[test]
+fn given_a_failed_run_with_a_node_revived_by_a_message_when_amended_then_it_is_refused_until_the_node_finishes()
+ {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let mut revived = complete_diamond(&store, &run_id);
+    revived.status = DagRunStatus::Failed;
+    revived
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == "B")
+        .expect("B")
+        .state = DagNodeState::Running;
+    store
+        .write_checkpoint(&run_id, &revived)
+        .expect("revived checkpoint");
+    let extra = || {
+        vec![DagNodeInput {
+            id: "E".into(),
+            prompt: "build e".into(),
+            target: DagNodeTarget::Category("quick".into()),
+            label: None,
+            depends_on: None,
+            task_summary: None,
+            description: None,
+            load_skills: None,
+        }]
+    };
+
+    let error = dag
+        .amend(DagAmendParams {
+            run_id: Some(run_id.clone()),
+            key: None,
+            definition: diamond("build b", extra()),
+            parent_session_id: PARENT_SESSION_ID.into(),
+        })
+        .expect_err("a revived running node refuses an amendment");
+    assert_eq!(error.code, DagManagerErrorCode::RunStillActive);
+    assert_eq!(error.node_ids(), &["B"]);
+
+    let mut finished = revived.clone();
+    finished
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == "B")
+        .expect("B")
+        .state = DagNodeState::Completed;
+    store
+        .write_checkpoint(&run_id, &finished)
+        .expect("finished checkpoint");
+    dag.amend(DagAmendParams {
+        run_id: Some(run_id),
+        key: None,
+        definition: diamond("build b", extra()),
+        parent_session_id: PARENT_SESSION_ID.into(),
+    })
+    .expect("amend works once the revived node finished");
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_failed_run_held_by_another_live_process_when_amended_then_it_is_refused() {
+    let project = temp_project();
+    let store = open_store(&project);
+    let dag = manager_over(&store);
+    let started = dag
+        .start(DagStartParams {
+            parent_model: None,
+            definition: diamond("build b", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+        })
+        .expect("start");
+    let run_id = started.snapshot.run_id.clone();
+    let mut held = complete_diamond(&store, &run_id);
+    held.status = DagRunStatus::Failed;
+    let other = i64::from(std::os::unix::process::parent_id());
+    held.lease_holder_pid = Some(other);
+    store
+        .write_checkpoint(&run_id, &held)
+        .expect("held checkpoint");
+
+    let error = dag
+        .amend(DagAmendParams {
+            run_id: Some(run_id),
+            key: None,
+            definition: diamond("changed", vec![]),
+            parent_session_id: PARENT_SESSION_ID.into(),
+        })
+        .expect_err("a run another live process holds refuses an amendment");
+
+    assert_eq!(error.code, DagManagerErrorCode::RunStillActive);
+    assert!(
+        error
+            .message
+            .contains(&format!("held by live process {other}")),
+        "{}",
+        error.message
+    );
+}

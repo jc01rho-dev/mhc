@@ -548,6 +548,13 @@ impl TaskDagEngine {
         });
         *lock(&dag.this) = Arc::downgrade(&dag);
         *lock(&mutation_runtime) = Arc::downgrade(&dag);
+        // `task_send` to a child that is no longer its node's current attempt is refused.
+        let send_gate_store = dag.store.clone();
+        dag.task_manager.set_dag_send_gate(Arc::new(
+            move |owner: &senpi_task::dag::owner::DagTaskOwner, task_id: &str| {
+                senpi_task::dag::node_send::dag_send_refusal(&send_gate_store, owner, task_id)
+            },
+        ));
         // TS store wrapper: every durable checkpoint notifies the mutation listener and, for a run no
         // live scheduler owns, publishes the durable events it just wrote.
         let observer = Arc::downgrade(&dag);
@@ -975,7 +982,14 @@ impl TaskDagEngine {
             .manager
             .record(&run.to_owned(), &session)
             .map_err(|error| error.to_string())?;
-        if TERMINAL_RUN_STATUSES.contains(&record.status) {
+        // A settled run can still own live children: the child of a node a message revived, or a
+        // finished node's child that resumed on its own.
+        let owns_live_child = record
+            .nodes
+            .iter()
+            .any(|node| node.state == senpi_task::dag::types::DagNodeState::Running)
+            || !self.task_manager.live_owned_tasks(run).is_empty();
+        if TERMINAL_RUN_STATUSES.contains(&record.status) && !owns_live_child {
             return Ok(());
         }
         self.scheduler(run, &session)

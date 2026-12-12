@@ -1927,6 +1927,20 @@ impl ModelRuntime {
         result.aborted = result.aborted || signal.as_ref().is_some_and(AbortSignal::aborted);
         result
     }
+    /// senpi `refreshIfConfigChanged` (senpi#7645): rebuilds every provider when models.json changed since this runtime
+    /// last read it; answers whether it did.
+    pub async fn refresh_if_config_changed(&mut self, options: ModelsRefreshOptions) -> bool {
+        let loaded = ModelConfig::load_with_migration(
+            self.models_path.as_deref(),
+            !crate::lockfile_policy::facts_lock_broker_enabled(),
+        )
+        .await;
+        if loaded.reads_same_file_as(&self.config.read().unwrap_or_else(|p| p.into_inner())) {
+            return false;
+        }
+        self.refresh(options).await;
+        true
+    }
     /// senpi `reloadConfig`.
     pub async fn reload_config(&mut self) -> ModelsRefreshResult {
         let allow_network = self.model_network_enabled;

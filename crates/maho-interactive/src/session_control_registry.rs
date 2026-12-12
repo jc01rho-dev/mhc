@@ -8,6 +8,7 @@
 //! live generation behind it, so the endpoint is never judged `dead` while it is being registered.
 //! The directory is named by a socket built from a fresh instance id, so it never holds an earlier
 //! generation. A TUI endpoint has nothing to reattach to, so a clean exit removes its whole directory.
+//! The same locked step writes the session record (`tui-session.json`, senpi#2680).
 use maho_rpc::host_daemon_paths::{
     HostDaemonPaths, create_daemon_directories_as, create_host_daemon_paths,
 };
@@ -161,6 +162,7 @@ pub async fn register_tui_endpoint(
     agent_dir: &str,
     socket: &str,
     instance_id: &str,
+    session: Option<&maho_rpc::host_tui_session_record::TuiEndpointSession>,
 ) -> Result<TuiRegistryEntry, String> {
     let paths = create_host_daemon_paths(socket, Path::new(agent_dir));
     let mut lock = maho_rpc::host_ensure_lock::acquire_host_ensure_lock(
@@ -185,7 +187,19 @@ pub async fn register_tui_endpoint(
         )
         .map_err(|error| error.to_string())?;
         create_daemon_directories_as(&paths, Some(EndpointKind::Tui))
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // The same locked step records the session the terminal holds: after an unclean exit it is the only thing
+        // that names it, read by `host status --all` under a pid + processStartTime guard (senpi#2680).
+        match session {
+            Some(session) => maho_rpc::host_tui_session_record::write_tui_session_record(
+                &paths,
+                session,
+                std::process::id(),
+                maho_rpc::host_daemon_registration::this_process_start_time().as_deref(),
+            )
+            .map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
     })();
     let released = lock.release().map_err(|error| error.to_string());
     written?;
@@ -225,6 +239,34 @@ fn remove_file_if_present(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// senpi#2680 "writes the session record when a terminal registers its endpoint": the record names the session
+    /// the terminal holds, under its own pid and process start.
+    #[tokio::test]
+    async fn registration_writes_the_session_record_under_this_process() {
+        let directory = tempfile::tempdir().expect("directory");
+        let agent_dir = directory.path().to_string_lossy().into_owned();
+        let socket = resolve_tui_socket(&agent_dir, "record").expect("socket");
+        let session = maho_rpc::host_tui_session_record::TuiEndpointSession {
+            id: "s-live".into(),
+            path: Some("/sessions/s-live.jsonl".into()),
+            name: None,
+            cwd: Some(agent_dir.clone()),
+        };
+        let entry = register_tui_endpoint(&agent_dir, &socket, "record", Some(&session))
+            .await
+            .expect("registered");
+        let record = maho_rpc::host_tui_session_record::read_tui_session_record(&entry.paths)
+            .expect("record written");
+        assert_eq!(record.session, session);
+        assert_eq!(record.pid, std::process::id());
+        assert_eq!(
+            record.process_start_time,
+            maho_rpc::host_daemon_registration::this_process_start_time()
+        );
+        unregister_tui_endpoint(&entry).await;
+        assert!(!entry.paths.tui_session_file.exists());
+    }
 
     #[test]
     fn a_short_agent_dir_keeps_the_socket_under_rpc_tui_with_a_private_directory() {
