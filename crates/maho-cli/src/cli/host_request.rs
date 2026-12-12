@@ -245,6 +245,7 @@ pub fn build_host_request(
         HostSubcommand::Stop => Ok(HostRequest::Stop {
             target,
             drain: parsed.drain,
+            if_idle: parsed.if_idle,
             force: parsed.force,
             immediate: parsed.immediate,
             expected_generation: parsed.expected_generation.clone(),
