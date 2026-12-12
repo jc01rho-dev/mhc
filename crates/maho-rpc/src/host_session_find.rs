@@ -285,6 +285,19 @@ async fn find_session_file(
     })
 }
 
+fn lookup_data_with_retirement(
+    only: Candidate,
+    retirement: Option<maho_core::session_retirement::SessionRetirement>,
+) -> Value {
+    let mut found =
+        serde_json::json!({"sessionPath": only.session_path, "cwd": only.cwd, "open": only.open});
+    if let Some(retirement) = retirement {
+        found["retirement"] =
+            serde_json::to_value(retirement).unwrap_or_else(|_| serde_json::json!(null));
+    }
+    json!({"found": found})
+}
+
 fn lookup_data(lookup: Lookup) -> Value {
     match lookup {
         Lookup::Unknown => json!({"unknown": true}),
@@ -395,6 +408,15 @@ async fn find_session_within(
         );
     };
     match find_session_file(agent_dir, durable_session_id, hosted, limit).await {
+        // senpi#7577: `found.retirement` reports the marker without opening the file; a store fault is a typed
+        // refusal (`errorData` names the file or directory to repair).
+        Ok(Lookup::Found(only)) => match maho_core::session_retirement::read_session_retirement(
+            agent_dir,
+            durable_session_id,
+        ) {
+            Ok(retirement) => answer(command, lookup_data_with_retirement(only, retirement)),
+            Err(fault) => refusal(command, fault.code(), &fault.detail().to_string()),
+        },
         Ok(lookup) => answer(command, lookup_data(lookup)),
         Err(too_many) => refusal(command, RPC_ERROR_FIND_SESSION_TOO_MANY, &too_many.detail()),
     }

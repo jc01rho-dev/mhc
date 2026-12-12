@@ -26,6 +26,12 @@ pub const RETRY_FALLBACK_PROFILE_CAPABILITY: &str = "retry_fallback_profile";
 pub const RETRY_FALLBACK_COMMAND_CAPABILITY: &str = "retry_fallback_command";
 pub const PROMPT_SURFACE_CHAT_CAPABILITY: &str = "prompt_surface_chat";
 pub const SESSION_HELD_CAPABILITY: &str = "session_held";
+/// Host capability: `abort` / `interrupt` take `keepQueued: true`, so the input queued behind the ended run runs next
+/// (senpi#7861).
+pub const ABORT_KEEP_QUEUED_CAPABILITY: &str = "abort_keep_queued";
+/// HOST capability: each caller of a session answers for its own telemetry (senpi#7446) on `open_session.telemetry`,
+/// `attach_session.telemetry` and `set_telemetry_consent`; the host's own setting AND every caller's grant decide.
+pub const TELEMETRY_CONSENT_CAPABILITY: &str = "telemetry_consent";
 /// Host supports explicit held-wake release; its command reply acknowledges admission.
 pub const RESUME_SESSION_CAPABILITY: &str = "resume_session";
 /// Host honors `open_session.attended:false` instead of silently starting unattended work.
@@ -33,6 +39,10 @@ pub const ATTENDED_CAPABILITY: &str = "attended";
 /// Connection role (senpi#3811): may exercise a person's authority (Stop with intent, release a pause).
 pub const TASK_PARENT_CAPABILITY: &str = "task_parent";
 pub const INTERACTIVE_USER_CAPABILITY: &str = "interactive_user";
+/// Connection role, and the HOST capability that names it in `get_protocol_info` (senpi#7850): the connection may
+/// mark an individual `prompt` / `steer` / `follow_up` as a person's with `origin: "person"`; its unmarked input stays
+/// automatic. Declared and fixed like `interactive_user`.
+pub const PERSON_INPUTS_CAPABILITY: &str = "person_inputs";
 /// Host accepts `record_user_activity`.
 pub const USER_ACTIVITY_CAPABILITY: &str = "user_activity";
 /// Both directions, like `media_placeholders`: a host advertises it in `get_protocol_info` (its sessions send

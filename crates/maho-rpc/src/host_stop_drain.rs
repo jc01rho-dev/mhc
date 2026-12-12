@@ -190,11 +190,20 @@ pub async fn drain_host(
             reason: "unknown_owner",
         });
     };
-    let host = crate::host_probe::probe_protocol_info(
+    // A host that answered but could not be proven is never signalled (senpi#7568).
+    let host = match crate::host_probe::probe_protocol_info_or_refusal(
         &options.socket,
         options.timeout_ms.unwrap_or(DEFAULT_DRAIN_PROBE_TIMEOUT_MS),
     )
-    .await;
+    .await
+    {
+        Ok(host) => host,
+        Err(refusal) => {
+            return Ok(DrainHostResult::Refuse {
+                reason: refusal.code,
+            });
+        }
+    };
     // SIGUSR1 terminates a process that installed no handler for it: only a POSIX host that advertises the drain,
     // and that is the generation being asked, is signalled.
     let answers_as_target = owner.is_none_or(|owner| {
