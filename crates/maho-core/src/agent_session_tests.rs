@@ -19704,14 +19704,12 @@ mod model_switch_marker {
             "compaction".to_owned(),
             json!({"keepRecentTokens": 1, "reserveTokens": 0}),
         )]));
-        // senpi's harness hands the agent the SDK's conversion, so a custom message reaches the provider as a
-        // user turn; the agent-core default drops it.
-        let agent = Agent::new(maho_agent::AgentOptions {
-            convert_to_llm: Some(Arc::new(|messages: Vec<AgentMessage>| {
-                Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
-            })),
-            ..Default::default()
-        });
+        // The SDK hands its agent a conversion that keeps a custom message as a user turn (sdk.rs `convert_to_llm`,
+        // as senpi's harness does); the agent-core default drops it, so no marker would reach a request.
+        let agent = stub_agent();
+        agent.set_convert_to_llm(Arc::new(|messages: Vec<AgentMessage>| {
+            Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+        }));
         let session = AgentSession::new(AgentSessionConfig {
             agent,
             session_manager: SessionManager::in_memory("/tmp", None, None),
