@@ -441,9 +441,9 @@ pub async fn resolve_launch_project_trust_with(
         bootstrap.get_global().get("permissionPreset"),
     ) && saved_read.is_ok()
         && saved != Some(false);
-    // Trusted only because of Full access: the resources need trust and nothing else granted it.
+    // Trusted only because of Full access: nothing else granted it (senpi 243828491f drops the gated-content
+    // conjunct: a clean folder is untrusted, so Full access is the only thing trusting it).
     let trust_from_full_access = full_access_trust
-        && has_trust_requiring_resources
         && cached.is_none()
         && config.project_trust_override.is_none()
         && saved != Some(true);
@@ -466,6 +466,8 @@ pub async fn resolve_launch_project_trust_with(
             warnings: Vec::new(),
         };
     }
+    // senpi `shouldResolveProjectTrust` keeps its gated-content conjunct after 243828491f; what changed is that a
+    // folder with nothing gated is no longer trusted without a saved "yes" (the trust expression below).
     let should_resolve = config.project_trust_override.is_none() && has_trust_requiring_resources;
     let default_project_trust = bootstrap
         .get_global()
@@ -568,10 +570,9 @@ pub async fn resolve_launch_project_trust_with(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(cwd.to_owned(), trusted);
     }
-    // Undecided: it needs trust, no override, extension answer, saved decision or always/never default, and the
-    // prompt could not run (no UI) or was dismissed. A host that can ask later (a mid-session switch) may.
+    // Undecided: no override, extension answer, saved decision or always/never default decided it, and the prompt
+    // could not run (no UI) or was dismissed. A host that can ask later (a mid-session switch) may.
     let decided = config.project_trust_override.is_some()
-        || !has_trust_requiring_resources
         || extension_decided
         || store_failed
         || saved.is_some()

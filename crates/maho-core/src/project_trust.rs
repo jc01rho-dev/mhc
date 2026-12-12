@@ -120,7 +120,10 @@ pub async fn resolve_project_trusted(options: ResolveProjectTrustedOptions<'_>) 
         return trust_override;
     }
     if !has_trust_requiring_project_resources(options.cwd, None) {
-        return true;
+        // senpi `resolveProjectTrusted` after 243828491f: a folder with nothing gated is trusted only by a saved
+        // "yes". The dynamic "vacuous" basis that would ask again when content appears mid-session is out of scope
+        // for the static trust model; such a folder waits for its next launch. An unreadable store fails closed.
+        return matches!(options.trust_store.get(options.cwd), Ok(Some(true)));
     }
 
     if let Some(emit) = options.emit_project_trust {
@@ -264,10 +267,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_project_without_trust_requiring_resources_is_trusted() {
+    async fn a_clean_folder_without_a_saved_decision_is_not_auto_trusted() {
+        // senpi 243828491f: a folder with nothing gated is trusted only by a saved "yes".
+        assert!(
+            !resolve_project_trusted(ResolveProjectTrustedOptions {
+                cwd: "/definitely/not/a/project",
+                trust_store: &store(),
+                trust_override: None,
+                default_project_trust: Some(DefaultProjectTrust::Always),
+                emit_project_trust: None,
+                project_trust_context: &YesUi,
+                on_extension_error: None,
+                on_trust_store_error: None,
+            })
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_folder_with_a_saved_yes_is_trusted() {
         let trust_store = store();
+        trust_store
+            .set("/definitely/not/a/project", Some(true))
+            .expect("set");
         assert!(
             resolve_project_trusted(ResolveProjectTrustedOptions {
+                cwd: "/definitely/not/a/project",
+                trust_store: &trust_store,
+                trust_override: None,
+                default_project_trust: None,
+                emit_project_trust: None,
+                project_trust_context: &NoUi,
+                on_extension_error: None,
+                on_trust_store_error: None,
+            })
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clean_folder_with_a_saved_no_is_not_trusted() {
+        let trust_store = store();
+        trust_store
+            .set("/definitely/not/a/project", Some(false))
+            .expect("set");
+        assert!(
+            !resolve_project_trusted(ResolveProjectTrustedOptions {
                 cwd: "/definitely/not/a/project",
                 trust_store: &trust_store,
                 trust_override: None,

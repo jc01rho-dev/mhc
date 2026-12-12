@@ -6097,7 +6097,9 @@ impl InteractiveMode {
     /// loading under the open's trust; it is never saved on the person's behalf. The trust stays implicit (senpi
     /// `needsProjectTrustDecision`) until a decision is saved, so a reload that is vetoed, fails or is dismissed asks
     /// again on the next one. Returns whether the person is to be asked, and the warning for an unreadable saved
-    /// decision: the reload rebuilds the transcript, so that warning is shown once the reload has finished.
+    /// decision: the reload rebuilds the transcript, so that warning is shown once the reload has finished. Since
+    /// senpi 243828491f such a folder opens untrusted unless a "yes" is saved, so for it this only asks once content
+    /// that needs a decision appears.
     fn withdraw_lapsed_project_trust(&mut self) -> (bool, Option<String>) {
         let cwd = self
             .session

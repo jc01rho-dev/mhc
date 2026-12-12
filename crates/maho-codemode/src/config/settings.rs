@@ -135,15 +135,30 @@ pub struct LoadedCodemodeSettings {
     pub warnings: Vec<String>,
 }
 
+/// The session's codemode settings (senpi `loadCodemodeSettingsFromDisk`): the project file first, then the
+/// user's.
 pub async fn load_codemode_settings(
     cwd: &Path,
     home_dir: &Path,
 ) -> Result<LoadedCodemodeSettings, std::io::Error> {
+    load_codemode_settings_for_project(cwd, home_dir, true).await
+}
+
+/// [`load_codemode_settings`] under the caller's decided project trust (senpi codemode `settings.ts`
+/// `projectTrusted` option, 243828491f): the project's `codemode.json` is project content, so an untrusted
+/// project does not read it and falls back to the user's own file.
+pub async fn load_codemode_settings_for_project(
+    cwd: &Path,
+    home_dir: &Path,
+    project_trusted: bool,
+) -> Result<LoadedCodemodeSettings, std::io::Error> {
     // The native user configuration home is .omo; project artifacts remain .omo.
-    let candidates = [
-        cwd.join(".omo/codemode.json"),
-        home_dir.join(".omo/agent/codemode.json"),
-    ];
+    let user_file = home_dir.join(".omo/agent/codemode.json");
+    let candidates = if project_trusted {
+        vec![cwd.join(".omo/codemode.json"), user_file]
+    } else {
+        vec![user_file]
+    };
     for candidate in candidates {
         if tokio::fs::metadata(&candidate).await.is_err() {
             continue;

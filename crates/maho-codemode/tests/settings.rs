@@ -148,6 +148,37 @@ async fn nested_unknown_rejected() {
 }
 
 #[tokio::test]
+async fn an_untrusted_project_codemode_file_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let home = root.path().join("home");
+    write_config(&project, r#"{"parallelPoolWidth":9}"#).await;
+    tokio::fs::create_dir_all(home.join(".omo/agent"))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        home.join(".omo/agent/codemode.json"),
+        r#"{"parallelPoolWidth":2}"#,
+    )
+    .await
+    .unwrap();
+    // senpi codemode `projectTrusted`: an untrusted project's codemode.json is not read at all.
+    let untrusted = load_codemode_settings_for_project(&project, &home, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        untrusted.source,
+        Some(home.join(".omo/agent/codemode.json"))
+    );
+    assert!((untrusted.settings.parallel_pool_width - 2.0).abs() < f64::EPSILON);
+    let trusted = load_codemode_settings_for_project(&project, &home, true)
+        .await
+        .unwrap();
+    assert_eq!(trusted.source, Some(project.join(".omo/codemode.json")));
+    assert!((trusted.settings.parallel_pool_width - 9.0).abs() < f64::EPSILON);
+}
+
+#[tokio::test]
 async fn malformed_values_rejected() {
     let result = loaded(json!({"outputSink":{"headBytes":-1},"statusEvents":"yes"})).await;
     assert_eq!(result.settings, CodemodeSettings::default());

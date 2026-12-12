@@ -168,15 +168,20 @@ pub async fn run(
                 let agent_dir = session.agent_dir();
                 let home_dir = maho_core::config::home_dir();
                 let environment = super::oauth_providers::environment_from_process();
+                let trusted_session = session.clone();
                 move |session_id: &str, cwd: &str| {
                     let cli_pin = maho_ext_anthropic_subscription::account_command::session_pin(
                         Some(session_id),
                     );
+                    // senpi `resolveAccountPin`: the project's settings count only when the session trusted it.
+                    let project_trusted = trusted_session
+                        .with_settings_manager(|settings| settings.is_project_trusted());
                     let settings_pin = maho_ext_anthropic_subscription::settings::load_from_disk(
                         std::path::Path::new(cwd),
                         std::path::Path::new(&agent_dir),
                         std::path::Path::new(&home_dir),
                         &environment,
+                        project_trusted,
                     )
                     .ok()
                     .and_then(|settings| {

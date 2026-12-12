@@ -2360,6 +2360,38 @@ async fn a_headless_switch_into_an_undecided_project_stays_untrusted() {
     fixture.session.dispose().await;
 }
 
+// senpi 243828491f (`fullAccessTrust || savedProjectTrust === true`): a folder with nothing gated is no longer trusted by
+// default, so on a switch a "Do not trust" saved for it wins over Full access there too.
+#[tokio::test]
+async fn a_switch_under_full_access_into_a_clean_folder_saved_do_not_trust_stays_untrusted() {
+    let fixture = switch_trust_fixture().await;
+    std::fs::remove_dir_all(
+        std::path::Path::new(&fixture.other).join(crate::config::config_dir_name()),
+    )
+    .expect("clean folder");
+    fixture.session.with_settings_manager_mut(|settings| {
+        settings
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(serde_json::json!({"permissionPreset": "full-access"}))
+                    .expect("settings"),
+            )
+            .expect("save settings")
+    });
+    fixture
+        .store()
+        .set(&fixture.other, Some(false))
+        .expect("save Do not trust");
+    fixture
+        .session
+        .set_switch_project_trust(Some(SwitchProjectTrust::default()));
+
+    fixture.switch_into_other().await;
+
+    assert!(!fixture.trusted());
+    fixture.session.dispose().await;
+}
+
 // senpi `shouldResolveProjectTrust` ignores the saved decision: the extension `project_trust` event runs first,
 // so an extension that answers "no" beats a saved "trust". In the interactive mode the handlers get the
 // session's UI (senpi `projectTrustContextFactory`, `hasUI: true`).

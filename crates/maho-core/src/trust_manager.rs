@@ -1,7 +1,7 @@
 //! Port of senpi packages/coding-agent/src/core/trust-manager.ts.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -32,22 +32,32 @@ pub struct ProjectTrustOption {
     pub saved_path: Option<String>,
 }
 
-/// Project config entries that load code or grant authority: their presence alone asks for a trust decision. The hooks
-/// files are here because a project `hooks.json` names shell commands and a project `hooks-state.json` marks them
-/// trusted (senpi `c3d449bb4c`); `websearch.json` sends the project's key to the project's endpoint (`e4a8434643`).
-pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 11] = [
+/// Project files whose presence alone asks for a trust decision (senpi `TRUST_GATED_PROJECT_CONTENT.files`,
+/// trust-gated-content.ts): the settings manager prefers the `.jsonc` spelling, and the loop and codemode
+/// files load their own content while an untrusted project's are skipped. The hooks files are here because a
+/// project `hooks.json` names shell commands and a project `hooks-state.json` marks them trusted (senpi
+/// `c3d449bb4c`); `websearch.json` sends the project's key to the project's endpoint (`e4a8434643`).
+pub const TRUST_GATED_PROJECT_FILES: [&str; 11] = [
     "settings.json",
+    "settings.jsonc",
     "mcp.json",
     "hooks.json",
     "hooks-state.json",
     "websearch.json",
-    "extensions",
-    "skills",
-    "prompts",
-    "themes",
+    "loop.md",
+    "permissions-approved.jsonl",
+    "codemode.json",
     "SYSTEM.md",
     "APPEND_SYSTEM.md",
 ];
+
+/// Project directories whose presence alone asks for a trust decision (senpi
+/// `TRUST_GATED_PROJECT_CONTENT.directories`).
+pub const TRUST_GATED_PROJECT_DIRECTORIES: [&str; 4] =
+    ["extensions", "skills", "prompts", "themes"];
+
+/// Earlier product names whose config folder still gates (senpi `TRUST_GATED_PROJECT_CONTENT.configDirs`).
+pub const TRUST_GATED_LEGACY_CONFIG_DIRS: [&str; 2] = [".pi", ".senpi"];
 
 fn resolve(input: &str) -> String {
     resolve_path(input, input, &PathInputOptions::default())
@@ -213,8 +223,8 @@ pub fn with_trust_file_lock<T>(path: &str, action: impl FnOnce() -> T) -> Result
     Ok(action())
 }
 
-/// The project-root MCP file the user's MCP settings import when `importConfigs` names `"claude"`.
-const CLAUDE_MCP_FILE: &str = ".mcp.json";
+/// The project-root MCP file the agent dir's MCP settings import when `importConfigs` names `"claude"`.
+pub const CLAUDE_MCP_FILE: &str = ".mcp.json";
 
 /// True when the user's MCP settings (`<agentDir>/mcp.json`) import Claude configs, so the MCP loader reads a project's
 /// root `.mcp.json`: `settings.importConfigs` is a non-empty array of `"claude"` only. A file that cannot be read or
@@ -240,58 +250,109 @@ pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) 
     has_trust_requiring_project_resources_for_agent_dir(cwd, home_dir, None)
 }
 
-/// `hasTrustRequiringProjectResources(cwd, agentDir)`: also true for a root `.mcp.json` while `agent_dir`'s MCP settings
-/// import Claude configs (senpi `6012717aa3`). `None` reads the process agent dir, only when a root `.mcp.json` exists.
+/// `hasTrustRequiringProjectResources(cwd, agentDir)` over [`list_trust_gated_project_content`]: `None` uses the
+/// process agent dir.
 pub fn has_trust_requiring_project_resources_for_agent_dir(
     cwd: &str,
     home_dir: Option<&str>,
     agent_dir: Option<&str>,
 ) -> bool {
+    let agent_dir = agent_dir
+        .filter(|dir| !dir.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::config::get_agent_dir());
+    !list_trust_gated_project_content(cwd, &agent_dir, home_dir).is_empty()
+}
+
+/// The config folder names the trust check walks: the active brand folder plus the legacy ones
+/// (senpi `projectConfigDirNames`).
+fn project_config_dir_names() -> Vec<String> {
+    let mut names = vec![config_dir_name()];
+    for name in TRUST_GATED_LEGACY_CONFIG_DIRS {
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
+
+/// True when `dir` (canonical) is the user's home or a folder above it: never a project (senpi
+/// `isHomeOrAboveDir`).
+fn is_home_or_above_dir(dir: &str, home_dir: &str) -> bool {
+    dir == home_dir || Path::new(home_dir).starts_with(Path::new(dir))
+}
+
+/// Every project path whose content asks for a trust decision, sorted (senpi
+/// `listTrustGatedProjectContent`).
+///
+/// The cwd's config folders are checked for [`TRUST_GATED_PROJECT_FILES`] and
+/// [`TRUST_GATED_PROJECT_DIRECTORIES`], the nearest ancestor config folder for its settings file (the same
+/// source the settings manager reads), a root `.mcp.json` when the agent dir's MCP settings import Claude
+/// configs, and every `.agents/skills` folder from the cwd up to (excluding) home. The home folder itself and
+/// folders above it are never a project, so none of those checks fire for them.
+pub fn list_trust_gated_project_content(
+    cwd: &str,
+    agent_dir: &str,
+    home_dir: Option<&str>,
+) -> Vec<String> {
     let home = home_dir
         .map(str::to_owned)
         .unwrap_or_else(crate::config::home_dir);
     let home_dir = canonicalize_path(&resolve(&home));
-    let user_agents_skills_dir = PathBuf::from(&home_dir)
-        .join(".agents")
-        .join("skills")
-        .to_string_lossy()
-        .into_owned();
-    let mut current_dir = canonicalize_path(&resolve(cwd));
+    let current_dir = canonicalize_path(&resolve(cwd));
+    let mut found: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
-    let config_dir = PathBuf::from(&current_dir)
-        .join(config_dir_name())
-        .to_string_lossy()
-        .into_owned();
-    if TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES
-        .iter()
-        .any(|entry| Path::new(&config_dir).join(entry).exists())
-    {
-        return true;
-    }
-    if Path::new(&current_dir).join(CLAUDE_MCP_FILE).exists() {
-        let imports = match agent_dir {
-            Some(agent_dir) => imports_claude_mcp_config(agent_dir),
-            None => imports_claude_mcp_config(&crate::config::get_agent_dir()),
-        };
-        if imports {
-            return true;
+    if !is_home_or_above_dir(&current_dir, &home_dir) {
+        // The nearest ancestor settings file is what the settings manager loads, so it gates too.
+        if let Some(source) = crate::settings_manager::resolve_settings_source(
+            &current_dir,
+            agent_dir,
+            crate::settings_manager::SettingsScope::Project,
+            &home_dir,
+        ) {
+            found.insert(source.path);
+        }
+        for config_dir_name in project_config_dir_names() {
+            let config_dir = Path::new(&current_dir).join(&config_dir_name);
+            for name in TRUST_GATED_PROJECT_FILES {
+                let path = config_dir.join(name);
+                if path.exists() {
+                    found.insert(path.to_string_lossy().into_owned());
+                }
+            }
+            for name in TRUST_GATED_PROJECT_DIRECTORIES {
+                let path = config_dir.join(name);
+                if path.exists() {
+                    found.insert(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        let claude_mcp = Path::new(&current_dir).join(CLAUDE_MCP_FILE);
+        if claude_mcp.exists() && imports_claude_mcp_config(agent_dir) {
+            found.insert(claude_mcp.to_string_lossy().into_owned());
         }
     }
 
+    let mut current_dir = current_dir;
     loop {
-        let agents_skills_dir = PathBuf::from(&current_dir)
+        if is_home_or_above_dir(&current_dir, &home_dir) {
+            break;
+        }
+        let agents_skills_dir = Path::new(&current_dir)
             .join(".agents")
             .join("skills")
             .to_string_lossy()
             .into_owned();
-        if agents_skills_dir != user_agents_skills_dir && Path::new(&agents_skills_dir).exists() {
-            return true;
+        if Path::new(&agents_skills_dir).exists() {
+            found.insert(agents_skills_dir);
         }
         match parent_dir(&current_dir) {
             Some(parent) => current_dir = parent,
-            None => return false,
+            None => break,
         }
     }
+
+    found.into_iter().collect()
 }
 
 pub struct ProjectTrustStore {
@@ -458,8 +519,12 @@ mod tests {
         assert!(!has_trust_requiring_project_resources(&home, Some(&home)));
         assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
 
+        // The home folder itself is never a project (senpi `isHomeOrAboveDir`), and the settings walk stops below
+        // home (senpi `projectSettingsDirectory`): a settings file in home's own config folder gates neither home nor
+        // a project inside it.
         std::fs::write(tmp.path().join(".omo/settings.json"), "{}").expect("write");
-        assert!(has_trust_requiring_project_resources(&home, Some(&home)));
+        assert!(!has_trust_requiring_project_resources(&home, Some(&home)));
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
         std::fs::remove_file(tmp.path().join(".omo/settings.json")).expect("remove");
 
         std::fs::create_dir_all(std::path::Path::new(&cwd).join(".omo")).expect("mkdir");
@@ -474,6 +539,143 @@ mod tests {
 
         std::fs::create_dir_all(std::path::Path::new(&cwd).join(".agents/skills")).expect("mkdir");
         assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+    }
+
+    /// What a clean project folder reports once `relative` (a file, or a folder when it ends in `/`) exists in it.
+    fn gated_with(relative: &str) -> Vec<String> {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".omo/agent");
+        let cwd = tmp.path().join("proj");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir");
+        std::fs::create_dir_all(&cwd).expect("mkdir");
+        let path = cwd.join(relative);
+        if relative.ends_with('/') {
+            std::fs::create_dir_all(&path).expect("mkdir");
+        } else {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, "{}").expect("write");
+        }
+        list_trust_gated_project_content(
+            &cwd.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            Some(&home.to_string_lossy()),
+        )
+    }
+
+    // The settings manager prefers settings.jsonc, so it is gated like settings.json.
+    #[test]
+    fn a_settings_jsonc_only_folder_asks_for_trust() {
+        let found = gated_with(".omo/settings.jsonc");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("settings.jsonc"), "{found:?}");
+    }
+
+    #[test]
+    fn an_mcp_json_only_folder_asks_for_trust() {
+        let found = gated_with(".omo/mcp.json");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("mcp.json"), "{found:?}");
+    }
+
+    #[test]
+    fn a_hooks_json_only_folder_asks_for_trust() {
+        let found = gated_with(".omo/hooks.json");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("hooks.json"), "{found:?}");
+    }
+
+    #[test]
+    fn a_loop_md_only_folder_asks_for_trust() {
+        let found = gated_with(".omo/loop.md");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("loop.md"), "{found:?}");
+    }
+
+    #[test]
+    fn a_codemode_json_only_folder_asks_for_trust() {
+        let found = gated_with(".omo/codemode.json");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("codemode.json"), "{found:?}");
+    }
+
+    #[test]
+    fn a_skills_directory_only_folder_asks_for_trust() {
+        let found = gated_with(".omo/skills/");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("skills"), "{found:?}");
+    }
+
+    #[test]
+    fn an_ancestor_settings_file_gates_a_clean_child_folder() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".omo/agent");
+        // The ancestor is below home, so the settings walk still reads it for the child.
+        let project = tmp.path().join("proj");
+        let cwd = project.join("a/b");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir");
+        std::fs::create_dir_all(&cwd).expect("mkdir");
+        std::fs::create_dir_all(project.join(".omo")).expect("mkdir");
+        std::fs::write(project.join(".omo/settings.json"), "{}").expect("write");
+        let found = list_trust_gated_project_content(
+            &cwd.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            Some(&home.to_string_lossy()),
+        );
+        // Compared by trailing components: the list holds canonical paths, which on Windows expand the temp root's
+        // short (8.3) name.
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            std::path::Path::new(&found[0]).ends_with(
+                std::path::Path::new("proj")
+                    .join(".omo")
+                    .join("settings.json")
+            ),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_root_mcp_json_gates_only_when_the_agent_dir_imports_claude() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().join("home");
+        let agent_dir = home.join(".omo/agent");
+        let cwd = tmp.path().join("proj");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir");
+        std::fs::create_dir_all(&cwd).expect("mkdir");
+        std::fs::write(cwd.join(CLAUDE_MCP_FILE), "{}").expect("write");
+        let cwd_string = cwd.to_string_lossy().into_owned();
+        let agent_string = agent_dir.to_string_lossy().into_owned();
+        let home_string = home.to_string_lossy().into_owned();
+        // Without an agent mcp.json the project root .mcp.json is not a gated input.
+        assert!(
+            list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string))
+                .is_empty()
+        );
+        std::fs::write(
+            agent_dir.join("mcp.json"),
+            r#"{"settings":{"importConfigs":["claude"]}}"#,
+        )
+        .expect("write");
+        let found =
+            list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            std::path::Path::new(&found[0])
+                .ends_with(std::path::Path::new("proj").join(CLAUDE_MCP_FILE)),
+            "{found:?}"
+        );
+        // Any other importConfigs entries import nothing, so nothing gates.
+        std::fs::write(
+            agent_dir.join("mcp.json"),
+            r#"{"settings":{"importConfigs":["cursor"]}}"#,
+        )
+        .expect("write");
+        assert!(
+            list_trust_gated_project_content(&cwd_string, &agent_string, Some(&home_string))
+                .is_empty()
+        );
     }
 
     #[test]

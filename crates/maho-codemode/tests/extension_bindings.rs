@@ -127,6 +127,7 @@ async fn runtime_preparation_loads_project_settings_applies_language_overrides_a
             environment: &environment,
             event: &event,
             session_file: Some(&session_file),
+            project_trusted: true,
             js_runtime: EvalRuntimeInfo {
                 name: "bun".into(),
                 version: "1.4.0".into(),

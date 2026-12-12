@@ -132,6 +132,7 @@ impl LoopRuntime {
                 match crate::loopfile::resolve_loop_file(
                     &ctx.cwd.to_string_lossy(),
                     home,
+                    ctx.is_project_trusted(),
                     &crate::loopfile::NodeFs,
                 )
                 .ok()
