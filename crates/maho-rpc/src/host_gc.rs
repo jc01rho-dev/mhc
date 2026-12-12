@@ -11,6 +11,10 @@
 //! older-engine host is stopped through `stop_host_with` and reported under `stopped`. Its directory is
 //! collected by a later run, once the three-part evidence holds. Without the option nothing running is
 //! ever judged, and a judged host that is not stale is kept with the `stale_*` reason that saved it.
+//!
+//! A directory nothing names (`socket: None`) has no lock to take; it is collected as `identity_unknown_expired` only
+//! as a husk past its horizon with no running process on record (`host_gc_husk.rs`, senpi#7564), else kept as
+//! `unknown_identity`.
 use crate::host_endpoints::{EndpointKind, any_generation_live, list_host_endpoints};
 use crate::host_stale_engine::{
     StaleEngineKeep, StaleEngineOptions, StaleEngineVerdict, judge_stale_engine,
@@ -181,6 +185,9 @@ pub async fn gc_host_endpoints(agent_dir: &Path, options: &HostGcOptions) -> Hos
             .as_ref()
             .is_none_or(|kinds| kinds.contains(&kind))
     };
+    if wanted(EndpointKind::RpcHost) {
+        sweep_husk_leftovers_blocking(agent_dir).await;
+    }
     if wanted(EndpointKind::RpcHost)
         && let Some(legacy) = legacy_flat_directory(agent_dir)
     {
@@ -204,9 +211,22 @@ pub async fn gc_host_endpoints(agent_dir: &Path, options: &HostGcOptions) -> Hos
             error,
         };
         let Some(socket) = &endpoint.socket else {
-            result
-                .kept
-                .push(entry("unknown_identity", Vec::new(), None));
+            match crate::host_gc_husk::reap_husk_blocking(endpoint.dir.clone()).await {
+                // An unnamed directory names no session, so the dead-naming keep never applies to it.
+                Ok(true) => {
+                    result
+                        .removed
+                        .push(entry("identity_unknown_expired", Vec::new(), None))
+                }
+                Ok(false) => result
+                    .kept
+                    .push(entry("unknown_identity", Vec::new(), None)),
+                Err(error) => {
+                    result
+                        .kept
+                        .push(entry("failed", Vec::new(), Some(error.to_string())))
+                }
+            }
             continue;
         };
         match gc_endpoint(
@@ -231,6 +251,24 @@ pub async fn gc_host_endpoints(agent_dir: &Path, options: &HostGcOptions) -> Hos
         }
     }
     result
+}
+/// [`sweep_husk_leftovers`] off the runtime's worker threads. Best effort like the sweep itself: a sweep that panicked
+/// leaves its leftovers for the next pass.
+pub async fn sweep_husk_leftovers_blocking(agent_dir: &Path) {
+    let dir = agent_dir.to_path_buf();
+    let _swept = tokio::task::spawn_blocking(move || sweep_husk_leftovers(&dir)).await;
+}
+
+/// The `.reap-*` trees a husk reaper left by dying mid-removal (`host_gc_husk.rs`), settled with the real clock and
+/// process liveness.
+pub fn sweep_husk_leftovers(agent_dir: &Path) {
+    crate::host_gc_husk::sweep_reap_leftovers(
+        &agent_dir.join("rpc-host-daemon"),
+        &crate::host_gc_husk::HuskProbe {
+            now: &std::time::SystemTime::now,
+            pid_live: &crate::host_gc_husk::process_record_live,
+        },
+    );
 }
 /// One endpoint, judged and removed exactly as a full run does.
 pub async fn gc_endpoint(
@@ -569,6 +607,48 @@ mod tests {
             "{reasons:?}"
         );
         assert!(unnamed.exists() && paths.dir.exists());
+    }
+    // senpi#7564: a directory nothing names whose whole tree is past the horizon, recording no running process, is
+    // removed as `identity_unknown_expired`; a fresh one stays `unknown_identity`.
+    #[tokio::test]
+    async fn an_expired_unnamed_directory_is_removed_and_a_fresh_one_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let flat = temp.path().join("rpc-host-daemon");
+        let husk = flat.join("0123456789abcdef");
+        let fresh = flat.join("fedcba9876543210");
+        std::fs::create_dir_all(husk.join("generations")).unwrap();
+        std::fs::create_dir_all(&fresh).unwrap();
+        // `list_host_endpoints` lists nothing before the layout marker exists.
+        std::fs::write(
+            flat.join("layout.json"),
+            serde_json::json!({"layout": crate::host_daemon_paths::HOST_DAEMON_LAYOUT}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(husk.join("crashes.jsonl"), "{}\n").unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_millis(crate::host_gc_husk::HUSK_HORIZON_MS + 60_000);
+        for path in [
+            husk.join("crashes.jsonl"),
+            husk.join("generations"),
+            husk.clone(),
+        ] {
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let result = gc_host_endpoints(temp.path(), &HostGcOptions::default()).await;
+        assert_eq!(
+            result
+                .removed
+                .iter()
+                .map(|entry| (entry.dir.clone(), entry.reason.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(husk.clone(), "identity_unknown_expired")]
+        );
+        assert!(!husk.exists());
+        assert!(fresh.exists());
+        assert_eq!(result.kept[0].reason, "unknown_identity");
     }
     #[tokio::test]
     async fn kinds_narrow_a_run_and_other_endpoints_are_not_judged() {
