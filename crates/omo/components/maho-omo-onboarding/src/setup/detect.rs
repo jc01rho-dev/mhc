@@ -6,6 +6,7 @@ use super::SetupRuntime;
 use super::agent_dir::canonical_agent_dir;
 use super::sorted_unique;
 use super::sqlite_rows::{open_read_only, read_row, read_rows};
+use crate::failure_kind::{describe_io_failure, describe_json_failure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use yaml_lines::{enabled_model_line, model_role_line, section_header};
@@ -49,8 +50,10 @@ fn read_auth_json(id: &str, path: &Path) -> Harness {
     }
     let mut result = harness(id, true, "none");
     let parsed = std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
-        .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()));
+        .map_err(|e| describe_io_failure(&e))
+        .and_then(|text| {
+            serde_json::from_str::<Value>(&text).map_err(|e| describe_json_failure(&e))
+        });
     match parsed {
         Ok(Value::Object(entries)) => {
             let mut providers = Vec::new();
@@ -86,8 +89,10 @@ fn read_senpi_models(path: &Path, result: &mut Harness) {
         return;
     }
     let parsed = std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
-        .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()));
+        .map_err(|e| describe_io_failure(&e))
+        .and_then(|text| {
+            serde_json::from_str::<Value>(&text).map_err(|e| describe_json_failure(&e))
+        });
     match parsed {
         Ok(document) => {
             if let Some(providers) = document.get("providers").and_then(Value::as_object) {
