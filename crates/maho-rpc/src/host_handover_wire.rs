@@ -139,23 +139,6 @@ pub fn begin_handover_response(
     response
 }
 
-/// What a command carrying new work gets while a handover holds it back (senpi `handoverRefusal`).
-pub fn handover_refusal(id: Option<&str>, command_type: &str, view: &HandoverView) -> Value {
-    let mut response = json!({
-        "type": "response",
-        "command": command_type,
-        "success": false,
-        "error": format!(
-            "handover_pending: this host is handing over to runtime {} (operation {}); new work is admitted by its successor",
-            view.target_runtime_build_id, view.operation_id
-        ),
-    });
-    if let Some(id) = id {
-        response["id"] = id.into();
-    }
-    response
-}
-
 /// `get_protocol_info` gains the runtime this host loaded and its handover operation (senpi `withHostIdentity`).
 pub fn with_host_identity(
     data: &mut Value,
@@ -177,22 +160,6 @@ pub fn with_host_install(data: &mut Value, install: Option<&crate::host_install:
         data["installPath"] = install.path.to_string_lossy().into_owned().into();
         data["installPresent"] = install.present.into();
     }
-}
-
-/// The safe idle point (senpi `isHostIdle`): no session opening (an in-flight request without a session), and every
-/// listed session open, without an in-flight request and not busy by its activity snapshot - the same per-session
-/// judgement a drain parks by. A retained session with no work is idle.
-pub fn is_host_idle<'a>(
-    candidates: Vec<crate::session_drain::DrainCandidate<'a>>,
-    sessionless_in_flight: bool,
-    in_flight: impl Fn(&str) -> bool,
-) -> bool {
-    if sessionless_in_flight {
-        return false;
-    }
-    let sessions = candidates.len();
-    let verdicts = crate::session_drain::select_drain_verdicts(candidates, in_flight, |_, _| {});
-    verdicts.park.len() + verdicts.gone.len() == sessions
 }
 
 /// This host's agent dir and public socket: a `begin_handover` naming another agent dir is refused (#3560).
@@ -360,25 +327,18 @@ mod tests {
         );
     }
     #[test]
-    fn pending_work_refusal_and_identity_fields() {
+    fn identity_and_install_fields() {
         let view = HandoverView {
             operation_id: "op".into(),
-            state: crate::host_idle_handover::HandoverState::Pending,
+            state: crate::host_idle_handover::HandoverState::Switching,
             target_runtime_build_id: "sha256:x".into(),
             reason: None,
             successor: None,
         };
-        let refused = handover_refusal(Some("1"), "prompt", &view);
-        assert_eq!(refused["id"], "1");
-        assert_eq!(refused["success"], false);
-        assert_eq!(
-            refused["error"],
-            "handover_pending: this host is handing over to runtime sha256:x (operation op); new work is admitted by its successor"
-        );
         let mut data = json!({"serverVersion": "1"});
         with_host_identity(&mut data, Some("sha256:y"), Some(&view));
         assert_eq!(data["runtimeBuildId"], "sha256:y");
-        assert_eq!(data["handover"]["state"], "handover_pending");
+        assert_eq!(data["handover"]["state"], "handover_switching");
         let mut bare = json!({});
         with_host_identity(&mut bare, None, None);
         with_host_install(&mut bare, None);
@@ -400,32 +360,6 @@ mod tests {
         assert_eq!(parsed.install_path.as_deref(), Some("/opt/omo/bin/omo"));
         assert_eq!(parsed.install_present, Some(false));
     }
-    #[test]
-    fn idle_needs_no_sessionless_request_and_every_session_settled() {
-        let candidate = |id| crate::session_drain::DrainCandidate {
-            session_id: id,
-            session_path: None,
-            worker_handoff_busy: false,
-            activity: None,
-        };
-        assert!(is_host_idle(vec![], false, |_| false));
-        assert!(!is_host_idle(vec![], true, |_| false));
-        assert!(is_host_idle(
-            vec![candidate("a"), candidate("b")],
-            false,
-            |_| false
-        ));
-        assert!(!is_host_idle(
-            vec![candidate("a"), candidate("b")],
-            false,
-            |id| id == "b"
-        ));
-        let busy = crate::session_drain::DrainCandidate {
-            worker_handoff_busy: true,
-            ..candidate("w")
-        };
-        assert!(!is_host_idle(vec![busy], false, |_| false));
-    }
     #[tokio::test]
     async fn a_request_from_another_agent_dir_is_refused_before_the_operation() {
         let temp = tempfile::tempdir().unwrap();
@@ -437,10 +371,7 @@ mod tests {
                 generation: 1.,
                 runtime_build_id: None,
             }),
-            is_idle: Box::new(|| false),
             perform: Box::new(|_| Box::pin(async { Err("never".to_owned()) })),
-            poll_ms: Some(3_600_000),
-            wait_limit_ms: None,
             log: None,
         });
         let endpoint = HostEndpoint {
