@@ -1293,6 +1293,44 @@ async fn extension_editor_ctrl_g_requests_a_terminal_hand_off() {
     );
 }
 
+#[tokio::test]
+async fn editor_with_aborted_signal_settles_with_none() {
+    use maho_ext_api::{ExtensionUi, ExtensionUiDialogOptions};
+    let (mode, _directory) = native_mode();
+    let ui = mode.extension_ui.clone();
+    let signal = maho_ext_api::AbortSignal::default();
+    signal.abort();
+    let result = ui
+        .editor_with_opts(
+            "Edit",
+            Some("prefill"),
+            ExtensionUiDialogOptions {
+                signal: Some(signal),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(result.expect("editor"), None);
+}
+
+#[tokio::test]
+async fn editor_with_timeout_settles_with_none() {
+    use maho_ext_api::{ExtensionUi, ExtensionUiDialogOptions};
+    let (mode, _directory) = native_mode();
+    let ui = mode.extension_ui.clone();
+    let result = ui
+        .editor_with_opts(
+            "Edit",
+            Some("prefill"),
+            ExtensionUiDialogOptions {
+                timeout_ms: Some(1),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(result.expect("editor"), None);
+}
+
 #[test]
 fn extension_terminal_input_transforms_consumes_and_unsubscribes() {
     use maho_ext_api::{ExtensionUi, TerminalInputResult};

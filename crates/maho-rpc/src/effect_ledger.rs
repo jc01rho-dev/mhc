@@ -131,7 +131,9 @@ impl EffectLedger {
         let mut records = HashMap::new();
         let mut switched_by = HashSet::new();
         let mut thinking_by = HashSet::new();
-        for entry in session.entries() {
+        // senpi#7967: only the receipts and the model and thinking changes are read back, never the transcript.
+        for entry in session.entries_of_types(&["custom", "model_change", "thinking_level_change"])
+        {
             if let Some(effect) = entry["effectId"].as_str() {
                 if entry["type"] == "model_change" {
                     switched_by.insert(effect.to_owned());

@@ -27,6 +27,8 @@ pub struct CollapseState {
     pub paragraphs: ParagraphRepeatState,
     pub near_duplicates: NearDuplicateState,
     pub latched: Option<DetectorMatch>,
+    /// Stream offset just past the scalar that completed the latched match.
+    pub latched_at: usize,
 }
 pub fn create_collapse_state() -> CollapseState {
     CollapseState {
@@ -39,6 +41,7 @@ pub fn create_collapse_state() -> CollapseState {
         paragraphs: create_paragraph_repeat_state(),
         near_duplicates: create_near_duplicate_state(),
         latched: None,
+        latched_at: 0,
     }
 }
 pub struct CollapseDetector;
@@ -75,6 +78,7 @@ impl StreamDetector<CollapseState> for CollapseDetector {
                 });
             if matched.is_some() {
                 state.latched = matched.clone();
+                state.latched_at = entry.start_offset + entry.width;
                 return matched;
             }
         }

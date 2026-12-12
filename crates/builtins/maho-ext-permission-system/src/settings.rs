@@ -3,7 +3,7 @@ use crate::{
     config::{DEFAULT_PERMISSION_PRESET, from_config, preset_within, rules_for_preset},
     evaluate::evaluate,
     storage::load_approved,
-    types::{Action, PermissionPresetName, PermissionValue, Ruleset},
+    types::{Action, PermissionPresetLayer, PermissionPresetName, PermissionValue, Ruleset},
 };
 use maho_core::settings_manager::SettingsManager;
 use serde_json::{Map, Value};
@@ -128,6 +128,8 @@ fn honoured_project_parse<T: Default>(
 pub struct ResolvedPermissionConfig {
     pub rules: Ruleset,
     pub preset: PermissionPresetName,
+    /// The settings layer the preset came from; a project's own full-access never collapses user asks (senpi#6918).
+    pub preset_layer: PermissionPresetLayer,
     /// The ignored untrusted project preset (senpi#8324), shown as a warning when a context attaches.
     pub notice: Option<String>,
 }
@@ -206,13 +208,20 @@ pub fn resolve_permission_config_for(
         rules.extend(rules_for_preset(preset));
     }
     rules.extend_from_slice(cli);
-    let effective = preset
-        .or(project_preset)
-        .or(global_preset)
-        .unwrap_or(DEFAULT_PERMISSION_PRESET);
+    // The honoured project preset, never the raw file value: an ignored untrusted preset names no layer.
+    let (effective, preset_layer) = if let Some(preset) = preset {
+        (preset, PermissionPresetLayer::Cli)
+    } else if let Some(preset) = project_preset {
+        (preset, PermissionPresetLayer::Project)
+    } else if let Some(preset) = global_preset {
+        (preset, PermissionPresetLayer::Global)
+    } else {
+        (DEFAULT_PERMISSION_PRESET, PermissionPresetLayer::Default)
+    };
     Ok(ResolvedPermissionConfig {
         rules,
         preset: effective,
+        preset_layer,
         notice,
     })
 }

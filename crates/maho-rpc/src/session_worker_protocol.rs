@@ -515,6 +515,9 @@ pub fn profile_to_wire(
     if let Some(persona) = &profile.persona {
         value["persona"] = serde_json::json!(persona);
     }
+    if profile.memory_only {
+        value["persistence"] = "none".into();
+    }
     if let Some(endpoint) = &profile.holder_endpoint {
         let mut holder = serde_json::Map::new();
         if let Some(instance) = &endpoint.host_instance {
@@ -617,6 +620,7 @@ pub fn profile_from_wire(
             .and_then(|ancestry| serde_json::from_value(ancestry.clone()).ok()),
         session_start_reason: None,
         persona: crate::session_persona::parse_session_persona(value.get("persona")),
+        memory_only: value.get("persistence").and_then(serde_json::Value::as_str) == Some("none"),
         speculative: false,
     })
 }
@@ -905,6 +909,7 @@ mod tests {
                 tools: Some(vec![]),
                 exclude_tools: Some(vec!["write".into()]),
             }),
+            memory_only: true,
             speculative: false,
             telemetry_consent: None,
         };

@@ -1971,7 +1971,7 @@ impl Extension for TerminalExtension {
         let input_digests = digests.clone();
         let input_sender = sender.clone();
         api.on(EventKind::Input,Arc::new(move |event,ctx| {let notifier=activity.clone();let monitors=input_monitors.clone();let digests=input_digests.clone();let sender=input_sender.clone();Box::pin(async move {
-            if matches!(event,maho_ext_api::types::ExtensionEvent::Input(event) if event.source==maho_ext_api::types::InputSource::Extension) {return Ok(EventResult::None);}
+            if matches!(event,maho_ext_api::types::ExtensionEvent::Input(event) if event.source==maho_ext_api::types::InputSource::Extension||event.source==maho_ext_api::types::InputSource::SessionControl) {return Ok(EventResult::None);}
             flush_restore_digest(&digests,&sender,ctx,ctx.model.is_some());
             let resumed=monitors.lock().unwrap_or_else(std::sync::PoisonError::into_inner).resume(None);
             if let Some(notifier)=notifier.lock().map_err(|_|ExtensionFailure::new("monitor notifier state poisoned"))?.as_ref() {notifier.note_activity().map_err(ExtensionFailure::new)?;if !resumed.is_empty() {notifier.resume(resumed.into_iter().map(|(id,_)|id).collect()).map_err(ExtensionFailure::new)?;}}
