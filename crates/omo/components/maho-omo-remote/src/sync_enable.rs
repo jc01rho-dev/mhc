@@ -444,7 +444,7 @@ impl GenesisCapabilities for PhraseCapabilities {
         });
         let bytes = canonical(&value)
             .map_err(|_| memory_core::sync::genesis::types::GenesisBuildError::BadCountersign)?;
-        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        use aws_lc_rs::signature::Ed25519KeyPair;
         let key = Ed25519KeyPair::from_seed_unchecked(&self.sign_seed)
             .map_err(|_| memory_core::sync::genesis::types::GenesisBuildError::BadCountersign)?;
         let framed = [payload.t.as_bytes(), &[0], &bytes].concat();

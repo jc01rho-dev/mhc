@@ -8,9 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use memory_core::identity::layout::{
-    AGENTS_DIRNAME, REPO_DIRNAME, build_identity_paths, resolve_memory_root,
-};
+use memory_core::identity::layout::{AGENTS_DIRNAME, REPO_DIRNAME, resolve_memory_root};
 use memory_core::sync::engine::ownership::{
     DecideResult, OwnershipChoice, PlacedRepo, Undecided, decide_ownership, list_undecided,
 };
@@ -41,7 +39,7 @@ impl MemoryRepos {
     /// `path` as one of this device's memory repositories, or `None`: a path outside the agents
     /// directory, or not exactly `<id>/repo` under it, is not one.
     pub fn repo_at(&self, path: &Path) -> Option<PathBuf> {
-        let agents = memory_core::fs::resilient::canonicalize(self.agents_dir()).ok()?;
+        let agents = memory_core::fs::resilient::canonicalize(&self.agents_dir()).ok()?;
         let canonical = memory_core::fs::resilient::canonicalize(path).ok()?;
         let relative = canonical.strip_prefix(&agents).ok()?;
         let mut parts = relative.components();
