@@ -690,6 +690,17 @@ impl RpcSessionRegistry {
         Ok(completion)
     }
 }
+/// senpi `assertValidSessionId` as a check: non-empty, alphanumerics plus `.`, `_` and `-`, starting and ending with
+/// an alphanumeric.
+pub fn is_valid_session_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
 pub fn validate_profile_paths(
     profile: &RpcSessionLaunchProfile,
 ) -> Result<(), RpcSessionRegistryError> {
@@ -705,23 +716,16 @@ pub fn validate_profile_paths(
     }
     // senpi `validateProfile`: a durable id must be one the session manager accepts (`assertValidSessionId`, checked
     // here instead of asserted: the native assertion panics).
-    if let Some(id) = &profile.durable_session_id {
-        let bytes = id.as_bytes();
-        let valid = !bytes.is_empty()
-            && bytes[0].is_ascii_alphanumeric()
-            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
-            && bytes
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-        if !valid {
-            return Err(RpcSessionRegistryError::new(
-                "invalid_session_id",
-                Some(
-                    "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character",
-                ),
-                None,
-            ));
-        }
+    if let Some(id) = &profile.durable_session_id
+        && !is_valid_session_id(id)
+    {
+        return Err(RpcSessionRegistryError::new(
+            "invalid_session_id",
+            Some(
+                "Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character",
+            ),
+            None,
+        ));
     }
     Ok(())
 }
