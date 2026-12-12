@@ -5,6 +5,7 @@ use maho_ext_permission_system::{
 
 fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
+        preset: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action,
