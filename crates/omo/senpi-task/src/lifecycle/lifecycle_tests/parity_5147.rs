@@ -87,6 +87,50 @@ fn detached_rollback_restores_absent_accumulated_cost_and_burns_epoch() {
     assert_eq!(fresh.burnt_epoch, Some(1.0));
 }
 
+/// #12077: a stop accepted on the revived run owns its ending, so the cold rollback leaves that run
+/// alone instead of restoring the finished one over it.
+#[test]
+fn detached_rollback_leaves_a_run_whose_stop_was_accepted_alone() {
+    let temp = temp_store();
+    let registry = Arc::new(FakeRegistry::default());
+    let lifecycle = lifecycle(&temp.store, &registry, default_settings());
+    let prior = seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000a001",
+            residency_state: Some(ResidencyState::PersistedOnly),
+            ..Default::default()
+        },
+    );
+    let mut speculative = prior.clone();
+    speculative.status = TaskStatus::Running;
+    speculative.notification.run_epoch += 1;
+    speculative.residency_state = ResidencyState::Resident;
+    speculative.host_pid = Some(lifecycle.context().host_pid);
+    speculative.cancel_requested = Some(crate::state::CancelRequest {
+        requested_at: iso(0),
+        reason: None,
+    });
+    temp.store.replace(&speculative).expect("speculative");
+
+    assert_eq!(
+        lifecycle
+            .rollback_detached_revival(&prior)
+            .expect("rollback"),
+        crate::lifecycle::revive_detached::DetachedRevivalRollbackResult::NotOwner
+    );
+
+    let fresh = temp
+        .store
+        .load("st_0000a001")
+        .expect("load")
+        .expect("record");
+    assert_eq!(fresh.status, TaskStatus::Running);
+    assert_eq!(fresh.notification.run_epoch, 1);
+    assert!(fresh.cancel_requested.is_some());
+    assert_eq!(fresh.burnt_epoch, None);
+}
+
 #[test]
 fn explicit_stopped_owner_cancels_pending_children_before_parking() {
     let temp = temp_store();
@@ -259,6 +303,94 @@ fn paused_recovery_renews_deadline_instead_of_ending_child() {
     assert_eq!(fresh.failure_kind, None);
     assert_eq!(fresh.revival_deferred_reason.as_deref(), Some("run_paused"));
     assert_eq!(fresh.recovery_deadline_at, Some(5_600_000.0));
+}
+
+#[test]
+fn paused_orphan_is_parked_for_its_run_never_disposed_or_lost() {
+    let temp = temp_store();
+    let registry = Arc::new(FakeRegistry::default());
+    let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
+    deps.signaller = Some(FakeSignaller::alive([]));
+    deps.respawn = Some(Arc::new(|_, _| {
+        panic!("a paused orphan must be parked, never revived")
+    }));
+    deps.reattach = Some(Arc::new(|_, _| panic!("paused child must not attach")));
+    let lifecycle = create_task_lifecycle(deps);
+    seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000a001",
+            status: Some(TaskStatus::Paused),
+            ..Default::default()
+        },
+    );
+    let directory =
+        crate::lifecycle::reconcile::child_session_dir(temp.store.state_dir(), "st_0000a001");
+    std::fs::create_dir_all(&directory).expect("sessions");
+    std::fs::write(directory.join("child.jsonl"), "{}\n").expect("transcript");
+    let result = lifecycle
+        .reconcile_on_session_start(None)
+        .expect("reconcile");
+    let outcome = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.task_id == "st_0000a001")
+        .expect("outcome");
+    assert_eq!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::Deferred
+    );
+    assert_eq!(outcome.reason.as_deref(), Some("run_paused"));
+    let fresh = temp
+        .store
+        .load("st_0000a001")
+        .expect("load")
+        .expect("child");
+    // Parked for the run's Resume: still paused, claim released, never disposed or lost.
+    assert_eq!(fresh.status, TaskStatus::Paused);
+    assert_eq!(fresh.residency_state, ResidencyState::PersistedOnly);
+    assert_eq!(fresh.host_pid, None);
+    assert_eq!(fresh.residency_claim, None);
+    assert!(!read_events(&temp.store, "st_0000a001").contains(&"reconcile_lost".into()));
+}
+
+#[test]
+fn paused_orphan_without_a_transcript_is_disposed() {
+    let temp = temp_store();
+    let registry = Arc::new(FakeRegistry::default());
+    let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
+    deps.signaller = Some(FakeSignaller::alive([]));
+    let lifecycle = create_task_lifecycle(deps);
+    seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000a001",
+            status: Some(TaskStatus::Paused),
+            ..Default::default()
+        },
+    );
+
+    let result = lifecycle
+        .reconcile_on_session_start(None)
+        .expect("reconcile");
+
+    let outcome = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.task_id == "st_0000a001")
+        .expect("outcome");
+    assert_eq!(
+        outcome.reason.as_deref(),
+        Some("non-revivable orphan disposed")
+    );
+    assert_eq!(
+        temp.store
+            .load("st_0000a001")
+            .expect("load")
+            .expect("child")
+            .residency_state,
+        ResidencyState::Disposed
+    );
 }
 
 #[test]

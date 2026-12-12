@@ -1,6 +1,8 @@
 //! Epoch- and ownership-fenced cold revival and its undo operation.
 use super::{LifecycleContext, LifecycleError};
-use crate::state::{ResidencyState, TaskRecord, TaskStatus};
+use crate::state::{
+    ResidencyState, TaskRecord, TaskStatus, accepted_stop_owns_run, burn_undone_run, next_run_epoch,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetachedRevivalRollbackResult {
@@ -14,11 +16,7 @@ pub fn rollback_detached_revival(
 ) -> Result<DetachedRevivalRollbackResult, LifecycleError> {
     let mut rolled_back = false;
     context.store.mutate(&prior.task_id, &mut |fresh| {
-        let next_epoch = prior
-            .notification
-            .run_epoch
-            .max(prior.burnt_epoch.unwrap_or(0.0) as i64)
-            + 1;
+        let next_epoch = next_run_epoch(prior);
         let claimed = fresh.status == prior.status
             && fresh.notification.run_epoch == prior.notification.run_epoch;
         let running =
@@ -26,6 +24,7 @@ pub fn rollback_detached_revival(
         if fresh.host_pid != Some(context.host_pid)
             || fresh.residency_state != ResidencyState::Resident
             || fresh.killed == Some(true)
+            || accepted_stop_owns_run(fresh)
             || (!claimed && !running)
         {
             return fresh.clone();
@@ -45,16 +44,13 @@ pub fn rollback_detached_revival(
         next.revive_delivery_uncertain = None;
         next.residency_state = prior.residency_state;
         next.notification.run_epoch = prior.notification.run_epoch;
-        if running {
-            next.burnt_epoch = Some(
-                fresh
-                    .burnt_epoch
-                    .unwrap_or(0.0)
-                    .max(fresh.notification.run_epoch as f64),
-            );
-        }
-        next.updated_at = context.now_iso();
-        next
+        let restored = if running {
+            burn_undone_run(next, fresh)
+        } else {
+            next
+        };
+        restored.updated_at = context.now_iso();
+        restored
     })?;
     Ok(if rolled_back {
         DetachedRevivalRollbackResult::RolledBack

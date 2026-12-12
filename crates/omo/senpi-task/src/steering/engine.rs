@@ -22,7 +22,8 @@ use crate::runners::rpc_host::session_wire::is_host_session_unresponsive;
 use crate::shared::iso_from_ms;
 use crate::state::{
     CancelRequest, DeliverAs, Messageability, PendingSteeringEntry, ResidencyState, TaskRecord,
-    TaskStatus, TaskTransition, messageability,
+    TaskStatus, TaskTransition, accepted_stop_owns_run, burn_undone_run, messageability,
+    next_run_epoch,
 };
 use crate::store::PersistedTaskEvent;
 
@@ -321,6 +322,7 @@ impl SteeringEngine {
         }
         // Revive is a follow-up prompt on the SAME session, not a fresh child.
         let mut revived_record = None;
+        let mut terminal_before_revival = None;
         let updated = self.port.store.mutate(&record.task_id, |fresh| {
             if fresh.notification.run_epoch != record.notification.run_epoch
                 || fresh.status != record.status
@@ -331,6 +333,7 @@ impl SteeringEngine {
             }
             let next = build_revived(fresh, self.now_iso());
             revived_record = Some(next.clone());
+            terminal_before_revival = Some(fresh.clone());
             next
         })?;
         let Some(revived) = revived_record.filter(|_| updated.is_some()) else {
@@ -345,7 +348,12 @@ impl SteeringEngine {
             "revived",
             json!({ "run_epoch": run_epoch }),
         )?;
-        handle.follow_up(&input.message)?;
+        if let Err(error) = handle.follow_up(&input.message) {
+            if let Some(terminal) = terminal_before_revival.as_ref() {
+                self.restore_refused_warm_revival(terminal, &revived);
+            }
+            return Err(SteeringError::Host(error));
+        }
         let Some(acknowledged) = self.port.store.load(&record.task_id)? else {
             return Ok(not_found(&record.task_id));
         };
@@ -833,6 +841,37 @@ impl SteeringEngine {
         Ok(cancel_pending(record))
     }
 
+    /// A resident child refused the revival prompt, so the new epoch never started and nothing tracks
+    /// it. Leaving it running strands the record forever: a later send steers the child as if it were
+    /// live and its outcome is never settled. Put the finished run back, fenced on the epoch this
+    /// revival wrote and on the same rollback rule the cold path keeps - a stop accepted meanwhile owns
+    /// the run's ending. Messages queued while the prompt was in flight are still owed to the child,
+    /// so the current queue is kept (#12077).
+    fn restore_refused_warm_revival(&self, terminal: &TaskRecord, revived: &TaskRecord) {
+        let result = self.port.store.mutate(&terminal.task_id, |fresh| {
+            if fresh.status != TaskStatus::Running
+                || fresh.notification.run_epoch != revived.notification.run_epoch
+                || fresh.host_pid != revived.host_pid
+                || fresh.residency_state != ResidencyState::Resident
+                || fresh.killed == Some(true)
+                || accepted_stop_owns_run(fresh)
+            {
+                return fresh.clone();
+            }
+            let mut restored = terminal.clone();
+            restored.pending_steering = fresh.pending_steering.clone();
+            // The undone epoch was issued (the revived event names it), so it is burnt exactly as the
+            // cold rollback burns it.
+            burn_undone_run(restored, fresh)
+        });
+        if let Err(error) = result {
+            utils::logger::log(
+                "senpi-task warm revival restore failed",
+                Some(&json!({ "taskId": terminal.task_id, "error": error.to_string() })),
+            );
+        }
+    }
+
     /// The `finish` step of the deferred stop: cancel the record, then tear the child down.
     fn finish_stop(
         &self,
@@ -979,7 +1018,7 @@ pub(super) fn build_revived(record: &TaskRecord, timestamp: String) -> TaskRecor
     revived.status = TaskStatus::Running;
     revived.residency_state = ResidencyState::Resident;
     revived.updated_at = timestamp;
-    revived.notification.run_epoch += 1;
+    revived.notification.run_epoch = next_run_epoch(record);
     revived.run_start_epoch = revived.notification.run_epoch;
     revived
 }
