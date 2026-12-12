@@ -1081,7 +1081,7 @@ fn given_resident_denial_names_no_residents_then_node_fails_without_parking() {
 }
 
 #[test]
-fn given_owner_conflict_then_existing_child_is_attached_and_reused() {
+fn given_owner_conflict_then_the_leftover_child_is_stopped_and_the_node_starts_afresh() {
     let (fixture, manager) = scripted(
         definition(vec![node("owned", &[])]),
         FakeOptions {
@@ -1098,7 +1098,7 @@ fn given_owner_conflict_then_existing_child_is_attached_and_reused() {
     };
     let owner_stamp = owner(&fixture.scheduler, &"owned".into());
     let first = manager.start_owned(&spec, &owner_stamp).unwrap();
-    let task_id = match first {
+    let leftover_id = match first {
         OwnedStartResult::Started { task, .. } => task.task_id,
         _ => panic!("fixture start failed"),
     };
@@ -1107,12 +1107,53 @@ fn given_owner_conflict_then_existing_child_is_attached_and_reused() {
     manager.when_waiting("owned");
     manager.complete("owned", TaskStatus::Completed);
     assert_eq!(
-        recv_within(&run, "owner conflict attach").unwrap().status,
+        recv_within(&run, "leftover child replaced").unwrap().status,
         DagRunStatus::Completed
     );
-    assert_eq!(
-        attached_task_id(&fixture, "owned").as_deref(),
-        Some(task_id.as_str())
+    let attached = attached_task_id(&fixture, "owned").expect("attached task");
+    assert_ne!(attached, leftover_id, "the leftover child was adopted");
+    assert_eq!(manager.state.lock().unwrap().cancellations, vec!["owned"]);
+    assert_eq!(manager.state.lock().unwrap().starts, vec!["owned", "owned"]);
+}
+
+#[test]
+fn given_owner_conflict_with_a_leftover_child_that_cannot_stop_then_the_node_fails_without_a_second_start()
+ {
+    let (fixture, manager) = scripted(
+        definition(vec![node("owned", &[])]),
+        FakeOptions {
+            manual: true,
+            cancel_errors: std::collections::BTreeMap::from([(
+                "owned".to_string(),
+                "stop refused".to_string(),
+            )]),
+            ..Default::default()
+        },
+    );
+    let spec = ManagerStartSpec {
+        parent_session_id: PARENT_SESSION_ID.into(),
+        root_session_id: Some(ROOT_SESSION_ID.into()),
+        category: Some("quick".into()),
+        prompt: "do owned".into(),
+        ..Default::default()
+    };
+    let owner_stamp = owner(&fixture.scheduler, &"owned".into());
+    assert!(matches!(
+        manager.start_owned(&spec, &owner_stamp).unwrap(),
+        OwnedStartResult::Started { .. }
+    ));
+    manager.add_owner_conflict("owned");
+
+    let run = run_in_background(&fixture.scheduler);
+    let record = recv_within(&run, "failed run").unwrap();
+
+    assert_eq!(record.status, DagRunStatus::Failed);
+    let error = record.nodes[0].error.as_ref().expect("node error");
+    assert_eq!(error.code, DagNodeErrorCode::StartFailed);
+    assert!(
+        error.message.contains("could not be stopped"),
+        "{}",
+        error.message
     );
     assert_eq!(manager.state.lock().unwrap().starts, vec!["owned"]);
 }
@@ -1610,4 +1651,133 @@ fn given_a_workflow_node_when_launched_then_spawned_by_names_the_manager_task_id
             task_id,
         }
     );
+}
+
+#[test]
+fn given_a_cancelled_run_that_owns_an_unattached_child_then_that_child_is_stopped_too() {
+    use crate::manager::manager_tests::fakes::{base_spec, wait_terminal};
+
+    let fixture = fixture(definition(vec![node("a", &[]), node("b", &["a"])]), 5);
+    let owner = owner_of(&fixture.scheduler.snapshot(), &"a".into());
+    let manager = Arc::clone(&fixture.scheduler.options.task_manager);
+    let OwnedStartResult::Started { task, .. } = manager.start_owned(&base_spec(), &owner) else {
+        panic!("the owned child did not start");
+    };
+
+    fixture
+        .scheduler
+        .cancel(&run_id(), Some("stop now"))
+        .expect("cancel");
+
+    assert_eq!(
+        wait_terminal(&manager, &task.task_id).status,
+        TaskStatus::Cancelled
+    );
+}
+
+#[test]
+fn given_a_failed_run_with_a_revived_node_when_cancelled_then_the_revived_child_stops_and_the_run_stays_failed()
+ {
+    struct CancelRecorder {
+        cancelled: Mutex<Vec<String>>,
+    }
+
+    impl TestTaskPort for CancelRecorder {
+        fn start_owned(
+            &self,
+            _: &ManagerStartSpec,
+            _: &DagTaskOwner,
+        ) -> Result<OwnedStartResult, String> {
+            Err("no node starts in this test".into())
+        }
+
+        fn wait_for(&self, _: &str) -> Result<crate::state::TaskRecord, String> {
+            Err("no node is waited on in this test".into())
+        }
+
+        fn cancel_task(&self, task_id: &str) -> Result<(), String> {
+            self.cancelled.lock().unwrap().push(task_id.into());
+            Ok(())
+        }
+    }
+
+    let store = temp_store();
+    let mut record = record_for(&definition(vec![node("a", &[])]));
+    record.status = DagRunStatus::Failed;
+    record.nodes[0].state = DagNodeState::Running;
+    record.nodes[0].task_id = Some("revived-task".into());
+    store
+        .write_checkpoint(&run_id(), &record)
+        .expect("write failed checkpoint");
+    let harness = make_manager(HarnessOptions::default());
+    let scheduler = create_dag_scheduler(DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::new(harness.manager),
+        initial_record: record,
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: None,
+        resume_credential: None,
+    })
+    .expect("scheduler");
+    let port = Arc::new(CancelRecorder {
+        cancelled: Mutex::new(Vec::new()),
+    });
+    scheduler.set_task_port(Arc::clone(&port) as Arc<dyn TestTaskPort>);
+
+    scheduler
+        .cancel(&run_id(), Some("stop now"))
+        .expect("cancel");
+
+    assert_eq!(*port.cancelled.lock().unwrap(), vec!["revived-task"]);
+    assert_eq!(scheduler.snapshot().status, DagRunStatus::Failed);
+}
+
+#[test]
+fn given_a_failed_run_that_owns_an_unattached_live_child_when_cancelled_then_the_child_is_stopped_and_the_run_stays_failed()
+ {
+    use crate::manager::manager_tests::fakes::{base_spec, wait_terminal};
+
+    let store = temp_store();
+    let mut record = record_for(&definition(vec![node("a", &[])]));
+    record.status = DagRunStatus::Failed;
+    record.nodes[0].state = DagNodeState::Completed;
+    store
+        .write_checkpoint(&run_id(), &record)
+        .expect("write failed checkpoint");
+    let harness = make_manager(HarnessOptions::default());
+    let manager = Arc::new(harness.manager);
+    let OwnedStartResult::Started { task, .. } =
+        manager.start_owned(&base_spec(), &owner_of(&record, &"a".into()))
+    else {
+        panic!("the owned child did not start");
+    };
+    let scheduler = create_dag_scheduler(DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::clone(&manager),
+        initial_record: record,
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: None,
+        resume_credential: None,
+    })
+    .expect("scheduler");
+
+    scheduler
+        .cancel(&run_id(), Some("stop now"))
+        .expect("cancel");
+
+    assert_eq!(
+        wait_terminal(&manager, &task.task_id).status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(scheduler.snapshot().status, DagRunStatus::Failed);
 }
