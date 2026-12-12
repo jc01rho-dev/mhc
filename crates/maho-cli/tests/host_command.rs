@@ -92,6 +92,25 @@ fn drain_wait_accepts_numeric_forms_and_rejects_nonpositive_or_unsafe_values() {
     }
 }
 
+// senpi#6819: `--if-idle` is only for `stop --drain --instance <id>`.
+#[test]
+fn stop_if_idle_requires_drain_and_instance() {
+    let refused = [
+        vec!["stop", "--if-idle"],
+        vec!["stop", "--drain", "--if-idle"],
+        vec!["stop", "--instance", "g", "--if-idle"],
+        vec!["ensure", "--drain", "--instance", "g", "--if-idle"],
+        vec!["stop", "--drain", "--instance", "--if-idle"],
+    ];
+    for args in refused {
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        assert!(parse_host_args(&args).is_err(), "{args:?}");
+    }
+    let args = ["stop", "--drain", "--instance", "g", "--if-idle"].map(str::to_owned);
+    let parsed = parse_host_args(&args).unwrap();
+    assert!(parsed.if_idle && parsed.drain && parsed.instance_id.as_deref() == Some("g"));
+}
+
 // senpi#7814: `host stop --immediate` is an owner's hard stop; it is refused with --drain and on other commands.
 #[test]
 fn stop_immediate_is_a_hard_stop_flag_only() {

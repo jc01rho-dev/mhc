@@ -12,6 +12,10 @@
 //! Anything else is refused (`drain_unsupported`). `wait_ms` turns the request into "drained and gone": the
 //! answer then says whether the process exited within the bound, judged only on positive evidence (the pid
 //! is gone, or now names a different process); an identity that cannot be read is not an exit.
+//!
+//! A CONDITIONAL drain (`if_idle`, senpi#6819) has no signal or file fallback: only the host itself can decide,
+//! atomically, that it is idle, so it is asked over the socket and an unanswered or older host refuses
+//! `drain_unsupported` - an idle verdict that could not be proven is never taken as idle.
 pub use crate::host_stop_intent::read_drain_watch;
 use crate::{
     host_daemon_paths::{HostDaemonPaths, generation_paths},
@@ -30,6 +34,8 @@ pub struct DrainHostOptions {
     pub instance_id: Option<String>,
     /// Wait up to this long for the drained generation to exit, and report whether it did.
     pub wait_ms: Option<u64>,
+    /// With a named drain: the host refuses a busy or attached generation instead of draining it (senpi#6819).
+    pub if_idle: bool,
     pub timeout_ms: Option<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +154,9 @@ pub async fn drain_host(
         Some(named) => read_generation_registration(paths, named)?,
     };
     let owner = crate::host_daemon_registration::proven_owner(registered.as_ref(), &options.socket);
+    if options.if_idle {
+        return conditional_drain(owner, options).await;
+    }
     if let Some(owner) = owner {
         let generation = generation_paths(paths, &owner.instance_id);
         if read_drain_watch(&generation.drain_watch_file) == Some(owner.pid) {
@@ -245,6 +254,53 @@ pub async fn drain_host(
             .await
         }
         None => drained(pid, None, None, options.wait_ms).await,
+    })
+}
+/// The conditional drain's socket ask (senpi#6819): no file or signal fallback - a host that does not answer, or
+/// answers anything but `drained`/a named refusal, cannot prove it was idle and refuses `drain_unsupported`.
+async fn conditional_drain(
+    owner: Option<&RegisteredHost>,
+    options: DrainHostOptions,
+) -> io::Result<DrainHostResult> {
+    use crate::host_conditional_drain::ConditionalDrainRefusal as Refusal;
+    let Some(owner) = owner else {
+        return Ok(DrainHostResult::Refuse {
+            reason: Refusal::UnknownOwner.as_str(),
+        });
+    };
+    let command = crate::host_conditional_drain::conditional_drain_command(
+        "drain-if-idle",
+        &owner.instance_id,
+    );
+    let reply = crate::host_probe::request_on_socket(
+        &options.socket,
+        &command,
+        options.timeout_ms.unwrap_or(DEFAULT_DRAIN_PROBE_TIMEOUT_MS),
+    )
+    .await;
+    // `request_on_socket` answers the successful reply's `data` itself, so the decision is read from `reply` directly.
+    let Some(reply_reason) = reply
+        .as_ref()
+        .and_then(crate::host_conditional_drain::conditional_drain_decision)
+    else {
+        let host_drained = reply
+            .as_ref()
+            .is_some_and(|data| data["action"] == "drained");
+        if !host_drained {
+            return Ok(DrainHostResult::Refuse {
+                reason: Refusal::DrainUnsupported.as_str(),
+            });
+        }
+        return Ok(drained(
+            owner.pid,
+            owner.process_start_time.as_deref(),
+            Some(&owner.instance_id),
+            options.wait_ms,
+        )
+        .await);
+    };
+    Ok(DrainHostResult::Refuse {
+        reason: reply_reason.as_str(),
     })
 }
 async fn drained(
@@ -383,6 +439,7 @@ mod tests {
                     socket: "sock".into(),
                     instance_id: Some(named.into()),
                     wait_ms: None,
+                    if_idle: false,
                     timeout_ms: Some(100),
                 },
             )
@@ -457,6 +514,7 @@ mod tests {
                 socket: socket.into(),
                 instance_id: Some("g".into()),
                 wait_ms: None,
+                if_idle: false,
                 timeout_ms: Some(5_000),
             },
         )
@@ -469,6 +527,136 @@ mod tests {
             }
         );
         serve.await.unwrap();
+    }
+
+    /// One conditional-drain rig: a named generation registered for `socket`, answered by one socket server.
+    #[cfg(unix)]
+    async fn conditional_rig(
+        temp: &std::path::Path,
+        reply: Value,
+    ) -> (crate::host_daemon_paths::HostDaemonPaths, String) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        // Each rig keeps its listener alive in a spawned accept loop, so every rig binds its own socket name.
+        static RIGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let rig = RIGS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let socket_path = temp.join(format!("host-{rig}.sock"));
+        let socket = socket_path.to_str().unwrap().to_owned();
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp);
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let generation = generation_paths(&paths, "g");
+        std::fs::create_dir_all(&generation.dir).unwrap();
+        std::fs::write(
+            &generation.pid_file,
+            serde_json::json!({
+                "pid":std::process::id(),
+                "processStartTime":read_process_start_time(std::process::id()),
+                "socket":socket,"generation":1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = tokio::io::BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        let mut answer = reply.clone();
+                        answer["id"] = request["id"].clone();
+                        write.write_all(format!("{answer}\n").as_bytes()).await.ok();
+                    }
+                });
+            }
+        });
+        (paths, socket)
+    }
+
+    // senpi#6819: a conditional drain asks the host over the socket and refuses with the host's reason; a host that
+    // does not answer as drained is `drain_unsupported`, never an assumed idle.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_conditional_drain_refuses_with_the_hosts_reason() {
+        let temp = tempfile::tempdir().unwrap();
+        for (reply, reason) in [
+            (
+                serde_json::json!({"type":"response","command":"drain_if_idle","success":true,"data":{"action":"refuse","reason":"host_busy"}}),
+                "host_busy",
+            ),
+            (
+                serde_json::json!({"type":"response","command":"drain_if_idle","success":true,"data":{"action":"refuse","reason":"host_attached"}}),
+                "host_attached",
+            ),
+            (
+                serde_json::json!({"type":"response","command":"drain_if_idle","success":true,"data":{"action":"refuse","reason":"unknown_owner"}}),
+                "unknown_owner",
+            ),
+            (
+                serde_json::json!({"type":"response","command":"get_protocol_info","success":true,"data":{}}),
+                "drain_unsupported",
+            ),
+        ] {
+            let (paths, socket) = conditional_rig(temp.path(), reply).await;
+            let result = drain_host(
+                &paths,
+                DrainHostOptions {
+                    socket,
+                    instance_id: Some("g".into()),
+                    wait_ms: None,
+                    if_idle: true,
+                    timeout_ms: Some(5_000),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, DrainHostResult::Refuse { reason });
+        }
+        let (paths, socket) = conditional_rig(
+            temp.path(),
+            serde_json::json!({"type":"response","command":"drain_if_idle","success":true,"data":{"action":"drained"}}),
+        )
+        .await;
+        let result = drain_host(
+            &paths,
+            DrainHostOptions {
+                socket,
+                instance_id: Some("g".into()),
+                wait_ms: None,
+                if_idle: true,
+                timeout_ms: Some(5_000),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            DrainHostResult::Drained {
+                pid: std::process::id(),
+                instance_id: Some("g".into()),
+                exited: None,
+            }
+        );
+        // A named generation with no proven owner refuses unknown_owner without asking.
+        let result = drain_host(
+            &paths,
+            DrainHostOptions {
+                socket: temp.path().join("absent.sock").to_str().unwrap().into(),
+                instance_id: Some("nope".into()),
+                wait_ms: None,
+                if_idle: true,
+                timeout_ms: Some(100),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            DrainHostResult::Refuse {
+                reason: "unknown_owner"
+            }
+        );
     }
 
     #[cfg(unix)]
@@ -531,6 +719,7 @@ mod tests {
                 socket: socket.into(),
                 instance_id: None,
                 wait_ms: None,
+                if_idle: false,
                 timeout_ms: Some(5_000),
             },
         )
