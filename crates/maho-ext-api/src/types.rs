@@ -1738,6 +1738,23 @@ pub fn with_kernel_tools_sync<T>(
 ) -> T {
     ACTIVE_KERNEL_TOOLS.sync_scope(capability, operation)
 }
+/// The invocation a tool body runs under, as its host session recorded it. The session defines the payload; a
+/// tool that moves work onto another task (an eval cell does) re-installs it there so tools that work calls are
+/// attributed to the invocation that is still active (senpi#8086).
+#[derive(Clone)]
+pub struct ParentInvocation(pub Arc<dyn std::any::Any + Send + Sync>);
+tokio::task_local! {
+    static ACTIVE_PARENT_INVOCATION: ParentInvocation;
+}
+pub fn current_parent_invocation() -> Option<ParentInvocation> {
+    ACTIVE_PARENT_INVOCATION.try_with(Clone::clone).ok()
+}
+pub async fn with_parent_invocation<F: std::future::Future>(
+    parent: ParentInvocation,
+    future: F,
+) -> F::Output {
+    ACTIVE_PARENT_INVOCATION.scope(parent, future).await
+}
 pub trait ExtensionContextActions: Send + Sync {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
         Ok(())
@@ -3214,6 +3231,10 @@ pub struct InputEvent {
 pub struct ExtensionHandlerOptions {
     pub preview_safe: bool,
     pub mutates_messages: Option<bool>,
+    /// Exact tool names a `tool_call` or `tool_result` handler serves (senpi `ToolHookOptions.tools`).
+    /// `None` observes every call; calls to other tools skip the handler without building its context or
+    /// lifecycle events. Targets are names, not patterns.
+    pub tools: Option<&'static [&'static str]>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEventResult {
@@ -6084,6 +6105,15 @@ impl ExtensionApi {
         options: ExtensionHandlerOptions,
     ) {
         self.runtime.assert_active_or_panic();
+        if let Some(tools) = options.tools {
+            assert!(
+                matches!(event, EventKind::ToolCall | EventKind::ToolResult)
+                    && !tools.is_empty()
+                    && tools.iter().all(|name| !name.trim().is_empty()),
+                "Extension \"{}\": tools must be a non-empty list of tool names on tool_call or tool_result.",
+                self.registered.identity.path
+            );
+        }
         let handlers = self.registered.handlers.entry(event).or_default();
         handlers.push(handler);
         self.registered

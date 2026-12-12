@@ -367,6 +367,9 @@ pub async fn run_eval_cell(
     };
     let steering_active = active.clone();
     let outer_kernel_tools = kernel_tools.clone();
+    // The invocation this cell belongs to: the spawned worker re-installs it so the tools the cell calls are
+    // attributed to it (senpi#8086).
+    let outer_parent = maho_ext_api::current_parent_invocation();
     let failed_execution = execution.clone();
     let failed_manager = manager.clone();
     let failed_cell = cell.clone();
@@ -619,6 +622,12 @@ pub async fn run_eval_cell(
         final_result
     };
     let worker = tokio::spawn(async move {
+        let run_bound = async move {
+            match outer_parent {
+                Some(parent) => maho_ext_api::with_parent_invocation(parent, run_bound).await,
+                None => run_bound.await,
+            }
+        };
         match outer_kernel_tools {
             Some(tools) => {
                 maho_ext_host::kernel_tools_context::with_kernel_tools(tools, run_bound).await
