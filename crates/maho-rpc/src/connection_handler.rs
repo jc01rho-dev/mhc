@@ -1814,11 +1814,15 @@ async fn handle_session_command_with_sink(
             ("account_pin",result)
         },
         RpcCommandBody::AccountRemove{provider,name}=>{
-            let result=session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await;
-            // senpi#7900: a removal refused before anything changed carries its code (`account_not_found`, `env_account`).
-            if let Some((error,code))=result.as_ref().err().and_then(|error|Some((error,maho_core::credential_accounts::account_remove_refusal_code(error)?))){return Some(coded_error(command,"account_remove",error.clone(),code));}
-            // senpi#7912: name the account that takes over for the session's next turn on this provider.
-            ("account_remove",match result{Err(error)=>Err(error),Ok(())=>account_remove_next(session,provider).await.map(|next|next.map(|next|serde_json::json!({"next":next})))})
+            match session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await {
+                Ok(())=>("account_remove",account_remove_next(session,provider).await.map(|next|next.map(|next|serde_json::json!({"next":next})))),
+                // Refused before anything was removed; the code lets a client tell why without reading the message
+                // (senpi#7900).
+                Err(error)=>match account_remove_refusal_code(&error) {
+                    Some(code)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"account_remove".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error,error_code:Some(code.into()),error_data:default_error_data(session,"account_remove")}}),
+                    None=>("account_remove",Err(error)),
+                },
+            }
         },
         RpcCommandBody::AccountReset{provider,name}=>{
             let (Some(provider),Some(name))=(provider.as_ref().and_then(serde_json::Value::as_str),name.as_ref().and_then(serde_json::Value::as_str)) else {
@@ -3557,6 +3561,18 @@ pub(crate) mod test_support {
     #[cfg(unix)]
     pub(crate) use crate::session_held::test_support::plant_foreign_holder;
 }
+/// The typed code of an `account_remove` refusal made before anything changed (senpi#7900): the account is not
+/// stored, or the environment owns it.
+fn account_remove_refusal_code(error: &str) -> Option<&'static str> {
+    if error.starts_with(maho_core::credential_accounts::CREDENTIAL_ACCOUNT_NOT_FOUND_PREFIX) {
+        Some("account_not_found")
+    } else if error.starts_with("Environment provider account cannot be removed: ") {
+        Some("env_account")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod new_session_tests {
     use super::*;
@@ -5083,6 +5099,13 @@ mod new_session_tests {
         assert_eq!(response["command"], "account_remove");
         assert_eq!(response["success"], false);
         assert_eq!(response["error"], "Provider account not found: missing");
+        // senpi#7900: the refusal carries its code, so a client branches on it rather than on the message.
+        assert_eq!(response["errorCode"], "account_not_found");
+        assert_eq!(
+            account_remove_refusal_code("Environment provider account cannot be removed: env"),
+            Some("env_account")
+        );
+        assert_eq!(account_remove_refusal_code("disk full"), None);
     }
     #[tokio::test]
     async fn account_reset_unblocks_named_account_and_validates_selectors() {

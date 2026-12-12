@@ -1464,6 +1464,21 @@ impl RpcClient {
         )
         .await
     }
+    /// Every provider the session can sign in to, with its auth status; never a credential (senpi#7900).
+    pub async fn get_auth_providers(&self) -> RpcClientResult<Value> {
+        self.request_value(serde_json::json!({"type": "get_auth_providers"}), true)
+            .await
+    }
+    /// Signs `provider` out of the session's auth storage (senpi#7900); an engine refusal is a typed
+    /// [`RpcCommandError`].
+    pub async fn logout(&self, provider: &str) -> RpcClientResult<()> {
+        self.request_value(
+            serde_json::json!({"type": "logout", "provider": provider}),
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
     pub async fn get_provider_accounts(&self, provider: &str) -> RpcClientResult<Value> {
         self.request_value(
             serde_json::json!({"type": "get_provider_accounts", "provider": provider}),
@@ -1576,12 +1591,14 @@ impl RpcClient {
         )
         .await
     }
+    /// Removes one account; an engine refusal (`account_not_found`, ...) is a typed [`RpcCommandError`] (senpi#7900).
     pub async fn remove_provider_account(&self, provider: &str, name: &str) -> RpcClientResult<()> {
-        self.fire_and_forget(
+        self.request_value(
             serde_json::json!({"type": "account_remove", "provider": provider, "name": name}),
             true,
         )
         .await
+        .map(|_| ())
     }
 
     /// Reset one account's local health on a host advertising `account_reset`; rejects with RpcCommandError on failure.
