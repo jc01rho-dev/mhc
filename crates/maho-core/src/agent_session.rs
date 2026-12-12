@@ -8238,7 +8238,9 @@ impl AgentSession {
             let resolved = self.get_compaction_settings(Some(&model))?;
             // senpi#3159: admission measures the context without trusted usage plus the request prefix,
             // so a large system prompt or tool schema set cannot slip past the provider window. An
-            // undeclared window is unknown and admits the turn, as senpi's pre-prompt check does.
+            // undeclared window is unknown and admits the turn, as senpi's pre-prompt check does. A
+            // transcript message that cannot be serialized fails the prompt here, as it fails the final
+            // provider admission.
             if model.context_window > 0
                 && self
                     .estimate_pre_prompt_context_tokens()?
@@ -8670,31 +8672,13 @@ impl AgentSession {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| error.to_string())?;
             let messages = crate::messages::filter_context_excluded_messages(messages);
-            let estimate = crate::compaction::estimate_context_tokens(&messages);
-            let compacted = self.with_session_manager(|manager| {
-                manager
-                    .latest_current_branch_entry_id("compaction", None)
-                    .is_some()
-            });
-            let mut tokens = if compacted {
-                messages
-                    .iter()
-                    .map(crate::compaction::estimate_tokens)
-                    .sum()
-            } else {
-                estimate.tokens
-            };
-            // senpi#3159: a figure no provider usage measured lacks the request prefix (system prompt
-            // and tool schemas), so the prefix is counted once on top of it; usage already includes it.
-            if compacted || estimate.last_usage_index.is_none() {
-                tokens = tokens.saturating_add(self.request_prefix().estimate_tokens());
-            }
-            // The token comparison below is byte-for-byte the old verdict (it saturates where
-            // `should_compact` subtracts in f64, which matters on a window smaller than the
-            // reserve). The second term is the media safety bound from the compaction policy,
-            // consulted only when there is media at all, so it can only turn false into true.
+            let (tokens, media_bytes) = self.final_admission_measure(&messages);
+            // The token comparison saturates where `should_compact` subtracts in f64, which matters on a
+            // window smaller than the reserve. The second term is the media safety bound from the
+            // compaction policy, consulted only when there is media at all, so it can only turn false into
+            // true.
             Ok(tokens > model.context_window.saturating_sub(reserve)
-                || estimate.media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
+                || media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
         };
         if !oversized()? {
             return Ok(());
@@ -10782,15 +10766,22 @@ impl AgentSession {
         }
     }
 
-    /// Whether the newest provider usage in `messages` still measures the next request (senpi#3159):
-    /// no compaction or context edit on the branch came after it. A usage the session file does not
-    /// hold is trusted only while the branch has neither, as senpi's branch walk decides. Trusted
-    /// usage already includes the request prefix, so it must not be counted a second time.
-    fn prefix_included_in_usage(&self, messages: &[Value]) -> bool {
-        let Some(usage_message) = crate::compaction::estimate_context_tokens(messages)
-            .last_usage_index
-            .and_then(|index| messages.get(index))
-        else {
+    /// The request prefix's token estimate (senpi#3159), taken only when a figure needs it.
+    fn request_prefix_tokens(&self) -> u64 {
+        self.request_prefix().estimate_tokens()
+    }
+
+    /// Whether the newest provider usage in `messages`, at `last_usage_index`, still measures the next
+    /// request (senpi#3159): no compaction or context edit on the branch came after it. A usage the
+    /// session file does not hold is trusted only while the branch has neither, as senpi's branch walk
+    /// decides. Trusted usage already includes the request prefix, so it must not be counted a second
+    /// time.
+    fn prefix_included_in_usage(
+        &self,
+        messages: &[Value],
+        last_usage_index: Option<usize>,
+    ) -> bool {
+        let Some(usage_message) = last_usage_index.and_then(|index| messages.get(index)) else {
             return false;
         };
         self.with_session_manager(|manager| {
@@ -10811,13 +10802,61 @@ impl AgentSession {
     /// is counted exactly once (senpi#3159).
     fn estimate_pre_prompt_context_tokens(&self) -> Result<u64, String> {
         let messages = self.context_message_values()?;
-        if self.prefix_included_in_usage(&messages) {
-            return Ok(crate::compaction::estimate_context_tokens(&messages).tokens);
+        let estimate = crate::compaction::estimate_context_tokens(&messages);
+        if self.prefix_included_in_usage(&messages, estimate.last_usage_index) {
+            return Ok(estimate.tokens);
         }
         Ok(crate::compaction::estimate_unmeasured_context_tokens(
             &messages,
-            &self.request_prefix(),
+            self.request_prefix_tokens(),
         ))
+    }
+
+    /// What the final provider admission measures over `messages` (the transcript, this turn's
+    /// additions and the late queued input). Once a compaction is on the branch it counts the messages,
+    /// trusting no provider usage past one (the fork's rule, kept from before senpi#3159); otherwise the
+    /// trailing estimate over the newest usage. A figure no usage measured gains the request prefix once
+    /// (senpi#3159). Returns `(tokens, media_bytes)`.
+    fn final_admission_measure(&self, messages: &[Value]) -> (u64, usize) {
+        let estimate = crate::compaction::estimate_context_tokens(messages);
+        let compacted = self.with_session_manager(|manager| {
+            manager
+                .latest_current_branch_entry_id("compaction", None)
+                .is_some()
+        });
+        let tokens = if compacted {
+            messages
+                .iter()
+                .map(crate::compaction::estimate_tokens)
+                .sum()
+        } else {
+            estimate.tokens
+        };
+        if compacted || estimate.last_usage_index.is_none() {
+            (
+                tokens.saturating_add(self.request_prefix_tokens()),
+                estimate.media_bytes,
+            )
+        } else {
+            (tokens, estimate.media_bytes)
+        }
+    }
+
+    /// What the recheck right before a retry continuation measures over the persisted context: the
+    /// trailing estimate over the newest usage, which stands here even when a compaction came after it
+    /// (the fork's rule, kept from before senpi#3159; senpi re-projects such a usage). A figure no usage
+    /// measured gains the request prefix once (senpi#3159).
+    fn pre_retry_context_tokens(&self) -> u64 {
+        let estimate = crate::compaction::estimate_context_tokens(
+            &crate::messages::filter_context_excluded_messages(
+                self.with_session_manager(|manager| manager.current_context().messages),
+            ),
+        );
+        if estimate.last_usage_index.is_none() {
+            estimate.tokens.saturating_add(self.request_prefix_tokens())
+        } else {
+            estimate.tokens
+        }
     }
 
     fn threshold_compaction_settings(
@@ -11976,20 +12015,7 @@ impl AgentSession {
                 },
                 ..crate::compaction::settings::default_compaction_settings()
             };
-            let estimate = crate::compaction::estimate_context_tokens(
-                &crate::messages::filter_context_excluded_messages(
-                    self.with_session_manager(|manager| manager.current_context().messages),
-                ),
-            );
-            // senpi#3159: without provider usage the request prefix is counted once on top of the
-            // messages; usage already includes it.
-            let context_tokens = if estimate.last_usage_index.is_none() {
-                estimate
-                    .tokens
-                    .saturating_add(self.request_prefix().estimate_tokens())
-            } else {
-                estimate.tokens
-            };
+            let context_tokens = self.pre_retry_context_tokens();
             if compaction_settings.enabled
                 && crate::compaction::should_compact(
                     context_tokens as f64,
@@ -12863,6 +12889,17 @@ impl AgentSession {
             })?;
         }
         self.state().pending_model_switch = None;
+        // A model the retry engine did not pick (the person's, an extension's or a restored one) now
+        // answers, so a pending switch note would name the wrong model.
+        if !models_are_equal(Some(&previous), Some(&model))
+            && !matches!(
+                source,
+                maho_ext_api::ModelSelectSource::Fallback
+                    | maho_ext_api::ModelSelectSource::FallbackRevert
+            )
+        {
+            self.drop_model_switch_markers();
+        }
         self.state().current_service_tier = resolve_service_tier(
             &model,
             self.scoped_models()
@@ -18463,6 +18500,9 @@ impl AgentSession {
     }
 
     fn run_before_session_replace(&self) {
+        // senpi builds a new AgentSession for the next session, so the replaced one's pending switch
+        // notes never reach it; the fork keeps this one, so it drops them here.
+        self.drop_model_switch_markers();
         let listeners: Vec<_> = lock(&self.before_session_replace)
             .iter()
             .map(|(_, listener)| listener.clone())
@@ -19341,7 +19381,7 @@ impl AgentSession {
         // senpi#3159: a figure no provider usage measured lacks the request prefix, which the
         // continuation's request still carries; usage already includes it.
         if stale_usage || estimate.last_usage_index.is_none() {
-            tokens = tokens.saturating_add(self.request_prefix().estimate_tokens());
+            tokens = tokens.saturating_add(self.request_prefix_tokens());
         }
         // Media the token estimate cannot see: an image is charged ~1,200 tokens whatever its payload,
         // so a screenshot-heavy context stays under the window while holding hundreds of megabytes of
@@ -22558,6 +22598,13 @@ impl AgentSession {
                 ));
             }
         });
+    }
+
+    /// Drops the switch notes still waiting for a request: the session they describe was replaced, or a
+    /// model the retry engine did not pick now answers, so a note would tell the next model the wrong
+    /// thing.
+    fn drop_model_switch_markers(&self) {
+        self.state().model_switch_markers = Default::default();
     }
 
     fn append_extension_custom_message(

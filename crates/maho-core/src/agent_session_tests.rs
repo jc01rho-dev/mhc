@@ -20002,6 +20002,69 @@ mod model_switch_marker {
             vec![json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"})]
         );
     }
+
+    /// senpi builds a new AgentSession for a new session, so a switch noted in the old one never reaches it;
+    /// the fork keeps one AgentSession and drops the note at the replacement.
+    #[tokio::test]
+    async fn a_pending_note_does_not_carry_into_a_new_session() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("fresh")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+
+        assert!(session.new_session(None).await.expect("new session"));
+        prompt(&session, "first turn of the new session").await;
+
+        assert!(!carried(&lock(&calls), "moved this session to"));
+        assert!(transcript_markers(&session).is_empty());
+    }
+
+    /// A model the person picks replaces the retry engine's pick, so the note it left would name the wrong
+    /// model.
+    #[tokio::test]
+    async fn an_explicit_model_change_drops_a_pending_note() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("picked")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+
+        let picked = session
+            .model_runtime()
+            .get_model("faux", "faux-2")
+            .expect("faux-2");
+        session.set_model(picked).await.expect("set model");
+        prompt(&session, "second turn").await;
+
+        let calls = lock(&calls);
+        assert_eq!(
+            request_models(&calls).last().map(String::as_str),
+            Some("faux-2")
+        );
+        assert!(!carried(&calls, "moved this session to"));
+        assert!(transcript_markers(&session).is_empty());
+    }
 }
 
 // senpi#3159: without trusted provider usage, admission projected only the transcript. The request
@@ -20128,10 +20191,10 @@ mod request_prefix_admission {
         let (session, _calls) = prefix_session();
         let prefix = session.request_prefix();
         assert!(!prefix.tools.is_empty());
+        let tokens = prefix.estimate_tokens();
         assert!(
-            prefix.estimate_tokens() > 10_000,
-            "the schema alone (~12k tokens) must overflow a 10k window, got {}",
-            prefix.estimate_tokens()
+            tokens > 10_000,
+            "the schema alone (~12k tokens) must overflow a 10k window, got {tokens}"
         );
     }
 
@@ -20171,14 +20234,10 @@ mod request_prefix_admission {
     async fn trusted_usage_already_measures_the_prefix_and_is_not_counted_twice() {
         let (session, _calls) = prefix_session();
         seed_answer(&session, 2_000);
-        let messages = session
-            .messages()
-            .into_iter()
-            .filter_map(|message| session_message_to_value(&message).ok())
-            .collect::<Vec<_>>();
-        let messages = crate::messages::filter_context_excluded_messages(messages);
+        let messages = session.context_message_values().expect("context");
+        let last_usage = crate::compaction::estimate_context_tokens(&messages).last_usage_index;
         assert!(
-            session.prefix_included_in_usage(&messages),
+            session.prefix_included_in_usage(&messages, last_usage),
             "the newest assistant usage postdates every compaction and context edit"
         );
         let tokens = session
@@ -20205,15 +20264,10 @@ mod request_prefix_admission {
             }))
         });
         session.rebuild_session_context().expect("context");
+        let messages = session.context_message_values().expect("context");
+        let last_usage = crate::compaction::estimate_context_tokens(&messages).last_usage_index;
         assert!(
-            !session.prefix_included_in_usage(&{
-                let messages = session
-                    .messages()
-                    .into_iter()
-                    .filter_map(|message| session_message_to_value(&message).ok())
-                    .collect::<Vec<_>>();
-                crate::messages::filter_context_excluded_messages(messages)
-            }),
+            !session.prefix_included_in_usage(&messages, last_usage),
             "a context edit after the usage invalidates it"
         );
         let tokens = session
@@ -20255,6 +20309,52 @@ mod request_prefix_admission {
         assert!(
             *lock(&compactions) > 0,
             "the request prefix must count toward the continuation's admission"
+        );
+    }
+
+    // senpi `_enforceFinalProviderAdmission` and the recheck before a retry continuation: a figure no usage
+    // measured counts the request prefix, and usage that already measured it never gains it a second time.
+    #[test]
+    fn the_final_admission_counts_the_prefix_without_usage() {
+        let (session, _calls) = prefix_session();
+        let messages = session.context_message_values().expect("context");
+        let (tokens, _) = session.final_admission_measure(&messages);
+        assert!(
+            tokens > 10_000,
+            "no usage measured the context, so the prefix counts: {tokens}"
+        );
+    }
+
+    #[test]
+    fn the_final_admission_does_not_add_the_prefix_to_trusted_usage() {
+        let (session, _calls) = prefix_session();
+        seed_answer(&session, 2_000);
+        let messages = session.context_message_values().expect("context");
+        let (tokens, _) = session.final_admission_measure(&messages);
+        assert!(
+            tokens < 10_000,
+            "the usage already includes the prefix: {tokens}"
+        );
+    }
+
+    #[test]
+    fn the_pre_retry_recheck_counts_the_prefix_without_usage() {
+        let (session, _calls) = prefix_session();
+        let tokens = session.pre_retry_context_tokens();
+        assert!(
+            tokens > 10_000,
+            "no usage measured the context, so the prefix counts: {tokens}"
+        );
+    }
+
+    #[test]
+    fn the_pre_retry_recheck_does_not_add_the_prefix_to_trusted_usage() {
+        let (session, _calls) = prefix_session();
+        seed_answer(&session, 2_000);
+        let tokens = session.pre_retry_context_tokens();
+        assert!(
+            tokens < 10_000,
+            "the usage already includes the prefix: {tokens}"
         );
     }
 }
