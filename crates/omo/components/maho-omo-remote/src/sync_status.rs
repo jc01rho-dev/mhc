@@ -417,9 +417,9 @@ async fn read_account(ctx: &RemoteContext, sign_in: &crate::sync_sign_in::SyncSi
         .account
 }
 
-const USAGE: &str = "usage: mhc sync <status> [--json]\n\n  status   this device's memory sync: the account, this device's join and switch, the\n           account's devices, pending join requests and whether an engine runs here";
+const USAGE: &str = "usage: mhc sync <status|ownership> [args]\n\n  status      this device's memory sync: the account, this device's join and switch, the\n              account's devices, pending join requests and whether an engine runs here\n  ownership   the memories waiting for an account choice (see `mhc sync ownership --help`)";
 
-/// Runs `mhc sync <args>`; the process exit code. Only `status` exists.
+/// Runs `mhc sync <args>`; the process exit code.
 pub async fn run_sync(ctx: &RemoteContext, args: &[String]) -> i32 {
     let Some(first) = args.first().map(String::as_str) else {
         ctx.err(USAGE);
@@ -428,6 +428,9 @@ pub async fn run_sync(ctx: &RemoteContext, args: &[String]) -> i32 {
     if first == "help" || is_help_flag(first) {
         ctx.out(USAGE);
         return RemoteExit::Ok.code();
+    }
+    if first == "ownership" {
+        return crate::sync_ownership::run_ownership(ctx, &args[1..]);
     }
     if first != "status" {
         ctx.err(&format!("mhc sync: unknown command {first}"));

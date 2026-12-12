@@ -15,6 +15,7 @@ pub mod landing;
 pub mod legacy_cycle;
 pub mod local_signal;
 pub mod open;
+pub mod ownership;
 pub mod ports;
 pub mod push;
 pub mod receive;
