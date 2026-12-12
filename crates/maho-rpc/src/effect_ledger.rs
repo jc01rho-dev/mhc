@@ -88,6 +88,8 @@ pub struct EffectPatch {
     pub dropped: Option<EffectDeliveries>,
     /// A refused unload's unwritten deliveries (senpi#7004).
     pub pending: Option<EffectDeliveries>,
+    /// The child sessions an unload with `children: "detach"` left running (senpi#7480).
+    pub detached: Option<Vec<String>>,
 }
 
 pub struct EffectLedger {
@@ -361,6 +363,7 @@ impl EffectLedger {
             answer: None,
             dropped: None,
             pending: None,
+            detached: None,
             by,
             accepted_at: at.clone(),
             updated_at: at,
@@ -414,6 +417,7 @@ impl EffectLedger {
             answer: patch.answer.or(current.answer.clone()),
             dropped: patch.dropped.or(current.dropped.clone()),
             pending: patch.pending.or(current.pending.clone()),
+            detached: patch.detached.or(current.detached.clone()),
             updated_at: now(),
             ..current
         });

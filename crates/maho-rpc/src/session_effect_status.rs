@@ -170,6 +170,7 @@ mod tests {
             answer: None,
             dropped: None,
             pending: None,
+            detached: None,
             by: None,
             accepted_at: None,
             updated_at: None,
