@@ -377,12 +377,12 @@ impl PendingInputStore {
             recovery_transaction,
         })
         .await;
-        // Settle this transaction's armed finishes with its outcome: only an uncertain append leaves them
-        // armed for the recovery the next command runs under this same gate. A settled append (success, an
-        // ordinary journal error, or a replayed submit whose native enqueue never happened) drops its own
-        // finishes here instead of leaking them into a later recovery.
-        let keep_armed = matches!(outcome, Err(PendingInputError::AppendUncertain { .. }))
-            && self.state().unavailable.is_some();
+        // Settle this transaction's armed finishes with its outcome: only an uncertain append keeps them
+        // armed, and an uncertain append is exactly the one that set `unavailable` under this gate, so no
+        // second unstable channel is needed. A settled append (success, an ordinary journal error, or a
+        // replayed submit whose native enqueue never happened) drops its own finishes here instead of
+        // leaking them into a later recovery.
+        let keep_armed = self.state().unavailable.is_some();
         if !keep_armed {
             self.state()
                 .recovery_finishes
