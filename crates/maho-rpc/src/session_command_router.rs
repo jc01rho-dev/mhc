@@ -32,6 +32,20 @@ impl HandoffDrain {
     pub fn is_draining(&self) -> bool {
         self.draining
     }
+    /// Whether a sweep has already found the host empty and asked it to leave. Only a sweep sets it, never
+    /// `begin` or `close`, so a test can tell a drain that ran from admission that was merely closed.
+    #[cfg(test)]
+    pub(crate) fn exit_requested(&self) -> bool {
+        self.exit_requested
+    }
+    /// Closes admission and answers whether it was already closed, in one step under the drain lock.
+    pub fn close(&mut self) -> bool {
+        std::mem::replace(&mut self.draining, true)
+    }
+    /// Reopens admission that a [`Self::close`] shut for a drain that was refused after all.
+    pub fn reopen(&mut self) {
+        self.draining = false;
+    }
     /// Park what has settled, and exit once the host holds nothing. A busy accepted open
     /// (`active_open`) blocks the pass, exactly as senpi's `activeRequests.has(undefined)` guard
     /// does; a non-empty registry or an in-flight park keeps sweeping.

@@ -14,6 +14,8 @@ pub struct ParsedHostArgs {
     pub socket: Option<String>,
     pub include_workers: bool,
     pub drain: bool,
+    /// `stop --drain --instance <id> --if-idle`: the host refuses a busy or attached generation (senpi#6819).
+    pub if_idle: bool,
     pub force: bool,
     /// `stop --immediate`: an owner's stop, no stall wait for the host child (senpi#7811).
     pub immediate: bool,
@@ -75,6 +77,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
         socket: None,
         include_workers: false,
         drain: false,
+        if_idle: false,
         force: false,
         immediate: false,
         expected_generation: None,
@@ -125,6 +128,7 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
             "--all" if is_status => result.all = true,
             "--include-workers" => result.include_workers = true,
             "--drain" => result.drain = true,
+            "--if-idle" if is_stop => result.if_idle = true,
             "--force" => result.force = true,
             "--immediate" if is_stop => result.immediate = true,
             "--kind"
@@ -176,7 +180,10 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
                 result.expected_generation = parsed;
                 index += 1;
             }
-            "--instance" if is_stop && value.is_some() => {
+            "--instance"
+                if is_stop
+                    && value.is_some_and(|value| !value.is_empty() && !value.starts_with("--")) =>
+            {
                 result.instance_id = value.cloned();
                 index += 1;
             }
@@ -201,6 +208,9 @@ pub fn parse_host_args(args: &[String]) -> Result<ParsedHostArgs, String> {
         return Err(format!(
             "Error: \"{app} host stop\" takes --instance and --wait-ms only with --drain."
         ));
+    }
+    if result.if_idle && (!result.drain || result.instance_id.is_none()) {
+        return Err("Error: --if-idle requires --drain and --instance <id>.".to_owned());
     }
     if result.expected_generation.is_some() && result.drain {
         return Err("Error: --expected-generation is for a hard stop, not --drain.".to_owned());
@@ -245,7 +255,7 @@ const USAGE: &str = "usage: {app} host <ensure|status|stop|handoff|shard-path|gc
 
   ensure   [--launch-spec <file>] [--policy upgrade|fallback|never] [--socket <path>]
   status   [--include-workers] [--all] [--socket <path>]   (--all: every endpoint, ignores --socket)
-  stop     [--drain [--instance <id>] [--wait-ms <n>]] [--force] [--immediate] [--expected-generation <json>] [--socket <path>]
+  stop     [--drain [--instance <id>] [--wait-ms <n>] [--if-idle]] [--force] [--immediate] [--expected-generation <json>] [--socket <path>]   (--if-idle requires --drain and --instance; busy or attached generations refuse)
   handoff  [--launch-spec <file>] [--socket <path>]
   shard-path  --kind <p|i> --owner <id> [--root <dir>] [--json]   (no host contact)
   gc       [--agent-dir <dir>]
