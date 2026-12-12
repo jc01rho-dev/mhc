@@ -9936,6 +9936,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (core, _gate, _calls, _disposed) = gated_core(directory.path());
         let cwd = directory.path().to_string_lossy().into_owned();
+        let mut client = peer(&core, "c");
         core.park_speculative_session(Some(&cwd), None, None)
             .await
             .expect("a parked session");
@@ -9952,6 +9953,47 @@ mod tests {
                 .unwrap();
             assert_eq!(missed["claimed"], false, "{claim}: {missed}");
         }
+        // The open that follows the miss builds a memory-only session with no file; a `sessionPath` beside
+        // `"none"` is an invalid launch profile.
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":cwd,"persistence":"none"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        assert!(core.session_memory_only(&handle).await);
+        assert!(
+            core.registry
+                .lock()
+                .await
+                .get(&handle)
+                .and_then(|entry| entry
+                    .runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.session().session_file()))
+                .is_none(),
+            "the fallback open has no file"
+        );
+        let with_path: crate::rpc_types::RpcCommand = serde_json::from_value(
+            serde_json::json!({"type":"open_session","persistence":"none","sessionPath":session_path}),
+        )
+        .unwrap();
+        let refusal = core
+            .open_session_inner(None, &with_path.body, None)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal
+                .message
+                .starts_with(crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE)
+                && refusal.message.contains("sessionPath"),
+            "{}",
+            refusal.message
+        );
         let file =
             serde_json::json!({"id":"c","type":"claim_session","cwd":cwd,"persistence":"file"});
         let command: crate::rpc_types::RpcCommand = serde_json::from_value(file.clone()).unwrap();
