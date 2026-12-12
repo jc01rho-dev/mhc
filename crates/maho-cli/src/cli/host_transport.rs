@@ -188,9 +188,9 @@ impl HostTransport for CliHostTransport {
 }
 
 /// senpi-task `runners/rpc-host/generation-view.ts` (omo#11765): the endpoint's daemon state
-/// (`<daemonDir>/generations/<instanceId>/`, `<daemonDir>/handover-parked/<sha256(path)[:16]>.json`),
-/// read-only. Anything but a definite "absent" reads as present, so an unreadable directory never
-/// proves a session ended.
+/// (`<daemonDir>/generations/<instanceId>/`, `<daemonDir>/handover-parked/<sha256(path)[:16]>.json`, or
+/// `.claimed` while a successor reopens it), read-only. Anything but a definite "absent" reads as
+/// present, so an unreadable directory never proves a session ended.
 struct DaemonGenerationView {
     agent_dir: std::path::PathBuf,
 }
@@ -215,7 +215,11 @@ impl senpi_task::lifecycle::HostGenerationView for DaemonGenerationView {
         let parked = paths.dir.join("handover-parked");
         session_path_spellings(&host_session.session_path)
             .iter()
-            .any(|path| present(&parked.join(format!("{}.json", parked_entry_name(path)))))
+            .any(|path| {
+                let name = parked_entry_name(path);
+                present(&parked.join(format!("{name}.json")))
+                    || present(&parked.join(format!("{name}.claimed")))
+            })
     }
 }
 

@@ -732,6 +732,29 @@ impl HostCore {
             .map(|_| ())
             .map_err(|refusal| refused(refusal.message, refusal.code))
     }
+    /// A client's `open_session` of a parked path with the park record's launch choices wherever the request names
+    /// none (senpi#7380 `withParkedChoices`); the open then clears the record as before.
+    async fn with_parked_choices(
+        &self,
+        body: &crate::rpc_types::RpcCommandBody,
+    ) -> crate::rpc_types::RpcCommandBody {
+        let names_path = matches!(
+            body,
+            crate::rpc_types::RpcCommandBody::OpenSession {
+                session_path: Some(_),
+                ..
+            }
+        );
+        let Some(dir) = self.handover_parked_dir.get().filter(|_| names_path) else {
+            return body.clone();
+        };
+        let parks = crate::host_handover_parked::read_handover_parked_sessions(dir).await;
+        let Ok(mut wire) = serde_json::to_value(body) else {
+            return body.clone();
+        };
+        crate::host_handover_parked_open::with_parked_choices(&mut wire, &parks);
+        serde_json::from_value(wire).unwrap_or_else(|_| body.clone())
+    }
     /// The park record of a retained session, `None` for anything a successor must not reopen.
     fn park_record(
         &self,
@@ -740,6 +763,7 @@ impl HostCore {
         durable_session_id: Option<&str>,
         profile: &crate::session_registry::RpcSessionLaunchProfile,
         overlay: Option<&crate::session_context_patch::SessionContextOverlay>,
+        live: Option<&crate::host_handover_parked_open::LiveLaunchChoices>,
     ) -> Option<crate::host_handover_parked::HandoverParkedEntry> {
         self.handover_parked_dir.get()?;
         let session_path = session_path.filter(|_| retain)?;
@@ -754,6 +778,9 @@ impl HostCore {
             &crate::host_handover_parked_open::ParkedLaunchExtras::default(),
             &[],
         );
+        // senpi#7380: the record carries the model, thinking level and preset the session runs under, not only the
+        // choices its open named.
+        entry = crate::host_handover_parked_open::complete_parked_entry(entry, live);
         entry.parked_by = Some(crate::protocol_identity::host_instance_id().to_owned());
         Some(entry)
     }
@@ -1546,12 +1573,14 @@ impl HostCore {
         if let Some(workers) = &self.workers {
             let record = workers
                 .with_entry(session_id, |entry| {
+                    let live = worker_live_choices(entry);
                     self.park_record(
                         entry.close.retain_on_disconnect,
                         entry.session_path.as_deref(),
                         entry.durable_session_id.as_deref(),
                         &entry.profile,
                         entry.context_overlay.as_ref(),
+                        live.as_ref(),
                     )
                 })
                 .flatten()
@@ -1587,6 +1616,10 @@ impl HostCore {
             } else {
                 None
             };
+            let live = entry
+                .runtime
+                .as_deref()
+                .map(crate::host_handover_parked_open::LiveLaunchChoices::from_runtime);
             let record = self
                 .park_record(
                     entry.close.retain_on_disconnect,
@@ -1594,6 +1627,7 @@ impl HostCore {
                     entry.durable_session_id.as_deref(),
                     &entry.profile,
                     entry.context_overlay.as_ref(),
+                    live.as_ref(),
                 )
                 .filter(|_| parking);
             entry.close.attachments = 0;
@@ -2563,10 +2597,8 @@ impl HostCore {
                 }
                 // Settles once the open answered (dropped at the end of this arm).
                 let _barrier = self.open_barrier(connection, command.id.as_deref());
-                match self
-                    .open_session_inner(connection, &command.body, None)
-                    .await
-                {
+                let body = self.with_parked_choices(&command.body).await;
+                match self.open_session_inner(connection, &body, None).await {
                     Ok(data) => {
                         self.success(
                             connection,
@@ -3510,7 +3542,7 @@ impl HostCore {
             }
             _ => None,
         };
-        let opened = self
+        let mut opened = self
             .open_admitted(connection, profile, retain, overlay, attach_only)
             .await;
         // senpi `open`: the marker is consumed only at the successful reply; a failed open rolls it back.
@@ -3531,6 +3563,18 @@ impl HostCore {
             && let Some(path) = forked.as_deref()
         {
             self.discard_unopened_fork(path).await;
+        }
+        // senpi#7974 `replyOpen`, applied to the final opened value (after any fork fallback): the reply names
+        // the session's durable id beside its routing id, falling back to the id the reply's own state carries.
+        if let Ok(data) = opened.as_mut() {
+            let handle = data["sessionId"].as_str().map(str::to_owned);
+            let id = self
+                .opened_durable_session_id(handle.as_deref())
+                .await
+                .or_else(|| data["state"]["sessionId"].as_str().map(str::to_owned));
+            if let Some(id) = id {
+                data["durableSessionId"] = id.into();
+            }
         }
         // senpi#7446: the opener is a caller of the session it opened - declare its answer before the reply.
         if opened.is_ok()
@@ -3563,6 +3607,21 @@ impl HostCore {
             crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
         }
         opened
+    }
+    /// The durable id (the session file's header id) of an opened handle, from either runtime's registry.
+    async fn opened_durable_session_id(&self, handle: Option<&str>) -> Option<String> {
+        let handle = handle?;
+        match &self.workers {
+            Some(workers) => workers
+                .with_entry(handle, |entry| entry.durable_session_id.clone())
+                .flatten(),
+            None => self
+                .registry
+                .lock()
+                .await
+                .get(handle)
+                .and_then(|entry| entry.durable_session_id.clone()),
+        }
     }
     /// Whether the session's own persona chose no tools (senpi#7580 `sessionToolsDisabled`).
     async fn session_tools_disabled(&self, session_id: &str) -> bool {
@@ -5142,17 +5201,26 @@ impl HostCore {
     /// reopens by - and anything else ends as `session_closed { reason: "idle_evicted" }`.
     async fn evict_idle_session(&self, session_id: &str) {
         if let Some(workers) = &self.workers {
-            let record = workers
+            let (record, incomplete) = workers
                 .with_entry(session_id, |entry| {
-                    self.park_record(
+                    let live = worker_live_choices(entry);
+                    let record = self.park_record(
                         entry.close.retain_on_disconnect,
                         entry.session_path.as_deref(),
                         entry.durable_session_id.as_deref(),
                         &entry.profile,
                         entry.context_overlay.as_ref(),
-                    )
+                        live.as_ref(),
+                    );
+                    let incomplete = incomplete_park_record(record.as_ref());
+                    (record, incomplete)
                 })
-                .flatten();
+                .unwrap_or((None, false));
+            // senpi#7380: a park whose record could not be completed would reopen under this host's defaults; the
+            // session stays resident and the next sweep tries again.
+            if incomplete {
+                return;
+            }
             let Some(parked) = workers.force_close(session_id) else {
                 return;
             };
@@ -5177,13 +5245,22 @@ impl HostCore {
             } else {
                 None
             };
+            let live = entry
+                .runtime
+                .as_deref()
+                .map(crate::host_handover_parked_open::LiveLaunchChoices::from_runtime);
             let record = self.park_record(
                 entry.close.retain_on_disconnect,
                 entry.session_path.as_deref(),
                 entry.durable_session_id.as_deref(),
                 &entry.profile,
                 entry.context_overlay.as_ref(),
+                live.as_ref(),
             );
+            // senpi#7380: an idle park whose record could not be completed stays resident; the next sweep retries.
+            if incomplete_park_record(record.as_ref()) {
+                return;
+            }
             entry.close.attachments = 0;
             entry.close.state = crate::session_registry::RpcSessionState::Closing;
             (parked, record)
@@ -6398,12 +6475,19 @@ impl crate::session_unload::SessionUnloadPort for HostUnloadPort<'_> {
     fn other_attachments(&self, session_id: &str) -> u64 {
         crate::session_release::SessionReleasePort::other_attachments(&self.release, session_id)
     }
-    async fn open_child_sessions(&self, durable_session_id: &str) -> usize {
+    async fn open_child_session_count(&self, durable_session_id: &str) -> usize {
         let rows = match &self.release.core.workers {
             Some(workers) => workers.list_sessions(true),
             None => self.release.core.registry.lock().await.list_sessions(true),
         };
         open_child_session_count(&rows, durable_session_id)
+    }
+    async fn open_child_sessions(&self, durable_session_id: &str) -> Vec<String> {
+        let rows = match &self.release.core.workers {
+            Some(workers) => workers.list_sessions(true),
+            None => self.release.core.registry.lock().await.list_sessions(true),
+        };
+        open_child_session_ids(&rows, durable_session_id)
     }
     async fn tear_down(&self, session_id: &str, session_path: &str) -> bool {
         self.release
@@ -6419,7 +6503,27 @@ fn replaces_session(command: &serde_json::Value) -> bool {
         Some("new_session" | "switch_session" | "fork" | "clone" | "import_jsonl")
     )
 }
-/// Listed sessions other than `durable_session_id` itself whose context names it as parent or root.
+/// A worker session's live launch choices, from its last snapshot (senpi#7380 `liveChoices`).
+fn worker_live_choices(
+    entry: &crate::worker_session_registry::WorkerSessionEntry,
+) -> Option<crate::host_handover_parked_open::LiveLaunchChoices> {
+    entry.worker.snapshot().map(|snapshot| {
+        crate::host_handover_parked_open::LiveLaunchChoices::from_state(
+            &snapshot.state,
+            entry.profile.runtime.permission_preset.clone(),
+        )
+    })
+}
+/// Whether a park would write a record lacking a launch choice the live session could not supply (senpi#7380).
+fn incomplete_park_record(
+    record: Option<&crate::host_handover_parked::HandoverParkedEntry>,
+) -> bool {
+    record.is_some_and(|record| {
+        !crate::host_handover_parked_open::missing_launch_choices(record).is_empty()
+    })
+}
+/// How many listed sessions other than `durable_session_id` itself name it as parent or root, rows with no
+/// session id included (the `children_live` refusal's count, senpi#7480 review LOW 7).
 fn open_child_session_count(rows: &[serde_json::Value], durable_session_id: &str) -> usize {
     rows.iter()
         .filter(|row| {
@@ -6428,6 +6532,18 @@ fn open_child_session_count(rows: &[serde_json::Value], durable_session_id: &str
                     || row["context"]["root_session_id"] == durable_session_id)
         })
         .count()
+}
+/// The routing ids of the listed sessions other than `durable_session_id` itself whose context names it as parent
+/// or root (senpi#7480 `openChildSessions`).
+fn open_child_session_ids(rows: &[serde_json::Value], durable_session_id: &str) -> Vec<String> {
+    rows.iter()
+        .filter(|row| {
+            row["durableSessionId"] != durable_session_id
+                && (row["context"]["parent_session_id"] == durable_session_id
+                    || row["context"]["root_session_id"] == durable_session_id)
+        })
+        .filter_map(|row| row["sessionId"].as_str().map(str::to_owned))
+        .collect()
 }
 tokio::task_local! {pub(crate) static CURRENT_CONNECTION:Option<String>;}
 /// The presenter control endpoint's view of this host's writer (senpi `SessionEventWriter` presenter getters).
@@ -7719,6 +7835,26 @@ mod handoff_tests {
             .join()
             .unwrap();
     }
+    // senpi#7974 (omo#13600): open_session's reply names the session's durable id, the one its state and file carry.
+    #[tokio::test]
+    async fn open_session_reply_names_the_durable_session_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":cwd}).to_string(),
+        )
+        .await
+        .unwrap();
+        let reply = reply_to(&mut client, "o").await;
+        assert_eq!(reply["success"], true);
+        let data = &reply["data"];
+        assert!(data["durableSessionId"].is_string());
+        assert_eq!(data["durableSessionId"], data["state"]["sessionId"]);
+        assert_ne!(data["durableSessionId"], data["sessionId"]);
+    }
     // Review LOW 6: a claim naming a persona never takes a speculative park; a claim without one does.
     #[tokio::test]
     async fn a_claim_naming_a_persona_misses_a_parked_session() {
@@ -7991,14 +8127,21 @@ mod handoff_tests {
         );
     }
     #[test]
-    fn open_child_sessions_count_rows_naming_the_session_as_parent_or_root() {
+    fn open_child_sessions_name_rows_naming_the_session_as_parent_or_root() {
         let rows = [
-            serde_json::json!({"durableSessionId":"p","context":{}}),
+            serde_json::json!({"sessionId":"rpc-1","durableSessionId":"p","context":{}}),
+            serde_json::json!({"sessionId":"rpc-2","durableSessionId":"c1","context":{"parent_session_id":"p"}}),
+            serde_json::json!({"sessionId":"rpc-3","durableSessionId":"c2","context":{"root_session_id":"p"}}),
+            serde_json::json!({"sessionId":"rpc-4","durableSessionId":"x","context":{"parent_session_id":"q"}}),
+        ];
+        assert_eq!(open_child_session_ids(&rows, "p"), vec!["rpc-2", "rpc-3"]);
+        // LOW 7: a matching row with no session id still counts for the refusal.
+        let rows = [
             serde_json::json!({"durableSessionId":"c1","context":{"parent_session_id":"p"}}),
-            serde_json::json!({"durableSessionId":"c2","context":{"root_session_id":"p"}}),
-            serde_json::json!({"durableSessionId":"x","context":{"parent_session_id":"q"}}),
+            serde_json::json!({"sessionId":"rpc-2","durableSessionId":"c2","context":{"root_session_id":"p"}}),
         ];
         assert_eq!(open_child_session_count(&rows, "p"), 2);
+        assert_eq!(open_child_session_ids(&rows, "p"), vec!["rpc-2"]);
     }
     // senpi-rpc-session-13 (`connectionLeft`): a connection that stops attaching ends the relocation request that
     // was asked of it, through the session binding.
@@ -8448,6 +8591,73 @@ done"#
         assert_eq!(
             workers.with_entry(&session_id, |entry| entry.close.attachments),
             Some(1)
+        );
+    }
+    /// senpi#7974: a worker-runtime open's reply names the durable id its registry entry carries.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_open_reply_names_the_durable_id_its_registry_entry_carries() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        let core = stand_in_worker_core(&path, ":;");
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let recorded = core
+            .workers
+            .as_ref()
+            .unwrap()
+            .with_entry(&handle, |entry| entry.durable_session_id.clone())
+            .flatten();
+        assert_eq!(recorded.as_deref(), Some("d"));
+        assert_eq!(
+            opened["data"]["durableSessionId"].as_str(),
+            recorded.as_deref()
+        );
+    }
+    /// senpi#7380: an idle sweep leaves a retained worker session resident while its park record lacks a launch
+    /// choice and its worker has no snapshot to supply one; it closes nothing and writes no record.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_idle_sweep_keeps_a_retained_worker_session_with_an_incomplete_park_resident() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        let core = stand_in_worker_core(&path, ":;");
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let daemon_dir = temp.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        core.set_handover_parked_dir(daemon_dir.clone());
+        let workers = core.workers.clone().unwrap();
+        let (snapshotless, _outbox) =
+            crate::session_worker_client::SessionWorkerClient::detached_for_test();
+        workers
+            .with_entry(&handle, |entry| {
+                entry.close.retain_on_disconnect = true;
+                entry.worker = std::sync::Arc::new(snapshotless);
+            })
+            .expect("the opened entry");
+        core.evict_idle_session(&handle).await;
+        // The record's other inputs are all present, so only its missing model and thinking level keep it.
+        assert_eq!(
+            workers.with_entry(&handle, |entry| (
+                entry.close.state,
+                entry.session_path.is_some()
+            )),
+            Some((crate::session_registry::RpcSessionState::Open, true))
+        );
+        assert!(
+            crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                .await
+                .is_empty()
         );
     }
     /// The in-process post-open recheck reads the runtime's own durable id: a lease on it that the pre-check
@@ -9794,6 +10004,119 @@ mod tests {
             writer,
         ));
         (core, client_read, directory)
+    }
+
+    // Review MEDIUM 3 (senpi#7380): an idle park whose record cannot be completed keeps the session resident (not
+    // force-closed, not Closing); once its profile can supply the choices, the sweep evicts it and writes the record.
+    #[tokio::test]
+    async fn an_incomplete_park_record_keeps_the_session_resident_until_it_can_be_completed() {
+        let (core, _client, directory) = test_core();
+        let daemon_dir = directory.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        core.set_handover_parked_dir(daemon_dir.clone());
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = directory.path().to_string_lossy().into_owned();
+        profile.runtime.creation_model = Some(("faux".into(), "faux-1".into()));
+        profile.session_path = Some(
+            directory
+                .path()
+                .join("s.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let handle = {
+            let admission = core
+                .registry
+                .lock()
+                .await
+                .admit_open(profile, false, 0.0)
+                .unwrap();
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!("a new session should be admitted");
+            };
+            handle
+        };
+        {
+            let mut registry = core.registry.lock().await;
+            let entry = registry.get_mut(&handle).expect("admitted");
+            entry.close.retain_on_disconnect = true;
+            entry.close.state = crate::session_registry::RpcSessionState::Open;
+        }
+        // Retained and Open, with a file and a model but no thinking level and no runtime to supply one: the only
+        // thing that can keep it is the incomplete record, so it stays resident (not Closing) and nothing is written.
+        core.evict_idle_session(&handle).await;
+        assert!(core.has_session(&handle).await);
+        {
+            let registry = core.registry.lock().await;
+            let entry = registry.get(&handle).expect("still resident");
+            assert!(entry.session_path.is_some());
+            assert_eq!(
+                entry.close.state,
+                crate::session_registry::RpcSessionState::Open
+            );
+        }
+        assert!(
+            crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                .await
+                .is_empty()
+        );
+        // Only the thinking level changes: the record is now complete, so the sweep evicts and writes it.
+        {
+            let mut registry = core.registry.lock().await;
+            let entry = registry.get_mut(&handle).expect("still resident");
+            entry.profile.runtime.initial_thinking_level = Some("low".into());
+        }
+        core.evict_idle_session(&handle).await;
+        assert!(!core.has_session(&handle).await);
+        let parks = crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir).await;
+        assert_eq!(parks.len(), 1);
+        assert_eq!(parks[0].thinking_level.as_deref(), Some("low"));
+    }
+
+    // Review MEDIUM 3 (senpi#7380): a client open of a parked path carries the recorded preset and thinking level
+    // through the RpcCommandBody serde round trip (`with_parked_choices`), and its own named choices win.
+    #[tokio::test]
+    async fn a_client_open_of_a_parked_path_carries_the_recorded_preset() {
+        let (_core, _client, directory) = test_core();
+        let daemon_dir = directory.path().join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        let path = directory.path().join("parked.jsonl");
+        std::fs::write(
+            &path,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"durable-1\"}\n",
+        )
+        .unwrap();
+        crate::host_handover_parked::record_handover_parked_session(
+            &daemon_dir,
+            &crate::host_handover_parked::HandoverParkedEntry {
+                session_path: path.to_string_lossy().into_owned(),
+                retain_on_disconnect: true,
+                permission_preset: Some("ask".into()),
+                thinking_level: Some("low".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut command: crate::rpc_types::RpcCommand = serde_json::from_value(serde_json::json!({
+            "id":"o","type":"open_session","sessionPath":path,"cwd":directory.path()
+        }))
+        .unwrap();
+        let parked = crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir).await;
+        let mut wire = serde_json::to_value(&command.body).unwrap();
+        crate::host_handover_parked_open::with_parked_choices(&mut wire, &parked);
+        command.body = serde_json::from_value(wire).unwrap();
+        match &command.body {
+            crate::rpc_types::RpcCommandBody::OpenSession {
+                permission_preset,
+                thinking_level,
+                ..
+            } => {
+                assert_eq!(permission_preset.as_deref(), Some("ask"));
+                assert_eq!(thinking_level.as_deref(), Some("low"));
+            }
+            _ => panic!("an open_session command"),
+        }
     }
 
     // Review MEDIUM 2: a worker-runtime open that names no persona adopts the persona its session file records onto
