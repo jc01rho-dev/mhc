@@ -1765,6 +1765,11 @@ pub trait ExtensionContextActions: Send + Sync {
     fn get_browser_engine(&self) -> Option<&'static str> {
         None
     }
+    /// senpi `getTelemetryPermitted` (senpi#7446): whether telemetry attributed to this session may be collected
+    /// or delivered now - the host permits it AND every caller granted it. `false` when no session backs it.
+    fn get_telemetry_permitted(&self) -> bool {
+        false
+    }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         None
     }
@@ -3032,6 +3037,14 @@ impl ToolContext for ExtensionContext {
         self.session_manager
             .extension_context_actions()
             .and_then(ExtensionContextActions::get_browser_engine)
+    }
+    /// senpi#7446 `ctx.telemetryPermitted`: read it when an event is collected and again before a buffered
+    /// event is delivered, because a revocation changes it while the session runs.
+    fn telemetry_permitted(&self) -> bool {
+        self.assert_active_or_panic();
+        self.session_manager
+            .extension_context_actions()
+            .is_some_and(ExtensionContextActions::get_telemetry_permitted)
     }
     fn session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session_manager

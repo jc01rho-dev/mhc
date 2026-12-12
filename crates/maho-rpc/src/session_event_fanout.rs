@@ -785,12 +785,26 @@ impl SessionEventFanout {
         }
         Ok(stdio)
     }
+    /// For connection `id`: a future that settles once everything queued so far is written (or the writer failed),
+    /// and one that settles once its writer failed; `None` for a connection this fanout does not hold. Taken under
+    /// the fanout's lock and awaited outside it.
+    pub fn connection_drain(&self, id: &str) -> Option<ConnectionDrain> {
+        self.actors.get(id).map(|actor| ConnectionDrain {
+            drained: Box::pin(actor.drained()),
+            failed: Box::pin(actor.failed()),
+        })
+    }
     pub async fn flush_connection(&mut self, id: &str) -> Result<(), String> {
         if let Some(actor) = self.actors.get_mut(id) {
             actor.flush().await?;
         }
         Ok(())
     }
+}
+/// What [`SessionEventFanout::connection_drain`] hands back.
+pub struct ConnectionDrain {
+    pub drained: futures::future::BoxFuture<'static, Result<(), String>>,
+    pub failed: futures::future::BoxFuture<'static, ()>,
 }
 impl ConnectionTargets {
     pub fn register(&mut self, id: &str) {

@@ -88,6 +88,26 @@ const PROBE_REQUEST_ID: &str = "ensure-host-probe";
 pub struct ProbeOutcome {
     pub connected: bool,
     pub answer: Option<Value>,
+    /// The host answered but could not be proven from the key root (senpi `HostIdentityRefusal`, senpi#7568).
+    pub refusal: Option<IdentityRefusal>,
+}
+/// A host that answered but could not be proven: the refusal an API that answers typed refusals returns
+/// (senpi `HostIdentityRefusal`). `code` is one of the endpoint auth codes, such as `host_identity_unproven`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityRefusal {
+    pub code: &'static str,
+    pub detail: String,
+    /// Set on `host_overloaded` (senpi#7055): when a new connection may succeed.
+    pub retry_after_ms: Option<u64>,
+}
+impl From<crate::socket_auth::RpcIdentityError> for IdentityRefusal {
+    fn from(error: crate::socket_auth::RpcIdentityError) -> Self {
+        Self {
+            code: error.code,
+            detail: error.to_string(),
+            retry_after_ms: error.retry_after_ms,
+        }
+    }
 }
 pub fn read_answer(text: &str) -> Option<Value> {
     let parsed: Value = serde_json::from_str(text).ok()?;
@@ -129,12 +149,15 @@ pub async fn connect_and_ask_with_secret(
                 } else {
                     None
                 },
+                refusal: None,
             },
             Ok(None) => ProbeOutcome::default(),
-            Err(error) => {
-                eprintln!("host identity verification failed: {error}");
-                ProbeOutcome::default()
-            }
+            // An identity refusal is an answer of its own, never a missing endpoint (senpi#7568).
+            Err(error) => ProbeOutcome {
+                connected: true,
+                answer: None,
+                refusal: Some(error.into()),
+            },
         }
     }
     #[cfg(windows)]
@@ -221,6 +244,32 @@ pub async fn request_on_socket(
 }
 pub async fn probe_protocol_info(socket_path: &str, timeout_ms: u64) -> Option<HostProtocolInfo> {
     probe_protocol_info_with_secret(socket_path, None, timeout_ms).await
+}
+/// senpi `probeOrIdentityRefusal(() => probeProtocolInfo(..))`: the host's identity, nothing when nobody answers, or
+/// the identity refusal of a host that answered but could not be proven - as a value, so handoff, stop and drain
+/// answer it with a typed refusal (senpi#7568).
+pub async fn probe_protocol_info_or_refusal(
+    socket_path: &str,
+    timeout_ms: u64,
+) -> Result<Option<HostProtocolInfo>, IdentityRefusal> {
+    let request = serde_json::json!({"id":PROBE_REQUEST_ID,"type":"get_protocol_info"});
+    let outcome = connect_and_ask(socket_path, &request, timeout_ms).await;
+    match outcome.refusal {
+        Some(refusal) => Err(refusal),
+        None => Ok(outcome.answer.as_ref().and_then(parse_host_protocol_info)),
+    }
+}
+/// [`request_on_socket`] with the identity refusal kept apart from a missing answer (senpi#7568).
+pub async fn request_on_socket_outcome(
+    socket_path: &str,
+    command: &Value,
+    timeout_ms: u64,
+) -> ProbeOutcome {
+    let mut request = serde_json::json!({"id":PROBE_REQUEST_ID});
+    if let (Some(request), Some(fields)) = (request.as_object_mut(), command.as_object()) {
+        request.extend(fields.clone());
+    }
+    connect_and_ask(socket_path, &request, timeout_ms).await
 }
 pub async fn probe_protocol_info_with_secret(
     socket_path: &str,
@@ -449,6 +498,22 @@ pub async fn authenticated_host_socket(
         Ok(info) => info,
         Err(error) => return Err(error.into()),
     };
+    // senpi#7055: a supervisor that could not get its engine to answer the challenge refuses it typed, with
+    // `errorData.retry_after_ms`, instead of letting this client's handshake deadline expire in silence.
+    if info["success"] == false
+        && (info["errorCode"] == socket_auth::RPC_HOST_OVERLOADED
+            || info["error"] == socket_auth::RPC_HOST_OVERLOADED)
+    {
+        return Err(Box::new(socket_auth::host_overloaded_error(
+            endpoint,
+            socket_auth::retry_after_ms(&info["errorData"]),
+        )));
+    }
+    if info["success"] == false
+        && (info["errorCode"] == "auth_required" || info["error"] == "auth_required")
+    {
+        return Err(Box::new(socket_auth::auth_required_error(endpoint)));
+    }
     if let Some(auth) = info.get("data").and_then(|data| data.get("auth")) {
         let launch = auth["launch_id"]
             .as_str()
@@ -460,6 +525,7 @@ pub async fn authenticated_host_socket(
                 code: "host_identity_unproven",
                 location: endpoint.into(),
                 detail: "invalid launch".into(),
+                retry_after_ms: None,
             })?;
         for field in ["server_nonce", "server_proof"] {
             if !auth[field].as_str().is_some_and(|value| {
@@ -472,6 +538,7 @@ pub async fn authenticated_host_socket(
                     code: "host_identity_unproven",
                     location: endpoint.into(),
                     detail: format!("invalid {field}"),
+                    retry_after_ms: None,
                 }));
             }
         }
@@ -499,29 +566,37 @@ pub async fn authenticated_host_socket(
                     code: "auth_failed",
                     location: endpoint.into(),
                     detail: "client proof refused".into(),
+                    retry_after_ms: None,
                 }));
             }
         } else {
-            static GRACE_ROOTS: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
-            > = std::sync::OnceLock::new();
-            if GRACE_ROOTS
-                .get_or_init(Default::default)
-                .lock()
-                .expect("authentication grace roots lock poisoned")
-                .insert(root.clone())
-            {
-                eprintln!(
-                    "senpi rpc client: no key record under {}; set SENPI_RPC_KEY_ROOT to the host's agent dir",
-                    root.display()
-                );
-            }
+            // A host that challenges proves itself only through its launch's key record; without one it stays
+            // unproven and is refused, never used unauthenticated (senpi#7568).
+            return Err(Box::new(no_key_record_refusal(endpoint, &root, launch)));
         }
     }
     Ok((socket, info))
 }
+/// The refusal of a host that challenged under a launch with no key record under `root` (senpi#7568): it names the
+/// record and `SENPI_RPC_KEY_ROOT`.
+#[cfg(unix)]
+fn no_key_record_refusal(
+    endpoint: &str,
+    root: &std::path::Path,
+    launch: &str,
+) -> crate::socket_auth::RpcIdentityError {
+    crate::socket_auth::RpcIdentityError {
+        code: "host_identity_unproven",
+        location: endpoint.into(),
+        detail: format!(
+            "no key record {}; set SENPI_RPC_KEY_ROOT to the host's agent dir",
+            root.join("rpc").join("keys").join(launch).display()
+        ),
+        retry_after_ms: None,
+    }
+}
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn reply_matches_id_and_success() {
@@ -563,6 +638,91 @@ mod tests {
         );
         serve.await.unwrap();
     }
+    /// A host that challenges every connection under one launch and counts what it is sent after the challenge.
+    #[cfg(unix)]
+    pub(crate) fn challenging_host(
+        listener: tokio::net::UnixListener,
+        launch: &'static str,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let after = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = after.clone();
+        let serve = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    let mut socket = tokio::io::BufReader::new(socket);
+                    let mut line = String::new();
+                    if socket.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let request: Value = serde_json::from_str(&line).unwrap_or_default();
+                    let hex = "ab".repeat(32);
+                    let answer = serde_json::json!({"id":request["id"],"type":"response","command":"get_protocol_info","success":true,"data":{"protocolVersion":1,"serverVersion":"test","capabilities":[],"auth":{"launch_id":launch,"server_nonce":hex,"server_proof":hex}}});
+                    if socket
+                        .get_mut()
+                        .write_all(format!("{answer}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    line.clear();
+                    while socket.read_line(&mut line).await.unwrap_or(0) != 0 {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        line.clear();
+                    }
+                });
+            }
+        });
+        (serve, after)
+    }
+    #[cfg(unix)]
+    pub(crate) const CHALLENGE_LAUNCH: &str = "0b0d3f4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+
+    /// senpi#7568: a host that challenges under a launch with no key record under the key root is refused
+    /// `host_identity_unproven`, naming the record and `SENPI_RPC_KEY_ROOT`; nothing is sent after the challenge.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_challenge_without_a_key_record_is_refused_as_unproven() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("h.sock");
+        let (serve, after) = challenging_host(
+            tokio::net::UnixListener::bind(&path).unwrap(),
+            CHALLENGE_LAUNCH,
+        );
+        let root = temp.path().join("keys-root");
+        let refused = with_rpc_key_root(
+            root.clone(),
+            ask_host_authenticated(
+                path.to_str().unwrap(),
+                &serde_json::json!({"type":"list_sessions"}),
+                2_000,
+                None,
+            ),
+        )
+        .await
+        .expect_err("refused");
+        assert_eq!(refused.code, "host_identity_unproven");
+        let record = root.join("rpc").join("keys").join(CHALLENGE_LAUNCH);
+        assert!(refused.detail.contains(&record.display().to_string()));
+        assert!(refused.detail.contains("SENPI_RPC_KEY_ROOT"));
+        let probed = with_rpc_key_root(
+            root,
+            probe_protocol_info_or_refusal(path.to_str().unwrap(), 2_000),
+        )
+        .await;
+        assert_eq!(
+            probed.map_err(|refusal| refusal.code),
+            Err("host_identity_unproven")
+        );
+        serve.abort();
+        assert_eq!(after.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn key_root_prefers_explicit_then_scope_then_env_then_default() {
         use std::path::Path;

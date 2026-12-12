@@ -27,6 +27,8 @@ pub struct HostDaemonPaths {
     pub generations_dir: PathBuf,
     pub reservations_dir: PathBuf,
     pub endpoint_file: PathBuf,
+    /// The session a `tui` endpoint holds, recorded at registration (`tui-session.json`, senpi#2680).
+    pub tui_session_file: PathBuf,
 }
 #[derive(Debug, Clone)]
 pub struct HostGenerationPaths {
@@ -87,6 +89,7 @@ pub fn host_daemon_directory_paths(dir: &Path) -> HostDaemonPaths {
         generations_dir: dir.join("generations"),
         reservations_dir: dir.join("reservations"),
         endpoint_file: dir.join("endpoint.json"),
+        tui_session_file: dir.join("tui-session.json"),
     }
 }
 pub fn generation_paths(paths: &HostDaemonPaths, instance_id: &str) -> HostGenerationPaths {

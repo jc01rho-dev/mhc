@@ -13,6 +13,7 @@ fn unsafe_record(path: &Path, detail: impl Into<String>) -> RpcIdentityError {
         code: "unsafe_key_record",
         location: path.display().to_string(),
         detail: detail.into(),
+        retry_after_ms: None,
     }
 }
 
@@ -83,6 +84,7 @@ impl RpcPublicEndpoint {
             code: "key_publication_failed",
             location: endpoint.to_owned(),
             detail: error.to_string(),
+            retry_after_ms: None,
         })?;
         let launch_id = uuid::Uuid::new_v4().hyphenated().to_string();
         Ok(Self {
@@ -107,6 +109,7 @@ impl RpcPublicEndpoint {
             code: "key_publication_failed",
             location: cause.location.clone(),
             detail: cause.to_string(),
+            retry_after_ms: None,
         })
     }
 

@@ -143,6 +143,11 @@ pub fn multi_session_host_capabilities(
         "session_lifecycle",
         "expected_host_instance",
         ATTACH_SESSION_CAPABILITY,
+        // `close_session { retire: true }` records retirement; `open_session { reopenRetired: true }` reopens one
+        // (senpi#7577).
+        "session_retirement",
+        // `session_replaced` names the replaced session too (senpi#6505).
+        "session_replaced_origin",
         RELEASE_ATTACHMENT_CAPABILITY,
         RELEASE_CALLER_AWARE_CAPABILITY,
         RECLAIM_SESSION_CAPABILITY,
@@ -157,6 +162,7 @@ pub fn multi_session_host_capabilities(
         OPEN_SESSION_FORK_CAPABILITY,
         crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
         "continue_from_leaf",
+        ABORT_KEEP_QUEUED_CAPABILITY,
         "eval_cells",
         "auth_key_verify",
         ACCOUNT_RESET_CAPABILITY,
@@ -168,6 +174,10 @@ pub fn multi_session_host_capabilities(
         SESSION_HELD_CAPABILITY,
         RESUME_SESSION_CAPABILITY,
         ATTENDED_CAPABILITY,
+        // Each session's telemetry is decided from the host's setting and its own callers' answers (senpi#7446).
+        TELEMETRY_CONSENT_CAPABILITY,
+        // `origin: "person"` on input from a `person_inputs` connection (senpi#7850).
+        PERSON_INPUTS_CAPABILITY,
         // `get_state`/`get_entries` marked `observe` never attach, and history reads page backward too (senpi#4267).
         OBSERVE_READS_CAPABILITY,
         ENTRIES_TAIL_CAPABILITY,
@@ -333,6 +343,7 @@ mod tests {
         );
         for wanted in [
             "attach_session",
+            "session_replaced_origin",
             "release_attachment",
             "release_caller_aware",
             crate::session_move_wire::RELEASE_SESSION_EXPECT_ID_CAPABILITY,

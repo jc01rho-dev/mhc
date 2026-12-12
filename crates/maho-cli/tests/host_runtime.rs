@@ -231,6 +231,61 @@ async fn host_factory_preserves_explicit_thinking_level() {
     }
 }
 
+/// senpi#7446: a session starts on its opener's telemetry answer, so one opened `declined` or unanswered never
+/// exports, and a host-owned launch keeps the host's own policy.
+#[tokio::test]
+async fn host_factory_starts_a_session_on_its_openers_telemetry_answer() {
+    use maho_core::telemetry_consent::{
+        HOST_ONLY_VERDICT, TelemetryCallersVerdict, TelemetryConsent,
+    };
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    for (consent, expected) in [
+        (None, HOST_ONLY_VERDICT),
+        (Some(TelemetryConsent::Granted), HOST_ONLY_VERDICT),
+        (
+            Some(TelemetryConsent::Declined),
+            TelemetryCallersVerdict {
+                events: false,
+                attribution: false,
+            },
+        ),
+        (
+            Some(TelemetryConsent::Unanswered),
+            TelemetryCallersVerdict {
+                events: false,
+                attribution: true,
+            },
+        ),
+    ] {
+        let profile = maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                telemetry_consent: consent,
+                ..Default::default()
+            },
+            telemetry_consent: consent,
+            ..Default::default()
+        };
+        let resolved = factory(profile).await.expect("host runtime");
+        assert_eq!(
+            resolved.session().telemetry_callers_verdict(),
+            expected,
+            "{consent:?}"
+        );
+        resolved.dispose().await;
+    }
+}
+
 #[tokio::test]
 async fn rpc_session_thinking_remains_selected_across_two_turns() {
     use maho_ai::providers::faux::faux_assistant_message;
