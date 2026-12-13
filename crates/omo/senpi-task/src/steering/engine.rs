@@ -586,7 +586,17 @@ impl SteeringEngine {
                         && run_epoch == fresh.notification.run_epoch
                 });
             if let Some(entry) = acked_entry {
-                self.clear_uncertainty_after_ack(task_id, run_epoch, &entry.message)?;
+                // The entries are already delivered and removed from the queue, so a failed clear
+                // must not fail the drain: the marker no longer has a queued payload to fence, and
+                // an error here would be unrecoverable on retry (the queue is already empty).
+                if let Err(error) =
+                    self.clear_uncertainty_after_ack(task_id, run_epoch, &entry.message)
+                {
+                    utils::logger::log(
+                        "senpi-task uncertainty marker clear after drained ack failed",
+                        Some(&json!({ "taskId": task_id, "error": error.to_string() })),
+                    );
+                }
             }
         }
         Ok(())
