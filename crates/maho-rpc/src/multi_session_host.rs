@@ -6659,6 +6659,7 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .detach(owner, session_id);
+        self.sync_answerer_presence(session_id);
     }
 }
 type OpensByConnection =
