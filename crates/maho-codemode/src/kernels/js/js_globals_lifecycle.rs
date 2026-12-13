@@ -89,7 +89,11 @@ impl JsGlobalsLifecycle {
 }
 
 fn restarted(mut result: Value, notice: String, lost_globals: Vec<String>) -> Value {
-    result["notice"] = json!(notice);
+    // Keep a notice the result already carries (memory recycle, interrupt), as the idle-parking kernel does.
+    result["notice"] = match result["notice"].as_str() {
+        Some(existing) => json!(format!("{notice}\n{existing}")),
+        None => json!(notice),
+    };
     result["kernelState"] = json!("restarted");
     if !lost_globals.is_empty() {
         result["lostGlobals"] = json!(lost_globals);

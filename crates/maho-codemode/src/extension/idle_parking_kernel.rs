@@ -598,7 +598,7 @@ impl EvalKernel for IdleParkingKernel {
 
     fn reset(&self) -> EvalKernelFuture<'_, ()> {
         Box::pin(async move {
-            let (parking, starting) = {
+            let parking = {
                 let mut state = self.inner.lock();
                 state.announce = None;
                 state.announce_lost.clear();
@@ -606,22 +606,30 @@ impl EvalKernel for IdleParkingKernel {
                 state.last_globals = None;
                 state.last_loaded_paths.clear();
                 state.lost_at_park = None;
-                (state.parking.clone(), state.starting.clone())
+                state.parking.clone()
             };
             if let Some(mut parking) = parking {
                 let _ = parking.wait_for(|done| *done).await;
             }
-            if let Some(mut starting) = starting {
-                let _ = starting.wait_for(Option::is_some).await;
-            }
-            let kernel = {
-                let mut state = self.inner.lock();
-                state.announce = None;
-                state.announce_lost.clear();
-                state.announce_has_state = false;
-                // senpi#8106: a reset while parked still clears the session ledger, on the next kernel.
-                state.reset_while_parked = state.kernel.is_none();
-                state.kernel.clone()
+            // The restart task reads `reset_while_parked` and installs its kernel under separate locks, so the
+            // flag is only decided in a lock that sees no restart in flight; otherwise wait for it and look again.
+            let kernel = loop {
+                let mut starting = {
+                    let mut state = self.inner.lock();
+                    let Some(starting) = state.starting.clone() else {
+                        state.announce = None;
+                        state.announce_lost.clear();
+                        state.announce_has_state = false;
+                        // senpi#8106: a reset while parked still clears the session ledger, on the next kernel.
+                        state.reset_while_parked = state.kernel.is_none();
+                        break state.kernel.clone();
+                    };
+                    starting
+                };
+                if starting.wait_for(Option::is_some).await.is_err() {
+                    // The restart task is gone without settling; do not wait on it again.
+                    self.inner.lock().starting = None;
+                }
             };
             match kernel {
                 Some(kernel) => kernel.reset().await,

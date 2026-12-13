@@ -9,10 +9,13 @@ use maho_codemode::kernels::shared::kernel_death::{
 use maho_codemode::tool::types::*;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -93,6 +96,27 @@ fn restart_with(next: Arc<Scripted>) -> RestartParkedKernel {
                 .ok_or_else(|| "no second restart expected".to_owned())
         })
     })
+}
+
+type RestartStep = (Arc<Scripted>, Option<Arc<Notify>>);
+
+/// Hands out the kernels in order; a step with a gate does not finish restarting until the gate opens.
+fn restart_sequence(steps: Vec<RestartStep>) -> RestartParkedKernel {
+    let steps = Arc::new(Mutex::new(VecDeque::from(steps)));
+    Arc::new(move || -> EvalKernelFuture<'static, Arc<dyn EvalKernel>> {
+        let step = steps.lock().expect("restart steps").pop_front();
+        Box::pin(async move {
+            let (kernel, gate) = step.ok_or_else(|| "no further restart expected".to_owned())?;
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(kernel as Arc<dyn EvalKernel>)
+        })
+    })
+}
+
+async fn poll_once<F: Future>(future: &mut Pin<&mut F>) -> Poll<F::Output> {
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
 fn cell(id: &str, loaded_path: Option<&str>) -> EvalKernelRunInput {
@@ -227,5 +251,47 @@ async fn a_reset_while_parked_resets_the_fresh_kernel_and_keeps_the_next_cell_si
     assert!(after.get("notice").is_none(), "{after}");
     assert!(after.get("kernelState").is_none());
     assert!(after.get("lostGlobals").is_none());
+    parked.close().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reset_during_a_restart_waits_for_it_and_resets_the_fresh_kernel_exactly_once() {
+    let first = Scripted::new(vec![defined(&["alpha"])]);
+    let second = Scripted::new(vec![]);
+    let third = Scripted::new(vec![]);
+    let gate = Arc::new(Notify::new());
+    let parked = IdleParkingKernel::new(
+        EvalLanguage::Js,
+        1.0,
+        first.clone(),
+        restart_sequence(vec![
+            (second.clone(), Some(gate.clone())),
+            (third.clone(), None),
+        ]),
+        None,
+    );
+    parked.run(cell("define", None)).await.unwrap();
+    first.wait_closed().await;
+
+    // The restart is in flight (held on its gate) when the reset arrives.
+    let run = parked.run(cell("restarting", None));
+    tokio::pin!(run);
+    assert!(poll_once(&mut run).await.is_pending());
+    let reset = parked.reset();
+    tokio::pin!(reset);
+    assert!(poll_once(&mut reset).await.is_pending());
+    gate.notify_one();
+    let (ran, reset_outcome) = tokio::join!(run, reset);
+    ran.unwrap();
+    reset_outcome.unwrap();
+
+    assert_eq!(second.resets.load(Ordering::SeqCst), 1);
+    let after = parked.run(cell("after-reset", None)).await.unwrap();
+    assert!(after.get("notice").is_none(), "{after}");
+
+    // No reset request is left behind for the next park.
+    second.wait_closed().await;
+    parked.run(cell("next-generation", None)).await.unwrap();
+    assert_eq!(third.resets.load(Ordering::SeqCst), 0);
     parked.close().await.unwrap();
 }

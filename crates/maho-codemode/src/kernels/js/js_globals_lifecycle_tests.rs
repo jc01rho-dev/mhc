@@ -32,6 +32,19 @@ fn a_lost_worker_names_its_globals_on_the_next_result_only() {
 }
 
 #[test]
+fn a_restart_notice_keeps_the_notice_the_result_already_carried() {
+    let mut lifecycle = JsGlobalsLifecycle::new(None);
+    annotate(&mut lifecycle, settled("define", &["alpha"]), None);
+    lifecycle.on_worker_lost("worker boom", false);
+    let mut result = settled("after", &[]);
+    result["notice"] = json!("EARLIER_NOTICE");
+    let after = annotate(&mut lifecycle, result, None);
+    let notice = after["notice"].as_str().unwrap();
+    assert!(notice.contains("Lost: alpha"), "{notice}");
+    assert!(notice.ends_with("\nEARLIER_NOTICE"), "{notice}");
+}
+
+#[test]
 fn a_worker_lost_with_nothing_defined_stays_silent_unless_process_mode_asks() {
     let mut lifecycle = JsGlobalsLifecycle::new(None);
     annotate(&mut lifecycle, settled("empty", &[]), None);

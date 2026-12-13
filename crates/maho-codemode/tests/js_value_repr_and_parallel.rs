@@ -301,6 +301,26 @@ async fn failed_bun_shell_names_its_command_exit_code_and_stderr() {
 }
 
 #[tokio::test]
+async fn failed_bun_shell_shows_interpolated_values_as_placeholders_never_their_contents() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let kernel = start(dir.path()).await;
+    let run = cell(
+        &kernel,
+        "shell-secret",
+        "const t = 'SECRET_TOKEN_123'; await Bun.$`sh -c 'exit 3' ${t}`.text()",
+    )
+    .await;
+    assert_eq!(run.result["ok"], false, "{}", run.result);
+    let message = run.error_message();
+    assert!(!message.contains("SECRET_TOKEN_123"), "{message}");
+    assert_eq!(
+        message.lines().collect::<Vec<_>>(),
+        ["Failed with exit code 3", "command: sh -c 'exit 3' ${…}"]
+    );
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn failed_bun_shell_without_stderr_keeps_a_bounded_stdout_tail() {
     let dir = tempfile::tempdir().expect("temp dir");
     let kernel = start(dir.path()).await;

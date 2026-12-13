@@ -42,7 +42,7 @@ function isBunRuntime(bun) {
 function capturedShell(originalShell, options) {
 	const shell = (strings, ...expressions) => {
 		if (!options.isActive()) return originalShell(strings, ...expressions);
-		const command = renderShellCommand(strings, expressions, originalShell.escape);
+		const command = renderShellCommand(strings, expressions);
 		const promise = originalShell(isolateStdin(strings), ...expressions);
 		return captureShellPromise(promise, options, command);
 	};
@@ -56,17 +56,12 @@ function capturedShell(originalShell, options) {
 	return shell;
 }
 
-// The command text Bun actually runs, rendered the way Bun interpolates: arrays join with spaces, tagged templates
-// keep their raw text, and every other value goes through the shell's own escaping.
-function renderShellCommand(strings, expressions, escape) {
+// The command text a failed cell reports: the template as written, each interpolated value shown as `${…}`. The
+// values are not echoed because they routinely carry secrets (tokens, passwords) that the cell source only names,
+// and the message reaches the model context and the stored session.
+function renderShellCommand(strings, expressions) {
 	if (!Array.isArray(strings)) return String(strings ?? "");
-	const quote = typeof escape === "function" ? (value) => escape(String(value)) : (value) => String(value);
-	const render = (value) => {
-		if (Array.isArray(value)) return value.map(render).join(" ");
-		if (value !== null && typeof value === "object" && typeof value.raw === "string") return value.raw;
-		return quote(value);
-	};
-	return strings.reduce((text, part, index) => text + part + (index < expressions.length ? render(expressions[index]) : ""), "");
+	return strings.reduce((text, part, index) => text + part + (index < expressions.length ? "${…}" : ""), "");
 }
 
 function isolateStdin(strings) {

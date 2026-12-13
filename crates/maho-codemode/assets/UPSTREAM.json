@@ -180,8 +180,8 @@
       "path": "kernels/js/worker-shell-capture.js",
       "status": "patched",
       "upstreamCommit": "c44e259d177bc65b02e5912395dbc3f58ae5e741",
-      "sha256": "196e8f9674040a5463f912ac3fc7286af56fe27ce9b1a3b8b29807478c407c39",
-      "change": "track shell waits and process groups; env == null pin after cell settle (senpi#6830); a failed Bun.$ is annotated by shell-error-detail.js with its command and a bounded stderr (or stdout) tail (senpi#8037)",
+      "sha256": "3fae71b94954dfe833f0414743be4cc1267f2189dcd12f67513b27c1f929990c",
+      "change": "track shell waits and process groups; env == null pin after cell settle (senpi#6830); a failed Bun.$ is annotated by shell-error-detail.js with its command and a bounded stderr (or stdout) tail (senpi#8037); the reported command shows each interpolated value as ${…} instead of its contents so secrets in a template never reach the error message (mhc divergence)",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range: group-signal notices (group-signal-notice.js, 7bb160e2bf) and the released-cell guard assertCellLive (14d8a35324) are not ported; mhc normalizes spawn options for its process-group tracking. The lint comment from b621a01c25 is applied"
     },
