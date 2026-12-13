@@ -926,8 +926,9 @@ async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
         "the same client is not a replacement"
     );
 
-    let staged =
+    let mut staged =
         json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]});
+    staged["issuer"] = serde_json::Value::String(fixture.issuer.clone());
     flow.save_client_information(staged.clone(), Some(&fixture.issuer))
         .unwrap();
     let record = fixture.store().read().unwrap().unwrap();
@@ -1001,7 +1002,7 @@ async fn a_refused_refresh_drops_only_what_its_rfc_code_says() {
         ("unauthorized_client", OAuthFailureKind::NeedsAuth, false),
     ] {
         let fixture = fixture().await;
-        sign_in(&fixture).await;
+        sign_in_registered(&fixture).await;
         let registered = fixture.store().read().unwrap().unwrap().client_info;
         assert!(
             registered.is_some(),
@@ -1047,7 +1048,7 @@ async fn a_refused_refresh_drops_only_what_its_rfc_code_says() {
 #[tokio::test]
 async fn a_refusal_other_than_a_spent_grant_or_client_keeps_the_record() {
     let fixture = fixture().await;
-    sign_in(&fixture).await;
+    sign_in_registered(&fixture).await;
     expire_soon(&fixture, |_| {});
     let before = fixture.store().read().unwrap();
     fixture.set(|idp| idp.token_error = Some("invalid_target"));
