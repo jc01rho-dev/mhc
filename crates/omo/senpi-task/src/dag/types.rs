@@ -246,6 +246,14 @@ pub enum DagDiagnostic {
         node_id: DagNodeId,
         message: String,
         at: String,
+        /// The node whose resumed failure made this node's input stale: this node keeps its own
+        /// outcome and carries this mark (#12134).
+        #[serde(
+            rename = "invalidatedBy",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        invalidated_by: Option<DagNodeId>,
     },
     MissingSkill {
         #[serde(rename = "nodeId")]
@@ -845,6 +853,7 @@ pub fn fold_held_trigger(
         node_id,
         message,
         at,
+        ..
     } = &diagnostic
     else {
         return diagnostic;
@@ -866,5 +875,6 @@ pub fn fold_held_trigger(
         node_id: node_id.clone(),
         message: held_trigger_message(count + 1, &first, at),
         at: at.clone(),
+        invalidated_by: None,
     }
 }

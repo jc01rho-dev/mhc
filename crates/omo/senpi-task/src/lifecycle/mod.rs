@@ -17,6 +17,7 @@ pub mod host_session_end;
 pub mod host_session_record;
 pub mod host_session_revive;
 pub mod live_parent_recovery;
+pub mod owner_process;
 pub mod pending_cancel;
 pub mod port;
 pub mod provisional_exit;

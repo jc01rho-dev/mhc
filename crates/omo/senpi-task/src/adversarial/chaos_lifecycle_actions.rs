@@ -219,6 +219,7 @@ pub fn mass_revive_at_cap(state: &ChaosState) {
             pending_steering: None,
             pid: None,
             host_pid: None,
+            host_claim: None,
             child_session_id: None,
             final_response: None,
             error_message: None,
