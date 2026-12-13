@@ -1685,7 +1685,8 @@ mod tests {
             None,
         ))
         .await;
-        assert!(matches!(result, Err(RefreshError::Exchange(_))));
+        // senpi#7221: an endpoint refusal is `RefusedGrant`, not a retryable exchange failure.
+        assert!(matches!(result, Err(RefreshError::RefusedGrant(_))));
         let stored = store
             .read("p", None)
             .await
@@ -1716,7 +1717,8 @@ mod tests {
         .unwrap();
         let result =
             refresh_oauth_credential(request(store.clone(), oauth.clone(), original, None)).await;
-        assert!(matches!(result, Err(RefreshError::Exchange(_))));
+        // senpi#7221: an endpoint refusal is `RefusedGrant`, not a retryable exchange failure.
+        assert!(matches!(result, Err(RefreshError::RefusedGrant(_))));
         let stored = store
             .read("p", None)
             .await
