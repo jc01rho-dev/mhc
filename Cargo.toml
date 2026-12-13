@@ -87,7 +87,6 @@ members = [
     "crates/builtins/maho-ext-recommended-models",
     "crates/builtins/maho-ext-rule-activation",
     "crates/builtins/maho-ext-rules",
-    "crates/builtins/maho-ext-stop",
     "crates/builtins/maho-ext-terminal",
     "crates/builtins/maho-ext-todotools",
     "crates/builtins/maho-ext-tool-pair-guard",

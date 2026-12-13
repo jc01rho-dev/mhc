@@ -1,6 +1,6 @@
 //! senpi#7084: `/stop all` and the `stop_session` tool.
+use maho_cli::cli::stop_extension::{STOP_USAGE, StopExtension, format_stop_report};
 use maho_ext_api::{Extension, ExtensionApi, LoadedExtension, SessionStopReport};
-use maho_ext_stop::{STOP_USAGE, StopExtension, format_stop_report};
 
 fn api() -> ExtensionApi {
     let loaded = LoadedExtension::new(

@@ -3690,7 +3690,6 @@ dependencies = [
  "maho-ext-relocate-session",
  "maho-ext-rules",
  "maho-ext-schedule",
- "maho-ext-stop",
  "maho-ext-terminal",
  "maho-ext-todotools",
  "maho-ext-tool-pair-guard",
@@ -4909,14 +4908,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "maho-ext-stop"
-version = "0.0.0"
-dependencies = [
- "maho-ext-api",
- "serde_json",
 ]
 
 [[package]]

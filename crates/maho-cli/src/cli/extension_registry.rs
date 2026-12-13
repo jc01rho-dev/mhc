@@ -173,7 +173,7 @@ fn rules() -> Box<dyn Extension> {
 /// `goal` binds its store through the owning crate's context helper
 /// (`store_ref::goal_store_ref_from_context`).
 fn stop() -> Box<dyn Extension> {
-    Box::new(maho_ext_stop::StopExtension)
+    Box::new(crate::cli::stop_extension::StopExtension)
 }
 
 fn goal() -> Box<dyn Extension> {
@@ -362,7 +362,7 @@ static BUILTIN_FACTORIES: [NativeExtension; 31] = [
     },
     NativeExtension {
         id: "stop",
-        crate_name: "maho-ext-stop",
+        crate_name: "maho-cli",
         factory: stop,
     },
     NativeExtension {
