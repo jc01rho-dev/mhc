@@ -267,7 +267,7 @@ mod tests {
             .inherit("parent", 2, run.clone())
             .expect("raise");
 
-        assert_eq!(events.lock().map(|e| e.len()), Ok(before));
+        assert_eq!(events.lock().map(|e| e.len()).unwrap_or_default(), before);
         assert!(ledger.is_held());
         let seq = ledger.current_pause_seq();
         assert_eq!(raised, InheritResult::Inherited { child_seq: seq });
