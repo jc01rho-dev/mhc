@@ -24733,6 +24733,7 @@ struct SessionLifecycleHost(std::sync::Weak<AgentSessionInner>);
 
 impl crate::lifecycle_session_binding::LifecycleBindingHost for SessionLifecycleHost {
     fn event(&self, _: &str, _: Value) {
+        let _trace = TraceGuard::enter("lifecycle_host_event");
         if let Some(inner) = self.0.upgrade() {
             AgentSession { inner }.refresh_lifecycle();
         }
@@ -24933,7 +24934,8 @@ impl TraceGuard {
         TRACE_DEPTH.with(|d| {
             let n = d.get() + 1;
             d.set(n);
-            eprintln!("TRACE depth={n} {tag}");
+            let probe = 0u8;
+            eprintln!("TRACE depth={n} {tag} sp={:p}", &probe);
             if n > 64 {
                 panic!("TRACE depth>64 at {tag}");
             }
