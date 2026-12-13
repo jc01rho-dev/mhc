@@ -25,14 +25,6 @@ pub async fn search(
     search_with_options(request, signal, RgEngineOptions::default()).await
 }
 
-/// It resumes after the display path the previous call's `resume_after` named: the prefix is covered, so the
-/// ordered segment list starts after it and the totals still cover the whole walk (#7252/#8031).
-fn covered_prefix(ordered: &[super::rg::enumerate::Candidate], cursor: &str) -> usize {
-    ordered.partition_point(|candidate| {
-        super::rg::paths::path_order(&candidate.display, cursor).is_le()
-    })
-}
-
 pub async fn search_with_options(
     request: GrepEngineRequest,
     signal: &AbortSignal,

@@ -8,18 +8,17 @@ use std::sync::LazyLock;
 
 static ANTHROPIC_POLICY_REFUSAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)This request triggered restrictions on .+? and was blocked under Anthropic's Usage Policy\b")
-        .map_or_else(|e| panic!("{e}"), |pattern| pattern)
+        .unwrap_or_else(|e| panic!("{e}"))
 });
 
 /// Provider wording for a content-policy block that arrives without typed stop details: Claude Code's
 /// "safeguards flagged this message/session" API-error frame and OpenAI's cyber flag (senpi#3898).
 static SAFEGUARDS_FLAGGED_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bsafeguards flagged this (?:message|session)\b")
-        .map_or_else(|e| panic!("{e}"), |pattern| pattern)
+        .unwrap_or_else(|e| panic!("{e}"))
 });
 static CYBERSECURITY_RISK_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bflagged for possible cybersecurity risk\b")
-        .map_or_else(|e| panic!("{e}"), |pattern| pattern)
+    Regex::new(r"(?i)\bflagged for possible cybersecurity risk\b").unwrap_or_else(|e| panic!("{e}"))
 });
 
 /// Error text of an OpenAI-compatible `finish_reason: content_filter` stop.
