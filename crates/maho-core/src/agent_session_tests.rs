@@ -18161,6 +18161,69 @@ fn discovered_resources_merge_once_and_keep_extension_metadata() {
     assert_eq!(session.message_revision(), revision);
 }
 
+#[test]
+fn a_skill_allow_list_hides_unlisted_skills_and_narrows_across_emissions() {
+    // senpi#7777: the allow-list is the single gate for the listed skills whatever their source, several lists
+    // narrow, and a reload starts from none.
+    let session = test_session();
+    let listed = |name: &str| crate::skills::Skill {
+        name: name.into(),
+        description: "fixture".into(),
+        file_path: format!("/tmp/{name}/SKILL.md"),
+        base_dir: format!("/tmp/{name}"),
+        source_info: crate::source_info::create_synthetic_source_info(
+            &format!("/tmp/{name}/SKILL.md"),
+            crate::source_info::SyntheticSourceInfoOptions::default(),
+        ),
+        disable_model_invocation: false,
+        provenance: None,
+        allowed_set: None,
+    };
+    session.set_prompt_resources(
+        Vec::new(),
+        vec![
+            listed("own-a"),
+            listed("own-b"),
+            listed("contributed-later"),
+        ],
+    );
+    let names = |session: &AgentSession| {
+        let mut names: Vec<String> = session
+            .state()
+            .skills
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&session), vec!["contributed-later", "own-a", "own-b"]);
+
+    session.extend_discovered_resources(maho_ext_api::DiscoveredResources {
+        skill_allow_list: Some(vec!["own-a".into(), "own-b".into()]),
+        ..Default::default()
+    });
+    assert_eq!(names(&session), vec!["own-a", "own-b"]);
+
+    session.extend_discovered_resources(maho_ext_api::DiscoveredResources {
+        skill_allow_list: Some(vec!["own-b".into(), "contributed-later".into()]),
+        ..Default::default()
+    });
+    assert_eq!(names(&session), vec!["own-b"]);
+
+    // A reload starts from no list, so every loaded skill is listed again.
+    session.state().skill_allow_list = None;
+    session.set_prompt_resources(
+        Vec::new(),
+        vec![
+            listed("own-a"),
+            listed("own-b"),
+            listed("contributed-later"),
+        ],
+    );
+    assert_eq!(names(&session), vec!["contributed-later", "own-a", "own-b"]);
+}
+
 #[tokio::test]
 async fn native_user_bash_hook_result_is_recorded_without_host_command_execution() {
     let session = test_session();
