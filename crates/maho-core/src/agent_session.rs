@@ -23229,7 +23229,7 @@ impl AgentSession {
                     Some(next) => deferred[position] = next.clone(),
                 }
             }
-            let text_index = queued_text_index(&state, index, record.mode);
+            let text_index = queued_text_index(state, index, record.mode);
             let texts = match record.mode {
                 StreamingBehavior::Steer => &mut state.steering_messages,
                 StreamingBehavior::FollowUp => &mut state.follow_up_messages,
