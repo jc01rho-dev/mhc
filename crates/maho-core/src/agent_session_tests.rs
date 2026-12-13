@@ -21636,7 +21636,7 @@ fn custody_state(session: &AgentSession, ticket: &str) -> Option<String> {
             .filter(|entry| entry["customType"] == "work-custody")
             .filter(|entry| entry["data"]["ticketId"].as_str() == Some(ticket))
             .filter_map(|entry| entry["data"]["state"].as_str().map(str::to_owned))
-            .last()
+            .next_back()
     })
 }
 
@@ -21668,8 +21668,7 @@ fn keep_custom_messages(session: &AgentSession) {
 
 fn notice_seen_in(context: &maho_ai::types::Context) -> bool {
     context.messages.iter().any(|message| {
-        serde_json::to_string(message)
-            .map_or(false, |wire| wire.contains("NOTICE: the build is green"))
+        serde_json::to_string(message).is_ok_and(|wire| wire.contains("NOTICE: the build is green"))
     })
 }
 
