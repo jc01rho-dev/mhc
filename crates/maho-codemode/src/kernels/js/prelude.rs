@@ -13,5 +13,5 @@ agent(prompt, options?): delegate work; isolated/apply/merge need a host that su
 workpool(agent, name, options?): await a host-owned pool adapter with pool_id, push, close, inspect, and cancel; options only accept mode.
 wait(handles, options?): wait for handle outcomes; options are { timeout, mode: "all" | "any" | "settled" }.
 handle(node): wrap an agent, completion, workpool, or saved { kind, id, run_epoch } ref; control.status/output/send/cancel/wait expose fenced operations.
-parallel(thunks): run async thunks through the configured bounded pool; preserves order and rethrows the lowest-index error after all settle.
+parallel(thunks): run async thunks through the configured bounded pool; preserves input order, and when any thunk failed every thunk still settles and one ParallelError lists each outcome in order with the settled results on error.results.
 pipeline(items, ...stages): map items through staged async transforms with a barrier between stages."###;

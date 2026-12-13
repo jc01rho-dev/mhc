@@ -23,6 +23,7 @@ fn collector() -> EvalOutputCollector {
     EvalOutputCollector::new(EvalOutputOptions {
         artifact_path: None,
         head_bytes: 20480,
+        tail_bytes: maho_codemode::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES,
         max_columns: 768,
         provider: None,
         api: None,
@@ -71,13 +72,14 @@ async fn truncation_metadata_distinguishes_columns_from_bytes() {
         (8, 20, "columns"),
         (
             0,
-            maho_codemode::output::streaming_output::DEFAULT_MAX_BYTES + 10,
+            maho_codemode::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES + 10,
             "bytes",
         ),
     ] {
         let mut collector = EvalOutputCollector::new(EvalOutputOptions {
             artifact_path: None,
             head_bytes: 0,
+            tail_bytes: maho_codemode::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES,
             max_columns: columns,
             provider: None,
             api: None,
@@ -96,7 +98,7 @@ async fn truncation_metadata_distinguishes_columns_from_bytes() {
         } else {
             assert_eq!(
                 meta["maxBytes"],
-                maho_codemode::output::streaming_output::DEFAULT_MAX_BYTES
+                maho_codemode::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES
             );
         }
     }
@@ -139,6 +141,7 @@ async fn result_builder_finalizes_machine_details() {
         EvalOutputOptions {
             artifact_path: None,
             head_bytes: 20480,
+            tail_bytes: maho_codemode::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES,
             max_columns: 768,
             provider: None,
             api: None,
@@ -221,6 +224,7 @@ async fn cell_handler_dispatches_native_tools_and_blocks_recursive_eval() {
         EvalOutputOptions {
             artifact_path: None,
             head_bytes: 20480,
+            tail_bytes: maho_codemode::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES,
             max_columns: 768,
             provider: None,
             api: None,
@@ -269,6 +273,7 @@ async fn cell_handler_dispatches_native_tools_and_blocks_recursive_eval() {
         EvalOutputOptions {
             artifact_path: None,
             head_bytes: 20480,
+            tail_bytes: maho_codemode::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES,
             max_columns: 768,
             provider: None,
             api: None,
@@ -334,4 +339,254 @@ async fn stored_display_json_is_bounded_with_visible_markers() {
             .as_str()
             .is_some_and(|payload| payload.contains("elided"))
     );
+}
+
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc ^ 0xffff_ffff
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut chunk = (data.len() as u32).to_be_bytes().to_vec();
+    chunk.extend_from_slice(kind);
+    chunk.extend_from_slice(data);
+    chunk.extend_from_slice(&png_crc32(&chunk[4..]).to_be_bytes());
+    chunk
+}
+
+fn zlib(raw: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(raw).expect("in-memory zlib write");
+    encoder.finish().expect("in-memory zlib finish")
+}
+
+/// An RGBA PNG whose IDAT inflates from `raw` (upstream eval-image-payload-guard.test.ts buildValidPng).
+fn png_with_pixels(width: u32, height: u32, raw: &[u8]) -> Vec<u8> {
+    let mut ihdr = width.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut png = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    png.extend(png_chunk(b"IHDR", &ihdr));
+    png.extend(png_chunk(b"IDAT", &zlib(raw)));
+    png.extend(png_chunk(b"IEND", &[]));
+    png
+}
+
+fn valid_png(width: u32, height: u32) -> Vec<u8> {
+    let row = 1 + width as usize * 4;
+    let mut raw = vec![0_u8; row * height as usize];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let offset = y * row + 1 + x * 4;
+            raw[offset..offset + 4].copy_from_slice(&[(x * 60) as u8, (y * 60) as u8, 180, 255]);
+        }
+    }
+    png_with_pixels(width, height, &raw)
+}
+
+struct PassThrough;
+impl EvalImageSdk for PassThrough {
+    fn resize_image<'a>(
+        &'a self,
+        _: Vec<u8>,
+        _: &'a str,
+        _: Option<usize>,
+    ) -> ImageFuture<'a, Option<ResizedImage>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn convert_to_png<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> ImageFuture<'a, Option<EvalImageContent>> {
+        Box::pin(async { Err("unexpected conversion".into()) })
+    }
+}
+
+fn cell_builder(
+    image_sdk: Arc<dyn EvalImageSdk>,
+    artifact_path: Option<std::path::PathBuf>,
+    head_bytes: usize,
+    tail_bytes: usize,
+) -> maho_codemode::tool::cell_runtime::CellResultBuilder {
+    use maho_codemode::tool::{
+        cell_runtime::{CellResultBuilder, CellState},
+        types::{EvalLanguage, EvalToolInput},
+    };
+    let state = CellState {
+        input: EvalToolInput {
+            language: EvalLanguage::Js,
+            code: "display(image)".into(),
+            summary: "display".into(),
+            action: None,
+            timeout: None,
+            on_timeout: None,
+            reset: None,
+            isolate: None,
+        },
+        runtime: None,
+        started_at: 0.0,
+        run_started_at: Some(0.0),
+        queued_behind: None,
+        on_update: None,
+        tool_calls: vec![],
+        tool_call_metrics: vec![],
+        status_events: vec![],
+        active: true,
+        output: String::new(),
+        phase: None,
+        error: None,
+        duration_ms: 0.0,
+        status: "running".into(),
+    };
+    CellResultBuilder::new(
+        state,
+        EvalOutputOptions {
+            artifact_path,
+            head_bytes,
+            tail_bytes,
+            max_columns: 768,
+            provider: None,
+            api: None,
+            image_sdk,
+        },
+    )
+}
+
+fn result_text(result: &maho_ext_api::AgentToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            maho_ext_api::ContentBlock::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn has_image(result: &maho_ext_api::AgentToolResult) -> bool {
+    result
+        .content
+        .iter()
+        .any(|block| matches!(block, maho_ext_api::ContentBlock::Image(_)))
+}
+
+/// senpi#8092 eval-image-payload-guard.test.ts (omo#14884): a truncated or corrupted PNG and a PNG
+/// decompression bomb end the cell as an error and never become image content; the resizer (which
+/// fails the cell if called) never sees them.
+#[tokio::test]
+async fn broken_display_png_ends_the_cell_as_an_error_without_image_content() {
+    let valid = valid_png(32, 32);
+    let truncated = valid[..valid.len() * 6 / 10].to_vec();
+    let mut corrupted = valid.clone();
+    let idat = corrupted
+        .windows(4)
+        .position(|window| window == b"IDAT")
+        .expect("IDAT chunk");
+    corrupted[idat + 8] ^= 0xff;
+    corrupted[idat + 9] ^= 0xff;
+    let bomb = png_with_pixels(4, 4, &vec![0_u8; 5 * 1024 * 1024]);
+    for broken in [truncated, corrupted, bomb] {
+        let mut builder = cell_builder(Arc::new(Sdk), None, 20_480, 16_384);
+        builder
+            .display(
+                "image/png",
+                &base64::engine::general_purpose::STANDARD.encode(&broken),
+            )
+            .await
+            .unwrap();
+        let result = builder
+            .finalize(&serde_json::json!({"type":"result","ok":true,"durationMs":1}))
+            .await
+            .unwrap();
+        assert!(!has_image(&result));
+        assert_eq!(result.details["isError"], true);
+        assert_eq!(result.details["cells"][0]["status"], "error");
+        assert!(result_text(&result).contains("could not be decoded"));
+    }
+    let mut builder = cell_builder(Arc::new(PassThrough), None, 20_480, 16_384);
+    builder
+        .display(
+            "image/png",
+            &base64::engine::general_purpose::STANDARD.encode(&valid),
+        )
+        .await
+        .unwrap();
+    let result = builder
+        .finalize(&serde_json::json!({"type":"result","ok":true,"durationMs":1}))
+        .await
+        .unwrap();
+    assert!(has_image(&result));
+    assert!(result.details.get("isError").is_none());
+}
+
+/// senpi#8092 artifact-cap-and-inline-cap.test.ts (C6): a 10 MB cell's inline text stays within
+/// 36,864 B (20,480 head + 16,384 tail) and names the kept/total sizes and the artifact path.
+#[tokio::test]
+async fn inline_cell_text_is_capped_at_head_plus_tail_bytes() {
+    let defaults = maho_codemode::config::settings::CodemodeOutputSink::default();
+    assert_eq!(defaults.head_bytes as usize, 20_480);
+    assert_eq!(defaults.tail_bytes as usize, 16_384);
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = cell_builder(
+        Arc::new(Sdk),
+        Some(dir.path().join("eval.log")),
+        defaults.head_bytes as usize,
+        defaults.tail_bytes as usize,
+    );
+    let line = format!("{}\n", "0123456789".repeat(10));
+    for index in 0..10 {
+        builder
+            .push(&format!(
+                "CHUNK-{index}-START\n{}CHUNK-{index}-END\n",
+                line.repeat(10_200)
+            ))
+            .await
+            .unwrap();
+    }
+    let result = builder
+        .finalize(&serde_json::json!({"type":"result","ok":true,"durationMs":1}))
+        .await
+        .unwrap();
+    let text = result_text(&result);
+    let meta = &result.details["meta"];
+    assert!(text.len() <= 36_864, "{}", text.len());
+    assert!(text.contains("CHUNK-0-START"));
+    assert!(text.contains("CHUNK-9-END"));
+    assert!(text.contains(&format!(
+        "kept {} of {} bytes",
+        meta["outputBytes"], meta["totalBytes"]
+    )));
+    let artifact = meta["artifactId"].as_str().expect("artifact path");
+    assert!(text.contains(artifact));
+}
+
+/// senpi#8092 (C6): with `outputSink.tailBytes` 0 the head stays intact and the text fits the head cap.
+#[tokio::test]
+async fn zero_tail_bytes_keeps_the_head_within_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut builder = cell_builder(Arc::new(Sdk), Some(dir.path().join("eval.log")), 2_048, 0);
+    builder
+        .push(&format!("HEAD-ZERO-TAIL\n{}\n", "x".repeat(40)).repeat(1_000))
+        .await
+        .unwrap();
+    let result = builder
+        .finalize(&serde_json::json!({"type":"result","ok":true,"durationMs":1}))
+        .await
+        .unwrap();
+    let text = result_text(&result);
+    assert!(text.contains("HEAD-ZERO-TAIL"));
+    assert!(text.len() <= 2_048, "{}", text.len());
 }

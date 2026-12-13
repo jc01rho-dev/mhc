@@ -780,3 +780,72 @@ async fn interrupting_an_unknown_cell_reports_cell_not_found() {
     kernel.close().await.unwrap();
     assert_eq!(outcome.unwrap(), (true, Some("cell not found".to_owned())));
 }
+
+/// senpi#8092 eval-image-payload-guard.test.ts (omo#12185): image base64 in a returned value and in a
+/// logged value becomes an omitted marker, so a 440 KB screenshot payload stays under 2 KB of text;
+/// non-image base64 and BM-prefixed text buffers are not redacted.
+#[tokio::test]
+async fn image_payloads_are_redacted_from_value_repr_and_logs() {
+    let kernel = JavaScriptKernel::start(
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        "bun-image-redaction",
+        4,
+        None,
+    )
+    .await
+    .unwrap();
+    let screenshot = r#"globalThis.shot = { text: "screenshot desktop 1280x720", details: { width: 1280, height: 720 }, images: [{ mimeType: "image/png", dataBase64: "iVBORw0KGgo" + "A".repeat(440000) }], hasError: false };"#;
+    let (returned, _) = run_capturing_text(&kernel, "returned", format!("{screenshot} shot")).await;
+    assert_eq!(returned["ok"], true, "{returned}");
+    let repr = returned["valueRepr"].as_str().expect("value repr");
+    assert!(repr.len() <= 2_048, "{}", repr.len());
+    assert!(!repr.contains(&"A".repeat(128)));
+    assert!(repr.contains("image/png"));
+
+    let (logged, stdout) = run_capturing_text(
+        &kernel,
+        "logged",
+        format!("{screenshot} console.log(shot);"),
+    )
+    .await;
+    assert_eq!(logged["ok"], true, "{logged}");
+    assert!(stdout.len() <= 2_048, "{}", stdout.len());
+    assert!(stdout.contains("image/png"));
+    assert!(!stdout.contains(&"A".repeat(128)));
+
+    let (kept, _) = run_capturing_text(
+        &kernel,
+        "kept",
+        r#"({ doc: { mimeType: "application/pdf", dataBase64: "JVBERi0xLjQK" + "B".repeat(120) }, bmText: Buffer.from("BM25 ranking algorithm notes and benchmarks") })"#.into(),
+    )
+    .await;
+    assert_eq!(kept["ok"], true, "{kept}");
+    let repr = kept["valueRepr"].as_str().expect("value repr");
+    assert!(repr.contains("JVBERi0xLjQK"));
+    assert!(!repr.contains("omitted; use display()"));
+    kernel.close().await.unwrap();
+}
+
+async fn run_capturing_text(
+    kernel: &JavaScriptKernel,
+    cell_id: &str,
+    code: String,
+) -> (serde_json::Value, String) {
+    let mut text = String::new();
+    let result = kernel
+        .run(
+            KernelRunInput {
+                cell_id: cell_id.into(),
+                code,
+                timeout_ms: Some(10_000),
+            },
+            |message| {
+                if message["type"] == "text" {
+                    text.push_str(message["data"].as_str().unwrap_or(""));
+                }
+            },
+        )
+        .await
+        .expect("kernel run");
+    (result, text)
+}
