@@ -10,11 +10,19 @@ pub fn marshal_tool_result(result: &AgentToolResult) -> Value {
     let mut images = Vec::new();
     for part in &result.content {
         match part {
-            ContentBlock::Text(content) => texts.push(content.text.as_str()),
+            // The empty-output placeholder is not output (senpi#7209). Other model-only parts stay: a read's
+            // injected AGENTS.md and project rules are recorded as delivered, and the cell's text is how they
+            // reach the model.
+            ContentBlock::Text(content)
+                if !maho_tools::model_only_text::block_is_empty_output_placeholder(part) =>
+            {
+                texts.push(content.text.as_str());
+            }
             ContentBlock::Image(content) => {
                 images.push(json!({"mimeType": content.mime_type, "dataBase64": content.data}))
             }
-            ContentBlock::Thinking(_)
+            ContentBlock::Text(_)
+            | ContentBlock::Thinking(_)
             | ContentBlock::ToolCall(_)
             | ContentBlock::ProviderNative(_) => {}
         }

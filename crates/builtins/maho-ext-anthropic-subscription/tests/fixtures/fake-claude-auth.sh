@@ -23,24 +23,28 @@ case "$MODE" in
     closed-stdin)
         /usr/bin/mkfifo "$HOME/blocked"
         exec 0<&- ;;
-    browser|inline|terminal|foreign|wrong-prefix|exit-one|paste)
+    browser|inline|terminal|foreign|wrong-prefix|exit-one|paste|split|paste-split)
         "$BROWSER" "$auto" ;;
 esac
 
 case "$MODE" in
     terminal) printf "If the browser didn't open, visit: \033]8;;%s\033\\\\%s\033]8;;\033\\\\\r\n" "$manual" "$manual" ;;
     paste) printf "If the browser didn't open, visit: \033]8;;%s\007%s\033]8;;\007\n" "$manual" "$manual" ;;
+    # 2.1.337 (SDK 0.3.337) prints the copy-code URL on its own line after the prompt (senpi#7173).
+    split|paste-split) printf "If the browser didn't open, visit:\n%s\n" "$manual" ;;
     *) printf "If the browser didn't open, visit: %s\n" "$manual" ;;
 esac
 case "$MODE" in
     hang) IFS= read -r ignored; exit 2 ;;
     closed-stdin) exec /bin/cat "$HOME/blocked" ;;
-    paste|silent)
+    paste|paste-split|silent)
         IFS= read -r code || exit 2
         printf '%s\n' "$code" >> "$RECORD"
-        [ "$MODE" = paste ] || exit 0 ;;
+        case "$MODE" in paste|paste-split) ;; *) exit 0 ;; esac ;;
     org) printf '%s\n' 'OAuth login failed: cli_auth_login_org_not_allowed' >&2; exit 1 ;;
     provider) printf '%s\n' 'OAuth login failed: cli_auth_login_provider_not_allowed' >&2; exit 1 ;;
+    # 2.1.336: the browser redirect carried `error=access_denied&error_description=account_on_hold` and no code.
+    no-code) printf '%s\n' 'OAuth login failed: No authorization code received' >&2; exit 1 ;;
     oauth) printf '%s\n' 'OAuth login failed (private fixture detail)' >&2; exit 1 ;;
 esac
 case "$MODE" in
