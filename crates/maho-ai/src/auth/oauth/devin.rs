@@ -268,8 +268,18 @@ mod tests {
                 authorize_url: self.authorize_url.clone(),
                 callback_status: self.callback_status.clone(),
                 forged_statuses: self.forged_statuses.clone(),
-                forged: self.forged.clone(),
-                callback_params: self.callback_params.clone(),
+                forged: Mutex::new(
+                    self.forged
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                ),
+                callback_params: Mutex::new(
+                    self.callback_params
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                ),
             }
         }
     }
