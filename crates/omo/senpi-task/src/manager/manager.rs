@@ -380,10 +380,12 @@ fn spawn_grant(grant: Grant) {
 }
 
 /// Per-task listeners told that a settled task reopened itself (`subscribe_self_resumed`).
+type SelfResumedEntry = (u64, Arc<dyn Fn() + Send + Sync>);
+
 #[derive(Default)]
 struct SelfResumedListeners {
     next_id: u64,
-    by_task: HashMap<String, Vec<(u64, Arc<dyn Fn() + Send + Sync>)>>,
+    by_task: HashMap<String, Vec<SelfResumedEntry>>,
 }
 
 /// Cheap cloneable handle onto one manager instance.
