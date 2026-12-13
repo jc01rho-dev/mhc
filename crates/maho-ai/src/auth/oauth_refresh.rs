@@ -59,6 +59,10 @@ pub enum RefreshError {
     /// adopting its tokens on identity alone would link two sign-ins. Fails closed before any exchange.
     #[error("OAuth credential for {0} changed account during refresh")]
     AccountChanged(String),
+    /// senpi#5351 (#7221): the server explicitly refused the refresh grant, so the account needs a new sign-in.
+    /// A timed re-probe cannot fix a refused grant, so the pool holds it without a deadline.
+    #[error("{0}")]
+    RefusedGrant(String),
     #[error("{0}")]
     Aborted(String),
 }
@@ -617,7 +621,8 @@ async fn exchange_and_store(args: ExchangeArgs) -> Result<Option<Credential>, Re
             Err(error) => {
                 // senpi#5033: a refused grant's dead refresh token is removed from storage, never resent.
                 let mut detail = error.to_string();
-                if is_reauthorization_required(&error)
+                let refused = is_reauthorization_required(&error);
+                if refused
                     && let Err(clear_error) =
                         forget_refused_refresh(credentials, provider_id, slot_name, &current).await
                 {
@@ -626,7 +631,13 @@ async fn exchange_and_store(args: ExchangeArgs) -> Result<Option<Credential>, Re
                         " (refused refresh token not cleared: {clear_error})"
                     ));
                 }
-                return Err(RefreshError::Exchange(detail));
+                // senpi#7221: an explicitly refused grant is its own verdict - a timed re-probe cannot fix it,
+                // so the pool must ask for a new sign-in rather than retrying the same dead token.
+                return Err(if refused {
+                    RefreshError::RefusedGrant(detail)
+                } else {
+                    RefreshError::Exchange(detail)
+                });
             }
         },
         Err(_elapsed) => return Err(RefreshError::Exchange("timed out".into())),

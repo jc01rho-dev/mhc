@@ -41,6 +41,10 @@ pub struct CredentialSlotState {
     pub blocked_until: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_reason: Option<BlockReason>,
+    /// senpi#7221: the server explicitly refused this slot's refresh grant, so it stays unavailable until a new
+    /// sign-in replaces the credential - a deadline would only re-send the dead token.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused_grant: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -21,7 +21,11 @@ pub const RETRY_SAME_MAX_ATTEMPTS: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialBlock {
-    AuthError,
+    /// `refusedGrant` (senpi#7221): the server explicitly refused the refresh grant, so the account needs a new
+    /// sign-in and a timed re-probe cannot fix it.
+    AuthError {
+        refused_grant: bool,
+    },
     AccountDisabled,
     RateLimit {
         cooldown_ms: u64,
@@ -176,6 +180,25 @@ static TEMPORARY_FAULT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ABORT: LazyLock<Regex> = LazyLock::new(|| regex(r"\baborted?\b"));
 
+/// The refusal codes a token endpoint answers with when it will never accept the grant itself (senpi#7221).
+/// A client fault (`invalid_client`, `invalid_request`, …) never makes it here: the request itself was wrong,
+/// which a re-login cannot fix, so only the grant's own refusals hold the slot.
+static REFUSED_GRANT_CODES: [&str; 5] = [
+    "invalid_grant",
+    "refresh_token_expired",
+    "refresh_token_invalidated",
+    "refresh_token_reused",
+    "token_revoked",
+];
+
+/// Whether `text` names an explicit refresh-grant refusal, which no timed re-probe can recover from.
+fn is_refused_grant(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    REFUSED_GRANT_CODES
+        .iter()
+        .any(|code| lowered.contains(code))
+}
+
 fn thrown_error(error: &Value) -> maho_ai::utils::error_body::ThrownProviderError {
     use maho_ai::utils::error_body::{SdkErrorShape, ThrownProviderError};
     let Some(object) = error.as_object() else {
@@ -238,13 +261,19 @@ pub fn classify_credential_failure(error: &Value, context: &ClassifyContext) -> 
     let limit_text = coded_limit.is_some() || RATE_LIMIT.is_match(&text) || usage_limit;
     if text.contains(PROVIDER_NOT_CONFIGURED_PREFIX) {
         return CredentialAction::Failover {
-            block: CredentialBlock::AuthError,
+            block: CredentialBlock::AuthError {
+                refused_grant: false,
+            },
         };
     }
     if status == Some(401) || (!provider_fault && status != Some(429) && AUTH_ERROR.is_match(&text))
     {
         return CredentialAction::Failover {
-            block: CredentialBlock::AuthError,
+            // senpi#7221: an explicitly refused refresh grant (`invalid_grant` and friends) is held without a
+            // deadline, because a timed re-probe would only resend the same dead token.
+            block: CredentialBlock::AuthError {
+                refused_grant: is_refused_grant(&text),
+            },
         };
     }
     if status == Some(403) && !limit_text {
@@ -253,7 +282,9 @@ pub fn classify_credential_failure(error: &Value, context: &ClassifyContext) -> 
         }
         return if FORBIDDEN_CREDENTIAL.is_match(&text) {
             CredentialAction::Failover {
-                block: CredentialBlock::AuthError,
+                block: CredentialBlock::AuthError {
+                    refused_grant: false,
+                },
             }
         } else {
             CredentialAction::FailRequest
@@ -367,6 +398,42 @@ mod tests {
         json!({ "status": status, "message": message })
     }
 
+    /// senpi#7221: an `invalid_grant` refresh is refused at the token endpoint, so it blocks the account with no
+    /// deadline; an otherwise-authenticating failure keeps its fifteen-minute re-probe.
+    #[test]
+    fn an_explicitly_refused_refresh_grant_needs_a_new_sign_in() {
+        assert_eq!(
+            classify_credential_failure(
+                &error(401, "invalid_grant: the refresh token has expired"),
+                &ClassifyContext::default()
+            ),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: true
+                }
+            }
+        );
+        assert_eq!(
+            classify_credential_failure(&error(401, "token_revoked"), &ClassifyContext::default()),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: true
+                }
+            }
+        );
+        assert_eq!(
+            classify_credential_failure(
+                &error(401, "invalid api key"),
+                &ClassifyContext::default()
+            ),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
+            }
+        );
+    }
+
     #[test]
     fn provider_fault_auth_words_do_not_disable_credentials() {
         let context = ClassifyContext::default();
@@ -394,7 +461,9 @@ mod tests {
                 &ClassifyContext::default()
             ),
             CredentialAction::Failover {
-                block: CredentialBlock::AuthError
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
             }
         );
         assert_eq!(
@@ -403,7 +472,9 @@ mod tests {
                 &ClassifyContext::default()
             ),
             CredentialAction::Failover {
-                block: CredentialBlock::AuthError
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
             }
         );
         assert_eq!(

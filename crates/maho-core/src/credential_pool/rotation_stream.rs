@@ -116,6 +116,9 @@ fn overlay_state(slot: RotationSlot, state: Option<&CredentialSlotState>) -> Rot
     if let Some(reason) = state.block_reason {
         overlay.slot.block_reason = Some(block_reason_str(reason).to_owned());
     }
+    if state.refused_grant {
+        overlay.slot.refused_grant = true;
+    }
     if let Some(failure_count) = state.failure_count {
         overlay.slot.failure_count = Some(failure_count.min(u64::from(u32::MAX)) as u32);
     }
@@ -372,10 +375,18 @@ pub fn block_patch(
     policy: &RotationPolicy,
 ) -> CredentialSlotState {
     let failure_count = current.and_then(|state| state.failure_count).unwrap_or(0) + 1;
+    // senpi#7221: a refused grant stays refused whatever a sibling request's verdict says; only a new sign-in
+    // clears it.
+    if let Some(state) = current.filter(|state| state.refused_grant) {
+        let mut unchanged = state.clone();
+        unchanged.failure_count = Some(failure_count);
+        return unchanged;
+    }
     let mut patch = CredentialSlotState {
         state_version: current.map(|state| state.state_version).unwrap_or(0),
         blocked_until: None,
         block_reason: None,
+        refused_grant: false,
         failure_count: Some(failure_count),
         last_success_at: current.and_then(|state| state.last_success_at),
         credential_revision: credential_revision.map(str::to_owned),
@@ -391,7 +402,11 @@ pub fn block_patch(
             );
             patch.block_reason = Some(BlockReason::RateLimit);
         }
-        CredentialBlock::AuthError => patch.block_reason = Some(BlockReason::AuthError),
+        CredentialBlock::AuthError { refused_grant } => {
+            patch.block_reason = Some(BlockReason::AuthError);
+            // senpi#7221: a refused grant gets no deadline, so no timed re-probe can resend the dead token.
+            patch.refused_grant = *refused_grant;
+        }
         CredentialBlock::AccountDisabled => patch.block_reason = Some(BlockReason::AccountDisabled),
     }
     patch
@@ -738,7 +753,7 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
                     .env_credential_revision(name, key)
                     .await?,
             ),
-            _ if matches!(block, CredentialBlock::AuthError) => rotation
+            _ if matches!(block, CredentialBlock::AuthError { .. }) => rotation
                 .material_revision
                 .clone()
                 .or(rotation.stored_revision.clone()),
@@ -791,7 +806,9 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
                         lease: None,
                         blocked_until: None,
                         block_reason: None,
-                        // A healthy answer ends the failure run, so a later limit restarts its backoff.
+                        // A healthy answer ends the failure run, so a later limit restarts its backoff. A refused
+                        // grant is different: only a new sign-in replaces it, never a served request (senpi#7221).
+                        refused_grant: current.refused_grant,
                         failure_count: None,
                         ..current.clone()
                     })
@@ -1427,6 +1444,65 @@ mod tests {
         );
     }
 
+    /// senpi#7221: a provider that explicitly refused the refresh grant asks for a new sign-in instead of retrying
+    /// every fifteen minutes, because a timed re-probe can never make the dead grant valid again.
+    #[test]
+    fn a_refused_grant_blocks_its_slot_without_a_deadline() {
+        let policy = RotationPolicy::default();
+        let patch = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: true,
+            },
+            None,
+            1_000,
+            Some("rev-1"),
+            &policy,
+        );
+        assert_eq!(patch.block_reason, Some(BlockReason::AuthError));
+        assert!(patch.refused_grant);
+        assert_eq!(
+            patch.blocked_until, None,
+            "no deadline, so nothing re-probes"
+        );
+        // A slot held without a deadline is unavailable forever, whatever the clock says.
+        let mut slot = RunSlot {
+            name: "a".into(),
+            blocked_until: None,
+            block_reason: Some("auth_error".into()),
+            refused_grant: true,
+            failure_count: Some(1),
+            lease: None,
+            pinned: false,
+        };
+        assert!(!is_available(&slot, 0));
+        assert!(!is_available(&slot, u64::MAX));
+        // A sibling request's verdict never repairs it; only a new sign-in does.
+        let repaired = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: false,
+            },
+            Some(&patch),
+            2_000,
+            Some("rev-1"),
+            &policy,
+        );
+        assert!(repaired.refused_grant);
+        // The overlay carries it to the run slot selection reads.
+        slot.refused_grant = false;
+        let overlayed = overlay_state(
+            RotationSlot {
+                slot,
+                lane: RotationLane::Stored,
+                env_key: None,
+                env_var_name: None,
+                stored_revision: None,
+                material_revision: None,
+            },
+            Some(&patch),
+        );
+        assert!(overlayed.slot.refused_grant);
+    }
+
     #[test]
     fn block_patch_grows_the_failure_count_and_only_rate_limits_get_a_deadline() {
         let policy = RotationPolicy {
@@ -1461,7 +1537,15 @@ mod tests {
         assert_eq!(capped.blocked_until, Some(1_100));
         assert_eq!(capped.failure_count, Some(2));
 
-        let auth = block_patch(&CredentialBlock::AuthError, None, 1_000, None, &policy);
+        let auth = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: false,
+            },
+            None,
+            1_000,
+            None,
+            &policy,
+        );
         assert_eq!(auth.blocked_until, None);
         assert_eq!(auth.block_reason, Some(BlockReason::AuthError));
         let disabled = block_patch(
