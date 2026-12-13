@@ -59,9 +59,26 @@ struct AuthSession {
     actions: Arc<PolicyActions>,
     branch: Vec<SessionEntry>,
 }
+/// Answers auth lookups in order and records the session each one named (`None` for a session-less lookup).
 struct FallbackRegistry(
     std::sync::Mutex<std::collections::VecDeque<Result<ResolvedRequestAuth, ExtensionFailure>>>,
+    std::sync::Mutex<Vec<Option<String>>>,
 );
+impl FallbackRegistry {
+    fn lookup(&self, session_id: Option<&str>) -> ExtensionFuture<'_, ResolvedRequestAuth> {
+        self.1
+            .lock()
+            .expect("auth sessions")
+            .push(session_id.map(str::to_owned));
+        let next = self
+            .0
+            .lock()
+            .expect("fallback auth fixture")
+            .pop_front()
+            .expect("expected remote or local auth lookup");
+        Box::pin(async move { next })
+    }
+}
 impl ModelRegistry for FallbackRegistry {
     fn get_all(&self) -> Vec<Model> {
         Vec::new()
@@ -82,13 +99,14 @@ impl ModelRegistry for FallbackRegistry {
         &'a self,
         _: &'a Model,
     ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
-        Box::pin(async move {
-            self.0
-                .lock()
-                .expect("fallback auth fixture")
-                .pop_front()
-                .expect("expected remote or local auth lookup")
-        })
+        self.lookup(None)
+    }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        _: &'a Model,
+        session_id: &'a str,
+    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
+        self.lookup(Some(session_id))
     }
 }
 struct AuthCheckpointActions;
@@ -1901,7 +1919,11 @@ async fn run_fallback_event_capture() {
             });
         }
         auth.push_back(Err(ExtensionFailure::new("local fallback reached")));
-        ctx.model_registry = Arc::new(FallbackRegistry(std::sync::Mutex::new(auth)));
+        let registry = Arc::new(FallbackRegistry(
+            std::sync::Mutex::new(auth),
+            std::sync::Mutex::default(),
+        ));
+        ctx.model_registry = registry.clone();
         ctx.session_manager = Arc::new(AuthSession {
             actions: Arc::new(PolicyActions::new(policy_settings())),
             branch,
@@ -1973,7 +1995,67 @@ async fn run_fallback_event_capture() {
                 serde_json::json!({"version":1,"action":"remote_fallback","route":"builtin.compaction.openai_remote","requestId":"fallback-request","modelId":if reason=="missing-remote-replay-origin-provenance" {"request-model"} else {"context-model"},"reason":reason})
             ]
         );
+        // senpi#3924: the remote request authenticates as the calling session's account.
+        if !matches!(reason, "branch-compaction" | "not-openai-responses") {
+            assert_eq!(
+                registry.1.lock().expect("auth sessions").first(),
+                Some(&Some("auth-capture".to_owned())),
+                "{reason}"
+            );
+        }
     }
+}
+
+/// senpi#3924 (before_provider_request): replaying a stored remote checkpoint resolves the origin the
+/// request reaches as the calling session's account, never through the session-less lookup.
+#[tokio::test]
+async fn remote_checkpoint_replay_resolves_auth_for_the_calling_session() {
+    let model: Model = serde_json::from_value(serde_json::json!({"id":"context-model","name":"m","api":"openai-responses","provider":"openai","baseUrl":"http://127.0.0.1:1/v1","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":100000,"maxTokens":1000})).expect("replay model");
+    let checkpoint = SessionEntry {
+        id: "checkpoint".into(),
+        parent_id: None,
+        timestamp: String::new(),
+        kind: "compaction".into(),
+        data: serde_json::json!({"summary":"remote","firstKeptEntryId":"checkpoint","tokensBefore":1,"details":{"schema":"senpi.compaction.openai-remote.v1","mode":"openai-remote","provider":"openai","api":"openai-responses","modelId":"context-model","responseId":"r","createdAt":1,"requestInputItemCount":1,"retainedInputItemCount":1,"replacementInput":[{"type":"compaction","encrypted_content":"opaque"}]}}),
+    };
+    let mut ctx = context();
+    ctx.model = Some(model.clone());
+    let registry = Arc::new(FallbackRegistry(
+        std::sync::Mutex::new(std::collections::VecDeque::from([Err(
+            ExtensionFailure::new("auth lookup failed"),
+        )])),
+        std::sync::Mutex::default(),
+    ));
+    ctx.model_registry = registry.clone();
+    ctx.session_manager = Arc::new(AuthSession {
+        actions: Arc::new(PolicyActions::new(policy_settings())),
+        branch: vec![checkpoint],
+    });
+    let runtime = ExtensionRuntime::default();
+    runtime.bind_session_actions(Arc::new(AuthCheckpointActions));
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("compaction", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runtime,
+    );
+    maho_ext_compaction::CompactionExtension.register(&mut api);
+    let mut event = ExtensionEvent::BeforeProviderRequest {
+        payload: serde_json::json!({"model":"context-model","input":[]}),
+        model: Some(model),
+        headers: None,
+    };
+
+    for handler in &api.registered.handlers[&EventKind::BeforeProviderRequest] {
+        handler(&mut event, &ctx)
+            .await
+            .expect("before_provider_request");
+    }
+
+    assert_eq!(
+        *registry.1.lock().expect("auth sessions"),
+        [Some("auth-capture".to_owned())]
+    );
 }
 
 async fn run_model_auth_capture(sse: bool) {
