@@ -7,6 +7,8 @@ use super::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+/// Every request to the authorization server ends within this bound (senpi#7859).
+pub const OAUTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 // Arc-wrapped payloads keep the error cloneable for the cross-caller refresh
 // single-flight (oauth-refresh.ts shares one in-flight promise with every caller).
 #[derive(Debug, Clone, thiserror::Error)]
@@ -719,7 +721,13 @@ pub async fn request_tokens(
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(&form)
         .finish();
-    let response = request.body(body).send().await?;
+    // senpi#7859: every authorization-server request ends within this bound, so an unresponsive server cannot hold
+    // the cross-process token lock.
+    let response = request
+        .timeout(OAUTH_REQUEST_TIMEOUT)
+        .body(body)
+        .send()
+        .await?;
     let status = response.status();
     let body = response.json::<Value>().await?;
     if !status.is_success() {
@@ -727,21 +735,20 @@ pub async fn request_tokens(
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("token_error");
-        let kind = if [
-            "invalid_grant",
-            "invalid_token",
-            "invalid_client",
-            "unauthorized_client",
-        ]
-        .contains(&code)
-        {
-            OAuthFailureKind::InvalidGrant
-        } else {
-            OAuthFailureKind::Transient
-        };
-        return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
-            kind, code,
-        ))));
+        let description = body.get("error_description").and_then(Value::as_str);
+        // The code alone decides what a refusal drops (senpi#7859); the message names the server's answer so an
+        // operator reads the reason, and the class is re-derived from `oauth_error` by the refresh path.
+        let kind = super::oauth_errors::classify_token_endpoint_failure(&body).into();
+        let mut failure = OAuthFlowError::new(kind, code).with_oauth_code(code, description);
+        failure.error.message = format!(
+            "{code}{}",
+            failure
+                .oauth_error_description
+                .as_deref()
+                .map(|description| format!(": {description}"))
+                .unwrap_or_default()
+        );
+        return Err(OAuthRequestError::Flow(Box::new(failure)));
     }
     Ok(serde_json::from_value(body)?)
 }
