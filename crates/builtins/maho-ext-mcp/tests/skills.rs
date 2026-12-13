@@ -98,6 +98,34 @@ fn auth_mode_respects_overrides_headers_and_transport() {
     config.auth = Some(Auth::Disabled(false));
     assert_eq!(resolve_auth_mode(&config), ServerAuthMode::None);
 }
+/// senpi#7855: OAuth autodetect stays on for a server that configures only non-credential headers, so a 401 can start
+/// a sign-in; an Authorization header (any case) still means the header carries the credential.
+#[test]
+fn non_credential_headers_keep_oauth_autodetect_on() {
+    let http = |headers: &[(&str, &str)]| McpServerConfig {
+        transport: Some(Transport::Http),
+        url: Some("https://example.test/mcp".into()),
+        headers: Some(
+            headers
+                .iter()
+                .map(|(name, value)| ((*name).into(), (*value).into()))
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_auth_mode(&http(&[("X-Tenant", "a")])),
+        ServerAuthMode::OAuth
+    );
+    assert_eq!(
+        resolve_auth_mode(&http(&[("authorization", "Bearer k")])),
+        ServerAuthMode::None
+    );
+    assert_eq!(
+        resolve_auth_mode(&http(&[("X-Tenant", "a"), ("AUTHORIZATION", "Bearer k")])),
+        ServerAuthMode::None
+    );
+}
 #[test]
 fn secret_warning_contains_fingerprint_not_header_value() {
     let config = McpServerConfig {
