@@ -329,6 +329,27 @@ pub async fn restore_handover_parked_claim(daemon_dir: &Path, session_path: &str
     }
 }
 
+/// `clearParkedSessionIfUnchanged`: clears the park `read` only while the entry on disk is still exactly `read`, so an
+/// open that re-recorded the session in between (an explicit reopen of a retired session) keeps its new record
+/// (senpi#8094 review). The mutations of one host run one at a time, as every other write here does.
+pub async fn clear_parked_session_if_unchanged(daemon_dir: &Path, read: &HandoverParkedEntry) {
+    let _guard = MUTATIONS.lock().await;
+    let file = entry_file(daemon_dir, &read.session_path);
+    let recorded = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    // Compared on the record as this version reads and writes it, so a file byte-spelling difference is not a rewrite.
+    let unchanged = recorded
+        .and_then(|recorded| {
+            let read = serde_json::to_value(read).ok()?;
+            Some(recorded == read)
+        })
+        .unwrap_or(false);
+    if unchanged {
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
 /// `dropHandoverParkedSessionIfFileGone`.
 pub async fn drop_handover_parked_session_if_file_gone(daemon_dir: &Path, session_path: &str) {
     if Path::new(session_path).exists() {
@@ -531,6 +552,50 @@ mod tests {
         );
         assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
         assert!(file.exists());
+    }
+
+    #[tokio::test]
+    async fn clears_the_one_it_read_and_keeps_a_record_rewritten_since() {
+        let dir = tempfile::tempdir().unwrap();
+        record_handover_parked_session(dir.path(), &entry("/unchanged.jsonl"))
+            .await
+            .unwrap();
+        record_handover_parked_session(dir.path(), &entry("/rewritten.jsonl"))
+            .await
+            .unwrap();
+        let read = read_handover_parked_sessions(dir.path()).await;
+        let unchanged = read
+            .iter()
+            .find(|parked| parked.session_path == "/unchanged.jsonl")
+            .unwrap()
+            .clone();
+        let rewritten = read
+            .iter()
+            .find(|parked| parked.session_path == "/rewritten.jsonl")
+            .unwrap()
+            .clone();
+        // An explicit reopen re-records the session between the read and the clear.
+        let mut reopened = rewritten.clone();
+        reopened.cwd = Some("/elsewhere".into());
+        record_handover_parked_session(dir.path(), &reopened)
+            .await
+            .unwrap();
+
+        clear_parked_session_if_unchanged(dir.path(), &unchanged).await;
+        clear_parked_session_if_unchanged(dir.path(), &rewritten).await;
+
+        let left: Vec<HandoverParkedEntry> = read_handover_parked_sessions(dir.path())
+            .await
+            .into_iter()
+            .filter(|parked| parked.session_path == "/rewritten.jsonl")
+            .collect();
+        assert_eq!(left, vec![reopened]);
+        assert!(
+            !read_handover_parked_sessions(dir.path())
+                .await
+                .iter()
+                .any(|parked| parked.session_path == "/unchanged.jsonl")
+        );
     }
 
     #[tokio::test]

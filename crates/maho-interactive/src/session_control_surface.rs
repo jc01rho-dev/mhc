@@ -374,7 +374,7 @@ mod tests {
                     options: vec![],
                 }],
             },
-            options: Default::default(),
+            options: Box::default(),
             reply,
         });
         let mut samples = vec![WIRE_PROJECTIONS.get()];
