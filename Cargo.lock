@@ -3769,6 +3769,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "getrandom 0.4.2",
  "http-body-util",
  "hyper",

@@ -1,3 +1,5 @@
+import { annotateShellError } from "./shell-error-detail.js";
+
 const SHELL_CONFIG_METHODS = ["env", "cwd", "nothrow", "throws"];
 const SHELL_READ_METHODS = ["text", "json", "lines", "arrayBuffer", "bytes", "blob"];
 // `true | ( … )` hands every command in the template an empty pipe as stdin. The worker thread shares
@@ -40,8 +42,9 @@ function isBunRuntime(bun) {
 function capturedShell(originalShell, options) {
 	const shell = (strings, ...expressions) => {
 		if (!options.isActive()) return originalShell(strings, ...expressions);
+		const command = renderShellCommand(strings, expressions);
 		const promise = originalShell(isolateStdin(strings), ...expressions);
-		return captureShellPromise(promise, options);
+		return captureShellPromise(promise, options, command);
 	};
 	for (const key of Object.keys(originalShell)) shell[key] = originalShell[key];
 	for (const method of SHELL_CONFIG_METHODS) {
@@ -51,6 +54,14 @@ function capturedShell(originalShell, options) {
 		};
 	}
 	return shell;
+}
+
+// The command text a failed cell reports: the template as written, each interpolated value shown as `${…}`. The
+// values are not echoed because they routinely carry secrets (tokens, passwords) that the cell source only names,
+// and the message reaches the model context and the stored session.
+function renderShellCommand(strings, expressions) {
+	if (!Array.isArray(strings)) return String(strings ?? "");
+	return strings.reduce((text, part, index) => text + part + (index < expressions.length ? "${…}" : ""), "");
 }
 
 function isolateStdin(strings) {
@@ -65,7 +76,7 @@ function isolateStdin(strings) {
 	return Object.freeze(Object.assign(cooked, { raw: Object.freeze(raw) }));
 }
 
-function captureShellPromise(promise, options) {
+function captureShellPromise(promise, options, command) {
 	const prototype = Object.getPrototypeOf(promise);
 	let waiting = false;
 	let settled = false;
@@ -108,6 +119,7 @@ function captureShellPromise(promise, options) {
 			(error) => {
 				finish();
 				echoOnce(error);
+				annotateShellError(error, command);
 				if (onRejected) return onRejected(error);
 				throw error;
 			},

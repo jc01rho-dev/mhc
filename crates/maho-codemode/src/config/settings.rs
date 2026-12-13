@@ -71,6 +71,8 @@ impl Default for CodemodeTaskTools {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct CodemodeOutputSink {
     pub head_bytes: f64,
+    /// Inline tail budget (senpi#8092): head + tail is the inline eval cell cap (36,864 B by default).
+    pub tail_bytes: f64,
     pub max_columns: f64,
 }
 
@@ -78,6 +80,7 @@ impl Default for CodemodeOutputSink {
     fn default() -> Self {
         Self {
             head_bytes: 20_480.0,
+            tail_bytes: 16_384.0,
             max_columns: 768.0,
         }
     }
@@ -233,6 +236,7 @@ fn valid_settings(settings: &CodemodeSettings) -> bool {
     .all(|value| value.is_finite() && *value >= 1.0)
         && [
             settings.output_sink.head_bytes,
+            settings.output_sink.tail_bytes,
             settings.output_sink.max_columns,
         ]
         .iter()
