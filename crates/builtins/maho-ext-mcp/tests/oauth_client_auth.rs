@@ -605,11 +605,29 @@ async fn assert_callback_url_is_the_redirect_and_the_listener(
             .await
             .unwrap()
             .status();
+        // senpi#7859: an answer for another sign-in is discarded with a 400, and this sign-in keeps waiting for its
+        // own answer instead of failing on the stranger's.
         assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+        // The test then answers with this sign-in's own state, so the loopback flow can complete.
+        let state = authorization
+            .query_pairs()
+            .find(|(name, _)| name == "state")
+            .map(|(_, value)| value.into_owned())
+            .expect("the authorization URL carries a state");
+        let status = probe
+            .get(format!("{expected}?code=fixture&state={state}"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, reqwest::StatusCode::OK);
         Ok(())
     })
     .await;
-    assert!(result.is_err(), "a forged state never completes the flow");
+    assert!(
+        result.is_ok(),
+        "the sign-in's own answer completes the flow"
+    );
     drop(client);
     server.shutdown().await;
 }
