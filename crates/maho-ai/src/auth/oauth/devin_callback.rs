@@ -1,5 +1,6 @@
 //! Port of senpi packages/ai/src/auth/oauth/devin-callback.ts.
 
+use crate::auth::oauth::authorization_error::OAuthAuthorizationError;
 use crate::auth::oauth::devin_token::exchange_devin_authorization_code;
 use crate::auth::oauth::loopback::{
     LoopbackListener, LoopbackRequest, LoopbackResponse, bind_loopback, callback_host,
@@ -18,6 +19,7 @@ pub const DEVIN_CALLBACK_PATH: &str = "/callback";
 #[derive(Debug, Clone)]
 enum Outcome {
     Credential(Option<OAuthCredential>),
+    Authorization(OAuthAuthorizationError),
     Error(String),
 }
 
@@ -88,6 +90,7 @@ impl DevinCallbackServer {
             if let Some(current) = current {
                 return match current {
                     Outcome::Credential(credential) => Ok(credential),
+                    Outcome::Authorization(error) => Err(error.into()),
                     Outcome::Error(message) => Err(anyhow::anyhow!("{message}")),
                 };
             }
@@ -177,26 +180,27 @@ async fn handle_callback(shared: &Shared, request: LoopbackRequest) -> LoopbackR
         .no_store();
     }
 
-    if let Some(oauth_error) = request.query_param("error") {
-        let description = request
-            .query_param("error_description")
-            .unwrap_or_else(|| oauth_error.clone());
-        shared.finish(Outcome::Error(format!(
-            "Devin authorization failed: {description}"
-        )));
+    // The state guard runs before the error and the code: a forged callback must neither end the
+    // pending login nor reach the token endpoint, so it is refused and the login keeps waiting.
+    let state = request.query_param("state").unwrap_or_default();
+    if state != shared.state {
         return LoopbackResponse::html(
             400,
-            oauth_error_html("Devin authorization was denied.", Some(&description)),
+            oauth_error_html("Devin authorization state mismatch.", None),
         )
         .no_store();
     }
 
-    let state = request.query_param("state").unwrap_or_default();
-    if state != shared.state {
-        shared.finish(Outcome::Error("Devin OAuth callback state mismatch".into()));
+    if request
+        .query_param("error")
+        .is_some_and(|error| !error.is_empty())
+    {
+        let refusal = OAuthAuthorizationError::new("Devin", &request.query);
+        let message = refusal.to_string();
+        shared.finish(Outcome::Authorization(refusal));
         return LoopbackResponse::html(
             400,
-            oauth_error_html("Devin authorization state mismatch.", None),
+            oauth_error_html("Devin authorization was denied.", Some(&message)),
         )
         .no_store();
     }
@@ -295,8 +299,10 @@ mod tests {
         assert_eq!(transport.requests().len(), 1);
     }
 
+    // senpi#8059, senpi#4311: state is checked before the error and the code, so a forged request
+    // neither ends the waiting login nor reaches the token endpoint.
     #[tokio::test]
-    async fn rejects_a_foreign_state_before_spending_the_code() {
+    async fn refuses_forged_callbacks_and_keeps_waiting_for_the_issued_state() {
         let controller = AbortController::new();
         let transport = transport();
         let server = start_devin_callback_server_on_port(
@@ -306,12 +312,54 @@ mod tests {
         )
         .await
         .expect("server");
-        let (status, body) = get(&format!("{}?code=abc&state=other", server.callback_url)).await;
+        for forged in [
+            "?error=access_denied&error_description=forged",
+            "?error=access_denied&state=forged-state",
+            "?code=forged-code&state=forged-state",
+        ] {
+            let (status, _) = get(&format!("{}{forged}", server.callback_url)).await;
+            assert_eq!(status, 400, "{forged}");
+        }
+        let (status, body) = get(&format!("{}?code=abc&state=state-1", server.callback_url)).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("Signed in to Devin"));
+        let credential = server
+            .wait_for_credential()
+            .await
+            .unwrap()
+            .expect("credential");
+        assert_eq!(credential.access, "devin-token");
+        assert_eq!(transport.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_state_matching_error_redirect_with_the_providers_error() {
+        let controller = AbortController::new();
+        let transport = transport();
+        let server = start_devin_callback_server_on_port(
+            input(controller.signal(), "state-1"),
+            0,
+            transport.clone(),
+        )
+        .await
+        .expect("server");
+        let (status, body) = get(&format!(
+            "{}?error=access_denied&error_description=account_on_hold&state=state-1",
+            server.callback_url
+        ))
+        .await;
         assert_eq!(status, 400);
-        assert!(body.contains("Devin authorization state mismatch"));
-        assert!(transport.requests().is_empty());
+        assert!(body.contains("Devin authorization was denied."));
         let error = server.wait_for_credential().await.unwrap_err();
-        assert_eq!(error.to_string(), "Devin OAuth callback state mismatch");
+        let refusal = error
+            .downcast_ref::<OAuthAuthorizationError>()
+            .unwrap_or_else(|| panic!("{error}"));
+        assert_eq!(refusal.error, "access_denied");
+        assert_eq!(
+            refusal.error_description.as_deref(),
+            Some("account_on_hold")
+        );
+        assert!(transport.requests().is_empty());
     }
 
     #[tokio::test]
@@ -335,7 +383,7 @@ mod tests {
         let error = server.wait_for_credential().await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Devin authorization failed: access_denied"
+            "Devin authorization failed (access_denied)"
         );
     }
 

@@ -384,6 +384,7 @@ pub fn stream_anthropic_subscription(
                 },
             };
             let model_json = serde_json::to_value(&model)?; let context_json = serde_json::to_value(&context)?;
+            if let Some(overflow) = crate::cold_seed_budget::fixed_overhead_overflow(context_window, context_json["systemPrompt"].as_str(), context_json.get("tools").filter(|tools| !tools.is_null()), crate::cold_seed_budget::cold_seed_calibration(options.as_ref().and_then(|options| options.stream.session_id.as_deref()))) { return Err(overflow.into()); }
             let resolved = crate::tools::resolve_tools(context_json["tools"].as_array().map(Vec::as_slice));
             mapper.custom_tool_name_to_pi = resolved.to_pi.clone();
             let tool_note = options.as_ref().and_then(|options| options.stream.session_id.as_deref()).and_then(|session| {
