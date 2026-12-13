@@ -1356,6 +1356,17 @@ pub trait ModelRegistry: Send + Sync {
     ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
         self.get_api_key_and_headers(model)
     }
+    /// senpi `getApiKeyAndHeaders(model, { sessionId })` (senpi#3924): auth for a provider call a session makes outside
+    /// its turns (compaction, /btw, look-at, cache keepalive, web search, image generation), resolved as the account
+    /// that session's turns use. The default resolves as for a session-less caller; the production registry overrides
+    /// it.
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        _session_id: &'a str,
+    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
+        self.get_api_key_and_headers(model)
+    }
     fn get_credential_accounts<'a>(
         &'a self,
         _provider: &'a str,

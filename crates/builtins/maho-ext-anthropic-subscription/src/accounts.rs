@@ -71,6 +71,12 @@ pub struct AccountSlot {
 fn is_unset_expiry(expires: &f64) -> bool {
     *expires == 0.0
 }
+/// An account order or a selection strategy names an account by its slot name (senpi#3591, omo#10146).
+impl maho_ai::auth::pool::select::NamedSlot for AccountSlot {
+    fn slot_name(&self) -> &str {
+        &self.name
+    }
+}
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AccountSource {
