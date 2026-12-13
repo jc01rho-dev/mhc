@@ -388,6 +388,58 @@ impl GatewayStoreApi for FailingRereserveStore {
     ) -> Result<(), StoreError> {
         self.inner.record_thread_creation(record, now)
     }
+    fn thread_opener(
+        &self,
+        created: &str,
+    ) -> Result<Option<super::super::store_ledger_ops::ThreadOpener>, StoreError> {
+        self.inner.thread_opener(created)
+    }
+    fn thread_openers(
+        &self,
+        created: &[String],
+    ) -> Result<BTreeMap<String, super::super::store_ledger_ops::ThreadOpener>, StoreError> {
+        self.inner.thread_openers(created)
+    }
+    fn thread_children(
+        &self,
+        creator: &str,
+    ) -> Result<Vec<super::super::store_ledger_ops::ThreadChild>, StoreError> {
+        self.inner.thread_children(creator)
+    }
+    fn hand_over_thread(
+        &self,
+        request: &super::super::store_ledger_ops::HandOverRequest,
+        now: i64,
+    ) -> Result<super::super::store_ledger_ops::HandOverResult, StoreError> {
+        self.inner.hand_over_thread(request, now)
+    }
+    fn set_thread_metadata(
+        &self,
+        durable_id: &str,
+        value: &serde_json::Value,
+        updated_by: Option<&str>,
+        now: i64,
+    ) -> Result<super::super::store_ledger_ops::SetMetadataResult, StoreError> {
+        self.inner
+            .set_thread_metadata(durable_id, value, updated_by, now)
+    }
+    fn thread_metadata(
+        &self,
+        durable_id: &str,
+    ) -> Result<Option<super::super::store_ledger_ops::ThreadMetadata>, StoreError> {
+        self.inner.thread_metadata(durable_id)
+    }
+    fn mark_notice_seen(
+        &self,
+        durable_id: &str,
+        notice_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        self.inner.mark_notice_seen(durable_id, notice_id, now)
+    }
+    fn forget_notice_seen(&self, durable_id: &str, notice_id: &str) -> Result<(), StoreError> {
+        self.inner.forget_notice_seen(durable_id, notice_id)
+    }
 }
 
 fn fixture() -> Fixture {
@@ -429,6 +481,7 @@ fn fixture_with_store(takes_seats: bool, fail_rereserve: bool) -> Fixture {
         })),
         notify: None,
         on_admitted: None,
+        on_notice_admitted: None,
         admit_intake: None,
         wake_gated: None,
     });
@@ -479,6 +532,7 @@ fn send(
             },
             endpoint_kind: None,
             collapse_key: None,
+            notice: None,
         })
         .expect("enqueue");
     assert!(

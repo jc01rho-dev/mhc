@@ -69,10 +69,12 @@ pub fn session_runtime_view(
         // The host's pending question frames are counted by the fanout (`SessionStatusDelivery`).
         pending_questions: 0,
         waiting: session.retry_wait(),
+        hold: crate::session_row_hold::live_row_hold(session),
     }
 }
 
-/// What a worker's last published state contributes (senpi `runtimeView` over `worker.snapshot.state`).
+/// What a worker's last published state contributes (senpi `runtimeView` over `worker.snapshot.state`). A
+/// snapshot's own `hold` (senpi#7583) rides here, since the worker publishes no separate `snapshot.hold`.
 pub fn worker_runtime_view(state: &Value) -> SessionStatusRuntimeView {
     let count = |key: &str| state[key].as_array().map_or(0, Vec::len);
     SessionStatusRuntimeView {
@@ -89,6 +91,7 @@ pub fn worker_runtime_view(state: &Value) -> SessionStatusRuntimeView {
         waiting: state
             .get("retryWait")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        hold: state.get("hold").cloned(),
     }
 }
 

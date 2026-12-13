@@ -212,6 +212,20 @@ fn read_ps_rows(spawn_sync: &KillGuardSpawnSync) -> Option<Vec<ProcessRow>> {
     (!rows.is_empty()).then_some(rows)
 }
 
+#[cfg(target_os = "macos")]
+fn into_process_row(row: maho_tools::darwin_process_table::DarwinRow) -> ProcessRow {
+    ProcessRow {
+        pid: i64::from(row.pid),
+        ppid: i64::from(row.ppid),
+        pgid: i64::from(row.pgid),
+        // macOS does not report the session id through this table (senpi reads 0 there too).
+        sid: 0,
+        uid: row.uid,
+        comm: row.comm,
+        args: row.args,
+    }
+}
+
 fn parse_pids(text: &str) -> Vec<i64> {
     text.lines()
         .map(str::trim)
@@ -220,7 +234,8 @@ fn parse_pids(text: &str) -> Vec<i64> {
         .collect()
 }
 
-/// The production view: `/proc` on Linux (falling back to `ps`), `ps` elsewhere; `None` when neither answers.
+/// The production view: `/proc` on Linux and libproc on macOS (both under `bun:ffi` upstream, in process here), each
+/// falling back to `ps`, and `ps` elsewhere; `None` when nothing answers (senpi#8068).
 pub fn create_process_view(platform: &str, spawn_sync: KillGuardSpawnSync) -> Option<ProcessView> {
     if platform == "win32" {
         return None;
@@ -230,6 +245,20 @@ pub fn create_process_view(platform: &str, spawn_sync: KillGuardSpawnSync) -> Op
     } else {
         None
     };
+    // senpi#8068: libproc and KERN_PROCARGS2 in process, within the judge's own bound; `ps` is the fallback where
+    // the kernel read is unavailable or passes the deadline.
+    #[cfg(target_os = "macos")]
+    {
+        if rows.is_none() && (platform == "darwin" || platform == "macos") {
+            let deadline = Instant::now() + Duration::from_millis(KILL_GUARD_DEADLINE_MS);
+            rows = maho_tools::darwin_process_table::darwin_rows_within(
+                &maho_tools::darwin_process_table::kernel_source(),
+                maho_tools::darwin_process_table::own_process(),
+                &|| Instant::now() > deadline,
+            )
+            .map(|rows| rows.into_iter().map(into_process_row).collect());
+        }
+    }
     if rows.is_none() {
         rows = read_ps_rows(&spawn_sync);
     }
