@@ -1,6 +1,347 @@
 use super::repo_maintenance::*;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn counts(repo: &Path) -> (usize, usize) {
+    let output = git(repo, &["count-objects", "-v"]);
+    let field = |name: &str| {
+        output
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix(name)
+                    .and_then(|value| value.parse::<usize>().ok())
+            })
+            .unwrap_or(0)
+    };
+    (field("count: "), field("packs: "))
+}
+
+fn init_repo(root: &Path) {
+    git(root, &["init", "-q", "--initial-branch=main"]);
+    // Fixture commits must not leave detached auto-maintenance writers outside the test's control.
+    git(root, &["config", "maintenance.auto", "false"]);
+    git(root, &["config", "gc.auto", "0"]);
+    git(root, &["config", "user.name", "Fixture"]);
+    git(root, &["config", "user.email", "fixture@example.org"]);
+}
+
+fn options(min_loose_objects: usize) -> GitMaintenanceOptions {
+    GitMaintenanceOptions {
+        min_loose_objects,
+        timeout_ms: 60_000,
+        executable: None,
+    }
+}
+
+#[test]
+fn given_a_repo_at_sixteen_packs_when_maintenance_runs_then_the_transfer_packs_fold_into_one() {
+    let root = tempfile::tempdir().unwrap();
+    init_repo(root.path());
+    for round in 0..16 {
+        std::fs::write(root.path().join("memory.md"), format!("round {round}\n")).unwrap();
+        git(root.path(), &["add", "-A"]);
+        git(root.path(), &["commit", "-qm", &format!("round {round}")]);
+        git(root.path(), &["repack", "-q"]);
+    }
+    let (_, packs_before) = counts(root.path());
+    assert_eq!(packs_before, 16);
+
+    let result =
+        run_memory_repo_maintenance(root.path(), &options(usize::MAX), &AtomicBool::new(false))
+            .expect("maintenance");
+
+    let (_, packs_after) = counts(root.path());
+    assert_eq!(packs_after, 1);
+    match result {
+        GitMaintenanceResult::Skipped {
+            packs_before: before,
+            packs_after: after,
+            ..
+        } => assert_eq!((before, after), (16, 1)),
+        other => panic!("expected a skipped loose pass, got {other:?}"),
+    }
+    assert!(
+        !git(root.path(), &["log", "--format=%s"]).is_empty(),
+        "history survives the fold"
+    );
+}
+
+#[test]
+fn given_a_repo_with_loose_objects_under_the_pack_bound_when_maintenance_runs_then_the_loose_pass_packs_them()
+ {
+    let root = tempfile::tempdir().unwrap();
+    init_repo(root.path());
+    for index in 0..8 {
+        std::fs::write(root.path().join(format!("note-{index}.md")), "note\n").unwrap();
+    }
+    git(root.path(), &["add", "-A"]);
+    git(root.path(), &["commit", "-qm", "loose"]);
+    let (loose_before, packs_before) = counts(root.path());
+    assert!(loose_before > 0);
+    assert!(packs_before < 16);
+
+    let result = run_memory_repo_maintenance(root.path(), &options(1), &AtomicBool::new(false))
+        .expect("maintenance");
+
+    let (loose_after, _) = counts(root.path());
+    assert!(loose_after < loose_before);
+    assert_eq!(
+        result,
+        GitMaintenanceResult::Packed {
+            loose_objects_before: loose_before,
+            loose_objects_after: loose_after,
+        }
+    );
+}
+
+#[test]
+fn given_a_healthy_repo_under_the_pack_bound_when_maintenance_runs_then_no_repack_happens() {
+    let root = tempfile::tempdir().unwrap();
+    init_repo(root.path());
+    std::fs::write(root.path().join("memory.md"), "one\n").unwrap();
+    git(root.path(), &["add", "-A"]);
+    git(root.path(), &["commit", "-qm", "one"]);
+    git(root.path(), &["repack", "-q"]);
+    let (_, packs_before) = counts(root.path());
+    assert_eq!(packs_before, 1);
+
+    let result =
+        run_memory_repo_maintenance(root.path(), &options(usize::MAX), &AtomicBool::new(false))
+            .expect("maintenance");
+
+    let (_, packs_after) = counts(root.path());
+    assert_eq!(packs_after, packs_before);
+    match result {
+        GitMaintenanceResult::Skipped {
+            packs_before: before,
+            packs_after: after,
+            ..
+        } => assert_eq!((before, after), (1, 1)),
+        other => panic!("expected a skipped loose pass, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_a_fold_that_packs_the_loose_objects_when_maintenance_runs_then_the_loose_pass_is_decided_after_it()
+ {
+    let root = tempfile::tempdir().unwrap();
+    init_repo(root.path());
+    for round in 0..16 {
+        std::fs::write(root.path().join("memory.md"), format!("round {round}\n")).unwrap();
+        git(root.path(), &["add", "-A"]);
+        git(root.path(), &["commit", "-qm", &format!("round {round}")]);
+        git(root.path(), &["repack", "-q"]);
+    }
+    // A fresh commit after the last repack leaves loose objects the fold packs (#15429).
+    for index in 0..5 {
+        std::fs::write(root.path().join(format!("extra-{index}.md")), "extra\n").unwrap();
+    }
+    git(root.path(), &["add", "-A"]);
+    git(root.path(), &["commit", "-qm", "loose"]);
+    let (loose_before, packs_before) = counts(root.path());
+    assert_eq!(packs_before, 16);
+    assert!(loose_before > 0);
+
+    // The threshold is the pre-fold count: deciding on it runs the loose pass, while deciding on
+    // the count after the fold skips it.
+    let result =
+        run_memory_repo_maintenance(root.path(), &options(loose_before), &AtomicBool::new(false))
+            .expect("maintenance");
+
+    let (loose_after, packs_after) = counts(root.path());
+    assert!(packs_after < packs_before, "the fold ran");
+    assert!(
+        loose_after < loose_before,
+        "the fold packed the loose objects"
+    );
+    assert_eq!(
+        result,
+        GitMaintenanceResult::Skipped {
+            loose_objects: loose_after,
+            packs_before,
+            packs_after,
+        }
+    );
+}
+
+#[test]
+fn given_an_abandoned_commit_with_an_old_reflog_entry_when_maintenance_runs_then_it_is_pruned_and_a_fresh_object_survives()
+ {
+    let root = tempfile::tempdir().unwrap();
+    init_repo(root.path());
+    let old_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 60 * 24 * 60 * 60;
+    let old_date = format!("{old_seconds} +0000");
+    std::fs::write(root.path().join("draft.md"), "abandoned draft\n").unwrap();
+    git(root.path(), &["add", "draft.md"]);
+    let env = [
+        ("GIT_AUTHOR_DATE", old_date.clone()),
+        ("GIT_COMMITTER_DATE", old_date.clone()),
+    ];
+    let commit = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.args(args).current_dir(root.path());
+        for (key, value) in &env {
+            command.env(key, value);
+        }
+        let output = command.output().expect("git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    commit(&["commit", "-qm", "draft"]);
+    let abandoned = commit(&["rev-parse", "HEAD"]);
+    let abandoned_tree = commit(&["rev-parse", "HEAD^{tree}"]);
+    let abandoned_blob = commit(&["rev-parse", "HEAD:draft.md"]);
+    std::fs::write(root.path().join("draft.md"), "kept memory\n").unwrap();
+    git(root.path(), &["add", "draft.md"]);
+    commit(&["commit", "--amend", "-qm", "kept"]);
+    // Backdate the abandoned objects' files so the prune grace period has passed.
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 60 * 60);
+    for oid in [&abandoned, &abandoned_tree, &abandoned_blob] {
+        let path = root
+            .path()
+            .join(".git")
+            .join("objects")
+            .join(&oid[..2])
+            .join(&oid[2..]);
+        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old_time)).unwrap();
+    }
+    let mut fresh = Command::new("git")
+        .args(["hash-object", "-w", "--stdin"])
+        .current_dir(root.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("hash-object");
+    {
+        use std::io::Write;
+        fresh
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(b"written by a concurrent writer\n")
+            .unwrap();
+    }
+    let fresh = String::from_utf8_lossy(&fresh.wait_with_output().unwrap().stdout)
+        .trim()
+        .to_owned();
+
+    run_memory_repo_maintenance(root.path(), &options(1), &AtomicBool::new(false))
+        .expect("maintenance");
+
+    let exists = |oid: &str| {
+        Command::new("git")
+            .args(["cat-file", "-e", oid])
+            .current_dir(root.path())
+            .output()
+            .expect("cat-file")
+            .status
+            .success()
+    };
+    assert_eq!(
+        [&abandoned, &abandoned_tree, &abandoned_blob].map(|oid| exists(oid)),
+        [false, false, false]
+    );
+    assert!(exists(&fresh));
+    assert_eq!(
+        git(root.path(), &["show", "main:draft.md"]),
+        "kept memory\n"
+    );
+    assert!(!git(root.path(), &["reflog", "show", "--format=%H", "main"]).contains(&abandoned));
+}
+
+#[cfg(unix)]
+#[test]
+fn given_a_running_maintenance_git_when_the_pass_is_stopped_then_its_grandchild_is_stopped_too() {
+    let root = tempfile::tempdir().unwrap();
+    // A fake git that starts a grandchild holding a marker file, then waits on it forever.
+    let marker = root.path().join("grandchild.pid");
+    let executable = root.path().join("git");
+    std::fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\nsh -c 'echo $$ > {}; while :; do sleep 1; done' &\nwait\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut command = Command::new(&executable);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+    let mut child = command.spawn().expect("spawn fake git");
+    let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+    let signal = cancelled.clone();
+    let runner = std::thread::spawn(move || {
+        let result = run_child(&mut child, &["slow"], 0, &signal);
+        (result, child)
+    });
+    // The grandchild publishes its pid; wait for that file, then for the pid to vanish after the
+    // stop. Both waits are bounded by a timeout, never by a fixed delay.
+    let published = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let grandchild = loop {
+        if let Ok(raw) = std::fs::read_to_string(&marker)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < published,
+            "the grandchild never published its pid"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+
+    cancelled.store(true, std::sync::atomic::Ordering::Release);
+    let (result, mut child) = runner.join().unwrap();
+
+    assert!(matches!(result, Err(GitMaintenanceError::Aborted)));
+    assert!(child.try_wait().unwrap().is_some());
+    let gone = || {
+        // SAFETY: signal 0 only probes whether the pid exists. The grandchild is a child of this
+        // test's own fake git, which the stopped pass reaps, so no zombie keeps the pid alive.
+        #[allow(unsafe_code)]
+        let probe = unsafe { libc::kill(grandchild, 0) };
+        probe != 0
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !gone() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        gone(),
+        "the grandchild {grandchild} outlived the stopped pass"
+    );
+}
 
 #[test]
 fn cancellation_is_checked_before_git_spawn() {

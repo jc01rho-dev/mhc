@@ -16,6 +16,8 @@ pub const CONFIG_KEY: &str = "omo.memoryRepository.url";
 
 /// Push log file name relative to the repository's git directory.
 pub const LOG_NAME: &str = "memory-repository-push.log";
+/// The push log keeps only its newest lines (#15429); the post-commit hook trims to this count.
+pub const PUSH_LOG_MAX_LINES: usize = 1000;
 
 /// Set to 1 to run the post-commit push in the foreground.
 pub const SYNC_PUSH_ENV: &str = "OMO_MEMORY_PUSH_SYNC";
@@ -124,6 +126,10 @@ push_to_mirror() {\n\
     git push --quiet \"$url\" \"$branch:$branch\" 2>&1\n\
     echo \"exit=$?\"\n\
   } >> \"$log\" 2>&1\n\
+  # A concurrent push's append can be lost to the trim; the log is diagnostics only.\n\
+  if [ $(( $(wc -l < \"$log\") )) -gt 1000 ]; then\n\
+    tail -n 1000 \"$log\" > \"$log.tmp.$$\" && mv -f \"$log.tmp.$$\" \"$log\"\n\
+  fi\n\
 }\n\
 \n\
 if [ \"$OMO_MEMORY_PUSH_SYNC\" = \"1\" ]; then\n\

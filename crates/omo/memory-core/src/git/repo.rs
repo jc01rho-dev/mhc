@@ -50,6 +50,35 @@ fn no_auto_maintenance_argv(command: &str) -> Vec<String> {
     argv
 }
 
+/// Creates `dir` and its missing parents 0700 whatever the process umask: a memory store is
+/// owner-only, so the directories this call creates never carry group/other bits. An existing
+/// directory keeps the mode it has (the owner-only walk of `ensure_repo_config_defaults` repairs it).
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Writes `content` to `path` 0600 whatever the process umask: a seed note is memory content, so no
+/// other user may read it (upstream writes seeds through `fs/resilient`, which is owner-only).
+fn write_owner_only(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(content)
+}
+
 /// High-level Git repository for memory storage operations.
 #[derive(Clone)]
 pub struct GitMemoryRepo {
@@ -91,7 +120,7 @@ impl GitMemoryRepo {
         options: impl Into<Option<InitializeGitRepoOptions>>,
     ) -> Result<String, GitError> {
         let opts = options.into().unwrap_or_default();
-        fs::create_dir_all(&self.dir).map_err(GitError::Io)?;
+        create_private_dir_all(&self.dir).map_err(GitError::Io)?;
 
         if !self.dir.join(".git").exists() {
             with_git_lock_retry(|| self.git(&["init".to_string()]))?;
@@ -126,9 +155,9 @@ impl GitMemoryRepo {
             let rel = normalize_seed_path(&seed.relative_path)?;
             let full = self.dir.join(&rel);
             if let Some(parent) = full.parent() {
-                fs::create_dir_all(parent).map_err(GitError::Io)?;
+                create_private_dir_all(parent).map_err(GitError::Io)?;
             }
-            fs::write(&full, &seed.content).map_err(GitError::Io)?;
+            write_owner_only(&full, seed.content.as_bytes()).map_err(GitError::Io)?;
             paths.push(rel);
         }
 
