@@ -17,7 +17,8 @@ pub const OPENED_BY_ENTRY: &str = "omo-opened-by";
 pub const METADATA_CONTEXT_KEY: &str = "metadata";
 
 /// Appends one custom entry to the session (`ExtensionApi::append_entry`).
-pub type AppendEntry = dyn Fn(&str, Option<Value>) -> Result<(), maho_ext_api::ExtensionFailure>;
+pub type AppendEntry<'a> =
+    dyn Fn(&str, Option<Value>) -> Result<(), maho_ext_api::ExtensionFailure> + 'a;
 
 /// The session that opened a new thread and its device (#15221 row 25), carried on the context like
 /// `initial_skills`.
@@ -126,7 +127,7 @@ pub fn record_opened_by(
     entries: &[maho_ext_api::SessionEntry],
     own: &str,
     this_device: Option<&str>,
-    append: &AppendEntry,
+    append: &AppendEntry<'_>,
     log: &dyn Fn(&str),
 ) {
     let kept = persisted_opener(entries);
