@@ -1,3 +1,4 @@
+use super::detached_cell_manager::{EvalDetachedCellManager, ManagedCellHandle};
 use super::{
     cell_execution::CellExecution,
     cell_handler::{CellBridgeRuntime, CellHandler},
@@ -876,4 +877,46 @@ mod tests {
             tokio::time::Instant::now() + LIVE_REBUILD_INTERVAL
         );
     }
+}
+
+/// Records a detached cell as a job of the running turn (senpi#7986) and releases it when the turn's abort
+/// ends the cell, as senpi-codemode's cells are ended by their turn's abort signal too.
+fn register_detached_cell_job(
+    options: &CreateEvalToolOptions,
+    invocation: &EvalCellInvocation,
+    manager: &Arc<Mutex<EvalDetachedCellManager>>,
+    cell: &ManagedCellHandle,
+) {
+    let Some(register) = options.register_detached_cell_job.as_ref() else {
+        return;
+    };
+    let stop: maho_ext_api::RunBackgroundJobStop = {
+        let manager = manager.clone();
+        let cell_id = invocation.cell_id.clone();
+        Arc::new(move |_turn_id| {
+            let manager = manager.clone();
+            let cell_id = cell_id.clone();
+            Box::pin(async move {
+                let _ = super::detached_cell_manager::EvalDetachedCellManager::stop(
+                    &manager,
+                    &cell_id,
+                    "stopped by interrupt",
+                )
+                .await;
+                Ok(())
+            })
+        })
+    };
+    let description = Some(invocation.input.summary.clone()).filter(|summary| !summary.is_empty());
+    let release = register(invocation.cell_id.clone(), description, stop);
+    let release = Arc::new(std::sync::Mutex::new(Some(release)));
+    invocation.signal.add_abort_listener(move |_| {
+        if let Some(release) = release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            release();
+        }
+    });
 }

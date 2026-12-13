@@ -10,7 +10,9 @@ use crate::{
     prompt::eval_prompt::EvalPromptOptions,
 };
 use maho_ai::utils::abort::AbortSignal;
-use maho_ext_api::{AgentToolResult, EvalHandleHost};
+use maho_ext_api::{
+    AgentToolResult, EvalHandleHost, RunBackgroundJobRelease, RunBackgroundJobStop,
+};
 use maho_tools::definition::KernelPrelude;
 use std::{
     collections::HashMap,
@@ -38,6 +40,11 @@ pub trait EvalKernelManager: Send + Sync {
 }
 pub type CellUpdateCallback = Arc<dyn Fn(AgentToolResult) + Send + Sync>;
 pub type CellSettledCallback = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+/// Records a detached eval cell as a run background job (senpi#7986); the returned release drops the record
+/// once the cell ended on its own.
+pub type DetachedCellJobRegistrar = Arc<
+    dyn Fn(String, Option<String>, RunBackgroundJobStop) -> RunBackgroundJobRelease + Send + Sync,
+>;
 pub type ActiveKernelPreludes = Arc<dyn Fn() -> Result<Vec<KernelPrelude>, String> + Send + Sync>;
 #[derive(Clone)]
 pub struct EvalInvocationContext {
@@ -62,6 +69,9 @@ pub struct CreateEvalToolOptions {
     pub active_kernel_preludes: Option<ActiveKernelPreludes>,
     pub eval_handle_host: Option<Arc<dyn EvalHandleHost>>,
     pub owner_session_id: Option<String>,
+    /// senpi#7986: records a detached cell as a job of the running turn, so `interrupt { background: "stop" }`
+    /// stops and names it.
+    pub register_detached_cell_job: Option<DetachedCellJobRegistrar>,
     pub completion_handles: Arc<crate::bridges::handles::CompletionHandleRegistry>,
 }
 
@@ -88,6 +98,7 @@ impl CreateEvalToolOptions {
             active_kernel_preludes: None,
             eval_handle_host: None,
             owner_session_id: None,
+            register_detached_cell_job: None,
             completion_handles: Arc::new(Default::default()),
         }
     }
