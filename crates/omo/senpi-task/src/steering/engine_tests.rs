@@ -592,14 +592,13 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
     *lock(&fake.unresponsive) = false;
     let distinct = send(&h, SendInput::new(&record.task_id, "a different note"));
     assert!(
-        // The child never acked the uncertain batch, so it stays held for the running turn:
-        // the distinct message queues instead of steering undispatched.
-        matches!(distinct, SendOutcome::Queued { .. })
-            || matches!(distinct, SendOutcome::Steered { .. }),
+        matches!(distinct, SendOutcome::Steered { .. }),
         "{distinct:?}"
     );
+    // Only the revival prompt's own acknowledgment (or an explicit resolution) resolves the
+    // marker (`buildRevived`, engine-policy.ts); a distinct steer proves nothing about it.
     revived = h.load(&record.task_id);
-    assert_eq!(revived.revive_delivery_uncertain, None);
+    assert_eq!(revived.revive_delivery_uncertain, Some(marker));
 }
 
 /// #12077: a stop accepted while the refused prompt was in flight owns the run's ending: the
