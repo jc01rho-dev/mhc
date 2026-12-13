@@ -201,9 +201,10 @@ pub fn session_event_record(
             to,
             chain_key,
             reason,
+            scope,
             limit,
         } => {
-            let mut record = json!({"type":"retry_fallback_applied","from":from,"to":to,"chainKey":chain_key,"reason":reason});
+            let mut record = json!({"type":"retry_fallback_applied","from":from,"to":to,"chainKey":chain_key,"reason":reason,"scope":scope});
             if let Some(limit) = limit {
                 record["limit"] = serde_json::to_value(limit)?;
             }
