@@ -83,10 +83,8 @@ pub async fn exec_command(
                     Err(_) => 1,
                 };
                 #[cfg(unix)]
-                if let Ok(waited_status) = &result {
-                    if status_is_signaled(waited_status) {
-                        killed = true;
-                    }
+                if let Ok(waited_status) = &result && status_is_signaled(waited_status) {
+                    killed = true;
                 }
                 status = Some(waited);
                 exit_drain_deadline = Some(tokio::time::Instant::now() + IDLE_GRACE);
