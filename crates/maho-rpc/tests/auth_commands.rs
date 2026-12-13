@@ -516,13 +516,19 @@ async fn login_start_supplies_this_installations_device_id() {
 /// senpi#7985 (rpc-stop-keep-person-queued.test.ts): a person's Stop (`abort { intent: "stop", keepQueued: true }`)
 /// pauses automatic work as every Stop does, but the person's own queued input runs next once the stopped turn has
 /// ended; the answer names it in `keptClientMessageIds`, and non-person input stays held behind the Stop.
-#[tokio::test]
-async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
+// The kept run drives two full turns through both connections; a debug build needs more than the default
+// test thread's stack for that, so it runs on a large-stack thread like the multi-session turn tests.
+#[test]
+fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
     eprintln!("stop-test: entered");
-    {
-        let probe = 0u8;
-        eprintln!("STACKPROBE entry sp={:p}", &probe);
-    }
     use std::sync::atomic::AtomicUsize;
 
     // The first provider call hangs (publishes nothing); later calls answer at once. Each call's last user text is
@@ -619,14 +625,6 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
         json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
             .to_string();
     let prompt = handler.handle_input_line(&prompt_line);
-    {
-        let probe = 0u8;
-        eprintln!(
-            "STACKPROBE prompt_future_size={} sp={:p}",
-            std::mem::size_of_val(&prompt),
-            &probe
-        );
-    }
     let control = async {
         tokio::time::timeout(std::time::Duration::from_secs(10), first_started.notified())
             .await
@@ -696,4 +694,9 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     );
     input_handler.dispose().await;
     handler.dispose().await;
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

@@ -6671,7 +6671,6 @@ impl AgentSession {
     }
 
     fn refresh_lifecycle(&self) {
-        let _trace = TraceGuard::enter("refresh_lifecycle");
         // Work aborted by dispose() still unwinds afterwards; its edges must not write to the released session file.
         if self.lifecycle_disposed.load(Ordering::SeqCst) {
             return;
@@ -6879,7 +6878,6 @@ impl AgentSession {
     }
 
     fn persist_lifecycle_record(&self, record: &Value) -> Result<(), String> {
-        let _trace = TraceGuard::enter("persist_lifecycle_record");
         // Writes and emits nothing once disposed: the session file is no longer this session's (senpi#4149).
         if self.lifecycle_disposed.load(Ordering::SeqCst) {
             return Ok(());
@@ -7139,7 +7137,6 @@ impl AgentSession {
     }
 
     fn human_input_admitted(&self, kind: HumanInputKind) {
-        let _trace = TraceGuard::enter("human_input_admitted");
         self.lifecycle_human_pending.store(true, Ordering::SeqCst);
         let now = chrono::Utc::now().to_rfc3339();
         lock(&self.lifecycle).human_input(&now, |record| self.persist_lifecycle_record(record));
@@ -7147,7 +7144,6 @@ impl AgentSession {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let event = HumanInputAdmittedEvent { kind, at };
-        let _pre = TraceGuard::enter("before_emit");
         self.event_bus.emit(
             "human_input_admitted",
             &serde_json::json!({"at":at,"kind":format!("{kind:?}")}),
@@ -7160,15 +7156,6 @@ impl AgentSession {
             .map(|(_, l)| Arc::clone(l))
             .collect();
         for listener in listeners {
-            let _trace = TraceGuard::enter("human_listener_call");
-            {
-                let probe = 0u8;
-                eprintln!(
-                    "TRACEMARK listener={} hooksp={:p}",
-                    std::any::TypeId::of::<u8>() == std::any::TypeId::of::<u8>(),
-                    &probe
-                );
-            }
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&event))).is_err()
             {
                 self.session_logger
@@ -9463,7 +9450,6 @@ impl AgentSession {
         images: Option<Vec<ImageContent>>,
         options: QueuedInputOptions,
     ) -> Result<(), String> {
-        let _trace = TraceGuard::enter("follow_up");
         if is_human_input(options.source) {
             self.human_input_admitted(HumanInputKind::FollowUp);
         }
@@ -9556,7 +9542,6 @@ impl AgentSession {
     /// every other queued input stays out of it and is put back afterwards. The kept inputs run in arrival
     /// order (a person's steer with the follow-ups, not steers first).
     fn run_kept_person_queue(&self) {
-        let _trace = TraceGuard::enter("run_kept_person_queue");
         if !self.can_run_kept_person_queue() {
             return;
         }
@@ -25503,11 +25488,6 @@ struct SessionLifecycleHost(std::sync::Weak<AgentSessionInner>);
 
 impl crate::lifecycle_session_binding::LifecycleBindingHost for SessionLifecycleHost {
     fn event(&self, _: &str, _: Value) {
-        let _trace = TraceGuard::enter("lifecycle_host_event");
-        {
-            let probe = 0u8;
-            eprintln!("TRACE lifecycle_host_event sp={:p}", &probe);
-        }
         if let Some(inner) = self.0.upgrade() {
             AgentSession { inner }.refresh_lifecycle();
         }
@@ -25697,28 +25677,3 @@ impl Drop for CompactionHandoffWindow {
 #[cfg(test)]
 #[path = "agent_session_tests.rs"]
 mod tests;
-
-// TEMPORARY depth trace (stack-overflow diagnosis); removed before the fix lands.
-thread_local! {
-    static TRACE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-pub struct TraceGuard;
-impl TraceGuard {
-    pub fn enter(tag: &'static str) -> Self {
-        TRACE_DEPTH.with(|d| {
-            let n = d.get() + 1;
-            d.set(n);
-            let probe = 0u8;
-            eprintln!("TRACE depth={n} {tag} sp={:p}", &probe);
-            if n > 64 {
-                panic!("TRACE depth>64 at {tag}");
-            }
-        });
-        TraceGuard
-    }
-}
-impl Drop for TraceGuard {
-    fn drop(&mut self) {
-        TRACE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    }
-}

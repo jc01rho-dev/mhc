@@ -36,7 +36,6 @@ impl EventBus {
     }
 
     pub fn emit(&self, channel: &str, data: &Value) {
-        let _trace = crate::agent_session::TraceGuard::enter("event_bus_emit");
         let handlers = {
             let guard = self.handlers.lock().expect("event bus lock");
             guard.get(channel).cloned().unwrap_or_default()

@@ -5946,7 +5946,6 @@ impl HostCore {
     /// senpi#7572 `syncAnswererPresence`: tells the session's binding (and its worker) whether one of the run's
     /// designated answerers is attached now.
     fn sync_answerer_presence(&self, session_id: &str) {
-        let _trace = maho_core::agent_session::TraceGuard::enter("sync_answerer_presence");
         if !self.answerers.tracks(session_id) {
             return;
         }
