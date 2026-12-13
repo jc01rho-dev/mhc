@@ -17353,6 +17353,14 @@ async fn impossible_model_switch_leaves_active_model_and_history_unchanged() {
 async fn oversized_transcript_holds_repairable_switch_without_durable_change() {
     let session = keyed_test_session();
     session.agent.set_model(test_model());
+    // With the 32768 reserve default overhead alone uses 45056 of the 64000 window, so the default
+    // 20000 keep would exceed it; keep this case repairable by pinning the keep budget it assumes.
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"keepRecentTokens": 8000}),
+        )]))
+    });
     session
         .agent
         .set_messages(vec![make_user_message(&"x".repeat(200_000), None, None)]);
