@@ -738,7 +738,7 @@ mod tests {
             should_reopen: Some(&should as &(dyn Fn() -> bool + Send + Sync)),
             paths: None,
             on_progress: Some(&on_progress),
-            agent_dir: Some(&agent_dir),
+            agent_dir: Some(agent_dir.clone()),
         };
         tokio::time::pause();
         reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
@@ -794,7 +794,7 @@ mod tests {
             should_reopen: None,
             paths: None,
             on_progress: None,
-            agent_dir: Some(&agent_dir),
+            agent_dir: Some(agent_dir.clone()),
         };
         tokio::time::pause();
         reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
@@ -843,7 +843,7 @@ mod tests {
             should_reopen: None,
             paths: None,
             on_progress: None,
-            agent_dir: Some(&agent_dir),
+            agent_dir: Some(agent_dir.clone()),
         };
         tokio::time::pause();
         let started = tokio::time::Instant::now();
