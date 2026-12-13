@@ -19,6 +19,8 @@ pub struct PooledCredential {
     pub accounts: Option<Vec<CredentialSlot>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<String>>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -88,6 +90,7 @@ mod tests {
                 ..CredentialSlot::default()
             }]),
             pinned: None,
+            order: None,
             extra: Default::default(),
         };
         assert_eq!(pooled.list_slots().len(), 1);
@@ -101,6 +104,7 @@ mod tests {
             expires: None,
             accounts: None,
             pinned: None,
+            order: None,
             extra: Default::default(),
         };
         assert_eq!(flat.list_slots()[0].name, DEFAULT_SLOT_NAME);
@@ -113,6 +117,7 @@ mod tests {
             expires: None,
             accounts: None,
             pinned: None,
+            order: None,
             extra: Default::default(),
         };
         assert!(empty.list_slots().is_empty());

@@ -828,14 +828,10 @@ pub(crate) async fn remove_credential_account_guarded(
             .map_err(|_| "Invalid stored ChatGPT credential".to_owned())?;
         remove_slot(Some(pool), name)
             .map(|mut remaining| {
-                if let Some(order) = remaining
-                    .extra
-                    .get_mut("order")
-                    .and_then(Value::as_array_mut)
-                {
+                if let Some(order) = remaining.order.as_mut() {
                     order.retain(|entry| entry != name);
                     if order.is_empty() {
-                        remaining.extra.remove("order");
+                        remaining.order = None;
                     }
                 }
                 serde_json::to_value(remaining.to_stored_credential())

@@ -249,11 +249,35 @@ pub async fn account_goal_usage(
     })
     .await
 }
+/// How a delivered continuation is accounted (`recordContinuationDelivered` options in upstream
+/// store.ts). The defaults are the plain delivery: streak and counters both count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContinuationDeliveryCounts {
+    pub count_unattended: bool,
+    pub count_streak: bool,
+}
+impl Default for ContinuationDeliveryCounts {
+    fn default() -> Self {
+        Self {
+            count_unattended: true,
+            count_streak: true,
+        }
+    }
+}
+impl ContinuationDeliveryCounts {
+    /// The pre-4085 shape: one bool governed the unattended/no-progress counters; the streak always counted.
+    pub const fn from_count_unattended(count_unattended: bool) -> Self {
+        Self {
+            count_unattended,
+            count_streak: true,
+        }
+    }
+}
 pub async fn record_continuation_delivered(
     reference: &GoalStoreRef,
     signature: &str,
     expected_goal_id: Option<&str>,
-    count_unattended: bool,
+    counts: ContinuationDeliveryCounts,
 ) -> Result<Option<Goal>, GoalError> {
     with_goal_file_lock(reference, |held| async move {
         let Some(mut goal) = read_goal_file(reference)? else {
@@ -265,17 +289,17 @@ pub async fn record_continuation_delivered(
         goal.consecutive_continuations = Some(
             goal.consecutive_continuations
                 .unwrap_or(0)
-                .saturating_add(1),
+                .saturating_add(u64::from(counts.count_streak)),
         );
         goal.unattended_continuations = Some(
             goal.unattended_continuations
                 .unwrap_or(0)
-                .saturating_add(u64::from(count_unattended)),
+                .saturating_add(u64::from(counts.count_unattended)),
         );
         goal.no_progress_continuations = Some(
             goal.no_progress_continuations
                 .unwrap_or(0)
-                .saturating_add(u64::from(count_unattended)),
+                .saturating_add(u64::from(counts.count_unattended)),
         );
         goal.last_continuation_signature = Some(signature.into());
         goal.continuation_stopped_at = None;
@@ -438,9 +462,14 @@ mod tests {
         assert_eq!(original.consecutive_continuations, Some(0));
         assert_eq!(original.unattended_continuations, Some(0));
         assert!(original.last_continuation_signature.is_none());
-        record_continuation_delivered(&reference, "signature", Some(&original.id), true)
-            .await
-            .unwrap();
+        record_continuation_delivered(
+            &reference,
+            "signature",
+            Some(&original.id),
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
         let next = update_goal(
             &reference,
             &GoalUpdate {
@@ -472,14 +501,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reference = reference(&dir);
         let original = create_goal(&reference, "Work", None, 1).await.unwrap();
-        record_continuation_delivered(&reference, "first", Some(&original.id), true)
-            .await
-            .unwrap();
-        let delivered =
-            record_continuation_delivered(&reference, "second", Some(&original.id), true)
-                .await
-                .unwrap()
-                .unwrap();
+        record_continuation_delivered(
+            &reference,
+            "first",
+            Some(&original.id),
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
+        let delivered = record_continuation_delivered(
+            &reference,
+            "second",
+            Some(&original.id),
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(read_goal(&reference).unwrap(), Some(delivered.clone()));
         assert_eq!(delivered.consecutive_continuations, Some(2));
         assert_eq!(delivered.unattended_continuations, Some(2));
@@ -505,10 +543,15 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            record_continuation_delivered(&reference, "stale", Some(&original.id), true)
-                .await
-                .unwrap()
-                .is_none()
+            record_continuation_delivered(
+                &reference,
+                "stale",
+                Some(&original.id),
+                ContinuationDeliveryCounts::from_count_unattended(true)
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         assert_eq!(read_goal(&reference).unwrap(), Some(replacement));
     }
@@ -530,9 +573,14 @@ mod tests {
         .unwrap();
         assert_eq!(completed.completed_at, Some(2));
         assert!(completed.last_started_at.is_none());
-        record_continuation_delivered(&reference, "completed", Some(&first.id), true)
-            .await
-            .unwrap();
+        record_continuation_delivered(
+            &reference,
+            "completed",
+            Some(&first.id),
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
         assert!(
             update_goal(
                 &reference,
@@ -653,11 +701,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reference = reference(&dir);
         let original = create_goal(&reference, "Steady", None, 7).await.unwrap();
-        let delivered =
-            record_continuation_delivered(&reference, "signature", Some(&original.id), true)
-                .await
-                .unwrap()
-                .unwrap();
+        let delivered = record_continuation_delivered(
+            &reference,
+            "signature",
+            Some(&original.id),
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(delivered.updated_at, original.updated_at);
         assert_eq!(
             read_goal(&reference).unwrap().unwrap().updated_at,
@@ -676,10 +728,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reference = reference(&dir);
         assert!(
-            record_continuation_delivered(&reference, "signature", None, true)
-                .await
-                .unwrap()
-                .is_none()
+            record_continuation_delivered(
+                &reference,
+                "signature",
+                None,
+                ContinuationDeliveryCounts::from_count_unattended(true)
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         assert!(
             reset_continuation_streak(&reference, true)
@@ -706,10 +763,15 @@ mod tests {
                 .unwrap()
                 .1
         );
-        let delivered = record_continuation_delivered(&reference, "next", Some(&goal.id), true)
-            .await
-            .unwrap()
-            .unwrap();
+        let delivered = record_continuation_delivered(
+            &reference,
+            "next",
+            Some(&goal.id),
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(delivered.continuation_stopped_at, None);
         assert!(
             record_goal_continuation_stopped(&reference, &delivered, 7000, None)
@@ -873,21 +935,65 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reference = reference(&dir);
         create_goal(&reference, "Work", None, 1).await.unwrap();
-        let result = record_continuation_delivered(&reference, "signature", None, false)
-            .await
-            .unwrap()
-            .unwrap();
+        let result = record_continuation_delivered(
+            &reference,
+            "signature",
+            None,
+            ContinuationDeliveryCounts::from_count_unattended(false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(result.consecutive_continuations, Some(1));
         assert_eq!(result.unattended_continuations, Some(0));
+    }
+    #[tokio::test]
+    async fn limit_wait_delivery_spends_no_continuation_budget() {
+        // senpi#4085: a wake re-checking a limit records the signature but leaves every streak counter untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let reference = reference(&dir);
+        create_goal(&reference, "Work", None, 1).await.unwrap();
+        record_continuation_delivered(
+            &reference,
+            "warm",
+            None,
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
+        let result = record_continuation_delivered(
+            &reference,
+            "recheck",
+            None,
+            ContinuationDeliveryCounts {
+                count_unattended: false,
+                count_streak: false,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.consecutive_continuations, Some(1));
+        assert_eq!(result.unattended_continuations, Some(1));
+        assert_eq!(result.no_progress_continuations, Some(1));
+        assert_eq!(
+            result.last_continuation_signature.as_deref(),
+            Some("recheck")
+        );
     }
     #[tokio::test]
     async fn status_update_resets_continuation_counters() {
         let dir = tempfile::tempdir().unwrap();
         let reference = reference(&dir);
         create_goal(&reference, "Work", None, 1).await.unwrap();
-        record_continuation_delivered(&reference, "signature", None, true)
-            .await
-            .unwrap();
+        record_continuation_delivered(
+            &reference,
+            "signature",
+            None,
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
         let result = update_goal(
             &reference,
             &GoalUpdate {
@@ -928,9 +1034,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let reference = reference(&dir);
         create_goal(&reference, "Work", None, 1).await.unwrap();
-        record_continuation_delivered(&reference, "sig", None, true)
-            .await
-            .unwrap();
+        record_continuation_delivered(
+            &reference,
+            "sig",
+            None,
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
         let result = reset_continuation_streak(&reference, false)
             .await
             .unwrap()
@@ -957,13 +1068,23 @@ mod tests {
         let reference = reference(&dir);
         let goal = create_goal(&reference, "Work", None, 1).await.unwrap();
         assert_eq!(goal.no_progress_continuations, Some(0));
-        record_continuation_delivered(&reference, "a", None, true)
-            .await
-            .unwrap();
-        let exempt = record_continuation_delivered(&reference, "b", None, false)
-            .await
-            .unwrap()
-            .unwrap();
+        record_continuation_delivered(
+            &reference,
+            "a",
+            None,
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
+        let exempt = record_continuation_delivered(
+            &reference,
+            "b",
+            None,
+            ContinuationDeliveryCounts::from_count_unattended(false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(exempt.no_progress_continuations, Some(1));
         let narration = reset_continuation_streak(&reference, false)
             .await
@@ -976,18 +1097,28 @@ mod tests {
             .unwrap();
         assert_eq!(progress.no_progress_continuations, Some(0));
         assert_eq!(progress.unattended_continuations, Some(1));
-        record_continuation_delivered(&reference, "c", None, true)
-            .await
-            .unwrap();
+        record_continuation_delivered(
+            &reference,
+            "c",
+            None,
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
         let input = reset_continuation_streak(&reference, true)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(input.no_progress_continuations, Some(0));
         assert_eq!(input.unattended_continuations, Some(0));
-        record_continuation_delivered(&reference, "d", None, true)
-            .await
-            .unwrap();
+        record_continuation_delivered(
+            &reference,
+            "d",
+            None,
+            ContinuationDeliveryCounts::from_count_unattended(true),
+        )
+        .await
+        .unwrap();
         let current = read_goal(&reference).unwrap().unwrap();
         let (blocked, recorded) = record_goal_continuation_stopped(
             &reference,
