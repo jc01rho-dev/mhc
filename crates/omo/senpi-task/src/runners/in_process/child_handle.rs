@@ -10,6 +10,7 @@ use crate::host::HostError;
 use crate::manager::child_handle::{
     InputIdentity, ManagedChildHandle, ManagedChildListener, Unsubscribe,
 };
+use crate::runners::async_work_hold::PendingAsyncWork;
 use crate::runners::rpc::handle::managed_event;
 use crate::runners::rpc::turn_outcome::extract_assistant_text;
 
@@ -238,34 +239,95 @@ impl TurnObservation {
     }
 }
 
+/// Where the manager-sent turn stands for upstream's `settle` (`async-work-turn.ts`). Upstream settles
+/// a turn the moment `prompt()` resolves, before any later session event; here the reply thread
+/// re-takes the lock after `prompt()` returns, so a turn that starts after the prompted turn's
+/// `agent_end` but before the reply thread settled is set aside as that settle would have read it.
+enum TurnPhase {
+    /// No manager-sent turn is waiting to be settled (a restored handle, or the reply thread settled).
+    Settled,
+    /// The prompt runs: its events, its own `agent_start` included, are its own.
+    Prompting,
+    /// The prompted turn's `agent_end` was seen; the reply thread has not settled it yet.
+    Ended,
+    /// A turn (the work's wake) started after that end, before the reply thread settled: the ended
+    /// turn's observation and the work its settle would have read at that end.
+    Superseded {
+        observation: TurnObservation,
+        work: Option<PendingAsyncWork>,
+    },
+}
+
 struct TrackedState {
     aborted: bool,
     disposed: bool,
     /// A completed turn is held while the child's own async work is pending.
     holding: bool,
-    /// A turn started while held (the work's completion woke the child), and whether it ended.
+    /// The hold's engine turn (the work's completion woke the child) started, and whether it ended.
     woken: bool,
     woken_done: bool,
-    /// Every `agent_start` the observer has seen. The main turn's own start and a wake turn's are
-    /// told apart by counting, not by clearing: a wake that starts and ends in the reply thread's
-    /// gap (prompt returned, lock not yet regained) must survive that gap.
-    starts_seen: u64,
-    /// Starts seen when the current turn began: its own start is the next one, so a larger count at
-    /// arm time means a later turn (a wake) started meanwhile.
-    starts_at_turn_begin: u64,
-    /// The wake the hold is following (its ordinal in `starts_seen`), kept until `hold_once` takes it.
-    followed_start: Option<u64>,
+    phase: TurnPhase,
+    /// upstream `answerWindow`/`latched`: from a turn's `agent_end` until the next `agent_start`, work
+    /// seen pending at that end stays evidence even if it drains before the turn is settled.
+    answer_window: bool,
+    latched: Option<PendingAsyncWork>,
     /// Session events seen while held: the child is doing something, so the hold's bound restarts.
     activity: u64,
-    /// From the turn's end (`agent_end`) until a new `agent_start` supersedes the answer: work seen
-    /// pending at that end stays evidence even if it drains before `prompt()` resolves, so it makes
-    /// no difference whether the work drains just before or just after the turn's idle edge.
-    answer_window: bool,
-    latched: Option<crate::runners::async_work_hold::PendingAsyncWork>,
     turn: u64,
     outcome: Option<RunnerOutcome>,
     outcomes: std::collections::HashMap<u64, RunnerOutcome>,
     observation: TurnObservation,
+}
+
+impl TrackedState {
+    /// upstream `answerWork`: the work a completed answer was given against.
+    fn answer_work(&self, current: Option<PendingAsyncWork>) -> Option<PendingAsyncWork> {
+        if self.answer_window {
+            current.or_else(|| self.latched.clone())
+        } else {
+            current
+        }
+    }
+
+    /// An `agent_start`. While a hold is armed (or the prompted turn has ended and is not settled
+    /// yet) the first one is the work's engine turn: its observation starts clean. It always closes
+    /// the answer window.
+    fn turn_started(&mut self, current: Option<PendingAsyncWork>) {
+        let ended = matches!(self.phase, TurnPhase::Ended);
+        if (self.holding || ended) && !self.woken {
+            // The session's last assistant text when this turn starts (upstream `resetObservation`).
+            let baseline = self
+                .observation
+                .text
+                .clone()
+                .or_else(|| self.observation.baseline.clone());
+            if ended {
+                let work = self.answer_work(current);
+                let observation = std::mem::take(&mut self.observation);
+                self.phase = TurnPhase::Superseded { observation, work };
+            }
+            self.woken = true;
+            self.woken_done = false;
+            self.observation = TurnObservation {
+                baseline,
+                ..TurnObservation::default()
+            };
+        }
+        self.answer_window = false;
+        self.latched = None;
+    }
+
+    /// An `agent_end` that is not retried (upstream `endsTurn`): the window opens on the work pending now.
+    fn turn_ended(&mut self, current: Option<PendingAsyncWork>) {
+        if self.woken {
+            self.woken_done = true;
+        }
+        if matches!(self.phase, TurnPhase::Prompting) {
+            self.phase = TurnPhase::Ended;
+        }
+        self.answer_window = true;
+        self.latched = current;
+    }
 }
 
 struct Tracked {
@@ -329,26 +391,23 @@ fn hold_for_async_work(
     turn: u64,
     completion: ChildCompletionPolicy,
     completed: RunnerOutcome,
+    mut work: PendingAsyncWork,
 ) -> RunnerOutcome {
     let mut outcome = completed;
     loop {
-        // The work the answer was given against: what the session reports now, else what it reported
-        // when the turn ended.
-        let Some(work) = session.pending_async_work().or_else(|| {
-            let state = tracked.lock();
-            state.answer_window.then(|| state.latched.clone()).flatten()
-        }) else {
-            return outcome;
-        };
         match hold_once(session, tracked, turn, completion, work) {
             Held::Gone => return outcome,
             Held::Failed(failure) => return failure,
-            // The woken turn can itself leave work pending.
+            // upstream `settle(next)`: the woken turn's answer is held again while work is pending.
             Held::Woken(woken) => {
-                let completed = matches!(woken, RunnerOutcome::Completed { .. });
+                if !matches!(woken, RunnerOutcome::Completed { .. }) {
+                    return woken;
+                }
                 outcome = woken;
-                if !completed {
-                    return outcome;
+                let current = session.pending_async_work();
+                match tracked.lock().answer_work(current) {
+                    Some(next) => work = next,
+                    None => return outcome,
                 }
             }
         }
@@ -360,7 +419,7 @@ fn hold_once(
     tracked: &Tracked,
     turn: u64,
     completion: ChildCompletionPolicy,
-    work: crate::runners::async_work_hold::PendingAsyncWork,
+    work: PendingAsyncWork,
 ) -> Held {
     use crate::runners::async_work_hold::{
         AsyncWorkHold, HoldStep, abandoned_async_work_outcome, async_work_pending_outcome,
@@ -368,7 +427,6 @@ fn hold_once(
 
     let timing = session.async_work_hold_timing();
     let mut hold = AsyncWorkHold::new(timing, work);
-    let baseline = session.get_last_assistant_text();
     {
         let mut state = tracked.lock();
         if state.aborted {
@@ -377,32 +435,14 @@ fn hold_once(
         if state.turn != turn || state.disposed {
             return Held::Failed(abandoned_async_work_outcome(hold.work()));
         }
-        // Armed by the turn that ended (or by the woken turn that ended before this hold): events
-        // seen since then are kept, so a wake that raced this call is not lost. Which wake is
-        // followed is the ordinal the completion branch recorded; a wake that started after the
-        // branch armed (or after this turn began, when the branch did not run) is followed by its
-        // own start.
+        // Armed since the completion branch (or the woken turn before this round) without a gap, so
+        // a wake that started meanwhile is already in `woken`: it is followed, never cleared.
         state.holding = true;
-        let main_start = state.starts_at_turn_begin + 1;
-        let followed = state
-            .followed_start
-            .or_else(|| (state.starts_seen > main_start).then_some(state.starts_seen));
-        match followed {
-            Some(start) => state.followed_start = Some(start),
-            None => {
-                state.woken = false;
-                state.woken_done = false;
-                state.observation = TurnObservation {
-                    baseline,
-                    ..TurnObservation::default()
-                };
-            }
-        }
     }
     let release = |tracked: &Tracked| tracked.lock().holding = false;
     let mut seen_activity = 0;
     loop {
-        {
+        let woken = {
             let state = tracked.lock();
             let (mut state, _) = tracked
                 .settled
@@ -424,10 +464,8 @@ fn hold_once(
             }
             if state.woken_done {
                 let woken = turn_outcome(session, &state.observation, completion);
-                state.observation = TurnObservation::default();
                 state.woken = false;
                 state.woken_done = false;
-                state.followed_start = None;
                 state.activity = 0;
                 return Held::Woken(woken);
             }
@@ -435,6 +473,11 @@ fn hold_once(
                 seen_activity = state.activity;
                 hold.activity();
             }
+            state.woken
+        };
+        // upstream `hold.disarm()`: while the work's engine turn runs, its end answers, not a confirmation.
+        if woken {
+            continue;
         }
         if let HoldStep::Fail(why) = hold.confirm(session.pending_async_work(), session.is_idle()) {
             release(tracked);
@@ -487,12 +530,10 @@ impl InProcessChildHandle {
                 holding: false,
                 woken: false,
                 woken_done: false,
-                starts_seen: 0,
-                starts_at_turn_begin: 0,
-                followed_start: None,
-                activity: 0,
+                phase: TurnPhase::Settled,
                 answer_window: false,
                 latched: None,
+                activity: 0,
                 turn: 0,
                 outcome: Some(settled_session_outcome(session.as_ref(), &evidence)),
                 outcomes: std::collections::HashMap::new(),
@@ -501,50 +542,31 @@ impl InProcessChildHandle {
             settled: Condvar::new(),
         });
         let observer = Arc::clone(&tracked);
-        let observed_session = Arc::downgrade(&session);
+        let live = Arc::downgrade(&session);
         let unsubscribe = session.subscribe(Arc::new(move |event| {
-            let event_type = event.get("type").and_then(Value::as_str);
-            let ends_turn = event_type == Some("agent_end")
+            let kind = event.get("type").and_then(Value::as_str);
+            let starts = kind == Some("agent_start");
+            // upstream `endsTurn`: an `agent_end` the engine retries does not end the turn.
+            let ends = kind == Some("agent_end")
                 && event.get("willRetry").and_then(Value::as_bool) != Some(true);
-            // Read before taking the tracker's lock: the session answers from its own state.
-            let pending_at_end = if ends_turn {
-                observed_session
-                    .upgrade()
+            // The work pending at this edge, read before taking the lock the reply thread holds
+            // while it calls the session.
+            let current = if starts || ends {
+                live.upgrade()
                     .and_then(|session| session.pending_async_work())
             } else {
                 None
             };
             let mut state = observer.lock();
             state.observation.observe(event);
-            // The window closes only when the follow-up the manager sends starts a turn
-            // (begin_turn), never at any agent_start: a wake that starts in the reply gap is
-            // still the answer this window describes.
-            if ends_turn {
-                state.answer_window = true;
-                // The first end's evidence stands: a wake's own end (pending already drained)
-                // must not clear the work the held answer was given against.
-                if state.latched.is_none() {
-                    state.latched = pending_at_end;
-                }
-            }
-            // The start and end of a turn are recorded whether or not a hold is armed yet, so a
-            // wake turn that started and ended before the hold looked is still adopted by it.
-            match event_type {
-                Some("agent_start") => {
-                    state.starts_seen += 1;
-                    // A new turn's observation starts clean, whatever turn it is: the previous
-                    // turn's text must never be read as this one's answer.
-                    state.observation = TurnObservation::default();
-                    state.woken = true;
-                }
-                Some("agent_end") if state.woken => {
-                    state.woken_done = true;
-                    observer.settled.notify_all();
-                }
-                _ => {}
-            }
             if state.holding {
                 state.activity += 1;
+            }
+            if starts {
+                state.turn_started(current);
+            } else if ends {
+                state.turn_ended(current);
+                observer.settled.notify_all();
             }
         }));
         let native_pause = session.hold_session().map(|hold| {
@@ -736,10 +758,7 @@ impl InProcessChildHandle {
             state.aborted = false;
             state.woken = false;
             state.woken_done = false;
-            state.followed_start = None;
-            state.starts_at_turn_begin = state.starts_seen;
-            state.answer_window = false;
-            state.latched = None;
+            state.phase = TurnPhase::Prompting;
             state.turn += 1;
             state.outcome = None;
             state.observation = TurnObservation {
@@ -758,46 +777,58 @@ impl InProcessChildHandle {
                 Some(identity) => session.prompt_with_identity(&text, identity),
                 None => session.prompt(&text),
             };
-            let outcome = {
+            let current = session.pending_async_work();
+            let (outcome, work) = {
                 let mut state = tracked.lock();
                 if state.turn != turn {
                     state.outcomes.insert(turn, RunnerOutcome::Cancelled);
                     tracked.settled.notify_all();
                     return;
                 }
+                // upstream `settle`, as it ran when `prompt()` resolved: a wake that started in the
+                // gap since then left the ended turn's observation and work set aside, and its own
+                // observation (and `woken`) in place for the hold to follow.
+                let set_aside = match std::mem::replace(&mut state.phase, TurnPhase::Settled) {
+                    TurnPhase::Superseded { observation, work } => Some((observation, work)),
+                    _ => None,
+                };
+                let observation = set_aside
+                    .as_ref()
+                    .map_or(&state.observation, |(observation, _)| observation);
                 let outcome = match prompted {
                     _ if state.aborted => RunnerOutcome::Cancelled,
                     Err(error) => {
                         RunnerOutcome::error(RunnerFailureKind::ChildPromptFailed, error.message)
                     }
-                    Ok(()) => turn_outcome(session.as_ref(), &state.observation, completion),
+                    Ok(()) => turn_outcome(session.as_ref(), observation, completion),
                 };
-                state.observation = TurnObservation::default();
-                // From here a turn the work's completion starts is observed, whatever the session
-                // reports next: the hold is armed before the lock is given up. A wake that already
-                // started in this gap is kept (its ordinal is recorded); the main turn's own start
-                // is not, so the result is never read as a wake of itself.
-                if matches!(outcome, RunnerOutcome::Completed { .. }) {
+                let work = match set_aside {
+                    _ if !matches!(outcome, RunnerOutcome::Completed { .. }) => None,
+                    Some((_, work)) => work,
+                    None => state.answer_work(current),
+                };
+                // The hold is armed before the lock is given up, so a wake starting from here on is
+                // the hold's engine turn.
+                if work.is_some() {
                     state.holding = true;
                     state.activity = 0;
-                    let main_start = state.starts_at_turn_begin + 1;
-                    if state.starts_seen > main_start {
-                        state.followed_start = Some(state.starts_seen);
-                    } else {
-                        state.woken = false;
-                        state.woken_done = false;
-                        state.followed_start = None;
-                    }
                 }
-                outcome
+                (outcome, work)
             };
-            let outcome = if matches!(outcome, RunnerOutcome::Completed { .. }) {
-                let held =
-                    hold_for_async_work(session.as_ref(), &tracked, turn, completion, outcome);
-                tracked.lock().holding = false;
-                held
-            } else {
-                outcome
+            let outcome = match work {
+                Some(work) => {
+                    let held = hold_for_async_work(
+                        session.as_ref(),
+                        &tracked,
+                        turn,
+                        completion,
+                        outcome,
+                        work,
+                    );
+                    tracked.lock().holding = false;
+                    held
+                }
+                None => outcome,
             };
             session.park_idle_memory();
             let mut state = tracked.lock();

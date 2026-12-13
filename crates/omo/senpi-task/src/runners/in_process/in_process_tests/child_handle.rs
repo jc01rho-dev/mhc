@@ -600,9 +600,10 @@ fn given_a_turn_held_for_its_background_work_when_the_session_is_disposed_then_t
     );
 }
 
-/// #10487 (review): the work's wake can start and end in the gap between `prompt()` returning and
-/// the reply thread regaining the tracked lock. The completion branch must not clear it: countdown
-/// keeps the wake, so its answer is adopted even though the work has already drained.
+/// #10487 (review): the work's wake can start and end in the gap between the turn's end (its
+/// `agent_end`, after which `prompt()` returns) and the reply thread regaining the tracked lock. The
+/// completion branch must not clear it: the wake's answer is adopted even though the work has
+/// already drained.
 #[test]
 fn given_a_wake_that_ran_in_the_gap_before_the_reply_thread_regained_the_lock_when_the_work_has_drained_then_the_wake_answers()
  {
@@ -613,8 +614,9 @@ fn given_a_wake_that_ran_in_the_gap_before_the_reply_thread_regained_the_lock_wh
     let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
     fake.wait_prompt_calls(1);
     fake.emit(&assistant_end("still watching the build", "stop", None));
-    // The wake runs while prompt() is still gated: this is the gap the completion branch must not
-    // clear (its ordinal is recorded, its observation kept).
+    fake.emit(&json!({ "type": "agent_end" }));
+    // The wake runs after the turn ended and before the reply thread settles it: this is the gap
+    // the completion branch must not clear (the ended turn is set aside, the wake's observation kept).
     fake.set_pending_work(None);
     fake.emit(&json!({ "type": "agent_start" }));
     fake.emit(&assistant_end("the build is green", "stop", None));
@@ -639,8 +641,9 @@ fn given_a_wake_still_running_in_the_gap_before_the_reply_thread_regained_the_lo
     let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
     fake.wait_prompt_calls(1);
     fake.emit(&assistant_end("still watching the build", "stop", None));
-    // The wake starts while prompt() is still gated, so it is already running when the reply
-    // thread arms the hold.
+    fake.emit(&json!({ "type": "agent_end" }));
+    // The wake starts after the turn ended and before the reply thread settles it, so it is
+    // already running when the reply thread arms the hold.
     fake.set_pending_work(None);
     fake.emit(&json!({ "type": "agent_start" }));
     fake.resolve_prompt();
