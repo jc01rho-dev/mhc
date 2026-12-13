@@ -9,6 +9,7 @@ use regex::Regex;
 use crate::cancel::CancellationToken;
 use crate::errors::{MachineOpError, OpErrorCode};
 use crate::files::glob::WALK_SKIP;
+use crate::files::privacy_protected::WalkGuard;
 use crate::types::{GrepMatch, GrepResult};
 
 const DEFAULT_LIMIT: usize = 100;
@@ -24,7 +25,7 @@ fn read_limit_error(path: &Path, size: u64, limit: u64) -> MachineOpError {
     )
 }
 
-async fn collect_files(root: &Path) -> Vec<PathBuf> {
+async fn collect_files(root: &Path, guard: &WalkGuard) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = VecDeque::from([root.to_path_buf()]);
     while let Some(dir) = pending.pop_front() {
@@ -40,7 +41,10 @@ async fn collect_files(root: &Path) -> Vec<PathBuf> {
                 continue;
             };
             if kind.is_dir() {
-                pending.push_back(dir.join(&name));
+                let full = dir.join(&name);
+                if !guard.skips(&full) {
+                    pending.push_back(full);
+                }
             } else if kind.is_file() {
                 files.push(dir.join(&name));
             }
@@ -51,13 +55,34 @@ async fn collect_files(root: &Path) -> Vec<PathBuf> {
 
 /// Search `root` (a file, or a tree whose symlinks are never followed) for lines matching `pattern`.
 /// Files above `read_max_bytes` are skipped inside a tree and refused when `root` is that file; files
-/// holding a NUL byte are skipped as binary.
+/// holding a NUL byte are skipped as binary. A privacy-protected folder below `root` is never entered
+/// (senpi#7562).
 pub async fn local_grep(
     root: &Path,
     pattern: &str,
     limit: Option<usize>,
     read_max_bytes: u64,
     signal: &CancellationToken,
+) -> Result<GrepResult, MachineOpError> {
+    local_grep_guarded(
+        root,
+        pattern,
+        limit,
+        read_max_bytes,
+        signal,
+        &crate::files::privacy_protected::current_privacy_protected_dirs(),
+    )
+    .await
+}
+
+/// [`local_grep`] under an explicit protected-folder set, so a test never depends on the host's own home.
+pub async fn local_grep_guarded(
+    root: &Path,
+    pattern: &str,
+    limit: Option<usize>,
+    read_max_bytes: u64,
+    signal: &CancellationToken,
+    protected: &crate::files::privacy_protected::ProtectedDirs,
 ) -> Result<GrepResult, MachineOpError> {
     let regex = Regex::new(pattern).map_err(|error| {
         MachineOpError::new(
@@ -79,7 +104,11 @@ pub async fn local_grep(
         }
         vec![root.to_path_buf()]
     } else {
-        collect_files(root).await
+        collect_files(
+            root,
+            &crate::files::privacy_protected::walk_guard(root, protected),
+        )
+        .await
     };
     let mut matches: Vec<GrepMatch> = Vec::new();
     for file in files {

@@ -262,6 +262,68 @@ async fn glob_finds_files_by_pattern_and_search_directory() {
 }
 
 #[tokio::test]
+async fn a_walk_from_home_never_enters_a_macos_privacy_protected_folder() {
+    // senpi#7562: a find or grep from the home directory must not read ~/Downloads (TCC prompts the process).
+    let f = Fixture::create();
+    for directory in ["Downloads", "Library/Mail", "projects"] {
+        std::fs::create_dir_all(f.root.join(directory)).unwrap();
+        std::fs::write(f.root.join(directory).join("match.ts"), "needle").unwrap();
+    }
+    let protected = maho_machine_ops::privacy_protected_dirs("darwin", &f.root);
+    let signal = maho_machine_ops::CancellationToken::new();
+
+    let globbed = maho_machine_ops::files::glob::local_glob_guarded(
+        "*.ts", &f.root, None, &signal, &protected,
+    )
+    .await
+    .unwrap();
+    let mut globbed: Vec<String> = globbed
+        .entries
+        .iter()
+        .map(|entry| {
+            entry
+                .path
+                .strip_prefix(&f.root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    globbed.sort();
+    assert_eq!(globbed, ["dir/a.ts".to_owned(), "projects/match.ts".to_owned()]);
+
+    let grepped = maho_machine_ops::files::grep::local_grep_guarded(
+        &f.root, "needle", None, READ_LIMIT, &signal, &protected,
+    )
+    .await
+    .unwrap();
+    let paths: Vec<_> = grepped.matches.iter().map(|row| row.path.clone()).collect();
+    assert_eq!(paths, [f.root.join("projects").join("match.ts")]);
+}
+
+#[tokio::test]
+async fn a_walk_started_inside_a_protected_folder_still_reads_it() {
+    let f = Fixture::create();
+    std::fs::create_dir_all(f.root.join("Downloads")).unwrap();
+    std::fs::write(f.root.join("Downloads").join("match.ts"), "needle").unwrap();
+    let protected = maho_machine_ops::privacy_protected_dirs("darwin", &f.root);
+    let globbed = maho_machine_ops::files::glob::local_glob_guarded(
+        "*.ts",
+        &f.root.join("Downloads"),
+        None,
+        &maho_machine_ops::CancellationToken::new(),
+        &protected,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        globbed.entries.len(),
+        1,
+        "a search started inside one still reads it"
+    );
+}
+
+#[tokio::test]
 async fn read_max_bytes_does_not_apply_to_glob_stat_and_list() {
     let f = Fixture::create();
     let (files, ctx) = (f.ops.files, f.ctx());
