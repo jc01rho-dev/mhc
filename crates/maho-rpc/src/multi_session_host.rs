@@ -9067,11 +9067,10 @@ done"#
         let agent_dir = temp.path().join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
         let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
-        // The transcript names durable session "d", and its marker is unreadable: the retirement cannot be recorded.
+        // The transcript names durable session "d".
         std::fs::write(&path, "{\"type\":\"session\",\"version\":3,\"id\":\"d\"}\n").unwrap();
         let store = agent_dir.join("retired-sessions");
         std::fs::create_dir_all(&store).unwrap();
-        std::fs::write(store.join("d.json"), "{").unwrap();
         let core = stand_in_worker_core_in(&path, ":;", agent_dir.clone());
         // A park record this close must clear, whichever spelling it was recorded under.
         let daemon_dir = temp.path().join("daemon");
@@ -9101,6 +9100,9 @@ done"#
         let opened = reply_to(&mut client, "o").await;
         assert_eq!(opened["success"], true, "{opened}");
         let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        // Only now is the marker damaged: the session is open, and its retirement read is what the close meets.
+        // (A damaged marker before the open refuses the open itself, which is a different test.)
+        std::fs::write(store.join("d.json"), "{").unwrap();
 
         core.handle(
             Some("c"),

@@ -770,7 +770,7 @@ mod tests {
             *opened_at_boundary
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            [healthy.clone()],
+            std::slice::from_ref(&healthy),
             "the failed pass opened only the park whose store read is sound"
         );
         assert!(
