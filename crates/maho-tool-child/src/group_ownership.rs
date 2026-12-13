@@ -353,7 +353,9 @@ fn darwin_bsd_info(pid: u32) -> Option<[u8; DARWIN_BSDINFO_BYTES]> {
 
 #[cfg(target_os = "macos")]
 fn darwin_pbi_status_of(pid: u32) -> Option<u32> {
-    darwin_bsd_info(pid).as_ref().and_then(darwin_pbi_status)
+    darwin_bsd_info(pid)
+        .as_ref()
+        .and_then(|bytes| darwin_pbi_status(bytes))
 }
 
 /// Whether this build reads the pinned offset correctly: this running process must read as running, once.
