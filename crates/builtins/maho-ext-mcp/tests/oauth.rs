@@ -29,18 +29,24 @@ fn refresh_leeway_follows_the_token_lifetime() {
         obtained_at: Some(0.0),
         ..Default::default()
     };
-    // 300 s token: 60 s leeway (the cap), fresh at 0/200/239 s, stale at 241 s.
-    let long = record(300_000.0);
-    for at in [0.0, 200_000.0, 239_000.0] {
-        assert!(!is_token_stale(Some(&long), at), "fresh at {at}");
+    // 300 s token: 30 s leeway, fresh at 0/260 s, stale from 270 s on.
+    let five_minutes = record(300_000.0);
+    for at in [0.0, 200_000.0, 269_999.0] {
+        assert!(!is_token_stale(Some(&five_minutes), at), "fresh at {at}");
     }
-    assert!(is_token_stale(Some(&long), 241_000.0));
-    // 20 s token: 2 s leeway, fresh at 0/17 s, stale at 19 s.
+    assert!(is_token_stale(Some(&five_minutes), 270_000.0));
+    assert_eq!(refresh_leeway_ms(&five_minutes), 30_000.0);
+    // 20 s token: 2 s leeway, fresh at 0/17 s, stale from 18 s on.
     let short = record(20_000.0);
     assert!(!is_token_stale(Some(&short), 0.0));
     assert!(!is_token_stale(Some(&short), 17_000.0));
-    assert!(is_token_stale(Some(&short), 19_000.0));
+    assert!(is_token_stale(Some(&short), 18_000.0));
     assert_eq!(refresh_leeway_ms(&short), 2_000.0);
+    // 1 h token: a tenth is 6 min, capped at one minute.
+    let hour = record(3_600_000.0);
+    assert!(!is_token_stale(Some(&hour), 3_539_999.0));
+    assert!(is_token_stale(Some(&hour), 3_540_000.0));
+    assert_eq!(refresh_leeway_ms(&hour), MAX_REFRESH_LEEWAY_MS);
     // A record from before obtainedAt was stored: 30 s.
     assert_eq!(
         refresh_leeway_ms(&McpStoredAuth {
