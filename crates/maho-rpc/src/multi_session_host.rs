@@ -1919,7 +1919,9 @@ impl HostCore {
         let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
-        if self.answered.was_answered(connection, id) {
+        // Check-and-claim in one lock: the failure answer takes this id's slot atomically, so a handler answer
+        // cannot slip between the check and the write and duplicate it.
+        if !self.answered.claim_answer(connection, id) {
             return;
         }
         self.respond(
@@ -6863,6 +6865,7 @@ impl AnsweredRequests {
             })
     }
     /// Whether `connection` already took an answer under `id` (asked by the one place that answers a throw).
+    #[cfg(test)]
     fn was_answered(&self, connection: Option<&str>, id: &str) -> bool {
         let connection = connection.unwrap_or_default();
         lock(&self.watching)
@@ -6870,6 +6873,25 @@ impl AnsweredRequests {
             .any(|(watched, watched_id, answered)| {
                 watched.as_str() == connection && watched_id == id && *answered
             })
+    }
+    /// Claims `connection`'s answer slot for `id` in the same lock acquisition that checks it: the one place
+    /// that answers a throw takes the slot atomically, so a handler answer racing the failure answer cannot both
+    /// be written. `false` when the slot was already taken.
+    fn claim_answer(&self, connection: Option<&str>, id: &str) -> bool {
+        let connection = connection.unwrap_or_default();
+        let mut watching = lock(&self.watching);
+        for (watched, watched_id, answered) in watching.iter_mut() {
+            if watched.as_str() == connection && watched_id == id {
+                if *answered {
+                    return false;
+                }
+                *answered = true;
+                return true;
+            }
+        }
+        // No watch is live for this id (the caller is outside `handle`'s watch span): nothing was taken, and the
+        // failure answer is the only one, so claim it outright.
+        true
     }
     /// `connection` took a `type:"response"` value under `id` for writing.
     fn taken(&self, connection: Option<&str>, id: Option<&str>) {
@@ -11243,6 +11265,14 @@ mod tests {
         ledger.taken(Some("c"), Some("r1"));
         assert!(ledger.answered(&watch));
         assert!(ledger.was_answered(Some("c"), "r1"));
+        // Check-and-claim is atomic: a slot the handler already took cannot be claimed for a failure answer, and
+        // a slot claimed once cannot be claimed again.
+        assert!(!ledger.claim_answer(Some("c"), "r1"));
+        let claimed = ledger.watch(Some("c"), Some("r2")).expect("watch");
+        assert!(ledger.claim_answer(Some("c"), "r2"));
+        assert!(!ledger.claim_answer(Some("c"), "r2"));
+        assert!(ledger.answered(&claimed));
+        drop(claimed);
         drop(watch);
         assert!(lock(&ledger.watching).is_empty());
         assert!(ledger.watch(Some("c"), None).is_none());
