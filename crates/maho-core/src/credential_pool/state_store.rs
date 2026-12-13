@@ -650,6 +650,8 @@ mod tests {
             last_success_at: None,
             credential_revision: None,
             lease: None,
+            refused_grant: false,
+            refused_grant: false,
         }
     }
 

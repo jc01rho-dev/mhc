@@ -391,6 +391,8 @@ pub fn block_patch(
         last_success_at: current.and_then(|state| state.last_success_at),
         credential_revision: credential_revision.map(str::to_owned),
         lease: None,
+        refused_grant: false,
+        refused_grant: false,
     };
     match block {
         CredentialBlock::RateLimit { cooldown_ms, .. } => {
@@ -1280,6 +1282,7 @@ mod tests {
                     last_success_at: None,
                     credential_revision: Some("0".repeat(64)),
                     lease: None,
+                    refused_grant: false,
                 })
             })
             .await
@@ -1306,6 +1309,7 @@ mod tests {
                     last_success_at: None,
                     credential_revision: Some(revision),
                     lease: None,
+                    refused_grant: false,
                 })
             })
             .await
@@ -1335,6 +1339,7 @@ mod tests {
                     last_success_at: None,
                     credential_revision: Some(revision),
                     lease: None,
+                    refused_grant: false,
                 })
             })
             .await
