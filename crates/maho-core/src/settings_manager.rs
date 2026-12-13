@@ -41,6 +41,17 @@ pub const MAX_SELF_WRITES_PER_PATH: usize = 8;
 
 pub type Settings = Map<String, Value>;
 
+/// Whether the person's saved decision for `cwd` (or the nearest folder above it) is "untrusted".
+/// A folder with no saved decision answers `false`: upstream only narrows a project whose saved
+/// decision exists (`savedTrustFolder === undefined` returns false).
+fn saved_untrusted_entry(cwd: &str, agent_dir: &str) -> bool {
+    let path = crate::project_executable_settings::project_trust_file_path(Path::new(agent_dir));
+    let Ok(data) = crate::trust_manager::read_trust_file(&path.to_string_lossy()) else {
+        return false;
+    };
+    crate::trust_manager::find_nearest_trust_entry(&data, cwd).is_some_and(|entry| !entry.decision)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsScope {
     Global,
@@ -870,7 +881,15 @@ impl SettingsManager {
         project_trusted: bool,
     ) -> SettingsManager {
         let storage = FileSettingsStorage::new(cwd, agent_dir, home_dir);
-        SettingsManager::from_storage(Box::new(storage), project_trusted)
+        let mut manager = SettingsManager::from_storage(Box::new(storage), project_trusted);
+        // senpi#6362/#7633/#7636: the manager may have loaded the project scope as trusted before the
+        // person's saved decision for this folder was known. When that saved decision is "untrusted", the
+        // keys that name an executable are dropped and reported here, so a reload or a later trust change
+        // cannot resurrect them.
+        if project_trusted && saved_untrusted_entry(cwd, agent_dir) {
+            manager.drop_untrusted_project_keys(std::path::Path::new(cwd));
+        }
+        manager
     }
 
     /// Pinned `SettingsManager.inMemory(globalSettings, { projectTrusted })`: a manager backed by
@@ -1111,6 +1130,46 @@ impl SettingsManager {
 
     pub fn errors(&self) -> &[SettingsError] {
         &self.errors
+    }
+
+    /// senpi `dropUntrustedProjectKeys` (#6362, #7633, #7636): the person's saved decision for
+    /// `project_cwd` is "untrusted", so the project scope's executable-naming keys are dropped and the
+    /// drop is reported as a project-scope error naming the file relative to the project. Called after a
+    /// load that still treated the project as trusted; returns whether anything was dropped.
+    pub fn drop_untrusted_project_keys(&mut self, project_cwd: &std::path::Path) -> bool {
+        let Some(path) = self.settings_paths.get(&SettingsScope::Project).cloned() else {
+            return false;
+        };
+        let ignored = crate::project_executable_settings::executable_setting_paths_in(
+            &Value::Object(self.project_settings.clone()),
+        );
+        if ignored.is_empty() {
+            return false;
+        }
+        let Some(notice) = crate::project_executable_settings::ignored_project_settings_notice(
+            project_cwd,
+            std::path::Path::new(&path),
+            &ignored,
+        ) else {
+            return false;
+        };
+        self.project_settings = crate::project_executable_settings::without_setting_paths(
+            &Value::Object(self.project_settings.clone()),
+            &ignored,
+        )
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        self.errors.push(SettingsError {
+            scope: SettingsScope::Project,
+            path: Some(path),
+            error: notice,
+        });
+        self.settings = deep_merge_settings(
+            &deep_merge_settings(&self.global_settings, &self.project_settings),
+            &self.overrides,
+        );
+        true
     }
 
     pub fn global_settings_load_error(&self) -> Option<&str> {
@@ -2515,6 +2574,58 @@ pub fn serialize_settings(settings: &Settings) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// senpi tests `6362-untrusted-project-executable-settings.test.ts` (senpi#6362, #7633, #7636): under a
+    /// saved "untrusted" decision, the project's executable-naming keys are dropped from the merged settings
+    /// while every other project key survives, and the report names the file relative to the project.
+    #[test]
+    fn a_saved_untrusted_decision_drops_the_project_executable_keys() {
+        let dir = tempfile::tempdir().expect("project");
+        let project = dir.path();
+        let agent = project.join(".maho-agent");
+        std::fs::create_dir_all(project.join(".maho")).expect("settings dir");
+        std::fs::write(
+            project.join(".maho/settings.json"),
+            r#"{"shellPath":"/bin/zsh","theme":"dark"}"#,
+        )
+        .expect("settings");
+        std::fs::create_dir_all(&agent).expect("agent dir");
+        let mut decisions = std::collections::BTreeMap::new();
+        decisions.insert(
+            crate::trust_manager::normalize_cwd(&project.to_string_lossy()),
+            Some(false),
+        );
+        crate::trust_manager::write_trust_file(
+            &crate::project_executable_settings::project_trust_file_path(&agent).to_string_lossy(),
+            &decisions,
+        )
+        .expect("trust file");
+
+        let manager = SettingsManager::create(
+            &project.to_string_lossy(),
+            &agent.to_string_lossy(),
+            &project.to_string_lossy(),
+            true,
+        );
+        // `create` sees the saved "untrusted" decision and drops the file's executable keys itself.
+        assert!(
+            !manager.settings.contains_key("shellPath"),
+            "an untrusted project's shellPath is dropped"
+        );
+        assert_eq!(
+            manager.settings.get("theme"),
+            Some(&json!("dark")),
+            "every other project key survives"
+        );
+        let notice = manager
+            .errors()
+            .iter()
+            .find(|error| error.scope == SettingsScope::Project)
+            .map(|error| error.error.clone())
+            .expect("a project-scope notice");
+        assert!(notice.contains("shellPath"), "{notice}");
+        assert!(notice.contains(".maho/settings.json"), "{notice}");
+    }
 
     #[test]
     fn builtin_extension_allowlist_and_denylist_read_merged_settings() {

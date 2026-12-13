@@ -146,6 +146,7 @@ pub mod moved_sessions;
 pub mod package_identity;
 pub mod pending_input_journal;
 pub mod pi_manifest;
+pub mod project_executable_settings;
 pub mod project_trust;
 pub mod project_trust_folder;
 pub mod prompt_cache_budget;
