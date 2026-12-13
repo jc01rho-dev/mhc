@@ -242,11 +242,9 @@ mod tests {
     }
 
     /// A `RemoteContext` whose sinks record into the returned lines.
-    fn test_context() -> (
-        RemoteContext,
-        Arc<std::sync::Mutex<Vec<String>>>,
-        Arc<std::sync::Mutex<Vec<String>>>,
-    ) {
+    type Lines = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn test_context() -> (RemoteContext, Lines, Lines) {
         let out = Arc::new(std::sync::Mutex::new(Vec::new()));
         let err = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (out_sink, err_sink) = (Arc::clone(&out), Arc::clone(&err));

@@ -169,6 +169,7 @@ async fn the_own_appended_batch_is_taken_without_reading_it_back() {
         adapters::http_transport::{HttpClient, HttpRequest, HttpResponse, StreamResponse},
         ports::PortFuture,
     };
+    use crate::sync::keyring_port::DeviceKeyring;
     struct Counting(Rc<Service>, Rc<Cell<usize>>);
     impl HttpClient for Counting {
         fn send(&self, request: HttpRequest) -> PortFuture<'_, HttpResponse> {

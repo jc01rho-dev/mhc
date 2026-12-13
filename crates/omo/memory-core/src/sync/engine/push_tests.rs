@@ -16,7 +16,7 @@ use crate::sync::engine::{
     ports::{
         AppendRequest, AppendResult, AppendedBatch, BatchPayload, Cancel, Clock, ItemStore,
         PortFuture, PullPage, PulledEntry, RefusalCode, SealedBatch, Sealer, SnapshotRef,
-        StreamHandlers, Transport, Unsubscribe, Verdict, Verifier, WriterLock,
+        StreamHandlers, SyncRepo, Transport, Unsubscribe, Verdict, Verifier, WriterLock,
     },
 };
 
@@ -344,7 +344,7 @@ fn run(device: &Device) -> Result<PushOutcome, Box<dyn std::error::Error>> {
         .enable_time()
         .build()?;
     let local = tokio::task::LocalSet::new();
-    Ok(local.block_on(runtime.handle(), push(&device.deps, &device.journal))?)
+    Ok(local.block_on(&runtime, push(&device.deps, &device.journal))?)
 }
 
 #[test]

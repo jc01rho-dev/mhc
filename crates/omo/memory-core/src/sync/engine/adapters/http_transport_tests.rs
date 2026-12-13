@@ -499,7 +499,9 @@ impl HttpClient for StreamService {
         Box::pin(async {
             Ok(HttpResponse {
                 status: 200,
-                body: r#"{"head":{"seq":0},"oldest_retained_seq":1,"snapshot":null}"#.into_bytes(),
+                body: r#"{"head":{"seq":0},"oldest_retained_seq":1,"snapshot":null}"#
+                    .as_bytes()
+                    .to_vec(),
             })
         })
     }

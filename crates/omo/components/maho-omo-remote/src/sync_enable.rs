@@ -299,7 +299,7 @@ async fn create_phrase_genesis(
             rp_id: memory_core::sync::crypto::recovery_kind::PHRASE_RECOVERY_RP_ID.into(),
             enrollment_nonce: {
                 use base64::Engine as _;
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&nonce)
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce)
             },
             sealing_public_key: keys.public_key_text().0,
             signing_public_key: keys.public_key_text().1,

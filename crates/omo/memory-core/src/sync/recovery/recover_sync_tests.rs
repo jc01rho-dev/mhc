@@ -1,8 +1,7 @@
 //! Source: packages/omo-native/test/sync-cli-recover-switch.test.ts (the engine half).
 
 use super::{
-    RecoveryError, bridge::create_recovery_bridge, recover::*, recover_sync::*, testing::*,
-    write_hold::*,
+    bridge::create_recovery_bridge, recover::*, recover_sync::*, testing::*, write_hold::*,
 };
 use crate::sync::{
     account::{
@@ -41,7 +40,7 @@ impl HttpClient for Service {
             let path = request.url.replace("https://test.invalid", "");
             let body: Value = match request.body.as_deref() {
                 Some(raw) => serde_json::from_slice(raw)
-                    .map_err(|error| RecoveryError::Port(Box::new(error)))?,
+                    .map_err(|error| EngineError::Other(error.to_string()))?,
                 None => Value::Null,
             };
             self.seen
