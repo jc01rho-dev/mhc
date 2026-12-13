@@ -22825,6 +22825,17 @@ impl AgentSession {
         {
             let mut guard = self.extension_runner.lock().await;
             if let Some(runner) = guard.as_mut() {
+                // senpi#7785 (ledger row 150): a bare dispose() delivers `session_shutdown` before retiring the
+                // generation, so a built-in timer (the handoff hint's prompt-cache ping) stops with the session instead
+                // of firing against a stale ctx. Retirement is synchronous, so the handlers' synchronous part runs
+                // here, while their ctx is still live.
+                let event = maho_ext_api::SessionShutdownEvent {
+                    closed: self.closed_on_request.load(Ordering::SeqCst),
+                    reason: maho_ext_api::SessionReason::Quit,
+                    target_session_file: None,
+                    signal: Some(maho_ext_api::AbortSignal::default()),
+                };
+                let _ = runner.emit_session_shutdown_event(event, false).await;
                 runner.invalidate(
                     "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
                 );
