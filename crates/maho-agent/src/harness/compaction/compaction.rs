@@ -275,7 +275,7 @@ pub struct CompactionSettings {
 /// Default compaction settings used by the harness.
 pub const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = CompactionSettings {
     enabled: true,
-    reserve_tokens: 16384,
+    reserve_tokens: 32768,
     keep_recent_tokens: 20000,
 };
 
