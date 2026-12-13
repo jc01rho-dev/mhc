@@ -244,7 +244,11 @@ fn endpoint_answers_at(endpoint: &str, timeout_ms: u64) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     let path = std::path::Path::new(endpoint);
     let bytes = path.as_os_str().as_bytes();
-    if bytes.is_empty() || bytes.len() >= libc::sockaddr_un::MAX_PATH_LEN {
+    let capacity = {
+        let probe: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        probe.sun_path.len()
+    };
+    if bytes.is_empty() || bytes.len() >= capacity {
         return false;
     }
     // SAFETY: `socket` takes plain ints; the result is checked before use and closed exactly once below.
@@ -270,7 +274,9 @@ fn endpoint_connect_bounded(fd: libc::c_int, path: &[u8], timeout_ms: u64) -> bo
     }
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-    addr.sun_path[..path.len()].copy_from_slice(path);
+    for (slot, byte) in addr.sun_path[..path.len()].iter_mut().zip(path) {
+        *slot = *byte as libc::c_char;
+    }
     // SAFETY: `addr` is zero-initialised with family and path set, and len is exactly its used size.
     let len = libc::socklen_t::try_from(std::mem::size_of::<libc::sa_family_t>() + path.len())
         .unwrap_or(0);
