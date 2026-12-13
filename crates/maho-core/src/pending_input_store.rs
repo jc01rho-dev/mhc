@@ -818,7 +818,7 @@ fn catch_recovery<'a>(callback: impl FnOnce() + UnwindSafeRef<'a>) -> Result<(),
 /// A closure the recovery hooks can be wrapped in: implemented for every `FnOnce`, so the bound
 /// above names the call, not the closure's captures (which are all shared references).
 trait UnwindSafeRef<'a>: FnOnce() + 'a {}
-impl<'a, F> UnwindSafeRef<'a> for F where F: FnOnce() + 'a {}
+impl<'a, F> UnwindSafeRef<'a> for F where F: 'a {}
 
 fn panic_message(error: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = error.downcast_ref::<&str>() {
