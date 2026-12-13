@@ -912,8 +912,9 @@ async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
         "the same client is not a replacement"
     );
 
-    let staged =
+    let mut staged =
         json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]});
+    staged["issuer"] = serde_json::Value::String(fixture.issuer.clone());
     flow.save_client_information(staged.clone(), Some(&fixture.issuer))
         .await
         .unwrap();
@@ -974,5 +975,86 @@ async fn a_completed_exchange_promotes_the_staged_client() {
             .and_then(|info| info.get("client_id"))
             .and_then(serde_json::Value::as_str),
         Some("staged-client")
+    );
+}
+
+/// senpi#7859 (`oauth-refresh-classification.test.ts`): what a refused refresh drops follows the RFC 6749 section 5.2
+/// code. A spent grant loses its tokens and keeps the registration; a refused client loses both; any other refusal
+/// keeps the record and asks for a new sign-in.
+#[tokio::test]
+async fn a_refused_refresh_drops_only_what_its_rfc_code_says() {
+    for (code, expect_kind, keeps_client) in [
+        ("invalid_grant", OAuthFailureKind::InvalidGrant, true),
+        ("invalid_token", OAuthFailureKind::InvalidGrant, true),
+        ("invalid_client", OAuthFailureKind::NeedsAuth, false),
+        ("unauthorized_client", OAuthFailureKind::NeedsAuth, false),
+    ] {
+        let fixture = fixture().await;
+        sign_in_registered(&fixture).await;
+        let registered = fixture.store().read().unwrap().unwrap().client_info;
+        assert!(
+            registered.is_some(),
+            "{code}: the fixture registered a client"
+        );
+        expire_soon(&fixture, |_| {});
+        fixture.set(|idp| idp.token_error = Some(code));
+
+        let refused = refresh_manager(&fixture).refresh().await;
+        let Err(OAuthRequestError::Flow(error)) = refused else {
+            panic!("{code}: expected a refusal");
+        };
+        assert_eq!(error.oauth_kind, expect_kind, "{code}");
+        assert!(error.terminal, "{code}");
+        assert_eq!(error.oauth_error.as_deref(), Some(code), "{code}");
+
+        let record = fixture.store().read().unwrap();
+        if keeps_client {
+            let record = record.expect("{code}: the record stays for the next sign-in");
+            assert!(record.access_token.is_none(), "{code}");
+            assert!(record.refresh_token.is_none(), "{code}");
+            assert_eq!(
+                record.client_info, registered,
+                "{code}: the registration survives"
+            );
+            assert_eq!(
+                record.issuer.as_deref(),
+                Some(fixture.issuer.as_str()),
+                "{code}"
+            );
+        } else {
+            let record = record.expect("{code}: the record keeps its discovery");
+            assert!(record.refresh_token.is_none(), "{code}");
+            assert!(
+                record.client_info.is_none(),
+                "{code}: a refused client cannot sign in again"
+            );
+        }
+    }
+}
+
+/// senpi#7859: any other refusal asks for a new sign-in and leaves the stored record exactly as it was.
+#[tokio::test]
+async fn a_refusal_other_than_a_spent_grant_or_client_keeps_the_record() {
+    let fixture = fixture().await;
+    sign_in_registered(&fixture).await;
+    expire_soon(&fixture, |_| {});
+    let before = fixture.store().read().unwrap();
+    fixture.set(|idp| idp.token_error = Some("invalid_target"));
+
+    let refused = refresh_manager(&fixture).refresh().await;
+    let Err(OAuthRequestError::Flow(error)) = refused else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(error.oauth_kind, OAuthFailureKind::NeedsAuth);
+    assert!(error.terminal);
+    assert_eq!(error.oauth_error.as_deref(), Some("invalid_target"));
+    assert!(error.oauth_error_description.as_deref().is_some());
+    assert_eq!(
+        fixture
+            .store()
+            .read()
+            .unwrap()
+            .map(|record| record.access_token),
+        before.map(|record| record.access_token)
     );
 }
