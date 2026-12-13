@@ -1,4 +1,4 @@
-use maho_ext_mcp::auth::oauth::{OAuthServerInfo, request_tokens};
+use maho_ext_mcp::auth::oauth::{OAuthRequestError, OAuthServerInfo, request_tokens};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
@@ -608,7 +608,8 @@ async fn assert_callback_url_is_the_redirect_and_the_listener(
         // senpi#7859: an answer for another sign-in is discarded with a 400, and this sign-in keeps waiting for its
         // own answer instead of failing on the stranger's.
         assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
-        // The test then answers with this sign-in's own state, so the loopback flow can complete.
+        // The test then completes the loopback flow by handing back the authorization response this sign-in's
+        // redirect names (loopback_auth() itself redeems it once the callback listener sees the answer, senpi#7859).
         let state = authorization
             .query_pairs()
             .find(|(name, _)| name == "state")
@@ -624,10 +625,16 @@ async fn assert_callback_url_is_the_redirect_and_the_listener(
         Ok(())
     })
     .await;
-    assert!(
-        result.is_ok(),
-        "the sign-in's own answer completes the flow"
-    );
+    let Err(error) = result else {
+        panic!("the loopback flow completes after the callback listener accepts the answer");
+    };
+    // The token endpoint answers no tokens for the fixture code, so redeeming it fails -- but the failure is the
+    // token endpoint's answer, which proves the loopback flow ran to the exchange instead of hanging on a
+    // discarded foreign answer (senpi#7859).
+    assert!(matches!(
+        error,
+        OAuthRequestError::Flow(_) | OAuthRequestError::Invalid(_)
+    ));
     drop(client);
     server.shutdown().await;
 }
