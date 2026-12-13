@@ -14,35 +14,55 @@ pub fn linearize_output(chunk: &str) -> Result<String, RpcModeOutputError> {
     }
     Ok(output)
 }
+/// The exit code the stdio host ends with once a stream event cannot be projected (senpi#7658).
+const INVALID_STREAM_EVENT_EXIT_CODE: i32 = 1;
+/// Writes one stream event. An event its JSON projection rejects is answered in its place with an
+/// `invalid_stream_event` prompt failure instead of escaping the event flush, and the host must then end:
+/// `Some(exit code)` (senpi `createRpcStdoutSink`).
 async fn write_event(
     output: &mut (impl tokio::io::AsyncWrite + Unpin),
     event: Result<serde_json::Value, serde_json::Error>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<i32>> {
     use tokio::io::AsyncWriteExt;
     let record = event.map_err(std::io::Error::other)?;
-    let wire = crate::json_event::to_json_event(&record).map_err(std::io::Error::other)?;
-    output
-        .write_all(crate::jsonl::serialize_json_line(&wire)?.as_bytes())
-        .await
+    let (line, exit) = match crate::json_event::to_json_event(&record) {
+        Ok(wire) => (crate::jsonl::serialize_json_line(&wire)?, None),
+        Err(error) => {
+            let mut failure = serde_json::json!({
+                "type":"response","command":"prompt","success":false,
+                "errorCode":"invalid_stream_event","error":error.to_string(),
+            });
+            if let Some(session_id) = record.get("sessionId").filter(|id| id.is_string()) {
+                failure["sessionId"] = session_id.clone();
+            }
+            (
+                crate::jsonl::serialize_json_line(&failure)?,
+                Some(INVALID_STREAM_EVENT_EXIT_CODE),
+            )
+        }
+    };
+    output.write_all(line.as_bytes()).await?;
+    Ok(exit)
 }
 async fn finish_command(
     output: &mut (impl tokio::io::AsyncWrite + Unpin),
     events: &mut tokio::sync::mpsc::UnboundedReceiver<Result<serde_json::Value, serde_json::Error>>,
     response: Result<Option<String>, serde_json::Error>,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<i32>> {
     use tokio::io::AsyncWriteExt;
     // Capture a finite prefix. Awaited writes may synchronously enqueue more events.
     let pending = events.len();
+    let mut exit = None;
     for _ in 0..pending {
         let Ok(event) = events.try_recv() else {
             break;
         };
-        write_event(output, event).await?;
+        exit = exit.or(write_event(output, event).await?);
     }
     if let Some(response) = response? {
         output.write_all(response.as_bytes()).await?;
     }
-    Ok(())
+    Ok(exit)
 }
 async fn pump(
     handler: &crate::connection_handler::RpcConnectionHandler,
@@ -73,7 +93,9 @@ async fn pump(
         .await;
         if let Some((index, response)) = completed {
             drop(commands.remove(index));
-            finish_command(output, events, response).await?;
+            if let Some(code) = finish_command(output, events, response).await? {
+                return Ok(code);
+            }
             if handler.is_shutdown_requested() {
                 return Ok(0);
             }
@@ -81,16 +103,16 @@ async fn pump(
         }
         // Dropping this owned future drops every pending command and the sole writer.
         if eof {
-            finish_command(output, events, Ok(None)).await?;
-            return Ok(0);
+            let exit = finish_command(output, events, Ok(None)).await?;
+            return Ok(exit.unwrap_or(0));
         }
         let count = tokio::select! {
             code=&mut *signal=>return Ok(code),
-            event=events.recv()=>{let event=event.ok_or_else(||std::io::Error::other("RPC event channel closed while subscribed"))?;write_event(output,event).await?;continue;},
+            event=events.recv()=>{let event=event.ok_or_else(||std::io::Error::other("RPC event channel closed while subscribed"))?;if let Some(code)=write_event(output,event).await?{return Ok(code);}continue;},
             completed=std::future::poll_fn(|cx|{
                 for(index,command)in commands.iter_mut().enumerate(){if let Poll::Ready(response)=command.as_mut().poll(cx){return Poll::Ready((index,response));}}
                 Poll::Pending
-            }),if !commands.is_empty()=>{let(index,response)=completed;drop(commands.remove(index));finish_command(output,events,response).await?;if handler.is_shutdown_requested(){return Ok(0);}continue;},
+            }),if !commands.is_empty()=>{let(index,response)=completed;drop(commands.remove(index));if let Some(code)=finish_command(output,events,response).await?{return Ok(code);}if handler.is_shutdown_requested(){return Ok(0);}continue;},
             count=input.read(&mut bytes)=>count?,
         };
         let records = if count == 0 {
@@ -378,6 +400,50 @@ mod drain_tests {
         assert_eq!(writer.records[0]["type"], "agent_settled");
         assert_eq!(writer.records[1]["id"], "req_1");
         assert_eq!(events.len(), 1);
+    }
+    /// senpi#7658 (rpc-invalid-stream-event.test.ts): a stream event the JSON projection rejects is answered with
+    /// `invalid_stream_event` (and the event's session) and ends the host with exit code 1; well-formed events pass
+    /// through and keep it running.
+    #[tokio::test]
+    async fn a_rejected_stream_event_is_answered_and_ends_the_host() {
+        let assistant =
+            serde_json::json!({"role":"assistant","content":[],"usage":{"totalTokens":20}});
+        for event in [
+            serde_json::json!({"type":"message_update","sessionId":"session-a","message":assistant,
+                "assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"partial":assistant}}),
+            serde_json::json!({"type":"message_update","message":{"role":"user","content":"bad"}}),
+        ] {
+            let mut output = Vec::new();
+            assert_eq!(
+                write_event(&mut output, Ok(event.clone())).await.unwrap(),
+                Some(1)
+            );
+            let record: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(record["type"], "response");
+            assert_eq!(record["command"], "prompt");
+            assert_eq!(record["success"], false);
+            assert_eq!(record["errorCode"], "invalid_stream_event");
+            assert_ne!(record["error"], "");
+            assert_eq!(record.get("sessionId"), event.get("sessionId"));
+        }
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        for event in [
+            serde_json::json!({"type":"agent_start"}),
+            serde_json::json!({"type":"agent_end"}),
+        ] {
+            sender.send(Ok(event)).unwrap();
+        }
+        let mut output = Vec::new();
+        assert_eq!(
+            finish_command(&mut output, &mut events, Ok(None))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "{\"type\":\"agent_start\"}\n{\"type\":\"agent_end\"}\n"
+        );
     }
 }
 #[cfg(test)]
