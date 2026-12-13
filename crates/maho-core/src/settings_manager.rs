@@ -2582,19 +2582,23 @@ mod tests {
     fn a_saved_untrusted_decision_drops_the_project_executable_keys() {
         let dir = tempfile::tempdir().expect("project");
         let project = dir.path();
-        let agent = project.join(".maho-agent");
-        std::fs::create_dir_all(project.join(".maho")).expect("settings dir");
+        let agent = project.join("agent");
+        let scope_dir = project.join(config_dir_name());
+        std::fs::create_dir_all(&scope_dir).expect("settings dir");
         std::fs::write(
-            project.join(".maho/settings.json"),
+            scope_dir.join("settings.json"),
             r#"{"shellPath":"/bin/zsh","theme":"dark"}"#,
         )
         .expect("settings");
         std::fs::create_dir_all(&agent).expect("agent dir");
-        let mut decisions = std::collections::BTreeMap::new();
-        decisions.insert(
-            crate::trust_manager::normalize_cwd(&project.to_string_lossy()),
-            Some(false),
-        );
+        let decisions = {
+            let mut decisions = std::collections::BTreeMap::new();
+            decisions.insert(
+                crate::trust_manager::normalize_cwd(&project.to_string_lossy()),
+                Some(false),
+            );
+            decisions
+        };
         crate::trust_manager::write_trust_file(
             &crate::project_executable_settings::project_trust_file_path(&agent).to_string_lossy(),
             &decisions,
@@ -2624,7 +2628,10 @@ mod tests {
             .map(|error| error.error.clone())
             .expect("a project-scope notice");
         assert!(notice.contains("shellPath"), "{notice}");
-        assert!(notice.contains(".maho/settings.json"), "{notice}");
+        assert!(
+            notice.contains(&format!("{}/settings.json", config_dir_name())),
+            "the notice names the file as the project knows it: {notice}"
+        );
     }
 
     #[test]

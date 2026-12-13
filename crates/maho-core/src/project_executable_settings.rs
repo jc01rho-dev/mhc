@@ -4,7 +4,7 @@
 //! Settings that name an executable or a command line - or that enable a provider which runs one a
 //! project can choose - are honoured only from global settings or from a project the person trusted.
 //! From any other project they are dropped and reported as ignored, naming the file by its path
-//! relative to the project (`.maho/settings.json`), never its absolute path.
+//! relative to the project (`.omo/settings.json` under the default brand), never its absolute path.
 //!
 //! The gate is applied on every load, so a key stays ignored from an untrusted project after a reload
 //! or after the project trust is set again (#7636): trust does not default to true, and a saved
