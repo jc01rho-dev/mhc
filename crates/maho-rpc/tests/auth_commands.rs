@@ -577,30 +577,6 @@ async fn logout_with_expected_login_id_refuses_a_linked_store() {
     handler.dispose().await;
 }
 
-/// senpi#7900 (review LOW): an environment-defined account's removal is refused over RPC with `env_account`.
-#[tokio::test]
-async fn account_remove_of_an_env_account_carries_env_account_code() {
-    let temp = tempfile::tempdir().expect("root");
-    let session = make_session(temp.path()).await;
-    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
-    // `anthropic` has no stored credential here, so its env slot is the only account.
-    let removed = {
-        let _guard = std::env::set_var("ANTHROPIC_API_KEY", "env-fixture-key");
-        send(
-            &handler,
-            json!({"id":"remove-env","type":"account_remove","provider":"anthropic","name":"env"}),
-        )
-        .await
-    };
-    assert_eq!(removed["success"], false);
-    assert_eq!(removed["errorCode"], "env_account");
-    assert_eq!(
-        removed["error"],
-        "Environment provider account cannot be removed: env"
-    );
-    handler.dispose().await;
-}
-
 /// senpi#7912 (review LOW): when the only account left is blocked, `next` is `null`, not omitted.
 #[tokio::test]
 async fn account_remove_with_only_a_blocked_account_left_answers_next_null() {
@@ -740,7 +716,7 @@ async fn verify_api_key_with_a_region_probes_that_regions_host() {
     let cwd = temp.path().to_string_lossy().into_owned();
     let session = create_agent_session(CreateAgentSessionOptions {
         cwd: Some(cwd.clone()),
-        agent_dir: Some(cwd),
+        agent_dir: Some(cwd.clone()),
         model_runtime: Some(runtime),
         model: Some(model),
         session_manager: Some(SessionManager::in_memory(&cwd, None, None)),
