@@ -32,9 +32,12 @@ fn a_banner_file_with_a_relative_reexport_is_the_users_own_extension() {
     fs::write(&shim, &relative).unwrap();
     assert_eq!(
         exclude_generated_extension_shims(std::slice::from_ref(&shim), root.path()),
-        [shim.clone()]
+        [shim]
     );
-    assert_eq!(fs::read_to_string(&shim).unwrap(), relative);
+    assert_eq!(
+        fs::read_to_string(root.path().join("extensions/diff.js")).unwrap(),
+        relative
+    );
 }
 #[test]
 fn user_extension_passes_through() {
