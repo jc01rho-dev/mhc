@@ -184,6 +184,8 @@ pub fn import_omo_token(
         refresh_token: token.refresh_token,
         client_info,
         code_verifier: None,
+        authorization_flow: None,
+        pending_client_info: None,
         resource: None,
         expires_at: token.expires_at.map(|seconds| seconds * 1000.0),
         // The original store records only the absolute expiry, so the lifetime the refresh leeway is derived from
