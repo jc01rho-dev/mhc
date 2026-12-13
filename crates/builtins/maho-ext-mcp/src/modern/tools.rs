@@ -2,8 +2,7 @@
 use super::{
     errors::{McpMrtrError, McpMrtrErrorCode},
     tool_schema::{
-        McpToolSchemaError, SchemaErrorCode, compile_modern_schema,
-        has_supported_modern_tool_schemas,
+        McpToolSchemaError, ModernSchemaValidator, SchemaErrorCode, compile_modern_schema,
     },
 };
 use crate::{errors::McpError, request_origin::McpRequestOptions, transport_sdk::McpClient};
@@ -49,10 +48,9 @@ pub async fn list_modern_tools(
             && tool.get("_meta").is_none_or(Value::is_object)
     };
     let mut kept = Vec::new();
-    for tool in tools
-        .iter()
-        .filter(|tool| has_supported_modern_tool_schemas(tool))
-    {
+    // senpi#7229: every well-formed definition is returned; a schema that cannot compile is diagnosed and rejected
+    // when that tool is first invoked, instead of hiding its siblings here.
+    for tool in tools {
         if !metadata_ok(tool) {
             return Err(invalid());
         }
@@ -69,10 +67,19 @@ pub async fn call_modern_tool(
     timeout: Duration,
     options: &McpRequestOptions,
 ) -> Result<Map<String, Value>, McpError> {
-    let validate = output_schema
-        .map(compile_modern_schema)
-        .transpose()
-        .map_err(schema_error)?;
+    // senpi#7229: the output schema compiles on first use, and an invalid one is a tool error at that point, never a
+    // startup cost; the failure is kept so the same schema is not recompiled on every call.
+    let validate = output_schema.map(|schema| {
+        let schema = schema.clone();
+        let mut compiled: Option<Result<ModernSchemaValidator, McpToolSchemaError>> = None;
+        move |value: &Value| -> Result<bool, McpError> {
+            let validator = compiled.get_or_insert_with(|| compile_modern_schema(&schema));
+            match validator {
+                Ok(validator) => Ok(validator.validate(value)),
+                Err(error) => Err(schema_error(error.clone())),
+            }
+        }
+    });
     let raw = client
         .request_with_options("tools/call", params, timeout, options)
         .await?;
@@ -95,7 +102,9 @@ pub async fn call_modern_tool(
         && result.get("isError") != Some(&Value::Bool(true))
         && !result
             .get("structuredContent")
-            .is_some_and(|structured| validate.validate(structured))
+            .map(validate)
+            .transpose()?
+            .unwrap_or(true)
     {
         return Err(schema_error(McpToolSchemaError::new(
             SchemaErrorCode::OutputSchemaMismatch,

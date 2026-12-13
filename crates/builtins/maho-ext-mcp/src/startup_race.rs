@@ -226,6 +226,17 @@ pub async fn connect_and_refresh_mcp_catalog_unlocked(
     Ok(())
 }
 pub const MCP_STARTUP_TIMEOUT_ENV: &str = "SENPI_MCP_STARTUP_TIMEOUT_MS";
+/// How long a disposal waits for startup continuations to land (senpi#7271).
+pub const MCP_DEFERRED_DISPOSE_TIMEOUT_ENV: &str = "SENPI_MCP_DEFERRED_DISPOSE_TIMEOUT_MS";
+pub const MCP_DEFERRED_DISPOSE_TIMEOUT_MS: u64 = 15_000;
+pub fn resolve_mcp_deferred_dispose_timeout_ms(environment: Option<&str>) -> Duration {
+    let parsed = environment
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| raw.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0);
+    Duration::from_millis(parsed.map_or(MCP_DEFERRED_DISPOSE_TIMEOUT_MS, |value| value as u64))
+}
 pub const MCP_ATTACH_SETTLE_TIMEOUT_MS: u64 = 5000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpStartupRaceResult {
@@ -279,6 +290,11 @@ impl McpDeferredAttach {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+    /// Waits for every tracked continuation to settle within `timeout`, without clearing them (a pending CP is not
+    /// "settled"); past the deadline the work is abandoned, which is what a disposal deadline means.
+    pub async fn settled(&self, timeout: Duration) -> McpStartupRaceResult {
+        self.wait(timeout).await
     }
 }
 pub fn resolve_mcp_startup_timeout_ms(configured: Option<f64>, environment: Option<&str>) -> f64 {

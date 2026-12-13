@@ -106,9 +106,8 @@ fn normalize_cached_server(value: &Value) -> Option<McpCachedServerCatalog> {
         {
             object.remove("outputSchema");
         }
-        if !modern || crate::modern::tool_schema::has_supported_modern_tool_schemas(&normalized) {
-            tools.push(normalized);
-        }
+        // Validation is deferred to first use (senpi#7229); only the shape that has to be rewritten is dropped.
+        tools.push(normalized);
     }
     Some(McpCachedServerCatalog {
         modern,

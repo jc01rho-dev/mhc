@@ -378,7 +378,8 @@ pub async fn assert_authorization_response_issuer(
     provider: &McpOAuthProvider,
     iss: Option<&str>,
 ) -> Result<(), OAuthRequestError> {
-    let server = &provider.store.server_name;
+    // Owned, so the mutable `consume_state` below is not blocked by a borrow of the provider.
+    let server = provider.store.server_name.clone();
     let flow = |message: String| {
         OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::NeedsAuth,
@@ -526,7 +527,7 @@ pub async fn complete_authorization(
     redirect: &str,
     client: &reqwest::Client,
 ) -> Result<(), OAuthRequestError> {
-    let (code, iss) = parse_redirect(provider, redirect)?;
+    let (code, iss) = parse_redirect(provider, redirect).await?;
     finish_authorization(provider, &code, iss.as_deref(), client).await
 }
 /// The paste flow's answer (senpi#7859): an answer with a missing or unknown state is discarded and the pending state
@@ -536,7 +537,8 @@ async fn parse_redirect(
     provider: &mut McpOAuthProvider,
     redirect: &str,
 ) -> Result<(String, Option<String>), OAuthRequestError> {
-    let server = &provider.store.server_name;
+    // Owned, so the mutable `consume_state` below is not blocked by a borrow of the provider.
+    let server = provider.store.server_name.clone();
     let flow = |message: String| {
         OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::NeedsAuth,
@@ -565,7 +567,7 @@ async fn parse_redirect(
     assert_authorization_response_issuer(provider, iss.as_deref()).await?;
     if let Some(error) = param("error") {
         return Err(authorization_denied(
-            server,
+            &server,
             &error,
             param("error_description").as_deref(),
         ));
