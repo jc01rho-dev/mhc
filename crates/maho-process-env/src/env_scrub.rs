@@ -63,6 +63,17 @@ pub fn scrub_secrets(env: &mut BTreeMap<String, String>, passthrough: &[String])
     env.retain(|key, _| !is_secret_key(key, passthrough));
 }
 
+/// The names a launch declared engine-only, removed from a child environment (senpi#7901). The caller reads
+/// them once from `<BRAND>_ENGINE_ONLY_ENV` (`maho_core::engine_only_env`) and passes them here, so a child
+/// the agent can reach never inherits a name only the engine and its extensions may read. The list
+/// variables themselves are withheld too, so a child cannot learn what to look for.
+pub fn withhold_names(env: &mut BTreeMap<String, String>, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    env.retain(|key, _| !names.iter().any(|name| name == key));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

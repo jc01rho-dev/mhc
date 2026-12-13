@@ -334,6 +334,9 @@ pub struct BashToolOptions {
     /// SAFETY-DIVERGENCE(senpi tools/bash.ts): `Some(passthrough)` scrubs secret-looking variables from
     /// the final spawn environment, keeping the listed names; `None` leaves the environment untouched.
     pub env_passthrough: Option<Vec<String>>,
+    /// senpi#7901: names the launch declared engine-only (`<BRAND>_ENGINE_ONLY_ENV`); they are withheld
+    /// from the final spawn environment, so a command the model runs never inherits one. Empty is a no-op.
+    pub engine_only_names: Vec<String>,
     /// Opt-in OS write-confinement (`bashSandbox`); `None` is the same as `Off`.
     pub sandbox: Option<crate::bash_sandbox::BashSandboxMode>,
     /// Agent dir that holds the sandbox's writable `sessions`/`cache` and private `tmp/bash-<session>` dirs.
@@ -530,6 +533,9 @@ pub fn create_shell_tool_definition(
             if let Some(passthrough) = options.env_passthrough.as_deref() {
                 crate::env_scrub::scrub_secrets(&mut context.env, passthrough);
             }
+            // senpi#7901: a name the launch declared engine-only never reaches a command the model runs,
+            // over any value the engine inherited.
+            crate::env_scrub::withhold_names(&mut context.env, &options.engine_only_names);
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): bash runs unconfined; opt-in bwrap/sandbox-exec
             // write confinement via `bashSandbox` (default off), applied after the hook and scrub.
             if let Some(mode) = options
