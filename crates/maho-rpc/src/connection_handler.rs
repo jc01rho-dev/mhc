@@ -2863,7 +2863,7 @@ impl RpcConnectionHandler {
         Self {
             grant_presentation: std::sync::Mutex::new(grant_presentation),
             session,
-            ui,
+            ui: ui.clone(),
             pending,
             questions,
             shutdown_requested,
@@ -5628,32 +5628,41 @@ mod connection_events_tests {
     #[tokio::test]
     async fn a_late_subscriber_is_replayed_the_current_extension_state() {
         let session = session();
-        let events = session
-            .extension_runner_snapshot()
-            .map(|runner| runner.events.clone())
-            .expect("runner");
-        let _subscription = events.on_native::<Arc<
-            std::sync::Mutex<Option<Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>>>,
-        >>(
-            maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL,
-            Arc::new(move |reply| {
-                let Some(send) = reply
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone()
-                else {
-                    return;
-                };
-                send(
-                    "terminal_monitor_state",
-                    &serde_json::json!({"activeCount":1,"monitors":[{"id":"m1"}]}),
-                );
-                send(
-                    "wake_source_state",
-                    &serde_json::json!({"source":"terminal-monitors","activeCount":1}),
-                );
-            }),
+        let ui = Arc::new(RpcExtensionUi::new(
+            Arc::new(|_| {}),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        ));
+        let runner = maho_ext_host::ExtensionRunner::new(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            session.extension_context(ui),
         );
+        let events = runner.events.clone();
+        session.set_extension_runner(runner).await;
+        let _subscription = events
+            .on_native::<Arc<Mutex<Option<maho_ext_host::RpcReplayReceiver>>>>(
+                maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL,
+                Arc::new(move |reply| {
+                    let Some(send) = reply
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                    else {
+                        return;
+                    };
+                    send(
+                        "terminal_monitor_state",
+                        &serde_json::json!({"activeCount":1,"monitors":[{"id":"m1"}]}),
+                    );
+                    send(
+                        "wake_source_state",
+                        &serde_json::json!({"source":"terminal-monitors","activeCount":1}),
+                    );
+                }),
+            );
         let (handler, records) = handler(
             &session,
             &[crate::custom_capability::EXTENSION_EVENTS_CAPABILITY],
