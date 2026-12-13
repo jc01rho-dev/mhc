@@ -33,6 +33,13 @@ pub struct RefreshManagerOptions {
     pub max_retries: Option<usize>,
     pub retry_delay_ms: Option<u64>,
 }
+/// Why a refresh runs (upstream `RefreshRequest`): `rejected` is the fingerprint of the access token a server just
+/// refused, so the refresh is skipped when another holder already replaced it (senpi#7859).
+#[derive(Clone, Default)]
+struct RefreshRequest {
+    force: bool,
+    rejected: Option<String>,
+}
 static REFRESHES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (u64, RefreshFuture)>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -98,13 +105,27 @@ impl McpRefreshManager {
         &self.provider
     }
     pub async fn refresh(&self) -> Result<OAuthTokens, OAuthRequestError> {
-        self.coalesced(false).await
+        self.coalesced(RefreshRequest::default()).await
     }
-    /// Refreshes even when the stored token still looks fresh (used after the server rejected it).
+    /// Refreshes after the server refused `rejected` (senpi#7859): the work runs under the same coalesced, locked path
+    /// as the preemptive refresh, and is skipped when another holder of the sign-in already stored a newer token, so a
+    /// rotating refresh token is never presented twice.
+    pub async fn refresh_rejected(&self, rejected: &str) -> Result<OAuthTokens, OAuthRequestError> {
+        self.coalesced(RefreshRequest {
+            force: true,
+            rejected: Some(crate::log::fingerprint_secret(rejected)),
+        })
+        .await
+    }
+    /// Refreshes even when the stored token still looks fresh (used after the server rejected it without naming it).
     pub async fn force_refresh(&self) -> Result<OAuthTokens, OAuthRequestError> {
-        self.coalesced(true).await
+        self.coalesced(RefreshRequest {
+            force: true,
+            rejected: None,
+        })
+        .await
     }
-    async fn coalesced(&self, force: bool) -> Result<OAuthTokens, OAuthRequestError> {
+    async fn coalesced(&self, request: RefreshRequest) -> Result<OAuthTokens, OAuthRequestError> {
         // One refresh per server URL across every manager in the process. The work runs in a
         // spawned task so it survives the first caller being dropped, and removes its own entry.
         let key = self.provider.store.server_url.clone();
@@ -114,7 +135,7 @@ impl McpRefreshManager {
                 Some((_, existing)) => existing.clone(),
                 None => {
                     let id = NEXT_REFRESH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let work = self.refresh_locked(force);
+                    let work = self.refresh_locked(request);
                     let owner = key.clone();
                     let handle = tokio::spawn(async move {
                         let result = work.await;
@@ -140,7 +161,7 @@ impl McpRefreshManager {
     }
     fn refresh_locked(
         &self,
-        force: bool,
+        request: RefreshRequest,
     ) -> futures::future::BoxFuture<'static, Result<OAuthTokens, OAuthRequestError>> {
         let provider = self.provider.clone();
         let client = self.client.clone();
@@ -152,7 +173,10 @@ impl McpRefreshManager {
         tokio::task::spawn_blocking(move ||provider.store.with_lock(|store| {
             let result=runtime.block_on(async {
                 let current=store.read()?;let now=chrono::Utc::now().timestamp_millis() as f64;
-                if !force && !is_token_stale(current.as_ref(),now) && let Some(tokens)=stored_auth_to_tokens(current.as_ref(),now){return Ok(tokens);}
+                // Inside the lock: the reason to refresh is gone when another holder already replaced the refused token.
+                let replaced=current.as_ref().and_then(|record|record.access_token.as_deref()).is_some_and(|token|match &request.rejected {Some(rejected)=>crate::log::fingerprint_secret(token)!=*rejected,None=>false});
+                if replaced && let Some(tokens)=stored_auth_to_tokens(current.as_ref(),now){return Ok(tokens);}
+                if !request.force && !is_token_stale(current.as_ref(),now) && let Some(tokens)=stored_auth_to_tokens(current.as_ref(),now){return Ok(tokens);}
                 let refresh=current.as_ref().and_then(|record|record.refresh_token.clone()).ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} has no refresh token",store.server_name)))))?;
                 let info=match &discover {Some(discover)=>discover(&store.server_url).await?,None=>super::oauth::discover(&provider,&client).await?};
                 // senpi#2940/#4194: a refresh token is presented only to the authorization server that issued it. A

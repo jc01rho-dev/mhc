@@ -210,3 +210,55 @@ async fn dropping_the_first_caller_does_not_cancel_the_shared_refresh() {
     );
     assert!(!is_refresh_in_progress(&url));
 }
+
+/// senpi#7859 (`oauth-401-refresh-lock.test.ts`): a refresh a 401 triggers runs under the same coalesced, locked path,
+/// and is skipped once another holder of the sign-in stored a newer token — so two sessions never present the same
+/// rotating refresh token and the authorization server never revokes the token family.
+#[tokio::test]
+async fn a_refresh_after_a_401_reuses_the_token_another_holder_stored() {
+    let mut fixture = fixture().await;
+    let root = tempfile::tempdir().expect("test fixture");
+    let url = format!("{}/rejected-token", fixture.base);
+    let token_url = format!("{}/token", fixture.base);
+    let first = Arc::new(manager(root.path(), "a", &url, &token_url));
+    let second = Arc::new(manager(root.path(), "a", &url, &token_url));
+
+    // The first holder meets a 401 and refreshes: one token request, and the store now holds its new token.
+    let renewed = tokio::spawn({
+        let first = first.clone();
+        async move { first.refresh_rejected("old").await }
+    });
+    wait_entered(&mut fixture).await;
+    fixture.gate.add_permits(1);
+    let renewed = tokio::time::timeout(Duration::from_secs(5), renewed)
+        .await
+        .expect("test fixture")
+        .expect("test fixture")
+        .expect("test fixture");
+    assert_eq!(renewed.access_token, "fixture-new");
+
+    // The second holder's refused token was the same one: its refresh is skipped, not sent again.
+    let reused = tokio::time::timeout(Duration::from_secs(5), second.refresh_rejected("old"))
+        .await
+        .expect("test fixture")
+        .expect("test fixture");
+    assert_eq!(reused.access_token, "fixture-new");
+    assert!(
+        fixture.entered.try_recv().is_err(),
+        "the second 401 must not present the same refresh token again"
+    );
+
+    // A holder whose own token was refused still refreshes.
+    let fresh = tokio::spawn({
+        let second = second.clone();
+        async move { second.refresh_rejected("fixture-new").await }
+    });
+    wait_entered(&mut fixture).await;
+    fixture.gate.add_permits(1);
+    let fresh = tokio::time::timeout(Duration::from_secs(5), fresh)
+        .await
+        .expect("test fixture")
+        .expect("test fixture")
+        .expect("test fixture");
+    assert_eq!(fresh.access_token, "fixture-new");
+}
