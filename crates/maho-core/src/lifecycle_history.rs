@@ -22,6 +22,7 @@ use crate::session_history_reduce::HistoryReducer;
 use crate::work_custody_record::{custody_is_open, is_record, read_work_custody};
 
 /// What restoration reads of one session's bookkeeping, held as the fold runs.
+#[derive(Clone)]
 pub struct LifecycleFold {
     lifecycle: IndexMap<String, (Value, f64)>,
     custody: IndexMap<String, Value>,
