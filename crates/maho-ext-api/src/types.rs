@@ -3986,6 +3986,8 @@ pub struct McpOAuth {
     pub callback_port: Option<u16>,
     pub scopes: Option<Vec<String>>,
     pub client_metadata_url: Option<String>,
+    /// `oauth.authServerMetadataUrl`: an authorization server metadata document used instead of discovery.
+    pub auth_server_metadata_url: Option<String>,
     pub flow: Option<OAuthFlow>,
 }
 #[derive(Clone, Debug, PartialEq)]

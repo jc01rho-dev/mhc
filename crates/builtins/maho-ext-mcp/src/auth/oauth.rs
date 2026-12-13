@@ -4,7 +4,7 @@ use super::{
     oauth_refresh::assert_s256_supported,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 // Arc-wrapped payloads keep the error cloneable for the cross-caller refresh
 // single-flight (oauth-refresh.ts shares one in-flight promise with every caller).
@@ -219,6 +219,101 @@ pub fn reset_discovery_cache() {
     locked(&DISCOVERY_INFLIGHT).clear();
     locked(&CHALLENGE_METADATA).clear();
 }
+/// The configured `oauth.authServerMetadataUrl` is trusted as written, so it must not travel in the clear:
+/// https, or http on a loopback host (upstream `trustedMetadataUrl`).
+fn trusted_metadata_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            || (url.scheme() == "http"
+                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+    })
+}
+/// The authorization server metadata document `oauth.authServerMetadataUrl` names, used instead of discovery
+/// (senpi#7855 D-13): its `issuer` becomes the grant's issuer, and the server URL names the protected resource so
+/// no protected-resource lookup runs later.
+async fn configured_authorization_server(
+    server_url: &str,
+    metadata_url: &str,
+    client: &reqwest::Client,
+    require_https: bool,
+) -> Result<OAuthServerInfo, OAuthRequestError> {
+    if !trusted_metadata_url(metadata_url) {
+        return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::NeedsAuth,
+            format!(
+                "oauth.authServerMetadataUrl must be https, or http on a loopback host: {metadata_url}"
+            ),
+        ))));
+    }
+    let unreachable = |reason: String| {
+        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::Transient,
+            format!(
+                "Authorization server metadata at {metadata_url} could not be read ({reason})."
+            ),
+        )))
+    };
+    let response = client
+        .get(metadata_url)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .map_err(|error| unreachable(error.to_string()))?;
+    if matches!(response.status().as_u16(), 500 | 502 | 503 | 504) {
+        return Err(unreachable(format!("HTTP {}", response.status().as_u16())));
+    }
+    let invalid = || {
+        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::NeedsAuth,
+            format!(
+                "oauth.authServerMetadataUrl {metadata_url} is not a valid authorization server metadata document with an https (or loopback) issuer."
+            ),
+        )))
+    };
+    if !response.status().is_success() {
+        return Err(invalid());
+    }
+    let document = response.json::<Value>().await.map_err(|_| invalid())?;
+    let issuer = document
+        .get("issuer")
+        .and_then(Value::as_str)
+        .filter(|issuer| trusted_metadata_url(issuer))
+        .ok_or_else(invalid)?;
+    for field in ["authorization_endpoint", "token_endpoint"] {
+        if document
+            .get(field)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(invalid());
+        }
+    }
+    if require_https {
+        validate_info_https(
+            server_url,
+            &OAuthServerInfo {
+                authorization_server_url: issuer.into(),
+                authorization_server_metadata: document.clone(),
+                resource_metadata: Value::Null,
+            },
+        )?;
+    }
+    Ok(OAuthServerInfo {
+        authorization_server_url: issuer.into(),
+        authorization_server_metadata: document,
+        resource_metadata: json!({"resource": server_resource_url(server_url), "authorization_servers": [issuer]}),
+    })
+}
+/// The server URL without its fragment (RFC 8707 section 2), as written.
+fn server_resource_url(server_url: &str) -> String {
+    match url::Url::parse(server_url) {
+        Ok(mut url) => {
+            url.set_fragment(None);
+            url.to_string()
+        }
+        Err(_) => server_url.to_owned(),
+    }
+}
 fn check_https(url: &str, label: &str) -> Result<(), OAuthRequestError> {
     match url::Url::parse(url) {
         Ok(parsed) if parsed.scheme() == "https" => Ok(()),
@@ -253,6 +348,16 @@ pub async fn discover(
     provider: &McpOAuthProvider,
     client: &reqwest::Client,
 ) -> Result<OAuthServerInfo, OAuthRequestError> {
+    // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13).
+    if let Some(metadata_url) = provider.auth_server_metadata_url.clone() {
+        return configured_authorization_server(
+            &provider.store.server_url,
+            &metadata_url,
+            client,
+            provider.require_https,
+        )
+        .await;
+    }
     let server_url = provider.store.server_url.clone();
     let key = normalize_resource_url(&server_url);
     let cached = locked(&DISCOVERY_CACHE).get(&key).cloned();
