@@ -599,3 +599,61 @@ fn given_a_turn_held_for_its_background_work_when_the_session_is_disposed_then_t
         failure.message
     );
 }
+
+/// #10487 (review): the work's wake can start and end in the gap between `prompt()` returning and
+/// the reply thread regaining the tracked lock. The completion branch must not clear it: countdown
+/// keeps the wake, so its answer is adopted even though the work has already drained.
+#[test]
+fn given_a_wake_that_ran_in_the_gap_before_the_reply_thread_regained_the_lock_when_the_work_has_drained_then_the_wake_answers()
+ {
+    let fake = FakeSession::new("child-session-1");
+    fake.set_pending_work(Some(pending_monitor()));
+    fake.set_idle(Some(false));
+    fake.set_hold_timing(quick_hold(60_000));
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("still watching the build", "stop", None));
+    fake.resolve_prompt();
+    // Before the reply thread can reacquire tracked, the drained work wakes the child and its
+    // turn runs to completion.
+    fake.set_pending_work(None);
+    fake.emit(&json!({ "type": "agent_start" }));
+    fake.emit(&assistant_end("the build is green", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+
+    assert_eq!(
+        handle.wait_for_idle(),
+        RunnerOutcome::completed("the build is green")
+    );
+}
+
+/// #10487 (review): a wake still running in that gap has already drained the pending work; the
+/// progress note must not be returned as completed while it runs.
+#[test]
+fn given_a_wake_still_running_in_the_gap_before_the_reply_thread_regained_the_lock_then_the_progress_note_is_not_the_result()
+ {
+    let fake = FakeSession::new("child-session-1");
+    fake.set_pending_work(Some(pending_monitor()));
+    fake.set_idle(Some(false));
+    fake.set_hold_timing(quick_hold(60_000));
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("still watching the build", "stop", None));
+    fake.resolve_prompt();
+    fake.set_pending_work(None);
+    fake.emit(&json!({ "type": "agent_start" }));
+
+    // The hold is armed and following the running wake, not completed with the note.
+    crate::manager::manager_tests::fakes::wait_until("the turn to be held", || handle.holding());
+    // `wait_for_idle` would block here, so the armed hold (not a settled outcome) is the observable
+    // fact: the note is held while the wake runs.
+    assert!(handle.holding());
+
+    fake.emit(&assistant_end("the build is green", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+
+    assert_eq!(
+        handle.wait_for_idle(),
+        RunnerOutcome::completed("the build is green")
+    );
+}
