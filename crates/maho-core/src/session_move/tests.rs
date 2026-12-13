@@ -854,7 +854,7 @@ async fn landing_files_that_hold_no_session_keep_their_place() {
     ] {
         let f = Fixture::new().await;
         let landing = f.receiver.join("s.jsonl");
-        std::fs::create_dir_all(&landing.parent().expect("parent")).expect("dir");
+        std::fs::create_dir_all(landing.parent().expect("parent")).expect("dir");
         std::fs::write(&landing, text).expect("landing text");
         assert_eq!(
             landing_occupied::landing_file(&landing, "s1")
@@ -901,7 +901,8 @@ async fn a_link_at_the_landing_place_keeps_it_whatever_it_leads_to() {
     std::fs::create_dir_all(&landing_dir).expect("landing dir");
     let sealed = landing_dir.join("sealed.jsonl");
     write_session_file(&sealed, "s1", true);
-    let landing = landing_dir.join("s.jsonl");
+    // The fixture bundle carries session.jsonl, so the link must stand at that name for the import to meet it.
+    let landing = landing_dir.join("session.jsonl");
     std::os::unix::fs::symlink(&sealed, &landing).expect("link");
     assert_eq!(
         landing_occupied::landing_file(&landing, "s1")
@@ -917,7 +918,7 @@ async fn a_link_at_the_landing_place_keeps_it_whatever_it_leads_to() {
         repository: None,
         landing: Some(prepare::PrepareLanding {
             session_id: "s1",
-            session_file_name: "s.jsonl",
+            session_file_name: "session.jsonl",
             session_dir: &landing_dir,
         }),
     })
