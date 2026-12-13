@@ -1939,6 +1939,34 @@ impl HostCore {
             },
         );
     }
+    /// Test-only commands whose handler really fails, so `handle`'s failure answer is exercised through its own
+    /// entry: one answers its request and then returns `Err`, one returns `Err` without answering.
+    #[cfg(test)]
+    fn injected_line_failure(
+        &self,
+        connection: Option<&str>,
+        value: &serde_json::Value,
+    ) -> Option<Result<(), String>> {
+        match value["type"].as_str()? {
+            "test_answer_then_fail" => {
+                let id = value["id"].as_str().map(str::to_owned);
+                self.success(connection, id, "test_answer_then_fail", None, None);
+                Some(Err("the handler failed after answering".to_owned()))
+            }
+            "test_fail_without_answer" => {
+                Some(Err("the handler failed before answering".to_owned()))
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(test))]
+    fn injected_line_failure(
+        &self,
+        _connection: Option<&str>,
+        _value: &serde_json::Value,
+    ) -> Option<Result<(), String>> {
+        None
+    }
     async fn handle_line(
         self: &std::sync::Arc<Self>,
         connection: Option<&str>,
@@ -1957,6 +1985,9 @@ impl HostCore {
             self.error(connection, None, "parse", message, None);
             return Ok(());
         };
+        if let Some(result) = self.injected_line_failure(connection, &value) {
+            return result;
+        }
         // senpi `writer.handleMcpForm(parsed)`: private records bypass the gate, queues, snapshots and replay.
         if let Some(reply) = self.presenters.handle(&value, connection) {
             self.write_presenter_reply(connection, &reply);
@@ -11968,6 +11999,75 @@ mod tests {
                 empty_exit_ms: 0.
             }
         );
+    }
+    /// Every record `client` reads up to and including the answer to a sentinel `get_state` (id "z") sent through
+    /// `handle` after the line under test: one connection's answers are queued in order, so whatever that line wrote
+    /// arrives before the sentinel's answer.
+    async fn records_through_sentinel(
+        core: &std::sync::Arc<HostCore>,
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+    ) -> Vec<serde_json::Value> {
+        use tokio::io::AsyncBufReadExt;
+        core.handle(Some("c"), r#"{"id":"z","type":"get_state"}"#)
+            .await
+            .unwrap();
+        let mut records = Vec::new();
+        loop {
+            let mut line = String::new();
+            let read = client
+                .read_line(&mut line)
+                .await
+                .expect("the connection stays readable");
+            assert!(read > 0, "the connection stays open");
+            let record: serde_json::Value = serde_json::from_str(&line).expect("a JSON record");
+            let sentinel = record["id"] == "z";
+            records.push(record);
+            if sentinel {
+                return records;
+            }
+        }
+    }
+    /// senpi#6545 `answerLine` through `handle`: a handler that answers its request and then fails leaves exactly
+    /// that one answer for the id - no `internal_error` is sent after it.
+    #[tokio::test]
+    async fn handle_sends_no_failure_answer_after_a_handler_answered_and_then_failed() {
+        let (core, _stdio, _directory) = test_core();
+        let mut client = peer(&core, "c");
+        core.handle(Some("c"), r#"{"id":"a","type":"test_answer_then_fail"}"#)
+            .await
+            .unwrap();
+        let records = records_through_sentinel(&core, &mut client).await;
+        let answers: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["id"] == "a")
+            .collect();
+        assert_eq!(answers.len(), 1, "{records:?}");
+        assert_eq!(answers[0]["success"], true, "{records:?}");
+        assert_ne!(answers[0]["errorCode"], "internal_error", "{records:?}");
+        assert!(lock(&core.answered.watching).is_empty());
+    }
+    /// senpi#6545 `answerLine` through `handle`: a handler that fails without answering gets exactly one failure
+    /// answer, `internal_error` with the cause in `errorData.detail`.
+    #[tokio::test]
+    async fn handle_sends_one_failure_answer_when_a_handler_failed_without_answering() {
+        let (core, _stdio, _directory) = test_core();
+        let mut client = peer(&core, "c");
+        core.handle(Some("c"), r#"{"id":"b","type":"test_fail_without_answer"}"#)
+            .await
+            .unwrap();
+        let records = records_through_sentinel(&core, &mut client).await;
+        let answers: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["id"] == "b")
+            .collect();
+        assert_eq!(answers.len(), 1, "{records:?}");
+        assert_eq!(answers[0]["success"], false, "{records:?}");
+        assert_eq!(answers[0]["errorCode"], "internal_error", "{records:?}");
+        assert_eq!(
+            answers[0]["errorData"]["detail"], "the handler failed before answering",
+            "{records:?}"
+        );
+        assert!(lock(&core.answered.watching).is_empty());
     }
 }
 

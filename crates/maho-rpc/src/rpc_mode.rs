@@ -52,17 +52,20 @@ async fn finish_command(
     use tokio::io::AsyncWriteExt;
     // Capture a finite prefix. Awaited writes may synchronously enqueue more events.
     let pending = events.len();
-    let mut exit = None;
     for _ in 0..pending {
         let Ok(event) = events.try_recv() else {
             break;
         };
-        exit = exit.or(write_event(output, event).await?);
+        // senpi `createRpcStdoutSink`: a refused event ends the host at once, so nothing is written after its
+        // refusal - neither later events nor this command's response.
+        if let Some(code) = write_event(output, event).await? {
+            return Ok(Some(code));
+        }
     }
     if let Some(response) = response? {
         output.write_all(response.as_bytes()).await?;
     }
-    Ok(exit)
+    Ok(None)
 }
 async fn pump(
     handler: &crate::connection_handler::RpcConnectionHandler,
@@ -379,6 +382,47 @@ mod drain_tests {
         fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+    /// senpi#7658 (rpc-invalid-stream-event.test.ts) through the pump: an unprojectable stream event ends it with
+    /// exit code 1, and a command already waiting in the input buffer is never answered - the refusal is the only
+    /// record written, whichever of the event and the buffered line the pump takes first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_invalid_stream_event_ends_the_pump_before_buffered_input_is_answered() {
+        use tokio::io::AsyncWriteExt;
+        let handler = crate::connection_handler::RpcConnectionHandler::create(
+            crate::connection_handler::test_support::session(),
+            std::sync::Arc::new(|_| {}),
+            Vec::new(),
+        )
+        .await;
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let assistant =
+            serde_json::json!({"role":"assistant","content":[],"usage":{"totalTokens":20}});
+        events_tx
+            .send(Ok(serde_json::json!({"type":"message_update","sessionId":"session-a","message":assistant,
+                "assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"partial":assistant}})))
+            .unwrap();
+        let (mut input_write, input_read) = tokio::io::duplex(8192);
+        input_write
+            .write_all(b"{\"id\":\"later\",\"type\":\"get_state\"}\n")
+            .await
+            .unwrap();
+        let mut output = Vec::new();
+        let mut signal = std::future::pending::<i32>();
+        let code = pump(&handler, input_read, &mut output, &mut events, &mut signal)
+            .await
+            .unwrap();
+        assert_eq!(code, 1);
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "only the refusal is written: {text}");
+        let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(record["command"], "prompt");
+        assert_eq!(record["success"], false);
+        assert_eq!(record["errorCode"], "invalid_stream_event");
+        assert_eq!(record["sessionId"], "session-a");
+        drop(input_write);
     }
     #[tokio::test]
     async fn response_completes_when_each_event_write_synchronously_replenishes_queue() {
