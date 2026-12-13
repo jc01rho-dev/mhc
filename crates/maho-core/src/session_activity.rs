@@ -113,6 +113,9 @@ impl WakeSourceTracker {
                     })
                     .unwrap_or_default(),
             })
+            .collect()
+    }
+
     /// senpi `sourceCounts`: each live source with the count it last published (senpi#7283).
     pub fn source_counts(&self) -> BTreeMap<String, f64> {
         self.counts
