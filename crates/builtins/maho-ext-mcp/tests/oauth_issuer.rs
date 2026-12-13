@@ -943,6 +943,36 @@ async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
     assert_eq!(record.refresh_token, signed_in.refresh_token);
 }
 
+/// senpi#6339: a flow in flight reuses the registration staged for its own redirect URI, not the signed-in client.
+#[tokio::test]
+async fn a_flow_in_flight_reuses_the_registration_staged_for_its_redirect() {
+    let fixture = fixture().await;
+    sign_in_registered(&fixture).await;
+    let mut flow = fixture.provider(Some("static-client"));
+    flow.require_registered_redirect = true;
+    flow.save_client_information(
+        json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]}),
+        Some(&fixture.issuer),
+    )
+    .unwrap();
+    let metadata = json!({"token_endpoint_auth_methods_supported": ["none"]});
+    let reused = flow
+        .client_information_async(&metadata)
+        .await
+        .unwrap()
+        .expect("a registration");
+    assert_eq!(reused["client_id"], "staged-client");
+    // A provider that is not in that flow keeps using the signed-in client.
+    let mut idle = fixture.provider(Some("static-client"));
+    idle.require_registered_redirect = false;
+    let signed_in = idle
+        .client_information_async(&metadata)
+        .await
+        .unwrap()
+        .expect("the stored registration");
+    assert_ne!(signed_in["client_id"], "staged-client");
+}
+
 /// senpi#6339: a completed exchange promotes the staged client and replaces the old grant with the flow's.
 #[tokio::test]
 async fn a_completed_exchange_promotes_the_staged_client() {

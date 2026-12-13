@@ -29,6 +29,21 @@ pub struct OAuthTokens {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<f64>,
 }
+/// Whether a registration names `redirect` among its `redirect_uris` (upstream `registrationNamesRedirect`): a flow
+/// in flight reuses the registration it staged for its own redirect URI, never another client's (senpi#6339).
+fn registration_names_redirect(info: &Value, redirect: Option<&str>) -> bool {
+    let Some(redirect) = redirect else {
+        return false;
+    };
+    info.get("redirect_uris")
+        .and_then(Value::as_array)
+        .is_some_and(|uris| {
+            uris.iter()
+                .filter_map(Value::as_str)
+                .any(|uri| uri == redirect)
+        })
+}
+
 pub fn token_expires_at(tokens: &OAuthTokens, now: f64) -> Option<f64> {
     tokens.expires_in.map(|s| now + s * 1000.0)
 }
@@ -259,6 +274,8 @@ impl McpOAuthProvider {
         }
         Ok(None)
     }
+    /// Whether a registration names `redirect` among its `redirect_uris`; a registration that names none cannot be
+    /// the flow's (upstream `registrationNamesRedirect`).
     fn client_with(&self, id: &str) -> Value {
         Self::with_configured_secret(json!({ "client_id": id }), self.client_secret.as_deref())
     }
@@ -300,11 +317,22 @@ impl McpOAuthProvider {
         }
         let store = self.store.clone();
         let secret = self.client_secret.clone();
+        // A flow in flight uses the registration staged for its own redirect URI (senpi#6339): the signed-in client
+        // may not name it, and using that one would redeem a code issued to the staged client.
+        let flow_in_flight = self.flow_in_flight();
+        let redirect = self.redirect_url.clone();
         spawn_store(move || {
-            Ok(store
-                .read()?
-                .and_then(|r| r.client_info)
-                .map(|info| Self::with_configured_secret(info, secret.as_deref())))
+            let record = store.read()?;
+            let staged = record.as_ref().and_then(|record| {
+                record.pending_client_info.clone().filter(|info| {
+                    flow_in_flight && registration_names_redirect(info, redirect.as_deref())
+                })
+            });
+            Ok(staged.or_else(|| {
+                record
+                    .and_then(|r| r.client_info)
+                    .map(|info| Self::with_configured_secret(info, secret.as_deref()))
+            }))
         })
         .await
     }
@@ -336,6 +364,7 @@ impl McpOAuthProvider {
     fn flow_in_flight(&self) -> bool {
         self.require_registered_redirect
     }
+
     fn save_client_information_in(
         store: &McpTokenStore,
         mut info: Value,
