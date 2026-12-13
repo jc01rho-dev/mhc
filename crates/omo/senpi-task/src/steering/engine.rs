@@ -232,20 +232,20 @@ impl SteeringEngine {
         // A retained uncertain revival batch is never replayed implicitly: an ordinary running turn
         // without one still accepts distinct steering, but the same message, a non-running record,
         // or a queued batch stays blocked until the delivery is resolved.
-        if let Some(uncertain) = &record.revive_delivery_uncertain {
-            let owed_epoch = uncertain.run_epoch as i64 == record.notification.run_epoch;
-            // Only the same message on the same epoch is blocked: replaying it could run it twice.
-            if owed_epoch && uncertain.message_sha256 == message_sha256(&input.message) {
-                return Ok(SendOutcome::Uncertain {
-                    task_id: record.task_id.clone(),
-                    run_epoch: uncertain.run_epoch as i64,
-                    reason: UNCERTAIN_DELIVERY_REASON.to_string(),
-                });
-            }
-            // A different message is not a replay: it queues behind the owed batch, never steers past it.
-            if owed_epoch && record.status == TaskStatus::Running {
-                return self.enqueue_pending(&record, &input.message, deliver_as);
-            }
+        if let Some(uncertain) = &record.revive_delivery_uncertain
+            && (record.status != TaskStatus::Running
+                || record
+                    .pending_steering
+                    .as_deref()
+                    .is_some_and(|queue| !queue.is_empty())
+                || (uncertain.run_epoch as i64 == record.notification.run_epoch
+                    && uncertain.message_sha256 == message_sha256(&input.message)))
+        {
+            return Ok(SendOutcome::Uncertain {
+                task_id: record.task_id.clone(),
+                run_epoch: uncertain.run_epoch as i64,
+                reason: UNCERTAIN_DELIVERY_REASON.to_string(),
+            });
         }
         if record.status == TaskStatus::Pending {
             return self.enqueue_pending(&record, &input.message, deliver_as);

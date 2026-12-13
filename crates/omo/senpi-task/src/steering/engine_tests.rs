@@ -587,17 +587,18 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
         "{again:?}"
     );
     assert_eq!(fake.follow_ups(), Vec::<String>::new());
-    // A distinct message never steers past the owed batch: the host answers again, yet the
-    // distinct note queues behind the batch, and the marker stays until the child acks it.
+    // A distinct message is not a replay: it steers the revived run, and the marker stays until
+    // the revival prompt's own acknowledgment (or an explicit resolution) clears it.
     *lock(&fake.unresponsive) = false;
     let distinct = send(&h, SendInput::new(&record.task_id, "a different note"));
     assert!(
-        matches!(distinct, SendOutcome::Queued { .. }),
+        matches!(distinct, SendOutcome::Steered { .. }),
         "{distinct:?}"
     );
-    assert_eq!(fake.follow_ups(), Vec::<String>::new());
+    // Only the revival prompt's own acknowledgment (or an explicit resolution) resolves the
+    // marker (`buildRevived`, engine-policy.ts); a distinct steer proves nothing about it.
     revived = h.load(&record.task_id);
-    assert!(revived.revive_delivery_uncertain.is_some());
+    assert_eq!(revived.revive_delivery_uncertain, Some(marker));
 }
 
 /// #12077: a stale marker from an ended epoch never blocks a fresh revival: completing the run
@@ -638,9 +639,10 @@ fn a_stale_marker_from_a_prior_epoch_does_not_block_a_new_revival() {
     assert_eq!(loaded.revive_delivery_uncertain, None);
 }
 
-/// #12077: a pending record with a leftover marker still accepts a distinct queued message.
+/// #12077: a pending record with a leftover marker keeps the owed delivery fenced: every send
+/// answers Uncertain until the delivery is resolved, never a silent duplicate queue entry.
 #[test]
-fn a_marker_on_a_pending_record_does_not_block_a_distinct_queued_message() {
+fn a_marker_on_a_pending_record_blocks_sends_until_resolved() {
     let h = harness();
     let record = h.seed_record();
     h.transition(
@@ -659,7 +661,17 @@ fn a_marker_on_a_pending_record_does_not_block_a_distinct_queued_message() {
     });
     h.store.save(&running).expect("save");
     let outcome = send(&h, SendInput::new(&record.task_id, "a different note"));
-    assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
+    assert!(
+        matches!(outcome, SendOutcome::Uncertain { run_epoch: 0, .. }),
+        "{outcome:?}"
+    );
+    let loaded = h.load(&record.task_id);
+    assert!(
+        loaded
+            .pending_steering
+            .as_deref()
+            .is_none_or(|q| q.is_empty())
+    );
 }
 
 /// #12077: a stop accepted while the refused prompt was in flight owns the run's ending: the
