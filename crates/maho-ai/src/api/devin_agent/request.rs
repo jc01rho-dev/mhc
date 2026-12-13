@@ -15,6 +15,7 @@ use crate::api::devin_agent::r#gen::cascade_pb::{
 };
 use crate::api::devin_agent::metadata::devin_cli_metadata;
 use crate::types::{ContentBlock, Context, Message, Model, Tool, UserContent};
+use crate::utils::tool_schema_compat::normalize_tool_parameters_for_object_root;
 
 /// `DEVIN_DEFAULT_STOP_PATTERNS`: Cascade's own stop vocabulary; the server echoes these as
 /// STOP_PATTERN.
@@ -139,8 +140,14 @@ fn tool_definition(tool: &Tool) -> ChatToolDefinition {
     ChatToolDefinition {
         name: tool.name.clone(),
         description: tool.description.clone(),
-        json_schema_string: serde_json::to_string(&tool.parameters)
-            .unwrap_or_else(|_| String::from("{}")),
+        // Cascade's Anthropic-family backend rejects every request whose tool schema has a root
+        // anyOf/oneOf/allOf (`invalid_argument`); nested combinators are accepted (senpi#3119).
+        json_schema_string: serde_json::to_string(&normalize_tool_parameters_for_object_root(
+            tool.parameters
+                .as_object()
+                .unwrap_or(&serde_json::Map::new()),
+        ))
+        .unwrap_or_else(|_| String::from("{}")),
         attribution_field_names: Vec::new(),
         server_name: String::new(),
         read_only_hint: None,

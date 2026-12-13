@@ -69,7 +69,6 @@ pub struct UnloadEntry {
     pub open: bool,
     /// `entry.runtime?.session`; `None` when a worker isolate owns the runtime.
     pub session: Option<Arc<dyn UnloadableSession>>,
-    pub session_path: Option<String>,
 }
 
 /// senpi `SessionUnloadPort`.
@@ -651,7 +650,8 @@ async fn loaded(port: &dyn SessionUnloadPort, session_id: &str) -> Result<Loaded
             ..Default::default()
         });
     };
-    let Some(session_path) = entry.session_path.or_else(|| session.session_file()) else {
+    // Read from the session this unload acts on, never from the host's record of the handle (senpi#6484).
+    let Some(session_path) = session.session_file() else {
         return Err(Refusal {
             reason: "unsupported",
             detail: "the session has no file to reopen it by".into(),
@@ -801,6 +801,7 @@ mod tests {
         executing: AtomicUsize,
         closed_on_request: AtomicBool,
         entries: Mutex<Vec<(String, Value)>>,
+        file: Mutex<Option<String>>,
     }
 
     struct Handle(Arc<Live>);
@@ -882,7 +883,7 @@ mod tests {
             "durable".into()
         }
         fn session_file(&self) -> Option<String> {
-            None
+            self.0.file.lock().unwrap().clone()
         }
         fn effect_session(&self) -> Option<Arc<dyn EffectSession>> {
             self.0
@@ -904,7 +905,6 @@ mod tests {
         live: Arc<Live>,
         draining: bool,
         open: bool,
-        path: Option<String>,
         other_attachments: u64,
         children: usize,
         children_after_teardown: Option<usize>,
@@ -914,10 +914,12 @@ mod tests {
 
     fn port() -> Port {
         Port {
-            live: Arc::new(Live::default()),
+            live: Arc::new(Live {
+                file: Mutex::new(Some("/s.jsonl".into())),
+                ..Live::default()
+            }),
             draining: false,
             open: true,
-            path: Some("/s.jsonl".into()),
             other_attachments: 0,
             children: 0,
             children_after_teardown: None,
@@ -953,7 +955,6 @@ mod tests {
                 session: Some(
                     Arc::new(Handle(Arc::clone(&self.live))) as Arc<dyn UnloadableSession>
                 ),
-                session_path: self.path.clone(),
             })
         }
         fn other_requests(&self, _: &str) -> usize {
@@ -1150,7 +1151,7 @@ mod tests {
             "session_closing"
         );
         port.open = true;
-        port.path = None;
+        *port.live.file.lock().unwrap() = None;
         let fileless = unload_session(&port, &unload(json!({}))).await;
         assert_eq!(fileless["data"]["reason"], "unsupported");
         assert!(fileless["data"]["action"].is_string());

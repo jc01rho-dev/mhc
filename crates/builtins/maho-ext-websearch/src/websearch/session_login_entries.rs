@@ -220,12 +220,15 @@ fn login_model(model: &maho_ext_api::Model) -> LoginModel {
     }
 }
 
-/// [`resolve_session_login_entries`] over the session's model registry.
+/// [`resolve_session_login_entries`] over the session's model registry. `session_id` is the calling
+/// session (senpi#3924 `ctx.sessionManager?.getSessionId()`), so a login's key belongs to the
+/// account that session's turns use; `None` resolves session-less.
 pub async fn config_with_session_logins(
     config: WebsearchConfig,
     model: Option<&maho_ext_api::Model>,
     registry: Option<&std::sync::Arc<dyn maho_ext_api::ModelRegistry>>,
     signal: Option<&AbortSignal>,
+    session_id: Option<&str>,
 ) -> Result<WebsearchConfig, ToolError> {
     if !config.providers.iter().any(needs_session_login) {
         return Ok(config);
@@ -251,7 +254,15 @@ pub async fn config_with_session_logins(
             .cloned();
         async move {
             let (registry, model) = (registry?, model?);
-            let resolved = registry.get_api_key_and_headers(&model).await.ok()?;
+            let resolved = match session_id {
+                Some(session_id) => {
+                    registry
+                        .get_api_key_and_headers_for_session(&model, session_id)
+                        .await
+                }
+                None => registry.get_api_key_and_headers(&model).await,
+            }
+            .ok()?;
             Some(LoginAuth {
                 api_key: resolved.auth.api_key,
                 headers: resolved.auth.headers,

@@ -278,11 +278,16 @@ pub fn create_web_search_tool_with_registry(
                     ));
                 }
                 let listed = config.providers.len();
+                // senpi#3924: login and native-route keys belong to the calling session's account.
+                let session_id = call
+                    .context
+                    .map(|context| context.session_manager().session_id());
                 let config = super::session_login_entries::config_with_session_logins(
                     config,
                     model.as_ref(),
                     registry.as_ref(),
                     Some(&call.signal),
+                    session_id,
                 )
                 .await?;
                 let config = super::native::config_with_native_routes(
@@ -290,6 +295,7 @@ pub fn create_web_search_tool_with_registry(
                     model.as_ref(),
                     registry.as_ref(),
                     Some(&call.signal),
+                    session_id,
                 )
                 .await?;
                 if config.providers.is_empty() && listed > 0 {
