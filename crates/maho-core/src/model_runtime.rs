@@ -2108,11 +2108,23 @@ impl ModelRuntime {
         .await
     }
     pub async fn refresh(&mut self, mut options: ModelsRefreshOptions) -> ModelsRefreshResult {
-        let config = ModelConfig::load_with_migration(
+        let previous = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let loaded = ModelConfig::load_with_migration(
             self.models_path.as_deref(),
             !crate::lockfile_policy::facts_lock_broker_enabled(),
         )
         .await;
+        // senpi#3503 (#7358): a models.json that fails to load never re-enables a provider the last good config
+        // disabled; a clean load is taken as written.
+        let config = if loaded.get_error().is_some() {
+            loaded.keeping_disabled_providers_of(&previous)
+        } else {
+            loaded
+        };
         *self.config.write().unwrap_or_else(|p| p.into_inner()) = config;
         // senpi: `allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled`.
         options.allow_network = Some(options.allow_network.unwrap_or(self.model_network_enabled));
@@ -2582,6 +2594,31 @@ impl ModelRuntime {
         stream.end(Some(error));
         Some(stream)
     }
+    /// senpi#3503 (#7358): a provider disabled in models.json is refused for every request, whatever the
+    /// registry still holds or a refresh left behind.
+    fn disabled_provider_stream(&self, model: &Model) -> Option<AssistantMessageEventStream> {
+        let provider_id = normalize_provider_id(&model.provider);
+        if !self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_provider_disabled(&provider_id)
+        {
+            return None;
+        }
+        let message = format!(
+            "Provider {} is disabled in models.json (disabledProviders or providers.{provider_id}.disabled); enable it there to use {}/{}",
+            model.provider, model.provider, model.id
+        );
+        let error = maho_ai::utils::lazy::setup_error_message(model, &message);
+        let stream = AssistantMessageEventStream::assistant();
+        stream.push(maho_ai::types::AssistantMessageEvent::Error {
+            reason: maho_ai::types::ErrorReason::Error,
+            error: error.clone(),
+        });
+        stream.end(Some(error));
+        Some(stream)
+    }
     fn consent_error_stream(&self, model: &Model) -> Option<AssistantMessageEventStream> {
         let message =
             crate::provider_consent::consent_failure(&self.credentials, &model.provider, None)?;
@@ -2622,6 +2659,10 @@ impl ModelRuntime {
         if let Some(failed) =
             Self::blocked_model_stream(model, model).or_else(|| self.consent_error_stream(model))
         {
+            return failed;
+        }
+        // senpi#3503 (#7358): a disabled provider is refused per request, whatever a refresh left registered.
+        if let Some(failed) = self.disabled_provider_stream(model) {
             return failed;
         }
         let mut options = options.unwrap_or_default();
@@ -2709,6 +2750,10 @@ impl ModelRuntime {
         if let Some(failed) =
             Self::blocked_model_stream(model, model).or_else(|| self.consent_error_stream(model))
         {
+            return failed;
+        }
+        // senpi#3503 (#7358): a disabled provider is refused per request, whatever a refresh left registered.
+        if let Some(failed) = self.disabled_provider_stream(model) {
             return failed;
         }
         let mut options = options.unwrap_or_default();
