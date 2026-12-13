@@ -6782,6 +6782,7 @@ impl AgentSession {
     }
 
     fn persist_lifecycle_record(&self, record: &Value) -> Result<(), String> {
+        let _trace = TraceGuard::enter("persist_lifecycle_record");
         // Writes and emits nothing once disposed: the session file is no longer this session's (senpi#4149).
         if self.lifecycle_disposed.load(Ordering::SeqCst) {
             return Ok(());
@@ -7035,6 +7036,7 @@ impl AgentSession {
             .map(|(_, l)| Arc::clone(l))
             .collect();
         for listener in listeners {
+            let _trace = TraceGuard::enter("human_listener");
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&event))).is_err()
             {
                 self.session_logger
