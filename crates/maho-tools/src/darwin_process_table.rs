@@ -239,7 +239,7 @@ mod kernel {
         let uid = unsafe { libc::geteuid() };
         OwnProcess {
             pid: std::process::id(),
-            ppid: u32::try_from(std::os::unix::process::parent_id()).unwrap_or(0),
+            ppid: std::os::unix::process::parent_id(),
             uid,
         }
     }
