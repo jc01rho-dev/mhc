@@ -103,6 +103,7 @@ mod tests {
         let work = ToolCallWork::default();
         let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
         let (second_tx, second_rx) = tokio::sync::oneshot::channel::<()>();
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel::<()>();
         let first = tokio::spawn(work.track(async move {
             let _ = first_rx.await;
         }));
@@ -110,10 +111,16 @@ mod tests {
             let work = work.clone();
             tokio::spawn(async move {
                 let mut timed_out = false;
-                work.settled(60_000, |_| timed_out = true).await;
+                let settled = work.settled(60_000, |_| timed_out = true);
+                tokio::pin!(settled);
+                // The waiter has armed its notified future and read pending()>0: completing the first
+                // piece now proves the loop re-checks work started while it waits.
+                let _ = waiting_tx.send(());
+                settled.await;
                 timed_out
             })
         };
+        waiting_rx.await.expect("waiter inside settled");
         let second = tokio::spawn(work.track(async move {
             let _ = second_rx.await;
         }));

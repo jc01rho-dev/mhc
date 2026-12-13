@@ -160,7 +160,7 @@ impl std::fmt::Display for BlockedSkillLinkError {
 impl std::error::Error for BlockedSkillLinkError {}
 
 /// A project skill file that is missing or unreadable: the skill does not load, and nothing escaped, so it is a plain
-/// load error naming the path and the errno, not a blocked link (senpi#4035).
+/// load error naming the path and the error kind, not a blocked link (senpi#4035).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillFileLoadError {
     pub message: String,
@@ -456,7 +456,7 @@ mod tests {
     }
 
     // senpi#4035: a project skill file that is missing or unreadable fails with a plain load error naming the path
-    // and the errno, not a blocked link; only a real escape from the project roots stays blocked.
+    // and the error kind, not a blocked link; only a real escape from the project roots stays blocked.
     #[cfg(unix)]
     #[test]
     fn missing_project_skill_file_is_a_load_error_not_a_blocked_link() {
