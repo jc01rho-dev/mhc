@@ -246,9 +246,12 @@ mod tests {
 
     struct ManualClockState {
         current: Mutex<Instant>,
-        pending: Mutex<Vec<(u64, Instant, Arc<dyn Fn() + Send + Sync>)>>,
+        pending: Mutex<Vec<ScheduledTick>>,
         next_id: Mutex<u64>,
     }
+
+    /// One scheduled callback: its id, the instant it is due, and what it runs.
+    type ScheduledTick = (u64, Instant, Arc<dyn Fn() + Send + Sync>);
 
     impl ManualClock {
         fn start(start: Instant) -> Self {
