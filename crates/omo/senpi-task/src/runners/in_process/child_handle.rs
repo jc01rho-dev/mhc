@@ -376,7 +376,7 @@ fn hold_once(
         let main_start = state.starts_at_turn_begin + 1;
         let followed = state
             .followed_start
-            .unwrap_or_else(|| (state.starts_seen > main_start).then_some(state.starts_seen));
+            .or_else(|| (state.starts_seen > main_start).then_some(state.starts_seen));
         match followed {
             Some(start) => state.followed_start = Some(start),
             None => {
