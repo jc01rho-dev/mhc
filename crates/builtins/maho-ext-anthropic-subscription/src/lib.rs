@@ -25,6 +25,7 @@ mod claude_cli_login_slots;
 pub mod claude_cli_process;
 pub mod claude_cli_token_source;
 pub mod claude_settings_env;
+pub mod cold_seat_budget;
 pub mod cold_seed_budget;
 pub mod cold_seed_images;
 pub mod config_dir_credentials;

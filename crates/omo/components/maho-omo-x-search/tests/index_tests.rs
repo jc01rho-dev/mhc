@@ -71,6 +71,7 @@ impl ModelRegistry for MockModelRegistry {
             if provider == "xai" {
                 Ok(key.map(|k| maho_ai::models::AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: maho_ai::models::ProviderAuthResult {
                         api_key: Some(k),
                         ..Default::default()

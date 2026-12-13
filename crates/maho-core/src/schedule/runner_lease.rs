@@ -41,6 +41,15 @@ pub(crate) fn same_boot_as_own(other_boot_at_ms: u64, probes: &dyn ProcessProbes
     same_boot(other_boot_at_ms, probes.own_boot_at_ms(true))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunnerHolder {
+    /// A live session holding the lease while it delivers its own jobs (senpi#4130).
+    Session,
+    #[default]
+    Runner,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveRunner {
@@ -50,6 +59,12 @@ pub struct LiveRunner {
     #[serde(default)]
     pub watch: bool,
     pub exec: Option<String>,
+    /// `session`: an open session holding the lease while it delivers its own jobs (senpi#4130); else a runner.
+    #[serde(default = "default_holder_kind")]
+    pub holder: RunnerHolder,
+}
+fn default_holder_kind() -> RunnerHolder {
+    RunnerHolder::Runner
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -523,10 +538,22 @@ pub fn write_runner_lease(
     watch: bool,
     exec: Option<&str>,
 ) -> Result<()> {
+    write_runner_lease_as(dir, probes, started_at, watch, exec, RunnerHolder::Runner)
+}
+
+/// `write_runner_lease` with an explicit holder: a live session records `holder: "session"` (senpi#4130).
+pub fn write_runner_lease_as(
+    dir: &Path,
+    probes: &dyn ProcessProbes,
+    started_at: u64,
+    watch: bool,
+    exec: Option<&str>,
+    holder: RunnerHolder,
+) -> Result<()> {
     ensure_dir(&runners_dir(dir))?;
     let owner = probes.own_identity();
     let value = serde_json::json!({"pid":owner.pid,"processStartedAtMs":owner.process_started_at_ms,
-        "bootAtMs":probes.boot_at_ms(),"beatAt":probes.now(),"startedAt":started_at,"watch":watch,"exec":exec});
+        "bootAtMs":probes.boot_at_ms(),"beatAt":probes.now(),"startedAt":started_at,"watch":watch,"exec":exec,"holder":holder});
     write_atomic(
         &runners_dir(dir).join(format!("{}.json", owner.pid)),
         &serde_json::to_string(&value)?,

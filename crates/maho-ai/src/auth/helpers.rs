@@ -81,6 +81,7 @@ impl ApiKeyAuth for EnvApiKeyAuth {
                 },
                 env: credential.env.clone(),
                 source: Some("stored credential".into()),
+                request_time_auth: false,
             }));
         }
         for env_var in &self.env_vars {
@@ -99,6 +100,7 @@ impl ApiKeyAuth for EnvApiKeyAuth {
                     },
                     env: None,
                     source: Some(env_var.clone()),
+                    request_time_auth: false,
                 }));
             }
         }

@@ -414,6 +414,7 @@ pub async fn resolve_stored_oauth(
         auth,
         env: effective_env,
         source: Some("OAuth".into()),
+        request_time_auth: false,
     }))
 }
 
@@ -500,6 +501,7 @@ mod tests {
                     },
                     env: credential.env.clone(),
                     source: Some("stored".into()),
+                    request_time_auth: false,
                 }));
             }
             match ctx.env(&self.env_var).await {
@@ -511,6 +513,7 @@ mod tests {
                     },
                     env: None,
                     source: Some(self.env_var.clone()),
+                    request_time_auth: false,
                 })),
                 None => Ok(None),
             }

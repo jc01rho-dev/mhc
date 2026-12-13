@@ -15,7 +15,66 @@ pub enum JsonEventError {
     SeedFrontier(#[from] maho_ai::utils::assistant_seed_frontier::SeedFrontierError),
 }
 
+/// Adds `handoffs` to an assistant `message_end` whose reply holds a handoff block, so a client can show the
+/// block collapsed (or leave it out) instead of as reply text. Any other event is returned unchanged (senpi#4077).
+pub fn with_handoffs(event: &Value) -> Cow<'_, Value> {
+    if event.get("type").and_then(Value::as_str) != Some("message_end")
+        || event["message"]["role"].as_str() != Some("assistant")
+    {
+        return Cow::Borrowed(event);
+    }
+    let Ok(message) =
+        serde_json::from_value::<maho_ai::types::AssistantMessage>(event["message"].clone())
+    else {
+        return Cow::Borrowed(event);
+    };
+    let blocks = crate::handoff_blocks::find_handoff_blocks(&message);
+    if blocks.is_empty() {
+        return Cow::Borrowed(event);
+    }
+    let mut result = event.clone();
+    if let Some(object) = result.as_object_mut() {
+        object.insert(
+            "handoffs".into(),
+            Value::Array(blocks.iter().map(handoff_block_value).collect()),
+        );
+    }
+    Cow::Owned(result)
+}
+
+/// One handoff block on the wire: empty slots are omitted, so the record serializes the same everywhere.
+fn handoff_block_value(block: &crate::handoff_blocks::MessageHandoffBlock) -> Value {
+    let segment = &block.block;
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "shape".into(),
+        json!(match segment.shape {
+            crate::handoff_blocks::HandoffShape::Claude => "claude",
+            crate::handoff_blocks::HandoffShape::Gpt => "gpt",
+        }),
+    );
+    object.insert("block".into(), json!(segment.block));
+    let insert =
+        |object: &mut serde_json::Map<String, Value>, key: &str, value: &Option<String>| {
+            if let Some(value) = value {
+                object.insert(key.into(), json!(value));
+            }
+        };
+    insert(&mut object, "ask", &segment.ask);
+    insert(&mut object, "wanted", &segment.wanted);
+    insert(&mut object, "forYou", &segment.for_you);
+    insert(&mut object, "outcome", &segment.outcome);
+    insert(&mut object, "youNeed", &segment.you_need);
+    insert(&mut object, "answer", &segment.answer);
+    insert(&mut object, "now", &segment.now);
+    insert(&mut object, "next", &segment.next);
+    object.insert("contentIndex".into(), json!(block.content_index));
+    Value::Object(object)
+}
 pub fn to_json_event(event: &Value) -> Result<Cow<'_, Value>, JsonEventError> {
+    if event.get("type").and_then(Value::as_str) == Some("message_end") {
+        return Ok(with_handoffs(event));
+    }
     if event.get("type").and_then(Value::as_str) != Some("message_update") {
         return Ok(Cow::Borrowed(event));
     }
