@@ -566,59 +566,51 @@ impl SessionPendingInputs {
         let Some(store) = store else {
             return Ok(());
         };
+        // The moved inputs this clear takes over stay listed until their retire has landed in the journal: a
+        // failed retire must leave them for the next clear to try again, or a reopen would queue them after all.
+        let withheld: Vec<String> = self
+            .unrestored_requeued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let mut ids = client_message_ids;
-        {
-            let mut withheld = self
-                .unrestored_requeued
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            ids.extend(withheld.iter().cloned());
-            withheld.clear();
-        }
+        ids.extend(withheld.iter().cloned());
         if ids.is_empty() {
             return Ok(());
         }
-        // One record for the whole clear: it lands or not as a unit, never split around a later entry. The
-        // transaction result decides whether this clear settled anything; the withheld list was already drained
-        // above, so a second clear never re-enters the settled id into a new journal record. A failed retire is
-        // not retried, but it is also never re-journaled by a later clear.
-        let settled: Result<Vec<String>, PendingInputError> = store
+        // One record for the whole clear: it lands or not as a unit, never split around a later entry.
+        let retired: Result<(), PendingInputError> = store
             .transaction(move |tx| async move {
-                let ids: Vec<String> = ids
+                let queued: Vec<PendingInputChange> = ids
                     .into_iter()
                     .collect::<std::collections::HashSet<_>>()
                     .into_iter()
-                    .collect();
-                let queued: Vec<PendingInputChange> = ids
-                    .iter()
                     .filter(|client_message_id| {
                         tx.current(client_message_id).map(|input| input.phase)
                             == Some(PendingInputPhase::Queued)
                     })
                     .map(|client_message_id| PendingInputChange {
-                        client_message_id: (*client_message_id).clone(),
+                        client_message_id,
                         event: PendingInputEvent::Cancel {
                             cause: CancelCause::Stop,
                             consumer_fenced: true,
                         },
                     })
                     .collect();
-                let settled: Vec<String> = ids
-                    .into_iter()
-                    .filter(|client_message_id| {
-                        tx.current(client_message_id).map(|input| input.phase)
-                            != Some(PendingInputPhase::Queued)
-                    })
-                    .chain(queued.iter().map(|change| change.client_message_id.clone()))
-                    .collect();
                 if !queued.is_empty() {
                     tx.apply_all(queued).await?;
                 }
-                Ok::<Vec<String>, PendingInputError>(settled)
+                Ok::<(), PendingInputError>(())
             })
             .await
-            .and_then(|settled| settled);
-        let _settled = settled?;
+            .and_then(|retired| retired);
+        retired?;
+        // Only now, with the retire durable, do the moved ids leave the list; a later clear then has nothing of
+        // theirs left to hand the journal.
+        self.unrestored_requeued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id| !withheld.contains(id));
         Ok(())
     }
 
@@ -1458,6 +1450,29 @@ mod tests {
         })
     }
 
+    struct HeldReadJournal {
+        inner: Arc<MemoryJournal>,
+        release: tokio::sync::Notify,
+        entered: tokio::sync::Notify,
+        reads: AtomicU64,
+    }
+    #[async_trait::async_trait]
+    impl PendingInputJournal for HeldReadJournal {
+        async fn append(
+            &self,
+            record: &PendingInputJournalRecord,
+        ) -> Result<(), PendingInputError> {
+            self.inner.append(record).await
+        }
+        async fn read(&self) -> Result<Vec<PendingInputJournalRecord>, PendingInputError> {
+            self.entered.notify_one();
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.release.notified().await;
+            }
+            self.inner.read().await
+        }
+    }
+
     #[tokio::test]
     async fn opens_a_moved_back_input_once_and_retires_it_instead_when_a_clear_raced_the_opening() {
         let journal = Arc::new(MemoryJournal::default());
@@ -1515,28 +1530,6 @@ mod tests {
                 .await
                 .is_ok()
         );
-        struct HeldReadJournal {
-            inner: Arc<MemoryJournal>,
-            release: tokio::sync::Notify,
-            entered: tokio::sync::Notify,
-            reads: AtomicU64,
-        }
-        #[async_trait::async_trait]
-        impl PendingInputJournal for HeldReadJournal {
-            async fn append(
-                &self,
-                record: &PendingInputJournalRecord,
-            ) -> Result<(), PendingInputError> {
-                self.inner.append(record).await
-            }
-            async fn read(&self) -> Result<Vec<PendingInputJournalRecord>, PendingInputError> {
-                self.entered.notify_one();
-                if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
-                    self.release.notified().await;
-                }
-                self.inner.read().await
-            }
-        }
         let held = Arc::new(HeldReadJournal {
             inner: clear_journal.clone(),
             release: tokio::sync::Notify::new(),
@@ -1609,6 +1602,71 @@ mod tests {
                 .map(|slot| slot.is_empty())
                 .unwrap_or(false),
             "retired moved input is not queued again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clear_whose_retire_failed_keeps_the_moved_input_for_the_next_clear_to_retire() {
+        let journal = Arc::new(MemoryJournal::default());
+        let before = inputs_over(Arc::default(), Some(journal.clone()));
+        assert!(
+            before
+                .admit(identified("move:m3:0", "put back"), |_| {})
+                .await
+                .is_ok()
+        );
+        let held = Arc::new(HeldReadJournal {
+            inner: journal.clone(),
+            release: tokio::sync::Notify::new(),
+            entered: tokio::sync::Notify::new(),
+            reads: AtomicU64::new(0),
+        });
+        let session = Arc::new(MemorySession::default());
+        for record in journal.records() {
+            session.append_custom_entry(
+                PENDING_INPUT_TRANSITION,
+                serde_json::to_value(&record).unwrap_or_default(),
+            );
+        }
+        let restored = Arc::new(Mutex::new(Vec::new()));
+        let clearing = inputs_with_restore(session.clone(), Some(held.clone()), restored.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(10), held.entered.notified())
+            .await
+            .expect("held read entered");
+        clearing.note_cleared();
+        // The journal refuses exactly the record that retires the moved input.
+        journal.fail_when(|record| {
+            std::iter::once(&record.input)
+                .chain(record.batch.iter().flatten())
+                .any(|input| {
+                    input.client_message_id == "move:m3:0"
+                        && input.phase == PendingInputPhase::Removed
+                })
+        });
+        let clearing_for_clear = clearing.clone();
+        let clear_task =
+            tokio::spawn(async move { clearing_for_clear.record_cleared(Vec::new()).await });
+        held.release.notify_one();
+        let failed = clear_task.await.expect("clear task");
+        assert!(failed.is_err(), "the retire could not be journaled");
+        assert_ne!(
+            journal.phases("move:m3:0").last(),
+            Some(&PendingInputPhase::Removed),
+            "a failed retire leaves the input queued in the journal: {:?}",
+            journal.phases("move:m3:0")
+        );
+        // The journal recovers; the next clear retires the same input, which the failed one had to leave listed.
+        journal.fail_when(|_| false);
+        assert!(clearing.record_cleared(Vec::new()).await.is_ok());
+        assert_eq!(
+            journal.phases("move:m3:0").last(),
+            Some(&PendingInputPhase::Removed),
+            "the next clear retired the input the failed one left listed: {:?}",
+            journal.phases("move:m3:0")
+        );
+        assert!(
+            restored.lock().map(|slot| slot.is_empty()).unwrap_or(false),
+            "the cleared moved input is never restored"
         );
     }
 }
