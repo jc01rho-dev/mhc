@@ -1,7 +1,7 @@
 use super::{
     oauth::OAuthRequestError,
     oauth_errors::{OAuthFailureKind, OAuthFlowError},
-    token_store::{McpStoredAuth, McpTokenStore, TokenStoreError},
+    token_store::{McpAuthorizationFlow, McpStoredAuth, McpTokenStore, TokenStoreError},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -472,6 +472,33 @@ impl McpOAuthProvider {
         })
         .await
     }
+    /// Records the verifier together with the flow that redirected the user (senpi#7859), in one write: the answer
+    /// is validated against, and redeemed at, the authorization server recorded here.
+    pub async fn save_code_verifier_flow(
+        &self,
+        verifier: String,
+        flow: McpAuthorizationFlow,
+    ) -> Result<(), OAuthRequestError> {
+        let store = self.store.clone();
+        spawn_store(move || {
+            store.update(|r| {
+                let mut next = r.unwrap_or_default();
+                next.code_verifier = Some(verifier);
+                next.authorization_flow = Some(flow);
+                Some(next)
+            })?;
+            Ok(())
+        })
+        .await
+    }
+    /// The flow this sign-in started with (`None` when no flow is in flight).
+    pub fn authorization_flow(&self) -> Option<McpAuthorizationFlow> {
+        self.store
+            .read()
+            .ok()
+            .flatten()
+            .and_then(|record| record.authorization_flow)
+    }
     pub fn code_verifier(&self) -> Result<String, ProviderError> {
         self.store
             .read()?
@@ -550,7 +577,10 @@ impl McpOAuthProvider {
                         next.obtained_at = None;
                     }
                     CredentialScope::Client => next.client_info = None,
-                    CredentialScope::Verifier => next.code_verifier = None,
+                    CredentialScope::Verifier => {
+                        next.code_verifier = None;
+                        next.authorization_flow = None;
+                    }
                     CredentialScope::Discovery => (),
                 }
                 next

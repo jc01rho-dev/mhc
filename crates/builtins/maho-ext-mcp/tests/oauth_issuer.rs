@@ -688,3 +688,104 @@ async fn binding_a_grant_whose_sign_in_discovered_another_server_stays_bound_to_
                 && record.issuer.as_deref() != Some(fixture.issuer.as_str()))
     );
 }
+
+/// senpi#7859 (`oauth-flow-record.test.ts`): the sign-in records the authorization server it redirected to beside its
+/// PKCE verifier, and the code is redeemed there with the client that flow authorized with — even when another
+/// session's re-discovery names a different token endpoint by the time the answer arrives.
+#[tokio::test]
+async fn the_code_is_redeemed_at_the_authorization_server_the_sign_in_started_with() {
+    let fixture = fixture().await;
+    let mut provider = fixture.provider(Some("static-client"));
+    let begin = begin_authorization(&mut provider, &fixture.client)
+        .await
+        .unwrap();
+    let redirect = begin.authorization_url.unwrap();
+
+    let flow = provider
+        .authorization_flow()
+        .expect("the sign-in records its authorization server");
+    assert_eq!(flow.issuer, fixture.issuer);
+    assert_eq!(flow.authorization_server_url, fixture.issuer);
+    assert_eq!(
+        flow.resource,
+        maho_ext_mcp::auth::oauth::normalize_resource_url(&fixture.resource)
+    );
+
+    // Another session's re-discovery now advertises a different authorization server for the same resource.
+    let other = format!("{}/other", fixture.base);
+    fixture.set(|idp| idp.issuer = other.clone());
+    reset_discovery_cache();
+
+    let state = redirect
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    complete_authorization(
+        &mut provider,
+        &format!("http://127.0.0.1:8123/callback?code=code&state={state}"),
+        &fixture.client,
+    )
+    .await
+    .unwrap();
+
+    let token_paths: Vec<String> = fixture
+        .requests()
+        .into_iter()
+        .filter(|(path, _)| path.ends_with("/token"))
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(token_paths, vec![format!("{}/token", fixture.issuer)]);
+    let record = fixture.store().read().unwrap().unwrap();
+    assert_eq!(record.issuer.as_deref(), Some(fixture.issuer.as_str()));
+    assert_eq!(record.access_token.as_deref(), Some("new-access"));
+}
+
+/// senpi#7859: an answer with no recorded sign-in, or one whose client is not the flow's, never redeems a code.
+#[tokio::test]
+async fn an_answer_without_its_flow_record_is_refused_before_the_token_endpoint() {
+    let fixture = fixture().await;
+    let provider = fixture.provider(Some("static-client"));
+    let before = token_hits(&fixture);
+    terminal_needs_auth(
+        maho_ext_mcp::auth::oauth::finish_authorization(&provider, "code", None, &fixture.client)
+            .await,
+    );
+    assert_eq!(token_hits(&fixture), before);
+    assert!(
+        fixture
+            .store()
+            .read()
+            .unwrap()
+            .is_none_or(|record| record.access_token.is_none())
+    );
+}
+
+/// senpi#7859: the recorded flow outlives the process (it is stored with the verifier), and a spent verifier takes
+/// its flow record with it.
+#[tokio::test]
+async fn the_flow_record_is_stored_with_the_verifier_and_cleared_with_it() {
+    let fixture = fixture().await;
+    let mut provider = fixture.provider(Some("static-client"));
+    begin_authorization(&mut provider, &fixture.client)
+        .await
+        .unwrap();
+    let record = fixture.store().read().unwrap().unwrap();
+    assert!(record.code_verifier.is_some());
+    let stored = record.authorization_flow.expect("persisted flow record");
+    assert_eq!(stored.issuer, fixture.issuer);
+
+    // A fresh provider (another process) reads the record back from the store.
+    let reloaded = fixture.provider(Some("static-client"));
+    assert_eq!(reloaded.authorization_flow(), Some(stored));
+
+    maho_ext_mcp::auth::oauth_provider::McpOAuthProvider::invalidate_credentials(
+        &reloaded,
+        maho_ext_mcp::auth::oauth_provider::CredentialScope::Verifier,
+    )
+    .unwrap();
+    let record = fixture.store().read().unwrap().unwrap();
+    assert!(record.code_verifier.is_none());
+    assert!(record.authorization_flow.is_none());
+}
