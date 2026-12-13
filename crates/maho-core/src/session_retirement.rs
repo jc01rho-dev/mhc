@@ -136,13 +136,13 @@ pub const RETIREMENT_TRANSCRIPT_UNAVAILABLE: &str = "retirement_transcript_unava
 /// once and reused; a fault whose detail is not an object still names its code (senpi `{ detail: code, ...detail }`).
 pub fn describe_retirement_failure(fault: &RetirementFault) -> RetirementFailure {
     let detail = fault.detail();
-    let mut error_data = match detail {
-        serde_json::Value::Object(object) => serde_json::Value::Object(object),
-        _ => serde_json::json!({}),
-    };
-    if let Some(object) = error_data.as_object_mut() {
-        object.insert("detail".into(), fault.code().into());
+    // Computed once: the object is rebuilt for the answer, and the same value is what the host log quotes.
+    let mut error_data = serde_json::Map::new();
+    if let serde_json::Value::Object(object) = &detail {
+        error_data = object.clone();
     }
+    error_data.insert("detail".into(), fault.code().into());
+    let error_data = serde_json::Value::Object(error_data);
     RetirementFailure {
         error_data,
         host_log: match fault.host_path() {

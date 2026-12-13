@@ -721,22 +721,27 @@ mod tests {
                 .push(parked.session_path);
             Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
         };
-        // Two passes: the repair lands between them, driven by the watch's own progress report.
-        let passes = AtomicUsize::new(0);
+        // Two passes: the repair lands after the watch's first pass read the damaged marker. The fix is driven by
+        // the watch's own progress report (`on_progress`), not by wall-clock time.
+        let passes = Arc::new(AtomicUsize::new(0));
         let repair = marker.clone();
-        let should = move || {
-            let pass = passes.fetch_add(1, Ordering::SeqCst);
-            if pass == 1 {
-                std::fs::remove_file(&repair).unwrap();
+        let should = || true;
+        let pass_count = Arc::clone(&passes);
+        let on_progress = move |state: Option<InheritedHandover>| {
+            if state.is_none_or(|state| state.pending == 0) {
+                return;
             }
-            pass < 2
+            // After the first pass classified the damaged marker, the operator's repair is what the next pass sees.
+            if pass_count.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = std::fs::remove_file(&repair);
+            }
         };
         let holder = ReopenHolder {
             host_instance: "successor".into(),
             host_socket: None,
             should_reopen: Some(&should),
             paths: None,
-            on_progress: None,
+            on_progress: Some(&on_progress),
             agent_dir: Some(&agent_dir),
         };
         tokio::time::pause();
