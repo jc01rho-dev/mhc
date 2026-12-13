@@ -291,7 +291,10 @@ impl ExternalAdmission {
                 l.pending.shift_remove(id);
                 return Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned());
             }
-        } else if l.holds(id) {
+        } else if l.holds(id) || held_peer_deliveries.iter().any(|held| held == id) {
+            // A delivery held as a notice is still live: after a restart the held notices name it while this
+            // process's ledger starts empty, so a resend is answered as already admitted, not held and shown twice
+            // (senpi#7588).
             let position = position_of(id, held_peer_deliveries, &l);
             let mut answer = result("already_admitted", l.epoch);
             // A sender retrying a delivery it can no longer see still learns where it sits (senpi#7588).

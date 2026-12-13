@@ -205,6 +205,11 @@ impl EngineTurnHoldNotices {
         if source != "goal"
             && let Some(message) = message
         {
+            // A peer delivery is written as its own item, keyed by its delivery id, so restoration keeps every held
+            // delivery rather than only the latest (senpi#7588).
+            if let Some(delivery) = peer_delivery_id(source, &message) {
+                data.insert("itemId".into(), json!(delivery));
+            }
             data.insert("message".into(), message);
         }
         let data = Value::Object(data);
@@ -378,13 +383,33 @@ impl EngineTurnHoldNotices {
         let wake = &mut self.wakes[index].1;
         wake.notice_ids.push(id.to_string());
         if let Some(message) = notice.get("message").filter(|m| !m.is_null()) {
+            // A peer delivery is its own item, keyed by its delivery id (senpi#7588): a log holding one delivery twice replays
+            // as one item whose consumption settles both notices. Ordinary wakes of a single source keep coalescing.
             if notice.get("itemId").is_some() {
                 wake.items.push((id.to_owned(), message.clone()));
+            } else if let Some(delivery) = peer_delivery_id(producer, message) {
+                push_peer_item(wake, delivery, message);
             } else {
                 wake.message = Some(message.clone());
             }
         }
     }
+}
+
+/// The delivery id of a peer delivery notice's message, or `None` for any other wake.
+fn peer_delivery_id(producer: &str, message: &Value) -> Option<String> {
+    (producer == SESSION_CONTROL_DELIVERY_TYPE)
+        .then(|| delivery_id_of(message).map(str::to_owned))
+        .flatten()
+}
+
+/// Keeps a peer delivery as its own item, once per delivery id, in admission order (senpi#7588). The first notice
+/// that named the delivery settles it; a replay naming it again adds nothing.
+fn push_peer_item(wake: &mut HeldWake, delivery: String, message: &Value) {
+    if wake.items.iter().any(|(item, _)| *item == delivery) {
+        return;
+    }
+    wake.items.push((delivery, message.clone()));
 }
 
 #[cfg(test)]
