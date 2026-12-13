@@ -361,6 +361,45 @@ async fn an_entry_without_a_session_id_does_not_count_as_held() {
     assert!(!outcome.held_this_move);
     assert!(f.bundle.exists());
 }
+// 2026-12-12: an attempt that ends fenced on an already-landed move removed the whole move staging folder, so a
+// concurrent attempt of the same move lost the copy it was still making and failed the move (senpi#4016). Only the
+// attempt's own folder is removed, and the move's folder once it has emptied.
+#[tokio::test]
+async fn an_attempt_fenced_on_a_landed_move_keeps_a_concurrent_attempts_staging() {
+    let f = Fixture::new().await;
+    let move_folder =
+        import_staging::move_staging_folder(&session_lock::real_session_path(&f.receiver), "m1");
+    let sibling = move_folder.join("attempt-sibling");
+    std::fs::create_dir_all(&sibling).expect("sibling attempt");
+    std::fs::write(sibling.join("session.jsonl"), "still copying").expect("sibling copy");
+    // The landing import's rename puts the file in place, then this attempt is fenced: the landed file answers it.
+    let imported = with_move_step_hook(
+        std::sync::Arc::new(|step| {
+            if step == MoveStep::ImportRenamed {
+                Err("move_fenced: Move m1 can no longer be imported here".to_string())
+            } else {
+                Ok(())
+            }
+        }),
+        f.import(),
+    )
+    .await
+    .expect("landed file answers");
+    assert_eq!(
+        import::import_outcome(&imported, "m1").await,
+        move_landing::LandingOutcome::MovedIn
+    );
+    assert_eq!(
+        import::answer_move_status(&f.ledger, "m1", None)
+            .await
+            .expect("status"),
+        MoveStatus::Accepted
+    );
+    assert_eq!(
+        std::fs::read_to_string(sibling.join("session.jsonl")).expect("sibling copy survives"),
+        "still copying"
+    );
+}
 #[tokio::test]
 async fn payloads_are_verified_staged_and_redelivered_on_fresh_attempt_copies() {
     let f = Fixture::new().await;

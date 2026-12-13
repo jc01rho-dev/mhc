@@ -679,3 +679,110 @@ async fn a_rejected_fork_point_recovers_at_an_earlier_verified_boundary() {
     );
     registry.close_all().await.expect("cleanup");
 }
+
+/// The idle-resident cap holds when a turn settles, not only when the next entry is admitted: with a cap of one, the
+/// second session's finished turn retires the first session's idle process and keeps its own.
+#[tokio::test]
+async fn a_settled_turn_trims_idle_residents_beyond_the_cap() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid']}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    registry.set_max_idle_entries(1);
+    for (index, session) in ["first", "second"].into_iter().enumerate() {
+        let context = json!({"messages":[{"role":"user","content":"turn"}]});
+        let options = json!({"cwd":directory.path(),"systemPrompt":"original"});
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registry.turn(
+                ResidentInput {
+                    session,
+                    account: "default",
+                    model: "model",
+                    context: &context,
+                    options: &options,
+                    executable: &executable,
+                    environment: &environment,
+                    auth_lane: "ambient",
+                    custom: &custom,
+                    tool_note: None,
+                    now: index as u64,
+                    transcript_available: true,
+                    signal: None,
+                    credential_digest: None,
+                    context_window: 0,
+                },
+                |_| {},
+            ),
+        )
+        .await
+        .expect("bounded turn")
+        .expect("resident turn");
+    }
+    assert_eq!(
+        registry.entries.keys().collect::<Vec<_>>(),
+        ["second"],
+        "the settled turn keeps itself and retires the older idle resident"
+    );
+    registry.close_all().await.expect("reaped");
+}
+
+/// A settled child's release closes its idle resident process now, without waiting out the interactive idle TTL
+/// (senpi#5689), and a session that is not there is a no-op.
+#[tokio::test]
+async fn a_settled_childs_idle_resident_is_released_now() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid']}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let context = json!({"messages":[{"role":"user","content":"turn"}]});
+    let options = json!({"cwd":directory.path(),"systemPrompt":"original"});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        registry.turn(
+            ResidentInput {
+                session: "child",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                custom: &custom,
+                tool_note: None,
+                now: 0,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("resident turn");
+    assert!(registry.entries.contains_key("child"));
+    registry
+        .release_when_idle("missing", "child_settled")
+        .await
+        .expect("a session that is not resident is a no-op");
+    assert!(registry.entries.contains_key("child"));
+    registry
+        .release_when_idle("child", "child_settled")
+        .await
+        .expect("release");
+    assert!(
+        registry.entries.is_empty(),
+        "the idle child's process is retired now"
+    );
+}

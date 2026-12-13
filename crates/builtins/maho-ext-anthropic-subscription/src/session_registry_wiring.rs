@@ -19,6 +19,7 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
         EventKind::ThinkingLevelSelect,
         EventKind::SessionShutdown,
         EventKind::SessionExtensionsRemoved,
+        EventKind::AgentSettled,
         EventKind::MessageUpdate,
         EventKind::MessageEnd,
     ] {
@@ -95,6 +96,18 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                         } else { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; }
                     },
                     ExtensionEvent::ThinkingLevelSelect { .. } | ExtensionEvent::SessionShutdown(_) => { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; },
+                    ExtensionEvent::AgentSettled if ctx.session_manager.is_spawned_child() => {
+                        // A task/delegate child is done once its run settles, so its resident process must not sit out
+                        // the 30-minute TTL meant for interactive sessions (senpi#5689). The binding stays, so a
+                        // revived child reattaches with resume instead of flattening.
+                        let binding = registry
+                            .entries
+                            .get(&session)
+                            .filter(|entry| entry.pump.active_turn.is_none())
+                            .map(|entry| crate::session_turn_attempt::binding_from_entry(entry, &entry.sent_hashes));
+                        if let Some(binding) = binding { registry.bindings.remember(&session, &binding); }
+                        registry.release_when_idle(&session, "child_settled").await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
+                    },
                     ExtensionEvent::SessionExtensionsRemoved { .. } => { registry.close(&session).await.map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; registry.bindings.forget(&session); registry.bindings.remember_invalidation(&session, Some("extensions_removed")); },
                     ExtensionEvent::MessageUpdate { message, .. } => {
                         if let maho_ext_api::AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) = message

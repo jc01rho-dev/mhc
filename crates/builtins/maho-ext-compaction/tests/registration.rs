@@ -1730,6 +1730,7 @@ async fn run_idle_retry_prompt_scenario(prompt_arrives: bool) {
             upstream_model_id: None,
             service_tier: None,
             env: None,
+            request_time_auth: false,
         },
     });
     let mut api = ExtensionApi::new(
@@ -1876,6 +1877,7 @@ async fn run_fallback_event_capture() {
                     upstream_model_id: Some("request-model".into()),
                     service_tier: None,
                     env: None,
+                    request_time_auth: false,
                 })
             });
         }
@@ -2046,6 +2048,7 @@ async fn run_model_auth_capture(sse: bool) {
             )])),
             service_tier: Some(maho_ai::types::ServiceTierPreference::Flex),
             env: None,
+            request_time_auth: false,
         },
     });
     ctx.session_manager = Arc::new(AuthSession {
@@ -2655,6 +2658,7 @@ impl ModelRegistry for CwdCaptureRegistry {
                 upstream_model_id: None,
                 service_tier: None,
                 env: None,
+                request_time_auth: false,
             })
         })
     }
