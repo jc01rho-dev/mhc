@@ -1191,7 +1191,7 @@ fn convert_messages(
     let mut params: Vec<Value> = Vec::new();
     let mut pending_system_messages = Vec::new();
     let mut assistant_levels: BTreeMap<usize, String> = BTreeMap::new();
-    /// The transformed assistant message each assistant param was converted from, keyed by param index.
+    // The transformed assistant message each assistant param was converted from, keyed by param index.
     let mut assistant_sources: BTreeMap<usize, AssistantMessage> = BTreeMap::new();
     let mut loaded_tool_names: HashSet<String> = HashSet::new();
     let discarded_fallback_tool_call_ids =
