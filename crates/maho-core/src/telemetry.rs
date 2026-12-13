@@ -86,7 +86,7 @@ mod tests {
     }
 
     fn opted_in_settings() -> SettingsManager {
-        let settings = settings();
+        let mut settings = settings();
         settings
             .set(
                 crate::settings_manager::SettingsScope::Global,

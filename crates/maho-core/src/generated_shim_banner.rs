@@ -179,6 +179,6 @@ mod tests {
         );
         assert!(!is_generated_shim(&extra));
         assert!(!is_generated_shim("export default function () {}\n"));
-        assert!(!is_generated_shim(generated_shim_banner()));
+        assert!(!is_generated_shim(&generated_shim_banner()));
     }
 }

@@ -58,17 +58,18 @@ impl StartupStallClock for ProcessClock {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let spawned = std::thread::Builder::new()
             .name("startup-stall-notice".to_owned())
-            .spawn(move || {
-                if stopped.recv_timeout(after).is_err() {
-                    callback();
-                }
+            .spawn(move || match stopped.recv_timeout(after) {
+                // The deadline passed with no cancel: this tick fires.
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => callback(),
+                // Cancelled (`ready()`) or already sent: nothing to write.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) | Ok(()) => {}
             });
         if spawned.is_err() {
             return StallTimer::inert();
         }
-        StallTimer::new(move || {
-            drop(stop.send(()));
-        })
+        // Dropping the sender is the cancel: the tick thread's `recv_timeout` returns `Disconnected`
+        // at once, so a finished startup never waits out the deadline.
+        StallTimer::new(move || drop(stop))
     }
 }
 
@@ -77,7 +78,8 @@ pub struct StartupStallNoticeOptions {
     /// Line prefix, e.g. `maho rpc`.
     pub label: String,
     pub last_phase: Arc<dyn Fn() -> Option<TimedPhase> + Send + Sync>,
-    pub write: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Writes one line; `false` means stderr is gone, so the notice stops instead of retrying.
+    pub write: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     pub clock: Arc<dyn StartupStallClock>,
 }
 
@@ -86,7 +88,7 @@ struct Inner {
     deadline: Duration,
     label: String,
     last_phase: Arc<dyn Fn() -> Option<TimedPhase> + Send + Sync>,
-    write: Arc<dyn Fn(&str) + Send + Sync>,
+    write: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     clock: Arc<dyn StartupStallClock>,
     /// Set by `ready()`: a tick that already left the clock still writes nothing after startup ended.
     stopped: AtomicBool,
@@ -146,12 +148,17 @@ impl StartupStallNotice {
             return;
         }
         let now = inner.clock.now();
-        (inner.write)(&stall_line(
+        let line = stall_line(
             &inner.label,
             now.saturating_duration_since(inner.armed_at),
             (inner.last_phase)().as_ref(),
             now,
-        ));
+        );
+        if !(inner.write)(&line) {
+            // stderr is gone (a hung-up terminal): there is nowhere left to report, so stop.
+            inner.stopped.store(true, Ordering::SeqCst);
+            return;
+        }
         Self::schedule(inner);
     }
 
@@ -216,14 +223,16 @@ pub fn arm_process_notice() -> StartupStallNotice {
         deadline: RPC_STARTUP_STALL_DEADLINE,
         label: format!("{} rpc", crate::config::app_name()),
         last_phase: Arc::new(last_timed_phase),
-        write: Arc::new(|line| {
-            use std::io::Write;
-            let _ = std::io::stderr().write_all(line.as_bytes());
-        }),
+        write: Arc::new(|line| write_stderr_best_effort(line)),
         clock: Arc::new(ProcessClock),
     })
 }
 
+/// Writes one notice line; a hung-up stderr reports `false` so the notice stops.
+fn write_stderr_best_effort(line: &str) -> bool {
+    use std::io::Write;
+    std::io::stderr().lock().write_all(line.as_bytes()).is_ok()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,28 +279,42 @@ mod tests {
                 .expect("pending")
                 .retain(|(entry, _, _)| *entry != id);
         }
-    }
 
-    impl StartupStallClock for Arc<ManualClock> {
-        fn now(&self) -> Instant {
-            *self.as_ref().current.lock().expect("clock")
-        }
-
-        fn schedule(&self, callback: Arc<dyn Fn() + Send + Sync>, after: Duration) -> StallTimer {
-            let at = self.now() + after;
+        fn schedule_next(
+            self: &Arc<Self>,
+            callback: Arc<dyn Fn() + Send + Sync>,
+            after: Duration,
+        ) -> StallTimer {
+            let at = *self.current.lock().expect("clock") + after;
             let id = {
-                let mut next = self.as_ref().next_id.lock().expect("id");
+                let mut next = self.next_id.lock().expect("id");
                 *next += 1;
                 *next
             };
-            self.as_ref()
-                .pending
+            self.pending
                 .lock()
                 .expect("pending")
                 .push((id, at, callback));
             let clock = self.clone();
             StallTimer::new(move || clock.cancel(id))
         }
+    }
+
+    /// The trait is implemented for `Arc<ManualClock>`: `schedule` hands the timer a handle of its own to
+    /// drop the pending entry with, so the clock has to be shared before it is scheduled against.
+    impl StartupStallClock for Arc<ManualClock> {
+        fn now(&self) -> Instant {
+            *self.current.lock().expect("clock")
+        }
+
+        fn schedule(&self, callback: Arc<dyn Fn() + Send + Sync>, after: Duration) -> StallTimer {
+            self.schedule_next(callback, after)
+        }
+    }
+
+    /// The notice takes a `dyn` clock; a test's shared manual clock is one.
+    fn startup_clock(clock: &Arc<ManualClock>) -> Arc<dyn StartupStallClock> {
+        clock.clone()
     }
 
     fn manual_clock(start: Instant) -> Arc<ManualClock> {
@@ -309,8 +332,11 @@ mod tests {
             deadline: RPC_STARTUP_STALL_DEADLINE,
             label: "maho rpc".to_owned(),
             last_phase: Arc::new(move || phase.lock().expect("phase").clone()),
-            write: Arc::new(move |line| sink.lock().expect("lines").push(line.to_owned())),
-            clock: clock.clone(),
+            write: Arc::new(move |line| {
+                sink.lock().expect("lines").push(line.to_owned());
+                true
+            }),
+            clock: startup_clock(clock),
         });
         (notice, lines)
     }
@@ -379,8 +405,11 @@ mod tests {
             deadline: RPC_STARTUP_STALL_DEADLINE,
             label: "maho rpc".to_owned(),
             last_phase: Arc::new(move || current.lock().expect("phase").clone()),
-            write: Arc::new(move |line| sink.lock().expect("lines").push(line.to_owned())),
-            clock: clock.clone(),
+            write: Arc::new(move |line| {
+                sink.lock().expect("lines").push(line.to_owned());
+                true
+            }),
+            clock: startup_clock(&clock),
         });
         clock.advance(Duration::from_millis(10_000));
         *phase.lock().expect("phase") = Some(TimedPhase {
