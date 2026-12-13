@@ -162,6 +162,9 @@ impl LifecycleStatus {
                     parts.push(format!("+{omitted} named items"));
                 }
             }
+            if let Some(omitted) = waits["backgroundOmitted"].as_u64().filter(|n| *n > 0) {
+                parts.push(format!("+{omitted} background sources"));
+            }
             for child in waits["childReports"].as_array().into_iter().flatten() {
                 parts.push(format!(
                     "{}: {}",
@@ -256,6 +259,27 @@ mod tests {
             Some(
                 "waiting_children · children: 2 · bash: 1 · build · +2 named items · t1: running · +1 child reports · question: worker · approval · deadline: inactivity · task_error: t9 · activity: bash (outstanding: 2)"
             )
+        );
+    }
+
+    #[test]
+    fn counts_background_sources_cut_by_the_record_cap() {
+        let mut status = LifecycleStatus::new();
+        status.bind(
+            "s1",
+            &json!({
+                "state": "waiting_background", "seq": 1,
+                "waitingOn": {
+                    "children": 0,
+                    "background": [{"source": "bash", "activeCount": 1}],
+                    "backgroundOmitted": 168,
+                    "human": [],
+                },
+            }),
+        );
+        assert_eq!(
+            status.text().as_deref(),
+            Some("waiting_background · bash: 1 · +168 background sources")
         );
     }
 
