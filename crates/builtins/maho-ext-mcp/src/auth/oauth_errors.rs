@@ -54,6 +54,58 @@ pub fn is_invalid_grant(error: &Value) -> bool {
     let text = error_text(error).to_lowercase();
     text.contains("invalid_grant") || text.contains("invalid_token")
 }
+/// What a refused refresh means for the stored sign-in, by the RFC 6749 section 5.2 `error` code (senpi#7859):
+/// `grant_rejected` spends the grant (drop its tokens, keep the registration), `client_rejected` refuses the client
+/// (drop tokens and registration), `refused` needs a new sign-in but drops nothing, and `transient` is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenEndpointFailure {
+    GrantRejected,
+    ClientRejected,
+    Refused,
+    Transient,
+}
+
+impl From<TokenEndpointFailure> for OAuthFailureKind {
+    fn from(failure: TokenEndpointFailure) -> Self {
+        match failure {
+            // A spent grant or a refused client is terminal: the stored sign-in cannot be used again as it is.
+            TokenEndpointFailure::GrantRejected | TokenEndpointFailure::ClientRejected => {
+                OAuthFailureKind::InvalidGrant
+            }
+            TokenEndpointFailure::Refused => OAuthFailureKind::NeedsAuth,
+            TokenEndpointFailure::Transient => OAuthFailureKind::Transient,
+        }
+    }
+}
+
+const TRANSIENT_OAUTH_CODES: [&str; 3] = ["temporarily_unavailable", "server_error", "slow_down"];
+
+pub fn classify_token_endpoint_failure(error: &Value) -> TokenEndpointFailure {
+    let Some(code) = oauth_error_code(error) else {
+        return TokenEndpointFailure::Transient;
+    };
+    if TRANSIENT_OAUTH_CODES.contains(&code) {
+        return TokenEndpointFailure::Transient;
+    }
+    if code == "invalid_grant" || code == "invalid_token" {
+        return TokenEndpointFailure::GrantRejected;
+    }
+    if code == "invalid_client" || code == "unauthorized_client" {
+        return TokenEndpointFailure::ClientRejected;
+    }
+    TokenEndpointFailure::Refused
+}
+
+/// The machine-readable RFC 6749 section 5.2 `error` of a failed token request.
+/// The RFC 6749 section 5.2 `error` of a failure: the token endpoint answers `{"error": …}` over the wire, while an
+/// already-classified `OAuthFlowError` carries its own `errorCode` (senpi#7859).
+pub fn oauth_error_code(error: &Value) -> Option<&str> {
+    error
+        .get("errorCode")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("error").and_then(Value::as_str))
+}
+
 pub fn is_transient_token_error(error: &Value) -> bool {
     if is_invalid_grant(error) {
         return false;

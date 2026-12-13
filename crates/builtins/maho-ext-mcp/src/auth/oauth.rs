@@ -580,9 +580,21 @@ pub async fn finish_authorization(
         info
     };
     let issuer = flow.issuer.clone();
-    let client_info = provider
+    // The client this flow authorized with: the stored one, or the one it staged (a staged client is what an
+    // interactive sign-in registered for its own redirect URI, senpi#6339).
+    let stored = provider
         .client_information_async(&info.authorization_server_metadata)
+        .await?;
+    let staged = provider
+        .store
+        .read_async()
         .await?
+        .and_then(|record| record.pending_client_info);
+    let preferred = match (&stored, &staged) {
+        (Some(_), Some(staged)) => Some(staged.clone()),
+        (stored, _) => stored.clone(),
+    };
+    let client_info = preferred
         .filter(|info| {
             flow.client_id.as_deref().is_none_or(|client| {
                 info.get("client_id").and_then(Value::as_str) == Some(client)
