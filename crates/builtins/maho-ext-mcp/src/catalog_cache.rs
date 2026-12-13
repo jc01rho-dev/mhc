@@ -17,7 +17,11 @@ pub struct McpCachedServerCatalog {
     pub fetched_at: f64,
     pub tools: Vec<Value>,
     pub resources: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "resourceTemplates",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub resource_templates: Vec<Value>,
     pub prompts: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

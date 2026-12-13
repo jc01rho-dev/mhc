@@ -446,6 +446,23 @@ pub async fn answer_url_elicitation_required(
         json!({"content":[{"type":"text","text":"The MCP server needs the user to complete a step in the browser before this tool can run. The user was sent to complete it. Retry this tool call after the user confirms the step is done."}],"isError":true}),
     )
 }
+async fn collect_mrtr_form_timed(
+    presentation: &maho_core::mcp_mrtr_presentations::McpMrtrPresentation,
+    server_label: &str,
+    message: &str,
+    schema: &Value,
+    signal: &AbortSignal,
+) -> Result<crate::modern::elicitation::MrtrInputResponse, crate::modern::errors::McpMrtrError> {
+    crate::modern::elicitation::collect_mrtr_form(
+        presentation,
+        server_label,
+        message,
+        schema,
+        signal,
+    )
+    .await
+}
+
 pub async fn run_elicitation_form(
     ui: &Arc<dyn ExtensionUi>,
     server_label: &str,
@@ -457,17 +474,13 @@ pub async fn run_elicitation_form(
         return Err(reject());
     }
     let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
+    // The timeout owns this signal: on expiry it aborts the collector (which then resolves to cancel) instead of
+    // abandoning a live future that still holds the presented binding (review MEDIUM).
     let signal = AbortSignal::default();
-    let collected = tokio::time::timeout(timeout, async {
-        crate::modern::elicitation::collect_mrtr_form(
-            &presentation,
-            server_label,
-            message,
-            schema,
-            &signal,
-        )
-        .await
-    })
+    let collected = tokio::time::timeout(
+        timeout,
+        collect_mrtr_form_timed(&presentation, server_label, message, schema, &signal),
+    )
     .await;
     signal.abort();
     match collected {

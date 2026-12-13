@@ -346,3 +346,65 @@ async fn templates_are_collected_from_the_server_and_round_trip_the_cache() {
     );
     shutdown_mcp_transport(&transport).await.unwrap();
 }
+
+// Review (MEDIUM): with the scope server not first, the template list still runs under the scoped server's own
+// output guard (its agent_dir/artifacts/limits), never the first server's.
+#[tokio::test]
+async fn scoped_template_list_uses_the_scoped_servers_guard() {
+    use maho_ext_api::{AbortSignal, ToolCall, ToolContent};
+    use maho_ext_mcp::config_schema::OutputGuardSettings;
+    let (first, first_transport, first_root) = template_fixture(vec![
+        json!({"uriTemplate": "first://{id}", "name": "First"}),
+    ])
+    .await;
+    let (mut scoped, scoped_transport, scoped_root) = template_fixture(vec![
+        json!({"uriTemplate": "scoped://{id}", "name": "Scoped"}),
+    ])
+    .await;
+    // The scoped server spills any output over a tiny limit into its own agent_dir; using the first server's
+    // guard (or first server's agent_dir) would either not spill or spill to the wrong directory.
+    scoped.output_guard = Some(OutputGuardSettings {
+        max_bytes: Some(1.0),
+        max_lines: Some(1.0),
+        max_tokens: None,
+    });
+    let servers = Arc::new(move || vec![first.clone(), scoped.clone()]);
+    let tools = create_mcp_resource_tools(servers);
+    let template_tool = tools
+        .iter()
+        .find(|tool| tool.name == "mcp_list_resource_templates")
+        .expect("the template tool is registered");
+    let list = (template_tool.execute)(ToolCall {
+        id: "t1",
+        params: json!({"server": "fx"}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .unwrap();
+    let ToolContent::Text { text, .. } = &list.content[0] else {
+        panic!("template list is text");
+    };
+    assert!(text.contains("scoped://{id}"), "{text}");
+    assert!(text.contains("exceeded outputGuard"), "{text}");
+    let spilled = scoped_root.path().join("tmp/mcp-out");
+    let spilled_first = first_root.path().join("tmp/mcp-out");
+    assert!(
+        spilled.is_dir()
+            && std::fs::read_dir(&spilled)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false),
+        "the scoped server's agent_dir holds the spill file"
+    );
+    assert!(
+        !spilled_first.exists(),
+        "the first server's agent_dir stays untouched"
+    );
+    maho_ext_mcp::transport::shutdown_mcp_transport(&first_transport)
+        .await
+        .unwrap();
+    maho_ext_mcp::transport::shutdown_mcp_transport(&scoped_transport)
+        .await
+        .unwrap();
+}

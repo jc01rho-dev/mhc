@@ -9,21 +9,29 @@ use maho_ext_api::{AbortSignal, ExtensionUiDialogOptions};
 use serde_json::{Map, Value};
 
 /// `{action:"accept",content}` or `{action:"decline"|"cancel"}` on the wire. An accepted form always carries its
-/// `content` (an empty form accepts with `{}`; the presenter authority refuses an accept without it); a URL-mode
-/// consent accepts with an empty content, which its senders drop before the answer goes out.
+/// `content` (an empty form accepts with `{}`); the field has no `#[serde(default)]`, so a content-less accept
+/// deserializes to an error and the presenter authority refuses it (review LOW). A URL-mode consent never goes
+/// through this type on the wire: its senders build the content-less accept, and the modern engine strips any
+/// `content` from a URL accept before sending (see `modern/request.rs`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum MrtrInputResponse {
-    Accept {
-        #[serde(default)]
-        content: Map<String, Value>,
-    },
+    Accept { content: Map<String, Value> },
     Decline,
     Cancel,
 }
 impl MrtrInputResponse {
     pub fn accepted(&self) -> bool {
         matches!(self, Self::Accept { .. })
+    }
+}
+
+/// A presented binding that unbinds on drop, so a dropped or panicked form walk never leaves a stale callback
+/// registered for its dialog key (review MEDIUM).
+struct PresentedGuard(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+impl Drop for PresentedGuard {
+    fn drop(&mut self) {
+        crate::form_types::bind_mcp_form_presented(&self.0, None);
     }
 }
 
@@ -249,12 +257,13 @@ pub async fn collect_mrtr_form(
     // senpi bindMcpFormPresented(opts, ...): the callback is keyed by the dialog options; every dialog of this
     // form carries the same key in `ExtensionUiDialogOptions::presented`, which the host marks once on screen.
     let presented_key: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(());
-    if let Some(presented) = presentation.presented.clone() {
+    let _presented_guard = presentation.presented.clone().map(|presented| {
         crate::form_types::bind_mcp_form_presented(
             &presented_key,
             Some(Box::new(move || presented())),
         );
-    }
+        PresentedGuard(presented_key.clone())
+    });
     let empty = Map::new();
     let properties = requested_schema
         .get("properties")
@@ -370,7 +379,6 @@ pub async fn collect_mrtr_form(
         }
     }
     .await;
-    crate::form_types::bind_mcp_form_presented(&presented_key, None);
     local.abort();
     content.clear();
     Ok(result)

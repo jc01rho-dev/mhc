@@ -33,10 +33,10 @@ pub fn mcp_elicitation_form_and_url_capability() -> Value {
 /// opens.
 pub fn parse_elicitation_url(value: &Value) -> Option<url::Url> {
     let text = value.as_str()?;
-    if text.len() > MCP_ELICITATION_URL_MAX_LENGTH {
+    let url = url::Url::parse(text).ok()?;
+    if url.as_str().len() > MCP_ELICITATION_URL_MAX_LENGTH {
         return None;
     }
-    let url = url::Url::parse(text).ok()?;
     if !url.username().is_empty() || url.password().is_some() {
         return None;
     }
@@ -46,6 +46,28 @@ pub fn parse_elicitation_url(value: &Value) -> Option<url::Url> {
                 .host_str()
                 .is_some_and(|host| LOOPBACK_HOSTS.contains(&host)));
     allowed.then_some(url)
+}
+
+/// A presented binding that unbinds on drop, so a dropped or panicked collector never leaves a stale callback
+/// registered for its dialog key (review MEDIUM).
+struct PresentedGuard(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+impl Drop for PresentedGuard {
+    fn drop(&mut self) {
+        crate::form_types::bind_mcp_form_presented(&self.0, None);
+    }
+}
+
+fn bind_presented(
+    presentation: &McpMrtrPresentation,
+    presented_key: &std::sync::Arc<dyn std::any::Any + Send + Sync>,
+) -> Option<PresentedGuard> {
+    presentation.presented.clone().map(|presented| {
+        crate::form_types::bind_mcp_form_presented(
+            presented_key,
+            Some(Box::new(move || presented())),
+        );
+        PresentedGuard(presented_key.clone())
+    })
 }
 
 /// URL-mode consent: shows the requesting server, its message, the full URL and its host, and opens the URL in the
@@ -64,12 +86,7 @@ pub async fn collect_url_consent(
         vec![presentation.signal.clone()],
     );
     let presented_key: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(());
-    if let Some(presented) = presentation.presented.clone() {
-        crate::form_types::bind_mcp_form_presented(
-            &presented_key,
-            Some(Box::new(move || presented())),
-        );
-    }
+    let _presented_guard = bind_presented(presentation, &presented_key);
     let prompt = format!(
         "MCP server: {}\n{}\nOpen this URL in your browser: {}\nHost: {}",
         inert(server_label),
@@ -94,7 +111,6 @@ pub async fn collect_url_consent(
             )
             .await
     };
-    crate::form_types::bind_mcp_form_presented(&presented_key, None);
     local.abort();
     if combined.signal.is_aborted() || chosen.as_deref() == Some("Cancel") || chosen.is_none() {
         return MrtrInputResponse::Cancel;

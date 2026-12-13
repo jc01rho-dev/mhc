@@ -2235,6 +2235,68 @@ async fn caller_abort_wins_before_continuation_submission() {
     server.close();
 }
 
+/// Review (MEDIUM): the modern Open path runs through the injected opener exactly once (opened only after the
+/// user chooses Open), and the wire accept for it carries no `content` field.
+#[tokio::test]
+async fn modern_url_open_opens_once_and_the_wire_accept_has_no_content() {
+    let url_input = json!({
+        "method": "elicitation/create",
+        "params": {"mode": "url", "message": "Sign in", "url": "https://idp.example.test/authorize"},
+    });
+    let server = MrtrStub::start(
+        vec![
+            input_result("state", json!({"signin": url_input})),
+            json!({"resultType": "complete", "content": [{"type": "text", "text": "final tool"}]}),
+        ],
+        false,
+    )
+    .await;
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let at_choice = opened.clone();
+    let ui = MrtrUi::with_select(move |title, _choices| {
+        assert!(title.contains("MCP server: fixture"), "{title}");
+        assert!(title.contains("idp.example.test"), "{title}");
+        assert!(
+            at_choice.lock().unwrap().is_empty(),
+            "browser opened before Open"
+        );
+        Some("Open".into())
+    });
+    let (_conn, client, origin, _root) = connect_mrtr(&server, Some(ui)).await;
+    let recorded = opened.clone();
+    let mut options = mcp_request_options(Some(origin), None);
+    options.browser_opener = Some(Arc::new(move |url: &url::Url| {
+        recorded.lock().unwrap().push(url.as_str().to_owned());
+        Ok(())
+    }));
+    let result = client
+        .request_with_options(
+            "tools/call",
+            json!({"name": "fixture", "arguments": {}}),
+            Duration::from_secs(5),
+            &options,
+        )
+        .await
+        .expect("the modern tool call completes after Open");
+    assert_eq!(
+        result["content"],
+        json!([{"type": "text", "text": "final tool"}])
+    );
+    assert_eq!(
+        opened.lock().unwrap().as_slice(),
+        ["https://idp.example.test/authorize"]
+    );
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    let wire = &reqs[1]["params"]["inputResponses"]["signin"];
+    assert_eq!(wire["action"], "accept");
+    assert!(
+        wire.get("content").is_none(),
+        "URL accept must not carry content: {wire}"
+    );
+    server.close();
+}
+
 /// Upstream case: `raw request uses the same MRTR adapter and final custom schema` in `modern-mrtr-lifecycle.test.ts`
 #[tokio::test]
 async fn raw_request_uses_the_same_mrtr_adapter_and_final_custom_schema() {

@@ -632,6 +632,77 @@ async fn a_hanging_consent_is_cancelled_by_the_timeout() {
     assert!(text.contains("did not continue"), "{text}");
 }
 
+// Review (LOW): the parsed URL's normalized href bounds the length, not the raw input: a padded value whose
+// normalized form fits is allowed, and one whose normalized form exceeds the limit is refused.
+#[test]
+fn elicitation_url_length_is_measured_on_the_normalized_url() {
+    use maho_ext_mcp::modern::url_elicitation::{
+        MCP_ELICITATION_URL_MAX_LENGTH, parse_elicitation_url,
+    };
+    let tail = "a".repeat(MCP_ELICITATION_URL_MAX_LENGTH - 15);
+    let exact = format!("https://e.com/{tail}");
+    assert_eq!(exact.len(), MCP_ELICITATION_URL_MAX_LENGTH);
+    assert!(parse_elicitation_url(&json!(exact)).is_some());
+    let padded = format!("  {}  ", exact);
+    assert!(padded.len() > MCP_ELICITATION_URL_MAX_LENGTH);
+    assert!(parse_elicitation_url(&json!(padded)).is_some());
+    let over = format!("https://e.com/{tail}a");
+    assert_eq!(over.len(), MCP_ELICITATION_URL_MAX_LENGTH + 1);
+    assert!(parse_elicitation_url(&json!(over)).is_none());
+}
+
+// Review (LOW): `MrtrInputResponse::Accept` requires its `content` on the wire — a content-less form accept is a
+// processing error, never a fabricated empty accept. URL-mode accepts are built content-less by their senders.
+#[test]
+fn a_form_accept_without_content_is_rejected_on_the_wire() {
+    use maho_ext_mcp::modern::elicitation::MrtrInputResponse;
+    assert!(serde_json::from_value::<MrtrInputResponse>(json!({"action":"accept"})).is_err());
+    let empty =
+        serde_json::from_value::<MrtrInputResponse>(json!({"action":"accept","content":{}}))
+            .expect("an empty form still carries its content object");
+    assert!(empty.accepted());
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap(),
+        json!({"action":"accept","content":{}})
+    );
+}
+
+// Review (MEDIUM): after a timed-out consent, the presented binding is released, so the next dialog on a fresh
+// key can still be presented (no stale callback wedges the pipeline).
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_consent_releases_its_presented_binding() {
+    let ui: Arc<dyn ExtensionUi> = Arc::new(HangingSelectUi);
+    let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(|_| Ok(()));
+    let error = error_entries(&["https://idp.example.test/authorize"]);
+    let answer =
+        answer_url_elicitation_required(Some(&ui), &error, "fx", &open, Duration::from_millis(50))
+            .await
+            .expect("the timeout cancels the consent");
+    assert!(
+        answer["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("did not continue")
+    );
+    // A fresh consent through the same UI still reaches its dialog and answers.
+    let responsive = ui(default_input, |_| Some("Decline".into()));
+    let second = answer_url_elicitation_required(
+        Some(&responsive),
+        &error,
+        "fx",
+        &open,
+        Duration::from_secs(300),
+    )
+    .await
+    .expect("the next dialog still answers");
+    assert!(
+        second["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("did not continue")
+    );
+}
+
 // Review HIGH: the real legacy dispatch answers a `-32042` tool error through the registered consenter, so the
 // caller receives retry guidance instead of the raw error — and the URL never reaches the model.
 #[tokio::test]
