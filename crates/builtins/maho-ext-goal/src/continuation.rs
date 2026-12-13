@@ -40,6 +40,22 @@ pub struct GoalContinuationInput<'a> {
     pub idle_reply_streak: u64,
     pub continuation_pending: bool,
     pub last_turn_stuck_on_context_overflow: bool,
+    /// The wake re-checks a provider that refused for a usage or rate limit, either on the armed
+    /// provider retry or as the first wake of a session opened in the middle of that wait. Waiting
+    /// out a limit is not a stall, so it spends neither the continuation cap nor the no-progress
+    /// budget (senpi#4085). Only the ProviderRecovery and SessionStart verdict paths honor it.
+    pub limit_wait: bool,
+}
+impl GoalContinuationInput<'_> {
+    /// A limit-wait re-check spends neither budget (senpi#4085); only the provider-recovery and
+    /// session-start paths can be one, for the verdict and the recorded delivery alike.
+    pub fn is_limit_wait(&self) -> bool {
+        self.limit_wait
+            && matches!(
+                self.path,
+                GoalContinuationPath::ProviderRecovery | GoalContinuationPath::SessionStart
+            )
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenyReason {
@@ -194,8 +210,10 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     if is_idle_reply_loop(input) {
         return Deny(DenyReason::Idle);
     }
+    let limit_wait = input.is_limit_wait();
     // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer.
-    if input.path != GoalContinuationPath::MonitorDelayed
+    if !limit_wait
+        && input.path != GoalContinuationPath::MonitorDelayed
         && input
             .goal
             .and_then(|g| g.no_progress_continuations)
@@ -204,7 +222,7 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     {
         return Deny(DenyReason::NoProgress);
     }
-    if input.consecutive_continuations >= GOAL_CONTINUATION_CAP {
+    if !limit_wait && input.consecutive_continuations >= GOAL_CONTINUATION_CAP {
         return Deny(DenyReason::Cap);
     }
     if matches!(
@@ -455,6 +473,7 @@ mod tests {
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
+            limit_wait: false,
         }
     }
     /// The streak the delivery owner reads from the monitor is the one the idle-reply guard judges: eight replies in
@@ -495,6 +514,51 @@ mod tests {
             input.consecutive_continuations = 8;
             let result = evaluate_goal_continuation(&input);
             assert_eq!(result, GoalContinuationVerdict::Deny(DenyReason::Cap));
+        }
+    }
+    /// senpi#4085: a limit-wait re-check on the provider-recovery or session-start path spends neither
+    /// the continuation cap nor the no-progress budget, whatever the stored counters say; on any other
+    /// path the flag is ignored.
+    #[test]
+    fn limit_wait_skips_cap_and_no_progress_only_on_recovery_paths() {
+        let mut stored = goal();
+        stored.no_progress_continuations = Some(GOAL_NO_PROGRESS_CONTINUATION_LIMIT);
+        for path in [
+            GoalContinuationPath::ProviderRecovery,
+            GoalContinuationPath::SessionStart,
+        ] {
+            let mut input = input(&stored);
+            input.path = path;
+            input.consecutive_continuations = GOAL_CONTINUATION_CAP;
+            input.limit_wait = true;
+            assert!(
+                matches!(
+                    evaluate_goal_continuation(&input),
+                    GoalContinuationVerdict::Continue { .. }
+                ),
+                "{path:?} limit wait must be admitted"
+            );
+            input.limit_wait = false;
+            assert_eq!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Deny(DenyReason::NoProgress)
+            );
+        }
+        for path in [
+            GoalContinuationPath::Immediate,
+            GoalContinuationPath::MonitorDelayed,
+            GoalContinuationPath::UserGrace,
+            GoalContinuationPath::SystemRecovery,
+        ] {
+            let mut input = input(&stored);
+            input.path = path;
+            input.consecutive_continuations = GOAL_CONTINUATION_CAP;
+            input.limit_wait = true;
+            let denied = evaluate_goal_continuation(&input);
+            assert!(
+                matches!(denied, GoalContinuationVerdict::Deny(_)),
+                "{path:?} must ignore limit_wait"
+            );
         }
     }
     #[test]
