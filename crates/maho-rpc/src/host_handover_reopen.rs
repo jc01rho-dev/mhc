@@ -195,33 +195,53 @@ pub async fn reopen_handover_parked_sessions(
         for entry in parked {
             saw_any_park = true;
             // senpi#7577: a retired session is never restored - its park is cleared instead of reopened. A
-            // broken store refuses the whole restore (`retirement_store_unavailable` ends the watch).
-            if let Some(agent_dir) = holder.and_then(|holder| holder.agent_dir.as_deref()) {
+            // broken store refuses the whole restore (`retirement_store_unavailable` ends the watch); a refusal for
+            // this identity alone (a damaged marker, a header id that names none) keeps this park closed and the
+            // others still reopen (senpi#7622).
+            if let Some(agent_dir) = holder.and_then(|holder| holder.agent_dir.as_deref())
+                && !unreadable.contains(&entry.session_path)
+            {
                 let id = maho_core::session_retirement::session_id_from_file(&entry.session_path)
                     .or_else(|| entry.durable_session_id.clone());
-                let retired = id.as_deref().and_then(|id| {
-                    maho_core::session_retirement::read_session_retirement(agent_dir, id).ok()
-                });
-                match retired {
-                    Some(Some(_)) => {
+                let read = match id.as_deref() {
+                    Some(id) => {
+                        maho_core::session_retirement::read_session_retirement(agent_dir, id)
+                    }
+                    None => Err(
+                        maho_core::session_retirement::RetirementFault::SessionHeaderUnavailable,
+                    ),
+                };
+                match read {
+                    Ok(Some(_)) => {
                         store.clear(&entry.session_path).await;
                         continue;
                     }
-                    Some(None) => {}
-                    // The read failed: a broken store ends the whole restore, any other failure skips this park.
-                    None => {
-                        if let Some(id) = id.as_deref() {
-                            match maho_core::session_retirement::read_session_retirement(agent_dir, id) {
-                                Err(maho_core::session_retirement::RetirementFault::StoreUnavailable { .. }) => {
-                                    done();
-                                    return;
-                                }
-                                Err(_) => continue,
-                                Ok(_) => {}
-                            }
+                    Ok(None) => {}
+                    Err(fault) => {
+                        let why =
+                            maho_core::session_retirement::describe_retirement_failure(&fault);
+                        if fault.code() == "retirement_store_unavailable" {
+                            eprintln!(
+                                "senpi rpc successor stopped reopening parked sessions: {}",
+                                why.host_log
+                            );
+                            done();
+                            return;
                         }
+                        // Only this identity is refused: its park is kept, never reopened unproven, and the
+                        // others are still reopened. Logged once per watch, not per poll.
+                        eprintln!(
+                            "senpi rpc successor kept parked session {} closed: {}",
+                            entry.session_path, why.host_log
+                        );
+                        unreadable.insert(entry.session_path.clone());
+                        continue;
                     }
                 }
+            }
+            // An identity refused above is kept and never reopened, so it is not reopened below either.
+            if unreadable.contains(&entry.session_path) {
+                continue;
             }
             reopen_one(
                 store,

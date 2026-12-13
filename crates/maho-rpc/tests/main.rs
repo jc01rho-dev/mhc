@@ -67,6 +67,8 @@ mod read_rpc_diagnostic;
 mod reaper_timer;
 #[path = "registry_admission.rs"]
 mod registry_admission;
+#[path = "retirement_refusal.rs"]
+mod retirement_refusal;
 #[path = "rpc_event_stream.rs"]
 mod rpc_event_stream;
 #[path = "rpc_faux_native.rs"]

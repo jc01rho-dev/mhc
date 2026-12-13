@@ -2790,6 +2790,7 @@ impl HostCore {
                         // senpi#7577: only an explicit `retire: true` retires, and only when this close is the
                         // session's final one; a plain close still reopens from its file with a plain open. A
                         // session with no transcript file has nothing to retire and closes as usual.
+                        let mut retirement_failure = None;
                         if retire {
                             let path = {
                                 let registry = self.registry.lock().await;
@@ -2801,17 +2802,16 @@ impl HostCore {
                                 })
                             };
                             if let Some(path) = path
-                                && let Err(error) = self.record_retirement(&path).await
+                                && let Err(failure) = self.record_retirement(&path).await
                             {
-                                eprintln!("senpi rpc host: retiring a session failed: {error}");
-                                self.error(
-                                    connection,
-                                    command.id.clone(),
-                                    "close_session",
-                                    "retirement_failed",
-                                    Some(session_id),
+                                // Raw error text names host paths: the host log keeps it, the client reads the
+                                // typed fault (senpi#7622). The close still finalizes: only the retirement was
+                                // kept.
+                                eprintln!(
+                                    "senpi rpc close_session {session_id} kept no retirement: {}",
+                                    failure.host_log
                                 );
-                                return Ok(());
+                                retirement_failure = Some(failure);
                             }
                         }
                         if let Some(dir) = self.handover_parked_dir.get() {
@@ -2876,6 +2876,19 @@ impl HostCore {
                             self.route(&session_id, None, value);
                         }
                         self.forget_session(&session_id);
+                        // A close that could not record its retirement answers `retirement_failed` with the typed
+                        // fault, after the close itself has run (senpi#7622).
+                        if let Some(failure) = retirement_failure {
+                            self.refuse(
+                                connection,
+                                command.id.clone(),
+                                "close_session",
+                                "retirement_failed",
+                                failure.error_data,
+                                Some(session_id),
+                            );
+                            return Ok(());
+                        }
                         match result {
                             Ok(()) => self.success(
                                 connection,
@@ -4742,15 +4755,31 @@ impl HostCore {
         Ok(data)
     }
     /// Records a session's retirement (senpi#7577 `close_session { retire: true }`): from the transcript's durable
-    /// header alone, under the identity's own lock, so no host restores it again.
-    async fn record_retirement(&self, session_path: &str) -> Result<(), String> {
-        maho_core::session_retirement::retire_session(
+    /// header alone, under the identity's own lock, so no host restores it again. The failure stays typed: a client's
+    /// answer carries the fault code and its relative detail, never this host's paths (senpi#7622).
+    async fn record_retirement(
+        &self,
+        session_path: &str,
+    ) -> Result<(), maho_core::session_retirement::RetirementFailure> {
+        maho_core::session_retirement::record_retirement(
             &self.options.agent_dir,
             Some(session_path),
             maho_core::session_retirement::RetirementReason::Requested,
         )
         .await
         .map(|_| ())
+        .map_err(|error| match error {
+            maho_core::session_retirement::RetirementWriteError::Fault(fault) => {
+                maho_core::session_retirement::describe_retirement_failure(&fault)
+            }
+            // Anything else a write can fail with: the detail says only which failure class it was.
+            maho_core::session_retirement::RetirementWriteError::NoTranscript => {
+                maho_core::session_retirement::RetirementFailure {
+                    error_data: serde_json::json!({"detail": "retirement_write_failed"}),
+                    host_log: error.to_string(),
+                }
+            }
+        })
     }
 
     /// `close_session` on the worker runtime: only the LAST attachment ends the worker, whose actual
@@ -4807,20 +4836,19 @@ impl HostCore {
         // senpi#7577: only an explicit `retire: true` retires, and only when this close is the session's final
         // one (`claim.finalizer` above); a plain close still reopens from its file with a plain open. A session
         // with no transcript file has nothing to retire and closes as usual.
+        let mut retirement_failure = None;
         if retire {
             let path = workers.with_entry(&session_id, |entry| entry.session_path.clone());
             if let Some(Some(path)) = path
-                && let Err(error) = self.record_retirement(&path).await
+                && let Err(failure) = self.record_retirement(&path).await
             {
-                self.error(
-                    connection,
-                    id,
-                    "close_session",
-                    "retirement_failed",
-                    Some(session_id),
+                // Raw error text names host paths: the host log keeps it, the client reads the typed fault
+                // (senpi#7622). The close still finalizes: only the retirement was kept.
+                eprintln!(
+                    "senpi rpc close_session {session_id} kept no retirement: {}",
+                    failure.host_log
                 );
-                eprintln!("senpi rpc host: retiring a session failed: {error}");
-                return;
+                retirement_failure = Some(failure);
             }
         }
         if let Some(dir) = self.handover_parked_dir.get() {
@@ -4853,6 +4881,17 @@ impl HostCore {
             self.route(&session_id, None, value);
         }
         self.forget_session(&session_id);
+        if let Some(failure) = retirement_failure {
+            self.refuse(
+                connection,
+                id,
+                "close_session",
+                "retirement_failed",
+                failure.error_data,
+                Some(session_id),
+            );
+            return;
+        }
         match result {
             Ok(()) => self.success(connection, id, "close_session", None, Some(session_id)),
             Err(error) => self.error(
