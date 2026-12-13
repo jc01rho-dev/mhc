@@ -1011,6 +1011,15 @@ fn session_switch_failure(
         },
     }
 }
+/// The `account_remove` success data for an already-committed removal: `{ next }` when the next account could be
+/// named, and no data when `next` is unnamed or its lookup failed (senpi#7912 review: the lookup is best-effort).
+fn account_remove_data(
+    next: Result<Option<serde_json::Value>, String>,
+) -> Option<serde_json::Value> {
+    next.ok()
+        .flatten()
+        .map(|next| serde_json::json!({ "next": next }))
+}
 /// senpi#7912 `nextAccountAfterRemoval`: what `account_remove` names as taking over the session's next turn on
 /// `provider`: `Some({ name })`, `Some(null)` when no remaining account could serve it, or `None` when the provider's
 /// own lane picks among several accounts per request, so nothing can be named ahead of it.
@@ -1023,20 +1032,28 @@ async fn account_remove_next(
     let repository = maho_core::credential_pool::state_store::CredentialSlotRepository::new(
         &maho_core::credential_pool::state_store::credential_pool_state_path(&session.agent_dir()),
     );
-    let remaining = maho_core::credential_accounts::get_credential_accounts(
+    // A failure listing the remaining accounts (broken pool sidecar) must not fail the removal that already
+    // committed: the caller treats any error here as "no next named" (senpi#7912 review).
+    let remaining = match maho_core::credential_accounts::get_credential_accounts(
         &registry.auth_storage,
         provider,
         &|key| std::env::var(key).ok(),
         &repository,
         maho_ai::utils::diagnostics::now_ms().max(0) as u64,
     )
-    .await?;
+    .await
+    {
+        Ok(remaining) => remaining,
+        Err(error) => return Err(error),
+    };
     if remaining.is_empty() {
         return Ok(Some(serde_json::Value::Null));
     }
-    // A single stored account is what the request authenticates as when the stream no longer rotates.
+    // A single stored account is what the request authenticates as when the stream no longer rotates; a single
+    // blocked one leaves no account that could serve the next turn, so it answers `next: null` like an empty pool.
     let only = match remaining.as_slice() {
         [account] if !account.blocked => Some(serde_json::json!({"name":account.name})),
+        [_account] => Some(serde_json::Value::Null),
         _ => None,
     };
     let current = session.model();
@@ -1718,7 +1735,10 @@ async fn handle_session_command_with_sink(
                 let _settled_listener=settled_signal.add_abort_listener(move |_|combined_for_settled.abort(None));
                 let callbacks=std::sync::Arc::new(crate::login_prompts::RpcLoginPromptCallbacks::with_sink(combined_signal,provider.clone(),event_sink.clone(),ui));
                 // senpi#7133: a sign-in started over RPC names this installation, as the TUI does.
-                let device_id=maho_ai::cli::get_or_create_device_id_in(std::path::Path::new(&agent_dir)).ok();
+                // senpi#7133 review: a device-ID I/O failure must not be masked as the flow's own
+                // "requires a device ID" refusal — name the cause in the terminal `auth_login_end`.
+                let device_id=maho_ai::cli::get_or_create_device_id_in(std::path::Path::new(&agent_dir));
+                let device_id=match device_id{Ok(device_id)=>Some(device_id),Err(error)=>{event_sink(serde_json::json!({"type":"auth_login_end","provider":provider,"success":false,"error":format!("could not create this installation's device ID: {error}")}));settled.abort(None);let mut logins=active_logins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);if logins.get(&provider).is_some_and(|current|current.signal().same_signal(&controller.signal())){logins.remove(&provider);}return;}};
                 let result=storage.login_with_device_id(&provider,callbacks,device_id).await;
                 if result.is_ok(){let _=runtime.refresh(Default::default()).await;}
                 if provider=="anthropic-subscription"&&result.is_ok(){maho_core::emit_provider_accounts_changed(&provider);}
@@ -1780,7 +1800,9 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::AccountRemove{provider,name}=>{
             match session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await {
-                Ok(())=>("account_remove",account_remove_next(session,provider).await.map(|next|next.map(|next|serde_json::json!({"next":next})))),
+                // senpi#7912: the removal already committed, so a failure to name the next account must not
+                // flip a successful removal into a failure — `next` is simply omitted (senpi#7912 review).
+                Ok(())=>("account_remove",Ok(account_remove_data(account_remove_next(session,provider).await))),
                 // Refused before anything was removed; the code lets a client tell why without reading the message
                 // (senpi#7900).
                 Err(error)=>match account_remove_refusal_code(&error) {
@@ -3490,16 +3512,9 @@ pub(crate) mod test_support {
     #[cfg(unix)]
     pub(crate) use crate::session_held::test_support::plant_foreign_holder;
 }
-/// The typed code of an `account_remove` refusal made before anything changed (senpi#7900): the account is not
-/// stored, or the environment owns it.
+/// The typed code of an `account_remove` refusal made before anything changed (senpi#7900, senpi#7815).
 fn account_remove_refusal_code(error: &str) -> Option<&'static str> {
-    if error.starts_with(maho_core::credential_accounts::CREDENTIAL_ACCOUNT_NOT_FOUND_PREFIX) {
-        Some("account_not_found")
-    } else if error.starts_with("Environment provider account cannot be removed: ") {
-        Some("env_account")
-    } else {
-        None
-    }
+    maho_core::credential_accounts::account_remove_refusal_code(error)
 }
 
 #[cfg(test)]
@@ -5121,6 +5136,24 @@ mod new_session_tests {
             Some("env_account")
         );
         assert_eq!(account_remove_refusal_code("disk full"), None);
+    }
+    /// senpi#7912 (review MEDIUM): a failed `next` lookup leaves the committed removal successful with `next`
+    /// omitted; a named or null `next` is carried as-is.
+    #[test]
+    fn account_remove_data_omits_next_when_its_lookup_fails() {
+        assert_eq!(
+            account_remove_data(Err("Is a directory (os error 21)".into())),
+            None
+        );
+        assert_eq!(account_remove_data(Ok(None)), None);
+        assert_eq!(
+            account_remove_data(Ok(Some(serde_json::Value::Null))),
+            Some(serde_json::json!({"next": null}))
+        );
+        assert_eq!(
+            account_remove_data(Ok(Some(serde_json::json!({"name":"b"})))),
+            Some(serde_json::json!({"next": {"name":"b"}}))
+        );
     }
     #[tokio::test]
     async fn account_reset_unblocks_named_account_and_validates_selectors() {
