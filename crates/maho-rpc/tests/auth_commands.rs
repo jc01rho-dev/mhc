@@ -433,9 +433,15 @@ impl maho_ai::auth::types::OAuthAuth for DeviceIdOAuth {
         &self,
         interaction: &maho_ai::auth::types::ProviderAuthInteraction,
     ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
-        *self.seen_device_id.lock().expect("lock") =
-            Some(interaction.device_id().map(str::to_owned));
-        anyhow::bail!("Sign in with ChatGPT requires a device ID (UUID) for this installation")
+        let device_id = interaction.device_id().map(str::to_owned);
+        *self.seen_device_id.lock().expect("lock") = Some(device_id.clone());
+        let device_id = device_id.ok_or_else(|| anyhow::anyhow!("device ID missing"))?;
+        uuid::Uuid::parse_str(&device_id)?;
+        Ok(maho_ai::auth::types::OAuthCredential::new(
+            "fixture-access",
+            "fixture-refresh",
+            1.0,
+        ))
     }
     async fn refresh(
         &self,
@@ -492,8 +498,9 @@ async fn login_start_supplies_this_installations_device_id() {
         }
     }
     let ended = ended.expect("one end event");
-    let recorded = seen.lock().expect("lock");
-    let device_id = recorded
+    let device_id = seen
+        .lock()
+        .expect("lock")
         .clone()
         .flatten()
         .expect("the login flow saw a device id");
@@ -502,9 +509,6 @@ async fn login_start_supplies_this_installations_device_id() {
         maho_ai::cli::get_or_create_device_id_in(std::path::Path::new(&session.agent_dir()))
             .expect("device id");
     assert_eq!(device_id, expected);
-    assert_ne!(
-        ended["error"].as_str().unwrap_or_default(),
-        "Sign in with ChatGPT requires a device ID (UUID) for this installation"
-    );
+    assert_eq!(ended["success"], true);
     handler.dispose().await;
 }
