@@ -38,6 +38,16 @@ pub fn list_models(registry: &ModelRegistry, search: Option<&str>) -> String {
     if listing.models.is_empty() {
         return format!("No models matching \"{}\"", search.unwrap_or_default());
     }
+    // The table keeps the CLI's own collation order (senpi `listModels` sorts with the collator, not
+    // bytes): a mixed-case id such as `Beta` sorts beside `alpha`, as a reader expects.
+    let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
+        .expect("compiled collation data is available");
+    let mut models = listing.models;
+    models.sort_by(|left, right| {
+        collator
+            .compare(&left.provider, &right.provider)
+            .then_with(|| collator.compare(&left.id, &right.id))
+    });
     let mut rows = vec![[
         "provider".to_owned(),
         "model".to_owned(),
@@ -46,7 +56,7 @@ pub fn list_models(registry: &ModelRegistry, search: Option<&str>) -> String {
         "thinking".to_owned(),
         "images".to_owned(),
     ]];
-    for model in listing.models {
+    for model in models {
         rows.push([
             model.provider,
             model.id,

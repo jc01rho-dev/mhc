@@ -94,3 +94,20 @@ fn a_search_without_matches_names_the_pattern_and_matches_sort_by_provider_then_
         "reasoning column: {table}"
     );
 }
+
+/// senpi#7891 review (MEDIUM): the table keeps the CLI's collation order, not byte order. Byte order puts
+/// every uppercase id before every lowercase one, so `qa-Beta` would precede `qa-alpha`; a collator sorts
+/// them as a reader expects.
+#[test]
+fn mixed_case_model_ids_sort_by_collation_not_by_bytes() {
+    let (_dir, registry) =
+        registry_with(&[("qa-Beta", false), ("qa-alpha", false), ("qa-gamma", true)]);
+    let table = list_models(&registry, Some("faux qa"));
+    let order: Vec<&str> = table
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().nth(1).expect("model cell"))
+        .collect();
+    // Byte order would give ["qa-Beta", "qa-alpha", "qa-gamma"]; the collator interleaves the case.
+    assert_eq!(order, ["qa-alpha", "qa-Beta", "qa-gamma"], "{table}");
+}

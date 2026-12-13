@@ -68,28 +68,25 @@ pub fn list_models_of(
     credentialed: &[Model],
     input: &ModelsListInput,
 ) -> ModelListing {
-    let credentialed: Vec<(&str, &str)> = credentialed.iter().map(model_key).collect();
+    // Membership, not a scan: the available set is compared per model.
+    let credentialed: std::collections::HashSet<(&str, &str)> =
+        credentialed.iter().map(model_key).collect();
     let has_auth = |model: &Model| credentialed.contains(&model_key(model));
-    let scoped: Vec<Model> = if input.available_only {
-        all.iter()
-            .filter(|model| has_auth(model))
-            .cloned()
-            .collect()
-    } else {
-        all.clone()
-    };
-    let matching = match input
+    // References, not copies: the catalog is walked twice without cloning it.
+    let mut scoped: Vec<&Model> = all
+        .iter()
+        .filter(|model| !input.available_only || has_auth(model))
+        .collect();
+    if let Some(pattern) = input
         .pattern
         .as_deref()
         .filter(|pattern| !pattern.is_empty())
     {
-        Some(pattern) => maho_tui::fuzzy::fuzzy_filter(&scoped, pattern, |model| {
+        scoped = maho_tui::fuzzy::fuzzy_filter(&scoped, pattern, |model| {
             format!("{} {}", model.provider, model.id)
-        }),
-        None => scoped,
-    };
-    let mut models: Vec<Model> = matching;
-    models.sort_by(|left, right| {
+        });
+    }
+    scoped.sort_by(|left, right| {
         left.provider
             .cmp(&right.provider)
             .then_with(|| left.id.cmp(&right.id))
@@ -97,8 +94,8 @@ pub fn list_models_of(
     ModelListing {
         load_error: None,
         available: all.len(),
-        models: models
-            .iter()
+        models: scoped
+            .into_iter()
             .map(|model| ListedModel {
                 provider: model.provider.clone(),
                 id: model.id.clone(),
