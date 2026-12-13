@@ -388,6 +388,8 @@ pub async fn refresh_owner_login(
             caller_listener.remove();
             lost_listener.remove();
         }
+        // A lock taken over while the refresh ran surfaces as the loss, never as the stale login read that follows.
+        held.assert_held().map_err(anyhow::Error::from)?;
         refreshed?;
         Ok((input.read)().await)
     }
