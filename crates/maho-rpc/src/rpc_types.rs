@@ -238,11 +238,6 @@ pub enum RpcCommandBody {
         data: Option<Value>,
         error: Option<String>,
     },
-    /// senpi `{ type: "abort"; keepQueued? }`: `keep_queued` keeps the input queued behind the ended run for the next
-    /// turn (capability `abort_keep_queued`, senpi#7861).
-    Abort {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        keep_queued: Option<bool>,
     Abort {
         /// `true`: queued input behind the ended run starts the next turn (`abort_keep_queued`); with
         /// `intent: "stop"` only the person's queued input does (`stop_keep_person_queued`, senpi#7985).
