@@ -89,8 +89,12 @@ pub async fn collect_url_consent(
             )
             .await
     };
+    // Capture the constituent signals before aborting local: combined mirrors local, so
+    // checking it after local.abort() would always read aborted and misclassify a real
+    // Open/Decline as Cancel.
+    let externally_aborted = signal.is_aborted() || presentation.signal.is_aborted();
     local.abort();
-    if combined.signal.is_aborted() || chosen.as_deref() == Some("Cancel") || chosen.is_none() {
+    if externally_aborted || chosen.as_deref() == Some("Cancel") || chosen.is_none() {
         return MrtrInputResponse::Cancel;
     }
     if let Some(admit) = &presentation.admit {
