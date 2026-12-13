@@ -2873,6 +2873,24 @@ impl ExtensionContext {
         self.actions()?.shutdown();
         Ok(())
     }
+    /// senpi `ctx.reportToolResult()` (senpi#7232): run the session's `tool_result` handlers for work this call
+    /// already did outside the tool pipeline, for example a file a codemode cell wrote on its own. No tool runs and
+    /// no `tool_call` handler is asked, so nothing is written twice, prompted twice or blocked. The event carries
+    /// the id `<calling id>/reported-<n>` and the calling id as its parent. Never fails for a handler: a handler
+    /// that throws, times out or is interrupted is listed in `failures` while the others still run.
+    pub async fn report_tool_result(
+        &self,
+        caller_id: &str,
+        ordinal: u32,
+        report: ReportedToolResult,
+    ) -> Result<ReportedToolResultOutcome, ExtensionFailure> {
+        let result = self
+            .actions()?
+            .report_tool_result(caller_id, ordinal, report)
+            .await?;
+        self.actions()?;
+        Ok(result)
+    }
     pub fn get_context_usage(&self) -> Result<Option<ContextUsage>, ExtensionFailure> {
         Ok(self.actions()?.get_context_usage())
     }
@@ -7287,24 +7305,6 @@ impl ExtensionApi {
         self.runtime
             .session_actions()?
             .set_session_fast_mode(enabled)
-    }
-    /// senpi `ctx.reportToolResult()` (senpi#7232): run the session's `tool_result` handlers for work this call
-    /// already did outside the tool pipeline, for example a file a codemode cell wrote on its own. No tool runs and
-    /// no `tool_call` handler is asked, so nothing is written twice, prompted twice or blocked. The event carries
-    /// the id `<calling id>/reported-<n>` and the calling id as its parent. Never fails for a handler: a handler
-    /// that throws, times out or is interrupted is listed in `failures` while the others still run.
-    pub async fn report_tool_result(
-        &self,
-        caller_id: &str,
-        ordinal: u32,
-        report: ReportedToolResult,
-    ) -> Result<ReportedToolResultOutcome, ExtensionFailure> {
-        let result = self
-            .actions()?
-            .report_tool_result(caller_id, ordinal, report)
-            .await?;
-        self.actions()?;
-        Ok(result)
     }
     pub async fn execute_tool(
         &self,
