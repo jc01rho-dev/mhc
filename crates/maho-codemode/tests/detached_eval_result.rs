@@ -20,9 +20,10 @@ fn live_duration_replaces_only_first_cell_and_preserves_source() {
 }
 
 #[test]
-fn an_empty_queue_keeps_a_detached_cell_detached_without_a_queue_marker() {
+fn an_empty_queue_collapses_to_no_predecessors_in_the_detached_projection() {
     // A queued cell with no predecessor ahead of it (the queue snapshot can be empty while the
-    // cell still waits for its kernel) is detached, not "queued behind" nobody.
+    // cell still waits for its kernel): the status falls back to "detached" and no queue marker
+    // is emitted, while the snapshot's queued_behind stays Some(vec![]) for the list gate.
     let mut result = AgentToolResult::text("output");
     result.details =
         json!({"durationMs":2,"toolCalls":[],"cells":[{"durationMs":2,"queuedBehind":[]}]});
