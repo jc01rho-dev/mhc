@@ -21894,6 +21894,7 @@ fn gated_tool_end_session() -> (
             self.0.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
+    let handler_dropped = std::sync::Arc::clone(&dropped);
     extension.handlers.insert(
         maho_ext_api::EventKind::ToolExecutionEnd,
         vec![Arc::new(move |_, _| {
@@ -21901,8 +21902,9 @@ fn gated_tool_end_session() -> (
             let release = release.lock().expect("release").take();
             let fired = fired.lock().expect("fired").take();
             let session = marker_session.clone();
+            let on_drop = FiredOnDrop(std::sync::Arc::clone(&handler_dropped));
             Box::pin(async move {
-                let _fired_on_drop = FiredOnDrop(std::sync::Arc::clone(&dropped));
+                let _fired_on_drop = on_drop;
                 if let Some(started) = started {
                     let _ = started.send(());
                 }
