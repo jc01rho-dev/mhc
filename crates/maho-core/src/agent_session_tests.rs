@@ -21969,15 +21969,17 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
     // The terminal record must not land before the settle deadline passes while the handler runs.
     let watcher_session = session.clone();
     let idle_seen = tokio::spawn(async move {
-        let mut seen = false;
-        let mut attempts = 0u32;
-        while !seen && attempts < 2000 {
+        loop {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             let entries = watcher_session.with_session_manager(|manager| manager.entries());
-            seen = tool_call_work_order(&entries).contains(&"lifecycle:done") || attempts >= 1999;
-            attempts += 1;
+            if tool_call_work_order(&entries).contains(&"lifecycle:done") {
+                break;
+            }
+            if handler_dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
         }
-        seen
+        true
     });
     tokio::task::yield_now().await;
     assert!(!idle_seen.is_finished());
@@ -21987,7 +21989,14 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
     ))
     .await;
     assert!(idle_seen.await.expect("watcher kept polling"));
-    assert!(tokio::time::Instant::now() >= settled_at);
+    assert!(
+        tokio::time::Instant::now()
+            >= settled_at
+                + std::time::Duration::from_millis(
+                    maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS,
+                ),
+        "settle deadline elapsed before the record landed"
+    );
     let _ = release_tx.send(());
     assert!(handler_dropped.load(std::sync::atomic::Ordering::SeqCst));
     prompt.await.expect("prompt task").expect("prompt");

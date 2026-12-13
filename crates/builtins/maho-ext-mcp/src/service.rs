@@ -603,7 +603,6 @@ impl McpService {
                 && (self.connections[&name].credentials_current)();
             drop(entry);
             if !retain && let Some(connection) = self.connections.remove(&name) {
-                reject_server_state_waiters(&self.server_state_listeners);
                 dispose_entry_connection(&connection, &self.registry, self.owner).await?;
             }
         }
@@ -1096,7 +1095,8 @@ impl McpService {
                 let mut listeners = listeners
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                listeners.retain(|sender| sender.send(event.clone()).is_ok());
+                listeners
+                    .retain(|sender| !sender.is_closed() && sender.send(event.clone()).is_ok());
             }
         });
         if let Some(previous) = entry.state_forwarder.replace(forwarder) {
@@ -1507,10 +1507,12 @@ impl McpService {
     ) -> tokio::sync::mpsc::UnboundedReceiver<crate::connection::ServerConnectionStateChangedEvent>
     {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        self.server_state_listeners
+        let mut listeners = self
+            .server_state_listeners
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(sender);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        listeners.retain(|sender| !sender.is_closed());
+        listeners.push(sender);
         receiver
     }
     /// The raced attach-time connect's outcome (senpi#8310): resolves once the connection is

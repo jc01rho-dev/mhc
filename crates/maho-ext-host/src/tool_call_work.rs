@@ -96,7 +96,10 @@ impl ToolCallWork {
                 () = tokio::time::sleep_until(deadline) => break,
             }
         }
-        on_timeout(self.pending());
+        let pending = self.pending();
+        if pending > 0 {
+            on_timeout(pending);
+        }
     }
 }
 
