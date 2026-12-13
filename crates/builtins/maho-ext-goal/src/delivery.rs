@@ -93,6 +93,18 @@ impl GoalDelivery {
         goal: &Goal,
         path: GoalContinuationPath,
     ) -> Result<(), ExtensionFailure> {
+        self.queue_limit_wait(ctx, goal, path, false).await
+    }
+    /// `queueGoalContinuationForCurrentSession` (senpi#4085): a limit-wait wake — the session opened
+    /// in the middle of a limit wait, or a held wake released onto a branch still waiting one out —
+    /// re-checks the limit and spends no continuation budget.
+    async fn queue_limit_wait(
+        &self,
+        ctx: &ExtensionContext,
+        goal: &Goal,
+        path: GoalContinuationPath,
+        limit_wait: bool,
+    ) -> Result<(), ExtensionFailure> {
         let _admission = self.admission.lock().await;
         let current = crate::store::read_goal(&(self.reference)(ctx)).map_err(failure)?;
         let Some(goal) = current
@@ -156,6 +168,7 @@ impl GoalDelivery {
                     ctx,
                     assistant.as_ref(),
                 ),
+            limit_wait,
         };
         let (recorded, verdict) = crate::lifecycle_helpers::admit_and_report_goal_continuation(
             &self.api,
@@ -558,19 +571,26 @@ impl GoalDelivery {
                                 &goal.id,
                             );
                             self.backstop(ctx, goal, parked.as_ref()).await?;
-                        } else if let Some(count) = Some(
-                            crate::index::count_trailing_goal_continuation_entries(
-                                &ctx.session_manager.get_branch(),
-                            ),
-                        )
-                        .filter(|count| {
-                            usize::try_from(GOAL_CONTINUATION_CAP).is_ok_and(|cap| *count >= cap)
-                        }) {
-                            self.runtime.arm_suppressed_load_resume().await;
-                            ctx.ui.notify(&format!("Goal auto-continuation suppressed for this resumed session ({count} historical continuations). Send a message to resume."),maho_ext_api::NotificationType::Info);
                         } else {
-                            self.queue(ctx, goal, GoalContinuationPath::SessionStart)
+                            // senpi#4085: refused limit wakes ran no turn, so they are not part of the
+                            // unattended loop this flood guard bounds; the newest refused wake instead
+                            // makes the opening wake a limit-wait re-check that spends no budget.
+                            let trailing =
+                                crate::session_start_continuation::read_trailing_goal_continuations(
+                                    &ctx.session_manager.get_branch(),
+                                );
+                            if trailing.counted >= GOAL_CONTINUATION_CAP {
+                                self.runtime.arm_suppressed_load_resume().await;
+                                ctx.ui.notify(&format!("Goal auto-continuation suppressed for this resumed session ({} historical continuations). Send a message to resume.", trailing.counted), maho_ext_api::NotificationType::Info);
+                            } else {
+                                self.queue_limit_wait(
+                                    ctx,
+                                    goal,
+                                    GoalContinuationPath::SessionStart,
+                                    trailing.waiting_out_limit,
+                                )
                                 .await?;
+                            }
                         }
                     }
                 }
@@ -745,8 +765,18 @@ impl GoalDelivery {
                     .lock()
                     .map_err(failure)?
                     .note_continuation_started();
-                self.queue(ctx, &goal, GoalContinuationPath::SessionStart)
-                    .await?;
+                // senpi#4085/83b8fc2bb9: releasing re-reads the current branch; a newest wake still
+                // refused for a limit makes this release a limit-wait re-check that spends no budget.
+                let trailing = crate::session_start_continuation::read_trailing_goal_continuations(
+                    &ctx.session_manager.get_branch(),
+                );
+                self.queue_limit_wait(
+                    ctx,
+                    &goal,
+                    GoalContinuationPath::SessionStart,
+                    trailing.waiting_out_limit,
+                )
+                .await?;
             }
             ExtensionEvent::AgentSettled => {
                 // A wait that came due while the session was busy retries here, once the run is idle (senpi#4050).
@@ -1339,6 +1369,527 @@ mod tests {
             .await
             .unwrap();
         session.dispose().await;
+    }
+    /// senpi#4085 (4085-goal-limit-wait-survives-restart.test.ts): a goal waiting out a provider
+    /// limit resumes when its session reopens, and the re-check wake spends no continuation budget.
+    mod limit_wait_reopen {
+        use super::*;
+        use maho_ai::types::{
+            ProviderDiagnostic, ProviderDiagnosticCategory, ProviderDiagnosticEvidence, StopReason,
+        };
+        use maho_ext_api::{
+            ExtensionContextActions, ExtensionRuntime, LoadedExtension, SessionEntry,
+            SessionManager, SessionReason, SessionShutdownEvent, SessionStartEvent,
+            ToolSessionManager,
+        };
+        use std::collections::BTreeMap;
+
+        struct Branch {
+            entries: Mutex<Vec<SessionEntry>>,
+            actions: Arc<dyn ExtensionContextActions>,
+            held_wakes: Arc<Mutex<Vec<String>>>,
+        }
+        impl ToolSessionManager for Branch {
+            fn session_id(&self) -> &str {
+                "s"
+            }
+            fn session_file(&self) -> Option<&std::path::Path> {
+                None
+            }
+        }
+        impl SessionManager for Branch {
+            fn get_entries(&self) -> Vec<SessionEntry> {
+                self.entries.lock().unwrap().clone()
+            }
+            fn get_branch(&self) -> Vec<SessionEntry> {
+                self.entries.lock().unwrap().clone()
+            }
+            fn get_leaf_id(&self) -> Option<String> {
+                None
+            }
+            fn get_session_name(&self) -> Option<String> {
+                None
+            }
+            fn extension_context_actions(&self) -> Option<&dyn ExtensionContextActions> {
+                Some(self.actions.as_ref())
+            }
+        }
+        struct HeldActions {
+            held: Arc<std::sync::atomic::AtomicBool>,
+            held_wakes: Arc<Mutex<Vec<String>>>,
+        }
+        impl ExtensionContextActions for HeldActions {
+            fn get_model(&self) -> Option<maho_ext_api::Model> {
+                None
+            }
+            fn get_service_tier(&self) -> Option<maho_ext_api::ServiceTier> {
+                None
+            }
+            fn get_scoped_models(&self) -> Vec<maho_ext_api::ScopedModel> {
+                Vec::new()
+            }
+            fn get_agent_dir(&self) -> std::path::PathBuf {
+                "/fixture/agent".into()
+            }
+            fn is_idle(&self) -> bool {
+                true
+            }
+            fn engine_turns_held(&self) -> bool {
+                self.held.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            fn note_held_wake(&self, source: &str) {
+                self.held_wakes.lock().unwrap().push(source.to_owned());
+            }
+            fn is_project_trusted(&self) -> bool {
+                true
+            }
+            fn get_signal(&self) -> Option<maho_ext_api::AbortSignal> {
+                None
+            }
+            fn get_thinking_level(&self) -> Option<maho_ext_api::ThinkingLevel> {
+                None
+            }
+            fn abort(&self, _source: Option<maho_ext_api::AbortSource>) {}
+            fn has_pending_messages(&self) -> bool {
+                false
+            }
+            fn request_reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+                Box::pin(async { Err("unexpected reload".into()) })
+            }
+            fn is_compacting(&self) -> bool {
+                false
+            }
+            fn check_reload_veto(
+                &self,
+            ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::ReloadVetoDecision> {
+                Box::pin(async { Ok(Default::default()) })
+            }
+            fn shutdown(&self) {}
+            fn get_context_usage(&self) -> Option<maho_ext_api::ContextUsage> {
+                None
+            }
+            fn get_compaction_settings(&self) -> maho_ext_api::CompactionSettings {
+                panic!("unexpected compaction settings")
+            }
+            fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+                None
+            }
+            fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+                0.0
+            }
+            fn get_prompt_cache_keep_alive_settings(
+                &self,
+            ) -> maho_ext_api::PromptCacheKeepAliveSettings {
+                maho_ext_api::PromptCacheKeepAliveSettings {
+                    enabled: false,
+                    max_requests_per_session: 0,
+                    max_cost_usd_per_session: 0.0,
+                    margin_seconds: 0.0,
+                }
+            }
+            fn get_look_at_settings(&self) -> maho_ext_api::LookAtSettings {
+                panic!("unexpected settings")
+            }
+            fn get_ask_user_settings(&self) -> maho_ext_api::AskUserSettings {
+                panic!("unexpected settings")
+            }
+            fn get_image_settings(&self) -> maho_ext_api::ImageSettings {
+                panic!("unexpected settings")
+            }
+            fn session_settings(&self) -> &dyn maho_ext_api::ExtensionSessionSettings {
+                panic!("unexpected settings")
+            }
+            fn compact(&self, _options: maho_ext_api::CompactOptions) {
+                panic!("unexpected compaction")
+            }
+            fn prepare_provider_request(
+                &self,
+                _messages: Vec<maho_agent::types::AgentMessage>,
+            ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::ProviderRequestPreparation>
+            {
+                Box::pin(async { Err("unexpected provider request".into()) })
+            }
+            fn begin_compaction(
+                &self,
+                _options: maho_ext_api::BeginCompactionOptions,
+            ) -> Option<maho_ext_api::AbortSignal> {
+                panic!("unexpected compaction")
+            }
+            fn update_compaction(&self, _options: maho_ext_api::UpdateCompactionOptions) {
+                panic!("unexpected compaction")
+            }
+            fn end_compaction(&self, _options: maho_ext_api::EndCompactionOptions) {
+                panic!("unexpected compaction")
+            }
+            fn get_message_revision(&self) -> u64 {
+                0
+            }
+            fn apply_compaction(
+                &self,
+                _result: maho_ext_api::CompactionResult,
+                _options: maho_ext_api::ApplyCompactionOptions,
+            ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::ApplyCompactionResult>
+            {
+                Box::pin(async { Err("unexpected compaction".into()) })
+            }
+            fn get_system_prompt(&self) -> String {
+                String::new()
+            }
+            fn get_system_prompt_options(&self) -> maho_ext_api::BuildSystemPromptOptions {
+                Default::default()
+            }
+            fn get_loaded_hook_sources(&self) -> maho_ext_api::LoadedHookSources {
+                panic!("unexpected hooks")
+            }
+            fn kernel_tools(&self) -> Option<&dyn maho_ext_api::ExtensionKernelTools> {
+                None
+            }
+        }
+        #[derive(Clone, Copy)]
+        enum Answer {
+            RateLimit,
+            StatusOnly429,
+            Outage,
+            Served,
+        }
+        fn answer_entry(answer: Answer) -> SessionEntry {
+            let mut message =
+                maho_ai::providers::faux::faux_assistant_message("", Default::default());
+            match answer {
+                Answer::Served => {
+                    message.stop_reason = StopReason::Stop;
+                }
+                Answer::RateLimit | Answer::StatusOnly429 | Answer::Outage => {
+                    message.stop_reason = StopReason::Error;
+                    message.error_message = Some("refused".into());
+                    let (category, http_status) = match answer {
+                        Answer::RateLimit => (ProviderDiagnosticCategory::RateLimit, Some(429)),
+                        Answer::StatusOnly429 => (ProviderDiagnosticCategory::Unknown, Some(429)),
+                        Answer::Outage => {
+                            (ProviderDiagnosticCategory::ProviderUnavailable, Some(503))
+                        }
+                        Answer::Served => unreachable!(),
+                    };
+                    message.provider_diagnostic = Some(ProviderDiagnostic {
+                        category,
+                        http_status,
+                        code: None,
+                        evidence: ProviderDiagnosticEvidence::StructuredCode,
+                        resets_at: None,
+                        account_pool: None,
+                    });
+                }
+            }
+            SessionEntry {
+                id: "a".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "message".into(),
+                data: serde_json::json!({"message": serde_json::to_value(&message).unwrap()}),
+            }
+        }
+        fn wake(answers: &[Answer]) -> Vec<SessionEntry> {
+            let mut entries = vec![SessionEntry {
+                id: "c".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "custom_message".into(),
+                data: serde_json::json!({"customType":"goal-continuation"}),
+            }];
+            entries.extend(answers.iter().map(|answer| answer_entry(*answer)));
+            entries
+        }
+        fn wakes(count: usize, answers: &[Answer]) -> Vec<SessionEntry> {
+            (0..count).flat_map(|_| wake(answers)).collect()
+        }
+        fn user_entry() -> SessionEntry {
+            SessionEntry {
+                id: "u".into(),
+                parent_id: None,
+                timestamp: String::new(),
+                kind: "message".into(),
+                data: serde_json::json!({"message":{"role":"user"}}),
+            }
+        }
+        struct Reopen {
+            reference: crate::types::GoalStoreRef,
+            runtime: Arc<GoalRuntime>,
+            owner: Arc<GoalDelivery>,
+            capture: Arc<Capture>,
+            branch: Arc<Branch>,
+            context: ExtensionContext,
+            session: maho_core::agent_session::AgentSession,
+            ui: Arc<crate::test_context::Ui>,
+            held: Arc<std::sync::atomic::AtomicBool>,
+            _dir: tempfile::TempDir,
+        }
+        impl Reopen {
+            async fn start(
+                trailing: Vec<SessionEntry>,
+                held: bool,
+                counters: Option<(Option<u64>, Option<u64>)>,
+            ) -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let reference = crate::types::GoalStoreRef {
+                    base_dir: dir.path().into(),
+                    thread_id: "s".into(),
+                };
+                let stored = reference.clone();
+                let resolver: crate::accounting_hooks::GoalStoreReference =
+                    Arc::new(move |_| stored.clone());
+                let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
+                runtime.set_owner();
+                let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+                let transport = ExtensionRuntime::default();
+                transport.bind(capture.clone());
+                let api = ExtensionApi::new(
+                    LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+                    Default::default(),
+                    Default::default(),
+                    transport,
+                );
+                let owner = Arc::new(GoalDelivery::new(
+                    runtime.clone(),
+                    resolver,
+                    Arc::new(|| 0.0),
+                    &api,
+                ));
+                let mut context = crate::test_context::context();
+                let session = crate::test_context::bind_session(&mut context);
+                let ui = Arc::new(crate::test_context::Ui::default());
+                context.ui = ui.clone();
+                let held_flag = Arc::new(std::sync::atomic::AtomicBool::new(held));
+                let held_wakes = Arc::new(Mutex::new(Vec::new()));
+                let actions: Arc<dyn ExtensionContextActions> = Arc::new(HeldActions {
+                    held: held_flag.clone(),
+                    held_wakes: held_wakes.clone(),
+                });
+                let mut entries = vec![user_entry()];
+                entries.extend(trailing);
+                let branch = Arc::new(Branch {
+                    entries: Mutex::new(entries),
+                    actions,
+                    held_wakes,
+                });
+                context.session_manager = branch.clone();
+                crate::store::create_goal(&reference, "Keep working", None, 0)
+                    .await
+                    .unwrap();
+                if let Some((consecutive, no_progress)) = counters {
+                    let mut stored_goal = crate::store::read_goal(&reference).unwrap().unwrap();
+                    stored_goal.consecutive_continuations = consecutive;
+                    stored_goal.no_progress_continuations = no_progress;
+                    crate::store::write_goal(&reference, Some(&stored_goal))
+                        .await
+                        .unwrap();
+                }
+                Self {
+                    reference,
+                    runtime,
+                    owner,
+                    capture,
+                    branch,
+                    context,
+                    session,
+                    ui,
+                    held: held_flag,
+                    _dir: dir,
+                }
+            }
+            async fn reopen(&self, reason: SessionReason) {
+                let event = ExtensionEvent::SessionStart(SessionStartEvent {
+                    sizes_only: false,
+                    reason,
+                    initial_model_provenance: None,
+                    previous_session_file: None,
+                    attended: None,
+                });
+                let goal = self.runtime.event(&event, &self.context).await.unwrap();
+                self.owner
+                    .event(&event, &self.context, goal.as_ref())
+                    .await
+                    .unwrap();
+            }
+            async fn release(&self) {
+                self.held.store(false, std::sync::atomic::Ordering::SeqCst);
+                let event = ExtensionEvent::HeldWakesReleased {
+                    sources: BTreeMap::from([("goal".to_owned(), 1)]),
+                };
+                let goal = self.runtime.event(&event, &self.context).await.unwrap();
+                self.owner
+                    .event(&event, &self.context, goal.as_ref())
+                    .await
+                    .unwrap();
+            }
+            fn sent(&self) -> Vec<String> {
+                self.capture
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|message| message.custom_type.clone())
+                    .collect()
+            }
+            fn goal(&self) -> Goal {
+                crate::store::read_goal(&self.reference).unwrap().unwrap()
+            }
+            fn notices(&self) -> Vec<String> {
+                self.ui.notices.lock().unwrap().clone()
+            }
+            async fn finish(self) {
+                self.runtime
+                    .event(
+                        &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                            closed: false,
+                            reason: SessionReason::Quit,
+                            target_session_file: None,
+                            signal: None,
+                        }),
+                        &self.context,
+                    )
+                    .await
+                    .unwrap();
+                self.session.dispose().await;
+            }
+        }
+        const REFUSED_WAKES: usize = crate::continuation::GOAL_CONTINUATION_CAP as usize + 4;
+
+        #[tokio::test]
+        async fn reopen_rechecks_the_limit_after_more_refused_wakes_than_the_cap() {
+            for reason in [
+                SessionReason::Startup,
+                SessionReason::Resume,
+                SessionReason::Reload,
+                SessionReason::Fork,
+            ] {
+                let harness =
+                    Reopen::start(wakes(REFUSED_WAKES, &[Answer::RateLimit]), false, None).await;
+                harness.reopen(reason).await;
+                assert_eq!(
+                    harness.sent(),
+                    vec!["goal-continuation".to_owned()],
+                    "{reason:?} re-checks the limit"
+                );
+                assert!(
+                    harness.notices().is_empty(),
+                    "{reason:?} raises no flood notice"
+                );
+                let goal = harness.goal();
+                assert_eq!(goal.status, GoalStatus::Active);
+                assert_eq!(goal.consecutive_continuations.unwrap_or(0), 0);
+                harness.finish().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn reopen_admits_a_refused_wake_despite_stored_counters() {
+            for counters in [(Some(8), None), (None, Some(60))] {
+                let harness =
+                    Reopen::start(wakes(2, &[Answer::RateLimit]), false, Some(counters)).await;
+                harness.reopen(SessionReason::Resume).await;
+                assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
+                assert_eq!(harness.goal().status, GoalStatus::Active);
+                harness.finish().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn reopen_counts_an_outage_that_ended_a_mixed_ladder() {
+            let harness = Reopen::start(
+                wakes(REFUSED_WAKES, &[Answer::RateLimit, Answer::Outage]),
+                false,
+                None,
+            )
+            .await;
+            harness.reopen(SessionReason::Startup).await;
+            assert!(harness.sent().is_empty());
+            assert_eq!(harness.notices().len(), 1);
+            harness.finish().await;
+        }
+
+        #[tokio::test]
+        async fn reopen_holds_the_recheck_while_engine_turns_are_held() {
+            let harness =
+                Reopen::start(wakes(REFUSED_WAKES, &[Answer::RateLimit]), true, None).await;
+            harness.reopen(SessionReason::Resume).await;
+            assert!(harness.sent().is_empty());
+            assert_eq!(
+                harness.branch.held_wakes.lock().unwrap().clone(),
+                vec!["goal".to_owned()]
+            );
+            harness.finish().await;
+        }
+
+        #[tokio::test]
+        async fn held_limit_recheck_releases_without_counting_a_new_continuation() {
+            let harness =
+                Reopen::start(wakes(2, &[Answer::RateLimit]), true, Some((Some(8), None))).await;
+            harness.reopen(SessionReason::Resume).await;
+            assert!(harness.sent().is_empty());
+            assert_eq!(
+                harness.branch.held_wakes.lock().unwrap().clone(),
+                vec!["goal".to_owned()]
+            );
+            assert_eq!(harness.goal().consecutive_continuations, Some(8));
+            harness.release().await;
+            assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
+            let goal = harness.goal();
+            assert_eq!(goal.status, GoalStatus::Active);
+            assert_eq!(goal.consecutive_continuations, Some(8));
+            harness.finish().await;
+        }
+
+        #[tokio::test]
+        async fn fork_inherits_a_trailing_limit_wait_without_counting_it() {
+            let harness = Reopen::start(wakes(2, &[Answer::RateLimit]), false, None).await;
+            harness.reopen(SessionReason::Fork).await;
+            assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
+            assert_eq!(harness.goal().consecutive_continuations.unwrap_or(0), 0);
+            harness.finish().await;
+        }
+
+        #[tokio::test]
+        async fn reopen_does_not_count_wakes_refused_by_status_only_429_or_limit_ended_ladder() {
+            for answers in [
+                vec![Answer::StatusOnly429],
+                vec![Answer::Outage, Answer::RateLimit],
+            ] {
+                let harness = Reopen::start(wakes(REFUSED_WAKES, &answers), false, None).await;
+                harness.reopen(SessionReason::Startup).await;
+                assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
+                assert!(harness.notices().is_empty());
+                harness.finish().await;
+            }
+        }
+
+        #[tokio::test]
+        async fn reopen_still_holds_back_outage_and_served_floods() {
+            let harness = Reopen::start(wakes(REFUSED_WAKES, &[Answer::Outage]), false, None).await;
+            harness.reopen(SessionReason::Startup).await;
+            assert!(harness.sent().is_empty());
+            assert_eq!(harness.notices().len(), 1);
+            harness.finish().await;
+
+            let cap = crate::continuation::GOAL_CONTINUATION_CAP as usize;
+            let mut entries = wakes(cap, &[Answer::Served]);
+            entries.extend(wakes(REFUSED_WAKES, &[Answer::RateLimit]));
+            let harness = Reopen::start(entries, false, None).await;
+            harness.reopen(SessionReason::Startup).await;
+            assert!(harness.sent().is_empty());
+            assert_eq!(harness.notices().len(), 1);
+            harness.finish().await;
+        }
+
+        #[tokio::test]
+        async fn reopen_counts_the_wake_again_once_the_newest_one_ran() {
+            let mut entries = wakes(3, &[Answer::RateLimit]);
+            entries.extend(wake(&[Answer::Served]));
+            let harness = Reopen::start(entries, false, None).await;
+            harness.reopen(SessionReason::Startup).await;
+            assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
+            assert_eq!(harness.goal().consecutive_continuations, Some(1));
+            harness.finish().await;
+        }
     }
     mod no_progress_guard {
         //! Port of test/suite/regressions/omo-10280-goal-no-progress-guard.test.ts (senpi 903b8336),
