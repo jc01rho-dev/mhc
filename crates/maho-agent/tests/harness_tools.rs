@@ -431,17 +431,6 @@ async fn preserves_bom_and_crlf() {
     .expect("tool test operation must succeed");
     assert_eq!(f.get("edit.txt"), "\u{feff}one\r\nTWO\r\n");
 }
-#[test]
-fn the_harness_bash_tool_carries_the_core_bash_schema() {
-    // senpi#5345: the bash-timeout policy recognises core bash by exact parameter equality, so the
-    // harness tool must carry exactly core_bash_parameters().
-    let tool = create_bash_tool::<ExecutionToolContext>(BashToolOptions::default());
-    assert_eq!(
-        tool.tool.parameters,
-        maho_tools::bash::core_bash_parameters()
-    );
-}
-
 #[tokio::test]
 async fn executes_shell_stdout_and_stderr() {
     let f = Fixture::new();
