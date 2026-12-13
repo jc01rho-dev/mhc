@@ -314,7 +314,6 @@ pub enum PromptDisposition {
     Started,
 }
 
-#[derive(Clone, Debug, PartialEq)]
 /// senpi#7985 `StopKeptPersonInput` pending state: the kept input runs once the stopped run ended AND the
 /// caller's Stop work released it.
 pub struct KeptPersonPending {
@@ -351,6 +350,7 @@ pub struct KeptPersonInput {
     pub release: Box<dyn FnOnce() + Send>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct QueuedInput {
     pub text: String,
     pub mode: StreamingBehavior,
@@ -21484,10 +21484,7 @@ impl AgentSession {
     /// runner publishes, across runner reloads, for the rest of this session's lifetime.
     /// senpi#7212 `AgentSession` replay: sends the bound extensions' current state to one receiver, as a new
     /// RPC subscription gets it (a client that attaches to an already open session).
-    pub fn replay_extension_events(
-        &self,
-        receiver: Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>,
-    ) {
+    pub fn replay_extension_events(&self, receiver: ExtensionRpcEventListener) {
         if let Some(runner) = self.extension_runner_snapshot() {
             runner.replay_rpc_state(receiver);
         }
