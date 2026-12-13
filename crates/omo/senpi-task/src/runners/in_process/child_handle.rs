@@ -255,6 +255,11 @@ struct TrackedState {
     starts_at_turn_begin: u64,
     /// The wake the hold is following (its ordinal in `starts_seen`), kept until `hold_once` takes it.
     followed_start: Option<u64>,
+    /// From the turn's end (`agent_end`) until a manager-sent turn begins: work seen pending at
+    /// that end stays evidence even if it drains before `prompt()` resolves, so it makes no
+    /// difference whether the work drains just before or just after the turn's idle edge.
+    answer_window: bool,
+    latched: Option<crate::runners::async_work_hold::PendingAsyncWork>,
     /// Session events seen while held: the child is doing something, so the hold's bound restarts.
     activity: u64,
     turn: u64,
@@ -471,6 +476,8 @@ impl InProcessChildHandle {
                 starts_seen: 0,
                 starts_at_turn_begin: 0,
                 followed_start: None,
+                answer_window: false,
+                latched: None,
                 activity: 0,
                 turn: 0,
                 outcome: Some(settled_session_outcome(session.as_ref())),
@@ -703,6 +710,10 @@ impl InProcessChildHandle {
                     Ok(()) => turn_outcome(session.as_ref(), &state.observation, completion),
                 };
                 state.observation = TurnObservation::default();
+                // The turn's answer window opens here: work pending at this end stays evidence
+                // even if it drains before the hold reads it.
+                state.answer_window = true;
+                state.latched = session.pending_async_work();
                 // From here a turn the work's completion starts is observed, whatever the session
                 // reports next: the hold is armed before the lock is given up. A wake that already
                 // started in this gap is kept (its ordinal is recorded); the main turn's own start
