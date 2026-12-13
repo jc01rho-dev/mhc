@@ -67,6 +67,7 @@ fn persists_a_redacted_catalog_without_changing_the_callers_resources() {
         fetched_at: 1.0,
         tools: vec![],
         resources: vec![json!({"name": "resource", "uri": uri})],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };
@@ -107,6 +108,7 @@ fn persists_catalog_booleans_and_numbers_unchanged_while_redacting_text() {
                 "description": format!("nested {secret}"),
             })],
             resources: vec![],
+            resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
         },

@@ -19,4 +19,5 @@ pub mod tasks;
 pub mod tool_schema;
 pub mod tools;
 pub mod transport;
+pub mod url_elicitation;
 pub mod wire;

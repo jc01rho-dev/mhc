@@ -197,7 +197,7 @@ fn resource_server(
     settings: &McpSettings,
 ) -> Option<McpResourceServer> {
     let cached = entry.cached_catalog.as_ref()?;
-    if cached.resources.is_empty() {
+    if cached.resources.is_empty() && cached.resource_templates.is_empty() {
         return None;
     }
     let client = entry.connection.client().ok()?;
@@ -212,6 +212,7 @@ fn resource_server(
         output_guard: settings.output_guard.clone(),
         request_timeout: request_timeout(server),
         resources: cached.resources.clone(),
+        resource_templates: cached.resource_templates.clone(),
         connection: Some(entry.connection.clone()),
         request_origin: entry.request_origin.clone(),
         ensure_fresh: Some(entry.ensure_fresh.clone()),
