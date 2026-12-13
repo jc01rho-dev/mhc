@@ -7133,6 +7133,158 @@ mod handoff_tests {
             writer,
         ))
     }
+    #[derive(Clone, Copy)]
+    enum AnswererDeparture {
+        Socket,
+        Attachment,
+        LockedBinding,
+        AnotherAnswerer,
+        UnownedSocket,
+    }
+
+    async fn assert_answerer_departure_settles_prompt(departure: AnswererDeparture) {
+        use maho_ext_api::ExtensionUi;
+
+        let directory = tempfile::tempdir().expect("temporary session");
+        let core = idle_core_in(directory.path().to_owned());
+        let session = crate::structured_session_records::tests::session_of(
+            maho_agent::Agent::new(maho_agent::AgentOptions {
+                stream_fn: Some(std::sync::Arc::new(|_, _, _| {
+                    maho_ai::types::AssistantMessageEventStream::assistant()
+                })),
+                ..Default::default()
+            }),
+            None,
+            directory.path(),
+        );
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let binding = std::sync::Arc::new(
+            crate::session_binding::create_rpc_session_binding(
+                "rpc-1".into(),
+                session,
+                std::sync::Arc::new(move |record| {
+                    if record["type"] == "extension_ui_request" && record["method"] == "confirm" {
+                        requests.send(()).expect("request receiver");
+                    }
+                }),
+                Vec::new(),
+                None,
+                None,
+            )
+            .await,
+        );
+        core.bindings
+            .lock()
+            .await
+            .insert("rpc-1".into(), binding.clone());
+        let _socket = peer(&core, "owner");
+        core.fanout
+            .lock()
+            .expect("fanout")
+            .attach("owner", "rpc-1", 0.0)
+            .expect("attach socket");
+        if !matches!(departure, AnswererDeparture::UnownedSocket) {
+            core.attachments
+                .lock()
+                .expect("attachments")
+                .attach("owner", "rpc-1");
+        }
+        let key = core
+            .answerers
+            .open("rpc-1", Some("owner"), true)
+            .expect("answer key");
+        let _other_socket = if matches!(departure, AnswererDeparture::AnotherAnswerer) {
+            let socket = peer(&core, "other");
+            core.fanout
+                .lock()
+                .expect("fanout")
+                .attach("other", "rpc-1", 0.0)
+                .expect("attach other socket");
+            core.attachments
+                .lock()
+                .expect("attachments")
+                .attach("other", "rpc-1");
+            assert!(
+                core.answerers
+                    .present("rpc-1", Some("other"), Some(&key), true)
+            );
+            Some(socket)
+        } else {
+            None
+        };
+        core.sync_answerer_presence("rpc-1");
+        let ui = binding.ui().clone();
+        assert_eq!(ui.answerer(), None);
+        let confirmation = ui.confirm(
+            "approval",
+            "continue",
+            maho_ext_api::ExtensionUiDialogOptions::default(),
+        );
+        tokio::pin!(confirmation);
+        assert!(futures::poll!(confirmation.as_mut()).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(1), received.recv())
+            .await
+            .expect("confirm request")
+            .expect("request event");
+        match departure {
+            AnswererDeparture::Socket => core.unregister_connection("owner"),
+            AnswererDeparture::Attachment => {
+                core.release_owner_attachment("owner", "rpc-1").await;
+            }
+            AnswererDeparture::LockedBinding => {
+                let _bindings = core.bindings.lock().await;
+                core.unregister_connection("owner");
+            }
+            AnswererDeparture::AnotherAnswerer => core.unregister_connection("owner"),
+            AnswererDeparture::UnownedSocket => core.unregister_connection("owner"),
+        }
+        if matches!(departure, AnswererDeparture::AnotherAnswerer) {
+            tokio::time::advance(std::time::Duration::from_millis(
+                crate::answerer_presence::ANSWERER_GRACE_MS,
+            ))
+            .await;
+            assert_eq!(ui.answerer(), None);
+            assert!(futures::poll!(confirmation.as_mut()).is_pending());
+            binding.cancel_pending_extension_ui_requests();
+        }
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(2 * crate::answerer_presence::ANSWERER_GRACE_MS),
+            confirmation,
+        )
+        .await
+        .expect("unanswerable prompt settles");
+        assert!(!result);
+        if !matches!(departure, AnswererDeparture::AnotherAnswerer) {
+            assert_eq!(ui.answerer(), Some("absent"));
+        }
+        binding.dispose().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_answerer_settles_a_pending_prompt() {
+        assert_answerer_departure_settles_prompt(AnswererDeparture::Socket).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn detached_answerer_settles_a_pending_prompt() {
+        assert_answerer_departure_settles_prompt(AnswererDeparture::Attachment).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_answerer_sync_waits_for_a_busy_binding_store() {
+        assert_answerer_departure_settles_prompt(AnswererDeparture::LockedBinding).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_keeps_the_prompt_when_another_answerer_remains() {
+        assert_answerer_departure_settles_prompt(AnswererDeparture::AnotherAnswerer).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnect_syncs_a_designated_answerer_before_ownership_is_recorded() {
+        assert_answerer_departure_settles_prompt(AnswererDeparture::UnownedSocket).await;
+    }
+
     /// The host advertises `move_session`, so the command reaches `session_move_commands` instead of the typed
     /// parse that answered `Unknown command: move_session`.
     #[tokio::test]
