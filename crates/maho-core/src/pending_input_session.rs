@@ -613,7 +613,7 @@ impl SessionPendingInputs {
                 if !queued.is_empty() {
                     tx.apply_all(queued).await?;
                 }
-                Ok::<(), PendingInputError>(settled)
+                Ok::<Vec<String>, PendingInputError>(settled)
             })
             .await?;
         let _ = settled;

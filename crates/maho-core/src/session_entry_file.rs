@@ -148,7 +148,7 @@ pub(crate) fn load_entries_from_file_with_identity_prepared(
 /// Opens a session file without following a final-component link: a session path swapped for a link after
 /// the caller checked it is not followed down to wherever the link leads. On unix the open carries
 /// `O_NOFOLLOW`, so a link at the path fails the open instead.
-async fn open_no_follow_read(path: &Path) -> std::io::Result<tokio::fs::File> {
+async fn open_no_follow_read(path: &str) -> std::io::Result<tokio::fs::File> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
