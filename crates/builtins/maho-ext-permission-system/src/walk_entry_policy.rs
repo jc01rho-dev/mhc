@@ -67,16 +67,25 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 }
 
 /// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
+///
+/// senpi#7574: the path probe runs on the identity worker, so no synchronous filesystem call for a path
+/// a tool call supplied touches the thread the host decides on. A probe the worker could not answer -
+/// it never started, or the path's identity is unknown - fails closed, so a link into a denied directory
+/// is refused instead of matching by spelling (senpi#7796).
 pub fn excludes(
     service: &PermissionService,
     walked: &Path,
     cwd: Option<&Path>,
     tool: &str,
 ) -> bool {
-    // A missing or unreadable entry is judged as walked.
-    let resolved = std::fs::canonicalize(walked).ok();
-    let spellings = walk_entry_spellings(walked, resolved.as_deref(), cwd);
-    let canonical = resolved.as_deref().map(canonical_identity);
+    let Some(facts) = crate::path_facts::path_facts(walked) else {
+        return true;
+    };
+    if facts.unresolved {
+        return true;
+    }
+    let spellings = walk_entry_spellings(walked, facts.canonical.as_deref(), cwd);
+    let canonical = facts.canonical.as_deref().map(canonical_identity);
     walk_permissions(tool).iter().any(|permission| {
         service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
     })

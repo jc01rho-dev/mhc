@@ -20,6 +20,7 @@ pub mod external_spellings;
 pub mod internal_tools;
 pub mod non_interactive;
 pub mod parsers;
+pub mod path_facts;
 pub mod preset_registry;
 pub mod prompt;
 pub mod read_permission;
