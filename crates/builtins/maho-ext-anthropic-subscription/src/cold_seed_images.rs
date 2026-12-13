@@ -717,21 +717,33 @@ mod tests {
             }
             json!({"role":"toolResult","toolName":"read","toolCallId":format!("call-{index}"),"content":[{"type":"image","data":data,"mimeType":"image/png"}]})
         };
-        let messages: Vec<Value> = (0..17).map(make).collect();
-        let rewritten = frame_history_images(&messages, &custom);
-        // 17 distinct past twice the target of 8 cuts the oldest 8 (tool images first), keeping 9.
-        let capped = rewritten
-            .values()
-            .filter(|content| content.as_array().expect("content")[0]["type"] == "text")
-            .count();
-        assert_eq!(capped, 8);
-        // 15 distinct stay whole (below twice the target).
-        let messages: Vec<Value> = (0..15).map(make).collect();
-        let rewritten = frame_history_images(&messages, &custom);
-        assert!(
-            rewritten.is_empty(),
+        // Upstream `nativeIndexes`: the history indexes whose (rewritten or original) content still
+        // carries an image; every image-bearing index is in the rewritten map, kept ones as image blocks.
+        let native_indexes = |count: usize| -> Vec<usize> {
+            let messages: Vec<Value> = (0..count).map(make).collect();
+            let rewritten = frame_history_images(&messages, &custom);
+            messages
+                .iter()
+                .enumerate()
+                .filter(|(index, message)| {
+                    rewritten
+                        .get(index)
+                        .unwrap_or(&message["content"])
+                        .as_array()
+                        .is_some_and(|content| content.iter().any(|entry| entry["type"] == "image"))
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        assert_eq!(
+            native_indexes(15),
+            (0..15).collect::<Vec<_>>(),
             "nothing is cut below twice the target"
         );
+        assert_eq!(native_indexes(16), (8..16).collect::<Vec<_>>());
+        // Appending keeps every earlier decision until the next step.
+        assert_eq!(native_indexes(23), (8..23).collect::<Vec<_>>());
+        assert_eq!(native_indexes(24), (16..24).collect::<Vec<_>>());
     }
     #[test]
     fn frame_history_marks_unreadable_data_without_decoding_it() {
