@@ -526,28 +526,20 @@ impl SessionPendingInputs {
         client_message_ids: Vec<String>,
     ) -> Result<(), PendingInputError> {
         self.note_cleared();
-        let ids = client_message_ids;
-        // Even with nothing native to clear, a clear that raced the opening store waits for it: the moved inputs
-        // that opening withheld are retired before the clear is acknowledged.
         let Some(opening) = self.opening() else {
             return Ok(());
         };
-        let mut ids = ids;
-        {
-            let mut unrestored = self
-                .unrestored_requeued
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            ids.append(&mut unrestored);
-        }
+        // Even with nothing native to clear, a clear that raced the opening store waits for it: the moved inputs
+        // that opening withheld are retired before the clear is acknowledged (senpi#6481).
         let store = opening.await?;
-        {
-            let mut unrestored = self
-                .unrestored_requeued
+        let mut ids = client_message_ids;
+        ids.extend(
+            self.unrestored_requeued
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            ids.append(&mut unrestored);
-        }
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .cloned(),
+        );
         if ids.is_empty() {
             return Ok(());
         }

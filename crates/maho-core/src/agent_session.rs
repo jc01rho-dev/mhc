@@ -23377,11 +23377,13 @@ impl AgentSession {
     ///
     /// GAP: upstream also installs the store's queue port on the agent, publishes `pending_input_update`, and
     /// admits identified steer/follow-up input into the store (`_enqueueQueuedInput`); core's queue entry points
-    /// carry no client id yet, so nothing here admits into the store and the port stays uninstalled.
+    /// carry no client id yet, so nothing here admits into the store and the port stays uninstalled. For the same
+    /// reason `restore_requeued` (senpi#6481, input a move put back is queued when the session opens) is not bound
+    /// here: no port marks a restored input delivered and `clear_queue` records no clear, so every reopen would queue
+    /// and send the same input again.
     fn install_pending_inputs(&self) {
         let weak = Arc::downgrade(&self.inner);
         let next_weak = weak.clone();
-        let restore_weak = weak.clone();
         let pending = crate::pending_input_session::SessionPendingInputs::new(
             crate::pending_input_session::SessionPendingInputsOptions {
                 session_manager: Arc::new(SessionJournal(weak)),
@@ -23393,33 +23395,7 @@ impl AgentSession {
                 }),
                 on_change: None,
                 journal: None,
-                // Input a move put back is in the journal only; the session queues it like any restored
-                // follow-up (senpi#6481).
-                restore_requeued: Some(Arc::new(move |inputs| {
-                    let Some(inner) = restore_weak.upgrade() else {
-                        return;
-                    };
-                    let session = AgentSession { inner };
-                    for input in inputs {
-                        let mode = match input.mode {
-                            crate::pending_input_types::PendingInputMode::Steer => {
-                                StreamingBehavior::Steer
-                            }
-                            crate::pending_input_types::PendingInputMode::FollowUp => {
-                                StreamingBehavior::FollowUp
-                            }
-                        };
-                        session.queue_expanded_input(
-                            input.text,
-                            None,
-                            mode,
-                            None,
-                            None,
-                            Some(input.client_message_id),
-                            false,
-                        );
-                    }
-                })),
+                restore_requeued: None,
                 client_message_id_of: Arc::new(|_| None),
             },
         );

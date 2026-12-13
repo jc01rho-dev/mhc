@@ -741,11 +741,11 @@ async fn sealed_release_payload_is_discovered_without_a_caller_override() {
     );
 }
 
-fn write_session_file(path: &Path, id: &str, released: bool) {
+fn write_session_file(path: &Path, id: &str, released_by: Option<&str>) {
     let mut lines = vec![json!({"type":"session","id":id,"cwd":"/old"}).to_string()];
-    if released {
+    if let Some(move_id) = released_by {
         lines.push(
-            json!({"type":"custom","customType":ownership::SESSION_RELEASED,"data":{"reason":"move","move_id":"m1","session_id":id,"target":"receiver"}})
+            json!({"type":"custom","customType":ownership::SESSION_RELEASED,"data":{"reason":"move","move_id":move_id,"session_id":id,"target":"receiver"}})
                 .to_string(),
         );
     }
@@ -756,29 +756,87 @@ fn session_text(path: &Path) -> String {
     std::fs::read_to_string(path).expect("session text")
 }
 
+/// `prepare` compares the repository the sender recorded with the folder's own, which only a checkout has.
+fn checkout_identity(dir: &Path) -> RepositoryIdentity {
+    std::fs::create_dir_all(dir).expect("checkout folder");
+    git(dir, &["init", "-q"]);
+    git(dir, &["commit", "-q", "--allow-empty", "-m", "root"]);
+    RepositoryIdentity {
+        root_commits: vec![git(dir, &["rev-list", "--max-parents=0", "HEAD"])],
+        origin_url: None,
+    }
+}
+
+/// A `prepare` of move `m1` that names session `s1` and its file, as the fixture's bundle does.
+async fn prepare_naming(
+    ledger: &MoveLedger,
+    cwd: &Path,
+    repository: &RepositoryIdentity,
+    session_dir: &Path,
+) -> Result<MoveRecord, String> {
+    prepare::prepare_move(prepare::PrepareMoveOptions {
+        ledger,
+        move_id: "m1",
+        cwd: Some(cwd),
+        repository: Some(repository),
+        landing: Some(prepare::PrepareLanding {
+            session_id: "s1",
+            session_file_name: "session.jsonl",
+            session_dir,
+        }),
+    })
+    .await
+}
+
+/// The import of the fixture's bundle into `landing_dir`, on a receiver ledger of its own.
+async fn import_into(f: &Fixture, landing_dir: &Path) -> Result<PathBuf, String> {
+    let ledger = MoveLedger::new(f._root.path().join("import-ledger"));
+    ledger.prepare("m1").await.expect("ready import");
+    import::import_moved_session(import::ImportMovedSessionOptions {
+        bundle_dir: &f.bundle,
+        target_cwd: &f.receiver,
+        ledger: &ledger,
+        session_dir: Some(landing_dir),
+        from: Some("sender"),
+        read_identity: Some(&identity),
+    })
+    .await
+}
+
 #[tokio::test]
-async fn prepare_and_import_refuse_an_occupied_landing_file_before_anything_is_readied_or_replaced()
-{
-    for (case, setup, expected) in [
-        ("another writable session", (0, "s2"), LandingFile::Occupied),
+async fn prepare_and_import_answer_an_occupied_landing_file_the_same_way() {
+    for (case, id, released_by, expected) in [
+        (
+            "another writable session",
+            "s2",
+            None,
+            LandingFile::Occupied,
+        ),
         (
             "a writable copy of the same session",
-            (0, "s1"),
+            "s1",
+            None,
             LandingFile::Occupied,
         ),
         (
             "a sealed copy of another session",
-            (1, "s2"),
+            "s2",
+            Some("move-earlier"),
             LandingFile::Occupied,
         ),
-        ("a sealed predecessor", (1, "s1"), LandingFile::Predecessor),
+        (
+            "a sealed predecessor of this session",
+            "s1",
+            Some("move-earlier"),
+            LandingFile::Predecessor,
+        ),
     ] {
         let f = Fixture::new().await;
+        let repository = checkout_identity(&f.receiver);
         let landing_dir = f.receiver.join("custom-sessions");
-        std::fs::create_dir_all(&landing_dir).expect("landing dir");
-        let landing = landing_dir.join("s.jsonl");
-        let (flag, id) = setup;
-        write_session_file(&landing, id, flag == 1);
+        std::fs::create_dir_all(&landing_dir).expect("landing folder");
+        let landing = landing_dir.join("session.jsonl");
+        write_session_file(&landing, id, released_by);
         let before = session_text(&landing);
         assert_eq!(
             landing_occupied::landing_file(&landing, "s1")
@@ -787,121 +845,140 @@ async fn prepare_and_import_refuse_an_occupied_landing_file_before_anything_is_r
             expected,
             "{case}"
         );
+
         let ledger = MoveLedger::new(f._root.path().join("prepare-ledger"));
-        // `prepare` compares the recorded identity with the folder's checkout identity. `f.receiver` is not a
-        // checkout, so record none on both sides and only the landing refusal can fire.
-        let result = prepare::prepare_move(prepare::PrepareMoveOptions {
-            ledger: &ledger,
-            move_id: "m1",
-            cwd: Some(&f.receiver),
-            repository: None,
-            landing: Some(prepare::PrepareLanding {
-                session_id: "s1",
-                session_file_name: "s.jsonl",
-                session_dir: &landing_dir,
-            }),
-        })
-        .await;
-        if expected == LandingFile::Occupied {
-            assert!(
-                result
-                    .expect_err("occupied")
-                    .contains("move_target_occupied"),
-                "{case}"
-            );
-            assert!(
-                ledger.current_record("m1").expect("record").is_none(),
-                "{case}"
-            );
-            assert_eq!(session_text(&landing), before, "{case}");
-        } else {
-            assert!(matches!(result, Ok(MoveRecord::Ready { .. })), "{case}");
-            assert_eq!(session_text(&landing), before, "{case}");
-        }
-        // The import answers it the same way: a predecessor is replaced, anything else keeps its place.
-        let ledger = MoveLedger::new(f._root.path().join("import-ledger"));
-        ledger.prepare("m1").await.expect("ready import");
-        let imported = import::import_moved_session(import::ImportMovedSessionOptions {
-            bundle_dir: &f.bundle,
-            target_cwd: &f.receiver,
-            ledger: &ledger,
-            session_dir: Some(&landing_dir),
-            from: Some("sender"),
-            read_identity: Some(&identity),
-        })
-        .await;
-        if expected == LandingFile::Occupied {
-            assert!(
-                imported
-                    .expect_err("occupied import")
-                    .contains("move_target_occupied"),
-                "{case}"
-            );
-            assert_eq!(session_text(&landing), before, "{case}");
-        } else {
-            assert!(imported.is_ok(), "{case}");
-            assert_ne!(session_text(&landing), before, "{case}");
+        let readied = prepare_naming(&ledger, &f.receiver, &repository, &landing_dir).await;
+        assert_eq!(session_text(&landing), before, "prepare only reads: {case}");
+        let imported = import_into(&f, &landing_dir).await;
+
+        match expected {
+            LandingFile::Occupied => {
+                assert!(
+                    readied
+                        .expect_err("occupied")
+                        .contains("move_target_occupied"),
+                    "{case}"
+                );
+                assert!(
+                    ledger.current_record("m1").expect("record").is_none(),
+                    "nothing is readied: {case}"
+                );
+                assert!(
+                    imported
+                        .expect_err("occupied import")
+                        .contains("move_target_occupied"),
+                    "{case}"
+                );
+                assert_eq!(session_text(&landing), before, "{case}");
+            }
+            LandingFile::Predecessor => {
+                assert!(matches!(readied, Ok(MoveRecord::Ready { .. })), "{case}");
+                imported.expect("the import replaces a sealed predecessor");
+                assert_ne!(session_text(&landing), before, "{case}");
+            }
+            LandingFile::Free => unreachable!("{case}"),
         }
     }
 }
 
 #[tokio::test]
-async fn landing_files_that_hold_no_session_keep_their_place() {
-    for text in [
-        "",
-        "not a session\n",
-        "{\"type\":\"message\",\"id\":\"m1\"}\n",
+async fn a_landing_file_that_holds_no_session_keeps_the_place() {
+    for (case, text) in [
+        ("an empty file", ""),
+        ("text that is no session", "not a session\n"),
+        (
+            "an entry with no session header",
+            "{\"type\":\"message\",\"id\":\"m1\"}\n",
+        ),
     ] {
         let f = Fixture::new().await;
-        let landing = f.receiver.join("s.jsonl");
-        std::fs::create_dir_all(landing.parent().expect("parent")).expect("dir");
+        let repository = checkout_identity(&f.receiver);
+        let landing = f.receiver.join("session.jsonl");
         std::fs::write(&landing, text).expect("landing text");
         assert_eq!(
             landing_occupied::landing_file(&landing, "s1")
                 .await
                 .expect("landing file"),
-            LandingFile::Occupied
+            LandingFile::Occupied,
+            "{case}"
         );
-        let ledger = MoveLedger::new(f._root.path().join("ledger"));
-        let result = prepare::prepare_move(prepare::PrepareMoveOptions {
-            ledger: &ledger,
-            move_id: "m1",
-            cwd: Some(&f.receiver),
-            repository: None,
-            landing: Some(prepare::PrepareLanding {
-                session_id: "s1",
-                session_file_name: "s.jsonl",
-                session_dir: &f.receiver,
-            }),
-        })
-        .await;
+
+        let ledger = MoveLedger::new(f._root.path().join("prepare-ledger"));
+        let readied = prepare_naming(&ledger, &f.receiver, &repository, &f.receiver).await;
         assert!(
-            result
+            readied
                 .expect_err("occupied")
-                .contains("move_target_occupied")
+                .contains("move_target_occupied"),
+            "{case}"
         );
-        assert!(ledger.current_record("m1").expect("record").is_none());
-        assert_eq!(session_text(&landing), text);
+        assert!(
+            ledger.current_record("m1").expect("record").is_none(),
+            "{case}"
+        );
+        let imported = import_into(&f, &f.receiver).await;
+        assert!(
+            imported
+                .expect_err("occupied import")
+                .contains("move_target_occupied"),
+            "{case}"
+        );
+        assert_eq!(session_text(&landing), text, "{case}");
     }
+}
+
+#[tokio::test]
+async fn a_free_landing_place_does_not_clean_up_the_session_before_the_import_lands() {
     let f = Fixture::new().await;
-    let landing = f.receiver.join("missing.jsonl");
     assert_eq!(
-        landing_occupied::landing_file(&landing, "s1")
+        landing_occupied::landing_file(&f.receiver.join("session.jsonl"), "s1")
             .await
             .expect("landing file"),
         LandingFile::Free
     );
+    let blob = f
+        .receiver
+        .join("resident-blobs")
+        .join("s1")
+        .join("keep.bin");
+    std::fs::create_dir_all(blob.parent().expect("parent")).expect("blob folder");
+    std::fs::write(&blob, "kept").expect("blob");
+
+    f.import().await.expect("import onto a free place");
+
+    assert_eq!(std::fs::read_to_string(&blob).expect("blob"), "kept");
+}
+
+#[tokio::test]
+async fn the_repository_refusal_comes_before_the_landing_refusal() {
+    let f = Fixture::new().await;
+    let _checkout = checkout_identity(&f.receiver);
+    let recorded = RepositoryIdentity {
+        root_commits: vec!["b".repeat(40)],
+        origin_url: None,
+    };
+    write_session_file(&f.receiver.join("session.jsonl"), "s2", None);
+    let ledger = MoveLedger::new(f._root.path().join("prepare-ledger"));
+
+    let refused = prepare_naming(&ledger, &f.receiver, &recorded, &f.receiver).await;
+
+    assert!(
+        refused
+            .expect_err("another repository")
+            .contains("move_repository_mismatch")
+    );
+    assert!(ledger.current_record("m1").expect("record").is_none());
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn a_link_at_the_landing_place_keeps_it_whatever_it_leads_to() {
     let f = Fixture::new().await;
+    let repository = checkout_identity(&f.receiver);
     let landing_dir = f.receiver.join("custom-sessions");
-    std::fs::create_dir_all(&landing_dir).expect("landing dir");
+    std::fs::create_dir_all(&landing_dir).expect("landing folder");
     let sealed = landing_dir.join("sealed.jsonl");
-    write_session_file(&sealed, "s1", true);
-    // The fixture bundle carries session.jsonl, so the link must stand at that name for the import to meet it.
+    write_session_file(&sealed, "s1", Some("move-earlier"));
+    // The fixture's bundle names its file session.jsonl, so the link stands where the import would land.
     let landing = landing_dir.join("session.jsonl");
     std::os::unix::fs::symlink(&sealed, &landing).expect("link");
     assert_eq!(
@@ -910,60 +987,16 @@ async fn a_link_at_the_landing_place_keeps_it_whatever_it_leads_to() {
             .expect("landing file"),
         LandingFile::Occupied
     );
+
     let ledger = MoveLedger::new(f._root.path().join("prepare-ledger"));
-    let result = prepare::prepare_move(prepare::PrepareMoveOptions {
-        ledger: &ledger,
-        move_id: "m1",
-        cwd: Some(&f.receiver),
-        repository: None,
-        landing: Some(prepare::PrepareLanding {
-            session_id: "s1",
-            session_file_name: "session.jsonl",
-            session_dir: &landing_dir,
-        }),
-    })
-    .await;
+    let readied = prepare_naming(&ledger, &f.receiver, &repository, &landing_dir).await;
+    let imported = import_into(&f, &landing_dir).await;
+
     assert!(
-        result
+        readied
             .expect_err("occupied")
             .contains("move_target_occupied")
     );
-    assert!(
-        std::fs::symlink_metadata(&landing)
-            .expect("link")
-            .file_type()
-            .is_symlink()
-    );
-    // A dangling link and a folder are also occupied, and neither is read or replaced.
-    let dangling = landing_dir.join("dangling.jsonl");
-    std::os::unix::fs::symlink(landing_dir.join("nowhere.jsonl"), &dangling)
-        .expect("dangling link");
-    assert_eq!(
-        landing_occupied::landing_file(&dangling, "s1")
-            .await
-            .expect("landing file"),
-        LandingFile::Occupied
-    );
-    let folder = landing_dir.join("folder.jsonl");
-    std::fs::create_dir(&folder).expect("folder");
-    assert_eq!(
-        landing_occupied::landing_file(&folder, "s1")
-            .await
-            .expect("landing file"),
-        LandingFile::Occupied
-    );
-    // The import refuses a link too and leaves it standing.
-    let ledger = MoveLedger::new(f._root.path().join("import-ledger"));
-    ledger.prepare("m1").await.expect("ready import");
-    let imported = import::import_moved_session(import::ImportMovedSessionOptions {
-        bundle_dir: &f.bundle,
-        target_cwd: &f.receiver,
-        ledger: &ledger,
-        session_dir: Some(&landing_dir),
-        from: Some("sender"),
-        read_identity: Some(&identity),
-    })
-    .await;
     assert!(
         imported
             .expect_err("occupied import")
@@ -975,10 +1008,46 @@ async fn a_link_at_the_landing_place_keeps_it_whatever_it_leads_to() {
             .file_type()
             .is_symlink()
     );
+    // A link that leads nowhere and a folder keep the place as well, and neither is read.
+    let dangling = landing_dir.join("dangling.jsonl");
+    std::os::unix::fs::symlink(landing_dir.join("nowhere.jsonl"), &dangling)
+        .expect("dangling link");
+    let folder = landing_dir.join("folder.jsonl");
+    std::fs::create_dir(&folder).expect("folder");
+    for place in [&dangling, &folder] {
+        assert_eq!(
+            landing_occupied::landing_file(place, "s1")
+                .await
+                .expect("landing file"),
+            LandingFile::Occupied
+        );
+    }
 }
 
+/// Rewrites the session's id in its header and in the entries that seal it, so the file still counts as held
+/// by its move under the new id.
+fn with_session_id(file: &Path, id: &str) {
+    let lines: Vec<String> = session_text(file)
+        .lines()
+        .map(|line| {
+            let mut entry: serde_json::Value = serde_json::from_str(line).expect("entry");
+            if entry["type"] == "session" {
+                entry["id"] = json!(id);
+            } else if entry["customType"] == ownership::SESSION_RELEASED {
+                entry["data"]["session_id"] = json!(id);
+            }
+            serde_json::to_string(&entry).expect("entry")
+        })
+        .collect();
+    std::fs::write(file, format!("{}\n", lines.join("\n"))).expect("rewritten session");
+}
+
+// senpi#3680: the TS case sealed by an older engine (a release naming no session, a blank header id) is refused
+// earlier here: `held_by_move` does not count such a file as held, see
+// `an_entry_without_a_session_id_does_not_count_as_held`. What `finish` adds is that an id both sides agree on
+// but no receiver accepts is refused before any entry names the session.
 #[tokio::test]
-async fn finish_refuses_a_sealed_file_whose_header_id_is_blank_before_it_writes_anything() {
+async fn finish_refuses_a_session_id_no_receiver_accepts_before_it_writes_anything() {
     for answer in [
         MoveStatus::Accepted,
         MoveStatus::Declined {
@@ -986,35 +1055,19 @@ async fn finish_refuses_a_sealed_file_whose_header_id_is_blank_before_it_writes_
         },
     ] {
         let f = Fixture::new().await;
-        let mut lines: Vec<String> = session_text(&f.sender).lines().map(str::to_owned).collect();
-        let mut header: serde_json::Value = serde_json::from_str(&lines[0]).expect("header");
-        header["id"] = json!("");
-        lines[0] = serde_json::to_string(&header).expect("header");
-        for line in &mut lines[1..] {
-            let mut entry: serde_json::Value = serde_json::from_str(line).expect("entry");
-            if entry["customType"] == ownership::SESSION_RELEASED {
-                if let Some(data) = entry["data"].as_object_mut() {
-                    data.remove("session_id");
-                }
-                *line = serde_json::to_string(&entry).expect("entry");
-            }
-        }
-        std::fs::write(&f.sender, format!("{}\n", lines.join("\n"))).expect("blank header");
+        with_session_id(&f.sender, &"a".repeat(129));
         let before = session_text(&f.sender);
-        let result = f.finish(&answer).await;
+
+        let refused = f.finish(&answer).await;
+
         assert!(
-            result
-                .expect_err("blank header")
-                .contains("move_bundle_invalid"),
+            refused
+                .expect_err("an id no receiver accepts")
+                .contains("could not be verified"),
             "{answer:?}"
         );
-        assert_eq!(session_text(&f.sender), before);
-        let owned = entries(&f.sender).await;
-        let types: Vec<&str> = owned
-            .iter()
-            .filter_map(|entry| entry["customType"].as_str())
-            .collect();
-        assert_eq!(types.last(), Some(&ownership::SESSION_RELEASED));
+        assert_eq!(session_text(&f.sender), before, "{answer:?}");
+        assert!(f.bundle.exists(), "nothing was discarded: {answer:?}");
     }
 }
 

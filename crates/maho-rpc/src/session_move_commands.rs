@@ -1165,14 +1165,31 @@ mod tests {
         );
     }
 
+    /// A real checkout, so a `prepare` can record the root commit `identity` answers for it.
+    fn init_checkout(dir: &Path) -> String {
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(output.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        git(&["rev-list", "--max-parents=0", "HEAD"])
+    }
+
     #[tokio::test]
     async fn prepare_that_names_its_session_refuses_occupied_and_readies_free_landing_files() {
-        // No recorded repository: the checkout check compares against what the folder records, and a plain
-        // folder records none, so the landing refusal is the only thing that can fire.
         let temp = tempfile::tempdir().unwrap();
         let agent_dir = temp.path().join("agent");
         let repo_dir = temp.path().join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
+        let root = init_checkout(&repo_dir);
         let landing_dir = temp.path().join("custom-sessions");
         std::fs::create_dir_all(&landing_dir).unwrap();
         let landing = landing_dir.join("2026-01-01_s1.jsonl");
@@ -1185,12 +1202,29 @@ mod tests {
             ),
         )
         .unwrap();
-        let occupied = move_session(&agent_dir.to_string_lossy(), &[], &json!({"id":"1","op":"prepare","moveId":"m-occ","cwd":repo_dir.to_string_lossy(),"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"},"sessionDir":landing_dir.to_string_lossy()})).await;
+        let prepare = |move_id: &str, recorded_root: &str| json!({"id":move_id,"op":"prepare","moveId":move_id,"cwd":repo_dir.to_string_lossy(),"repository":{"rootCommits":[recorded_root]},"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"},"sessionDir":landing_dir.to_string_lossy()});
+
+        let occupied =
+            move_session(&agent_dir.to_string_lossy(), &[], &prepare("m-occ", &root)).await;
         assert_eq!(occupied["success"], false);
         assert_eq!(occupied["errorCode"], "move_target_occupied");
         assert!(!agent_dir.join("session-moves/ledger/m-occ.json").exists());
+
+        let other_repository = "b".repeat(40);
+        let mismatch = move_session(
+            &agent_dir.to_string_lossy(),
+            &[],
+            &prepare("m-other", &other_repository),
+        )
+        .await;
+        assert_eq!(
+            mismatch["errorCode"], "move_repository_mismatch",
+            "the repository refusal comes first"
+        );
+
         std::fs::remove_file(&landing).unwrap();
-        let ready = move_session(&agent_dir.to_string_lossy(), &[], &json!({"id":"2","op":"prepare","moveId":"m-free","cwd":repo_dir.to_string_lossy(),"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"},"sessionDir":landing_dir.to_string_lossy()})).await;
+        let ready =
+            move_session(&agent_dir.to_string_lossy(), &[], &prepare("m-free", &root)).await;
         assert_eq!(ready["success"], true, "{ready}");
         assert_eq!(ready["data"]["state"], "ready");
         assert!(!landing.exists(), "prepare only reads");

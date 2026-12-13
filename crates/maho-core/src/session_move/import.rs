@@ -1,7 +1,7 @@
 //! Path-bound import, staged payload checks, and file-authoritative status.
 use super::bundle::*;
 use super::landed_file::{LandedFile, outcome_in, read_landing};
-use super::landing_occupied::LandingFile;
+use super::landing_occupied::{LandingFile, MoveTargetOccupiedError, landing_file};
 use super::move_landing::LandingOutcome;
 use super::move_ledger::{DeclineReason, FailReason, MoveLedger, MoveStatus};
 use super::move_steps::{MoveStep, move_step};
@@ -312,14 +312,12 @@ async fn replace_predecessor(
     session_id: &str,
     session_dir: &Path,
 ) -> Result<(), String> {
-    match super::landing_occupied::landing_file(target, session_id).await? {
-        LandingFile::Free | LandingFile::Predecessor => {}
+    match landing_file(target, session_id).await? {
+        LandingFile::Free => return Ok(()),
         LandingFile::Occupied => {
-            return Err(format!(
-                "move_target_occupied: a writable session already sits at {}",
-                target.display()
-            ));
+            return Err(MoveTargetOccupiedError::new(target.display()).to_string());
         }
+        LandingFile::Predecessor => {}
     }
     let extensions = session_dir.join("extensions");
     if super::path_exists(&extensions).await {

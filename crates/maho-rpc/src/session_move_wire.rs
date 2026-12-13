@@ -59,7 +59,7 @@ pub struct RpcMovePrepareSession {
     pub file_name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum RpcMoveSessionCommand {
     Prepare {
