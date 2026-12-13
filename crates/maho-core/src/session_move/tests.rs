@@ -810,7 +810,7 @@ async fn prepare_and_import_refuse_an_occupied_landing_file_before_anything_is_r
                 "{case}"
             );
             assert!(
-                !ledger.current_record("m1").await.expect("record").is_some(),
+                ledger.current_record("m1").expect("record").is_none(),
                 "{case}"
             );
             assert_eq!(session_text(&landing), before, "{case}");
@@ -880,7 +880,7 @@ async fn landing_files_that_hold_no_session_keep_their_place() {
                 .expect_err("occupied")
                 .contains("move_target_occupied")
         );
-        assert!(!ledger.current_record("m1").await.expect("record").is_some());
+        assert!(ledger.current_record("m1").expect("record").is_none());
         assert_eq!(session_text(&landing), text);
     }
     let f = Fixture::new().await;
@@ -988,14 +988,14 @@ async fn finish_refuses_a_sealed_file_whose_header_id_is_blank_before_it_writes_
         let mut lines: Vec<String> = session_text(&f.sender).lines().map(str::to_owned).collect();
         let mut header: serde_json::Value = serde_json::from_str(&lines[0]).expect("header");
         header["id"] = json!("");
-        lines[0] = header.to_string();
+        lines[0] = serde_json::to_string(&header).expect("header");
         for line in &mut lines[1..] {
             let mut entry: serde_json::Value = serde_json::from_str(line).expect("entry");
             if entry["customType"] == ownership::SESSION_RELEASED {
                 if let Some(data) = entry["data"].as_object_mut() {
                     data.remove("session_id");
                 }
-                *line = entry.to_string();
+                *line = serde_json::to_string(&entry).expect("entry");
             }
         }
         std::fs::write(&f.sender, format!("{}\n", lines.join("\n"))).expect("blank header");

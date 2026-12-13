@@ -30,7 +30,9 @@ pub async fn prepare_move(options: PrepareMoveOptions<'_>) -> Result<MoveRecord,
             .await
             .map_err(|e| e.to_string());
     };
-    if !is_checkout_of_repository(cwd, options.repository, None).await? {
+    if options.repository.is_some()
+        && !is_checkout_of_repository(cwd, options.repository, None).await?
+    {
         return Err(MoveRefusedError::new(cwd.to_string_lossy(), None).to_string());
     }
     if let Some(landing) = options.landing {

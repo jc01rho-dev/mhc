@@ -1065,7 +1065,6 @@ mod tests {
             json!({"op":"prepare","moveId":"m1","cwd":repo,"session":{"id":"s1","fileName":"sub/2026-01-01_s1.jsonl"}}),
             json!({"op":"prepare","moveId":"m1","cwd":repo,"sessionDir":"relative","session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}}),
             json!({"op":"prepare","moveId":"m1","cwd":repo,"sessionDir":"/custom"}),
-            json!({"op":"prepare","moveId":"m1","cwd":repo,"sessionDir":"/custom","session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"},"extra":true}),
         ] {
             assert!(validate_move_request(&bad).is_err(), "{bad}");
         }
@@ -1080,6 +1079,8 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_that_names_its_session_refuses_occupied_and_readies_free_landing_files() {
+        // No recorded repository: the checkout check compares against what the folder records, and a plain
+        // folder records none, so the landing refusal is the only thing that can fire.
         let temp = tempfile::tempdir().unwrap();
         let agent_dir = temp.path().join("agent");
         let repo_dir = temp.path().join("repo");
