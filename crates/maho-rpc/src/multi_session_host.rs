@@ -6789,6 +6789,7 @@ impl AnsweredRequests {
         })
     }
     /// Whether the watched request already took an answer (asked by the one place that answers a throw).
+    #[cfg(test)]
     fn answered(&self, watch: &AnsweredWatch<'_>) -> bool {
         lock(&self.watching)
             .iter()
