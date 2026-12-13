@@ -144,6 +144,25 @@ impl maho_tools::bash::BashOperations for DispatcherBashOperations {
     }
 }
 
+/// senpi `bootstrapRuntime` (senpi#6107): the built-in read's preparation reads the current session's skills
+/// through the resource loader, so an opaque `skill://` location resolves against the live inventory.
+pub fn skill_read_inventory(
+    session: &std::sync::Arc<dyn Fn() -> Option<crate::agent_session::AgentSession> + Send + Sync>,
+) -> crate::skill_read_paths::SkillReadInventory {
+    let session = session.clone();
+    std::sync::Arc::new(move || {
+        session().map(|session| {
+            (
+                session.session_id(),
+                session
+                    .loaded_skills()
+                    .map(|loaded| loaded.skills)
+                    .unwrap_or_default(),
+            )
+        })
+    })
+}
+
 /// senpi agent-session.ts `_buildRuntime`: the built-in tool options. The extensions' filesystem
 /// policies are composed into the file tools (re-read per call, since native extensions may
 /// register theirs at bind time), and the tools honour `images.autoResize`, `shellCommandPrefix`
@@ -461,7 +480,12 @@ pub async fn create_agent_session(
         Arc::new(move || policy_accessor.get().and_then(|accessor| accessor()));
     let mut definitions = maho_tools::index::create_all_tool_definitions(
         std::path::Path::new(&cwd),
-        built_in_tools_options(&settings, options_session),
+        built_in_tools_options(&settings, options_session.clone()),
+    );
+    // senpi bootstrapRuntime: the built-in read resolves this session's opaque skill locations before any hook.
+    crate::skill_read_paths::attach_skill_read_preparation(
+        &mut definitions,
+        skill_read_inventory(&options_session),
     );
     for definition in &options.custom_tools {
         definitions.insert(definition.name.clone(), definition.clone());
@@ -725,6 +749,7 @@ pub async fn create_agent_session(
     if let Some(engine) = options.browser_engine.clone() {
         session.set_browser_engine(engine);
     }
+    session.set_no_builtin_tools(options.no_tools == Some(NoToolsMode::Builtin));
     // `modelRuntime.setSettingsManager(settings)`: provider concurrency limits follow live settings.
     session
         .with_settings_manager(|settings| session.model_runtime().set_settings_manager(settings));
@@ -903,7 +928,8 @@ fn api_key_from_auth(
             | ModelsErrorCode::ModelValidation
             | ModelsErrorCode::Provider
             | ModelsErrorCode::Stream
-            | ModelsErrorCode::Auth => StreamError::new(error.message),
+            | ModelsErrorCode::Auth
+            | ModelsErrorCode::LinkedSignIn => StreamError::new(error.message),
         })
 }
 

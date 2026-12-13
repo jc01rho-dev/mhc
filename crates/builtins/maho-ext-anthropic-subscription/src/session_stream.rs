@@ -46,6 +46,9 @@ pub struct ResidentInput<'a> {
     pub credential_digest: Option<&'a str>,
     /// The model's window; a cold-seed re-send that cannot fit it is refused before dispatch. 0 disables the check.
     pub context_window: u64,
+    /// Whether the CLI's initialized account is leak-checked (senpi `verifyInitialization`): absent on a linked
+    /// slot, whose token this engine chose from the owner's own login.
+    pub verify_initialization: bool,
 }
 impl SessionRegistry {
     pub async fn close(&mut self, session: &str) -> anyhow::Result<()> {
@@ -268,7 +271,7 @@ impl SessionRegistry {
                         generation,
                         now: input.now,
                         resume_at: None,
-                        verify_initialization: input.auth_lane == "claude-cli",
+                        verify_initialization: input.verify_initialization,
                     })
                     .await
                     .map(|entry| (entry, from));
@@ -312,7 +315,7 @@ impl SessionRegistry {
                         let (system_prompt_hash, toolset_hash) =
                             (&fingerprint.system_prompt_hash, &fingerprint.toolset_hash);
                         let now = input.now;
-                        let verify_initialization = input.auth_lane == "claude-cli";
+                        let verify_initialization = input.verify_initialization;
                         async move {
                             SessionEntry::create(CreateEntry {
                                 session_id: session,

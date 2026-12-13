@@ -122,6 +122,9 @@ pub struct McpService {
     binding: Arc<McpSessionBinding>,
     /// Upstream `#registrationListeners`: bumped after every completed catalog registration.
     registration_events: tokio::sync::watch::Sender<u64>,
+    /// The published skill-reveal snapshot (upstream `getTierBSearchable` + `activateSkillMcpTools`), read by
+    /// the input/read reveal hooks without taking this service's mutex.
+    skill_reveal_access: crate::skill_reveal::SkillRevealHandle,
 }
 /// Upstream `McpSessionBinding`: lifetime, presentation and declared sources of one session's binding.
 #[derive(Default)]
@@ -386,6 +389,7 @@ impl McpService {
             reference_errors: BTreeMap::new(),
             binding: Arc::default(),
             registration_events: tokio::sync::watch::Sender::new(0),
+            skill_reveal_access: Arc::default(),
         }
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
@@ -1185,6 +1189,30 @@ impl McpService {
             for error in &registration.wiring_errors {
                 self.report_registration_error(error);
             }
+            // Upstream reads these off the live `binding.registration`; publish the same two fields for the
+            // reveal hooks, which run outside this mutex (senpi#8087).
+            *self
+                .skill_reveal_access
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(crate::skill_reveal::SkillRevealAccess {
+                    searchable: registration
+                        .registration
+                        .searchable
+                        .iter()
+                        .map(|tool| crate::skills::RegisteredSkillTool {
+                            name: tool.name.clone(),
+                            tool_name: tool.tool_name.clone(),
+                            server: tool.server.clone(),
+                        })
+                        .collect(),
+                    activate: registration.registration.activate.clone(),
+                });
+        } else {
+            *self
+                .skill_reveal_access
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         // Upstream `for (const listener of this.#registrationListeners) listener()`.
         self.registration_events
@@ -1195,6 +1223,12 @@ impl McpService {
     /// catalog registration. Dropping it is the unsubscribe.
     pub fn on_registration_changed(&self) -> tokio::sync::watch::Receiver<u64> {
         self.registration_events.subscribe()
+    }
+    /// The skill-reveal snapshot every completed registration republishes (upstream
+    /// `getTierBSearchable`/`activateSkillMcpTools` read off the live `binding.registration`). The reveal hooks
+    /// hold this handle so an input or read hook never waits on the service mutex.
+    pub fn skill_reveal_access(&self) -> crate::skill_reveal::SkillRevealHandle {
+        self.skill_reveal_access.clone()
     }
     /// The state-change stream of every live connection (upstream `getConnection(name).onStateChange`).
     pub async fn connection_state_changes(
@@ -1739,6 +1773,10 @@ impl McpService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         self.registration = None;
+        *self
+            .skill_reveal_access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.tier_b_registry = Default::default();
         self.native_tool_search_gate.publish(None);
         self.registration_inputs = None;

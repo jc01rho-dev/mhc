@@ -36,6 +36,9 @@ pub struct ManagedPool {
 pub struct PreparedSlot {
     pub env: BTreeMap<String, String>,
     pub credential_digest: String,
+    /// Checks the account the CLI initialized with; absent when this engine chose the token itself (senpi
+    /// `PreparedSlot.verifyInitialization`).
+    pub verify_initialization: bool,
     /// senpi `laneFor`: `claude-cli` for a claude CLI account, else the pool's lane.
     pub lane: TokenInjection,
 }
@@ -330,16 +333,27 @@ pub fn ambient_environment(
         &merge_request_auth_environment(host, request),
     ))
 }
+/// What a linked slot's owner-run renewal spawns with (senpi `LinkedOwnerRun` minus env/cwd, which the lane
+/// supplies): the turn's executable, model and abort signal.
+#[derive(Clone, Default)]
+pub struct LinkedRunInput {
+    pub executable: Option<std::path::PathBuf>,
+    pub model: Option<String>,
+    pub signal: Option<maho_ai::utils::abort::AbortSignal>,
+}
+
 /// The caller refreshes stored slots before invoking this spawn-time projection.
-pub fn prepared_environment(
+pub async fn prepared_environment(
     environment: &BTreeMap<String, String>,
     lane: TokenInjection,
     slot: &AccountSlot,
     agent_dir: &Path,
     now_ms: u64,
+    boundary: &crate::claude_cli_linked_login::LinkedBoundary,
+    run_input: &LinkedRunInput,
 ) -> anyhow::Result<PreparedSlot> {
     if slot.is_claude_cli() {
-        return prepare_claude_cli_slot(environment, slot, agent_dir);
+        return prepare_claude_cli_slot(environment, slot, agent_dir, boundary, run_input).await;
     }
     let access = if slot.source == AccountSource::Env {
         env_slot_token(&|name| environment.get(name).cloned(), &slot.name)
@@ -371,6 +385,7 @@ pub fn prepared_environment(
         env: child,
         credential_digest,
         lane,
+        verify_initialization: false,
     })
 }
 /// Prepare a named CLI-store slot without normal turn admission or account selection.
@@ -387,16 +402,43 @@ pub(crate) fn prepare_claude_cli_probe(
     }
     // Use only this account's own login. Unlike turn admission, a probe ignores blocks and has no
     // store, account pool, or retry path from which it could recover or rotate a slot.
-    prepare_claude_cli_slot(environment, slot, agent_dir)
+    let account_dir = crate::claude_cli_account_dir::ensure_account_dir(
+        agent_dir,
+        slot.dir_id.as_deref().unwrap_or_default(),
+        &crate::claude_cli_account_dir::claude_cli_shared_root(environment),
+    )?;
+    let env = crate::claude_cli_environment::build_claude_cli_environment(
+        environment,
+        &account_dir,
+        None,
+    );
+    Ok(PreparedSlot {
+        env,
+        credential_digest: config_dir_digest(&account_dir),
+        lane: TokenInjection::ClaudeCli,
+        verify_initialization: true,
+    })
+}
+
+/// `claude-cli\0{accountDir}` digest of a config dir (senpi `configDirDigest`).
+fn config_dir_digest(account_dir: &Path) -> String {
+    let mut digest = sha2::Sha256::new();
+    digest.update(b"claude-cli\0");
+    digest.update(account_dir.to_string_lossy().as_bytes());
+    format!("{:x}", digest.finalize())
 }
 
 /// senpi `prepareClaudeCliSlot`: a claude-cli account turn gets no token, only the account's own config dir (its links
 /// repaired first, so the transcript lands in the shared root). Every inherited auth variable is stripped, so the CLI
-/// can only use the login in its own store.
-fn prepare_claude_cli_slot(
+/// can only use the login in its own store. A store linked from the owner's agent dir runs on the owner's current
+/// token instead (senpi#7815/#8193): the login lives in the owner's account dir, a live token is read, never copied;
+/// the turn keeps this agent dir's own config dir, so nothing of the owner's is written but the login itself.
+async fn prepare_claude_cli_slot(
     environment: &BTreeMap<String, String>,
     slot: &AccountSlot,
     agent_dir: &Path,
+    boundary: &crate::claude_cli_linked_login::LinkedBoundary,
+    run_input: &LinkedRunInput,
 ) -> anyhow::Result<PreparedSlot> {
     let account_dir = crate::claude_cli_account_dir::ensure_account_dir(
         agent_dir,
@@ -408,13 +450,43 @@ fn prepare_claude_cli_slot(
         &account_dir,
         None,
     );
-    let mut digest = sha2::Sha256::new();
-    digest.update(b"claude-cli\0");
-    digest.update(account_dir.to_string_lossy().as_bytes());
+    let owner = maho_core::linked_sign_in::linked_sign_in_owner(agent_dir.join("auth.json"));
+    let Some(owner) = owner else {
+        // Unlinked: wait out any owner renewal in flight for this account dir before spawning (senpi#8194).
+        crate::claude_cli_owner_refresh::await_login_refresh(
+            &account_dir,
+            run_input.signal.as_ref(),
+            boundary.retry_wait.clone(),
+        )
+        .await?;
+        return Ok(PreparedSlot {
+            env,
+            credential_digest: config_dir_digest(&account_dir),
+            lane: TokenInjection::ClaudeCli,
+            verify_initialization: true,
+        });
+    };
+    let dir_id = slot.dir_id.as_deref().unwrap_or_default();
+    let access_token = crate::claude_cli_linked_login::linked_owner_access_token(
+        &owner,
+        dir_id,
+        &crate::claude_cli_linked_login::LinkedOwnerRun {
+            executable: run_input.executable.clone().unwrap_or_default(),
+            model: run_input.model.clone(),
+            environment: environment.clone(),
+            cwd: account_dir.clone(),
+            signal: run_input.signal.clone(),
+        },
+        boundary,
+    )
+    .await?;
+    let mut linked_env = env;
+    linked_env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), access_token.clone());
     Ok(PreparedSlot {
-        env,
-        credential_digest: format!("{:x}", digest.finalize()),
+        env: linked_env,
+        credential_digest: format!("{:x}", sha2::Sha256::digest(access_token.as_bytes())),
         lane: TokenInjection::ClaudeCli,
+        verify_initialization: false,
     })
 }
 #[cfg(test)]
@@ -467,9 +539,18 @@ mod tests {
         assert_eq!(selected.access, "fresh");
         let directory = tempfile::tempdir().expect("dir");
         assert_eq!(
-            prepared_environment(&pool.environment, pool.lane, &selected, directory.path(), 0)
-                .expect("spawn environment")
-                .env["CLAUDE_CODE_OAUTH_TOKEN"],
+            prepared_environment(
+                &pool.environment,
+                pool.lane,
+                &selected,
+                directory.path(),
+                0,
+                &crate::claude_cli_linked_login::LinkedBoundary::default(),
+                &LinkedRunInput::default()
+            )
+            .await
+            .expect("spawn environment")
+            .env["CLAUDE_CODE_OAUTH_TOKEN"],
             "fresh"
         );
     }
@@ -579,8 +660,17 @@ mod tests {
         )
         .await
         .expect("no refresh");
-        let prepared =
-            prepared_environment(&environment, pool.lane, &slot, temp.path(), 0).expect("prepare");
+        let prepared = prepared_environment(
+            &environment,
+            pool.lane,
+            &slot,
+            temp.path(),
+            0,
+            &crate::claude_cli_linked_login::LinkedBoundary::default(),
+            &LinkedRunInput::default(),
+        )
+        .await
+        .expect("prepare");
         let account_dir = temp
             .path()
             .join("anthropic-subscription-claude")
@@ -603,6 +693,109 @@ mod tests {
             shared.join("projects")
         );
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_claude_cli_slot_runs_on_the_owners_token_in_its_own_config_dir() {
+        // senpi#7815/#8193: a store linked from the owner's agent dir serves the owner's current token; the CLI
+        // keeps this agent dir's own config dir, the leak check is off (this engine chose the token) and the
+        // digest is the token's.
+        let temp = tempfile::tempdir().expect("temp");
+        let root = std::fs::canonicalize(temp.path()).expect("root");
+        let owner = root.join("owner-agent");
+        let dori = root.join("dori-agent");
+        std::fs::create_dir_all(&owner).expect("owner");
+        std::fs::create_dir_all(&dori).expect("dori");
+        std::fs::write(owner.join("auth.json"), "{}").expect("owner store");
+        std::os::unix::fs::symlink(owner.join("auth.json"), dori.join("auth.json")).expect("link");
+        let dir_id = "0123456789abcdef0123456789abcdef";
+        let owner_seat =
+            crate::claude_cli_account_dir::account_dir_for(&owner, dir_id).expect("owner seat");
+        std::fs::create_dir_all(&owner_seat).expect("owner seat dir");
+        let expires = maho_ai::utils::diagnostics::now_ms() + 3_600_000;
+        std::fs::write(
+            owner_seat.join(".credentials.json"),
+            format!(
+                "{{\"claudeAiOauth\":{{\"accessToken\":\"owner-access\",\"expiresAt\":{expires}}}}}"
+            ),
+        )
+        .expect("owner login");
+        let before = std::fs::read(owner_seat.join(".credentials.json")).expect("owner bytes");
+        let environment: BTreeMap<String, String> = [
+            (
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                root.join("claude").to_string_lossy().into_owned(),
+            ),
+            ("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), "host".to_owned()),
+            ("PATH".to_owned(), "/bin".to_owned()),
+        ]
+        .into();
+        let slot = AccountSlot {
+            name: "owner".into(),
+            store: Some(crate::accounts::AccountStore::ClaudeCli),
+            dir_id: Some(dir_id.into()),
+            ..Default::default()
+        };
+        // The file store answers; no Keychain is consulted and no renewal may run.
+        let boundary = crate::claude_cli_linked_login::LinkedBoundary {
+            read_keychain: Arc::new(
+                |_config_dir: &Path,
+                 _now: u64|
+                 -> std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Option<crate::claude_cli_login::ClaudeCliLoginRead>,
+                            > + Send,
+                    >,
+                > { Box::pin(async { None }) },
+            ),
+            run_refresh: Some(Arc::new(
+                |_config_dir: std::path::PathBuf,
+                 _signal: maho_ai::utils::abort::AbortSignal|
+                 -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
+                > {
+                    Box::pin(async { anyhow::bail!("a live owner token is never renewed") })
+                },
+            )),
+            ..Default::default()
+        };
+        let prepared = prepared_environment(
+            &environment,
+            TokenInjection::OAuthSlots,
+            &slot,
+            &dori,
+            0,
+            &boundary,
+            &LinkedRunInput::default(),
+        )
+        .await
+        .expect("linked prepare");
+        let dori_seat =
+            crate::claude_cli_account_dir::account_dir_for(&dori, dir_id).expect("dori seat");
+        assert_eq!(prepared.lane, TokenInjection::ClaudeCli);
+        assert!(!prepared.verify_initialization);
+        assert_eq!(
+            prepared
+                .env
+                .get("CLAUDE_CODE_OAUTH_TOKEN")
+                .map(String::as_str),
+            Some("owner-access")
+        );
+        assert_eq!(
+            prepared.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(dori_seat.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            prepared.credential_digest,
+            format!("{:x}", sha2::Sha256::digest(b"owner-access"))
+        );
+        assert_eq!(
+            std::fs::read(owner_seat.join(".credentials.json")).expect("owner bytes"),
+            before,
+            "the owner's login is read, never written"
+        );
+    }
+
     #[tokio::test]
     async fn a_pool_left_with_only_nameless_claude_cli_accounts_refuses_instead_of_going_ambient() {
         use maho_ai::auth::{
@@ -654,8 +847,8 @@ mod tests {
             TokenInjection::OAuthSlots
         );
     }
-    #[test]
-    fn managed_spawn_uses_only_selected_token_and_ambient_keeps_only_the_host_login() {
+    #[tokio::test]
+    async fn managed_spawn_uses_only_selected_token_and_ambient_keeps_only_the_host_login() {
         let environment: BTreeMap<_, _> = [
             ("CLAUDE_CODE_OAUTH_TOKEN".into(), "synthetic".into()),
             ("CLAUDE_CODE_OAUTH_TOKEN_2".into(), "other".into()),
@@ -671,7 +864,10 @@ mod tests {
             &slot(),
             directory.path(),
             0,
+            &crate::claude_cli_linked_login::LinkedBoundary::default(),
+            &LinkedRunInput::default(),
         )
+        .await
         .expect("prepare");
         assert_eq!(
             child.credential_digest,

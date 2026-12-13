@@ -705,6 +705,8 @@ struct AgentSessionState {
     custom_tools: Vec<ToolDefinition>,
     initial_active_tool_names: Option<Vec<String>>,
     default_tool_names: Option<BTreeSet<String>>,
+    /// Started with `--no-builtin-tools`: an activation no person asked for may not enable a built-in tool.
+    no_builtin_tools: bool,
     eval_only_tool_names: Option<BTreeSet<String>>,
     allowed_tool_names: Option<BTreeSet<String>>,
     excluded_tool_names: Option<BTreeSet<String>>,
@@ -3715,6 +3717,15 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
         self.session()?.set_active_tools_by_name(names);
         Ok(())
     }
+    fn set_active_tools_with_options(
+        &self,
+        names: Vec<String>,
+        options: maho_ext_api::SetActiveToolsOptions,
+    ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        self.session()?
+            .set_active_tools_by_name_with_options(names, options.respect_default_tools);
+        Ok(())
+    }
     fn refresh_tools(&self) -> Result<(), maho_ext_api::ExtensionFailure> {
         self.session()?.publish_eval_only_tool_hints();
         Ok(())
@@ -4858,6 +4869,7 @@ impl AgentSession {
             custom_tools: config.custom_tools,
             initial_active_tool_names: config.initial_active_tool_names,
             default_tool_names: name_set(config.default_tool_names),
+            no_builtin_tools: false,
             eval_only_tool_names: Some(
                 name_set(config.eval_only_tool_names.clone()).unwrap_or_else(|| {
                     EVAL_ONLY_TOOL_NAMES
@@ -14247,9 +14259,15 @@ impl AgentSession {
         let options = self.with_settings_manager(|settings| {
             crate::sdk::built_in_tools_options(settings, self.weak_accessor())
         });
-        for (name, definition) in
-            maho_tools::index::create_all_tool_definitions(Path::new(&cwd), options)
-        {
+        let accessor = self.weak_accessor();
+        let mut definitions =
+            maho_tools::index::create_all_tool_definitions(Path::new(&cwd), options);
+        // senpi bootstrapRuntime: refreshed built-ins keep the session-scoped skill read seam.
+        crate::skill_read_paths::attach_skill_read_preparation(
+            &mut definitions,
+            crate::sdk::skill_read_inventory(&accessor),
+        );
+        for (name, definition) in definitions {
             let tool = maho_tools::tool_definition_wrapper::wrap_tool_definition(
                 definition.clone(),
                 Some(context.clone()),
@@ -17889,6 +17907,57 @@ impl AgentSession {
         self.get_active_tool_names()
             .iter()
             .any(|name| name == tool_name)
+    }
+
+    /// Marks a session started with `--no-builtin-tools` (senpi `noBuiltinTools`).
+    pub fn set_no_builtin_tools(&self, no_builtin_tools: bool) {
+        self.state().no_builtin_tools = no_builtin_tools;
+    }
+
+    fn is_non_builtin_tool(&self, name: &str) -> bool {
+        self.state()
+            .tool_definitions
+            .get(name)
+            .is_some_and(|entry| {
+                entry.source_info.source != "builtin"
+                    && !entry.source_info.path.starts_with("<builtin:")
+            })
+    }
+
+    /// senpi `setActiveToolsByName(names, { respectDefaultTools })`. An activation no person asked for (the GPT
+    /// edit-tool swap restore, the lazy `apply_patch` activation) only enables a tool that is already active, is in
+    /// the `defaultTools` selection the session started with, or is not built in; under `--no-builtin-tools` the
+    /// default selection is empty.
+    pub fn set_active_tools_by_name_with_options(
+        &self,
+        tool_names: Vec<String>,
+        respect_default_tools: bool,
+    ) {
+        if !respect_default_tools {
+            self.set_active_tools_by_name(tool_names);
+            return;
+        }
+        let (defaults, no_builtin_tools) = {
+            let state = self.state();
+            (state.default_tool_names.clone(), state.no_builtin_tools)
+        };
+        let allowed = if no_builtin_tools {
+            Some(BTreeSet::new())
+        } else {
+            defaults
+        };
+        let Some(allowed) = allowed else {
+            self.set_active_tools_by_name(tool_names);
+            return;
+        };
+        let previous: BTreeSet<String> = self.get_active_tool_names().into_iter().collect();
+        let requested = tool_names
+            .into_iter()
+            .filter(|name| {
+                previous.contains(name) || allowed.contains(name) || self.is_non_builtin_tool(name)
+            })
+            .collect();
+        self.set_active_tools_by_name(requested);
     }
 
     /// Set active tools by name; only tools in the registry can be enabled.

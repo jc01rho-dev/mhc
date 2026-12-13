@@ -118,6 +118,8 @@ pub mod skills;
 pub mod startup_race;
 #[path = "tier_b.rs"]
 pub mod tier_b;
+#[path = "tool_hook_targets.rs"]
+pub mod tool_hook_targets;
 #[path = "transport.rs"]
 pub mod transport;
 #[path = "wrap.rs"]
