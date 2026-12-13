@@ -360,17 +360,16 @@ async fn skills_from_a_second_root_keep_their_own_provenance_and_first_seen_orde
         });
     assert_eq!(order, expected, "first-seen order of the skills themselves");
     assert_eq!(order.len(), 2, "exactly one entry per root: {roots:?}");
-    // Every entry keeps the kind its own root resolved with, and a project root.
+    // Every entry keeps the kind its own root resolved with, and a project root. The explicitly listed root is
+    // `ProjectSelected`; the `.agents` root the manager found by itself is `ProjectAuto`.
     for root in roots {
+        let expected_kind = if root.selected_root == selected {
+            crate::skill_access::SkillProvenanceKind::ProjectSelected
+        } else {
+            crate::skill_access::SkillProvenanceKind::ProjectAuto
+        };
         assert_eq!(
-            root.kind,
-            crate::skill_access::select_skill_root(
-                &root.selected_root,
-                crate::source_info::SourceScope::Project,
-                &dir.path().to_string_lossy(),
-                true,
-            )
-            .kind,
+            root.kind, expected_kind,
             "the entry keeps the kind its root resolved with: {root:?}"
         );
         assert!(root.project_root.is_some(), "{root:?}");
