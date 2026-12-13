@@ -99,7 +99,9 @@ pub fn delivery_sender(row: &DeliveryRow) -> DeliverySender {
 
 /// The delivery id a sub-session notice reports (#15221 row 25), read from the header line only: the body is a JSON
 /// string on its own line, and `notice=` is the header's last field, right after the numeric `hop=`, so neither a
-/// body nor a quoted workspace or project name can put one where this reads it.
+/// body nor a quoted workspace or project name can put one where this reads it. Code passes a notice on from the
+/// admitted row's envelope (`drain_admit.rs`), so this only checks that the rendered header reads back.
+#[cfg(test)]
 pub fn delivery_notice_of(text: &str) -> Option<String> {
     let header = text.split('\n').next()?;
     // The header's own `hop=` is its last but one field: a quoted value spelling one comes before it.
@@ -120,6 +122,7 @@ pub fn delivery_notice_of(text: &str) -> Option<String> {
 
 /// The body of a delivery `render_delivery_text` rendered: the JSON string on the line after the header and the
 /// sentence.
+#[cfg(test)]
 pub fn delivery_body_of(text: &str) -> Option<String> {
     let mut lines = text.splitn(3, '\n');
     lines.next()?;

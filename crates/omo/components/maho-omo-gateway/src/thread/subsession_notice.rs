@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::thread::adapter::BoxFuture;
-use crate::thread::provenance::{delivery_body_of, delivery_notice_of};
 use crate::thread::store_api::GatewayStoreApi;
 
 /// An outside send an outbound session op committed (`{ delivery_id, destination }`).
@@ -179,31 +178,11 @@ pub async fn forward_admitted_notice(
     pass_on(deps, receiver, notice_id, body).await
 }
 
-/// `forward_admitted_notice` for a delivery as the model reads it: the notice is the header's `notice=`, the
-/// body the JSON line under it.
-pub async fn forward_received_notice(
-    deps: &SubsessionNoticeDeps,
-    receiver: &str,
-    text: &str,
-) -> Result<(), String> {
-    let Some(notice_id) = delivery_notice_of(text) else {
-        return Ok(());
-    };
-    let Some(body) = delivery_body_of(text) else {
-        return Ok(());
-    };
-    forward_admitted_notice(deps, receiver, &notice_id, &body).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::thread::provenance::render_delivery_text;
     use crate::thread::store::{GatewayStoreOptions, create_gateway_store};
     use crate::thread::store_extension_facade::ThreadCreationRecord;
-    use crate::thread::types::{
-        DeliveryRow, EnvelopeOrigin, GatewayDeliveryMode, Provenance, StoredDeliveryEnvelope,
-    };
     use std::sync::Mutex;
 
     fn device(
@@ -266,56 +245,6 @@ mod tests {
                 deps.store.now(),
             )
             .expect("record");
-    }
-
-    fn row(notice: &str, body: &str) -> DeliveryRow {
-        DeliveryRow {
-            delivery_id: "row-on-b".into(),
-            target_durable_id: "lead".into(),
-            seq: 1,
-            sender: "session:child".into(),
-            sender_turn: None,
-            envelope: StoredDeliveryEnvelope {
-                provenance: Some(Provenance {
-                    workspace: "w".into(),
-                    project: "p".into(),
-                    lane: None,
-                    session: None,
-                }),
-                origin: EnvelopeOrigin::Session {
-                    session: "child".into(),
-                },
-                actor: "child".into(),
-                via: vec!["child".into()],
-                root_id: "r".into(),
-                hop: 1,
-                delivery_id: "row-on-b".into(),
-                notice: Some(notice.into()),
-            },
-            body: body.into(),
-            bytes: body.len() as i64,
-            mode_requested: GatewayDeliveryMode::Auto,
-            mode_effective: Some(crate::thread::types::EffectiveLane::FollowUp),
-            expected_turn_id: None,
-            state: crate::thread::types::DeliveryState::Queued,
-            reason: None,
-            admitted_by: None,
-            claimed_at: None,
-            attempt: 0,
-            admission_kind: None,
-            wait_kind: None,
-            turn_epoch: None,
-            root_id: "r".into(),
-            hop: 1,
-            created_at: 1,
-            updated_at: 1,
-            expires_at: 2,
-            ledger_id: None,
-            verbatim_text: None,
-            verbatim_display_text: None,
-            collapse_key: None,
-            reserved_turn_epoch: None,
-        }
     }
 
     fn outside_send() -> OutsideSend {
@@ -383,8 +312,13 @@ mod tests {
 
         let (b, _dir_b, b_sent) = device("dev-b");
         record(&b, "root", "lead", Some("dev-b"));
-        let text = render_delivery_text(&row(&arriving.notice, &arriving.text));
-        futures::executor::block_on(forward_received_notice(&b, "lead", &text)).expect("forward");
+        futures::executor::block_on(forward_admitted_notice(
+            &b,
+            "lead",
+            &arriving.notice,
+            &arriving.text,
+        ))
+        .expect("forward");
         let b_sent = b_sent.lock().expect("sent");
         assert_eq!(b_sent.len(), 1);
         assert_eq!(b_sent[0].target, "root");
@@ -397,12 +331,11 @@ mod tests {
     fn a_received_notice_is_passed_on_once() {
         let (deps, _dir, sent) = device("dev-a");
         record(&deps, "root", "lead", Some("dev-b"));
-        let text = render_delivery_text(&row(
-            "dlv-1",
-            "Sub-session notice: thread child sent delivery dlv-1 to chat:C123.",
-        ));
-        futures::executor::block_on(forward_received_notice(&deps, "lead", &text)).expect("first");
-        futures::executor::block_on(forward_received_notice(&deps, "lead", &text)).expect("second");
+        let body = "Sub-session notice: thread child sent delivery dlv-1 to chat:C123.";
+        futures::executor::block_on(forward_admitted_notice(&deps, "lead", "dlv-1", body))
+            .expect("first");
+        futures::executor::block_on(forward_admitted_notice(&deps, "lead", "dlv-1", body))
+            .expect("second");
         let targets: Vec<String> = sent
             .lock()
             .expect("sent")
@@ -501,16 +434,8 @@ mod tests {
     }
 
     #[test]
-    fn an_ordinary_delivery_and_an_orphan_send_nothing() {
+    fn an_orphan_send_tells_nobody() {
         let (deps, _dir, sent) = device("dev-a");
-        let mut ordinary = row("dlv-1", "hi");
-        ordinary.envelope.notice = None;
-        futures::executor::block_on(forward_received_notice(
-            &deps,
-            "lead",
-            &render_delivery_text(&ordinary),
-        ))
-        .expect("forward");
         futures::executor::block_on(originate_subsession_notice(
             &deps,
             &OutsideSend {
