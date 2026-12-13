@@ -1203,10 +1203,25 @@ pub fn create_host_core(
     cwd: &str,
     listen: Option<&str>,
 ) -> Result<std::sync::Arc<maho_rpc::multi_session_host::HostCore>, maho_ai::models::ModelsError> {
+    create_host_core_refreshing_catalogs(config, cwd, listen, false)
+}
+
+/// `create_host_core` for the real host process: the shared model runtime also starts its background network catalog
+/// refresh unless `--offline` (senpi main.ts `void hostModelRuntime?.startBackgroundCatalogRefresh()`, senpi#8097).
+/// The runtime itself stays off the network under `OFFLINE`.
+pub fn create_host_core_refreshing_catalogs(
+    config: CliRuntimeConfiguration,
+    cwd: &str,
+    listen: Option<&str>,
+    refresh_catalogs: bool,
+) -> Result<std::sync::Arc<maho_rpc::multi_session_host::HostCore>, maho_ai::models::ModelsError> {
     // One model runtime for every session this host opens (senpi `hostModelRuntime`, senpi#1844):
     // the sessions share one agent dir, so a per-open rebuild would pay the same catalog load once
     // per open instead of once per host.
     let model_runtime = host_model_runtime(&config)?;
+    if refresh_catalogs {
+        let _ = model_runtime.start_background_catalog_refresh();
+    }
     let tool_runtime = config
         .tool_runtime
         .unwrap_or(super::tool_runtime::ToolRuntimeKind::InProcess);
@@ -1333,6 +1348,8 @@ pub fn session_worker_configuration(
 ) -> Result<maho_rpc::session_worker::SessionWorkerConfiguration, String> {
     let config = CliRuntimeConfiguration::from_worker_json(value)?;
     let model_runtime = host_model_runtime(&config).map_err(|error| error.to_string())?;
+    // A worker's sessions share this runtime, so nothing else refreshes it in the background (senpi#8097).
+    let _ = model_runtime.start_background_catalog_refresh();
     Ok(maho_rpc::session_worker::SessionWorkerConfiguration {
         agent_dir: config.agent_dir.clone(),
         session_dir: config.session_dir.clone(),
