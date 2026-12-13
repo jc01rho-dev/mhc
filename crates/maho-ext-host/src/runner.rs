@@ -1023,6 +1023,23 @@ impl Extension for SharedExtension {
     }
 }
 impl ExtensionRunner {
+    /// senpi#7212 `replayRpcState`: asks extensions to send their current state to one receiver only, the way a
+    /// new subscription gets it. The replay belongs to this one call; a bus listener must not keep a live
+    /// client callback.
+    pub fn replay_rpc_state(&self, receiver: &(dyn Fn(&str, &JsonValue) + Send + Sync)) {
+        let slot: std::sync::Arc<
+            std::sync::Mutex<Option<std::sync::Arc<dyn Fn(&str, &JsonValue) + Send + Sync>>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(Some(std::sync::Arc::new(
+            move |name: &str, data: &JsonValue| receiver(name, data),
+        ))));
+        let reply = std::sync::Arc::clone(&slot);
+        self.events
+            .emit_native(maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL, &reply);
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Loaded extensions' live memory reporters, in extension load order.
     /// Report construction keeps the first registration of each name.
     pub fn get_memory_reporters(&self) -> Vec<NamedMemoryReporter> {

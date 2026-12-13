@@ -244,6 +244,46 @@ pub fn monitor_state_payload(snapshot: &[MonitorSnapshotEntry]) -> Value {
     json!({"activeCount":snapshot.len(),"monitors":monitors})
 }
 
+fn monitor_wake_state(snapshot: &[MonitorSnapshotEntry]) -> Value {
+    json!({"source":"terminal-monitors","activeCount":snapshot.len(),"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()})
+}
+
+/// The live backgrounds in start order (upstream `bundle.backgroundSnapshot()` without a bound bundle).
+pub fn background_snapshot_values(backgrounds: &Backgrounds) -> Vec<BackgroundSession> {
+    backgrounds
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect()
+}
+
+fn background_wake_state(items: &[BackgroundSession]) -> Value {
+    json!({"source":"terminal-background-sessions","activeCount":items.len(),"items":items.iter().map(|item|json!({"id":item.id,"description":item.description,"startedAtMs":item.started_at_ms})).collect::<Vec<_>>()})
+}
+
+/// senpi#7212 `replayTerminalState`: the current terminal monitor and wake-source state, for a subscriber that
+/// arrived after they were published.
+pub fn replay_terminal_state(
+    monitors: &[MonitorSnapshotEntry],
+    backgrounds: &[BackgroundSession],
+) -> Vec<(String, Value)> {
+    vec![
+        (
+            crate::shared::TERMINAL_MONITOR_STATE_EVENT.to_owned(),
+            monitor_state_payload(monitors),
+        ),
+        (
+            crate::shared::WAKE_SOURCE_STATE_EVENT.to_owned(),
+            monitor_wake_state(monitors),
+        ),
+        (
+            crate::shared::WAKE_SOURCE_STATE_EVENT.to_owned(),
+            background_wake_state(backgrounds),
+        ),
+    ]
+}
+
 /// `onMonitorState` minus the manifest sync: the state event on the bus and over RPC, and on a
 /// transition the wake-source state, naming each watch by its stable `mon_` id because runtime ids
 /// churn on restore and item ids feed the custody signature.

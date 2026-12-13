@@ -2735,9 +2735,15 @@ impl RpcConnectionHandler {
         );
         let extension_events_subscription=extension_events.then(||{
             let event_out=out.clone();
-            session.on_extension_event(maho_core::EXTENSION_RPC_EVENT_CHANNEL,std::sync::Arc::new(move|data:&serde_json::Value|{
+            let subscription=session.on_extension_event(maho_core::EXTENSION_RPC_EVENT_CHANNEL,std::sync::Arc::new(move|data:&serde_json::Value|{
                 event_out(serde_json::json!({"type":"extension_event","name":data["name"],"data":data["data"]}));
-            }))
+            }));
+            // senpi#7212: a client that subscribes after startup is replayed the extensions' current state.
+            let replay_out=out.clone();
+            session.replay_extension_events(&move|name:&str,data:&serde_json::Value|{
+                replay_out(serde_json::json!({"type":"extension_event","name":name,"data":data}));
+            });
+            subscription
         });
         let local_replacements: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
         let commands_digest: std::sync::Arc<std::sync::Mutex<Option<String>>> = Default::default();
@@ -5615,6 +5621,52 @@ mod connection_events_tests {
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0]["id"], "after");
         assert_eq!(responses[0]["success"], true);
+    }
+
+    /// senpi#7212 (4669-attach-extension-state-replay.test.ts): a client that subscribes after startup - or
+    /// attaches to an already open session - is replayed the extensions' current state, to it alone.
+    #[tokio::test]
+    async fn a_late_subscriber_is_replayed_the_current_extension_state() {
+        let session = session();
+        let events = session
+            .extension_runner_snapshot()
+            .map(|runner| runner.events.clone())
+            .expect("runner");
+        let _subscription = events.on_native::<Arc<
+            std::sync::Mutex<Option<Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>>>,
+        >>(
+            maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL,
+            Arc::new(move |reply| {
+                let Some(send) = reply
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                else {
+                    return;
+                };
+                send(
+                    "terminal_monitor_state",
+                    &serde_json::json!({"activeCount":1,"monitors":[{"id":"m1"}]}),
+                );
+                send(
+                    "wake_source_state",
+                    &serde_json::json!({"source":"terminal-monitors","activeCount":1}),
+                );
+            }),
+        );
+        let (handler, records) = handler(
+            &session,
+            &[crate::custom_capability::EXTENSION_EVENTS_CAPABILITY],
+        )
+        .await;
+        assert_eq!(
+            of_type(&records, "extension_event"),
+            vec![
+                serde_json::json!({"type":"extension_event","name":"terminal_monitor_state","data":{"activeCount":1,"monitors":[{"id":"m1"}]}}),
+                serde_json::json!({"type":"extension_event","name":"wake_source_state","data":{"source":"terminal-monitors","activeCount":1}}),
+            ]
+        );
+        handler.release().await;
     }
 
     #[tokio::test]

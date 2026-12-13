@@ -286,6 +286,20 @@ impl SessionEventFanout {
         }
         Ok(None)
     }
+    /// Queue one session record for a single attached connection, outside the session's stream (senpi#7212
+    /// `enqueueForAttachment`): it is neither retained for later attachments nor delivered to the session's
+    /// other connections.
+    pub fn enqueue_for_attachment(
+        &self,
+        session_id: &str,
+        connection: &str,
+        value: &Value,
+    ) -> Result<bool, String> {
+        if !self.targets.attached_to(connection, session_id) {
+            return Ok(false);
+        }
+        self.enqueue_control(connection, value)
+    }
     /// Queues one untagged control record for a registered connection (senpi `enqueueControl`);
     /// `false` when the connection has no actor and the caller must use the stdio lane.
     pub fn enqueue_control(&self, id: &str, value: &Value) -> Result<bool, String> {
@@ -842,6 +856,13 @@ impl ConnectionTargets {
             .iter_mut()
             .find(|connection| connection.id == id)
             .is_some_and(|connection| connection.sessions.insert(session.into()))
+    }
+    /// Whether `id` is attached to `session` (senpi `attachmentOf`).
+    pub fn attached_to(&self, id: &str, session: &str) -> bool {
+        self.connections
+            .iter()
+            .find(|connection| connection.id == id)
+            .is_some_and(|connection| connection.sessions.contains(session))
     }
     pub fn detach(&mut self, id: &str, session: &str) {
         if let Some(connection) = self

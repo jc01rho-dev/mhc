@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const EXTENSION_RPC_EVENT_CHANNEL: &str = "senpi:extension-rpc-event";
+/// Emitted on subscription with a reply function for sending state to just the new listener (senpi#7212).
+pub const EXTENSION_RPC_SUBSCRIBED_CHANNEL: &str = "senpi:extension-rpc-subscribed";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionRpcEvent {

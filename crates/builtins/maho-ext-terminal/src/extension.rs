@@ -780,6 +780,46 @@ impl Extension for TerminalExtension {
         // Upstream `state.ctx`, read by the monitor-ended sink at call time.
         let session_ctx: Arc<Mutex<Option<maho_ext_api::types::ExtensionContext>>> = Arc::default();
         let start_ctx = session_ctx.clone();
+        // senpi#7212: a subscriber that arrived after startup (a second client attachment) is replayed the current
+        // terminal monitor and wake-source snapshot, and only it; a bundle not yet bound sends nothing.
+        let replay_monitor_registry: Arc<
+            Mutex<Option<Arc<Mutex<crate::monitor_registry::MonitorRegistry>>>>,
+        > = Arc::new(Mutex::new(None));
+        let replay_backgrounds = backgrounds.clone();
+        api.events.on_native::<std::sync::Arc<
+            std::sync::Mutex<
+                Option<std::sync::Arc<dyn Fn(&str, &maho_ext_api::JsonValue) + Send + Sync>>,
+            >,
+        >>(
+            maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL,
+            Arc::new(move |reply| {
+                let Some(send) = reply
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                else {
+                    return;
+                };
+                let monitors = replay_monitor_registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|registry| {
+                        registry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .snapshot()
+                    })
+                    .unwrap_or_default();
+                let backgrounds =
+                    crate::extension_state::background_snapshot_values(&replay_backgrounds);
+                for (name, data) in
+                    crate::extension_state::replay_terminal_state(&monitors, &backgrounds)
+                {
+                    send(&name, &data);
+                }
+            }),
+        );
         api.on(
             EventKind::SessionStart,
             Arc::new(move |_, ctx| {
@@ -848,6 +888,9 @@ impl Extension for TerminalExtension {
                 move |event| on_monitor_ended(event),
             ),
         ));
+        *replay_monitor_registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(monitors.clone());
         *terminal_state
             .monitors
             .lock()

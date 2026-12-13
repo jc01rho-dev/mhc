@@ -5098,6 +5098,30 @@ impl HostCore {
                 .attach(connection, session_id);
             self.presenters.attach(connection, session_id);
         }
+        // senpi#7212 `attachWithState`: an attach joins a session whose extension-event subscription already
+        // exists, so the attaching connection, when it takes extension events, gets that state for itself.
+        if let Some(connection) = connection
+            && capabilities.iter().any(|capability| {
+                capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY
+            })
+            && let Some(runtime) = runtime.as_ref()
+        {
+            let fanout = std::sync::Arc::clone(&self.fanout);
+            let replay_session_id = session_id.to_owned();
+            let replay_connection = connection.to_owned();
+            runtime
+                .session()
+                .replay_extension_events(std::sync::Arc::new(move |name, data| {
+                    let record = serde_json::json!({
+                        "type":"extension_event","name":name,"data":data, "sessionId":replay_session_id
+                    });
+                    let enqueued = fanout
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .enqueue_for_attachment(&replay_session_id, &replay_connection, &record);
+                    let _enqueued = enqueued;
+                }));
+        }
         let Some(runtime) = runtime else {
             return Ok(());
         };
