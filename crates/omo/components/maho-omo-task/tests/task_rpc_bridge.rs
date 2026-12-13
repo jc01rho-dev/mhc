@@ -219,6 +219,19 @@ fn own_task_controls_are_not_filtered_as_missing() {
         .request("omo.task.send", &json!({"to": task_id, "message": "work"}))
         .expect("send");
     assert_ne!(sent, json!({"kind":"not_found","reason":"Task not found."}));
+    // The own-session cancel path reaches the task too: it is cancelled instead of the generic
+    // missing-task response.
+    let cancelled = f
+        .bridge
+        .request("omo.task.cancel", &json!({"task_id": task_id}))
+        .expect("cancel");
+    assert_ne!(
+        cancelled,
+        json!({"kind":"not_found","reason":"Task not found."})
+    );
+    assert_eq!(cancelled["kind"], "cancelled");
+    let saved = f.store.load(&task_id).expect("load").expect("record");
+    assert_eq!(saved.status, senpi_task::state::TaskStatus::Cancelled);
 }
 #[test]
 fn all_controls_fail_closed_when_detached() {

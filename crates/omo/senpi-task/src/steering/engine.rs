@@ -400,8 +400,17 @@ impl SteeringEngine {
         {
             return Ok(stale_send(&acknowledged));
         }
-        // The prompt was acknowledged: resolve any uncertainty marker this run wrote.
-        self.clear_uncertainty_after_ack(&record.task_id, run_epoch, &input.message)?;
+        // The prompt was acknowledged: resolve any uncertainty marker this run wrote. Delivery already
+        // succeeded, so this cleanup is best-effort: a failed clear must not turn the delivered prompt
+        // into an error the caller would retry (a duplicate execution).
+        if let Err(error) =
+            self.clear_uncertainty_after_ack(&record.task_id, run_epoch, &input.message)
+        {
+            utils::logger::log(
+                "senpi-task uncertainty marker clear after ack failed",
+                Some(&json!({ "taskId": record.task_id, "error": error.to_string() })),
+            );
+        }
         (self.port.reacquire_for_revive)(&record.task_id);
         Ok(SendOutcome::Revived {
             task_id: record.task_id,
@@ -564,21 +573,20 @@ impl SteeringEngine {
             ids.insert(entry.id.clone());
         }
         self.clear_persisted_queue(task_id, Some(&ids))?;
-        // A drained batch acknowledges its entries; resolve the uncertainty marker only when the
-        // drained payload is the one it fences (same epoch, same sha256).
+        // A drained batch acknowledges only the entries it actually delivered and removed; resolve
+        // the uncertainty marker only when the fenced payload is among them (same epoch, same
+        // sha256). Entries the child refused stay queued and keep fencing their resend.
         if let Some(marker) = fresh.revive_delivery_uncertain.clone() {
             let run_epoch = marker.run_epoch as i64;
-            let acked = queue.iter().any(|entry| {
-                marker.message_sha256 == message_sha256(&entry.message)
-                    && run_epoch == fresh.notification.run_epoch
-            });
-            if acked {
-                for entry in &queue {
-                    if marker.message_sha256 == message_sha256(&entry.message) {
-                        self.clear_uncertainty_after_ack(task_id, run_epoch, &entry.message)?;
-                        break;
-                    }
-                }
+            let acked_entry = queue
+                .iter()
+                .find(|entry| ids.contains(&entry.id))
+                .filter(|entry| {
+                    marker.message_sha256 == message_sha256(&entry.message)
+                        && run_epoch == fresh.notification.run_epoch
+                });
+            if let Some(entry) = acked_entry {
+                self.clear_uncertainty_after_ack(task_id, run_epoch, &entry.message)?;
             }
         }
         Ok(())
@@ -979,11 +987,8 @@ impl SteeringEngine {
         // fence: the prompt may still have reached the child, so the delivery stays uncertain and
         // is reported as such, only without a marker.
         if run_moved_on {
-            return self.event(
-                task_id,
-                "revive_delivery_uncertain",
-                json!({ "run_epoch": run_epoch, "message_sha256": sha, "marker": false }),
-            );
+            self.log_uncertain_event(task_id, run_epoch, &sha, false);
+            return Ok(());
         }
         let durable = self
             .try_load(task_id)
@@ -998,11 +1003,23 @@ impl SteeringEngine {
                 )),
             ));
         }
-        self.event(
-            task_id,
-            "revive_delivery_uncertain",
-            json!({ "run_epoch": run_epoch, "message_sha256": sha }),
-        )
+        self.log_uncertain_event(task_id, run_epoch, &sha, true);
+        Ok(())
+    }
+
+    /// The marker is already durable when this runs, so a failed event write is logged, never
+    /// promoted into an error that would mask the typed Uncertain outcome.
+    fn log_uncertain_event(&self, task_id: &str, run_epoch: i64, sha: &str, marker: bool) {
+        let mut payload = json!({ "run_epoch": run_epoch, "message_sha256": sha });
+        if !marker {
+            payload["marker"] = json!(false);
+        }
+        if let Err(error) = self.event(task_id, "revive_delivery_uncertain", payload) {
+            utils::logger::log(
+                "senpi-task revive_delivery_uncertain event failed",
+                Some(&json!({ "taskId": task_id, "error": error.to_string() })),
+            );
+        }
     }
 
     /// Resolves the marker only when the acknowledged payload is the one it fences: same epoch and

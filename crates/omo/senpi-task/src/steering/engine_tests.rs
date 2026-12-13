@@ -58,6 +58,8 @@ struct FakeHandle {
     unresponsive: Shared<bool>,
     /// Refuse a follow-up with a plain host error: the child answered, and said no.
     refuse_follow_up: Shared<bool>,
+    /// Mid-drain the child stops answering: entries after the first successful delivery fail.
+    stop_after_first_send: Shared<bool>,
     /// Runs inside `follow_up`, before the refusal: a step that lands while the prompt is in flight.
     on_follow_up: Shared<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -175,7 +177,11 @@ impl ManagedChildHandle for FakeHandle {
             return Err(crate::runners::rpc_host::session_wire::host_session_unresponsive_error());
         }
         lock(&self.identities).push(identity.client_message_id.clone());
-        self.follow_up(text)
+        let delivered = self.follow_up(text);
+        if delivered.is_ok() && *lock(&self.stop_after_first_send) {
+            *lock(&self.unresponsive) = true;
+        }
+        delivered
     }
     fn liveness(&self) -> Option<crate::state::host_liveness::HostLivenessStatus> {
         *lock(&self.liveness)
@@ -697,6 +703,57 @@ fn an_unconfirmed_revival_prompt_on_a_run_that_just_ended_still_answers_uncertai
     assert_eq!(ended.revive_delivery_uncertain, None);
 }
 
+/// A queued batch that drains only its first entries (the session stops answering mid-drain)
+/// must not clear the marker of an owed entry that never reached the child: it stays queued
+/// and keeps fencing its resend.
+#[test]
+fn a_mid_drain_outage_keeps_the_marker_of_the_undrained_owed_entry() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_running(&record);
+    let mut running = h.load(&record.task_id);
+    running.pending_steering = Some(vec![
+        PendingSteeringEntry {
+            id: "ps-1".into(),
+            message: "a different note".into(),
+            deliver_as: DeliverAs::FollowUp,
+            workpool: None,
+        },
+        PendingSteeringEntry {
+            id: "ps-2".into(),
+            message: "second pass".into(),
+            deliver_as: DeliverAs::FollowUp,
+            workpool: None,
+        },
+    ]);
+    running.revive_delivery_uncertain = Some(crate::state::ReviveDeliveryUncertainty {
+        run_epoch: running.notification.run_epoch as f64,
+        message_sha256: message_sha256("second pass"),
+    });
+    h.store.replace(&running).expect("seeded queue");
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.stop_after_first_send) = true;
+    h.set_live(&record.task_id, fake.clone());
+
+    h.engine.notify_started(&record.task_id).expect("drain");
+
+    assert_eq!(fake.follow_ups(), vec!["a different note".to_string()]);
+    let after = h.load(&record.task_id);
+    let remaining = after.pending_steering.expect("owed entry stays queued");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "ps-2");
+    assert_eq!(
+        after
+            .revive_delivery_uncertain
+            .as_ref()
+            .map(|m| m.message_sha256.as_str()),
+        Some(message_sha256("second pass").as_str())
+    );
+    // The owed message is still fenced: resending it answers Uncertain, never a replay.
+    let owed = send(&h, SendInput::new(&record.task_id, "second pass"));
+    assert!(matches!(owed, SendOutcome::Uncertain { .. }), "{owed:?}");
+}
+
 /// #12077: a stale marker from an ended epoch never blocks a fresh revival: completing the run
 /// and reviving with a new message replaces the marker instead of replaying the owed prompt.
 #[test]
@@ -840,6 +897,34 @@ fn a_marker_on_a_paused_record_fences_only_the_owed_message() {
     h.store.replace(&paused).expect("replace");
     let owed = send(&h, SendInput::new(&record.task_id, "second pass"));
     assert!(matches!(owed, SendOutcome::Uncertain { .. }), "{owed:?}");
+    // A distinct message is not fenced: with a held-send port it reaches the paused hold, and the
+    // marker (which fences only the owed payload) survives the held delivery.
+    let held_port = {
+        let mut port = port_for(
+            &h.store,
+            &h.live,
+            Arc::clone(&h.destruction),
+            &h.revive_calls,
+            &h.dequeue_calls,
+            false,
+        );
+        port.send_while_run_held = Some(Arc::new(|record, message| {
+            Some(Ok(SendOutcome::Held {
+                task_id: record.task_id.clone(),
+                pause_seq: 1,
+                entry_id: format!("held:{message}"),
+            }))
+        }));
+        port
+    };
+    let held_engine = SteeringEngine::new(held_port);
+    let distinct = held_engine
+        .send_to_task(&SendInput::new(&record.task_id, "a different note"))
+        .expect("held send");
+    assert!(
+        matches!(distinct, SendOutcome::Held { pause_seq: 1, .. }),
+        "{distinct:?}"
+    );
     let loaded = h.load(&record.task_id);
     assert_eq!(loaded.status, TaskStatus::Paused);
     assert!(loaded.revive_delivery_uncertain.is_some());
