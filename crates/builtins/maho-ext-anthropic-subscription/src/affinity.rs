@@ -285,7 +285,8 @@ pub fn select_account_in(
         candidates = &single;
     }
     // A stale persisted rate-limit entry must not dead-end the pool: retry once against the cleared view. The
-    // selected account is held on the round-robin turn.
+    // selected account is held on the round-robin turn; a peeked turn is a copy, so a pinned pick never replaces
+    // the account the session's next turn starts on.
     select_unblocked(state, candidates, options, now, offset)
         .or_else(|| {
             let cleared = clear_expired_blocks(candidates, now);
@@ -936,6 +937,19 @@ mod tests {
         };
         let turns: Vec<String> = (0..3).map(|_| lane.choose(&pool, &keyless)).collect();
         assert_eq!(turns, ["gamma", "alpha", "beta"]);
+    }
+    #[test]
+    fn a_pinned_request_on_a_held_session_leaves_the_session_on_its_own_account() {
+        let pool = slots(&["alpha", "beta", "gamma"]);
+        let lane = Lane::default();
+        let session = strategy(AccountStrategy::RoundRobin, "rr-held");
+        assert_eq!(lane.choose(&pool, &session), "alpha");
+        let pinned = AffinityOptions {
+            pinned_account: Some("gamma"),
+            ..strategy(AccountStrategy::RoundRobin, "rr-held")
+        };
+        assert_eq!(lane.choose(&pool, &pinned), "gamma");
+        assert_eq!(lane.choose(&pool, &session), "alpha");
     }
     #[test]
     fn a_resident_account_with_fallback_off_serves_or_refuses_under_every_strategy() {

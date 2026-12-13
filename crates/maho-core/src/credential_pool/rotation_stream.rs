@@ -537,7 +537,8 @@ fn with_pool_retry_at_event(
 }
 
 /// The round-robin turn this request starts from, taken before the pick: a pinned pool peeks and never takes a
-/// turn (senpi#5100); a pool with no pin takes one. No turn outside round-robin.
+/// turn (senpi#5100); a pool with no pin takes one. No turn outside round-robin. A request without a session takes
+/// a fresh turn every time, so its generated key is never kept and never pushes a session's turn out.
 impl RotationHost {
     fn rotation_turn(
         &self,
@@ -546,7 +547,7 @@ impl RotationHost {
         if self.sources.policy.account_strategy != Some(AccountStrategy::RoundRobin) {
             return None;
         }
-        let key = Some(self.affinity_key.as_str());
+        let key = self.has_session.then_some(self.affinity_key.as_str());
         match &self.sources.credential {
             Some(credential) if credential.pinned.is_some() => {
                 Some(turns.peek(&self.sources.provider_id, key))
@@ -1108,6 +1109,48 @@ mod tests {
                 .is_err()
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_keyless_stream_takes_a_fresh_round_robin_turn_that_no_key_keeps() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run: RunRotationAttempt =
+            std::sync::Arc::new(move |_| Box::pin(async move { std::future::pending().await }));
+        let host = |has_session: bool| RotationHost {
+            sources: OwnedRotationSources {
+                provider_id: "p".into(),
+                credential: Some(credential(&[("a", "first"), ("b", "second")], None)),
+                env: std::sync::Arc::new(|_| None),
+                repository: std::sync::Arc::new(repository(&tmp)),
+                policy: RotationPolicy {
+                    account_strategy: Some(AccountStrategy::RoundRobin),
+                    ..RotationPolicy::default()
+                },
+            },
+            affinity_key: "generated".into(),
+            has_session,
+            run_attempt: run.clone(),
+            slots: Vec::new(),
+            target: maho_ai::types::AssistantMessageEventStream::assistant(),
+            signal: maho_ai::utils::abort::AbortController::new().signal(),
+            pool_limited_until: None,
+        };
+        let turns = crate::credential_pool::round_robin_state::RoundRobinState::default();
+        let keyless = host(false);
+        let first = keyless.rotation_turn(&turns).expect("round-robin turn");
+        first.hold("a");
+        let second = keyless.rotation_turn(&turns).expect("round-robin turn");
+        assert_eq!((first.offset, second.offset), (0, 1));
+        assert_eq!(turns.peek("p", Some("generated")).account(), None);
+        let session = host(true);
+        session
+            .rotation_turn(&turns)
+            .expect("round-robin turn")
+            .hold("b");
+        assert_eq!(
+            turns.peek("p", Some("generated")).account().as_deref(),
+            Some("b")
+        );
     }
 
     fn repository(tmp: &tempfile::TempDir) -> CredentialSlotRepository {

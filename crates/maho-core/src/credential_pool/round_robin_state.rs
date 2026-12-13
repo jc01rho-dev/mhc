@@ -28,8 +28,8 @@ impl RoundRobinSession {
             .clone()
     }
 
-    /// Holds `name` as this turn's account. A turn no affinity key keeps (a keyless request, or a peek past the
-    /// cursor) forgets it with the request.
+    /// Holds `name` as this turn's account. A turn no affinity key keeps (a keyless request, or any peek) forgets it
+    /// with the request.
     pub fn hold(&self, name: &str) {
         *self.account.lock().unwrap_or_else(PoisonError::into_inner) = Some(name.to_owned());
     }
@@ -78,7 +78,8 @@ impl RoundRobinState {
     }
 
     /// The turn a request would start from without taking one: a pinned request or one with account fallback off
-    /// never advances the cursor (senpi#5100), so it reads the held turn or the next one.
+    /// never advances the cursor (senpi#5100), so it reads the held turn or the next one. The turn is a copy: what
+    /// such a request picks never replaces the account the key's own next turn starts on.
     pub fn peek(&self, provider: &str, affinity_key: Option<&str>) -> RoundRobinSession {
         let providers = self
             .providers
@@ -87,7 +88,10 @@ impl RoundRobinState {
         let turns = providers.get(provider);
         let held = affinity_key.and_then(|key| turns.and_then(|turns| turns.sessions.get(key)));
         match held {
-            Some(session) => session.clone(),
+            Some(session) => RoundRobinSession {
+                offset: session.offset,
+                account: Arc::new(Mutex::new(session.account())),
+            },
             None => RoundRobinSession::starting_at(turns.map_or(0, |turns| turns.next)),
         }
     }
@@ -135,6 +139,11 @@ mod tests {
         assert_eq!(
             (peeked.offset, peeked.account().as_deref()),
             (0, Some("beta"))
+        );
+        peeked.hold("gamma");
+        assert_eq!(
+            state.peek("p", Some("a")).account().as_deref(),
+            Some("beta")
         );
         assert_eq!(state.peek("p", Some("unseen")).offset, 1);
         assert_eq!(state.peek("p", None).offset, 1);

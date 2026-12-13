@@ -147,26 +147,25 @@ pub fn pick_rotation_slot(
     prefer_headroom(&ordered, &preference).into_iter().next()
 }
 
-/// The account a session's next streamed request starts on, for callers that send a resolved key outside the rotation
-/// stream (compaction, /btw, look-at, cache keepalive). It is the stream's own first pick: the same candidates
-/// (unblocked accounts, else the rate-limited one due back first within the probe horizon) and the same order. When
-/// the stream would refuse, this returns the stream's refusal, so an auxiliary request never authenticates as an
-/// account the stream would not use.
-pub fn select_session_slot(
+/// The candidates a session's next streamed request picks from, for callers that send a resolved key outside the
+/// rotation stream (compaction, /btw, look-at, cache keepalive): the stream's own pool (unblocked accounts, else the
+/// rate-limited one due back first within the probe horizon), so [`pick_rotation_slot`] over it is the stream's first
+/// pick. When the stream would refuse, this returns the stream's refusal, so an auxiliary request never authenticates
+/// as an account the stream would not use.
+pub fn session_slot_candidates(
     slots: &[RotationSlot],
-    policy: &SlotPickPolicy,
     now: u64,
     provider_id: Option<&str>,
-) -> Result<Option<RotationSlot>, CredentialFailoverError> {
+) -> Result<Vec<RotationSlot>, CredentialFailoverError> {
     if slots.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let run_slots: Vec<RunSlot> = slots.iter().map(|slot| slot.slot.clone()).collect();
     let candidates = attempt_candidates(&run_slots, &[], now);
     if candidates.is_empty() {
         return Err(no_slots_error(&run_slots, now, provider_id));
     }
-    let pool: Vec<RotationSlot> = candidates
+    Ok(candidates
         .iter()
         .filter_map(|candidate| {
             slots
@@ -174,8 +173,7 @@ pub fn select_session_slot(
                 .find(|slot| slot.slot.name == candidate.name)
                 .cloned()
         })
-        .collect();
-    Ok(pick_rotation_slot(&pool, policy))
+        .collect())
 }
 
 #[cfg(test)]
@@ -259,19 +257,14 @@ mod tests {
             strategy: Some(AccountStrategy::FillFirst),
             ..policy()
         };
-        assert_eq!(
-            select_session_slot(&pool, &fill_first, NOW, Some("p"))
-                .expect("session slot")
-                .map(|slot| slot.slot.name)
-                .as_deref(),
-            Some("alpha")
-        );
+        let candidates = session_slot_candidates(&pool, NOW, Some("p")).expect("session slot");
+        assert_eq!(picked(&candidates, &fill_first).as_deref(), Some("alpha"));
         let all_blocked = vec![
             blocked("alpha", NOW + 7_200_000),
             blocked("beta", NOW + 14_400_000),
         ];
-        let refused = select_session_slot(&all_blocked, &fill_first, NOW, Some("p"))
-            .expect_err("no slot can serve");
+        let refused =
+            session_slot_candidates(&all_blocked, NOW, Some("p")).expect_err("no slot can serve");
         assert!(
             refused.detail.contains("No credential slots available"),
             "{}",
@@ -279,9 +272,9 @@ mod tests {
         );
         assert_eq!(refused.retry_at, Some(NOW + 7_200_000));
         assert!(
-            select_session_slot(&[], &fill_first, NOW, Some("p"))
+            session_slot_candidates(&[], NOW, Some("p"))
                 .expect("empty pool")
-                .is_none()
+                .is_empty()
         );
     }
 
@@ -295,13 +288,8 @@ mod tests {
             strategy: Some(AccountStrategy::FillFirst),
             ..policy()
         };
-        assert_eq!(
-            select_session_slot(&pool, &fill_first, NOW, Some("p"))
-                .expect("cooling probe")
-                .map(|slot| slot.slot.name)
-                .as_deref(),
-            Some("alpha")
-        );
+        let candidates = session_slot_candidates(&pool, NOW, Some("p")).expect("cooling probe");
+        assert_eq!(picked(&candidates, &fill_first).as_deref(), Some("alpha"));
     }
 
     #[test]
