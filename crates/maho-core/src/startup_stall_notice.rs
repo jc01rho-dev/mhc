@@ -223,7 +223,7 @@ pub fn arm_process_notice() -> StartupStallNotice {
         deadline: RPC_STARTUP_STALL_DEADLINE,
         label: format!("{} rpc", crate::config::app_name()),
         last_phase: Arc::new(last_timed_phase),
-        write: Arc::new(|line| write_stderr_best_effort(line)),
+        write: Arc::new(write_stderr_best_effort),
         clock: Arc::new(ProcessClock),
     })
 }
