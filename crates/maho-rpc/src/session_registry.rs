@@ -165,7 +165,8 @@ pub(crate) fn when_unlocked(
     }
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move {
-            step(&mut registry.lock().await);
+            let mut locked = registry.lock().await;
+            step(&mut locked);
         });
     }
 }
