@@ -6136,7 +6136,12 @@ mod usage_limit_refusal_tests {
     use super::*;
 
     fn command(kind: &str) -> RpcCommand {
-        serde_json::from_value(serde_json::json!({"id":"ul","type":kind})).expect("command decodes")
+        // `prompt` requires a message; `compact`'s only field is optional.
+        let body = match kind {
+            "prompt" => serde_json::json!({"id":"ul","type":kind,"message":"hi"}),
+            _ => serde_json::json!({"id":"ul","type":kind}),
+        };
+        serde_json::from_value(body).expect("command decodes")
     }
 
     /// senpi#7843 (row 128) and senpi#7870 (row 22): a refusal no account can serve answers
