@@ -79,6 +79,8 @@ pub struct EvalKernelRunInput {
     pub bridge_cell_token: Option<String>,
     pub host_executor: Option<HostCellExecutor>,
     pub package_root: Option<PackageRootResolver>,
+    /// senpi#8167: user-facing `%load` path remembered for loss notices when the cell succeeds.
+    pub loaded_path: Option<String>,
 }
 pub struct KernelInterruptHandle {
     pub state_retained: EvalKernelFuture<'static, bool>,

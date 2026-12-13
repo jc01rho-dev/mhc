@@ -6532,6 +6532,7 @@ impl AgentSession {
         human.extend(ledger.attention.reconcile(&synthetic));
         waits["human"] = json!(human);
         waits["background"] = json!(background);
+        crate::lifecycle_children::cap_background_waits(&mut waits);
         ledger.current["waitingOn"] = waits;
         ledger.current["persisted"] = json!(false);
         drop(ledger);
@@ -6698,6 +6699,7 @@ impl AgentSession {
                 || activity.has_session_work,
         );
         waits["background"] = json!(facts.background);
+        crate::lifecycle_children::cap_background_waits(&mut waits);
         let previous_synthetic = ledger.attention.synthetic();
         let mut human = waits["human"].as_array().cloned().unwrap_or_default();
         human.retain(|h| {
@@ -14060,8 +14062,8 @@ impl AgentSession {
     /// as `(trusted, trust_from_full_access)`. Same order as `AgentSessionRuntime::replacement_project_trust`
     /// (senpi `createServices`): the same project keeps the live trust (a Full-access-only trust yields to a
     /// saved decision); another project takes the host cache, then `--approve` / `--no-approve`, then Full
-    /// access unless saved "do not trust", then no trust-requiring resources or a saved decision, then the
-    /// host resolver; still undecided with a UI, it asks with the launch prompt's choices (senpi
+    /// access unless saved "do not trust", then for a folder with nothing gated only a saved "yes" (senpi
+    /// 243828491f), then the host resolver; still undecided with a UI, it asks with the launch prompt's choices (senpi
     /// `resolveProjectTrusted` `selectProjectTrustOption`). A trust store that cannot be read fails closed.
     async fn switch_project_trusted(
         &self,
@@ -14127,18 +14129,20 @@ impl AgentSession {
             global_preset.as_ref(),
         );
         let has_resources = crate::trust_manager::has_trust_requiring_project_resources(&cwd, None);
-        if !has_resources && !full_access {
-            return (true, false);
-        }
         let Some(saved) = read_saved() else {
             return (false, false);
         };
         let full_access_trust = full_access && saved != Some(false);
-        if full_access_trust || !has_resources {
-            return (
-                true,
-                full_access_trust && has_resources && saved != Some(true),
-            );
+        if full_access_trust {
+            // senpi 243828491f drops the gated-content conjunct: leaving Full access withdraws the trust unless a
+            // saved "yes" now owns it.
+            return (true, saved != Some(true));
+        }
+        if !has_resources {
+            // senpi 243828491f (`fullAccessTrust || savedProjectTrust === true`): a folder with nothing gated trusts
+            // only on a saved "yes"; content that appears later asks for a decision at the next launch (the dynamic
+            // probe is out of scope here).
+            return (saved == Some(true), false);
         }
         // senpi `shouldResolveProjectTrust` does not look at the saved decision: the resolution runs the extension
         // `project_trust` event first, then reads the saved decision, then `defaultProjectTrust`.
@@ -15851,6 +15855,10 @@ impl AgentSession {
 
     pub async fn reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
         let _reload = self.reload_admission.lock().await;
+        // A reload that waited for the admission on a session disposed meanwhile has nothing left to veto or rebuild.
+        if self.state().disposed {
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
+        }
         let veto = self.check_reload_veto().await?;
         if veto.cancelled {
             return Ok(veto);
@@ -15869,6 +15877,13 @@ impl AgentSession {
     }
 
     async fn rebuild_runtime_for_reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
+        // A rebuild queued behind another must not run on a session disposed while it waited: nothing would ever
+        // retire the runner it installed (senpi#2852 review). `dispose` can also land at any await below, so the
+        // check repeats after the shutdown event and before the new runner and its control endpoints are installed;
+        // a skipped rebuild answers as senpi's `{ cancelled: false }`.
+        if self.state().disposed {
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
+        }
         self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous_flag_values = self
@@ -15881,6 +15896,9 @@ impl AgentSession {
         let session_flag_values = self.state().flag_values.clone();
         self.emit_session_shutdown(maho_ext_api::SessionReason::Reload)
             .await;
+        if self.state().disposed {
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
+        }
         self.invalidate_extension_runtime().await;
         let mut trust_epoch = self.with_settings_manager_mut(|manager| {
             manager.reload();
@@ -15904,6 +15922,9 @@ impl AgentSession {
         self.refresh_eval_only_tool_names();
         self.rebuild_system_prompt();
         self.publish_eval_only_tool_hints();
+        if self.state().disposed {
+            return Ok(maho_ext_api::ReloadVetoDecision::default());
+        }
         let retiring = self.install_session_control();
         let renewed = self
             .renew_extension_runtime(maho_ext_api::SessionReason::Reload)
@@ -16682,6 +16703,11 @@ impl AgentSession {
 
     pub fn cwd(&self) -> String {
         self.state().cwd.clone()
+    }
+
+    /// The trust decision as cached on the settings manager; it never reads the trust store.
+    pub fn is_project_trusted(&self) -> bool {
+        self.with_settings_manager(|settings| settings.is_project_trusted())
     }
 
     pub fn session_id(&self) -> String {

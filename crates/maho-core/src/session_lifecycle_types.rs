@@ -87,7 +87,10 @@ pub struct LifecycleWaits {
     pub child_reports: Option<Vec<ChildReportSummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_reports_omitted: Option<usize>,
+    /// The first 32 background sources; `background_omitted` counts the rest (senpi#5612).
     pub background: Vec<BackgroundWait>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_omitted: Option<usize>,
     pub human: Vec<HumanWait>,
 }
 

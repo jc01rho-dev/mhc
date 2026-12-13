@@ -31,6 +31,8 @@ pub struct SyncSession {
     pub transport: Rc<dyn Transport>,
     pub verifier: Rc<dyn Verifier>,
     pub sealer: Rc<dyn Sealer>,
+    /// The account the session is signed in to (#14481): the repository's journal is that account's.
+    pub account: Option<String>,
     /// Settles a service freeze (rotation on revoke, #12280); `None` keeps the plain stale-base retry.
     pub freeze: Option<Rc<dyn FreezeSettler>>,
 }
@@ -144,7 +146,7 @@ pub fn open_device_sync(options: OpenDeviceSyncOptions) -> EngineResult<Option<D
             sync_dir: sync_dir.clone(),
             machine_id: options.machine_id.clone(),
         });
-        Ok(SyncEngine::new(EngineDeps {
+        let engine = SyncEngine::new(EngineDeps {
             on_status_change: options.on_status_change,
             repo: Rc::new(repo),
             store: Rc::new(store),
@@ -160,7 +162,13 @@ pub fn open_device_sync(options: OpenDeviceSyncOptions) -> EngineResult<Option<D
             batch_bytes: None,
             random: None,
             freeze: options.session.freeze.clone(),
-        }))
+        });
+        // The journal belongs to the account it synced: a switch parks the previous account's
+        // pending ops (a sealed outgoing batch included) and restores this account's (#14481).
+        engine
+            .journal()
+            .claim_account(options.session.account.as_deref())?;
+        Ok(engine)
     })();
     match built {
         Ok(engine) => Ok(Some(DeviceSync {
