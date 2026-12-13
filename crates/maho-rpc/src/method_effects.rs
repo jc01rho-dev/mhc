@@ -50,7 +50,6 @@ pub const METHOD_EFFECTS: &[(&str, MethodEffect)] = &[
     ("memory_report", Read),
     ("eval_cells.list", Read),
     ("eval_cells.peek", Read),
-    ("list_background", Read),
     ("prompt", NewWork),
     ("steer", NewWork),
     ("follow_up", NewWork),
