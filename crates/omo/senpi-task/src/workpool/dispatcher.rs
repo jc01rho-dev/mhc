@@ -791,6 +791,12 @@ impl WorkpoolRequest for DispatcherRequest {
                 .as_deref()
                 .and_then(|task_id| self.admission.get(task_id))
                 .is_some_and(|task| task.status == crate::state::TaskStatus::Running);
+            // An uncertain delivery may already have landed in the child, so its worker keeps the
+            // pool slot whatever the admission record says; `observe_completion` releases it later.
+            let delivery_uncertain = event
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == WorkpoolErrorCode::DeliveryUncertain);
             let mutation =
                 self.store.mutate_result(&self.pool.pool_id, |latest| {
                     if latest.hold.is_some() || latest.generation != self.generation {
@@ -843,7 +849,9 @@ impl WorkpoolRequest for DispatcherRequest {
                         }
                     }
                     next.workers.retain(|worker| {
-                        Some(&worker.task_id) != event.task_id.as_ref() || worker_is_running
+                        Some(&worker.task_id) != event.task_id.as_ref()
+                            || worker_is_running
+                            || delivery_uncertain
                     });
                     Ok(next)
                 });

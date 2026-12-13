@@ -620,8 +620,13 @@ fn pause_then_resume_clears_the_provisional_exit_so_a_later_reconcile_does_not_l
     let registry = Arc::new(FakeRegistry::default());
     let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
     deps.signaller = Some(FakeSignaller::alive([]));
-    deps.respawn = Some(Arc::new(|_, _| {
-        panic!("a resumed run must not be respawned by reconcile")
+    // A resumed Running orphan is a legitimate reattach candidate (its transcript exists); the
+    // contract under test is that the stale exit does not settle it as lost. The reattach is
+    // made to fail retryably, which defers the run instead of losing it.
+    deps.respawn = Some(Arc::new(|_, _| crate::lifecycle::RespawnResult::Failed {
+        disposition: crate::lifecycle::port::RespawnDisposition::Retryable,
+        code: crate::lifecycle::port::RespawnFailureCode::SessionUnavailable,
+        reason: "session_unavailable".into(),
     }));
     deps.reattach = Some(Arc::new(|_, _| panic!("a resumed run must not reattach")));
     let lifecycle = create_task_lifecycle(deps);
@@ -632,13 +637,22 @@ fn pause_then_resume_clears_the_provisional_exit_so_a_later_reconcile_does_not_l
     let result = lifecycle
         .reconcile_on_session_start(Some("parent-1"))
         .expect("reconcile");
-    assert!(
-        result
-            .outcomes
-            .iter()
-            .all(|outcome| outcome.task_id != "st_0000a004"),
+    let outcome = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.task_id == "st_0000a004")
+        .expect("outcome");
+    assert_ne!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::Lost,
         "{:?}",
-        result.outcomes
+        outcome
+    );
+    assert_ne!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::LostAndTerminated,
+        "{:?}",
+        outcome
     );
     let after = temp
         .store

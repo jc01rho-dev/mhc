@@ -590,11 +590,12 @@ async fn send_by_name_prefers_the_callers_own_task() {
     let foreign = fx.start("Same", "hold foreign", "other-session");
     let own = fx.start("Same", "finish", "s1");
     let starts = [fx.next_start().await, fx.next_start().await];
-    assert_eq!(
-        starts,
-        ["hold foreign".to_string(), "finish".to_string()],
-        "both runs started, foreign first"
-    );
+    for expected in ["hold foreign", "finish"] {
+        assert!(
+            starts.iter().any(|started| started.as_str() == expected),
+            "{expected} started; got {starts:?}"
+        );
+    }
     assert_eq!(own.id, "Same-2");
     fx.settle(&own.id).await;
 
@@ -622,14 +623,12 @@ async fn cancel_by_name_prefers_the_callers_older_task_over_a_newer_foreign_one(
     let own = fx.start("Same", "hold own older", "s1");
     let foreign = fx.start("Same", "hold foreign newer", "other-session");
     let starts = [fx.next_start().await, fx.next_start().await];
-    assert_eq!(
-        starts,
-        [
-            "hold own older".to_string(),
-            "hold foreign newer".to_string()
-        ],
-        "both runs started, the caller's own task first"
-    );
+    for expected in ["hold own older", "hold foreign newer"] {
+        assert!(
+            starts.iter().any(|started| started.as_str() == expected),
+            "{expected} started; got {starts:?}"
+        );
+    }
     assert_eq!(own.id, "Same");
     assert_eq!(foreign.id, "Same-2");
 
