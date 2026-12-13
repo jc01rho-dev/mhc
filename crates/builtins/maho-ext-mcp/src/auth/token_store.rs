@@ -38,6 +38,10 @@ pub struct McpStoredAuth {
     /// The flow record written with `code_verifier` by the flow that started this sign-in (senpi#7859).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub authorization_flow: Option<McpAuthorizationFlow>,
+    /// A registration a flow staged for its own redirect URI (senpi#6339): the signed-in client and its grant keep
+    /// refreshing until that flow's code exchange succeeds, so an abandoned sign-in costs nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_client_info: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
