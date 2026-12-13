@@ -12,6 +12,7 @@ pub mod protocol_client;
 pub mod spawn;
 pub mod start_cleanup;
 pub mod terminate;
+pub mod turn_async_work;
 pub mod turn_claim;
 pub mod turn_outcome;
 pub mod ui_auto_answer;
