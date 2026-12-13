@@ -1605,18 +1605,14 @@ pub struct LoadedHookSources {
     pub pre_session_hook_source_paths: Vec<PathBuf>,
     pub runtime_hook_source_paths: Vec<PathBuf>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FallbackRevertPolicy {
+    #[default]
     Turn,
     CooldownExpiry,
     Never,
 }
 
-impl Default for FallbackRevertPolicy {
-    fn default() -> Self {
-        Self::Turn
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryFallbackSettings {
     pub model_fallback: bool,
