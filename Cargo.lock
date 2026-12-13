@@ -6339,7 +6339,6 @@ dependencies = [
  "maho-core",
  "maho-ext-api",
  "maho-ext-host",
- "maho-machine-ops",
  "maho-socket-secret",
  "maho-test-support",
  "maho-tool-child",

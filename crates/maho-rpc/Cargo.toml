@@ -12,7 +12,6 @@ anyhow = "=1.0.104"
 maho-core = { path = "../maho-core" }
 maho-agent = { path = "../maho-agent" }
 maho-tools = { path = "../maho-tools" }
-maho-machine-ops = { path = "../maho-machine-ops" }
 maho-ai = { path = "../maho-ai" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-tool-child = { path = "../maho-tool-child" }

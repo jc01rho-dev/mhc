@@ -148,62 +148,20 @@ where
     }
 }
 
-/// The macOS automounter's default map (`/etc/auto_master`: `/home` through its root alias, `/net`,
-/// `/Network/Servers`), answered by [`automount_trigger_path_sync`] until the first mount-table read of the process
-/// lands (senpi#7557).
-pub fn darwin_default_mount_view() -> MountView {
-    let mounts = [
-        ("/", "apfs"),
-        ("/System/Volumes/Data/home", "autofs"),
-        ("/net", "autofs"),
-        ("/System/Volumes/Data/net", "autofs"),
-        ("/Network/Servers", "autofs"),
-        ("/System/Volumes/Data/Network/Servers", "autofs"),
-    ]
-    .into_iter()
-    .map(|(mount_point, fs_type)| crate::files::mount_table::MountEntry::new(mount_point, fs_type))
-    .collect::<Vec<_>>();
-    let mut view = MountView::new(mounts, true);
-    view.aliases
-        .insert("/home".into(), "/System/Volumes/Data/home".into());
-    view
-}
-
-/// The view [`automount_trigger_path_sync`] answers from before the first read: the automounter's default map on
-/// macOS, nothing elsewhere.
-pub fn default_trigger_view(platform: &str) -> Option<MountView> {
-    matches!(platform, "darwin" | "macos").then(darwin_default_mount_view)
-}
-
 #[derive(Clone)]
 struct ActiveAutomount {
     lookup: AutomountTriggerLookup,
     resolve: AutomountRealpathOptions,
     in_process_calls: Option<Arc<StdMutex<Vec<PathBuf>>>>,
-    /// The view the latest finished read returned: what the synchronous check answers from.
-    settled: Arc<StdMutex<Option<MountView>>>,
-    /// The view answered before the first read lands.
-    fallback: Option<MountView>,
 }
 
 fn active_slot() -> &'static StdMutex<ActiveAutomount> {
     static ACTIVE: OnceLock<StdMutex<ActiveAutomount>> = OnceLock::new();
     ACTIVE.get_or_init(|| {
-        let settled: Arc<StdMutex<Option<MountView>>> = Arc::default();
-        let recorded = Arc::clone(&settled);
         StdMutex::new(ActiveAutomount {
-            lookup: create_automount_trigger_lookup(move || {
-                let recorded = Arc::clone(&recorded);
-                async move {
-                    let view = read_mount_view().await;
-                    *recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(view.clone());
-                    view
-                }
-            }),
+            lookup: create_automount_trigger_lookup(read_mount_view),
             resolve: AutomountRealpathOptions::default(),
             in_process_calls: None,
-            settled,
-            fallback: default_trigger_view(std::env::consts::OS),
         })
     })
 }
@@ -267,25 +225,10 @@ where
     Fut: Future<Output = MountView> + Send + 'static,
 {
     let calls = Arc::new(StdMutex::new(Vec::new()));
-    let settled: Arc<StdMutex<Option<MountView>>> = Arc::default();
-    let recorded = Arc::clone(&settled);
-    // The recorded view is what `automount_trigger_path_sync` answers from, so the read itself is shared: the lookup
-    // may call it more than once, and a caller that cannot move out of this `Fn` closure must not lose the reader.
-    let read_view = Arc::new(read_view);
     let next = ActiveAutomount {
-        lookup: create_automount_trigger_lookup(move || {
-            let recorded = Arc::clone(&recorded);
-            let read_view = Arc::clone(&read_view);
-            async move {
-                let view = read_view().await;
-                *recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(view.clone());
-                view
-            }
-        }),
+        lookup: create_automount_trigger_lookup(read_view),
         resolve,
         in_process_calls: Some(Arc::clone(&calls)),
-        settled,
-        fallback: default_trigger_view(std::env::consts::OS),
     };
     let mut guard = active_slot().lock().unwrap_or_else(PoisonError::into_inner);
     let previous = std::mem::replace(&mut *guard, next);
@@ -304,18 +247,4 @@ pub async fn realpath_under_automount(path: impl AsRef<Path>) -> AutomountRealpa
 pub async fn automount_trigger_path(path: impl AsRef<Path>) -> Option<String> {
     let lookup = current_active().lookup;
     lookup.lookup(path.as_ref()).await
-}
-
-/// [`automount_trigger_path`] without awaiting, for a caller that must not block the host thread (senpi#7557): the
-/// answer comes from the last settled mount view, or the automounter's default map until the first read lands.
-/// Nothing is answered before a read off macOS, where no automount is assumed.
-pub fn automount_trigger_path_sync(path: impl AsRef<Path>) -> Option<String> {
-    let active = current_active();
-    let view = active
-        .settled
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-        .or_else(|| active.fallback.clone())?;
-    unmounted_automount_path(path.as_ref(), &view)
 }
