@@ -173,7 +173,7 @@ pub async fn on_select(
             ExtensionUiDialogOptions {
                 signal: Some(dialog.signal.clone()),
                 timeout_ms: None,
-                option_ids: (!option_ids.is_empty()).then(|| Box::new(option_ids)),
+                option_ids: (!option_ids.is_empty()).then(|| option_ids.into_boxed_slice()),
                 ..Default::default()
             },
         )
@@ -297,7 +297,7 @@ mod tests {
             let seen = ui.seen.lock().expect("seen");
             assert_eq!(
                 seen.first()
-                    .and_then(|opts| opts.option_ids.as_deref().cloned()),
+                    .and_then(|opts| opts.option_ids.as_deref().map(<[String]>::to_vec)),
                 Some(vec!["a".to_owned(), "b".to_owned()])
             );
         }

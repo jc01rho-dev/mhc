@@ -38,6 +38,7 @@ struct Collector<'a> {
     matching: u32,
     budget: u32,
     overflow: bool,
+    binary: bool,
 }
 
 impl Collector<'_> {
@@ -121,6 +122,13 @@ impl Sink for Collector<'_> {
         Ok(true)
     }
 
+    fn binary_data(&mut self, _: &Searcher, _: u64) -> io::Result<bool> {
+        // grep-searcher reports this once, when the NUL byte quits the search. A NUL anywhere makes the file
+        // binary, so matches collected before it are discarded by the caller.
+        self.binary = true;
+        Ok(false)
+    }
+
     fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> io::Result<bool> {
         self.matcher.cancel.check(Checkpoint::Sink)?;
         let line = context.line_number().unwrap() as u32;
@@ -166,6 +174,7 @@ pub(super) fn search_reader(
         matching: 0,
         budget,
         overflow: false,
+        binary: false,
     };
     let content = options.mode() == GrepMode::Content;
     SearcherBuilder::new()
@@ -181,7 +190,8 @@ pub(super) fn search_reader(
             0
         })
         .multi_line(options.multiline.unwrap_or(false))
-        .binary_detection(BinaryDetection::none())
+        .binary_detection(BinaryDetection::quit(0))
+        .heap_limit(Some(super::read::SEARCH_HEAP_LIMIT))
         .memory_map(MmapChoice::never())
         .bom_sniffing(false)
         .build()
@@ -196,6 +206,12 @@ pub(super) fn search_reader(
                 options.context_after.unwrap_or(0),
             )
     });
+    if collector.binary {
+        return Ok(FileResult {
+            binary: true,
+            ..FileResult::default()
+        });
+    }
     Ok(FileResult {
         rows: collector.rows.into_values().collect(),
         matching: collector.matching,

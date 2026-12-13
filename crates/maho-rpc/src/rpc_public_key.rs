@@ -230,21 +230,34 @@ impl Default for KeyGcProbes {
 /// senpi `ENDPOINT_ANSWER_TIMEOUT_MS`.
 const ENDPOINT_ANSWER_TIMEOUT_MS: u64 = 1_000;
 
-/// Whether something accepts a connection on `endpoint` within [`ENDPOINT_ANSWER_TIMEOUT_MS`]; nothing is sent.
-/// The connect runs on its own thread so a socket that stalls never holds the gc pass; dropping the handle detaches
-/// a probe that outlives the bound. A std `UnixStream` has no connect timeout, so a probe whose listener never
-/// accepts stays blocked until the process ends: at most one such thread per examined record, in a pass that is a
-/// short-lived `host gc` command or the host's own startup sweep (this whole module is `cfg(unix)`).
+/// Whether something accepts a connection on this endpoint within the bound; nothing is sent.
+/// The connect is non-blocking and bounded by polling for completion, so a socket whose listener never accepts
+/// cannot strand a probe thread past the bound.
 fn endpoint_answers(endpoint: &str) -> bool {
-    let endpoint = endpoint.to_owned();
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    let _probe = std::thread::spawn(move || {
-        let answered = std::os::unix::net::UnixStream::connect(&endpoint).is_ok();
-        let _ignored_closed_receiver = sender.send(answered);
-    });
-    receiver
-        .recv_timeout(std::time::Duration::from_millis(ENDPOINT_ANSWER_TIMEOUT_MS))
-        .unwrap_or(false)
+    use std::os::unix::net::UnixStream;
+    let Ok(stream) = UnixStream::connect_nonblocking(std::path::Path::new(endpoint)) else {
+        return false;
+    };
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_millis(ENDPOINT_ANSWER_TIMEOUT_MS);
+    loop {
+        match stream.take_error() {
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(Some(_)) => return false,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// senpi `gcRpcPublicKeys`: unknown process identity keeps a record; only death or observed pid reuse permits

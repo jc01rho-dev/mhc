@@ -2652,7 +2652,8 @@ impl HostCore {
                         return Ok(());
                     }
                 };
-                // One synchronous step with the loaded rows above: no await between them (senpi#7615).
+                // The dormant merge reads the parks captured above and the loaded rows just read. A park whose
+                // path a loaded row already names is skipped, so a session is never listed twice (senpi#7615).
                 let dormant = {
                     let mut registry = self.registry.lock().await;
                     let handles = &mut self
@@ -12135,6 +12136,33 @@ mod dormant_tests {
         );
         let reopened = reopening.await.expect("the restore task");
         assert!(reopened.is_ok(), "the restore open answered: {reopened:?}");
+    }
+
+    // senpi#7609: an attach naming a durable id wakes the parked session and answers with its loaded handle.
+    #[tokio::test]
+    async fn an_attach_by_durable_id_wakes_the_parked_session_under_its_listed_handle() {
+        let mut scene = scene();
+        record_park(&scene, &scene.session.clone()).await;
+        let handle = dormant_handle(&mut scene).await;
+
+        let answer = send(
+            &mut scene,
+            &serde_json::json!({"id":"a","type":"attach_session","sessionId":handle,"durableSessionId":ID}),
+        )
+        .await;
+        assert_eq!(answer["success"], true, "attach answers attached: {answer}");
+        assert_eq!(answer["data"]["attached"], true, "{answer}");
+        assert_eq!(answer["data"]["sessionId"], handle, "{answer}");
+        assert!(
+            !scene
+                .core
+                .registry
+                .lock()
+                .await
+                .list_sessions(true)
+                .is_empty(),
+            "the parked session is loaded by the attach"
+        );
     }
 
     // senpi#7609: a command naming a listed dormant handle wakes the parked session under that same handle.

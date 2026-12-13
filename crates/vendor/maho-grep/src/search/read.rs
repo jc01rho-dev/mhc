@@ -4,7 +4,7 @@ use crate::walk::Candidate;
 use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::Path;
 
 const READ_CHUNK: usize = 64 * 1024;
@@ -16,22 +16,6 @@ pub(super) struct FileResult {
     pub(super) per_file_limit: bool,
     pub(super) binary: bool,
     pub(super) warning: Option<GrepWarning>,
-}
-
-/// Reads the whole file once through a fixed buffer. A NUL anywhere makes the
-/// file binary, even past the point a capped search would stop reading.
-fn contains_nul(file: &mut File, cancel: &CancelToken) -> io::Result<bool> {
-    let mut buffer = vec![0_u8; READ_CHUNK];
-    loop {
-        cancel.check(Checkpoint::Read)?;
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            return Ok(false);
-        }
-        if memchr::memchr(0, &buffer[..n]).is_some() {
-            return Ok(true);
-        }
-    }
 }
 
 fn open_candidate(path: &Path) -> io::Result<File> {
@@ -86,6 +70,11 @@ fn open_candidate(path: &Path) -> io::Result<File> {
     }
 }
 
+/// The heap a multiline search may use. grep-searcher default is unbounded; a file with no newline would
+/// otherwise be buffered in full before it can be searched. The bound is generous for ordinary sources and turns
+/// an oversized single line into a search error instead of an OOM.
+pub(super) const SEARCH_HEAP_LIMIT: usize = 64 * 1024 * 1024;
+
 fn search_file(
     candidate: &Candidate,
     options: &GrepOptions,
@@ -97,15 +86,7 @@ fn search_file(
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
     }
-    // A late NUL must discard earlier matches in every output mode.
-    if contains_nul(&mut file, cancel)? {
-        return Ok(FileResult {
-            binary: true,
-            ..FileResult::default()
-        });
-    }
     cancel.check(Checkpoint::Read)?;
-    file.seek(SeekFrom::Start(0))?;
     search_reader(candidate, options, regex, cancel, file)
 }
 
