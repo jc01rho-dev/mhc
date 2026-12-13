@@ -1254,6 +1254,18 @@ impl SessionWorkerClient {
             && let Some(id) = crate::extension_ui_response::answered_ui_request_id(&command)
             && self.inner.accept_grant_response(id, connection.as_deref()) == Some(false)
         {
+            // senpi#7290: the refusal is acknowledged with the answer frame's own id, as an in-process session does.
+            let frame_id = command
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            (self.inner.callbacks.output)(
+                crate::extension_ui_response::refused_extension_ui_response(
+                    frame_id,
+                    "grant_answer_refused",
+                ),
+                connection,
+            );
             return Ok(());
         }
         let mut message =
@@ -1539,6 +1551,7 @@ mod tests {
     fn grant_gate_client() -> (
         SessionWorkerClient,
         tokio::sync::mpsc::UnboundedReceiver<String>,
+        GateReplies,
     ) {
         let grants = grants(
             &["question-only", "grant-client", "grant-other"],
@@ -1554,10 +1567,14 @@ mod tests {
             }
         );
         let (outbox_tx, outbox) = tokio::sync::mpsc::unbounded_channel();
+        let replies = GateReplies::default();
+        let recorded = Arc::clone(&replies);
         let callbacks = SessionWorkerCallbacks {
             reserve: Box::new(|_: &str| crate::session_worker_protocol::SessionWriteGrant::Granted),
             reconcile: Box::new(|_: &[String], _: Option<&str>| {}),
-            output: Box::new(|_: Value, _: Option<String>| {}),
+            output: Box::new(move |record: Value, connection: Option<String>| {
+                lock(&recorded).push((connection, record));
+            }),
             request_close: Box::new(|| {}),
             failure: Box::new(|_: &str| {}),
             exit: Box::new(|| {}),
@@ -1590,8 +1607,10 @@ mod tests {
             expected_ordinal: std::sync::Mutex::new(0),
             private_forms: std::sync::Mutex::default(),
         });
-        (SessionWorkerClient { inner, pid: None }, outbox)
+        (SessionWorkerClient { inner, pid: None }, outbox, replies)
     }
+    /// What the gate answered on its own, by the connection it was addressed to.
+    type GateReplies = Arc<std::sync::Mutex<Vec<(Option<String>, Value)>>>;
 
     /// Sends one `extension_ui_response` from `connection` and returns how many commands reached the worker's outbox.
     /// The command is polled once: a dropped answer settles at once, a forwarded one waits on the worker's reply.
@@ -1622,7 +1641,7 @@ mod tests {
 
     #[tokio::test]
     async fn attach_setters_post_their_upstream_requests_and_settle_on_the_result() {
-        let (client, mut outbox) = grant_gate_client();
+        let (client, mut outbox, _replies) = grant_gate_client();
         for (kind, field, value) in [
             ("prompt_surface", "surface", "app"),
             ("browser_engine", "engine", "builtin"),
@@ -1654,16 +1673,24 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_form_grant_answer_from_a_connection_without_grant_select_is_not_forwarded() {
-        let (client, mut outbox) = grant_gate_client();
+        let (client, mut outbox, replies) = grant_gate_client();
         let long = serde_json::json!({"id":"synthetic-answer-a","uiRequestId":"grant"});
         assert_eq!(answer(&client, &mut outbox, "question-only", long), 0);
+        // senpi#7290: the refused answer is acknowledged to its sender with the frame's own id.
+        assert_eq!(
+            lock(&replies).as_slice(),
+            [(
+                Some("question-only".to_owned()),
+                serde_json::json!({"type":"response","command":"extension_ui_response","id":"synthetic-answer-a","success":false,"error":"grant_answer_refused"})
+            )]
+        );
         let short = serde_json::json!({"id":"grant"});
         assert_eq!(answer(&client, &mut outbox, "grant-client", short), 1);
     }
 
     #[tokio::test]
     async fn a_long_form_grant_answer_from_another_grant_select_connection_is_not_forwarded() {
-        let (client, mut outbox) = grant_gate_client();
+        let (client, mut outbox, _replies) = grant_gate_client();
         let long = serde_json::json!({"id":"synthetic-answer-b","uiRequestId":"grant"});
         assert_eq!(answer(&client, &mut outbox, "grant-other", long), 0);
         let short = serde_json::json!({"id":"grant"});
@@ -1672,14 +1699,14 @@ mod tests {
 
     #[tokio::test]
     async fn the_short_form_answer_of_the_grant_recipient_is_forwarded() {
-        let (client, mut outbox) = grant_gate_client();
+        let (client, mut outbox, _replies) = grant_gate_client();
         let short = serde_json::json!({"id":"grant"});
         assert_eq!(answer(&client, &mut outbox, "grant-client", short), 1);
     }
 
     #[tokio::test]
     async fn the_long_form_answer_of_the_grant_recipient_is_forwarded() {
-        let (client, mut outbox) = grant_gate_client();
+        let (client, mut outbox, _replies) = grant_gate_client();
         let long = serde_json::json!({"id":"synthetic-answer-d","uiRequestId":"grant"});
         assert_eq!(answer(&client, &mut outbox, "grant-client", long), 1);
     }
