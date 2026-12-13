@@ -159,12 +159,93 @@ impl std::fmt::Display for BlockedSkillLinkError {
 
 impl std::error::Error for BlockedSkillLinkError {}
 
+/// A project skill file that is missing or unreadable: the skill does not load, and nothing escaped, so it is a plain
+/// load error naming the path and the errno, not a blocked link (senpi#4035).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillFileLoadError {
+    pub message: String,
+    pub path: PathBuf,
+    pub code: std::io::ErrorKind,
+}
+
+impl SkillFileLoadError {
+    pub fn new(path: &Path, code: std::io::ErrorKind) -> Self {
+        let display = |p: &Path| -> String {
+            let home = crate::config::home_dir_path();
+            if inside_skill_root(p, &home)
+                && let Ok(stripped) = p.strip_prefix(&home)
+            {
+                return format!("~{}{}", std::path::MAIN_SEPARATOR, stripped.display());
+            }
+            p.display().to_string()
+        };
+        Self {
+            message: format!("Cannot load skill file {}: {:?}", display(path), code),
+            path: path.to_path_buf(),
+            code,
+        }
+    }
+}
+
+impl std::fmt::Display for SkillFileLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for SkillFileLoadError {}
+
+/// Why a skill path or file read failed: a real escape from the project roots, or a plain load failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillAccessError {
+    Blocked(Box<BlockedSkillLinkError>),
+    Load(Box<SkillFileLoadError>),
+}
+
+impl SkillAccessError {
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, SkillAccessError::Blocked(_))
+    }
+}
+
+impl std::fmt::Display for SkillAccessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SkillAccessError::Blocked(error) => write!(f, "{}", error.message),
+            SkillAccessError::Load(error) => write!(f, "{}", error.message),
+        }
+    }
+}
+
+impl std::error::Error for SkillAccessError {}
+
+fn load_error_code(kind: std::io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::PermissionDenied
+    )
+}
+
+fn read_failure(error: &std::io::Error, path: &Path, target: &Path) -> SkillAccessError {
+    if load_error_code(error.kind()) {
+        SkillAccessError::Load(Box::new(SkillFileLoadError::new(path, error.kind())))
+    } else {
+        SkillAccessError::Blocked(Box::new(BlockedSkillLinkError::new(path, target)))
+    }
+}
+
+fn blocked_failure(path: &Path, target: &Path) -> SkillAccessError {
+    SkillAccessError::Blocked(Box::new(BlockedSkillLinkError::new(path, target)))
+}
+
 pub fn authorize_skill_path(
     path: &Path,
     provenance: Option<&SkillProvenance>,
     allowed: &SkillAllowedSet,
     directory: bool,
-) -> Result<PathBuf, BlockedSkillLinkError> {
+) -> Result<PathBuf, SkillAccessError> {
     if provenance.is_none() || matches!(provenance.map(|p| p.kind), Some(SkillProvenanceKind::User))
     {
         return Ok(path.to_path_buf());
@@ -175,11 +256,12 @@ pub fn authorize_skill_path(
     };
     let canonical = match std::fs::canonicalize(path) {
         Ok(c) => c,
-        Err(_) => {
-            return Err(BlockedSkillLinkError::new(
-                path,
-                Path::new("unresolvable target"),
-            ));
+        Err(error) => {
+            // A directory walk keeps going past an error that is not a blocked link, so only a file read narrows it.
+            if !directory {
+                return Err(read_failure(&error, path, Path::new("unresolvable target")));
+            }
+            return Err(blocked_failure(path, Path::new("unresolvable target")));
         }
     };
 
@@ -221,17 +303,17 @@ pub fn authorize_skill_path(
         return Ok(canonical);
     }
 
-    Err(BlockedSkillLinkError::new(path, &canonical))
+    Err(blocked_failure(path, &canonical))
 }
 
 pub fn read_skill_file_checked(
     path: &Path,
     provenance: Option<&SkillProvenance>,
     allowed: &SkillAllowedSet,
-) -> Result<String, BlockedSkillLinkError> {
+) -> Result<String, SkillAccessError> {
     if provenance.is_none() || matches!(provenance.map(|p| p.kind), Some(SkillProvenanceKind::User))
     {
-        return std::fs::read_to_string(path).map_err(|_| BlockedSkillLinkError::new(path, path));
+        return std::fs::read_to_string(path).map_err(|error| read_failure(&error, path, path));
     }
 
     let canonical = authorize_skill_path(path, provenance, allowed, false)?;
@@ -240,9 +322,9 @@ pub fn read_skill_file_checked(
     {
         use std::os::unix::fs::MetadataExt;
         let expected = std::fs::symlink_metadata(&canonical)
-            .map_err(|_| BlockedSkillLinkError::new(path, &canonical))?;
+            .map_err(|error| read_failure(&error, path, &canonical))?;
         if !expected.is_file() {
-            return Err(BlockedSkillLinkError::new(path, &canonical));
+            return Err(blocked_failure(path, &canonical));
         }
 
         use std::os::unix::fs::OpenOptionsExt;
@@ -250,13 +332,13 @@ pub fn read_skill_file_checked(
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW)
             .open(&canonical)
-            .map_err(|_| BlockedSkillLinkError::new(path, &canonical))?;
+            .map_err(|error| read_failure(&error, path, &canonical))?;
         let opened = file
             .metadata()
-            .map_err(|_| BlockedSkillLinkError::new(path, &canonical))?;
+            .map_err(|error| read_failure(&error, path, &canonical))?;
 
         if !opened.is_file() || opened.dev() != expected.dev() || opened.ino() != expected.ino() {
-            return Err(BlockedSkillLinkError::new(path, &canonical));
+            return Err(blocked_failure(path, &canonical));
         }
 
         use std::io::Read;
@@ -264,19 +346,18 @@ pub fn read_skill_file_checked(
         let mut content = String::new();
         reader
             .read_to_string(&mut content)
-            .map_err(|_| BlockedSkillLinkError::new(path, &canonical))?;
+            .map_err(|error| read_failure(&error, path, &canonical))?;
         Ok(content)
     }
 
     #[cfg(not(unix))]
     {
         let expected = std::fs::symlink_metadata(&canonical)
-            .map_err(|_| BlockedSkillLinkError::new(path, &canonical))?;
+            .map_err(|error| read_failure(&error, path, &canonical))?;
         if !expected.is_file() {
-            return Err(BlockedSkillLinkError::new(path, &canonical));
+            return Err(blocked_failure(path, &canonical));
         }
-        std::fs::read_to_string(&canonical)
-            .map_err(|_| BlockedSkillLinkError::new(path, &canonical))
+        std::fs::read_to_string(&canonical).map_err(|error| read_failure(&error, path, &canonical))
     }
 }
 
@@ -367,5 +448,60 @@ mod tests {
         assert!(realpath(&dir.path().join("missing")).is_err());
         assert!(realpath(&dir.path().join("missing")).is_err());
         assert_eq!(calls.lock().expect("calls").len(), 4);
+    }
+
+    // senpi#4035: a project skill file that is missing or unreadable fails with a plain load error naming the path
+    // and the errno, not a blocked link; only a real escape from the project roots stays blocked.
+    #[cfg(unix)]
+    #[test]
+    fn missing_project_skill_file_is_a_load_error_not_a_blocked_link() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let project = root.path().join("project");
+        let skills_dir = project.join(".senpi").join("skills");
+        std::fs::create_dir_all(skills_dir.join("carrier")).expect("mkdir");
+        let skill = skills_dir.join("carrier").join("SKILL.md");
+        std::fs::write(&skill, "SYNTHETIC_PROJECT_BODY").expect("write");
+        let provenance = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: skills_dir.to_string_lossy().into_owned(),
+            project_root: Some(project.to_string_lossy().into_owned()),
+        };
+        let allowed = SkillAllowedSet::default();
+        std::fs::remove_file(&skill).expect("remove");
+        std::os::unix::fs::symlink(project.join("missing.md"), &skill).expect("symlink");
+        let error = read_skill_file_checked(&skill, Some(&provenance), &allowed)
+            .expect_err("missing target must not load");
+        match &error {
+            SkillAccessError::Load(load) => {
+                assert_eq!(load.path, skill);
+                assert_eq!(load.code, std::io::ErrorKind::NotFound);
+                assert!(load.message.contains("NotFound"), "{}", load.message);
+            }
+            other => panic!("expected a load error, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_link_out_of_the_project_is_still_blocked() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let project = root.path().join("project");
+        let skills_dir = project.join(".senpi").join("skills");
+        std::fs::create_dir_all(skills_dir.join("carrier")).expect("mkdir");
+        let skill = skills_dir.join("carrier").join("SKILL.md");
+        std::fs::write(&skill, "SYNTHETIC_PROJECT_BODY").expect("write");
+        let provenance = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: skills_dir.to_string_lossy().into_owned(),
+            project_root: Some(project.to_string_lossy().into_owned()),
+        };
+        let allowed = SkillAllowedSet::default();
+        let outside = root.path().join("outside.md");
+        std::fs::write(&outside, "SYNTHETIC_OUTSIDE_BODY").expect("write");
+        std::fs::remove_file(&skill).expect("remove");
+        std::os::unix::fs::symlink(&outside, &skill).expect("symlink");
+        let error = read_skill_file_checked(&skill, Some(&provenance), &allowed)
+            .expect_err("outside link must be blocked");
+        assert!(error.is_blocked(), "{error:?}");
     }
 }

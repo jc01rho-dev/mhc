@@ -16123,11 +16123,13 @@ impl AgentSession {
                         &skill.allowed_set.clone().unwrap_or_default(),
                     )
                     .map_err(|error| {
-                        self.accept_security_notice(&serde_json::json!({
-                            "category": "skill-link-blocked",
-                            "message": error.message,
-                            "path": skill.file_path,
-                        }));
+                        if error.is_blocked() {
+                            self.accept_security_notice(&serde_json::json!({
+                                "category": "skill-link-blocked",
+                                "message": error.to_string(),
+                                "path": skill.file_path,
+                            }));
+                        }
                         error.to_string()
                     })
                 } else {
@@ -24032,6 +24034,34 @@ impl AgentSession {
         self.work_barrier
             .wait_for_settled(|| self.agent.wait_for_idle())
             .await;
+        // What extension work started inside this run's tool calls writes lands before its terminal record (senpi#5470).
+        let tool_call_work = {
+            let runner = self.extension_runner.lock().await;
+            runner.as_ref().map(|runner| {
+                maho_ext_host::tool_call_work::ToolCallWork::clone(&runner.tool_call_work)
+            })
+        };
+        if let Some(tool_call_work) = tool_call_work
+            && tool_call_work.pending() > 0
+        {
+            let logger = self.session_logger.clone();
+            tool_call_work
+                .settled(
+                    maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS,
+                    |pending| {
+                        let mut data = serde_json::Map::new();
+                        data.insert("pending".into(), serde_json::json!(pending));
+                        data.insert(
+                            "timeoutMs".into(),
+                            serde_json::json!(
+                                maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS
+                            ),
+                        );
+                        logger.warn("tool_call_work_settle_timed_out", Some(&data));
+                    },
+                )
+                .await;
+        }
     }
 
     /// Emit a `session_shutdown` event through the bound extension runner.

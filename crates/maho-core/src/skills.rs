@@ -237,12 +237,25 @@ fn load_skills_from_dir_internal(
         true,
     ) {
         Ok(c) => c,
-        Err(error) => {
-            return LoadSkillsResult {
-                skills,
-                diagnostics: vec![*error.diagnostic],
-            };
-        }
+        Err(error) => match &error {
+            crate::skill_access::SkillAccessError::Blocked(blocked) => {
+                return LoadSkillsResult {
+                    skills,
+                    diagnostics: vec![*(**blocked).diagnostic.clone()],
+                };
+            }
+            crate::skill_access::SkillAccessError::Load(load) => {
+                return LoadSkillsResult {
+                    skills,
+                    diagnostics: vec![classified(
+                        ResourceDiagnosticKind::ReadError,
+                        load.message.clone(),
+                        dir,
+                        None,
+                    )],
+                };
+            }
+        },
     };
     let canonical_str = canonical.to_string_lossy().into_owned();
     if ancestry.contains(&canonical_str) {
@@ -438,7 +451,20 @@ pub fn load_skill_from_file_internal(
                 &allowed,
             ) {
                 Ok(content) => content,
-                Err(err) => return (None, vec![*err.diagnostic]),
+                Err(crate::skill_access::SkillAccessError::Blocked(blocked)) => {
+                    return (None, vec![*blocked.diagnostic.clone()]);
+                }
+                Err(crate::skill_access::SkillAccessError::Load(load)) => {
+                    return (
+                        None,
+                        vec![classified(
+                            ResourceDiagnosticKind::ReadError,
+                            load.message.clone(),
+                            file_path,
+                            None,
+                        )],
+                    );
+                }
             }
         }
         _ => match stats

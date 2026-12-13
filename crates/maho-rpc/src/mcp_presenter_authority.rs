@@ -618,6 +618,14 @@ impl McpPresenterAuthority {
             return deny;
         }
         let kind = record.get("type").and_then(Value::as_str);
+        // senpi#8337: the answer is bounded here, before the handler; the dialog owns the schema check.
+        if kind == Some("mcp_form_response")
+            && record.get("content").is_some_and(|content| {
+                !crate::mcp_form_schema::mcp_form_content_within_limits(content)
+            })
+        {
+            return invalid;
+        }
         let mut allowed = vec![
             "type",
             "id",

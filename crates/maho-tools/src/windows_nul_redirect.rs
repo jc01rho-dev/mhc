@@ -9,10 +9,10 @@ fn ends_redirect_target(ch: char) -> bool {
 /// `&>nul`, `>>NUL`, `>|nul`) to `/dev/null`. Git Bash runs the bash tool on Windows, and it creates
 /// a literal `nul` file for them, which git cannot index (senpi#3765). Only an unquoted redirect
 /// target that is exactly `nul` (any case) changes; quoted text, comments, words such as `nullable`
-/// or `nul.txt`, and input redirects stay as written. A command with a here-document is returned
-/// unchanged.
+/// or `nul.txt`, and input redirects stay as written. Commands with here-documents or legacy
+/// arithmetic expansion are returned unchanged.
 pub fn map_windows_nul_redirects(command: &str) -> String {
-    if command.contains("<<") {
+    if command.contains("<<") || command.contains("$[") {
         return command.to_owned();
     }
     let chars: Vec<char> = command.chars().collect();
@@ -49,7 +49,11 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             i += 1;
             continue;
         }
-        if ch == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+        if ch == '#'
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')'))
+        {
             let end = chars[i..]
                 .iter()
                 .position(|c| *c == '\n')
@@ -173,6 +177,9 @@ mod tests {
             "cmd 2>&1",
             "echo nul",
             "cmd # 2>nul",
+            "(true)# don't\necho 'x >nul y'",
+            "case $x in a)# don't\necho 'x >nul y'",
+            "echo $[ 1 > nul ]",
             "cat <<EOF\n2>nul\nEOF",
             // Arithmetic and conditional contexts compare with `>`, they do not redirect.
             "echo $((a > nul))",

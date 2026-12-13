@@ -28,6 +28,7 @@ struct Idp {
     metadata_issuer: String,
     prm: bool,
     reject_registration: bool,
+    token_issuer: Option<String>,
     registrations: usize,
     requests: Vec<(String, String)>,
 }
@@ -60,8 +61,12 @@ async fn handle(State(idp): State<Shared>, uri: Uri, body: String) -> Response {
         )
         .into_response();
     }
-    Json(json!({"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer"}))
-        .into_response()
+    let mut tokens =
+        json!({"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer"});
+    if let Some(issuer) = idp.lock().unwrap().token_issuer.clone() {
+        tokens["issuer"] = json!(issuer);
+    }
+    Json(tokens).into_response()
 }
 
 struct Fixture {
@@ -580,6 +585,28 @@ async fn binding_tokens_from_another_issuer_are_discarded_without_sending_the_re
     terminal_needs_auth(refresh_manager(&fixture).ensure_fresh().await);
     assert_eq!(token_hits(&fixture), before);
     assert!(fixture.store().read().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn binding_a_refresh_naming_another_issuer_keeps_the_grant_bound_to_the_issuing_server() {
+    let fixture = fixture().await;
+    sign_in(&fixture).await;
+    expire_soon(&fixture, |_| {});
+    let previous_access = fixture
+        .store()
+        .read()
+        .unwrap()
+        .and_then(|record| record.access_token.clone());
+    fixture.idp.lock().unwrap().token_issuer = Some(OTHER_AS.into());
+    let refreshed = refresh_manager(&fixture).ensure_fresh().await.unwrap();
+    let record = fixture.store().read().unwrap().unwrap();
+    assert_eq!(record.issuer.as_deref(), Some(fixture.issuer.as_str()));
+    let access = record
+        .access_token
+        .as_deref()
+        .expect("refreshed access token");
+    assert_ne!(Some(access), previous_access.as_deref());
+    assert_eq!(refreshed.expect("fresh tokens").access_token, access);
 }
 
 #[tokio::test]
