@@ -461,6 +461,10 @@ impl TaskDagEngine {
             materialize_skills: materialize,
             settings: Some(settings),
         });
+        let stop_tasks = engine.manager.clone();
+        manager.set_outstanding_stop_source(Arc::new(move |record: &DagRunRecordV1| {
+            senpi_task::dag::node_control_context::outstanding_stop_of(&stop_tasks, record)
+        }));
         let held = schedulers.clone();
         let stopped = stopped_admissions.clone();
         let stop_schedulers = schedulers.clone();
@@ -555,6 +559,36 @@ impl TaskDagEngine {
                 senpi_task::dag::node_send::dag_send_refusal(&send_gate_store, owner, task_id)
             },
         ));
+        // A turn a finished workflow child starts on its own is decided by the run it belongs to.
+        let cancelling_dag = Arc::downgrade(&dag);
+        let held_dag = Arc::downgrade(&dag);
+        dag.task_manager.set_owner_resume_fence(
+            senpi_task::dag::self_resume::dag_owner_resume_fence(
+                dag.store.clone(),
+                Arc::new(move |run: &str| {
+                    cancelling_dag.upgrade().is_some_and(|dag| {
+                        lock(&dag.schedulers)
+                            .get(run)
+                            .is_some_and(|owned| owned.scheduler.is_cancelling())
+                    })
+                }),
+                Arc::new(move |run: &DagRunRecordV1, node: &String| {
+                    let Some(dag) = held_dag.upgrade() else {
+                        return;
+                    };
+                    if let Err(error) = senpi_task::dag::node_control_context::record_held_trigger(
+                        &dag.scheduler_options(run.clone()),
+                        run,
+                        node,
+                    ) {
+                        dag.logger_error(
+                            "omo-senpi dag held trigger not recorded",
+                            serde_json::json!({"runId": run.run_id, "error": error.to_string()}),
+                        );
+                    }
+                }),
+            ),
+        );
         // TS store wrapper: every durable checkpoint notifies the mutation listener and, for a run no
         // live scheduler owns, publishes the durable events it just wrote.
         let observer = Arc::downgrade(&dag);
@@ -1109,6 +1143,10 @@ impl TaskDagEngine {
                 read_output: None,
             },
         );
+        let stop_tasks = self.task_manager.clone();
+        surface.set_outstanding_stop_source(Arc::new(move |record: &DagRunRecordV1| {
+            senpi_task::dag::node_control_context::outstanding_stop_of(&stop_tasks, record)
+        }));
         let result = surface
             .wait(&run.to_owned(), session)
             .map_err(|error| maho_ext_api::ToolError::Message(error.to_string()))?;
