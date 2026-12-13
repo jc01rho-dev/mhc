@@ -3,6 +3,7 @@ pub use timeout::*;
 
 use maho_ext_api::{
     BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent,
+    ExtensionHandlerOptions,
 };
 use std::sync::{Arc, Mutex};
 
@@ -15,7 +16,7 @@ impl Extension for BashTimeout {
                 .as_deref(),
             std::env::var("PI_BASH_MAX_TIMEOUT_SECONDS").ok().as_deref(),
         );
-        api.on(
+        api.on_with_options(
             EventKind::ToolCall,
             Arc::new(move |event, _ctx| {
                 Box::pin(async move {
@@ -27,6 +28,10 @@ impl Extension for BashTimeout {
                     Ok(EventResult::None)
                 })
             }),
+            ExtensionHandlerOptions {
+                tools: Some(&["bash"]),
+                ..Default::default()
+            },
         );
         // The handler asks the session's own tool list which `bash` it carries (senpi#5345).
         let live = Arc::new(Mutex::new(ExtensionApi::new(

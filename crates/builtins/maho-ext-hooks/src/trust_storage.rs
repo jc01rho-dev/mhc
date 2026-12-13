@@ -45,7 +45,7 @@ impl FileHookStateStorage {
             project_path: cwd.join(".omo/hooks-state.json"),
         }
     }
-    fn path(&self, scope: HookTrustStorageScope) -> &Path {
+    pub fn path(&self, scope: HookTrustStorageScope) -> &Path {
         match scope {
             HookTrustStorageScope::Global => &self.global_path,
             HookTrustStorageScope::Project => &self.project_path,
