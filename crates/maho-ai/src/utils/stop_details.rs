@@ -11,6 +11,16 @@ static ANTHROPIC_POLICY_REFUSAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap_or_else(|e| panic!("{e}"))
 });
 
+/// Provider wording for a content-policy block that arrives without typed stop details: Claude Code's
+/// "safeguards flagged this message/session" API-error frame and OpenAI's cyber flag (senpi#3898).
+static SAFEGUARDS_FLAGGED_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bsafeguards flagged this (?:message|session)\b")
+        .unwrap_or_else(|e| panic!("{e}"))
+});
+static CYBERSECURITY_RISK_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bflagged for possible cybersecurity risk\b").unwrap_or_else(|e| panic!("{e}"))
+});
+
 /// Error text of an OpenAI-compatible `finish_reason: content_filter` stop.
 pub const CONTENT_FILTER_STOP_MESSAGE: &str = "Provider finish_reason: content_filter";
 
@@ -40,10 +50,11 @@ pub fn is_classifier_refusal(message: &AssistantMessage) -> bool {
     ) {
         return true;
     }
-    message
-        .error_message
-        .as_deref()
-        .is_some_and(|text| ANTHROPIC_POLICY_REFUSAL_PATTERN.is_match(text))
+    message.error_message.as_deref().is_some_and(|text| {
+        ANTHROPIC_POLICY_REFUSAL_PATTERN.is_match(text)
+            || SAFEGUARDS_FLAGGED_PATTERN.is_match(text)
+            || CYBERSECURITY_RISK_PATTERN.is_match(text)
+    })
 }
 
 #[cfg(test)]
@@ -167,6 +178,28 @@ mod tests {
             None,
         );
         assert!(is_classifier_refusal(&refusal));
+    }
+
+    #[test]
+    fn recognizes_the_claude_code_and_openai_cyber_flags_when_typed_details_are_absent() {
+        // senpi#3898: "<model>'s safeguards flagged this message", "Cyber safeguards flagged this session"
+        // and OpenAI's cyber flag all arrive as plain provider error text.
+        for text in [
+            "claude-3's safeguards flagged this message. (invalid_request)",
+            "Cyber safeguards flagged this session",
+            "This content was flagged for possible cybersecurity risk",
+        ] {
+            assert!(
+                is_classifier_refusal(&message(StopReason::Error, Some(text), None)),
+                "{text}"
+            );
+        }
+        // A reply or tool result quoting the wording is not an error frame, so it is never a refusal.
+        assert!(!is_classifier_refusal(&message(
+            StopReason::Stop,
+            Some("Cyber safeguards flagged this message"),
+            None
+        )));
     }
 
     #[test]
