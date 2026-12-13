@@ -4,11 +4,15 @@
 Usage: scripts/ci-shard.py <shards> <index>   (index is 1-based)
 
 Every workspace member lands in exactly one shard, so a crate added later is never skipped.
-Members are weighted by their #[test] count plus the measured duration of their slowest
-test (see SLOW_TEST_SECONDS), which decides shard wall time more than the file count does:
-2026-12-13 logs show one 173s property test dominating its shard while the file-count
-weighting spread test counts 5,283-8,294 across shards. Members are assigned greedily
-(heaviest first, to the lightest shard) so the shards finish at similar times.
+Members are weighted by estimated run seconds: their #[test] count at
+AVG_TESTS_PER_SECOND plus, for the crates that carry a measured slow test
+(SLOW_TEST_SECONDS), the max of that slow test and the count estimate - a
+shard's wall time is its slowest test, not the sum, so the slow test is not
+doubled. 2026-12-13 logs show one 173s property test dominating its shard
+while the file-count weighting spread test counts 5,283-8,294 across shards.
+Members are assigned greedily (heaviest first, to the lightest shard) so the
+shards finish at similar times. The test count is a heuristic: the regex also
+counts #[test] in comments/strings and misses rstest/proptest-generated tests.
 """
 import json
 import pathlib
@@ -18,11 +22,10 @@ import sys
 
 TEST_ATTR = re.compile(r"#\[(tokio::)?test\b")
 
-# Slowest-single-test seconds measured from the 2026-12-13 CI logs (nextest SLOW lines),
-# keyed by crate. Converted to test-count units at AVG_TESTS_PER_SECOND below, since a
-# shard's wall time is one slow test, not the sum of its test counts. Update when a slow
-# test moves shards or a new one appears. Test targets of a crate ("crate::target")
-# collapse to the crate name.
+# Slowest-single-test seconds measured from the 2026-12-13 CI logs (nextest SLOW
+# lines), keyed by crate. Test-target names ("crate::target") collapse to the crate.
+# Not in the workspace anymore? main() warns on stderr so the entry does not rot
+# silently. Update when a slow test moves shards or a new one appears.
 SLOW_TEST_SECONDS = {
     "maho-memory-core": 173.174,
     "maho-senpi-task": 108.949,
@@ -41,6 +44,12 @@ def weight(manifest: pathlib.Path) -> int:
         except OSError:
             pass
     return count
+
+
+def estimated_seconds(name: str, manifest: pathlib.Path) -> float:
+    by_count = weight(manifest) / AVG_TESTS_PER_SECOND
+    slow = SLOW_TEST_SECONDS.get(name, 0.0)
+    return max(by_count, slow)
 
 
 def main() -> int:
@@ -62,16 +71,15 @@ def main() -> int:
     members = set(metadata["workspace_members"])
     packages = sorted(
         (
-            (
-                weight(pathlib.Path(p["manifest_path"]))
-                + round(SLOW_TEST_SECONDS.get(p["name"], 0) * AVG_TESTS_PER_SECOND),
-                p["name"],
-            )
+            (estimated_seconds(p["name"], pathlib.Path(p["manifest_path"])), p["name"])
             for p in metadata["packages"]
             if p["id"] in members
         ),
         key=lambda item: (-item[0], item[1]),
     )
+    member_names = {name for _, name in packages}
+    for stale in sorted(set(SLOW_TEST_SECONDS) - member_names):
+        print(f"ci-shard: SLOW_TEST_SECONDS key {stale!r} is not a workspace member", file=sys.stderr)
     loads = [0] * shards
     assigned: list[list[str]] = [[] for _ in range(shards)]
     for cost, name in packages:
