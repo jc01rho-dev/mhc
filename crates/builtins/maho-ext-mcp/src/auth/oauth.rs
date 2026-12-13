@@ -162,7 +162,8 @@ async fn configured_authorization_server(
         .get("issuer")
         .and_then(Value::as_str)
         .filter(|issuer| trusted_metadata_url(issuer))
-        .ok_or_else(invalid)?;
+        .ok_or_else(invalid)?
+        .to_owned();
     for field in ["authorization_endpoint", "token_endpoint"] {
         if document
             .get(field)
@@ -176,14 +177,14 @@ async fn configured_authorization_server(
         validate_info_https(
             server_url,
             &OAuthServerInfo {
-                authorization_server_url: issuer.into(),
+                authorization_server_url: issuer.clone(),
                 authorization_server_metadata: document.clone(),
                 resource_metadata: Value::Null,
             },
         )?;
     }
     Ok(OAuthServerInfo {
-        authorization_server_url: issuer.into(),
+        authorization_server_url: issuer.clone(),
         authorization_server_metadata: document,
         resource_metadata: json!({"resource": server_resource_url(server_url), "authorization_servers": [issuer]}),
     })
@@ -232,15 +233,21 @@ pub async fn discover(
     provider: &McpOAuthProvider,
     client: &reqwest::Client,
 ) -> Result<OAuthServerInfo, OAuthRequestError> {
-    // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13).
+    // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13). The document is cached under
+    // the server URL like a discovered one, so a later refresh and the callback's issuer check read the same record.
     if let Some(metadata_url) = provider.auth_server_metadata_url.clone() {
-        return configured_authorization_server(
+        let info = configured_authorization_server(
             &provider.store.server_url,
             &metadata_url,
             client,
             provider.require_https,
         )
-        .await;
+        .await?;
+        locked(&DISCOVERY_CACHE).insert(
+            normalize_resource_url(&provider.store.server_url),
+            info.clone(),
+        );
+        return Ok(info);
     }
     let server_url = provider.store.server_url.clone();
     let key = normalize_resource_url(&server_url);
