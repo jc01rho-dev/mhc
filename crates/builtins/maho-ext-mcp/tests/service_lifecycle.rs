@@ -782,10 +782,15 @@ fn registration_identity_tracks_tool_contracts_resources_and_prompts() {
 async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
     let root = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
-    let mut service = McpService::new(registry.clone(), 1);
+    let handle = Arc::new(tokio::sync::Mutex::new(McpService::new(
+        registry.clone(),
+        1,
+    )));
     let declaration = declaration("fx", root.path(), &["--tools=1"]);
     tokio::time::pause();
-    service
+    handle
+        .lock()
+        .await
         .attach_session(
             root.path(),
             root.path(),
@@ -795,7 +800,11 @@ async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
         )
         .await
         .unwrap();
-    let waiting = tokio::spawn(service.await_connected("fx"));
+    let waiting_handle = Arc::clone(&handle);
+    let waiting = tokio::spawn(async move {
+        let service = waiting_handle.lock().await;
+        service.await_connected("fx").await
+    });
     tokio::time::advance(std::time::Duration::from_millis(10_050)).await;
     assert!(
         !waiting.is_finished(),
@@ -807,12 +816,12 @@ async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
         .expect("the connect outcome settles the wait")
         .expect("task");
     assert_eq!(outcome, Ok(()));
-    let entry = service.connections["fx"].entry.clone();
+    let entry = handle.lock().await.connections["fx"].entry.clone();
     assert_eq!(
         entry.lock().await.connection.state(),
         ServerConnectionState::Connected
     );
-    service.dispose().await.unwrap();
+    handle.lock().await.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }
 
@@ -821,9 +830,14 @@ async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
 async fn await_connected_rejects_on_a_terminal_state() {
     let root = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
-    let mut service = McpService::new(registry.clone(), 1);
+    let handle = Arc::new(tokio::sync::Mutex::new(McpService::new(
+        registry.clone(),
+        1,
+    )));
     let declaration = declaration("fx", root.path(), &["--tools=1"]);
-    service
+    handle
+        .lock()
+        .await
         .attach_session(
             root.path(),
             root.path(),
@@ -833,8 +847,12 @@ async fn await_connected_rejects_on_a_terminal_state() {
         )
         .await
         .unwrap();
-    let waiting = tokio::spawn(service.await_connected("fx"));
-    let entry = service.connections["fx"].entry.clone();
+    let waiting_handle = Arc::clone(&handle);
+    let waiting = tokio::spawn(async move {
+        let service = waiting_handle.lock().await;
+        service.await_connected("fx").await
+    });
+    let entry = handle.lock().await.connections["fx"].entry.clone();
     let connection = entry.lock().await.connection.clone();
     let error = maho_ext_mcp::errors::McpError::new(
         maho_ext_mcp::errors::McpErrorKind::Connect,
@@ -854,7 +872,6 @@ async fn await_connected_rejects_on_a_terminal_state() {
 /// senpi#8310: a connection that was never attached settles the wait with an error instead of parking it.
 #[tokio::test]
 async fn await_connected_rejects_when_the_connection_is_missing() {
-    let root = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
     let mut service = McpService::new(registry.clone(), 1);
     let outcome = tokio::time::timeout(

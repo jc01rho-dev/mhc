@@ -110,14 +110,17 @@ mod tests {
         let waiter = {
             let work = work.clone();
             tokio::spawn(async move {
-                let mut timed_out = false;
-                let settled = work.settled(60_000, |_| timed_out = true);
+                let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let flag = std::sync::Arc::clone(&timed_out);
+                let settled = work.settled(60_000, move |_| {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
                 tokio::pin!(settled);
                 // The waiter has armed its notified future and read pending()>0: completing the first
                 // piece now proves the loop re-checks work started while it waits.
                 let _ = waiting_tx.send(());
                 settled.await;
-                timed_out
+                timed_out.load(std::sync::atomic::Ordering::SeqCst)
             })
         };
         waiting_rx.await.expect("waiter inside settled");
