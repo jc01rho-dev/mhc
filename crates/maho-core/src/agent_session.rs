@@ -8704,20 +8704,6 @@ impl AgentSession {
             // senpi#8002: the run this input was meant for settled while it was being admitted (an `input` handler
             // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
             // own turn. A pending prompt start takes the queue itself when it runs, so it is left alone.
-            #[cfg(test)]
-            {
-                let active_work = self.work_barrier.has_active_work();
-                let start_pending = self.state().prompt_start_pending;
-                let streaming = self.is_streaming();
-                let compacting = self.is_compacting();
-                let run_active = self.agent_run_active.load(Ordering::SeqCst);
-                let hold = self.automatic_input_hold_live();
-                let human = self.requires_human_continuation();
-                let queued = self.agent.has_queued_messages();
-                eprintln!(
-                    "kept-queue-check active_work={active_work} start_pending={start_pending} streaming={streaming} compacting={compacting} run_active={run_active} hold={hold} human={human} queued={queued}"
-                );
-            }
             if !self.work_barrier.has_active_work()
                 && !self.state().prompt_start_pending
                 && self.can_run_kept_queue()
