@@ -325,14 +325,14 @@ impl QueuedInputPort for SessionQueuedInputPort {
                     let pending: Vec<AgentMessage> = {
                         let held = lock_retained(&retained);
                         held.iter()
-                            .find(|(held_queue, _)| *held_queue == queue && held.1.restorable())
+                            .find(|(held_queue, entry)| *held_queue == queue && entry.restorable())
                             .map(|(_, entry)| entry.messages.clone())
                             .unwrap_or_default()
                     };
                     let fenced: Vec<AgentMessage> = {
                         let held = lock_retained(&retained);
                         held.iter()
-                            .find(|(held_queue, _)| *held_queue == queue && !(held.1.restorable)())
+                            .find(|(held_queue, entry)| *held_queue == queue && !entry.restorable())
                             .map(|(_, entry)| entry.messages.clone())
                             .unwrap_or_default()
                     };
@@ -433,6 +433,8 @@ impl QueuedInputPort for SessionQueuedInputPort {
             // Upstream reads `giveBack.restorable()` again in the catch: a clear that won during the failed
             // write fences the held batch, so the next claim cancels it instead of delivering it.
             let restorable_probe = give_back.restorable.clone();
+            // The transaction consumes its own copy; the retained fallback needs the batch again.
+            let held_messages = messages.clone();
             let released = store
                 .transaction(move |tx| async move {
                     if !(give_back.restorable)() {
@@ -454,7 +456,7 @@ impl QueuedInputPort for SessionQueuedInputPort {
                     lock_retained(&retained).push((
                         queue,
                         RetainedBatch {
-                            messages,
+                            messages: held_messages,
                             restorable: restorable_probe,
                         },
                     ));
