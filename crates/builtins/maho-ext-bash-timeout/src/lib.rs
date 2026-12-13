@@ -79,6 +79,20 @@ impl Extension for BashTimeout {
                         .iter()
                         .any(|tool| tool == "bash");
                     if !full_sections {
+                        // No tool list exposed (handler-only host): the terminal section keeps its
+                        // policy there (Unknown below), so the trimmed view does too.
+                        if tools.is_none() {
+                            return Ok(EventResult::BeforeAgentStart(
+                                BeforeAgentStartEventResult {
+                                    system_prompt: Some(format!(
+                                        "{}{}",
+                                        event.system_prompt,
+                                        build_bash_timeout_prompt(defaults, Some(60.), eval_only)
+                                    )),
+                                    ..Default::default()
+                                },
+                            ));
+                        }
                         if !core_bash {
                             return Ok(EventResult::None);
                         }

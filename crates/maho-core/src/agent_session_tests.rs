@@ -19971,6 +19971,37 @@ async fn guarded_notice_only_resume_reports_final_admission_refusal_not_a_starte
         .await
         .expect("held monitor");
     assert_eq!(session.paused_notice_count(), 1);
+    // Hold the released wake inside the admission hook so the Stop lands while the wake waits at
+    // its final admission, not before the spawned resume even starts (senpi#7104).
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let hold = Arc::new(tokio::sync::Notify::new());
+    let entered_hook = entered.clone();
+    let hold_hook = hold.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:guarded-resume-admission-gate>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![Arc::new(move |_event, _| {
+            let entered = entered_hook.clone();
+            let hold = hold_hook.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                hold.notified().await;
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
     let seq = session.pause_seq();
     let guarded = session.clone();
     let resume = tokio::spawn(async move {
@@ -19982,9 +20013,12 @@ async fn guarded_notice_only_resume_reports_final_admission_refusal_not_a_starte
             }))
             .await
     });
-    // The Stop lands while the released wake is still being sent; whichever admission point sees
-    // it first, the answer must not claim a started turn.
+    // The Stop lands while the released wake is parked at the admission hook.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("wake entered the admission hook");
     session.stop_for_run();
+    hold.notify_one();
     let answer = tokio::time::timeout(std::time::Duration::from_secs(10), resume)
         .await
         .expect("bounded resume")

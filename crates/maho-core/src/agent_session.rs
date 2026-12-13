@@ -7318,7 +7318,7 @@ impl AgentSession {
                 return Ok(answer);
             }
         }
-        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":turn_started,"deliveredNotices":if turn_started { notices } else { 0 },"deliveredHeldInputs":inputs});
+        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":turn_started,"deliveredNotices":if turn_started { notices } else { 0 },"deliveredHeldInputs":inputs.saturating_sub(self.paused_held_input_count())});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
                 manager.append_custom(

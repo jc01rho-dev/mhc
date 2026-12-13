@@ -21,23 +21,31 @@ pub(crate) fn is_whole_entry(value: &Value) -> bool {
     if entry.get("id").and_then(Value::as_str).is_none() {
         return false;
     }
+    let has_timestamp = entry.get("timestamp").and_then(Value::as_str).is_some();
     if kind == "session" {
-        return true;
+        return has_timestamp;
     }
     matches!(
         entry.get("parentId"),
         Some(Value::Null) | Some(Value::String(_))
-    ) && entry.get("timestamp").and_then(Value::as_str).is_some()
+    ) && has_timestamp
 }
+
+/// Cap on candidate `{` positions tried per line. Each attempt reparses a suffix, so an unbounded
+/// scan is quadratic on a line dense with nested `{`; a committed entry sits within the last few
+/// candidates because only nested objects of the fragment itself can follow it backwards.
+const MAX_TORN_PREFIX_CANDIDATES: usize = 64;
 
 /// The entry that follows an unparsable prefix on `line`, with the byte index it starts at, or `None`
 /// when the line holds none. Call it only for a line that failed to parse whole.
 pub(crate) fn entry_after_torn_prefix(line: &str) -> Option<(Value, usize)> {
     let mut search_from = line.len();
+    let mut tried = 0usize;
     while let Some(found) = line[..search_from].rfind('{') {
-        if found == 0 {
+        if found == 0 || tried >= MAX_TORN_PREFIX_CANDIDATES {
             return None;
         }
+        tried += 1;
         if let Ok(value) = serde_json::from_str::<Value>(&line[found..]) {
             // Anything that starts further left would have to close after this value, past the line end.
             return is_whole_entry(&value).then_some((value, found));
@@ -103,5 +111,28 @@ mod tests {
         // No second `{` at all, and a line that is only a fragment started at index 0.
         assert_eq!(entry_after_torn_prefix("{\"type\":\"custom\""), None);
         assert_eq!(entry_after_torn_prefix("garbage"), None);
+    }
+
+    #[test]
+    fn rejects_a_header_without_a_timestamp() {
+        let header = json!({"type": "session", "version": 3, "id": "s1"});
+        let line = format!(
+            "123{}",
+            serde_json::to_string(&header).expect("serialize header")
+        );
+        assert_eq!(entry_after_torn_prefix(&line), None);
+        assert!(is_whole_entry(
+            &json!({"type": "session", "id": "s1", "timestamp": "t"})
+        ));
+    }
+
+    #[test]
+    fn bounds_the_candidate_scan_on_a_brace_dense_line() {
+        // 200 nested opens before the entry: the scan stops at the candidate cap instead of
+        // reparsing every suffix, and the entry beyond the cap is not recovered.
+        let entry = json!({"type": "custom", "id": "b", "parentId": "a", "timestamp": "t"});
+        let mut line = "{".repeat(200);
+        line.push_str(&serde_json::to_string(&entry).expect("serialize entry"));
+        assert_eq!(entry_after_torn_prefix(&line), None);
     }
 }
