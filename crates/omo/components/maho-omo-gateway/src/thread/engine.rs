@@ -159,10 +159,23 @@ pub fn delivery_args_hash(
     delivery_args_hash_with_notice(target, text, mode, expected_turn_id, collapse_key, None)
 }
 
-/// `delivery_args_hash` for a sub-session notice send (#15221 row 25): the walk reuses one idempotency key
-/// (`subsession-notice:<delivery_id>`) for every opener above the sender, so `target` is in the hash. A receipt
-/// already written without the notice field hashes differently after this change; the affected key can then be
-/// reused only by the walk itself, and a conflict there is still answered as `idempotency_conflict`.
+/// `delivery_args_hash` for a sub-session notice send (#15221 row 25): the walk keys each hop by its target,
+/// so `target` is no longer in the hash for a notice send and the notice itself is. A receipt already written
+/// without the notice field hashes differently after this change; the affected key can then be reused only by
+/// the walk itself, and a conflict there is still answered as `idempotency_conflict`.
+///
+/// Which two receipts collided (found while fixing test (4)): the walk on the receiving device sends lead->root
+/// and root->grand under the walk's own key (`subsession:<notice_id>:<target>`) and that device's sender
+/// (`session:lead`, the engine's fixed sender), while the A->B relay's receipt lives on the receiving device's
+/// consumer under the relay's key and sender. The collision was between lead->root and root->grand — same key,
+/// same sender, same text and notice=(delivery id), different target — so adding the (identical) notice to the
+/// hash cannot separate that pair; it only keeps a notice send from ever answering the receipt an ordinary
+/// send under the same caller-chosen key wrote.
+///
+/// The walk instead carries the target in the key itself (`subsession:<notice>:<target>`), so each hop has its
+/// own receipt and a retry of one hop (same key, arguments and sender) still replays; notice sends therefore
+/// keep the ordinary hash and `notice` never enters it. The `notice` field below stays so a notice send is
+/// still told apart in the hash from an ordinary send that happened to use the walk's key.
 pub fn delivery_args_hash_with_notice(
     target: &str,
     text: &str,
@@ -189,6 +202,7 @@ pub fn delivery_args_hash_with_notice(
     }
     if let Some(notice) = notice {
         fields.insert("notice".into(), Value::String(notice.to_owned()));
+        fields.remove("target");
     }
     hash_args(&Value::Object(fields))
 }

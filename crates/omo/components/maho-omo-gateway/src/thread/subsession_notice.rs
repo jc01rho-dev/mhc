@@ -1,8 +1,9 @@
 //! A child session's outside send told up its chain of openers (#15221 row 25), hop by hop.
 //!
 //! Upstream counterpart: `thread/subsession-notice.ts`. A device walks the openers its own store knows
-//! and sends each one notice, keyed `subsession-notice:<delivery_id>`, with the `notice` marker in the
-//! envelope header. It stops at the first opener held on another device; that device continues when the
+//! and sends each one notice, keyed `subsession:<notice_id>:<target>` (the target is in the key because a
+//! delivery receipt is keyed by caller-chosen key alone and its args hash holds the target: one shared key
+//! would refuse the second hop), with the `notice` marker in the envelope header. It stops at the first
 //! notice arrives there (`forward_admitted_notice`). A session marks each notice it passed on, so a repeat
 //! or a cycle of openers ends; a mark whose send failed is taken back. Code reads the notice marker only (the
 //! row's envelope, rendered as the header's `notice=`); the English text is for the model.
@@ -113,7 +114,10 @@ async fn walk(
                 format!("{device}/{target}")
             },
             text: text.to_owned(),
-            idempotency_key: format!("subsession-notice:{notice_id}"),
+            // The target is part of the key: a delivery receipt is found by (sender, key) alone and its args hash
+            // holds the target, so one key for every hop refused the second hop with idempotency_conflict. A retry
+            // of this hop alone (same key, arguments and sender) still replays.
+            idempotency_key: format!("subsession:{notice_id}:{target}"),
             notice: notice_id.to_owned(),
         };
         if !local {
@@ -277,8 +281,8 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                ("lead", "dev-a", "subsession-notice:dlv-1", "dlv-1"),
-                ("root", "dev-a", "subsession-notice:dlv-1", "dlv-1"),
+                ("lead", "dev-a", "subsession:dlv-1:lead", "dlv-1"),
+                ("root", "dev-a", "subsession:dlv-1:root", "dlv-1"),
             ]
         );
         assert_eq!(sent[0].text, sent[1].text);
@@ -322,7 +326,7 @@ mod tests {
         let b_sent = b_sent.lock().expect("sent");
         assert_eq!(b_sent.len(), 1);
         assert_eq!(b_sent[0].target, "root");
-        assert_eq!(b_sent[0].idempotency_key, "subsession-notice:dlv-1");
+        assert_eq!(b_sent[0].idempotency_key, "subsession:dlv-1:root");
         assert_eq!(b_sent[0].notice, "dlv-1");
         assert_eq!(b_sent[0].text, arriving.text);
     }

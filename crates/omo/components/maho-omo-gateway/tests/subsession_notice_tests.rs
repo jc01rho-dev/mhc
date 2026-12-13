@@ -243,6 +243,7 @@ impl RemoteThreadPort for RelayPort {
         assert_eq!(options.mode, Some(GatewayDeliveryMode::FollowUp));
         let frame = engine_record("follow_up", &message, None, options.notice.as_deref());
         lock(&self.frames).push((address.clone(), frame.clone()));
+        let _ = notice; // a frame keyed per hop is told apart by its own receipt; the notice rides the envelope
         let mut handed = json!({
             "deliveryId": "relay-1",
             "text": frame["message"],
