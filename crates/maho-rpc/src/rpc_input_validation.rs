@@ -19,6 +19,11 @@ pub const SESSION_CONTEXT_LIMITS: SessionContextLimits = SessionContextLimits {
 /// Session-role policy keys a host reads from the session `context` (capabilities
 /// `memory_write_deny`, `effect_tools_deny`, `tools_exclude`, `supervisor_work_tools`).
 pub const MEMORY_WRITE_CONTEXT_KEY: &str = "memory_write";
+
+/// senpi `open_session.context.approvals`: `"refuse"` refuses every tool call its preset would ask about,
+/// because the session an agent created has nobody attached to answer.
+pub const APPROVALS_CONTEXT_KEY: &str = "approvals";
+pub const APPROVALS_REFUSE: &str = "refuse";
 pub const MEMORY_WRITE_DENY: &str = "deny";
 pub const EFFECT_TOOLS_CONTEXT_KEY: &str = "effect_tools";
 pub const EFFECT_TOOLS_DENY: &str = "deny";
@@ -337,6 +342,14 @@ pub fn session_policy_error(
     context: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Option<String> {
     let context = context?;
+    if let Some(value) = context
+        .get(APPROVALS_CONTEXT_KEY)
+        .filter(|value| value.as_str() != APPROVALS_REFUSE)
+    {
+        return Some(format!(
+            "context {APPROVALS_CONTEXT_KEY} must be \"{APPROVALS_REFUSE}\", got \"{value}\"."
+        ));
+    }
     if let Some(value) = context
         .get(MEMORY_WRITE_CONTEXT_KEY)
         .filter(|value| value.as_str() != MEMORY_WRITE_DENY)

@@ -63,6 +63,10 @@ pub struct PermissionService {
     emitter: PermissionEventEmitter,
     id_counter: u64,
     preset: Option<ActivePermissionPreset>,
+    /// senpi `open_session.context.approvals = "refuse"`: a session an agent created and nobody attaches
+    /// to refuses every tool call its preset would otherwise ask about, instead of waiting for an
+    /// approver that will never come.
+    approvals_refuse: bool,
 }
 fn target_is_protected_store(target: &str, store: &Path) -> bool {
     let target = Path::new(target);
@@ -84,6 +88,7 @@ impl PermissionService {
         preset: Option<ActivePermissionPreset>,
     ) -> Self {
         Self {
+            approvals_refuse: false,
             pending: Vec::new(),
             persisted_approved_count: Cell::new(approved.len()),
             approved_version: RefCell::new(None),
@@ -104,6 +109,29 @@ impl PermissionService {
     /// and more than 16 spellings or 40 hops asks instead (senpi#4351). Remembered approvals match
     /// only the resolved target, so they cannot override a deny from any spelling.
     pub fn decide(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
+        let inner = self.decide_inner(permission, pattern, options);
+        // senpi `open_session.context.approvals="refuse"`: this session has no approver, so a call that
+        // would otherwise ask or be allowed is refused outright instead of waiting for one.
+        if self.approvals_refuse && inner.action != Action::Deny {
+            return Decision {
+                action: Action::Deny,
+                rules: inner.rules,
+            };
+        }
+        inner
+    }
+
+    /// Binds this service to a session opened with `context.approvals = "refuse"`.
+    pub fn refuse_approvals(&mut self) {
+        self.approvals_refuse = true;
+    }
+
+    /// Whether this service is bound to a no-approver session.
+    pub fn approvals_refused(&self) -> bool {
+        self.approvals_refuse
+    }
+
+    fn decide_inner(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         self.refresh_approved();
         let aliases = options.rule_aliases.clone().unwrap_or_default();
         if permission == "external_directory" {
@@ -562,5 +590,37 @@ impl PermissionService {
     }
     pub fn get_approved(&self) -> Ruleset {
         self.approved.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+mod refuse_approvals_tests {
+    use super::*;
+    use crate::types::{Action, Rule, Ruleset};
+
+    /// senpi `open_session.context.approvals = "refuse"`: a no-approver session refuses a call its preset
+    /// would otherwise ask about (and one it would allow), while a call already denied stays denied.
+    #[test]
+    fn a_refuse_approvals_service_refuses_every_other_decision() {
+        let allow_all: Ruleset = vec![Rule {
+            permission: "*".to_owned(),
+            pattern: "*".to_owned(),
+            action: Action::Allow,
+            preset: false,
+        }];
+        let mut service = PermissionService::new(
+            allow_all,
+            Ruleset::new(),
+            crate::events::PermissionEventEmitter::default(),
+        );
+        assert!(!service.approvals_refused());
+        service.refuse_approvals();
+        assert!(service.approvals_refused());
+        let decision = service.decide("bash", "*".to_owned(), &DecisionOptions::default());
+        assert_eq!(
+            decision.action,
+            Action::Deny,
+            "a call the preset allows is still refused with no approver"
+        );
     }
 }
