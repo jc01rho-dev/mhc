@@ -4,7 +4,9 @@
 //! The token a terminal exports is taken out of the environment before anything can start a child, so no tool, MCP
 //! server, subagent or extension process inherits it and registers a resume command of its own.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(test)]
+use std::path::PathBuf;
 
 use crate::program_resume::{ProgramResumeReport, encode_program_resume};
 

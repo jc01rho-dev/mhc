@@ -1,5 +1,7 @@
 use crate::{accounting_hooks::GoalStoreReference, runtime::GoalRuntime};
-use maho_ext_api::{EventKind, EventResult, Extension, ExtensionApi, ExtensionFailure};
+use maho_ext_api::{
+    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ExtensionFailure,
+};
 use std::sync::Arc;
 pub struct GoalExtension {
     pub reference: GoalStoreReference,
