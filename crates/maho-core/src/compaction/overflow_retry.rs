@@ -39,10 +39,20 @@ pub fn estimate_serialized_tokens(text: &str) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// The source message `cut` was cut from, recorded on the cut itself. A message the bound never cut
-/// reads back its own (possibly truncated) text, so a serializer places a cut request at the
-/// message it was cut from, in order (senpi#4079).
-pub const TRUNCATED_FROM_INDEX_KEY: &str = "_cutFromIndex";
+/// Fingerprint of the source message a cut request was cut from, recorded on the cut itself.
+/// A pruning pass changes array indices, so the origin is tracked by content (FNV-1a over the
+/// message JSON) rather than position: a serializer can then place a cut request at the message
+/// it was cut from even after earlier messages were dropped (senpi#4079).
+pub const TRUNCATED_FROM_HASH_KEY: &str = "_cutFromHash";
+
+pub fn message_fingerprint(message: &Value) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in serde_json::to_string(message).unwrap_or_default().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
 pub fn estimate_total_tokens(messages: &[Value]) -> u64 {
     messages.iter().map(estimate_wire_tokens).sum()
 }
@@ -241,11 +251,12 @@ fn truncate_request_to_budget(messages: &[Value], target: u64) -> Option<Vec<Val
                 chars.len() - keep + already_cut
             ),
         );
-        if let Some(origin) = request.get(TRUNCATED_FROM_INDEX_KEY) {
-            truncated[TRUNCATED_FROM_INDEX_KEY] = origin.clone();
-        } else {
-            truncated[TRUNCATED_FROM_INDEX_KEY] = Value::from(index as i64);
-        }
+        let origin_hash = request
+            .get(TRUNCATED_FROM_HASH_KEY)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| message_fingerprint(request));
+        truncated[TRUNCATED_FROM_HASH_KEY] = Value::String(origin_hash);
         if estimate_wire_tokens(&truncated) <= available || keep <= 200 {
             let mut next = messages.to_vec();
             next[index] = truncated;

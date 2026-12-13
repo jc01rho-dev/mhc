@@ -9,7 +9,7 @@
 //! operate on the session's JSON message values.
 
 use super::overflow_retry::{
-    SummarizationOverflowExhaustedError, TRUNCATED_FROM_INDEX_KEY, allow_overflow_retry,
+    SummarizationOverflowExhaustedError, TRUNCATED_FROM_HASH_KEY, allow_overflow_retry,
     bound_summarization_input, estimate_serialized_tokens,
     shrink_summarization_input_for_overflow_retry,
 };
@@ -536,14 +536,14 @@ pub fn serialize_summarization_input(source: &[Value], kept: &[Value]) -> String
         }
         run.clear();
     };
-    for (index, message) in source.iter().enumerate() {
+    for message in source.iter() {
         let candidate = kept.get(next);
         let matches = candidate.is_some_and(|candidate| {
             match candidate
-                .get(TRUNCATED_FROM_INDEX_KEY)
-                .and_then(Value::as_u64)
+                .get(TRUNCATED_FROM_HASH_KEY)
+                .and_then(Value::as_str)
             {
-                Some(origin) => origin as usize == index,
+                Some(origin) => origin == super::overflow_retry::message_fingerprint(message),
                 None => candidate == message,
             }
         });
