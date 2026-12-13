@@ -21374,3 +21374,153 @@ mod request_prefix_admission {
         );
     }
 }
+
+// senpi#5470: a tool_execution_end handler the host stopped waiting on settles before the run's
+// terminal lifecycle record lands; past the settle deadline the record lands anyway.
+fn tool_call_work_order(entries: &[Value]) -> Vec<&str> {
+    entries
+        .iter()
+        .filter(|entry| entry["type"] == "custom")
+        .filter_map(|entry| match entry["customType"].as_str() {
+            Some("marker") => Some("marker"),
+            Some("session-lifecycle") if entry["data"]["state"] == "done" => Some("lifecycle:done"),
+            _ => None,
+        })
+        .collect()
+}
+
+fn gated_tool_end_session() -> (
+    AgentSession,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (fired_tx, fired_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    assistant.stop_reason = StopReason::ToolUse;
+    assistant.content = vec![maho_ai::types::ContentBlock::ToolCall(
+        maho_ai::types::ToolCall {
+            id: "parent".into(),
+            name: "work".into(),
+            arguments: Map::new(),
+            ..Default::default()
+        },
+    )];
+    let session = retry_session(
+        vec![
+            assistant,
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+        ],
+        0,
+    );
+    session.register_tool_definition(
+        test_definition("work"),
+        empty_source_info(),
+        test_tool("work"),
+    );
+    session.set_active_tools_by_name(vec!["work".into()]);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:tool-call-work>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let marker_session = session.weak_accessor();
+    let mut started = Some(started_tx);
+    let mut release = Some(release_rx);
+    let mut fired = Some(fired_tx);
+    extension.handlers.insert(
+        maho_ext_api::EventKind::ToolExecutionEnd,
+        vec![Arc::new(move |_, _| {
+            let started = started.take();
+            let mut release = release.take();
+            let fired = fired.take();
+            let session = marker_session.clone();
+            Box::pin(async move {
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
+                if let Some(release) = release.take() {
+                    let _ = release.await;
+                }
+                if let Some(session) = session() {
+                    session.with_session_manager_mut(|manager| {
+                        manager.append_custom("marker", None);
+                    });
+                }
+                if let Some(fired) = fired {
+                    let _ = fired.send(());
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    let runner = ExtensionRunner::new(
+        vec![extension],
+        Default::default(),
+        Default::default(),
+        test_extension_context(&session),
+    );
+    let bound = session.clone();
+    futures::executor::block_on(async move {
+        bound.set_extension_runner(runner).await;
+    });
+    (session, started_rx, release_tx, fired_tx, fired_rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
+    let (session, started_rx, release_tx, _fired_tx, _fired_rx) = gated_tool_end_session();
+    let pending = session.extension_runner_snapshot();
+    let prompt = tokio::spawn(session.prompt("input", Default::default()));
+    let started = tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+        .await
+        .expect("handler bounded")
+        .expect("handler started");
+    let _ = started;
+    assert_eq!(pending.expect("bound runner").tool_call_work.pending(), 1);
+    session.release_held_extension_handlers_now();
+    let _ = release_tx.send(());
+    prompt.await.expect("prompt task").expect("prompt");
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
+    let (session, started_rx, release_tx, _fired_tx, fired_rx) = gated_tool_end_session();
+    let prompt = tokio::spawn(session.prompt("input", Default::default()));
+    let started = tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+        .await
+        .expect("handler bounded")
+        .expect("handler started");
+    let _ = started;
+    session.release_held_extension_handlers_now();
+    // The terminal record must not land before the settle deadline passes while the handler runs.
+    let watcher_session = session.clone();
+    let idle_seen = tokio::spawn(async move {
+        let mut seen = false;
+        while !seen {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            let entries = watcher_session.with_session_manager(|manager| manager.entries());
+            seen = tool_call_work_order(&entries)
+                .iter()
+                .any(|kind| *kind == "lifecycle:done");
+        }
+        seen
+    });
+    tokio::task::yield_now().await;
+    assert!(!idle_seen.is_finished());
+    tokio::time::advance(std::time::Duration::from_millis(
+        maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS + 1,
+    ))
+    .await;
+    assert!(idle_seen.await.expect("watcher kept polling"));
+    let _ = release_tx.send(());
+    fired_rx.await.expect("handler still tracked");
+    prompt.await.expect("prompt task").expect("prompt");
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["lifecycle:done"]);
+}

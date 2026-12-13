@@ -949,6 +949,35 @@ mod tests {
             self.admitted.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
+    // senpi#8337: an answer over the size or depth cap is refused with invalid_form_response before the dialog's
+    // handler runs; nothing settles.
+    #[tokio::test]
+    async fn an_over_cap_form_answer_is_refused_before_the_handler() {
+        let f = fixture();
+        let result = f.pending();
+        f.requested().await;
+        assert_eq!(f.presented(), McpPresenterReply::Ok(None));
+        let oversized = "x".repeat(crate::mcp_form_schema::MCP_FORM_CONTENT_MAX_BYTES + 1);
+        let mut deep = json!("leaf");
+        for _ in 0..64 {
+            deep = json!([deep]);
+        }
+        for content in [json!({"value": oversized}), json!({"value": deep})] {
+            assert_eq!(
+                f.authority.receive(&f.a, &f.action(content)),
+                McpPresenterReply::Error("invalid_form_response")
+            );
+        }
+        assert_eq!(f.admitted(), 0);
+        // The dialog is still open: a valid answer settles it.
+        assert_eq!(
+            f.authority.receive(&f.a, &f.action(json!({"value":"x"}))),
+            McpPresenterReply::Ok(None)
+        );
+        assert!(result.await.unwrap().human_admission());
+        f.authority.dispose();
+    }
+
     #[tokio::test]
     async fn settles_queued_forms_on_each_cause_without_displaying_them() {
         for cause in ["operation", "presenter", "binding", "timeout"] {

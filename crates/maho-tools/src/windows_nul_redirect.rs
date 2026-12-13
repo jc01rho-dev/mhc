@@ -22,6 +22,9 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
     // redirect: track nesting depth so those `>` are left alone.
     let mut arithmetic_depth: usize = 0;
     let mut bracket_depth: usize = 0;
+    // Depth of `$(` / `<(` expansions and plain subshells still open. A `)` that closes one is part of
+    // a word, so a `#` right after it is not a comment; only an operator `)` at depth zero can start one.
+    let mut paren_depth: usize = 0;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -52,7 +55,8 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
         if ch == '#'
             && (i == 0
                 || chars[i - 1].is_whitespace()
-                || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')'))
+                || matches!(chars[i - 1], ';' | '&' | '|' | '(')
+                || (chars[i - 1] == ')' && paren_depth == 0))
         {
             let end = chars[i..]
                 .iter()
@@ -69,6 +73,18 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             arithmetic_depth += 1;
             out.extend(&chars[i..i + 2]);
             i += 2;
+            continue;
+        }
+        if ch == '(' {
+            paren_depth += 1;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ')' && paren_depth > 0 {
+            paren_depth -= 1;
+            out.push(ch);
+            i += 1;
             continue;
         }
         if ch == '[' && chars.get(i + 1) == Some(&'[') {
@@ -161,6 +177,10 @@ mod tests {
                 "echo kept 2>nul; ls missing-path >NUL 2>&1; echo tail >>nul",
                 "echo kept 2>/dev/null; ls missing-path >/dev/null 2>&1; echo tail >>/dev/null",
             ),
+            // A `)` closing `$(`/`<(`/subshell is part of the word, so `#` after it is no comment.
+            ("echo $(pwd)#x 2>nul", "echo $(pwd)#x 2>/dev/null"),
+            ("diff <(cat a)#x 2>nul", "diff <(cat a)#x 2>/dev/null"),
+            ("(true)#x 2>nul", "(true)#x 2>/dev/null"),
         ] {
             assert_eq!(map_windows_nul_redirects(command), expected, "{command:?}");
         }
@@ -179,6 +199,8 @@ mod tests {
             "cmd # 2>nul",
             "(true)# don't\necho 'x >nul y'",
             "case $x in a)# don't\necho 'x >nul y'",
+            // The operator `)` of a case arm still starts a comment at depth zero.
+            "case $x in a) # 2>nul\nesac",
             "echo $[ 1 > nul ]",
             "cat <<EOF\n2>nul\nEOF",
             // Arithmetic and conditional contexts compare with `>`, they do not redirect.
