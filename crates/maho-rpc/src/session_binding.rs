@@ -619,8 +619,9 @@ pub struct RpcSessionBinding {
     /// senpi#7572: this run's designated-answerer registry, shared with the host that binds it.
     answerers: Option<std::sync::Arc<crate::prompt_answerer::PromptAnswerers>>,
     /// Whether `connection` is attached to this session (senpi `sessionsByConnection`).
-    attached_to: Option<std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
+    attached_to: Option<AttachmentPredicate>,
 }
+pub type AttachmentPredicate = std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
 /// Writes one private `mcp_form_reply` raw to the sending connection, outside every session queue.
 pub type PresenterReply = std::sync::Arc<dyn Fn(Option<&str>, &serde_json::Value) + Send + Sync>;
 /// The connection roles one host (or one worker isolate) keeps, shared with every binding it creates (senpi#3811).
@@ -743,11 +744,14 @@ pub async fn create_rpc_session_binding(
     }
 }
 impl RpcSessionBinding {
+    pub fn set_answerer_presence(&self, present: bool) {
+        self.handler.set_answerer_presence(present);
+    }
     /// senpi#7572: the host's answerer registry and attachment view this binding gates answers by.
     pub fn with_answerers(
         self,
         answerers: std::sync::Arc<crate::prompt_answerer::PromptAnswerers>,
-        attached_to: std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>,
+        attached_to: AttachmentPredicate,
     ) -> Self {
         Self {
             answerers: Some(answerers),
@@ -873,8 +877,11 @@ impl RpcSessionBinding {
             command["type"].as_str(),
             Some("extension_ui_response" | "extension_ui_progress")
         ) && command["secret"] != true
-            && let Some(answerers) = &self.answerers
+            && self.answerers.is_some()
         {
+            let Some(answerers) = self.answerers.as_ref() else {
+                return Ok(());
+            };
             let attached = self
                 .attached_to
                 .as_ref()
@@ -916,6 +923,8 @@ impl RpcSessionBinding {
                 return Ok(());
             }
         }
+        let admitted = crate::prompt_answerer::without_answer_key(command);
+        let command: &serde_json::Value = &admitted;
         let line = serde_json::to_string(command).map_err(|error| error.to_string())?;
         if command["type"] == "extension_ui_response"
             && let Some(connection) = &connection

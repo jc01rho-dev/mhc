@@ -214,6 +214,7 @@ enum SecurityRelay {
 pub enum WorkerControl {
     Display(WorkerDisplay),
     CancelUi,
+    AnswererPresence(bool),
 }
 #[derive(Default)]
 pub struct WorkerControls {

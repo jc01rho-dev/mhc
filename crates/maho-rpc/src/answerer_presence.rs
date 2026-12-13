@@ -64,8 +64,9 @@ impl AnswererPresence {
         }
         state.absent = true;
         let settle = self.settle_raised.clone();
+        let deadline = tokio::time::Instant::now() + self.grace;
         let handle = tokio::task::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ANSWERER_GRACE_MS)).await;
+            tokio::time::sleep_until(deadline).await;
             settle();
         });
         state.cancel = Some(handle.abort_handle());
@@ -97,9 +98,12 @@ mod tests {
     async fn a_prompt_settles_after_the_grace_and_an_answerer_back_cancels_it() {
         let settled = std::sync::Arc::new(AtomicUsize::new(0));
         let counter = settled.clone();
+        let settled_event = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify = settled_event.clone();
         let presence = AnswererPresence::with_grace(
             std::sync::Arc::new(move || {
                 counter.fetch_add(1, Ordering::SeqCst);
+                notify.notify_one();
             }),
             Duration::from_millis(30_000),
         );
@@ -110,10 +114,21 @@ mod tests {
         tokio::time::advance(Duration::from_millis(29_999)).await;
         assert_eq!(settled.load(Ordering::SeqCst), 0);
         tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), settled_event.notified())
+            .await
+            .expect("first settlement");
         assert_eq!(settled.load(Ordering::SeqCst), 1);
         presence.set(false);
         tokio::time::advance(Duration::from_millis(30_000)).await;
+        assert_eq!(settled.load(Ordering::SeqCst), 1);
+        presence.set(true);
+        presence.set(false);
+        tokio::time::advance(Duration::from_millis(30_000)).await;
+        tokio::time::timeout(Duration::from_secs(1), settled_event.notified())
+            .await
+            .expect("second settlement");
         assert_eq!(settled.load(Ordering::SeqCst), 2);
+        presence.set(true);
         presence.set(false);
         presence.set(true);
         assert_eq!(presence.answerer(), None);

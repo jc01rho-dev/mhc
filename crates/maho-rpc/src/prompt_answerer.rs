@@ -187,10 +187,14 @@ impl PromptAnswerers {
     }
 
     /// The connection's socket is gone: it is nobody's answerer any more, and a reconnect presents the key.
-    pub fn forget_connection(&self, connection: &str) {
-        for run in lock(&self.runs).values_mut() {
-            run.designated.remove(connection);
+    pub fn forget_connection(&self, connection: &str) -> Vec<String> {
+        let mut affected = Vec::new();
+        for (session_id, run) in lock(&self.runs).iter_mut() {
+            if run.designated.remove(connection) {
+                affected.push(session_id.clone());
+            }
         }
+        affected
     }
 
     pub fn forget_session(&self, session_id: &str) {
@@ -204,9 +208,40 @@ fn base64_url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// senpi#7572: an admitted answer reaches its run without the `answerKey` it carried, so the key never travels to a
+/// worker process or into the session's own records. Every other command passes through untouched.
+pub fn without_answer_key(command: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    let gated = matches!(
+        command["type"].as_str(),
+        Some("extension_ui_response" | "extension_ui_progress")
+    );
+    if !gated || command.get("answerKey").is_none() {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut stripped = command.clone();
+    if let Some(object) = stripped.as_object_mut() {
+        object.remove("answerKey");
+    }
+    std::borrow::Cow::Owned(stripped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_admitted_answer_loses_its_answer_key_and_other_commands_pass_untouched() {
+        let answer = serde_json::json!({"type":"extension_ui_response","id":"r","answerKey":"k","value":"yes"});
+        assert_eq!(
+            super::without_answer_key(&answer).into_owned(),
+            serde_json::json!({"type":"extension_ui_response","id":"r","value":"yes"})
+        );
+        let attach = serde_json::json!({"type":"attach_session","answerKey":"k"});
+        assert!(matches!(
+            super::without_answer_key(&attach),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     /// senpi#7572 (7572-prompt-answerer.test.ts): only the opener answers; another connection needs the key.
     #[tokio::test]
@@ -241,7 +276,7 @@ mod tests {
         assert!(!answerers.admits("s", Some("other"), true, Some("wrong")));
         assert!(answerers.present("s", Some("other"), Some(&key), true));
         assert!(answerers.is_answerer("s", Some("other"), true));
-        answerers.forget_connection("opener");
+        assert_eq!(answerers.forget_connection("opener"), vec!["s"]);
         assert!(!answerers.is_answerer("s", Some("opener"), true));
         assert_eq!(answerers.take_minted("s").as_deref(), Some(key.as_str()));
         assert_eq!(answerers.take_minted("s"), None);
