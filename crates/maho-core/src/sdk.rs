@@ -219,9 +219,6 @@ pub fn built_in_tools_options(
             shell_path: settings.get_shell_path(),
             shell_env: Some(shell_env.clone()),
             env_passthrough: settings.get_bash_env_scrub_passthrough(),
-            engine_only_names: crate::engine_only_env::engine_only_env_names(
-                &std::env::vars().collect(),
-            ),
             sandbox: Some(settings.get_bash_sandbox()),
             sandbox_agent_dir: Some(std::path::PathBuf::from(settings.agent_dir())),
             operations: Some(Arc::new(DispatcherBashOperations {
@@ -233,9 +230,6 @@ pub fn built_in_tools_options(
         powershell: maho_tools::bash::BashToolOptions {
             shell_env: Some(shell_env),
             env_passthrough: settings.get_bash_env_scrub_passthrough(),
-            engine_only_names: crate::engine_only_env::engine_only_env_names(
-                &std::env::vars().collect(),
-            ),
             ..Default::default()
         },
         write: maho_tools::write::WriteToolOptions {

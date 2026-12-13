@@ -616,7 +616,7 @@ mod refuse_approvals_tests {
         assert!(!service.approvals_refused());
         service.refuse_approvals();
         assert!(service.approvals_refused());
-        let decision = service.decide("bash", "*".to_owned(), &DecisionOptions::default());
+        let decision = service.decide("bash", "*", &DecisionOptions::default());
         assert_eq!(
             decision.action,
             Action::Deny,
