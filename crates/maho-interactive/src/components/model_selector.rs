@@ -137,6 +137,13 @@ pub struct ModelSelectorComponent {
     scoped_models: Vec<ScopedModelItem>,
     scope: ModelScope,
     terminal_rows: Option<usize>,
+    /// senpi `ModelSelectorLayout` (senpi#7411): rows the screen keeps below the picker, shared with the mode
+    /// that mounts it, so the picker can keep itself within one screen and never rewrite rows above it.
+    rows_below: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+    /// The list length that keeps the whole picker plus the rows below it within the terminal height.
+    fitted_max_visible: Option<usize>,
+    /// Model rows the last render showed, for the fit pass.
+    shown_model_rows: usize,
     runtime_key: u64,
     /// Search rows for `active_models`, rebuilt only when that vec changes.
     search_items: Vec<ModelSearchItem>,
@@ -194,6 +201,9 @@ impl ModelSelectorComponent {
             scoped_models,
             scope,
             terminal_rows,
+            rows_below: None,
+            fitted_max_visible: None,
+            shown_model_rows: 0,
             runtime_key,
             search_items: Vec::new(),
             focused: false,
@@ -486,8 +496,15 @@ impl ModelSelectorComponent {
             .min(self.filtered_models.len().saturating_sub(1));
     }
 
+    /// The list never shrinks below one model (senpi#7411): at phone width the picker's own hint lines wrap and
+    /// leave room for only a couple of models on a short screen.
+    pub fn set_rows_below(&mut self, rows_below: std::rc::Rc<std::cell::Cell<usize>>) {
+        self.rows_below = Some(rows_below);
+    }
+
     fn max_visible(&self) -> usize {
-        self.terminal_rows.map_or(10, |rows| (rows / 2).max(5))
+        let default_max_visible = self.terminal_rows.map_or(10, |rows| (rows / 2).max(5));
+        default_max_visible.min(self.fitted_max_visible.unwrap_or(default_max_visible))
     }
 
     fn visible_range(&self) -> (usize, usize) {
@@ -556,8 +573,9 @@ impl ModelSelectorComponent {
     }
 }
 
-impl Component for ModelSelectorComponent {
-    fn render(&mut self, width: usize) -> Vec<String> {
+impl ModelSelectorComponent {
+    /// The picker rows themselves; `render` fits them to the screen (senpi#7411).
+    fn render_body(&mut self, width: usize) -> Vec<String> {
         let mut lines = vec![
             dynamic_border(&self.theme, ThemeColor::Border, width),
             String::new(),
@@ -585,6 +603,7 @@ impl Component for ModelSelectorComponent {
         lines.push(String::new());
 
         let (start_index, end_index) = self.visible_range();
+        self.shown_model_rows = end_index - start_index;
         if start_index > 0 {
             lines.extend(
                 Text::with_padding(
@@ -691,6 +710,45 @@ impl Component for ModelSelectorComponent {
 
         lines.push(String::new());
         lines.push(dynamic_border(&self.theme, ThemeColor::Border, width));
+        lines
+    }
+}
+
+impl Component for ModelSelectorComponent {
+    /// The picker replaces the editor below the transcript. If it is taller than the screen minus the rows below
+    /// it, its top rows scroll into the terminal's scrollback; closing it then shrinks the document with its
+    /// first changed row above the screen, which the renderer can only show by clearing the scrollback and
+    /// replaying the whole transcript - a full-screen flash, worst over a remote link (senpi#7411). So the model
+    /// list is shortened until the picker fits.
+    fn render(&mut self, width: usize) -> Vec<String> {
+        let mut lines = self.render_body(width);
+        let Some(rows) = self.terminal_rows else {
+            return lines;
+        };
+        let Some(rows_below) = self.rows_below.clone() else {
+            return lines;
+        };
+        let budget = rows.saturating_sub(rows_below.get());
+        // Resizing the list can add or drop a "more above/below" row, so it settles within a few passes. A list
+        // shortened earlier grows back when the screen gets taller (a phone keyboard closing).
+        for _ in 0..3 {
+            let overflow = lines.len() > budget;
+            if overflow && self.shown_model_rows <= MIN_VISIBLE_MODELS {
+                break;
+            }
+            let non_list_rows = lines.len().saturating_sub(self.shown_model_rows);
+            let target = budget.saturating_sub(non_list_rows).max(MIN_VISIBLE_MODELS);
+            let next = if overflow {
+                target.min(self.shown_model_rows.saturating_sub(1))
+            } else {
+                target
+            };
+            if !overflow && self.fitted_max_visible.is_some_and(|fitted| next <= fitted) {
+                break;
+            }
+            self.fitted_max_visible = Some(next);
+            lines = self.render_body(width);
+        }
         lines
     }
 
@@ -954,6 +1012,40 @@ mod tests {
             conversions(),
             before,
             "filtering after a scope change does not re-convert"
+        );
+    }
+
+    /// senpi#7411: the picker shortens its list until it fits above the rows the screen keeps below it, so its
+    /// own top rows never scroll into the scrollback. Closing it then never shrinks a document whose first
+    /// changed row is above the screen - the case the renderer can only show by replaying the transcript.
+    #[test]
+    fn the_picker_shortens_its_list_to_fit_above_the_rows_below_it() {
+        let models: Vec<ModelEntry> = (0..40)
+            .map(|index| entry("OpenAI", &format!("model-{index}"), "Model"))
+            .collect();
+        let mut component = selector(models, FavoriteModelIds::default(), Vec::new());
+        assert_eq!(component.terminal_rows, Some(24));
+        // Half of 24 rows would be 12 models, plus the picker's own chrome, plus a footer of 2: too tall.
+        let rows_below = std::rc::Rc::new(std::cell::Cell::new(2));
+        component.set_rows_below(rows_below);
+        let lines = component.render(80);
+        assert!(
+            lines.len() <= 24,
+            "the picker must fit one screen, got {} rows",
+            lines.len()
+        );
+        assert!(
+            component.shown_model_rows >= MIN_VISIBLE_MODELS,
+            "the list never shrinks below one model"
+        );
+        // A taller screen grows the list back (a phone keyboard closing).
+        let fitted = component.fitted_max_visible;
+        component.terminal_rows = Some(60);
+        let grown = component.render(80);
+        assert!(grown.len() <= 60);
+        assert!(
+            component.fitted_max_visible >= fitted,
+            "a taller screen never keeps the shorter list"
         );
     }
 }
