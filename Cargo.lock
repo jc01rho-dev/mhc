@@ -6933,7 +6933,7 @@ dependencies = [
 name = "maho-tui"
 version = "0.0.0"
 dependencies = [
- "base64",
+ "base64 0.22.1",
  "clipboard-win",
  "crossterm",
  "crossterm_winapi",
