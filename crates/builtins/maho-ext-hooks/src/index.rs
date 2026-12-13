@@ -1,5 +1,5 @@
 use crate::command_runner::{CommandHookRunOptions, run_command_hook};
-use crate::config_loader::{HookConfigLoaderOptions, load_hook_config_files};
+use crate::config_loader::{HookConfigLoaderOptions, load_hook_config_sources_async};
 use crate::dispatcher::{
     HookDispatchDecision, HookDispatchResult, dispatch_hook_event_with_status,
 };
@@ -41,17 +41,19 @@ fn source_options(ctx: &ExtensionContext) -> Result<HookConfigLoaderOptions, Ext
         runtime_hook_source_paths: paths(&sources.runtime_hook_source_paths),
     })
 }
-pub fn refresh_state(ctx: &ExtensionContext) -> Result<HookRuntimeState, ExtensionFailure> {
-    load_state(ctx, false)
+pub async fn refresh_state(ctx: &ExtensionContext) -> Result<HookRuntimeState, ExtensionFailure> {
+    load_state(ctx, false).await
 }
 /// Trust state is only consulted for matched handlers, so dispatch skips reading it when no hook is configured.
-fn load_state(
+async fn load_state(
     ctx: &ExtensionContext,
     skip_trust_without_handlers: bool,
 ) -> Result<HookRuntimeState, ExtensionFailure> {
     let options = source_options(ctx)?;
+    // PERF-DIVERGENCE(senpi hooks index.ts): upstream refreshState reads the hook sources with
+    // readFileSync; this port reads them with the async loader so the executor is not blocked.
     let (parsed, held_back) = without_untrusted_project_handlers(
-        load_hook_config_files(&options),
+        load_hook_config_sources_async(&options).await,
         ctx.is_project_trusted(),
     );
     let storage = FileHookStateStorage::new(
@@ -89,7 +91,7 @@ async fn refresh_notification_state(
 ) -> Result<HookRuntimeState, ExtensionFailure> {
     let options = source_options(ctx)?;
     let (parsed, held_back) = without_untrusted_project_handlers(
-        crate::config_loader::load_hook_config_sources_async(&options).await,
+        load_hook_config_sources_async(&options).await,
         ctx.is_project_trusted(),
     );
     let storage = FileHookStateStorage::new(
@@ -160,7 +162,7 @@ async fn dispatch_with(
     {
         cached_tool_state(ctx, cache)?
     } else {
-        load_state(ctx, true)?
+        load_state(ctx, true).await?
     };
     if input.get("event").and_then(serde_json::Value::as_str) == Some("SessionStart")
         && let Some(notice) =
