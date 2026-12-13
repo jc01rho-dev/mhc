@@ -372,6 +372,12 @@ impl Consumer {
         // before the limit was wired, and the failure is reported, so the sender never waits on a delivery nobody
         // answered.
         let chain_count_limit = (self.chain_count_limit)(cwd).map(|limit| limit as i64);
+        // #15221 row 25: the sender's relay frame names the outside send a sub-session notice reports.
+        let notice = event
+            .record
+            .get("notice")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let outcome = self
             .store
             .intake(&IntakeRequest {
@@ -386,6 +392,7 @@ impl Consumer {
                 },
                 target_session_kind: "interactive".to_owned(),
                 chain_count_limit,
+                notice,
             })
             .map_err(|error| error.to_string())?;
         let (delivery_id, row_id, ledger_id, queue_position, deduplicated) = match outcome {

@@ -642,13 +642,80 @@ impl GatewayStoreApi for SqliteGatewayStore {
         now: i64,
     ) -> Result<(), StoreError> {
         self.checked(|ctx| {
-            super::store_extension_session_ops::record_thread_creation(
+            super::store_ledger_ops::record_thread_creation(
                 ctx,
+                &super::store_ledger_ops::ThreadCreationRequest {
+                    creator_durable_id: record.creator_durable_id.clone(),
+                    created_durable_id: record.created_durable_id.clone(),
+                    creator_device: record.creator_device.clone(),
+                    created_device: record.created_device.clone(),
+                },
                 now,
-                &record.creator_durable_id,
-                &record.created_durable_id,
             )
         })
+    }
+
+    fn thread_opener(
+        &self,
+        created: &str,
+    ) -> Result<Option<super::store_ledger_ops::ThreadOpener>, StoreError> {
+        self.checked(|ctx| super::store_ledger_ops::thread_opener(ctx, created))
+    }
+
+    fn thread_openers(
+        &self,
+        created: &[String],
+    ) -> Result<BTreeMap<String, super::store_ledger_ops::ThreadOpener>, StoreError> {
+        self.checked(|ctx| super::store_ledger_ops::thread_openers(ctx, created))
+    }
+
+    fn thread_children(
+        &self,
+        creator: &str,
+    ) -> Result<Vec<super::store_ledger_ops::ThreadChild>, StoreError> {
+        self.checked(|ctx| super::store_ledger_ops::thread_children(ctx, creator))
+    }
+
+    fn hand_over_thread(
+        &self,
+        request: &super::store_ledger_ops::HandOverRequest,
+        now: i64,
+    ) -> Result<super::store_ledger_ops::HandOverResult, StoreError> {
+        self.checked(|ctx| super::store_ledger_ops::hand_over_thread(ctx, request, now))
+    }
+
+    fn set_thread_metadata(
+        &self,
+        durable_id: &str,
+        value: &Value,
+        updated_by: Option<&str>,
+        now: i64,
+    ) -> Result<super::store_ledger_ops::SetMetadataResult, StoreError> {
+        self.checked(|ctx| {
+            super::store_ledger_ops::set_thread_metadata(ctx, durable_id, value, updated_by, now)
+        })
+    }
+
+    fn thread_metadata(
+        &self,
+        durable_id: &str,
+    ) -> Result<Option<super::store_ledger_ops::ThreadMetadata>, StoreError> {
+        self.checked(|ctx| super::store_ledger_ops::thread_metadata(ctx, durable_id))
+    }
+
+    fn mark_notice_seen(
+        &self,
+        durable_id: &str,
+        notice_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        self.checked(|ctx| {
+            super::store_ledger_ops::mark_notice_seen(ctx, durable_id, notice_id, now)
+        })
+    }
+
+    fn forget_notice_seen(&self, durable_id: &str, notice_id: &str) -> Result<(), StoreError> {
+        self.checked(|ctx| super::store_ledger_ops::forget_notice_seen(ctx, durable_id, notice_id))
     }
 }
 
