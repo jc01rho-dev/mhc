@@ -3236,6 +3236,11 @@ pub struct InputEvent {
     pub source: InputSource,
     pub streaming_behavior: Option<StreamingBehavior>,
 }
+/// Options of `set_active_tools_with_options` (senpi `setActiveTools(names, { respectDefaultTools })`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetActiveToolsOptions {
+    pub respect_default_tools: bool,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionHandlerOptions {
     pub preview_safe: bool,
@@ -4715,6 +4720,19 @@ pub trait ExtensionSessionActions: Send + Sync {
     ) -> ExecuteToolFuture<'a>;
     fn get_active_tools(&self) -> Result<Vec<String>, ExtensionFailure>;
     fn set_active_tools(&self, names: Vec<String>) -> Result<(), ExtensionFailure>;
+    /// With `respect_default_tools` the host applies its tool-selection policy: a built-in tool that is neither
+    /// already active nor in the session's default selection is not enabled.
+    ///
+    /// The default implementation ignores the option and behaves as `set_active_tools`: it is for hosts that have
+    /// no tool-selection policy (the test doubles). The production `AgentSession` host overrides it and applies the
+    /// policy, so a host that does have one must override this method too.
+    fn set_active_tools_with_options(
+        &self,
+        names: Vec<String>,
+        _options: SetActiveToolsOptions,
+    ) -> Result<(), ExtensionFailure> {
+        self.set_active_tools(names)
+    }
     fn refresh_tools(&self) -> Result<(), ExtensionFailure>;
     fn install_registered_tool(&self, _tool: RegisteredTool) -> Result<(), ExtensionFailure> {
         self.refresh_tools()
@@ -7159,6 +7177,15 @@ impl ExtensionApi {
     }
     pub fn set_active_tools(&self, names: Vec<String>) -> Result<(), ExtensionFailure> {
         self.runtime.session_actions()?.set_active_tools(names)
+    }
+    pub fn set_active_tools_with_options(
+        &self,
+        names: Vec<String>,
+        options: SetActiveToolsOptions,
+    ) -> Result<(), ExtensionFailure> {
+        self.runtime
+            .session_actions()?
+            .set_active_tools_with_options(names, options)
     }
     pub fn refresh_tools(&self) -> Result<(), ExtensionFailure> {
         self.runtime.session_actions()?.refresh_tools()

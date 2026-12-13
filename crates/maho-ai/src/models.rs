@@ -125,6 +125,8 @@ pub enum ModelsErrorCode {
     OAuth,
     /// Recorded risk consent is missing for an impersonating provider (mhc divergence SD-4).
     ConsentRequired,
+    /// A sign-out of a store linked from another account's agent dir: refused, nothing changed (senpi#7815).
+    LinkedSignIn,
 }
 
 impl ModelsErrorCode {
@@ -137,6 +139,7 @@ impl ModelsErrorCode {
             ModelsErrorCode::Auth => "auth",
             ModelsErrorCode::OAuth => "oauth",
             ModelsErrorCode::ConsentRequired => "provider_consent_required",
+            ModelsErrorCode::LinkedSignIn => "linked_signin",
         }
     }
 }

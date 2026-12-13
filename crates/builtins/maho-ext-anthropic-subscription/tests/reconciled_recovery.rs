@@ -431,6 +431,7 @@ fn preset_append_composes_agent_skills_and_project_rule_blocks() {
         config_directory: ".omo",
         tools: None,
         executable: None,
+        session_id: None,
     })
     .expect("query configuration");
     let append = options["systemPrompt"]["append"]
@@ -1729,6 +1730,7 @@ fn full_prompt_and_override_file_are_projected_by_query_options() {
         config_directory: ".senpi",
         tools: None,
         executable: None,
+        session_id: None,
     })
     .expect("full options");
     assert_eq!(options["systemPrompt"], prompt);
@@ -1750,6 +1752,7 @@ fn full_prompt_and_override_file_are_projected_by_query_options() {
         config_directory: ".senpi",
         tools: None,
         executable: None,
+        session_id: None,
     })
     .expect("override options");
     assert_eq!(options["systemPrompt"], "override prompt");

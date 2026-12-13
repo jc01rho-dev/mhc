@@ -53,6 +53,8 @@ pub struct QueryOptionsInput<'a> {
     pub config_directory: &'a str,
     pub tools: Option<&'a [String]>,
     pub executable: Option<&'a str>,
+    /// senpi `input.sessionId`: scopes the opaque skill locations the catalog advertises.
+    pub session_id: Option<&'a str>,
 }
 pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result<Value> {
     crate::session_cwd::require_anthropic_subscription_cwd(Some(input.cwd))?;
@@ -62,10 +64,11 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
         "preset-append" => {
             let append = [
                 crate::prompt_append::agents(input.cwd, input.agent_dir, input.config_directory),
-                crate::prompt_append::skills(
+                crate::prompt_append::skills_with_session(
                     prompt,
                     &input.agent_dir.join("skills"),
                     &input.cwd.join(input.config_directory).join("skills"),
+                    input.session_id,
                 ),
                 crate::prompt_append::project_rules(prompt).map(str::to_owned),
             ]
@@ -272,6 +275,7 @@ mod tests {
             config_directory: ".omo",
             tools: None,
             executable: Some("/synthetic/claude"),
+            session_id: None,
         })
         .expect("configuration");
         assert_eq!(options["systemPrompt"], " exact prompt\n");
@@ -301,6 +305,7 @@ mod tests {
                 config_directory: ".omo",
                 tools: None,
                 executable: None,
+                session_id: None,
             })
             .expect("configuration")
         };
@@ -347,6 +352,7 @@ mod tests {
             config_directory: ".omo",
             tools: None,
             executable: None,
+            session_id: None,
         };
         let options = build_query_configuration(input(directory.path())).expect("configuration");
         assert_eq!(options["env"]["CLAUDE_CODE_DISABLE_AUTO_MEMORY"], "1");
