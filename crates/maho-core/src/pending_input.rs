@@ -143,6 +143,7 @@ fn reduce_lifecycle(current: &PendingInput, event: &PendingInputEvent) -> Pendin
                 current,
                 DeliveryCertainty::Uncertain,
                 "the delivering owner was lost",
+                None,
             ),
         ),
         PendingInputEvent::Witnessed { attempt_id } => when(
@@ -166,6 +167,7 @@ fn reduce_lifecycle(current: &PendingInput, event: &PendingInputEvent) -> Pendin
                 current,
                 DeliveryCertainty::Uncertain,
                 "torn down during handoff",
+                None,
             ),
         ),
         PendingInputEvent::Cancel {
@@ -196,6 +198,7 @@ fn cancel(
                 current,
                 DeliveryCertainty::Uncertain,
                 "stopped before the handoff was confirmed",
+                None,
             ))
         } else {
             unchanged(Some(current))
@@ -240,6 +243,7 @@ fn rebind(
             &rebound,
             DeliveryCertainty::Uncertain,
             "the session reopened during handoff",
+            None,
         ));
     }
     rebound.attempt = None;
