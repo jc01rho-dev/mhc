@@ -1030,6 +1030,116 @@ async fn session_before_last_non_cancel_result_wins() {
     assert_eq!(result.reason.as_deref(), Some("b"));
 }
 #[tokio::test]
+async fn a_reported_tool_result_runs_only_the_matching_tool_result_handlers() {
+    // senpi#7232: a tool reports work it already did; the handlers run for it as for a real call's result, under
+    // the id `<calling id>/reported-<n>`, and no tool_call handler is asked.
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let recorder = {
+        let seen = Arc::clone(&seen);
+        move |kind: EventKind| -> ExtensionHandler {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |event, _| {
+                let seen = Arc::clone(&seen);
+                let kind = kind;
+                Box::pin(async move {
+                    match event {
+                        ExtensionEvent::ToolResult(result) if kind == EventKind::ToolResult => {
+                            seen.lock().unwrap().push((
+                                result.tool_call_id.clone(),
+                                result.input["path"].as_str().unwrap_or_default().into(),
+                            ));
+                            Ok(EventResult::ToolResult(ToolResultEventResult {
+                                is_error: Some(false),
+                                ..Default::default()
+                            }))
+                        }
+                        ExtensionEvent::ToolCall(_) => {
+                            seen.lock()
+                                .unwrap()
+                                .push(("tool_call".into(), String::new()));
+                            Ok(EventResult::None)
+                        }
+                        _ => Ok(EventResult::None),
+                    }
+                })
+            })
+        }
+    };
+    let mut runner = runner(vec![
+        extension("a", EventKind::ToolResult, recorder(EventKind::ToolResult)),
+        extension("b", EventKind::ToolCall, recorder(EventKind::ToolCall)),
+    ]);
+    let outcome = report_tool_result_with(
+        &mut runner,
+        "call-7",
+        1,
+        ReportedToolResult {
+            tool_name: "write".into(),
+            input: serde_json::json!({ "path": "notes.md" }),
+            content: vec![ToolContent::text("wrote notes.md")],
+            details: None,
+            is_error: false,
+        },
+    )
+    .await;
+
+    assert_eq!(outcome.tool_call_id, "call-7/reported-1");
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("call-7/reported-1".to_owned(), "notes.md".to_owned())],
+        "no tool_call handler runs for a reported result"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_reported_tool_result_handler_is_listed_and_the_others_still_run() {
+    let ran: Arc<Mutex<Vec<String>>> = Arc::default();
+    let failing: ExtensionHandler = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_, _| {
+            let ran = Arc::clone(&ran);
+            Box::pin(async move {
+                ran.lock().unwrap().push("failing".into());
+                Err(ExtensionFailure::new("handler exploded"))
+            })
+        })
+    };
+    let succeeding: ExtensionHandler = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_, _| {
+            let ran = Arc::clone(&ran);
+            Box::pin(async move {
+                ran.lock().unwrap().push("succeeding".into());
+                Ok(EventResult::None)
+            })
+        })
+    };
+    let mut runner = runner(vec![
+        extension("a", EventKind::ToolResult, failing),
+        extension("b", EventKind::ToolResult, succeeding),
+    ]);
+    let outcome = report_tool_result_with(
+        &mut runner,
+        "call-8",
+        1,
+        ReportedToolResult {
+            tool_name: "write".into(),
+            input: serde_json::json!({}),
+            content: vec![ToolContent::text("wrote")],
+            details: None,
+            is_error: false,
+        },
+    )
+    .await;
+
+    assert_eq!(ran.lock().unwrap().as_slice(), ["failing", "succeeding"]);
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].extension_path, "a");
+    assert!(outcome.failures[0].error.contains("handler exploded"));
+}
+
+#[tokio::test]
 async fn tool_result_content_chains() {
     let handler = |text: &'static str| -> ExtensionHandler {
         Arc::new(move |event, _| {

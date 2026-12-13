@@ -1352,17 +1352,6 @@ pub trait ModelRegistry: Send + Sync {
     ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
         self.get_api_key_and_headers(model)
     }
-    /// senpi `getApiKeyAndHeaders(model, { sessionId })` (senpi#3924): auth for a provider call a session makes outside
-    /// its turns (compaction, /btw, look-at, cache keepalive, web search, image generation), resolved as the account
-    /// that session's turns use. The default resolves as for a session-less caller; the production registry overrides
-    /// it.
-    fn get_api_key_and_headers_for_session<'a>(
-        &'a self,
-        model: &'a Model,
-        _session_id: &'a str,
-    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
-        self.get_api_key_and_headers(model)
-    }
     fn get_credential_accounts<'a>(
         &'a self,
         _provider: &'a str,
@@ -1905,6 +1894,21 @@ pub trait ExtensionContextActions: Send + Sync {
     fn is_compacting(&self) -> bool;
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision>;
     fn shutdown(&self);
+    /// senpi `ctx.reportToolResult()` (senpi#7232): run the session's `tool_result` handlers for work a tool
+    /// already did outside the pipeline. Hosts that cannot reach the dispatch refuse instead of pretending.
+    fn report_tool_result(
+        &self,
+        caller_id: &str,
+        ordinal: u32,
+        report: ReportedToolResult,
+    ) -> ExtensionFuture<'_, ReportedToolResultOutcome> {
+        let _ = (caller_id, ordinal, report);
+        Box::pin(async {
+            Err(ExtensionFailure::new(
+                "This host cannot report a tool result from an extension",
+            ))
+        })
+    }
     fn get_context_usage(&self) -> Option<ContextUsage>;
     fn get_compaction_settings(&self) -> CompactionSettings;
     /// senpi `ctx.getCompactionModel()`: the summarizer model (`compaction.model` override when usable).
@@ -2868,6 +2872,24 @@ impl ExtensionContext {
     pub fn shutdown(&self) -> Result<(), ExtensionFailure> {
         self.actions()?.shutdown();
         Ok(())
+    }
+    /// senpi `ctx.reportToolResult()` (senpi#7232): run the session's `tool_result` handlers for work this call
+    /// already did outside the tool pipeline, for example a file a codemode cell wrote on its own. No tool runs and
+    /// no `tool_call` handler is asked, so nothing is written twice, prompted twice or blocked. The event carries
+    /// the id `<calling id>/reported-<n>` and the calling id as its parent. Never fails for a handler: a handler
+    /// that throws, times out or is interrupted is listed in `failures` while the others still run.
+    pub async fn report_tool_result(
+        &self,
+        caller_id: &str,
+        ordinal: u32,
+        report: ReportedToolResult,
+    ) -> Result<ReportedToolResultOutcome, ExtensionFailure> {
+        let result = self
+            .actions()?
+            .report_tool_result(caller_id, ordinal, report)
+            .await?;
+        self.actions()?;
+        Ok(result)
     }
     pub fn get_context_usage(&self) -> Result<Option<ContextUsage>, ExtensionFailure> {
         Ok(self.actions()?.get_context_usage())
@@ -4596,6 +4618,37 @@ pub trait ExtensionActions: Send + Sync {
         self.send_message(message, options)?;
         Ok(MessageDeliveryReceipt::delivered())
     }
+}
+
+/// Work a running tool did outside the tool pipeline, reported as the result of a call that never ran
+/// (senpi#7232).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportedToolResult {
+    /// The tool the result stands for, for example `write`.
+    pub tool_name: String,
+    /// The arguments such a call would have carried; `tool_result` handlers read them as the event's input.
+    pub input: JsonValue,
+    pub content: Vec<ToolContent>,
+    pub details: Option<JsonValue>,
+    pub is_error: bool,
+}
+
+/// One `tool_result` handler that did not complete for a reported result (senpi#7232).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedToolResultFailure {
+    pub extension_path: String,
+    pub error: String,
+}
+
+/// What `report_tool_result` ran and what the handlers answered (senpi#7232).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReportedToolResultOutcome {
+    /// The id the event carried: `<calling id>/reported-<n>`.
+    pub tool_call_id: String,
+    /// What the handlers changed; `None` when none changed anything.
+    pub result: Option<ToolResultEventResult>,
+    /// Handlers that threw, timed out or were interrupted; the others still ran.
+    pub failures: Vec<ReportedToolResultFailure>,
 }
 
 #[derive(Clone, Default)]
