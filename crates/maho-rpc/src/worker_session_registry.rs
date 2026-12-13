@@ -775,7 +775,7 @@ impl WorkerSessionRegistry {
             if let Some(path)=state.and_then(|state|state["sessionFile"].as_str()).map(str::to_owned).or_else(||entry.session_path.clone()){row["sessionPath"]=path.into();}
             if let Some(name)=state.and_then(|state|state["sessionName"].as_str()){row["name"]=name.into();}
             if state.is_some_and(|state|state["isStreaming"]==true) && let Some(wait)=state.and_then(|state|state.get("retryWait")).and_then(|value|serde_json::from_value::<maho_core::retry_wait::RetryWait>(value.clone()).ok()) && let Ok(redacted)=serde_json::to_value(maho_core::retry_wait::redacted_retry_wait(&wait)){row["waiting"]=redacted;}
-            if let Some(hold)=state.and_then(|state|state.get("holds")).and_then(|holds|serde_json::from_value::<Vec<maho_core::engine_turn_hold::SessionHold>>(holds.clone()).ok()).and_then(|holds|crate::session_row_hold::session_row_hold(&holds,state.map_or(0,|state|state["pausedHeldInputCount"].as_u64().unwrap_or(0) as usize))) && let Ok(value)=serde_json::to_value(&hold){row["hold"]=value;}
+            if let Some(hold)=state.and_then(crate::session_row_hold::worker_state_row_hold) && let Ok(value)=serde_json::to_value(&hold){row["hold"]=value;}
             if include_workers{row["context"]=serde_json::Value::Object(crate::session_context_patch::published_session_context(&entry.identity.context,entry.context_overlay.as_ref()));}
             row
         }).collect()
@@ -894,6 +894,46 @@ mod tests {
             },
         );
         registry
+    }
+    /// senpi#7583: a worker row carries the hold its published state reports (the state builder's own `holds`), and
+    /// no `hold` key for `holds: null` or holds this host cannot read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_row_reports_the_hold_its_published_state_carries() {
+        let session = crate::connection_handler::test_support::session();
+        session.hold_automatic_turns();
+        let held = crate::connection_handler::build_rpc_session_state(&session, None);
+        for (state, reported) in [
+            (held, true),
+            (serde_json::json!({"sessionId": "w", "holds": null}), false),
+            (
+                serde_json::json!({"sessionId": "w", "holds": [{"kind": "bogus"}]}),
+                false,
+            ),
+        ] {
+            let registry = registry_with_entry(RpcSessionState::Open, 1);
+            lock(&registry.state)
+                .entries
+                .get("rpc-1")
+                .expect("entry")
+                .worker
+                .install_snapshot_for_test(crate::session_worker_protocol::WorkerSnapshot {
+                    state,
+                    session_path: None,
+                    live_session_paths: Vec::new(),
+                    busy: false,
+                    handoff_busy: None,
+                    streaming: false,
+                });
+            let rows = registry.list_sessions(true);
+            let row = &rows[0];
+            assert_eq!(row.get("hold").is_some(), reported, "{row}");
+            if reported {
+                assert_eq!(row["hold"]["kind"], "unattended", "{row}");
+                assert_eq!(row["hold"]["key"], "host-drain", "{row}");
+                assert_eq!(row["hold"]["queueDepth"], 0, "{row}");
+            }
+        }
     }
     #[tokio::test]
     async fn an_open_naming_a_quarantined_session_is_refused_with_retry_detail() {
