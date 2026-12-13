@@ -80,6 +80,121 @@ pub fn normalize_resource_url(server_url: &str) -> String {
     }
     text
 }
+/// The RFC 8707 resource indicator for one MCP server, sent byte for byte on every authorization, code
+/// exchange, refresh and client-credentials request. `Some` when the protected resource metadata names one;
+/// metadata naming another origin, or a path that is not a prefix of the server's, is refused (RFC 9728
+/// section 3.3): a token for that audience would be sent to this server. `checkResourceAllowed` upstream:
+/// same origin, and one path a prefix of the other.
+pub fn select_mcp_resource(
+    server_url: &str,
+    resource_metadata: &Value,
+    server_name: &str,
+) -> Result<Option<String>, OAuthRequestError> {
+    let Some(named) = resource_metadata
+        .get("resource")
+        .and_then(Value::as_str)
+        .filter(|named| !named.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !resource_names_this_server(server_url, named) {
+        return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::ResourceMismatch,
+            format!(
+                "MCP server {server_name} ({server_url}) publishes protected resource metadata for {named}; refusing to request a token for another resource."
+            ),
+        ))));
+    }
+    Ok(Some(named.to_owned()))
+}
+/// `checkResourceAllowed` of the MCP SDK: same origin, and with trailing slashes dropped the paths are equal or
+/// one is a path-prefix of the other (`/mcp` and `/mcp/sub`, never `/mcp` and `/mcpx`).
+fn resource_names_this_server(server_url: &str, named: &str) -> bool {
+    let (Ok(server), Ok(resource)) = (url::Url::parse(server_url), url::Url::parse(named)) else {
+        return false;
+    };
+    if server.origin() != resource.origin() {
+        return false;
+    }
+    let trim = |path: &str| path.trim_end_matches('/').to_owned();
+    let (server_path, resource_path) = (trim(server.path()), trim(resource.path()));
+    if resource_path.is_empty() {
+        return true;
+    }
+    if server_path == resource_path {
+        return true;
+    }
+    server_path.starts_with(&format!("{resource_path}/"))
+        || resource_path.starts_with(&format!("{server_path}/"))
+}
+/// The resource a token request carries, and whether the protected resource metadata named it: the metadata's
+/// string verbatim when it names this server (senpi#7875 D-04: a server comparing byte for byte accepts only
+/// that), else the stored value, else `normalize_resource_url` of the server URL.
+pub fn request_resource(
+    server_url: &str,
+    info: &OAuthServerInfo,
+    stored: Option<&str>,
+    server_name: &str,
+) -> Result<(String, bool), OAuthRequestError> {
+    if let Some(named) = select_mcp_resource(server_url, &info.resource_metadata, server_name)? {
+        return Ok((named, true));
+    }
+    let resource = stored
+        .map(str::to_owned)
+        .unwrap_or_else(|| normalize_resource_url(server_url));
+    Ok((resource, false))
+}
+/// The `resource_metadata` URL a server's 401/403 challenge named, per server URL (senpi#7875: signing in follows
+/// the server's own challenge instead of guessing the well-known path). Process-wide, like the discovery cache.
+static CHALLENGE_METADATA: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Records the metadata URL a challenge named for `server_url`; an empty or absent value records nothing.
+pub fn record_challenge_resource_metadata(server_url: &str, resource_metadata: Option<&str>) {
+    let Some(resource_metadata) = resource_metadata.filter(|url| !url.is_empty()) else {
+        return;
+    };
+    locked(&CHALLENGE_METADATA).insert(
+        normalize_resource_url(server_url),
+        resource_metadata.to_owned(),
+    );
+}
+
+/// The metadata URL the last challenge for `server_url` named, if any.
+pub fn challenge_resource_metadata(server_url: &str) -> Option<String> {
+    locked(&CHALLENGE_METADATA)
+        .get(&normalize_resource_url(server_url))
+        .cloned()
+}
+
+/// Records what a `WWW-Authenticate` answer on `server_url` names: the metadata URL the next sign-in starts from.
+/// Used on every 401/403 the transport surfaces (senpi#7875).
+pub fn record_challenge(server_url: &str, www_authenticate: Option<&str>) {
+    let Some(challenge) = www_authenticate.and_then(super::challenge::parse_www_authenticate)
+    else {
+        return;
+    };
+    record_challenge_resource_metadata(server_url, challenge.resource_metadata.as_deref());
+}
+
+/// The `scope` an authorization request carries (MCP spec 2026-07-28 scope selection): an explicit `oauth.scopes`
+/// always replaces the server's offer, and without one the protected resource metadata's `scopes_supported` is
+/// requested instead of nothing. `None` sends no `scope` parameter.
+pub fn authorization_scope(provider: &McpOAuthProvider, info: &OAuthServerInfo) -> Option<String> {
+    if let Some(scopes) = provider.effective_scopes() {
+        return Some(scopes.join(" "));
+    }
+    let supported = info
+        .resource_metadata
+        .get("scopes_supported")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|scope| !scope.is_empty())
+        .collect::<Vec<_>>();
+    (!supported.is_empty()).then(|| supported.join(" "))
+}
 /// Sets `resource` on a form: replaces the first occurrence in place, drops later duplicates, else appends.
 pub fn add_resource_param(form: &mut Vec<(String, String)>, resource: &str) {
     let mut seen = false;
@@ -102,6 +217,7 @@ pub fn add_resource_param(form: &mut Vec<(String, String)>, resource: &str) {
 pub fn reset_discovery_cache() {
     locked(&DISCOVERY_CACHE).clear();
     locked(&DISCOVERY_INFLIGHT).clear();
+    locked(&CHALLENGE_METADATA).clear();
 }
 fn check_https(url: &str, label: &str) -> Result<(), OAuthRequestError> {
     match url::Url::parse(url) {
@@ -218,7 +334,21 @@ async fn discover_fetch(
     metadata_url.set_path("/.well-known/oauth-protected-resource");
     metadata_url.set_query(None);
     metadata_url.set_fragment(None);
-    let response = get_metadata(&client, metadata_url).await?;
+    // The URL the server's own challenge named comes first: it is where this deployment publishes its metadata.
+    // A URL that does not answer falls back to the well-known one (senpi#7875).
+    let challenged =
+        challenge_resource_metadata(&server_url).and_then(|url| url::Url::parse(&url).ok());
+    let response = match &challenged {
+        Some(url) => {
+            let challenged_response = get_metadata(&client, url.clone()).await?;
+            if challenged_response.status().is_success() {
+                challenged_response
+            } else {
+                get_metadata(&client, metadata_url).await?
+            }
+        }
+        None => get_metadata(&client, metadata_url).await?,
+    };
     let status = response.status();
     let (issuer, resource_metadata) = if status.is_success() {
         let value = read_metadata(response, "Protected resource metadata").await?;
@@ -429,6 +559,14 @@ async fn begin_authorization_inner(
 ) -> Result<BeginAuthResult, OAuthRequestError> {
     let (info, issuer) = trusted_discover(provider, client).await?;
     provider.bind_issuer_async(&issuer).await?;
+    // RFC 9728 section 3.3 before anything is registered or authorized: metadata naming another service must
+    // not produce a client registration or an authorization URL (senpi#7875 D-01).
+    let resource = request_resource(
+        &provider.store.server_url,
+        &info,
+        None,
+        &provider.store.server_name,
+    )?;
     assert_s256_supported(
         Some(&info.authorization_server_metadata),
         &provider.store.server_name,
@@ -502,15 +640,12 @@ async fn begin_authorization_inner(
             .append_pair("code_challenge_method", "S256")
             .append_pair("code_challenge", &challenge)
             .append_pair("state", &state)
-            .append_pair(
-                "resource",
-                &normalize_resource_url(&provider.store.server_url),
-            );
+            .append_pair("resource", &resource);
         if let Some(redirect) = &provider.redirect_url {
             query.append_pair("redirect_uri", redirect);
         }
-        if let Some(scopes) = provider.effective_scopes() {
-            query.append_pair("scope", &scopes.join(" "));
+        if let Some(scope) = authorization_scope(provider, &info) {
+            query.append_pair("scope", &scope);
         }
     }
     provider
@@ -563,10 +698,20 @@ pub async fn finish_authorization(
             provider.code_verifier_async().await?,
         ),
     ];
-    add_resource_param(
-        &mut form,
-        &normalize_resource_url(&provider.store.server_url),
-    );
+    // The exchange carries the resource the authorization request used: the metadata's string verbatim when it
+    // names this server, else the stored value, else the normalized server URL (senpi#7875 D-04).
+    let (resource, named_by_metadata) = request_resource(
+        &provider.store.server_url,
+        &info,
+        provider
+            .store
+            .read_async()
+            .await?
+            .and_then(|record| record.resource)
+            .as_deref(),
+        &provider.store.server_name,
+    )?;
+    add_resource_param(&mut form, &resource);
     if let Some(redirect) = &provider.redirect_url {
         form.push(("redirect_uri".into(), redirect.clone()));
     }
@@ -577,6 +722,7 @@ pub async fn finish_authorization(
                     &tokens,
                     chrono::Utc::now().timestamp_millis() as f64,
                     Some(issuer.as_str()),
+                    named_by_metadata.then_some(resource.as_str()),
                 )
                 .await?;
             Ok(())
@@ -718,16 +864,20 @@ pub async fn client_credentials_grant(
     if let Some(scopes) = provider.effective_scopes() {
         form.push(("scope".into(), scopes.join(" ")));
     }
-    add_resource_param(
-        &mut form,
-        &normalize_resource_url(&provider.store.server_url),
-    );
+    let (resource, named_by_metadata) = request_resource(
+        &provider.store.server_url,
+        &info,
+        None,
+        &provider.store.server_name,
+    )?;
+    add_resource_param(&mut form, &resource);
     let tokens = request_tokens(client, &info, &information, form).await?;
     provider
         .save_tokens_with_issuer_async(
             &tokens,
             chrono::Utc::now().timestamp_millis() as f64,
             Some(issuer.as_str()),
+            named_by_metadata.then_some(resource.as_str()),
         )
         .await?;
     Ok(())

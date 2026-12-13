@@ -239,6 +239,14 @@ impl ModernHttpTransport {
                 .map_err(|_| transport_failed())?;
             let status = response.status().as_u16();
             if status == 401 || status == 403 {
+                // senpi#7875: the next sign-in starts from the metadata URL this answer names.
+                if let Some(raw) = response
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|value| value.to_str().ok())
+                {
+                    crate::auth::oauth::record_challenge(self.url.as_str(), Some(raw));
+                }
                 let mut failure = McpError::new(
                     McpErrorKind::Auth,
                     "MCP server needs authentication; use /mcp auth-start.",
