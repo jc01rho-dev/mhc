@@ -401,14 +401,14 @@ pub async fn execute_configured_bash_with_launch(
     let stop_manager = manager.clone();
     let stop_id = id.clone();
     let mut tree_kill = move || {
-        if let Some(runtime) = stop_manager
+        let runtime = stop_manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&stop_id)
+            .get(&stop_id);
+        if let Some(runtime) = runtime
+            && let Err(error) = runtime.kill()
         {
-            if let Err(error) = runtime.kill() {
-                maho_ext_api::diagnostic(&format!("terminal tree kill failed: {error}"));
-            }
+            maho_ext_api::diagnostic(&format!("terminal tree kill failed: {error}"));
         }
     };
     let outcome = super::foreground_detach::foreground_outcome(
