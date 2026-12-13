@@ -789,3 +789,88 @@ async fn the_flow_record_is_stored_with_the_verifier_and_cleared_with_it() {
     assert!(record.code_verifier.is_none());
     assert!(record.authorization_flow.is_none());
 }
+
+/// senpi#7827 (`7827-oauth-flow-verifier.test.ts`): the PKCE verifier belongs to the flow that sent the authorize
+/// request. Another connect starting an authorization between authorize and exchange writes its own verifier; the
+/// approving flow still redeems with its own.
+#[tokio::test]
+async fn a_second_flow_does_not_replace_the_verifier_the_approving_sign_in_redeems_with() {
+    let fixture = fixture().await;
+    let mut approving = fixture.provider(Some("static-client"));
+    let begin = begin_authorization(&mut approving, &fixture.client)
+        .await
+        .unwrap();
+    let state = begin
+        .authorization_url
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let own = approving.code_verifier().unwrap();
+
+    // Another connect meets a token-less 401 and starts its own authorization against the same server record.
+    let mut other = fixture.provider(Some("static-client"));
+    begin_authorization(&mut other, &fixture.client)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.store().read().unwrap().unwrap().code_verifier,
+        Some(other.code_verifier().unwrap())
+    );
+
+    complete_authorization(
+        &mut approving,
+        &format!("http://127.0.0.1:8123/callback?code=code&state={state}"),
+        &fixture.client,
+    )
+    .await
+    .unwrap();
+
+    let sent = fixture
+        .requests()
+        .into_iter()
+        .find(|(path, body)| {
+            path.ends_with("/token") && body.contains("grant_type=authorization_code")
+        })
+        .expect("the code exchange reached the token endpoint")
+        .1;
+    let verifier = url::form_urlencoded::parse(sent.as_bytes())
+        .find(|(key, _)| key == "code_verifier")
+        .map(|(_, value)| value.into_owned())
+        .expect("the exchange carries a verifier");
+    assert_eq!(verifier, own);
+    assert_ne!(verifier, other.code_verifier().unwrap());
+}
+
+/// senpi#7827: a spent flow's verifier is not redeemable again, and the exchange leaves stored tokens alone.
+#[tokio::test]
+async fn a_spent_verifier_is_cleared_and_a_refused_code_drops_no_tokens() {
+    let fixture = fixture().await;
+    let mut provider = fixture.provider(Some("static-client"));
+    let begin = begin_authorization(&mut provider, &fixture.client)
+        .await
+        .unwrap();
+    let state = begin
+        .authorization_url
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+
+    provider
+        .invalidate_credentials(maho_ext_mcp::auth::oauth_provider::CredentialScope::Verifier)
+        .unwrap();
+    assert!(provider.code_verifier().is_err());
+    let refused = complete_authorization(
+        &mut provider,
+        &format!("http://127.0.0.1:8123/callback?code=code&state={state}"),
+        &fixture.client,
+    )
+    .await;
+    assert!(refused.is_err(), "a spent sign-in cannot redeem a code");
+    assert_eq!(token_hits(&fixture), 0);
+}
