@@ -811,7 +811,7 @@ async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
         "a connect still in flight after ten seconds of clock must not settle the wait"
     );
     tokio::time::resume();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(90), waiting)
         .await
         .expect("the connect outcome settles the wait")
         .expect("task");

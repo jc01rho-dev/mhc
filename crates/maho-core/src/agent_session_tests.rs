@@ -21657,11 +21657,10 @@ async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
     let prompt_session = session.clone();
     let prompt =
         tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
-    let started = tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
         .await
         .expect("handler bounded")
         .expect("handler started");
-    let _ = started;
     assert_eq!(pending.expect("bound runner").tool_call_work.pending(), 1);
     session.release_held_extension_handlers_now();
     let _ = release_tx.send(());
@@ -21676,11 +21675,10 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
     let prompt_session = session.clone();
     let prompt =
         tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
-    let started = tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
         .await
         .expect("handler bounded")
         .expect("handler started");
-    let _ = started;
     session.release_held_extension_handlers_now();
     // The terminal record must not land before the settle deadline passes while the handler runs.
     let watcher_session = session.clone();
@@ -21689,9 +21687,7 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
         while !seen {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             let entries = watcher_session.with_session_manager(|manager| manager.entries());
-            seen = tool_call_work_order(&entries)
-                .iter()
-                .any(|kind| *kind == "lifecycle:done");
+            seen = tool_call_work_order(&entries).contains(&"lifecycle:done");
         }
         seen
     });
