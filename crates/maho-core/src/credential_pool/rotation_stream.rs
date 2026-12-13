@@ -1136,6 +1136,7 @@ mod tests {
                     .collect(),
             ),
             pinned: pinned.map(str::to_owned),
+            order: None,
             extra: Default::default(),
         }
     }
