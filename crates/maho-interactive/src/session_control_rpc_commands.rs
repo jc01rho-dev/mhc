@@ -328,11 +328,24 @@ async fn abort(
     if stop && !interactive {
         return failure(command.get("id"), "abort", STOP_REQUIRES_INTERACTIVE_CLIENT);
     }
+    // senpi#7985: a Stop with `keepQueued` keeps the person's queued input and names it in the answer.
+    if stop && command["keepQueued"] == true && command["clearQueue"] == true {
+        return failure(
+            command.get("id"),
+            "abort",
+            "keep_queued_conflict: keepQueued cannot be combined with clearQueue",
+        );
+    }
+    let keep_person = stop && command["keepQueued"] == true;
     let session = context.session.clone();
     let dispatch: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
         // The abort completes on its own; a host reports a failure out of band and never waits on it.
         if stop {
+            let kept = keep_person.then(|| session.keep_person_queued_through_stop());
             session.stop().await;
+            if let Some(kept) = kept {
+                kept.release();
+            }
         } else {
             session.abort().await;
         }

@@ -1009,6 +1009,30 @@ impl HostCore {
             self.sync_answerer_presence(&session_id);
         }
     }
+    /// senpi#7985: whether this command's input is a person's - the connection declared `interactive_user`, or it
+    /// sent `origin: "person"` from a `person_inputs` connection.
+    pub(crate) fn person_input_for(
+        &self,
+        connection: Option<&str>,
+        command: &serde_json::Value,
+    ) -> bool {
+        let roles = self
+            .connection_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if roles.has(
+            connection,
+            crate::custom_capability::INTERACTIVE_USER_CAPABILITY,
+        ) {
+            return true;
+        }
+        command["origin"] == "person"
+            && roles.has(
+                connection,
+                crate::custom_capability::PERSON_INPUTS_CAPABILITY,
+            )
+    }
+
     /// Advertises `generation_handoff` only once a SIGUSR1 handler is actually installed (senpi
     /// `runSocketHost`): the capability IS the proof a handler exists, and a host without it is
     /// never signalled - SIGUSR1 would simply terminate it, sessions and all.
@@ -1056,6 +1080,7 @@ impl HostCore {
             SESSION_HELD_CAPABILITY,
             RESUME_SESSION_CAPABILITY,
             crate::prompt_answerer::PROMPT_ANSWERER_CAPABILITY,
+            STOP_KEEP_PERSON_QUEUED_CAPABILITY,
             STREAM_START_TIMEOUT_STATE_CAPABILITY,
             ATTENDED_CAPABILITY,
             // `get_state`/`get_entries` marked `observe` never attach, and history reads page backward too (senpi#4267).
@@ -3171,8 +3196,13 @@ impl HostCore {
                                 tool: None,
                                 job: None,
                             },
-                            CURRENT_CONNECTION
-                                .scope(connection.map(str::to_owned), binding.handle(&value)),
+                            CURRENT_CONNECTION.scope(
+                                connection.map(str::to_owned),
+                                CURRENT_PERSON_INPUT.scope(
+                                    person_input_for(&self, connection, &value),
+                                    binding.handle(&value),
+                                ),
+                            ),
                         )
                         .await?;
                         // senpi `createEntrySwitchSession` -> `syncRuntimeMetadata`: a replacement in place moves
@@ -6910,6 +6940,9 @@ fn open_child_session_ids(rows: &[serde_json::Value], durable_session_id: &str) 
         .collect()
 }
 tokio::task_local! {pub(crate) static CURRENT_CONNECTION:Option<String>;}
+/// Whether the connection dispatching this command declared `interactive_user` or `person_inputs` and so its
+/// queued input is a person's (senpi#7985).
+tokio::task_local! {pub(crate) static CURRENT_PERSON_INPUT: bool;}
 /// The presenter control endpoint's view of this host's writer (senpi `SessionEventWriter` presenter getters).
 #[cfg(unix)]
 struct PresenterWriter {

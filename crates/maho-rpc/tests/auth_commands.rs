@@ -512,3 +512,153 @@ async fn login_start_supplies_this_installations_device_id() {
     assert_eq!(ended["success"], true);
     handler.dispose().await;
 }
+
+/// senpi#7985 (rpc-stop-keep-person-queued.test.ts): a person's Stop (`abort { intent: "stop", keepQueued: true }`)
+/// pauses automatic work as every Stop does, but the person's own queued input runs next once the stopped turn has
+/// ended; the answer names it in `keptClientMessageIds`, and non-person input stays held behind the Stop.
+#[tokio::test]
+async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
+    use std::sync::atomic::AtomicUsize;
+
+    // The first provider call hangs (publishes nothing); later calls answer at once. Each call's last user text is
+    // recorded, and the second call notifies a watch so the test waits on that exact event.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let second_started = Arc::new(tokio::sync::Notify::new());
+    let stream_fn: maho_agent::types::StreamFn = {
+        let calls = calls.clone();
+        let seen = seen.clone();
+        let second_started = second_started.clone();
+        Arc::new(move |_model, context, _options| {
+            let index = calls.fetch_add(1, Ordering::SeqCst);
+            let last_text = context
+                .messages
+                .last()
+                .map(|message| {
+                    let value = serde_json::to_value(message).unwrap_or_default();
+                    match value["content"].as_str().map(str::to_owned) {
+                        Some(text) => text,
+                        None => value["content"]
+                            .as_array()
+                            .and_then(|blocks| {
+                                blocks
+                                    .iter()
+                                    .find_map(|block| block["text"].as_str().map(str::to_owned))
+                            })
+                            .unwrap_or_default(),
+                    }
+                })
+                .unwrap_or_default();
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(last_text);
+            if index == 1 {
+                second_started.notify_one();
+            }
+            let stream = maho_ai::types::AssistantMessageEventStream::assistant();
+            let message =
+                maho_ai::providers::faux::faux_assistant_message("answered", Default::default());
+            stream.push(maho_ai::types::AssistantMessageEvent::Start {
+                partial: message.clone(),
+            });
+            stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                reason: maho_ai::types::DoneReason::Stop,
+                message,
+            });
+            stream
+        })
+    };
+
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    session.agent().set_stream_function(stream_fn);
+    let handler = RpcConnectionHandler::create(
+        session.clone(),
+        Arc::new(|_| {}),
+        vec!["interactive_user".to_owned(), "person_inputs".to_owned()],
+    )
+    .await;
+    let info = send(&handler, json!({"id":"info","type":"get_protocol_info"})).await;
+    assert!(
+        info["data"]["capabilities"]
+            .as_array()
+            .is_some_and(|capabilities| capabilities
+                .iter()
+                .any(|value| value == "stop_keep_person_queued"))
+    );
+
+    // The first turn starts and hangs on its provider call.
+    let first_started = {
+        let calls = calls.clone();
+        async move {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let prompt = {
+        let handler = &handler;
+        tokio::spawn(async move {
+            let _ = handler
+                .handle_input_line(
+                    &json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
+                        .to_string(),
+                )
+                .await;
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), first_started)
+        .await
+        .expect("the first turn started");
+
+    // The person's input queues behind the running turn; the bot's does too, unmarked.
+    let person = send(
+        &handler,
+        json!({"id":"q1","type":"follow_up","message":"run me next","clientMessageId":"kept-input","origin":"person"}),
+    )
+    .await;
+    assert_eq!(person["success"], true, "{person}");
+    let bot = send(
+        &handler,
+        json!({"id":"q2","type":"follow_up","message":"automatic","clientMessageId":"bot-input"}),
+    )
+    .await;
+    assert_eq!(bot["success"], true, "{bot}");
+
+    // The Stop keeps only the person's input and names it.
+    let stopped = send(
+        &handler,
+        json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}),
+    )
+    .await;
+    assert_eq!(stopped["success"], true, "{stopped}");
+    assert_eq!(
+        stopped["data"]["keptClientMessageIds"],
+        json!(["kept-input"])
+    );
+
+    // The kept run starts with the person's text, ahead of the automatic input.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        second_started.notified(),
+    )
+    .await
+    .expect("the kept run started");
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+        .await
+        .expect("the kept run settles");
+    let _ = prompt.await;
+    let state = send(&handler, json!({"id":"state","type":"get_state"})).await;
+    assert_eq!(state["data"]["paused"], true);
+    let texts = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains("run me next"), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.contains("automatic")),
+        "{texts:?}"
+    );
+    handler.dispose().await;
+}
