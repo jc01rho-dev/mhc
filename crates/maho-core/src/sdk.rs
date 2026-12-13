@@ -395,7 +395,7 @@ pub async fn create_agent_session(
     // senpi#3839: a resumed session restores the selected model's own level, never the level the branch last ran at
     // for another model. Entries written before thinking entries carried a model keep their projection for the saved
     // model only.
-    let session_thinking = (!explicit_thinking && !context.messages.is_empty())
+    let session_thinking = !explicit_thinking
         .then(|| {
             let model = model.as_ref()?;
             let entries = manager.current_branch_of_types(&["thinking_level_change"]);

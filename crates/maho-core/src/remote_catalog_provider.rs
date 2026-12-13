@@ -29,19 +29,27 @@ pub fn remote_catalog_serves_provider(provider_id: &str, catalog_base_url: Optio
 pub fn remote_models(
     entry: Option<&ModelsStoreEntry>,
     local_generated_at: Option<i64>,
+    provider_id: &str,
     bundled: &[AnyModel],
 ) -> Vec<Model> {
     let Some(entry) = entry else {
         return Vec::new();
     };
+    let own = |models: &[Model]| -> Vec<Model> {
+        models
+            .iter()
+            .filter(|model| model.provider == provider_id)
+            .cloned()
+            .collect()
+    };
     let Some(local) = local_generated_at else {
-        return entry.models.clone();
+        return own(&entry.models);
     };
     if entry
         .last_modified
         .is_some_and(|last_modified| last_modified > local)
     {
-        return entry.models.clone();
+        return own(&entry.models);
     }
     // Adaptation: the store holds chat models only, so upstream's (type, id) key reduces to the id
     // shared with the bundled chat catalog.
@@ -55,6 +63,7 @@ pub fn remote_models(
     entry
         .models
         .iter()
+        .filter(|model| model.provider == provider_id)
         .filter(|model| !bundled_ids.contains(model.id.as_str()))
         .cloned()
         .collect()
@@ -298,6 +307,7 @@ impl maho_ai::models::Provider for RemoteCatalogProvider {
             let restored: Vec<Model> = remote_models(
                 stored.as_ref(),
                 self.local_generated_at,
+                self.base.id(),
                 &self.base.get_all_models(),
             )
             .into_iter()
@@ -399,6 +409,7 @@ impl maho_ai::models::Provider for RemoteCatalogProvider {
                     let published = remote_models(
                         Some(&entry),
                         self.local_generated_at,
+                        self.base.id(),
                         &self.base.get_all_models(),
                     );
                     let _ = context
@@ -480,6 +491,12 @@ mod tests {
         assert!(remote_catalog_serves_provider("anthropic", None));
     }
 
+    fn stored_model(id: &str, context_window: u64) -> Model {
+        let mut model = model(id, context_window);
+        model.provider = "test-provider".to_owned();
+        model
+    }
+
     fn bundled(ids: &[&str]) -> Vec<AnyModel> {
         ids.iter()
             .map(|id| AnyModel::Chat(model(id, 1000)))
@@ -494,7 +511,7 @@ mod tests {
             ..Default::default()
         };
         // The bundled catalog ships "a": its stored row is dropped so the bundled capabilities win.
-        let overlay = remote_models(Some(&entry), Some(200), &bundled(&["a"]));
+        let overlay = remote_models(Some(&entry), Some(200), "p", &bundled(&["a"]));
         assert_eq!(
             overlay
                 .iter()
@@ -504,15 +521,18 @@ mod tests {
         );
         // A newer remote body (or no local timestamp) is published whole.
         assert_eq!(
-            remote_models(Some(&entry), Some(50), &bundled(&["a"])).len(),
+            remote_models(Some(&entry), Some(50), "p", &bundled(&["a"])).len(),
             2
         );
-        assert_eq!(remote_models(Some(&entry), None, &bundled(&["a"])).len(), 2);
+        assert_eq!(
+            remote_models(Some(&entry), None, "p", &bundled(&["a"])).len(),
+            2
+        );
     }
 
     #[test]
     fn a_missing_entry_has_no_overlay_models() {
-        assert!(remote_models(None, None, &[]).is_empty());
+        assert!(remote_models(None, None, "p", &[]).is_empty());
     }
 
     #[tokio::test]
@@ -540,7 +560,10 @@ mod tests {
             .write(
                 provider.id(),
                 &ModelsStoreEntry {
-                    models: vec![model("remote-only", 1000), model("static", 999_999)],
+                    models: vec![
+                        stored_model("remote-only", 1000),
+                        stored_model("static", 999_999),
+                    ],
                     checked_at: Some(local_generated_at),
                     last_modified: Some(local_generated_at - 60_000),
                     ..Default::default()
