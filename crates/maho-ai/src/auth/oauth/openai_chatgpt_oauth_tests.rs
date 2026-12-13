@@ -22,6 +22,8 @@ struct FakeLogin {
     kind: CallbackKind,
     callback_client: Option<&'static str>,
     decline: bool,
+    /// Replaces the code with these RFC 6749 section 4.1.2.1 error parameters.
+    callback_error: Mutex<Option<&'static str>>,
     manual_path: Option<&'static str>,
 }
 
@@ -38,6 +40,9 @@ impl FakeLogin {
         query.append_pair("state", if foreign { "foreign" } else { &fields["state"] });
         if self.decline {
             query.append_pair("error", "access_denied");
+        } else if let Some(error) = *self.callback_error.lock().unwrap() {
+            query.append_pair("error", error);
+            query.append_pair("error_description", "account_on_hold");
         } else {
             query.append_pair("code", "synthetic-code");
             if let Some(client) = self.callback_client {
@@ -142,6 +147,7 @@ fn fixture(
         kind,
         callback_client,
         decline,
+        callback_error: Mutex::new(None),
         manual_path: None,
     });
     let transport = Arc::new(FlowTransport {
@@ -462,6 +468,7 @@ async fn validates_the_actual_fallback_uri_on_manual_input() {
             kind: CallbackKind::Manual,
             callback_client: Some(ISSUED_CLIENT),
             decline: false,
+            callback_error: Mutex::new(None),
             manual_path: Some(path),
         };
         let fake = Arc::new(settings);
@@ -520,6 +527,28 @@ async fn distinguishes_state_bound_consent_declines_from_unrelated_callbacks() {
     )
     .unwrap_err();
     assert_eq!(error.to_string(), "OAuth state mismatch");
+}
+
+// senpi#8059: any other RFC 6749 section 4.1.2.1 error keeps its code and description.
+#[tokio::test]
+async fn rejects_a_state_validated_error_redirect_with_the_providers_error() {
+    for kind in [CallbackKind::Manual, CallbackKind::Loopback] {
+        let (flow, fake, transport) =
+            fixture(kind, None, false, "test-subject", DIRECT_TOKEN_SCOPE, 0);
+        *fake.callback_error.lock().unwrap() = Some("server_error");
+        let error = login_with_callback(&flow, &fake, None, false, None)
+            .await
+            .unwrap_err();
+        let refusal = error
+            .downcast_ref::<OAuthAuthorizationError>()
+            .unwrap_or_else(|| panic!("{error}"));
+        assert_eq!(refusal.error, "server_error");
+        assert_eq!(
+            refusal.error_description.as_deref(),
+            Some("account_on_hold")
+        );
+        assert!(transport.scripted.requests().is_empty());
+    }
 }
 
 #[tokio::test]
