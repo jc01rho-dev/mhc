@@ -101,6 +101,7 @@ pub fn prune_dead_generations_with(
     paths: &HostDaemonPaths,
     options: &PruneOptions<'_>,
 ) -> std::io::Result<PrunedDaemonState> {
+    recover_staged_pointers(paths);
     let pointer_text = read_file_or_undefined(&paths.pointer_file).ok().flatten();
     let pointed = parse_json(pointer_text.as_deref())
         .and_then(|pointer| pointer.get("instance_id")?.as_str().map(str::to_owned));
@@ -149,6 +150,67 @@ pub fn prune_dead_generations_with(
         _ => false,
     };
     Ok(pruned)
+}
+/// Settles the staging files a prune or an election left when its process died between its rename and its link-back
+/// (senpi#4139). A prune parks the pointer it read before deciding, so a parked pointer goes back when none stands:
+/// this prune then judges it like any other. A prune removes the dead generation's directory before it parks, so a
+/// parked pointer whose generation record is gone named that removed generation and is dropped, not restored: no
+/// later prune could see that generation to remove the pointer again. A registration writes its generation record
+/// before its pointer, so a pointer it renamed in always names a record that exists. A live writer's file is its
+/// own, still in flight, and stays.
+fn recover_staged_pointers(paths: &HostDaemonPaths) {
+    let (Some(dir), Some(pointer)) = (paths.pointer_file.parent(), paths.pointer_file.file_name())
+    else {
+        return;
+    };
+    let prefix = format!("{}.", pointer.to_string_lossy());
+    for entry in fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((step, writer)) = staged_pointer(&name, &prefix) else {
+            continue;
+        };
+        if process_is_live(writer) {
+            continue;
+        }
+        let file = dir.join(&name);
+        if step == "prune" && names_recorded_generation(paths, &file) {
+            // A pointer that already stands wins: the link refuses to replace it.
+            let _ = fs::hard_link(&file, &paths.pointer_file);
+        }
+        let _ = fs::remove_file(&file);
+    }
+}
+
+/// `<pointer>.prune-<pid>-<id>.tmp` or `<pointer>.elect-<pid>-<id>.tmp`: the step that staged it, and its writer.
+fn staged_pointer<'a>(name: &'a str, prefix: &str) -> Option<(&'a str, u32)> {
+    let staged = name.strip_prefix(prefix)?.strip_suffix(".tmp")?;
+    let (step, rest) = staged.split_once('-')?;
+    let (writer, id) = rest.split_once('-')?;
+    if !matches!(step, "prune" | "elect")
+        || id.is_empty()
+        || writer.is_empty()
+        || !writer.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((step, writer.parse().ok()?))
+}
+
+fn names_recorded_generation(paths: &HostDaemonPaths, pointer_file: &std::path::Path) -> bool {
+    let raw = read_file_or_undefined(pointer_file).ok().flatten();
+    let Some(instance_id) = parse_json(raw.as_deref())
+        .and_then(|pointer| pointer.get("instance_id")?.as_str().map(str::to_owned))
+    else {
+        return false;
+    };
+    read_file_or_undefined(&generation_paths(paths, &instance_id).pid_file)
+        .ok()
+        .flatten()
+        .is_some()
 }
 /// Removes the pointer only while it is still the one this prune read (senpi#1911). Prune runs outside the
 /// ensure lock (`host status`), so a registration may have renamed a new pointer in since: the file is moved
@@ -537,5 +599,111 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".prune-"))
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    /// A writer whose pid no process can have: a prune or election that died mid-step.
+    const DEAD_WRITER: u32 = u32::MAX;
+
+    fn staging_file(
+        paths: &HostDaemonPaths,
+        step: &str,
+        writer: u32,
+        id: &str,
+    ) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!(
+            "{}.{step}-{writer}-{id}.tmp",
+            paths.pointer_file.display()
+        ))
+    }
+
+    fn write_pointer(file: &std::path::Path, instance_id: &str) {
+        fs::write(
+            file,
+            serde_json::json!({"layout":2,"instance_id":instance_id}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn live_generation(paths: &HostDaemonPaths, id: &str) {
+        crate::host_daemon_paths::create_generation_directory(&generation_paths(paths, id))
+            .unwrap();
+        fs::write(
+            generation_paths(paths, id).pid_file,
+            serde_json::json!({"pid":std::process::id(),"generation":1}).to_string(),
+        )
+        .unwrap();
+    }
+
+    fn staging_leftovers(paths: &HostDaemonPaths) -> Vec<String> {
+        let prefix = format!(
+            "{}.",
+            paths.pointer_file.file_name().unwrap().to_string_lossy()
+        );
+        let mut names: Vec<String> = fs::read_dir(&paths.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&prefix) && name.ends_with(".tmp"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    // senpi 1911-prune-pointer-election (#4139): a prune or election that died between its staging rename and its
+    // link-back leaves a tmp pointer; the next prune gives a parked pointer back when none stands.
+    #[test]
+    fn restores_the_pointer_a_prune_parked_before_it_died_and_removes_the_leftovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths("socket", temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        live_generation(&paths, "live");
+        write_pointer(&staging_file(&paths, "prune", DEAD_WRITER, "0000"), "live");
+        write_pointer(&staging_file(&paths, "elect", DEAD_WRITER, "0001"), "live");
+
+        prune_dead_generations(&paths).unwrap();
+
+        assert_eq!(current_id(&paths).as_deref(), Some("live"));
+        assert_eq!(staging_leftovers(&paths), Vec::<String>::new());
+    }
+
+    #[test]
+    fn keeps_a_standing_pointer_and_a_live_writers_staged_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths("socket", temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        live_generation(&paths, "live");
+        write_pointer(&paths.pointer_file, "live");
+        write_pointer(&staging_file(&paths, "prune", DEAD_WRITER, "0000"), "gone");
+        let own = staging_file(&paths, "elect", std::process::id(), "0002");
+        write_pointer(&own, "live");
+
+        prune_dead_generations(&paths).unwrap();
+
+        assert_eq!(current_id(&paths).as_deref(), Some("live"));
+        assert_eq!(
+            staging_leftovers(&paths),
+            vec![own.file_name().unwrap().to_string_lossy().into_owned()]
+        );
+    }
+
+    // senpi#4139: the dead prune had already removed the generation its parked pointer names, so restoring it would
+    // leave a pointer no later prune could ever see a generation to remove.
+    #[test]
+    fn drops_a_parked_pointer_whose_generation_the_dead_prune_had_already_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths("socket", temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        write_pointer(&staging_file(&paths, "prune", DEAD_WRITER, "0000"), "gone");
+
+        for pass in 0..2 {
+            prune_dead_generations(&paths).unwrap();
+            assert!(!paths.pointer_file.exists(), "pass {pass}");
+            assert_eq!(
+                crate::host_pointer_election::elect_pointer(&paths, "socket", false),
+                crate::host_pointer_election::HostPointerState::missing(Vec::new()),
+                "pass {pass}"
+            );
+        }
+        assert_eq!(staging_leftovers(&paths), Vec::<String>::new());
     }
 }

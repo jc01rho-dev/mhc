@@ -128,6 +128,14 @@ struct Manifest {
 }
 
 pub fn compute_runtime_build_id(input: &RuntimeBuildIdInput) -> std::io::Result<String> {
+    compute_runtime_build_id_with_clock(input, std::time::SystemTime::now)
+}
+
+/// [`compute_runtime_build_id`] with the clock its digest cache judges a settled file by (senpi#7961).
+fn compute_runtime_build_id_with_clock(
+    input: &RuntimeBuildIdInput,
+    now: fn() -> std::time::SystemTime,
+) -> std::io::Result<String> {
     let source = match &input.source {
         Some(source) => source.clone(),
         None => loaded_runtime_source()?,
@@ -137,7 +145,7 @@ pub fn compute_runtime_build_id(input: &RuntimeBuildIdInput) -> std::io::Result<
             .join("rpc-host-daemon")
             .join("runtime-digests.json")
     });
-    let mut cache = RuntimeDigestCache::open(&cache_path);
+    let mut cache = RuntimeDigestCache::open_with_clock(&cache_path, now);
     let mut plugins = input
         .extensions
         .iter()
@@ -280,6 +288,12 @@ mod tests {
         }
     }
 
+    /// A host start an hour after the files were written: the digest cache serves and remembers only settled files
+    /// (senpi#7961), and these tests are about what it does with them.
+    fn an_hour_later() -> std::time::SystemTime {
+        std::time::SystemTime::now() + std::time::Duration::from_secs(3_600)
+    }
+
     #[test]
     fn the_id_depends_on_contents_not_location_or_mutable_state() {
         let one = tempfile::tempdir().expect("tempdir");
@@ -298,7 +312,8 @@ mod tests {
         );
         assert!(parse_runtime_build_id(&serde_json::json!(first)).is_some());
         std::fs::write(two.path().join("lib/a.js"), "b").expect("write");
-        // Same size, same cache path: the rewrite moved ctime, so the cached digest is not reused and the id moves.
+        // Same size, same cache path: a file rewritten inside the racy window is never served from the digest cache
+        // (senpi#7961), however coarse the filesystem's clock, so the id moves.
         assert_ne!(
             first,
             compute_runtime_build_id(&input(two.path(), vec![])).expect("id")
@@ -306,7 +321,7 @@ mod tests {
     }
 
     // A same-size rewrite that restores the old mtime (tar / cp -p) at the SAME cache path must still change the id:
-    // ctime moved, so the digest cache cannot serve the previous entry.
+    // the digest cache serves nothing inside the racy window (senpi#7961), and past it the moved ctime keys it.
     #[cfg(unix)]
     #[test]
     fn a_preserved_mtime_rewrite_changes_the_id_through_the_same_cache() {
@@ -366,13 +381,15 @@ mod tests {
     fn the_id_is_unchanged_by_the_digest_cache_and_the_cache_is_written() {
         let root = tempfile::tempdir().expect("tempdir");
         std::fs::write(root.path().join("a.js"), "a").expect("write");
-        let first = compute_runtime_build_id(&input(root.path(), vec![])).expect("id");
+        let first = compute_runtime_build_id_with_clock(&input(root.path(), vec![]), an_hour_later)
+            .expect("id");
         let cache = root.path().join(".runtime-digests.json");
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&cache).expect("cache written")).expect("json");
         assert_eq!(saved["entries"].as_array().map(Vec::len), Some(1));
         assert_eq!(
-            compute_runtime_build_id(&input(root.path(), vec![])).expect("id"),
+            compute_runtime_build_id_with_clock(&input(root.path(), vec![]), an_hour_later)
+                .expect("id"),
             first
         );
     }
