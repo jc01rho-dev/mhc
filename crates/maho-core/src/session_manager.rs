@@ -2679,6 +2679,7 @@ impl SessionManager {
     /// read from the context the compaction replaces
     /// (`compaction_reply_language_fields` over an awaited projection, omo#11527); the append
     /// itself reads no history.
+    #[allow(clippy::too_many_arguments)]
     pub fn append_compaction(
         &mut self,
         summary: &str,
