@@ -1030,6 +1030,94 @@ async fn session_before_last_non_cancel_result_wins() {
     assert_eq!(result.reason.as_deref(), Some("b"));
 }
 #[tokio::test]
+async fn a_full_stop_collects_each_owner_answer_and_lists_a_hung_one_as_failed() {
+    // senpi#7084: every session_stop handler ends the work it owns, each bounded by the shutdown budget; a
+    // handler that hangs is aborted and reported, never allowed to stop the others.
+    let stopped: Arc<Mutex<Vec<String>>> = Arc::default();
+    let stopping: ExtensionHandler = {
+        let stopped = Arc::clone(&stopped);
+        Arc::new(move |event, _| {
+            let stopped = Arc::clone(&stopped);
+            Box::pin(async move {
+                let ExtensionEvent::SessionStop(stop) = event else {
+                    return Ok(EventResult::None);
+                };
+                assert_eq!(stop.source, "user");
+                stopped.lock().unwrap().push("children".into());
+                Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
+                    stopped: vec!["stopped 2 child tasks".into()],
+                }))
+            })
+        })
+    };
+    let hanging: ExtensionHandler = Arc::new(|event, _| {
+        Box::pin(async move {
+            let ExtensionEvent::SessionStop(stop) = event else {
+                return Ok(EventResult::None);
+            };
+            if let Some(signal) = stop.signal.clone() {
+                let _ = signal.cancelled().await;
+            }
+            Ok(EventResult::SessionStop(SessionStopOwnerAnswer::default()))
+        })
+    });
+    let mut runner = runner(vec![
+        extension("tasks", EventKind::SessionStop, stopping),
+        extension("cells", EventKind::SessionStop, hanging),
+    ]);
+    runner.shutdown_timeout_ms = 50;
+
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        runner.stop_session("user"),
+    )
+    .await
+    .expect("a hung handler must not hang the stop");
+
+    assert_eq!(
+        report.owners,
+        [
+            SessionStopOwnerReport {
+                owner: "tasks".into(),
+                stopped: vec!["stopped 2 child tasks".into()],
+                failed: Vec::new()
+            },
+            SessionStopOwnerReport {
+                owner: "cells".into(),
+                stopped: Vec::new(),
+                failed: vec!["session_stop handler timed out after 50ms".into()]
+            }
+        ]
+    );
+    assert!(report.failed());
+    assert_eq!(stopped.lock().unwrap().as_slice(), ["children"]);
+}
+
+#[tokio::test]
+async fn a_failing_stop_handler_is_listed_and_the_next_owner_still_stops() {
+    let failing: ExtensionHandler =
+        Arc::new(|_, _| Box::pin(async { Err(ExtensionFailure::new("engine is wedged")) }));
+    let stopping: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
+                stopped: vec!["stopped the eval cells".into()],
+            }))
+        })
+    });
+    let mut runner = runner(vec![
+        extension("broken", EventKind::SessionStop, failing),
+        extension("cells", EventKind::SessionStop, stopping),
+    ]);
+
+    let report = runner.stop_session("tool").await;
+
+    assert_eq!(report.owners.len(), 2);
+    assert_eq!(report.owners[0].failed, ["engine is wedged"]);
+    assert_eq!(report.owners[1].stopped, ["stopped the eval cells"]);
+    assert!(report.failed());
+}
+
+#[tokio::test]
 async fn tool_result_content_chains() {
     let handler = |text: &'static str| -> ExtensionHandler {
         Arc::new(move |event, _| {

@@ -712,6 +712,27 @@ impl ExtensionContextActions for ContextSessionManager {
         self.active();
         self.actions.shutdown();
     }
+    /// senpi `ctx.stopSession()` (senpi#7084): a full stop runs the session's `session_stop` handlers under the
+    /// same budget and hands back every owner's answer. The dispatch needs the runner's own registry, so a host
+    /// without one refuses rather than pretending the stop happened.
+    fn stop_session(
+        &self,
+        source: &str,
+    ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::SessionStopReport> {
+        let source = source.to_owned();
+        let runner = self.provider_runner.clone();
+        Box::pin(async move {
+            self.runtime
+                .assert_active()
+                .map_err(|error| maho_ext_api::ExtensionFailure::new(error.message))?;
+            match runner {
+                Some(mut runner) => Ok(runner.stop_session(&source).await),
+                None => Err(maho_ext_api::ExtensionFailure::new(
+                    "This session cannot be stopped from an extension",
+                )),
+            }
+        })
+    }
     fn get_context_usage(&self) -> Option<ContextUsage> {
         self.active();
         self.actions.get_context_usage()
@@ -1751,6 +1772,68 @@ impl ExtensionRunner {
     }
     /// senpi `emitSessionShutdownEvent`: arms the process-exit quit budget only for a `quit` that exits
     /// the process, then emits when any handler is registered. Returns whether handlers were emitted to.
+    /// senpi `stopSession()` (senpi#7084): dispatch `session_stop` to every handler, each bounded by the
+    /// `session_shutdown` budget, and collect what each owner answered. A handler that fails, hangs or blows the
+    /// budget is recorded as that owner's failure and the other handlers still run; the stop itself never fails
+    /// for one of them.
+    pub async fn stop_session(&mut self, source: &str) -> maho_ext_api::SessionStopReport {
+        let mut report = maho_ext_api::SessionStopReport::default();
+        if !self.has_handlers(EventKind::SessionStop) {
+            return report;
+        }
+        let (warn_ms, timeout_ms) = match &self.shutdown_budget {
+            Some(resolve) => resolve(),
+            None => (self.shutdown_warn_ms, self.shutdown_timeout_ms),
+        };
+        let mut paths: Vec<String> = Vec::new();
+        for (path, _) in self.handlers(EventKind::SessionStop) {
+            if !paths.iter().any(|known| *known == path) {
+                paths.push(path);
+            }
+        }
+        for path in paths {
+            let handlers: Vec<ExtensionHandler> = self
+                .handlers(EventKind::SessionStop)
+                .into_iter()
+                .filter(|(owner, _)| *owner == path)
+                .map(|(_, handler)| handler)
+                .collect();
+            let Ok(context) = self.create_context_for_extension(Some(&path)) else {
+                report.owners.push(maho_ext_api::SessionStopOwnerReport {
+                    owner: path,
+                    stopped: Vec::new(),
+                    failed: vec!["the extension's context is no longer bound".into()],
+                });
+                continue;
+            };
+            let mut stopped = Vec::new();
+            let mut failed = Vec::new();
+            for handler in handlers {
+                let mut event = ExtensionEvent::SessionStop(maho_ext_api::SessionStopEvent {
+                    source: source.to_owned(),
+                    signal: None,
+                });
+                match run_stop_session_handler(&mut event, &context, &handler, warn_ms, timeout_ms)
+                    .await
+                {
+                    Ok(EventResult::SessionStop(next)) => stopped.extend(next.stopped),
+                    Ok(_) => {}
+                    Err(error) => failed.push(error.message),
+                }
+                if self.runtime.assert_active().is_err() {
+                    failed.push("the extension runtime went away mid-stop".into());
+                    break;
+                }
+            }
+            report.owners.push(maho_ext_api::SessionStopOwnerReport {
+                owner: path,
+                stopped,
+                failed,
+            });
+        }
+        report
+    }
+
     pub async fn emit_session_shutdown_event(
         &mut self,
         event: SessionShutdownEvent,
@@ -3461,6 +3544,38 @@ struct ShutdownHandlerOptions<'a> {
     timeout_ms: u64,
     ends_at_quit_deadline: bool,
     warning_listener: Option<&'a WarningListener>,
+}
+
+/// One `session_stop` handler under the `session_shutdown` budget (senpi#7084): a hard abort at `timeout_ms`
+/// through the event's own signal, so a well-behaved handler stops its work instead of being abandoned mid-way.
+async fn run_stop_session_handler(
+    event: &mut ExtensionEvent,
+    context: &ExtensionContext,
+    handler: &ExtensionHandler,
+    warn_ms: u64,
+    timeout_ms: u64,
+) -> Result<EventResult, ExtensionFailure> {
+    let _ = warn_ms;
+    let signal = AbortSignal::default();
+    if let ExtensionEvent::SessionStop(stop) = event {
+        stop.signal = Some(signal.clone());
+    }
+    let future = handler(event, context);
+    tokio::pin!(future);
+    let cap = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(cap);
+    loop {
+        tokio::select! {
+            result = &mut future => return result,
+            () = &mut cap, if timeout_ms > 0 => {
+                signal.abort();
+                return Err(ExtensionFailure::new(format!(
+                    "session_stop handler timed out after {timeout_ms}ms"
+                )));
+            }
+            else => return future.await,
+        }
+    }
 }
 
 async fn run_shutdown_handler(

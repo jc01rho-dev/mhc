@@ -869,6 +869,8 @@ pub enum EventKind {
     SessionCompact,
     SessionCompactFailed,
     SessionShutdown,
+    /// `session_stop` (senpi#7084): a full stop, where every owner must end its work for good.
+    SessionStop,
     SessionAbort,
     SessionMoveExport,
     SessionMoveImport,
@@ -909,7 +911,7 @@ pub enum EventKind {
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -924,6 +926,7 @@ impl EventKind {
         Self::SessionCompact,
         Self::SessionCompactFailed,
         Self::SessionShutdown,
+        Self::SessionStop,
         Self::SessionAbort,
         Self::SessionMoveExport,
         Self::SessionMoveImport,
@@ -979,6 +982,7 @@ impl EventKind {
             Self::SessionCompact => "session_compact",
             Self::SessionCompactFailed => "session_compact_failed",
             Self::SessionShutdown => "session_shutdown",
+            Self::SessionStop => "session_stop",
             Self::SessionAbort => "session_abort",
             Self::SessionMoveExport => "session_move_export",
             Self::SessionMoveImport => "session_move_import",
@@ -1894,6 +1898,17 @@ pub trait ExtensionContextActions: Send + Sync {
     fn is_compacting(&self) -> bool;
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision>;
     fn shutdown(&self);
+    /// senpi `ctx.stopSession()` (senpi#7084): ask every `session_stop` handler to end the work it owns for
+    /// good — a task engine's children, a codemode cell — and hand back what each owner answered. Bounded by
+    /// the `session_shutdown` handler budget; a failing or hung handler is reported in the report.
+    fn stop_session(&self, source: &str) -> ExtensionFuture<'_, SessionStopReport> {
+        let _ = source;
+        Box::pin(async {
+            Err(ExtensionFailure::new(
+                "This session cannot be stopped from an extension",
+            ))
+        })
+    }
     fn get_context_usage(&self) -> Option<ContextUsage>;
     fn get_compaction_settings(&self) -> CompactionSettings;
     /// senpi `ctx.getCompactionModel()`: the summarizer model (`compaction.model` override when usable).
@@ -2858,6 +2873,13 @@ impl ExtensionContext {
         self.actions()?.shutdown();
         Ok(())
     }
+    /// senpi `ctx.stopSession()` (senpi#7084): every `session_stop` handler ends the work it owns, and the
+    /// report names each owner's answer. A failure is listed in the report, never returned as one.
+    pub async fn stop_session(&self, source: &str) -> Result<SessionStopReport, ExtensionFailure> {
+        let report = self.actions()?.stop_session(source).await?;
+        self.actions()?;
+        Ok(report)
+    }
     pub fn get_context_usage(&self) -> Result<Option<ContextUsage>, ExtensionFailure> {
         Ok(self.actions()?.get_context_usage())
     }
@@ -3438,6 +3460,46 @@ pub struct SessionStartEvent {
     /// Whether a human is attending this session (`None` = unknown).
     pub attended: Option<bool>,
 }
+/// What one `session_stop` handler stopped (senpi#7084). Stopping nothing is the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStopOwnerAnswer {
+    /// Human-readable lines naming what this owner stopped; the report prints them.
+    pub stopped: Vec<String>,
+}
+
+/// One `session_stop` handler's answer (senpi#7084): what it stopped, or why it could not.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStopOwnerReport {
+    /// The extension path that owns the stopped work.
+    pub owner: String,
+    /// Human-readable lines naming what this owner stopped.
+    pub stopped: Vec<String>,
+    /// Why this owner could not stop something; a non-empty list marks the whole stop as failed.
+    pub failed: Vec<String>,
+}
+
+/// What a full stop stopped, owner by owner (senpi#7084).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStopReport {
+    pub owners: Vec<SessionStopOwnerReport>,
+}
+
+impl SessionStopReport {
+    /// Whether an owner left work it could not stop.
+    pub fn failed(&self) -> bool {
+        self.owners.iter().any(|owner| !owner.failed.is_empty())
+    }
+}
+
+/// `session_stop` (senpi#7084): what one stop asked for and what each owner answered.
+#[derive(Clone, Debug)]
+pub struct SessionStopEvent {
+    /// Who asked: a person through `/stop all`, or the `stop_session` tool.
+    pub source: String,
+    /// Aborts a handler still working when the stop's budget runs out.
+    pub signal: Option<AbortSignal>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionShutdownEvent {
     pub reason: SessionReason,
@@ -3533,6 +3595,9 @@ pub enum ExtensionEvent {
         from_extension: bool,
     },
     SessionShutdown(SessionShutdownEvent),
+    /// `session_stop` (senpi#7084): every owner ends its work for good; the answers are the dispatch's
+    /// outcome, not part of the event.
+    SessionStop(SessionStopEvent),
     SessionAbort,
     SessionMoveExport {
         move_id: String,
@@ -3708,6 +3773,7 @@ impl ExtensionEvent {
             Self::SessionCompact(_) => EventKind::SessionCompact,
             Self::SessionCompactFailed { .. } => EventKind::SessionCompactFailed,
             Self::SessionShutdown(_) => EventKind::SessionShutdown,
+            Self::SessionStop(_) => EventKind::SessionStop,
             Self::SessionAbort => EventKind::SessionAbort,
             Self::SessionMoveExport { .. } => EventKind::SessionMoveExport,
             Self::SessionMoveImport { .. } => EventKind::SessionMoveImport,
@@ -3904,6 +3970,9 @@ pub enum EventResult {
         result: Option<maho_tools::bash_executor::BashResult>,
     },
     Input(InputEventResult),
+    /// A `session_stop` handler's answer (senpi#7084): the work it stopped. A handler that stops nothing
+    /// returns `None`; a failing one is reported by the host instead.
+    SessionStop(SessionStopOwnerAnswer),
 }
 pub type ExtensionHandler = Arc<
     dyn for<'a> Fn(&'a mut ExtensionEvent, &'a ExtensionContext) -> ExtensionFuture<'a, EventResult>
