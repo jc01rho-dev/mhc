@@ -554,15 +554,11 @@ async fn cancel_by_name_prefers_the_callers_own_task() {
     let mut fx = Fixture::new(0);
     let foreign = fx.start("Same", "hold foreign", "other-session");
     let own = fx.start("Same", "hold own", "s1");
-    let starts: std::collections::BTreeSet<String> = [fx.next_start().await, fx.next_start().await]
-        .into_iter()
-        .collect();
+    let starts = [fx.next_start().await, fx.next_start().await];
     assert_eq!(
         starts,
-        ["hold foreign".to_string(), "hold own".to_string()]
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>(),
-        "both runs started"
+        ["hold foreign".to_string(), "hold own".to_string()],
+        "both runs started, foreign first"
     );
     assert_eq!(own.id, "Same-2");
     assert_eq!(
@@ -593,15 +589,11 @@ async fn send_by_name_prefers_the_callers_own_task() {
     let mut fx = Fixture::new(0);
     let foreign = fx.start("Same", "hold foreign", "other-session");
     let own = fx.start("Same", "finish", "s1");
-    let starts: std::collections::BTreeSet<String> = [fx.next_start().await, fx.next_start().await]
-        .into_iter()
-        .collect();
+    let starts = [fx.next_start().await, fx.next_start().await];
     assert_eq!(
         starts,
-        ["finish".to_string(), "hold foreign".to_string()]
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>(),
-        "both runs started"
+        ["hold foreign".to_string(), "finish".to_string()],
+        "both runs started, foreign first"
     );
     assert_eq!(own.id, "Same-2");
     fx.settle(&own.id).await;
@@ -629,18 +621,14 @@ async fn cancel_by_name_prefers_the_callers_older_task_over_a_newer_foreign_one(
     let mut fx = Fixture::new(0);
     let own = fx.start("Same", "hold own older", "s1");
     let foreign = fx.start("Same", "hold foreign newer", "other-session");
-    let starts: std::collections::BTreeSet<String> = [fx.next_start().await, fx.next_start().await]
-        .into_iter()
-        .collect();
+    let starts = [fx.next_start().await, fx.next_start().await];
     assert_eq!(
         starts,
         [
-            "hold foreign newer".to_string(),
-            "hold own older".to_string()
-        ]
-        .into_iter()
-        .collect::<std::collections::BTreeSet<_>>(),
-        "both runs started"
+            "hold own older".to_string(),
+            "hold foreign newer".to_string()
+        ],
+        "both runs started, the caller's own task first"
     );
     assert_eq!(own.id, "Same");
     assert_eq!(foreign.id, "Same-2");

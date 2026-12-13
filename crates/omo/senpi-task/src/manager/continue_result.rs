@@ -147,6 +147,22 @@ mod held_tests {
     }
 
     #[test]
+    fn uncertain_send_projects_to_uncertain_and_never_continued() {
+        assert_eq!(
+            to_continue_result(SendOutcome::Uncertain {
+                task_id: "st_00000001".into(),
+                run_epoch: 2,
+                reason: "Delivery could not be confirmed.".into(),
+            }),
+            ContinueResult::Uncertain {
+                task_id: "st_00000001".into(),
+                run_epoch: 2,
+                reason: "Delivery could not be confirmed.".into(),
+            }
+        );
+    }
+
+    #[test]
     fn held_send_projects_to_paused_follow_up() {
         assert_eq!(
             to_continue_result(SendOutcome::Held {

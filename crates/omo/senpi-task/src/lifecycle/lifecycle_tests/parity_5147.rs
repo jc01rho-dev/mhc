@@ -578,3 +578,74 @@ fn local_sweep_parks_a_paused_orphan_with_a_provisional_exit_instead_of_losing_i
     assert!(parked.provisional_exit.is_some());
     assert!(!read_events(&temp.store, "st_0000a003").contains(&"reconcile_lost".into()));
 }
+
+/// pause -> resume -> reconcile: Unpause clears the stale provisional exit, so the resumed run
+/// is never settled as lost by a reconcile that observes the old exit afterwards.
+#[test]
+fn pause_then_resume_clears_the_provisional_exit_so_a_later_reconcile_does_not_lose_the_run() {
+    let temp = temp_store();
+    let seeded = seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000a004",
+            status: Some(TaskStatus::Paused),
+            ..Default::default()
+        },
+    );
+    let mut with_exit = seeded;
+    with_exit.provisional_exit = Some(crate::state::ProvisionalExit {
+        observed_at: iso(0),
+        run_epoch: 0,
+        code: Some(1),
+        signal: None,
+    });
+    temp.store.replace(&with_exit).expect("seed exit");
+
+    temp.store
+        .transition(
+            "st_0000a004",
+            &crate::state::TaskTransition::Unpause {
+                timestamp: iso(1_000_000),
+            },
+        )
+        .expect("unpause");
+    let resumed = temp
+        .store
+        .load("st_0000a004")
+        .expect("load")
+        .expect("resumed");
+    assert_eq!(resumed.status, TaskStatus::Running);
+    assert_eq!(resumed.provisional_exit, None);
+
+    let registry = Arc::new(FakeRegistry::default());
+    let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
+    deps.signaller = Some(FakeSignaller::alive([]));
+    deps.respawn = Some(Arc::new(|_, _| {
+        panic!("a resumed run must not be respawned by reconcile")
+    }));
+    deps.reattach = Some(Arc::new(|_, _| panic!("a resumed run must not reattach")));
+    let lifecycle = create_task_lifecycle(deps);
+    let directory =
+        crate::lifecycle::reconcile::child_session_dir(temp.store.state_dir(), "st_0000a004");
+    std::fs::create_dir_all(&directory).expect("sessions");
+    std::fs::write(directory.join("child.jsonl"), "{}\n").expect("transcript");
+    let result = lifecycle
+        .reconcile_on_session_start(Some("parent-1"))
+        .expect("reconcile");
+    assert!(
+        result
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.task_id != "st_0000a004"),
+        "{:?}",
+        result.outcomes
+    );
+    let after = temp
+        .store
+        .load("st_0000a004")
+        .expect("load")
+        .expect("child");
+    assert_eq!(after.status, TaskStatus::Running);
+    assert_eq!(after.provisional_exit, None);
+    assert!(!read_events(&temp.store, "st_0000a004").contains(&"reconcile_lost".into()));
+}

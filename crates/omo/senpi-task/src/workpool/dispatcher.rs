@@ -1375,6 +1375,126 @@ mod tests {
         assert!(!state.scheduled.contains(&pool_id));
     }
 
+    #[test]
+    fn a_delivery_uncertain_admission_failure_keeps_the_worker_bound_and_never_retries() {
+        // The uncertain admission keeps its slot: the item settles as delivery_uncertain and the
+        // worker stays booked in the pool, so the same batch is never dispatched again and pool
+        // accounting never undercounts a worker that may have taken the prompt.
+        let root = tempfile::tempdir().expect("pool state dir");
+        let admission = Arc::new(FakeAdmission::new());
+        let store = WorkpoolStore::new(root.path());
+        let caller = WorkpoolCaller {
+            session_id: "parent".into(),
+            root_session_id: "root".into(),
+            depth: 0,
+            cwd: "/tmp".into(),
+        };
+        let create = WorkpoolCreate {
+            name: "dispatcher-uncertain".into(),
+            agent: WorkpoolAgent::Category {
+                prompt: "run".into(),
+                model: None,
+                category: "quick".into(),
+            },
+            mode: Some(WorkpoolMode::Fresh),
+            tools: None,
+        };
+        let pool = store
+            .create(
+                &caller,
+                &create,
+                WorkpoolMode::Fresh,
+                super::super::types::WorkpoolSpec {
+                    start: Default::default(),
+                    plan: Default::default(),
+                },
+            )
+            .expect("pool");
+        let task_id = admission.task.task_id.clone();
+        store
+            .mutate(&pool.pool_id, |record| {
+                let mut next = record.clone();
+                next.items.push(WorkpoolItem {
+                    key: "key".into(),
+                    input: serde_json::Value::Null,
+                    item_id: "item".into(),
+                    status: WorkpoolItemStatus::Assigned,
+                    binding: Some(super::super::types::WorkpoolBinding {
+                        task_id: task_id.clone(),
+                        run_epoch: 1,
+                        generation: next.generation,
+                    }),
+                    delivery: Some(super::super::types::WorkpoolDelivery {
+                        phase: super::super::types::WorkpoolDeliveryPhase::Dispatching,
+                        message_sha256: Some("abc".into()),
+                        entry_ids: None,
+                    }),
+                    data: None,
+                    error: None,
+                    yield_sha256: None,
+                });
+                next.workers.push(WorkpoolWorker {
+                    task_id: task_id.clone(),
+                    run_epoch: 1,
+                    status: WorkpoolWorkerStatus::Busy,
+                    completed_turns: 0,
+                    idle_since: 0,
+                });
+                next
+            })
+            .expect("bound item");
+        let saved = store.load(&pool.pool_id).expect("saved pool");
+        let item = saved.items[0].clone();
+        let admission: Arc<dyn WorkpoolAdmission + Send + Sync> = admission;
+        let dispatcher = WorkpoolDispatcher::new(
+            store.clone(),
+            admission,
+            Arc::new(|_| {}),
+            Arc::new(|_| Ok(())),
+        );
+        let request = DispatcherRequest {
+            pool: Arc::new(saved.clone()),
+            item,
+            worker: None,
+            store: store.clone(),
+            admission: Arc::clone(&dispatcher.admission),
+            emit: Arc::clone(&dispatcher.emit),
+            authorize: Arc::clone(&dispatcher.authorize),
+            state: Arc::clone(&dispatcher.state),
+            credential: None,
+            bound_task: Arc::new(Mutex::new(Some(task_id.clone()))),
+            generation: saved.generation,
+            schedule: Arc::new(|_| {}),
+        };
+        request.event(WorkpoolEvent {
+            pool_id: pool.pool_id.clone(),
+            kind: WorkpoolEventKind::AdmissionFailed,
+            item_id: Some("item".into()),
+            task_id: Some(task_id.clone()),
+            run_epoch: Some(1),
+            error: Some(WorkpoolEventError {
+                code: WorkpoolErrorCode::DeliveryUncertain,
+                message: "The prompt may have landed.".into(),
+            }),
+        });
+        let settled = store.load(&pool.pool_id).expect("settled pool");
+        let settled_item = settled
+            .items
+            .iter()
+            .find(|i| i.item_id == "item")
+            .expect("item");
+        assert_eq!(settled_item.status, WorkpoolItemStatus::Error);
+        assert_eq!(
+            settled_item.error.as_ref().map(|e| e.code.as_str()),
+            Some("delivery_uncertain")
+        );
+        assert!(
+            settled.workers.iter().any(|w| w.task_id == task_id),
+            "the worker keeps its pool slot while delivery is uncertain"
+        );
+        dispatcher.stop_scheduling();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn schedule_from_background_thread_uses_dispatcher_runtime_handle() {
         let (tx, rx) = tokio::sync::oneshot::channel();

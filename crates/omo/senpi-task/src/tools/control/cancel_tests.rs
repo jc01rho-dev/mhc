@@ -428,6 +428,43 @@ fn given_a_task_whose_exact_id_is_the_callers_own_name_when_the_caller_cancels_b
 }
 
 #[test]
+fn given_same_session_owns_the_id_and_a_name_colliding_task_when_the_caller_cancels_by_that_id_then_the_id_owner_is_cancelled()
+ {
+    // The discriminating case: both tasks belong to the SAME caller, so ordinary scoped name
+    // lookup would find either. The caller's own task A carries the exact id X while task B is
+    // named X; cancelling "X" must take A (the id reading), not B (the name reading). Without
+    // the explicit-id-first branch in `cancel_task_scoped`, the name lookup could return B.
+    let harness = default_manager();
+    let own_spec = ManagerStartSpec {
+        parent_session_id: "p1".to_string(),
+        ..base_spec()
+    };
+    let own = started(harness.manager.start(&own_spec));
+    harness.in_process.wait_handle(&own.task_id);
+    let named_spec = ManagerStartSpec {
+        parent_session_id: "p1".to_string(),
+        name: Some(own.task_id.clone()),
+        ..base_spec()
+    };
+    let named = started(harness.manager.start(&named_spec));
+    harness.in_process.wait_handle(&named.task_id);
+    assert_ne!(own.task_id, named.task_id);
+
+    let result = run_task_cancel_as(
+        &harness.manager,
+        &TaskCancelInput {
+            task_id: Some(own.task_id.clone()),
+            ..TaskCancelInput::default()
+        },
+        Some("p1"),
+    );
+
+    assert_eq!(result.details.kind(), "cancelled");
+    assert_eq!(status_str(&harness, &own.task_id), Some("cancelled"));
+    assert_eq!(status_str(&harness, &named.task_id), Some("running"));
+}
+
+#[test]
 fn given_a_task_whose_root_session_calls_when_it_cancels_by_id_then_the_child_is_cancelled() {
     let harness = default_manager();
     let mut spec = base_spec();
