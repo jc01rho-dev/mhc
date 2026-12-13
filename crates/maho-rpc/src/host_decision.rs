@@ -377,6 +377,7 @@ mod tests {
                 .map(|v| (*v).into())
                 .collect(),
             instance_id: None,
+            connection_id: None,
             generation: None,
             engine_version: Some("2026.9.16-3".into()),
             engine_ordinal: Some([2026.0, 9.0, 16.0, 3.0, 0.0]),

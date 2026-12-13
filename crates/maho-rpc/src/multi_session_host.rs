@@ -2230,6 +2230,11 @@ impl HostCore {
                     .into();
                 data["capabilities"] = serde_json::json!(self.advertised_capabilities());
                 data["mode"] = "multi".into();
+                // The asking connection's own id, the value `raisedBy` and effect receipts name it by (senpi#7307);
+                // a caller without a connection (stdio) gets none.
+                if let Some(connection) = connection {
+                    data["connectionId"] = connection.into();
+                }
                 let gate = self.handover.get();
                 crate::host_handover_wire::with_host_identity(
                     &mut data,
@@ -10731,6 +10736,55 @@ mod tests {
                 .message
                 .starts_with(crate::rpc_types::RPC_ERROR_INVALID_LAUNCH_PROFILE)
         );
+    }
+
+    /// senpi#7307 (rpc-retain-on-disconnect.test.ts): `get_protocol_info` names only the requesting connection's
+    /// own id, and a caller without a connection gets none.
+    #[tokio::test]
+    async fn protocol_info_names_only_the_requesting_connection() {
+        use tokio::io::AsyncBufReadExt;
+        let (core, client_read, _directory) = test_core();
+        for id in ["caller-a", "caller-b"] {
+            let (write, read) = tokio::io::duplex(1 << 16);
+            core.register_connection(
+                id,
+                crate::socket_event_fanout::SocketEventSinkActor::new(
+                    write,
+                    crate::socket_event_fanout::DEFAULT_QUEUE_BYTES,
+                    crate::socket_event_fanout::DEFAULT_STALL_MS,
+                    std::sync::Arc::clone(&core.blocked),
+                    |_| {},
+                ),
+            );
+            core.handle(Some(id), r#"{"id":"p","type":"get_protocol_info"}"#)
+                .await
+                .unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let reply: serde_json::Value = serde_json::from_str(
+                &tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reply["success"], true);
+            assert_eq!(reply["data"]["connectionId"], id);
+        }
+        core.handle(None, r#"{"id":"direct","type":"get_protocol_info"}"#)
+            .await
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(client_read).lines();
+        let direct: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(direct["success"], true);
+        assert!(direct["data"].get("connectionId").is_none());
     }
 
     #[tokio::test]
