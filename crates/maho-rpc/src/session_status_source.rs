@@ -59,10 +59,13 @@ pub struct SessionStatusHub {
 pub fn live_row_hold(
     session: &maho_core::agent_session::AgentSession,
 ) -> Option<crate::session_row_hold::SessionRowHold> {
-    let pending = session.external_admission().list()["pending"]
-        .as_array()
-        .map_or(0, Vec::len);
-    crate::session_row_hold::session_row_hold(&session.holds(), pending)
+    // The hold is decided first: `session_row_hold` reads the pending count only as the row's `queueDepth`, so a
+    // session with no reportable hold never counts its queue, and a held one counts it once.
+    let hold = crate::session_row_hold::session_row_hold(&session.holds(), 0)?;
+    Some(crate::session_row_hold::SessionRowHold {
+        queue_depth: session.external_admission().pending_count(),
+        ..hold
+    })
 }
 
 pub fn session_runtime_view(
@@ -209,6 +212,60 @@ mod tests {
             (1, 2, 1)
         );
         assert!(view.is_streaming && !view.is_compacting);
+    }
+
+    /// senpi#7583: a live session reports no hold until it is held; once held its queue depth is the admission
+    /// ledger's pending count, the same number `list()` reports.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_session_counts_its_queue_only_once_it_is_held() {
+        let session = crate::connection_handler::test_support::session();
+        assert_eq!(live_row_hold(&session), None);
+        session.hold_automatic_turns();
+        let hold = live_row_hold(&session).expect("a held session reports its hold");
+        assert_eq!(
+            (hold.kind.as_str(), hold.key.as_str()),
+            ("unattended", "host-drain")
+        );
+        let admission = session.external_admission();
+        assert_eq!(hold.queue_depth, admission.pending_count());
+        assert_eq!(
+            admission.pending_count(),
+            admission.list()["pending"].as_array().map_or(0, Vec::len)
+        );
+    }
+
+    /// senpi#7583: a worker reads the holds the session-state builder publishes - the same hold the live session
+    /// reports, with the published held-input count as its queue depth.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_state_from_the_state_builder_projects_its_hold() {
+        let session = crate::connection_handler::test_support::session();
+        session.hold_automatic_turns();
+        let state = crate::connection_handler::build_rpc_session_state(&session, None);
+        let hold = worker_runtime_view(&state)
+            .hold
+            .expect("the published hold");
+        let live = live_row_hold(&session).expect("the live hold");
+        assert_eq!(
+            (&hold.kind, &hold.key, &hold.since),
+            (&live.kind, &live.key, &live.since)
+        );
+        assert_eq!(
+            hold.queue_depth as u64,
+            state["pausedHeldInputCount"]
+                .as_u64()
+                .expect("the held-input count")
+        );
+    }
+
+    /// A worker that publishes `holds: null`, or holds this host cannot read, reports no hold and does not panic.
+    #[test]
+    fn null_or_unreadable_worker_holds_report_no_hold() {
+        for holds in [json!(null), json!([{"kind": "bogus"}]), json!("x")] {
+            let state = json!({"sessionId": "unreadable-holds", "holds": holds});
+            assert_eq!(worker_runtime_view(&state).hold, None, "{state}");
+        }
     }
 
     #[test]

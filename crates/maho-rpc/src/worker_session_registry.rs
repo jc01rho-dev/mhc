@@ -895,6 +895,46 @@ mod tests {
         );
         registry
     }
+    /// senpi#7583: a worker row carries the hold its published state reports (the state builder's own `holds`), and
+    /// no `hold` key for `holds: null` or holds this host cannot read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_row_reports_the_hold_its_published_state_carries() {
+        let session = crate::connection_handler::test_support::session();
+        session.hold_automatic_turns();
+        let held = crate::connection_handler::build_rpc_session_state(&session, None);
+        for (state, reported) in [
+            (held, true),
+            (serde_json::json!({"sessionId": "w", "holds": null}), false),
+            (
+                serde_json::json!({"sessionId": "w", "holds": [{"kind": "bogus"}]}),
+                false,
+            ),
+        ] {
+            let registry = registry_with_entry(RpcSessionState::Open, 1);
+            lock(&registry.state)
+                .entries
+                .get("rpc-1")
+                .expect("entry")
+                .worker
+                .install_snapshot_for_test(crate::session_worker_protocol::WorkerSnapshot {
+                    state,
+                    session_path: None,
+                    live_session_paths: Vec::new(),
+                    busy: false,
+                    handoff_busy: None,
+                    streaming: false,
+                });
+            let rows = registry.list_sessions(true);
+            let row = &rows[0];
+            assert_eq!(row.get("hold").is_some(), reported, "{row}");
+            if reported {
+                assert_eq!(row["hold"]["kind"], "unattended", "{row}");
+                assert_eq!(row["hold"]["key"], "host-drain", "{row}");
+                assert_eq!(row["hold"]["queueDepth"], 0, "{row}");
+            }
+        }
+    }
     #[tokio::test]
     async fn an_open_naming_a_quarantined_session_is_refused_with_retry_detail() {
         let root = tempfile::tempdir().unwrap();

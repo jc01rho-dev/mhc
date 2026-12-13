@@ -11268,6 +11268,140 @@ mod tests {
         let reused = ledger.watch(Some("c"), Some("r1")).expect("watch");
         assert!(!ledger.answered(&reused));
     }
+    /// senpi#6545 `answerLine`: a host-level command whose handler fails unexpectedly is answered
+    /// `internal_error` with the cause in `errorData.detail`, and an answer already taken under the id is not
+    /// repeated.
+    #[tokio::test]
+    async fn a_handler_failure_is_answered_internal_error_once() {
+        let (core, client_read, _directory) = test_core();
+        let (write, read) = tokio::io::duplex(1 << 16);
+        core.register_connection(
+            "caller",
+            crate::socket_event_fanout::SocketEventSinkActor::new(
+                write,
+                crate::socket_event_fanout::DEFAULT_QUEUE_BYTES,
+                crate::socket_event_fanout::DEFAULT_STALL_MS,
+                std::sync::Arc::clone(&core.blocked),
+                |_| {},
+            ),
+        );
+        let _watch = core
+            .answered
+            .watch(Some("caller"), Some("answered-1"))
+            .expect("watch");
+        core.answered.taken(Some("caller"), Some("answered-1"));
+        core.answer_line_failure(
+            Some("caller"),
+            r#"{"id":"answered-1","type":"list_sessions"}"#,
+            "boom",
+        );
+        core.answer_line_failure(
+            Some("caller"),
+            r#"{"id":"fresh","type":"list_sessions"}"#,
+            "the handler failed",
+        );
+        core.answer_line_failure(Some("caller"), r#"{"type":"list_sessions"}"#, "boom");
+        core.answer_line_failure(None, r#"{"id":"stdio","type":"list_sessions"}"#, "boom");
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let first: serde_json::Value = serde_json::from_str(
+            &lines
+                .next_line()
+                .await
+                .expect("one answer")
+                .expect("one answer"),
+        )
+        .expect("answer json");
+        assert_eq!(first["id"], "fresh");
+        assert_eq!(first["command"], "list_sessions");
+        assert_eq!(first["success"], false);
+        assert_eq!(first["errorCode"], "internal_error");
+        assert_eq!(first["errorData"]["detail"], "the handler failed");
+        drop(lines);
+        drop(client_read);
+    }
+    /// senpi#6545 `answerLine` through the real `handle` wrapper: the watch the wrapper takes for the line covers
+    /// the routed handler, so the handler's own answer is the one answer for its id, and the watch is released when
+    /// each line is done. A sentinel request sent after it is answered with no second answer for that id before it:
+    /// one connection's answers are queued in order, so a duplicate written while the first line ran would arrive
+    /// ahead of the sentinel's.
+    #[tokio::test]
+    async fn handle_takes_the_handlers_answer_once_through_its_own_watch() {
+        use tokio::io::AsyncBufReadExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        // Every record up to and including the answer to `id`, in arrival order.
+        async fn through(
+            client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+            id: &str,
+        ) -> Vec<serde_json::Value> {
+            let mut records = Vec::new();
+            loop {
+                let mut line = String::new();
+                let read = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client.read_line(&mut line),
+                )
+                .await
+                .expect("a record in time")
+                .expect("the connection stays readable");
+                assert!(read > 0, "the connection stays open");
+                let record: serde_json::Value = serde_json::from_str(&line).expect("a JSON record");
+                let done = record["id"] == id;
+                records.push(record);
+                if done {
+                    return records;
+                }
+            }
+        }
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy()})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = through(&mut client, "o")
+            .await
+            .pop()
+            .expect("the open answer");
+        assert_eq!(opened["success"], true, "{opened}");
+        assert!(
+            lock(&core.answered.watching).is_empty(),
+            "the watch is released with the line"
+        );
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"s","type":"get_state","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let state = through(&mut client, "s")
+            .await
+            .pop()
+            .expect("the state answer");
+        assert_eq!(state["success"], true, "{state}");
+        assert_ne!(state["errorCode"], "internal_error", "{state}");
+        assert!(
+            lock(&core.answered.watching).is_empty(),
+            "the watch is released with the line"
+        );
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"z","type":"get_state","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let after = through(&mut client, "z").await;
+        assert!(
+            after.iter().all(|record| record["id"] != "s"),
+            "no second answer for s: {after:?}"
+        );
+        assert_eq!(after.last().expect("the sentinel answer")["success"], true);
+    }
+
     #[tokio::test]
     async fn protocol_info_names_only_the_requesting_connection() {
         use tokio::io::AsyncBufReadExt;
