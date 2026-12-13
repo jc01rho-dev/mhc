@@ -151,8 +151,8 @@ impl<'a> UnusableEntries<'a> {
                 .collect(),
             stated_reset_by_provider: self
                 .account_errors
-                .iter()
-                .filter_map(|(provider, _)| {
+                .keys()
+                .filter_map(|provider| {
                     self.cooldowns
                         .stated_reset_at(&account_key(provider))
                         .map(|at| (provider.clone(), at))
