@@ -74,8 +74,14 @@ impl SelectorCooldowns {
     }
 
     /// senpi `statedResetAt`: when a live suppression ends, if the provider stated it; `None` for a guessed
-    /// default or no suppression. Declared `&self` so a reader holding a clone of a snapshot can ask it.
+    /// default or no suppression. Declared `&self` so a reader holding a clone of a snapshot can ask it, so it
+    /// tests the stored deadline itself instead of evicting through `is_suppressed` (senpi `isSuppressed(baseSelector)
+    /// ? statedResetAtBySelector.get(baseSelector) : undefined`).
     pub fn stated_reset_at(&self, base_selector: &str) -> Option<f64> {
+        let expires_at = self.expires_at_by_selector.get(base_selector)?;
+        if (self.now)() >= *expires_at {
+            return None;
+        }
         self.stated_reset_at_by_selector.get(base_selector).copied()
     }
 
@@ -88,7 +94,8 @@ impl SelectorCooldowns {
         self.stated_reset_at_by_selector.clear();
     }
 
-    /// The length a provider stated for `failure`, before the default-duration fallback.
+    /// The length a provider stated for `failure`, before the default-duration fallback. Only a length the
+    /// provider named counts; a guessed default never does.
     fn stated_duration_for(&self, failure: SelectorFailure<'_>) -> Option<f64> {
         // Reset hints are wall-clock times; the stored deadline stays on the injected clock.
         let reset_ms = failure.error_message.and_then(|text| {
@@ -99,6 +106,9 @@ impl SelectorCooldowns {
             .map(|ms| ms as f64)
             .unwrap_or(0.0)
             .max(retry_ms.unwrap_or(0.0));
+        // The cap is senpi's own (`Math.min(MAX_SLOT_BLOCK_MS, hintedMs)` in `statedDurationMs`): a reset further
+        // out than the ceiling is still a stated length, but neither the hold nor the instant it reports may exceed
+        // the ceiling, so the two cannot disagree. `a_stated_length_past_the_ceiling_is_capped_whole` pins it.
         (hinted_ms > 0.0).then(|| {
             hinted_ms.min(crate::credential_pool::failover_consts::MAX_SLOT_BLOCK_MS as f64)
         })
@@ -262,6 +272,49 @@ mod tests {
         time.store(1_100, Ordering::SeqCst);
         assert!(!cooldowns.is_suppressed("c/m"));
         assert_eq!(cooldowns.stated_reset_at("c/m"), None);
+    }
+
+    /// senpi `statedResetAt` reads the live suppression itself (senpi#7870): a hold whose deadline passed reports no
+    /// instant even when the caller never asked `is_suppressed` to evict it. The stored clock is the only judge.
+    #[test]
+    fn a_passed_deadline_reports_no_reset_without_an_eviction() {
+        let (time, mut cooldowns) = clock(0.0);
+        cooldowns.note(
+            "a/m",
+            SelectorFailure {
+                retry_after_ms: Some(100.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cooldowns.stated_reset_at("a/m"), Some(100.0));
+        time.store(100, Ordering::SeqCst);
+        // No `is_suppressed` call: the reader alone must see the hold as over.
+        assert_eq!(cooldowns.stated_reset_at("a/m"), None);
+        assert_eq!(cooldowns.expires_at("a/m"), Some(100.0));
+        // An unknown selector has no instant either.
+        assert_eq!(cooldowns.stated_reset_at("unknown/m"), None);
+    }
+
+    /// senpi `statedDurationMs` caps a stated length at `MAX_SLOT_BLOCK_MS` (`Math.min(MAX_SLOT_BLOCK_MS, hintedMs)`),
+    /// so neither the hold nor the reset it reports can run past the ceiling - the two never disagree.
+    #[test]
+    fn a_stated_length_past_the_ceiling_is_capped_whole() {
+        let (time, mut cooldowns) = clock(0.0);
+        cooldowns.note(
+            "a/m",
+            SelectorFailure {
+                // A year, far past the ceiling.
+                retry_after_ms: Some(365.0 * 24.0 * 3_600_000.0),
+                ..Default::default()
+            },
+        );
+        let ceiling = crate::credential_pool::failover_consts::MAX_SLOT_BLOCK_MS as f64;
+        assert_eq!(cooldowns.expires_at("a/m"), Some(ceiling));
+        assert_eq!(cooldowns.stated_reset_at("a/m"), Some(ceiling));
+        // The hold ends exactly at the ceiling it reported, so nothing re-probes early or late.
+        time.store(ceiling as u32, Ordering::SeqCst);
+        assert!(!cooldowns.is_suppressed("a/m"));
+        assert_eq!(cooldowns.stated_reset_at("a/m"), None);
     }
 
     #[test]

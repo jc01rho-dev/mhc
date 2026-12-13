@@ -6277,4 +6277,28 @@ mod usage_limit_refusal_tests {
             .is_none()
         );
     }
+
+    /// A refusal read from the advice text alone answers in the text verbatim: `message == error` holds, so a
+    /// client comparing the two never sees a re-phrased advice (senpi#7870).
+    #[tokio::test]
+    async fn a_text_only_refusal_carries_the_text_verbatim() {
+        let session = new_session_tests::session();
+        for advice in [
+            "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.",
+            "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.",
+        ] {
+            let response = serde_json::to_value(
+                usage_limit_refusal_response(&session, &command("prompt"), "prompt", advice)
+                    .expect("the advice names the refusal"),
+            )
+            .expect("wire");
+            assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+            assert_eq!(response["error"], advice, "{response}");
+            // The text alone states no instant, so no data rides along.
+            assert!(
+                !response.as_object().unwrap().contains_key("errorData"),
+                "{response}"
+            );
+        }
+    }
 }

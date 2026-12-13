@@ -5640,6 +5640,20 @@ impl AgentSession {
                         error_message,
                     },
                 );
+                // senpi `_guardHeldAccount` throws `AccountUsageLimitError(provider, accountError,
+                // accountResetAt(…))`: the refusal a turn ends on carries the instant the controller recorded, not
+                // one re-parsed from prose. Recording it here is what lets `prompt` answer `errorData.resetsAt` for
+                // a turn the controller refused, not only for one the compaction resolver refused (senpi#7870).
+                if crate::retry_fallback::usage_limit::usage_limit_scope_text(error_message)
+                    == Some(maho_ai::types::UsageLimitScope::Account)
+                {
+                    let provider = self.model().provider;
+                    let raw = controller.account_error(&provider);
+                    let resets_at = controller.account_reset_at(&provider);
+                    if raw.is_some() {
+                        self.usage_limit_refusal(&provider, raw.as_deref(), resets_at);
+                    }
+                }
                 self.state().spent_accounts = controller.spent_accounts();
             }
         }
@@ -5647,6 +5661,8 @@ impl AgentSession {
             && message.role() == "user"
         {
             self.state().overflow_recovery_rungs = 0;
+            // A new turn starts a new episode: the previous refusal's code and instant no longer describe it.
+            self.clear_usage_limit_refusal();
             if let Some(controller) = self.retry_fallback.lock().await.as_mut() {
                 controller.reset_turn();
             }
@@ -5905,6 +5921,23 @@ impl AgentSession {
                 &boundary.messages,
                 selected_model.as_ref(),
             );
+            // A turn that was served (or one that ended without an account refusal) is not that refusal: the
+            // recorded episode must not answer the next failure (senpi#7870).
+            if !boundary
+                .messages
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .is_some_and(|message| {
+                    message.stop_reason == StopReason::Error
+                        && !Self::is_local_failure(message)
+                        && crate::retry_fallback::usage_limit::usage_limit_scope_text(
+                            message.error_message.as_deref(),
+                        ) == Some(maho_ai::types::UsageLimitScope::Account)
+                })
+            {
+                self.clear_usage_limit_refusal();
+            }
             self.emit(AgentSessionEvent::AgentEnd {
                 messages: boundary.messages.clone(),
                 aborted,
@@ -6584,6 +6617,19 @@ impl AgentSession {
         &self,
     ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
         lock(&self.last_usage_limit_refusal).clone()
+    }
+
+    /// Forgets the recorded refusal. `last_provider_failure` is replaced at every `agent_end`; a refusal is only
+    /// written where one ends a turn, so a served turn and a new turn start must clear it themselves or a client
+    /// would read the previous episode's code (and its possibly past `resetsAt`) from the next failure.
+    fn clear_usage_limit_refusal(&self) {
+        *lock(&self.last_usage_limit_refusal) = None;
+    }
+
+    /// `clear_usage_limit_refusal` for a test that drives the clear path directly.
+    #[cfg(test)]
+    pub(crate) fn clear_usage_limit_refusal_for_test(&self) {
+        self.clear_usage_limit_refusal();
     }
 
     /// The refusal a spent account with no route ends a turn with, and the record of it.
@@ -11429,6 +11475,20 @@ impl AgentSession {
         attempts: u32,
     ) -> Option<String> {
         if crate::retry_fallback::usage_limit::usage_limit_scope(message).is_some() {
+            // senpi `_guardHeldAccount` answers an account limit with
+            // `AccountUsageLimitError(provider, accountError, accountResetAt(provider))`. This is where such a
+            // turn's own `prompt` fails, so the refusal is recorded here with the instant the controller holds -
+            // a client then reads `errorCode` and `errorData.resetsAt` off the same episode (senpi#7843, senpi#7870).
+            if crate::retry_fallback::usage_limit::usage_limit_scope(message)
+                == Some(maho_ai::types::UsageLimitScope::Account)
+            {
+                let provider = message.provider.clone();
+                let reset_at = match self.retry_fallback.lock().await.as_mut() {
+                    Some(controller) => controller.account_reset_at(&provider),
+                    None => None,
+                };
+                self.usage_limit_refusal(&provider, message.error_message.as_deref(), reset_at);
+            }
             return crate::retry_fallback::usage_limit::describe_usage_limit_message(message)
                 .error_message;
         }
@@ -17545,15 +17605,22 @@ impl AgentSession {
     ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
         if let Some(recorded) = self.last_usage_limit_refusal()
             && recorded.message == error
+            // A recorded instant already past is the previous episode's: "(resets in 5 hours)" reads the same in
+            // every episode, so only the message cannot tell them apart. A stale instant is never reported.
+            && recorded
+                .resets_at
+                .is_none_or(|at| (at as f64) > self.fallback_now())
         {
             return Some(recorded);
         }
-        crate::retry_fallback::usage_limit::account_advice_provider(error).map(|provider| {
-            crate::retry_fallback::usage_limit::account_usage_limit_refusal(
-                &provider,
-                Some(error),
-                None,
-            )
+        // The shape alone proves the code; it proves no instant. Reconstructing the message through
+        // `describe_account_limit` would re-parse already-formatted advice, so the advice is carried verbatim -
+        // which keeps `message == error` exact for a caller that compares them.
+        crate::retry_fallback::usage_limit::account_advice_provider(error).map(|_provider| {
+            crate::retry_fallback::usage_limit::AccountUsageLimitRefusal {
+                message: error.to_owned(),
+                resets_at: None,
+            }
         })
     }
 
