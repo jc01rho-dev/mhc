@@ -234,6 +234,39 @@ mod tests {
             })
         ));
     }
+    /// senpi#7989: under the `turn` policy a continuation inside the turn is not a boundary, so it
+    /// must not revert: the session stays on the fallback model until the turn ends.
+    #[tokio::test]
+    async fn the_turn_policy_keeps_the_fallback_at_a_continuation_boundary() {
+        let mut controller = controller();
+        assert!(
+            controller
+                .try_fallback(
+                    FallbackReason::Transient,
+                    SelectorFailure {
+                        retry_after_ms: None,
+                        error_message: Some("overloaded_error")
+                    }
+                )
+                .await
+                .expect("fallback")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        assert!(
+            !controller
+                .maybe_restore_primary(FallbackBoundary::Continuation)
+                .await
+                .expect("continuation")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        assert!(
+            controller
+                .maybe_restore_primary(FallbackBoundary::Turn)
+                .await
+                .expect("restore")
+        );
+        assert_eq!(controller.deps.current.0.id, "a");
+    }
     /// senpi test/suite/regressions/2491-request-refused.test.ts: a refused provider's candidates are skipped
     /// for the rest of the turn.
     #[test]
