@@ -207,25 +207,9 @@ fn create_switch_mode() -> (InteractiveMode, tempfile::TempDir, Arc<AgentSession
             },
         )
         .into(),
-        faux_assistant_message(
-            "seeded",
-            FauxAssistantMessageOptions {
-                timestamp: Some(0),
-                ..Default::default()
-            },
-        )
-        .into(),
         seed2.into(),
         faux_assistant_message(
             "compact summary",
-            FauxAssistantMessageOptions {
-                timestamp: Some(2),
-                ..Default::default()
-            },
-        )
-        .into(),
-        faux_assistant_message(
-            "compact turn prefix summary",
             FauxAssistantMessageOptions {
                 timestamp: Some(2),
                 ..Default::default()
@@ -302,6 +286,8 @@ fn create_switch_mode() -> (InteractiveMode, tempfile::TempDir, Arc<AgentSession
 }
 
 async fn seed_live_context(session: &AgentSession) {
+    // The first user message is the session brief every compaction keeps verbatim, so it stays
+    // small; the large turn follows it.
     session
         .prompt("session brief", Default::default())
         .await
@@ -310,10 +296,6 @@ async fn seed_live_context(session: &AgentSession) {
         .prompt(&"large live context ".repeat(75_000), Default::default())
         .await
         .expect("seed large turn");
-    session
-        .prompt("second message", Default::default())
-        .await
-        .expect("seed second turn");
 }
 
 #[tokio::test]
