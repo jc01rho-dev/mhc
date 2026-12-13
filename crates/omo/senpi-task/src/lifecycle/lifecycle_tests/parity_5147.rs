@@ -516,13 +516,12 @@ fn legacy_sweep_claims_a_paused_process_orphan_then_parks_it_detached() {
     );
 }
 
-/// #12080: the legacy sweep parks a paused orphan BEFORE any provisional-exit loss. Upstream
-/// (`lifecycle/reconcile.ts`) orders it the same way: a run-paused child waits for its run's Resume,
-/// which restores it from its transcript, so a stale provisional exit cannot lose it first.
-/// Seed default mode is in-process (RpcDetached would need a process record), so the parked residency
-/// is PersistedOnly here; the claim-and-park shape is the same as the scoped sweep.
+/// #12080: a run-paused child keeps its deadline: the local sweep parks it instead of
+/// losing it to a provisional exit. Upstream orders the pause ahead of provisional-exit
+/// loss (`lifecycle/reconcile.ts`): a run-paused child waits for its run's Resume, which
+/// restores it from its transcript, so a stale provisional exit cannot lose it first.
 #[test]
-fn legacy_sweep_parks_a_paused_orphan_with_a_provisional_exit_instead_of_losing_it() {
+fn local_sweep_parks_a_paused_orphan_with_a_provisional_exit_instead_of_losing_it() {
     let temp = temp_store();
     let registry = Arc::new(FakeRegistry::default());
     let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
@@ -554,7 +553,7 @@ fn legacy_sweep_parks_a_paused_orphan_with_a_provisional_exit_instead_of_losing_
     std::fs::write(directory.join("child.jsonl"), "{}\n").expect("transcript");
 
     let result = lifecycle
-        .reconcile_on_session_start(None)
+        .reconcile_on_session_start(Some("parent-1"))
         .expect("reconcile");
 
     let outcome = result

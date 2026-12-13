@@ -558,7 +558,7 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
     let h = harness();
     let record = h.seed_record();
     h.to_completed(&record);
-    let fake = FakeHandle::new(&record.task_id, Flavor::InProcess);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
     *lock(&fake.unresponsive) = true;
     h.set_live(&record.task_id, fake.clone());
 
@@ -571,11 +571,13 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
         matches!(&outcome, SendOutcome::Uncertain { run_epoch: 1, .. }),
         "{outcome:?}"
     );
-    let kept = h.load(&record.task_id);
-    assert_eq!(kept.status, TaskStatus::Running);
-    assert_eq!(kept.notification.run_epoch, 1);
-    assert_eq!(kept.burnt_epoch, None);
-    let marker = kept.revive_delivery_uncertain.expect("uncertainty marker");
+    let mut revived = h.load(&record.task_id);
+    assert_eq!(revived.status, TaskStatus::Running);
+    assert_eq!(revived.notification.run_epoch, 1);
+    assert_eq!(revived.burnt_epoch, None);
+    let marker = revived
+        .revive_delivery_uncertain
+        .expect("uncertainty marker");
     assert_eq!(marker.run_epoch, 1.0);
     assert_eq!(marker.message_sha256, message_sha256("second pass"));
     // The same message must not be replayed implicitly.
@@ -585,12 +587,16 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
         "{again:?}"
     );
     assert_eq!(fake.follow_ups(), Vec::<String>::new());
-    // A distinct message may still steer the ordinary running turn.
+    // A distinct message may still steer the ordinary running turn. The host is answering
+    // again by then, and neither steer path ran while it was unresponsive.
+    *lock(&fake.unresponsive) = false;
     let distinct = send(&h, SendInput::new(&record.task_id, "a different note"));
     assert!(
         matches!(distinct, SendOutcome::Steered { .. }),
         "{distinct:?}"
     );
+    revived = h.load(&record.task_id);
+    assert_eq!(revived.revive_delivery_uncertain, None);
 }
 
 /// #12077: a stop accepted while the refused prompt was in flight owns the run's ending: the
