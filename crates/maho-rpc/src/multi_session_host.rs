@@ -165,7 +165,7 @@ pub struct HostCoreOptions {
 /// result): one registry, one binding per session, and one event fanout every connection is
 /// registered with (senpi `SessionEventWriter`'s `SessionEventFanout`).
 pub struct HostCore {
-    pub registry: tokio::sync::Mutex<crate::session_registry::RpcSessionRegistry>,
+    pub registry: std::sync::Arc<tokio::sync::Mutex<crate::session_registry::RpcSessionRegistry>>,
     pub default_writer: std::sync::Arc<crate::session_event_writer::SessionWriterActor>,
     pub attachments: std::sync::Mutex<crate::session_command_router::ConnectionAttachments>,
     /// Per-connection delivery: attachment sets, capabilities, late-joiner snapshots.
@@ -402,9 +402,12 @@ impl HostCore {
                 }
             }));
         Self {
-            registry: tokio::sync::Mutex::new(
-                crate::session_registry::RpcSessionRegistry::default(),
-            ),
+            // Each installed runtime's swap hook reconciles its entry through this lock (senpi#6484).
+            registry: std::sync::Arc::new_cyclic(|registry| {
+                tokio::sync::Mutex::new(
+                    crate::session_registry::RpcSessionRegistry::following_swaps(registry),
+                )
+            }),
             default_writer,
             attachments: Default::default(),
             fanout,
@@ -6396,12 +6399,12 @@ impl crate::session_release::SessionReleasePort for HostReleasePort<'_> {
             ))
                 as std::sync::Arc<dyn crate::session_release_interrupt::ReleasableSession>
         });
-        let session_path = entry.session_path.clone().or_else(|| {
-            entry
-                .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.session().session_file())
-        });
+        // The file of the session this release acts on, read from that session and never from the host's record of the
+        // handle (senpi#6484): the answer, the staged state and the teardown name what was sealed.
+        let session_path = entry
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.session().session_file());
         Ok(crate::session_release::ReleaseEntry {
             open: entry.close.state == crate::session_registry::RpcSessionState::Open,
             session,
@@ -6511,7 +6514,6 @@ impl crate::session_unload::SessionUnloadPort for HostUnloadPort<'_> {
                 .with_entry(session_id, |entry| crate::session_unload::UnloadEntry {
                     open: entry.close.state == crate::session_registry::RpcSessionState::Open,
                     session: None,
-                    session_path: entry.session_path.clone(),
                 })
                 .ok_or_else(|| crate::rpc_types::RPC_ERROR_UNKNOWN_SESSION.to_owned());
         }
@@ -6538,7 +6540,6 @@ impl crate::session_unload::SessionUnloadPort for HostUnloadPort<'_> {
         Ok(crate::session_unload::UnloadEntry {
             open: entry.close.state == crate::session_registry::RpcSessionState::Open,
             session,
-            session_path: entry.session_path.clone(),
         })
     }
     fn other_requests(&self, session_id: &str) -> usize {
@@ -8059,6 +8060,174 @@ mod handoff_tests {
         assert_eq!(parked["reason"], "unloaded");
         assert_eq!(parked["sessionPath"], canonical.as_str());
         assert!(!core.has_session(&session_id).await);
+    }
+    // senpi#6484 (e657be5a20): a release and an unload answer the file and id of the session they acted on, read from
+    // that session and never from the host's stored record of the handle.
+    #[tokio::test]
+    async fn release_and_unload_answer_the_session_they_acted_on_not_the_stored_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let mut opened = Vec::new();
+        for name in ["released", "unloaded"] {
+            let path = temp
+                .path()
+                .join(format!("{name}.jsonl"))
+                .to_string_lossy()
+                .into_owned();
+            core.handle(
+                Some("c"),
+                &serde_json::json!({"id":name,"type":"open_session","cwd":cwd,"sessionPath":path})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+            let handle = reply_to(&mut client, name).await["data"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut registry = core.registry.lock().await;
+            let entry = registry.get_mut(&handle).unwrap();
+            let runtime = entry.runtime.clone().unwrap();
+            // The stored record names another file and id: a reader that trusted it would answer them.
+            entry.session_path = Some("/stale/record.jsonl".into());
+            entry.durable_session_id = Some("stale-record".into());
+            drop(registry);
+            opened.push((
+                handle,
+                runtime.session().session_file().unwrap(),
+                runtime.session().session_id(),
+            ));
+        }
+        let (released, released_file, released_id) = &opened[0];
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"r","type":"release_session","sessionId":released,"reason":"takeover"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let answer = reply_to(&mut client, "r").await;
+        assert_eq!(answer["success"], true, "{answer}");
+        assert_eq!(answer["data"]["session_path"], released_file.as_str());
+        assert_eq!(answer["data"]["session_id"], released_id.as_str());
+        let (unloaded, unloaded_file, _) = &opened[1];
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"u","type":"unload_session","sessionId":unloaded}).to_string(),
+        )
+        .await
+        .unwrap();
+        let answer = reply_to(&mut client, "u").await;
+        assert_eq!(answer["data"]["outcome"], "unloaded", "{answer}");
+        assert_eq!(answer["data"]["sessionPath"], unloaded_file.as_str());
+    }
+    /// Opens `name` at its own file under `dir` and answers its handle.
+    async fn open_at(
+        core: &std::sync::Arc<HostCore>,
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        dir: &std::path::Path,
+        name: &str,
+    ) -> String {
+        let path = dir
+            .join(format!("{name}.jsonl"))
+            .to_string_lossy()
+            .into_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":name,"type":"open_session","cwd":dir.to_string_lossy(),"sessionPath":path})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        reply_to(client, name).await["data"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    /// The runtime behind `handle`.
+    async fn runtime_of(
+        core: &HostCore,
+        handle: &str,
+    ) -> std::sync::Arc<maho_core::agent_session_runtime::AgentSessionRuntime> {
+        core.registry
+            .lock()
+            .await
+            .get(handle)
+            .and_then(|entry| entry.runtime.clone())
+            .unwrap()
+    }
+    /// The host's stored record of `handle`: what a release, an unload and a park read.
+    async fn stored_record(core: &HostCore, handle: &str) -> (Option<String>, Option<String>) {
+        let registry = core.registry.lock().await;
+        let entry = registry.get(handle).unwrap();
+        (entry.session_path.clone(), entry.durable_session_id.clone())
+    }
+    // senpi#6484 (9e9bea30ab): the host's record of a handle follows the session running behind it in the step that
+    // swaps it. The replacement is driven on the session itself, so no host command syncs the record afterwards.
+    #[tokio::test]
+    async fn the_record_of_a_handle_follows_an_in_place_replacement_at_the_swap() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let runtime = runtime_of(&core, &handle).await;
+        let before = runtime.session().session_id();
+
+        assert!(runtime.session().new_session(None).await.unwrap());
+
+        let next_id = runtime.session().session_id();
+        assert_ne!(next_id, before);
+        assert_eq!(
+            stored_record(&core, &handle).await,
+            (runtime.session().session_file(), Some(next_id))
+        );
+    }
+    // senpi#6484 rpc-release-after-replacement.test.ts: a release after `new_session` seals the new session's file, not
+    // the replaced one, and answers that file and id.
+    #[tokio::test]
+    async fn a_release_after_a_replacement_seals_and_names_the_new_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let runtime = runtime_of(&core, &handle).await;
+        let old_file = runtime.session().session_file().unwrap();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"n","type":"new_session","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_to(&mut client, "n").await["success"], true);
+        let (next_file, next_id) = (
+            runtime.session().session_file().unwrap(),
+            runtime.session().session_id(),
+        );
+        assert_ne!(next_file, old_file);
+
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"r","type":"release_session","sessionId":handle,"reason":"takeover"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let answer = reply_to(&mut client, "r").await;
+        assert_eq!(answer["success"], true, "{answer}");
+        assert_eq!(answer["data"]["session_path"], next_file.as_str());
+        assert_eq!(answer["data"]["session_id"], next_id.as_str());
+        let sealed = |file: &str| {
+            maho_core::session_manager::load_entries_from_file(file)
+                .iter()
+                .any(|entry| {
+                    entry["customType"] == crate::session_release::SESSION_RELEASED_ENTRY_TYPE
+                })
+        };
+        assert!(sealed(&next_file));
+        assert!(!sealed(&old_file));
     }
     // senpi session-router-routing.ts `find_session` (senpi#6429): the router answers a durable-id lookup from its own
     // agent directory, with no session involved, refuses a request without the id, and advertises the capability.

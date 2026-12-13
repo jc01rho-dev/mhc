@@ -675,6 +675,7 @@ async fn claim_and_release(
         json!({
             "released": true,
             "session_path": ready.session_path,
+            "session_id": ready.session.session_id(),
             "attachments": ready.attachments,
             "dropped": dropped.to_value(),
         }),
@@ -942,7 +943,7 @@ mod tests {
         assert_eq!(answer["success"], json!(true));
         assert_eq!(
             answer["data"],
-            json!({"released":true,"session_path":"/s.jsonl","attachments":0,"dropped":{"deliveries":[],"user_messages":[]}})
+            json!({"released":true,"session_path":"/s.jsonl","session_id":"sess-1","attachments":0,"dropped":{"deliveries":[],"user_messages":[]}})
         );
         assert_eq!(port.torn_down.load(Ordering::SeqCst), 1);
         let appended = fake.appended.lock().unwrap();

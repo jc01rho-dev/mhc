@@ -106,6 +106,9 @@ pub struct RpcSessionRegistry {
     pub compact_updates: Option<bool>,
     /// senpi `onSizeChange`: told the entry count after every open admits or a teardown removes an entry.
     pub on_size_change: Option<SizeChangeHook>,
+    /// The lock this registry is built into, when it follows swaps (senpi#6484): each installed runtime's swap hook
+    /// reconciles its entry through it in the step that swaps the session, not at the next sync.
+    follow_swaps: Option<std::sync::Weak<tokio::sync::Mutex<RpcSessionRegistry>>>,
 }
 /// senpi `RpcSessionRegistryOptions.onSizeChange`.
 pub type SizeChangeHook = Arc<dyn Fn(usize) + Send + Sync>;
@@ -118,6 +121,57 @@ pub enum OpenAdmission {
         completion: crate::session_registry_attach::OpenCompletionHandle,
         session_path: String,
     },
+}
+/// senpi `followRunningSession` for one entry: its stored path, path claim and durable id follow the session its
+/// runtime runs now. A speculative park and an entry still being built have nothing to follow.
+fn follow_entry(
+    entry: &mut RpcSessionEntry,
+    reservations: &mut std::collections::HashSet<String>,
+    path_reservations: Option<&mut crate::host_reservations::BoundPathReservations>,
+) {
+    if entry.speculative {
+        return;
+    }
+    let Some(runtime) = &entry.runtime else {
+        return;
+    };
+    let (current_path, current_id) = (
+        runtime.session().session_file(),
+        runtime.session().session_id(),
+    );
+    crate::session_registry_claims::follow_running_session(
+        crate::session_registry_claims::RuntimeMetadata {
+            reservation_key: &mut entry.close.reservation_key,
+            session_path: &mut entry.session_path,
+            durable_session_id: &mut entry.durable_session_id,
+            attachments: entry.close.attachments,
+        },
+        current_path,
+        current_id,
+        reservations,
+        path_reservations,
+    );
+}
+/// The swap hook's half of senpi `followRunningSession`. senpi runs it synchronously on the registry it owns; here the
+/// registry sits behind the host's async lock, so the swap takes the lock when it is free and otherwise follows as soon
+/// as the holder lets go (the host's sync after each replacing command covers that gap).
+fn follow_after_swap(
+    registry: &std::sync::Weak<tokio::sync::Mutex<RpcSessionRegistry>>,
+    handle: &str,
+) {
+    let Some(registry) = registry.upgrade() else {
+        return;
+    };
+    if let Ok(mut locked) = registry.try_lock() {
+        locked.follow_running_session(handle);
+        return;
+    }
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let handle = handle.to_owned();
+        runtime.spawn(async move {
+            registry.lock().await.follow_running_session(&handle);
+        });
+    }
 }
 /// senpi `ClientAdmissions.sealQueuedOnReplace` + `EffectLedger.sealOnReplace` for the ledgers published under
 /// `route`: the before-replace listener a host session (and the stdio session) installs.
@@ -321,28 +375,29 @@ impl RpcSessionRegistry {
     pub fn take_runtime_profile(&mut self, handle: &str) -> Option<RpcSessionLaunchProfile> {
         self.runtime_profiles.remove(handle)
     }
+    /// A registry whose installed runtimes keep their entries in line with every in-place replacement (senpi#6484
+    /// `setAfterSessionSwap(followRunningSession)`): `registry` is the lock this registry is built into.
+    pub fn following_swaps(registry: &std::sync::Weak<tokio::sync::Mutex<Self>>) -> Self {
+        Self {
+            follow_swaps: Some(registry.clone()),
+            ..Self::default()
+        }
+    }
     /// senpi `syncRuntimeMetadata`: every entry's reservation and claim follow the file its runtime writes.
     pub fn sync_runtime_metadata(&mut self) {
         for entry in self.entries.values_mut() {
-            if entry.speculative {
-                continue;
-            }
-            let Some(runtime) = &entry.runtime else {
-                continue;
-            };
-            let (current_path, current_id) = (
-                runtime.session().session_file(),
-                runtime.session().session_id(),
+            follow_entry(
+                entry,
+                &mut self.reservations,
+                self.path_reservations.as_mut(),
             );
-            crate::session_registry_claims::sync_runtime_metadata(
-                crate::session_registry_claims::RuntimeMetadata {
-                    reservation_key: &mut entry.close.reservation_key,
-                    session_path: &mut entry.session_path,
-                    durable_session_id: &mut entry.durable_session_id,
-                    attachments: entry.close.attachments,
-                },
-                current_path,
-                current_id,
+        }
+    }
+    /// senpi `followRunningSession` for the entry `handle` names.
+    pub fn follow_running_session(&mut self, handle: &str) {
+        if let Some(entry) = self.entries.get_mut(handle) {
+            follow_entry(
+                entry,
                 &mut self.reservations,
                 self.path_reservations.as_mut(),
             );
@@ -561,6 +616,14 @@ impl RpcSessionRegistry {
         runtime
             .session()
             .on_before_session_replace(seal_ledgers_on_replace(handle.to_owned()));
+        if let Some(registry) = &self.follow_swaps {
+            let (registry, handle) = (registry.clone(), handle.to_owned());
+            runtime
+                .session()
+                .set_after_session_swap(Some(Arc::new(move || {
+                    follow_after_swap(&registry, &handle)
+                })));
+        }
         if let Some(session_env) = &entry.profile.session_env {
             runtime.session().set_session_env(session_env.clone());
         }

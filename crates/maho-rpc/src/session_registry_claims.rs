@@ -110,7 +110,7 @@ pub async fn settle_pending_claim(
     }
 }
 
-/// One entry's path and durable identity as its live runtime reports them (the fields `syncRuntimeMetadata`
+/// One entry's path and durable identity as its live runtime reports them (the fields `followRunningSession`
 /// reconciles).
 pub struct RuntimeMetadata<'a> {
     pub reservation_key: &'a mut Option<String>,
@@ -119,15 +119,17 @@ pub struct RuntimeMetadata<'a> {
     pub attachments: i64,
 }
 
-/// Reconcile path and durable identity after runtime replacement (senpi `syncRuntimeMetadata`, per entry):
-/// `current_path` and `current_id` are what the runtime's manager is writing now.
+/// senpi `followRunningSession` (senpi#6484): one entry's stored path, path claim and durable id follow the session its
+/// runtime runs; `current_path` and `current_id` are what the runtime's manager is writing now. The registry's sync
+/// runs it for every entry, and each in-place replacement for its own entry in the step that swaps the session, so a
+/// reader never finds the record naming a session the handle no longer runs.
 ///
 /// A moved path is not the only reason to reconcile: a session opened WITHOUT `sessionPath` lands its created
 /// file straight into `session_path` and never takes a reservation, so comparing paths alone leaves that file
 /// unclaimed forever and a later open of it builds a SECOND runtime over the same transcript. Reconcile whenever
 /// the canonical key held is not the key the runtime is actually writing. The originally canonicalized key is
 /// kept while the runtime still points at the same path.
-pub fn sync_runtime_metadata(
+pub fn follow_running_session(
     entry: RuntimeMetadata<'_>,
     current_path: Option<String>,
     current_id: String,
@@ -271,7 +273,7 @@ mod tests {
             .into_owned();
         let (mut key, mut path, mut id) = (None, None, None);
         let mut reservations = HashSet::new();
-        sync_runtime_metadata(
+        follow_running_session(
             RuntimeMetadata {
                 reservation_key: &mut key,
                 session_path: &mut path,
@@ -305,7 +307,7 @@ mod tests {
         let new = canonical("new.jsonl");
         let (mut key, mut path, mut id) = (Some(old.clone()), Some(old.clone()), None);
         let mut reservations = HashSet::from([old.clone()]);
-        sync_runtime_metadata(
+        follow_running_session(
             RuntimeMetadata {
                 reservation_key: &mut key,
                 session_path: &mut path,
@@ -323,7 +325,7 @@ mod tests {
         // Unchanged spelling and key: nothing moves.
         let before = reservations.clone();
         let same_path = path.clone();
-        sync_runtime_metadata(
+        follow_running_session(
             RuntimeMetadata {
                 reservation_key: &mut key,
                 session_path: &mut path,
