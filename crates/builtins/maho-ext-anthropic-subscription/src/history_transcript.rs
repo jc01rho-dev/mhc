@@ -267,8 +267,8 @@ pub fn build_seed_transcript(
         }
         let is_last = param_index + 1 == converted.messages.len();
         let named = with_sdk_tool_names(&param["content"], options.custom_tool_name_to_sdk);
-        let content = if is_last && options.cache_ttl.is_some() {
-            with_tail_breakpoint(named, options.cache_ttl.expect("tail breakpoint"))
+        let content = if is_last && let Some(cache_ttl) = options.cache_ttl {
+            with_tail_breakpoint(named, cache_ttl)
         } else {
             named
         };
@@ -506,7 +506,7 @@ fn random_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maho_ai::types::{Model, Usage};
+    use maho_ai::types::Model;
 
     fn model() -> Model {
         let mut model = maho_ai::models_generated::MODELS["anthropic"]
@@ -520,29 +520,26 @@ mod tests {
     }
 
     fn assistant(at: i64, text: &str) -> Message {
-        Message::Assistant(std::sync::Arc::new(AssistantMessage {
-            api: "anthropic-messages".into(),
-            provider: "anthropic".into(),
-            model: "claude-test".into(),
-            response_id: Some(format!("msg_{at}")),
-            usage: Usage::default(),
-            stop_reason: maho_ai::types::StopReason::Stop,
-            timestamp: at,
-            content: vec![maho_ai::types::ContentBlock::Text(
-                maho_ai::types::TextContent {
-                    text: text.into(),
-                    ..Default::default()
-                },
-            )],
-            ..Default::default()
-        }))
+        // `AssistantMessage` has no `Default`; the faux builder fills the rest as a plain stopped answer.
+        let mut message = maho_ai::providers::faux::faux_assistant_message(
+            text,
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                response_id: Some(format!("msg_{at}")),
+                timestamp: Some(at),
+                ..Default::default()
+            },
+        );
+        message.api = "anthropic-messages".into();
+        message.provider = "anthropic".into();
+        message.model = "claude-test".into();
+        Message::Assistant(std::sync::Arc::new(message))
     }
 
     fn user(at: i64, text: &str) -> Message {
         Message::User(maho_ai::types::UserMessage {
             content: maho_ai::types::UserContent::Text(text.into()),
             timestamp: at,
-            ..Default::default()
+            client_message_id: None,
         })
     }
 

@@ -1379,7 +1379,8 @@ mod tests {
         };
         use maho_ext_api::{
             ExtensionContextActions, ExtensionRuntime, LoadedExtension, SessionEntry,
-            SessionManager, SessionReason, SessionShutdownEvent, ToolSessionManager,
+            SessionManager, SessionReason, SessionShutdownEvent, SessionStartEvent,
+            ToolSessionManager,
         };
         use std::collections::BTreeMap;
 

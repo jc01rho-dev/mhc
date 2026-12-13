@@ -26,7 +26,7 @@ fn frame_byte_cut(sizes: &[usize]) -> usize {
         return 0;
     }
     let chunk = MAX_REPLAYED_HISTORY_IMAGE_BYTES / 2;
-    let cut_bytes = ((total - MAX_REPLAYED_HISTORY_IMAGE_BYTES) + chunk - 1) / chunk * chunk;
+    let cut_bytes = (total - MAX_REPLAYED_HISTORY_IMAGE_BYTES).div_ceil(chunk) * chunk;
     let mut start = 0;
     let mut cut = 0;
     for size in sizes {

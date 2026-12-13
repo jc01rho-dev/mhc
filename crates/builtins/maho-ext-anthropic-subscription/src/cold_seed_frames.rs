@@ -79,10 +79,8 @@ pub fn seed_config_dir(environment: &BTreeMap<String, String>) -> Option<PathBuf
 fn seeded_text(entries: &[SeedTranscriptEntry]) -> Vec<Value> {
     fn visit(value: &Value, blocks: &mut Vec<Value>) {
         match value {
-            Value::String(text) => {
-                if !text.is_empty() {
-                    blocks.push(json!({"type": "text", "text": text}));
-                }
+            Value::String(text) if !text.is_empty() => {
+                blocks.push(json!({"type": "text", "text": text}));
             }
             Value::Array(items) => {
                 for item in items {

@@ -813,7 +813,7 @@ fn catch_recovery<'a>(callback: impl UnwindSafeRef<'a>) -> Result<(), String> {
     // `AssertUnwindSafe` is the standard way to state that: the closures capture only references
     // into shared state (`Arc` hooks, immutable snapshots), never data a panic would corrupt.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback))
-        .map_err(|error| panic_message(&error))
+        .map_err(|error| panic_message(error.as_ref()))
 }
 /// A closure the recovery hooks can be wrapped in: implemented for every `FnOnce`, so the bound
 /// above names the call, not the closure's captures (which are all shared references).

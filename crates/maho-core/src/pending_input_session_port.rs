@@ -205,6 +205,10 @@ async fn reserve(
         attempt_id: (options.next_attempt_id)(),
         client_message_id: client_message_id.clone(),
     };
+    // Upstream registers the attempt before the journal write, so a write that fails uncertain still
+    // leaves the token mapped to the drained copy: the retained batch keeps its reservation, and an
+    // edit between the failed claim and the next one only re-keys the retained message.
+    lock(attempts).push((message.clone(), token.clone()));
     tx.apply(
         &client_message_id,
         PendingInputEvent::Reserve {
@@ -217,9 +221,9 @@ async fn reserve(
         .and_then(|input| input.attempt)
         .map(|attempt| attempt.attempt_id);
     if reserved.as_deref() != Some(token.attempt_id.as_str()) {
+        forget(attempts, message);
         return Ok(false);
     }
-    lock(attempts).push((message.clone(), token));
     Ok(true)
 }
 
@@ -484,6 +488,16 @@ pub(crate) mod test_support {
         }))
     }
 
+    /// `queued_user` carrying `client_message_id`, as upstream's spread of the queued message keeps
+    /// it when the text is edited (senpi#4045).
+    pub fn queued_user_with_client_id(text: &str, client_message_id: &str) -> AgentMessage {
+        AgentMessage::Llm(Message::User(UserMessage {
+            content: UserContent::Text(text.to_owned()),
+            timestamp: 1,
+            client_message_id: Some(client_message_id.to_owned()),
+        }))
+    }
+
     /// The text of a queued user message built by `queued_user` (test assertion helper).
     pub fn queued_user_text(message: &AgentMessage) -> String {
         match message {
@@ -501,13 +515,21 @@ pub(crate) mod test_support {
             .map(|(t, id)| ((*t).to_owned(), (*id).to_owned()))
             .collect();
         Arc::new(move |message: &AgentMessage| match message {
-            AgentMessage::Llm(Message::User(UserMessage {
-                content: UserContent::Text(text),
-                ..
-            })) => ids
-                .iter()
-                .find(|(candidate, _)| candidate == text)
-                .map(|(_, id)| id.clone()),
+            AgentMessage::Llm(Message::User(user)) => {
+                if let Some(client_id) = user
+                    .client_message_id
+                    .as_deref()
+                    .filter(|id| ids.iter().any(|(_, mapped)| mapped == id))
+                {
+                    return Some(client_id.to_owned());
+                }
+                let UserContent::Text(text) = &user.content else {
+                    return None;
+                };
+                ids.iter()
+                    .find(|(candidate, _)| candidate == text)
+                    .map(|(_, id)| id.clone())
+            }
             _ => None,
         })
     }
@@ -1008,10 +1030,12 @@ mod tests {
             "the edit is recorded before it reaches the held copy: {edited:?}"
         );
         // The session probes with the still-queued (old) message; the held slot then carries the edited
-        // text, matched on the next claim by client id.
+        // text, matched on the next claim by client id. The edited copy keeps the drained copy's
+        // `clientMessageId` (upstream spreads the queued message), so its identity survives the text.
+        let edited_message = queued_user_with_client_id("edited", "c-1");
         assert!(
             s.session_port
-                .replace_retained(&queued_user("later"), &queued_user("edited")),
+                .replace_retained(&queued_user("later"), &edited_message),
             "the edit applies to the held copy"
         );
         assert!(

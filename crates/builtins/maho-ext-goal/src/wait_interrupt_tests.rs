@@ -318,7 +318,59 @@ async fn a_successful_stop_is_not_reported_on_a_stale_context() {
 /// (`ctx.ui.onTerminalInput` missing). It implements only the required `ExtensionUi` methods;
 /// `on_idle_escape` falls back to the trait default (`Ok(None)`).
 struct NoIdleEscapeUi;
-impl maho_ext_api::ExtensionUi for NoIdleEscapeUi {}
+impl maho_ext_api::ExtensionUi for NoIdleEscapeUi {
+    fn select<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn confirm<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn input<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
+    fn set_status(&self, _: &str, _: Option<&str>) {}
+    fn set_widget(
+        &self,
+        _: &str,
+        _: Option<maho_ext_api::WidgetContent>,
+        _: maho_ext_api::ExtensionWidgetOptions,
+    ) {
+    }
+    fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+    fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+    fn set_title(&self, _: &str) {}
+    fn paste_to_editor(&self, _: &str) {}
+    fn set_editor_text(&self, _: &str) {}
+    fn get_editor_text(&self) -> String {
+        String::new()
+    }
+    fn custom(
+        &self,
+        _: maho_ext_api::ComponentFactory,
+        _: maho_ext_api::CustomUiOptions,
+    ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::JsonValue> {
+        Box::pin(async { Err("UI unavailable".into()) })
+    }
+    fn theme(&self) -> maho_ext_api::Theme {
+        maho_ext_api::Theme::default()
+    }
+}
 
 // senpi#4050, issue-4050-goal-wait-input.test.ts: "starts a %s host without terminal-input
 // capability" for tui/rpc/print. The fork's idle-Escape registration is the guarded subscription:
@@ -334,12 +386,13 @@ fn starts_each_host_mode_without_idle_escape_capability() {
         context.mode = mode;
         context.ui = Arc::new(NoIdleEscapeUi);
         // Precondition: this host really has no idle-Escape capability to subscribe to.
-        assert_eq!(
+        assert!(
             context
                 .ui
                 .on_idle_escape(Arc::new(|| true))
-                .expect("host without the capability must not fail"),
-            None
+                .expect("host without the capability must not fail")
+                .is_none(),
+            "{mode:?} host offers no idle-Escape surface"
         );
         let monitor = Arc::new(Mutex::new(
             crate::monitor_continuation::MonitorAwareGoalContinuation::default(),
