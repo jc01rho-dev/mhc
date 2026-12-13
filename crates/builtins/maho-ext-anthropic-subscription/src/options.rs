@@ -4,11 +4,29 @@ use std::collections::BTreeMap;
 pub const MCP_DESCRIPTION_LENGTH_VARIABLE: &str = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH";
 /// Claude Code's own ceiling for a tool loaded through its tool search; its default prompt cap is 4096.
 pub const MCP_DESCRIPTION_LENGTH: &str = "16384";
+/// Account-level `claude.ai` MCP connectors inject their schemas into every request unless disabled.
+pub const CLAUDEAI_MCP_SERVERS_VARIABLE: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";
+
+/// Inline Claude Code settings: the lane's native auto-compact flag (the same `senpi owns compaction` value the inline
+/// options carried before) plus the `claude.ai` account connector opt-out, so a connector change also changes the
+/// resident config fingerprint.
+pub fn claude_code_inline_settings(
+    senpi_owns_compaction: bool,
+    claude_ai_connectors_enabled: bool,
+) -> Map<String, Value> {
+    let mut settings = Map::new();
+    settings.insert("autoCompactEnabled".into(), json!(senpi_owns_compaction));
+    if !claude_ai_connectors_enabled {
+        settings.insert("disableClaudeAiConnectors".into(), json!(true));
+    }
+    settings
+}
 
 pub fn claude_code_query_environment(
     model: &Value,
     senpi_owns_compaction: bool,
     host_environment: &BTreeMap<String, String>,
+    claude_ai_connectors_enabled: bool,
 ) -> Map<String, Value> {
     let mut environment = Map::new();
     if !host_environment.contains_key(MCP_DESCRIPTION_LENGTH_VARIABLE) {
@@ -16,6 +34,9 @@ pub fn claude_code_query_environment(
             MCP_DESCRIPTION_LENGTH_VARIABLE.into(),
             json!(MCP_DESCRIPTION_LENGTH),
         );
+    }
+    if !claude_ai_connectors_enabled {
+        environment.insert(CLAUDEAI_MCP_SERVERS_VARIABLE.into(), json!("false"));
     }
     if senpi_owns_compaction {
         let window = crate::context_window::planned_context_window_now(
@@ -99,15 +120,25 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
         input.stream_options["reasoning"].as_str(),
         input.stream_options.get("thinkingBudgets"),
     ));
-    options.extend(json!({"cwd":input.cwd,"model":crate::context_window::sdk_model_id_now(input.model["id"].as_str().unwrap_or_default(),input.model["contextWindow"].as_u64().unwrap_or(0)),"permissionMode":"dontAsk","includePartialMessages":true,"hooks":crate::tools::host_tool_denial_hooks(),"systemPrompt":system_prompt,"settings":{"autoCompactEnabled":crate::settings::resolve_compaction_owner(input.settings)=="senpi"},"settingSources":setting_sources(input.settings,&mode,input.lane)}).as_object().expect("configuration object").clone());
+    options.extend(json!({"cwd":input.cwd,"model":crate::context_window::sdk_model_id_now(input.model["id"].as_str().unwrap_or_default(),input.model["contextWindow"].as_u64().unwrap_or(0)),"permissionMode":"dontAsk","includePartialMessages":true,"hooks":crate::tools::host_tool_denial_hooks(),"systemPrompt":system_prompt,"settingSources":setting_sources(input.settings,&mode,input.lane)}).as_object().expect("configuration object").clone());
     let senpi_owns_compaction =
         crate::settings::resolve_compaction_owner(input.settings) == "senpi";
+    let claude_ai_connectors_enabled =
+        crate::settings::resolve_claude_ai_connectors_enabled(input.settings);
+    options.insert(
+        "settings".into(),
+        Value::Object(claude_code_inline_settings(
+            senpi_owns_compaction,
+            claude_ai_connectors_enabled,
+        )),
+    );
     options.insert(
         "env".into(),
         Value::Object(claude_code_query_environment(
             input.model,
             senpi_owns_compaction,
             &BTreeMap::new(),
+            claude_ai_connectors_enabled,
         )),
     );
     if let Some(executable) = input.executable.filter(|value| !value.is_empty()) {
@@ -314,6 +345,7 @@ mod tests {
             options["env"],
             json!({
                 "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH":"16384",
+                "ENABLE_CLAUDEAI_MCP_SERVERS":"false",
                 "CLAUDE_CODE_TOTAL_TOKENS_REMINDER":"off",
                 "CLAUDE_CODE_MAX_CONTEXT_TOKENS":crate::context_window::claude_code_max_context_tokens(1_000_000, None).to_string(),
                 "DISABLE_COMPACT":"1",
@@ -330,8 +362,27 @@ mod tests {
             build(&sdk)["env"],
             json!({
                 "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH":"16384",
+                "ENABLE_CLAUDEAI_MCP_SERVERS":"false",
                 "CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1"
             })
+        );
+        // Opting into account connectors drops both the env opt-out and the inline disable.
+        let connectors = crate::settings::load(
+            &json!({"anthropicSubscriptionProvider":{"compactionOwner":"sdk","claudeAiConnectors":true}}),
+            &Value::Null,
+            &Default::default(),
+        );
+        assert_eq!(
+            build(&connectors)["env"],
+            json!({
+                "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH":"16384",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1"
+            })
+        );
+        assert!(build(&connectors)["settings"]["disableClaudeAiConnectors"].is_null());
+        assert_eq!(
+            build(&settings)["settings"]["disableClaudeAiConnectors"],
+            json!(true)
         );
     }
     #[test]
@@ -459,8 +510,12 @@ mod tests {
             "contextWindow": 200_000
         });
         for senpi_owns_compaction in [true, false] {
-            let env =
-                claude_code_query_environment(&model, senpi_owns_compaction, &BTreeMap::new());
+            let env = claude_code_query_environment(
+                &model,
+                senpi_owns_compaction,
+                &BTreeMap::new(),
+                false,
+            );
             let cap: usize = env[MCP_DESCRIPTION_LENGTH_VARIABLE]
                 .as_str()
                 .expect("cap string")
@@ -473,7 +528,7 @@ mod tests {
             MCP_DESCRIPTION_LENGTH_VARIABLE.to_owned(),
             "2048".to_owned(),
         )]);
-        let env = claude_code_query_environment(&model, true, &host);
+        let env = claude_code_query_environment(&model, true, &host, false);
         assert!(!env.contains_key(MCP_DESCRIPTION_LENGTH_VARIABLE));
     }
 }

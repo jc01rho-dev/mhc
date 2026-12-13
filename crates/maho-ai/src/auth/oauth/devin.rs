@@ -257,6 +257,34 @@ mod tests {
     struct Drive {
         authorize_url: Mutex<Option<Url>>,
         callback_status: Mutex<Option<u16>>,
+        forged_statuses: Mutex<Vec<u16>>,
+        forged: Mutex<Vec<Vec<(String, String)>>>,
+        callback_params: Mutex<Vec<(String, String)>>,
+    }
+
+    async fn wait_for_statuses(slot: &Mutex<Vec<u16>>) -> Vec<u16> {
+        for _ in 0..2000 {
+            let statuses = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if statuses.len() == 3 {
+                return statuses;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("forged statuses never arrived");
+    }
+
+    impl Drive {
+        fn configure(
+            &self,
+            forged: Vec<Vec<(String, String)>>,
+            callback_params: Vec<(String, String)>,
+        ) {
+            *self.forged.lock().unwrap_or_else(|p| p.into_inner()) = forged;
+            *self
+                .callback_params
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = callback_params;
+        }
     }
 
     struct DriveInteraction {
@@ -290,15 +318,64 @@ mod tests {
                 .find(|(key, _)| key == "state")
                 .map(|(_, value)| value.into_owned())
                 .expect("state");
-            let state = self.state_override.clone().unwrap_or(issued);
+            let state = self
+                .state_override
+                .clone()
+                .unwrap_or_else(|| issued.clone());
             let drive = self.drive.clone();
-            let callback_url = format!("{redirect_uri}?code=authorization-code&state={state}");
+            let forged = self
+                .drive
+                .forged
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let params = self
+                .drive
+                .callback_params
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let pair = |key: &str, value: &str| {
+                format!(
+                    "{}={}",
+                    key,
+                    url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
+                )
+            };
+            let url_with = |pairs: &[(String, String)]| {
+                let query = pairs
+                    .iter()
+                    .map(|(k, v)| pair(k, v))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                if query.is_empty() {
+                    redirect_uri.clone()
+                } else {
+                    format!("{redirect_uri}?{query}")
+                }
+            };
+            let mut callback_pairs = params;
+            if !callback_pairs.iter().any(|(key, _)| key == "state") {
+                callback_pairs.push(("state".to_owned(), state.clone()));
+            }
+            let callback_url = url_with(&callback_pairs);
+            let forged_urls: Vec<String> = forged.iter().map(|pairs| url_with(pairs)).collect();
             self.drive
                 .authorize_url
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .replace(authorize_url);
             tokio::spawn(async move {
+                for forged_url in forged_urls {
+                    let response = reqwest::get(&forged_url)
+                        .await
+                        .expect("forged callback request");
+                    drive
+                        .forged_statuses
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push(response.status().as_u16());
+                }
                 let response = reqwest::get(&callback_url).await.expect("callback request");
                 drive
                     .callback_status
@@ -316,6 +393,9 @@ mod tests {
         let drive = Arc::new(Drive {
             authorize_url: Mutex::new(None),
             callback_status: Mutex::new(None),
+            forged_statuses: Mutex::new(Vec::new()),
+            forged: Mutex::new(Vec::new()),
+            callback_params: Mutex::new(vec![("code".to_owned(), "authorization-code".to_owned())]),
         });
         let signal = AbortController::new().signal();
         let interaction = ProviderAuthInteraction::new(
@@ -475,7 +555,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_a_callback_whose_state_does_not_match_the_issued_state() {
+    async fn refuses_forged_callbacks_and_keeps_waiting_for_the_one_carrying_the_issued_state() {
+        let exp = (crate::auth::oauth::transport::system_now_ms() / 1000.0).floor() + 3_600.0;
+        let token = jwt(serde_json::json!({ "exp": exp }));
+        let transport = Arc::new(ScriptedTransport::new(vec![(
+            None,
+            ScriptedResponse::Json {
+                status: 200,
+                body: serde_json::json!({ "token": token }),
+            },
+        )]));
+        let (drive, interaction) = drive(transport.clone(), None);
+        drive.configure(
+            vec![
+                vec![
+                    ("error".to_owned(), "access_denied".to_owned()),
+                    ("error_description".to_owned(), "forged".to_owned()),
+                ],
+                vec![
+                    ("error".to_owned(), "access_denied".to_owned()),
+                    ("state".to_owned(), "forged-state".to_owned()),
+                ],
+                vec![
+                    ("code".to_owned(), "forged-code".to_owned()),
+                    ("state".to_owned(), "forged-state".to_owned()),
+                ],
+            ],
+            vec![("code".to_owned(), "authorization-code".to_owned())],
+        );
+        let oauth = oauth(transport.clone());
+
+        let credential = oauth.login(&interaction).await.unwrap();
+        assert_eq!(credential.access, token);
+        let body: Value =
+            serde_json::from_str(transport.requests()[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["code"], "authorization-code");
+        assert!(
+            wait_for_statuses(&drive.forged_statuses).await == vec![400, 400, 400],
+            "forged callbacks are refused with 400"
+        );
+        assert_eq!(wait_for(&drive.callback_status).await, 200);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_state_matching_error_redirect_with_the_providers_error() {
         let transport = Arc::new(ScriptedTransport::new(vec![(
             None,
             ScriptedResponse::Json {
@@ -483,15 +606,27 @@ mod tests {
                 body: serde_json::json!({ "token": jwt(serde_json::json!({"exp": 1})) }),
             },
         )]));
-        let (drive, interaction) = drive(transport.clone(), Some("forged-state"));
-        let oauth = oauth(transport);
+        let (drive, interaction) = drive(transport.clone(), None);
+        drive.configure(
+            vec![],
+            vec![
+                ("error".to_owned(), "access_denied".to_owned()),
+                ("error_description".to_owned(), "account_on_hold".to_owned()),
+            ],
+        );
+        let oauth = oauth(transport.clone());
 
         let error = oauth.login(&interaction).await.unwrap_err();
-        assert!(
-            error.to_string().to_lowercase().contains("state"),
-            "{error}"
+        let refusal = error
+            .downcast_ref::<crate::auth::oauth::authorization_error::OAuthAuthorizationError>()
+            .unwrap_or_else(|| panic!("{error}"));
+        assert_eq!(refusal.error, "access_denied");
+        assert_eq!(
+            refusal.error_description.as_deref(),
+            Some("account_on_hold")
         );
         assert_eq!(wait_for(&drive.callback_status).await, 400);
+        assert!(transport.requests().is_empty());
     }
 
     #[tokio::test]

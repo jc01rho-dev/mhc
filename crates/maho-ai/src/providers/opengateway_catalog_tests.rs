@@ -152,3 +152,41 @@ fn prefers_the_listed_route_price_and_overlays_it_on_the_fallback() {
     );
     assert_eq!(with_gateway_price(&fallback, None), fallback);
 }
+
+#[test]
+fn bundled_catalog_matches_the_gateway_roster_of_v2026_12_6() {
+    let models = crate::models_generated::get_builtin_provider_models("opengateway")
+        .expect("opengateway catalog is bundled");
+    let find = |id: &str| models.iter().find(|model| model.id == id);
+
+    let glm = find("z-ai/glm-5.4").expect("v2026.12.3 adds z-ai/glm-5.4");
+    assert_eq!(
+        (
+            glm.context_window,
+            glm.max_tokens,
+            glm.cost.input,
+            glm.cost.output
+        ),
+        (1_000_000, 131_072, 1.4, 4.4)
+    );
+    let minimax = find("minimax/MiniMax-M4").expect("v2026.12.5 adds minimax/MiniMax-M4");
+    assert_eq!(
+        (minimax.context_window, minimax.max_tokens),
+        (1_000_000, 262_144)
+    );
+
+    for removed in [
+        "openai/gpt-5.6",
+        "openai/gpt-5.6-sol",
+        "openai/gpt-5.6-terra",
+        "openai/gpt-6-astra",
+        "openai/gpt-6-sol",
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-terra",
+    ] {
+        assert!(
+            find(removed).is_none(),
+            "{removed} left the gateway in v2026.12.3"
+        );
+    }
+}
