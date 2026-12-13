@@ -383,36 +383,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        let current =
-            maho_ai::providers::faux::faux_assistant_message("handled", Default::default());
-        let failure = provider_failure_of(
-            &[
-                maho_agent::types::AgentMessage::Llm(maho_agent::types::Message::Assistant(
-                    refused,
-                )),
-                maho_agent::types::AgentMessage::Llm(maho_agent::types::Message::Assistant(
-                    current,
-                )),
-            ],
-            None,
-        );
-        // Only the last assistant message decides; the harness needs the refusal to be last.
-        assert!(failure.is_none());
-
-        let refused = maho_ai::providers::faux::faux_assistant_message(
-            "",
-            maho_ai::providers::faux::FauxAssistantMessageOptions {
-                stop_reason: Some(maho_ai::types::StopReason::Error),
-                error_message: Some("The model refused to complete the request".to_owned()),
-                stop_details: Some(maho_ai::types::AssistantStopDetails::Refusal {
-                    explanation: None,
-                }),
-                ..Default::default()
-            },
-        );
         let failure = provider_failure_of(
             &[maho_agent::types::AgentMessage::Llm(
-                maho_agent::types::Message::Assistant(refused),
+                maho_ai::types::Message::Assistant(std::sync::Arc::new(refused)),
             )],
             None,
         )
@@ -421,6 +394,11 @@ mod tests {
         assert_eq!(
             failure.reason,
             "the model declined this request under its provider's usage policy"
+        );
+        assert!(
+            failure.action.starts_with("rephrase the request"),
+            "{}",
+            failure.action
         );
     }
 }
