@@ -9,6 +9,20 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 pub const SESSION_REGISTRY_IDLE_TTL_MS: u64 = 30 * 60_000;
 pub const SESSION_REGISTRY_MAX_ENTRIES: usize = 32;
+/// Idle resident processes one process keeps; in-use entries never count against it (senpi#5689).
+pub const SESSION_REGISTRY_MAX_IDLE_ENTRIES: usize = 8;
+pub const SESSION_REGISTRY_MAX_IDLE_ENV: &str = "SENPI_CLAUDE_SDK_OAUTH_MAX_IDLE_SESSIONS";
+
+/// How many idle residents may stay; the env override must be a plain positive integer.
+pub fn resolve_max_idle_entries(env: &std::collections::BTreeMap<String, String>) -> usize {
+    let parsed = env
+        .get(SESSION_REGISTRY_MAX_IDLE_ENV)
+        .map(|raw| raw.trim())
+        .filter(|raw| !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|parsed| *parsed >= 1);
+    parsed.unwrap_or(SESSION_REGISTRY_MAX_IDLE_ENTRIES)
+}
 pub struct SessionEntry {
     pub session_id: String,
     pub account_name: String,
@@ -25,6 +39,9 @@ pub struct SessionEntry {
     /// senpi#1975: first diverged field path the commit boundary named for the pending fork, when it named one.
     pub pending_fork_diverged_path: Option<String>,
     pub tainted_reason: Option<String>,
+    /// Close cause once the entry is idle, set when its session's run settled and it should not stay
+    /// resident (a finished child, senpi#5689). The entry then has a zero idle TTL instead of 30 minutes.
+    pub release_on_idle: Option<String>,
     pub branch_info: Option<crate::session_entry_annotations::SessionBranchInfo>,
 }
 pub struct CreateEntry<'a> {
@@ -94,6 +111,7 @@ impl SessionEntry {
             pending_fork_reason: None,
             pending_fork_diverged_path: None,
             tainted_reason: None,
+            release_on_idle: None,
             branch_info: None,
         })
     }
@@ -103,8 +121,24 @@ impl SessionEntry {
             SessionState::IdleSynced | SessionState::Tainted
         ) && self.pump.active_turn.is_none()
     }
+    /// Close cause once the entry is idle, or its ordinary idle-TTL cause.
+    pub fn idle_close_reason(&self) -> &'static str {
+        if self.release_on_idle.is_some() {
+            "child_settled"
+        } else {
+            "idle_ttl"
+        }
+    }
+    /// This entry's idle TTL: zero once a settled run asked for its release (senpi#5689).
+    pub fn idle_ttl_ms(&self) -> u64 {
+        if self.release_on_idle.is_some() {
+            0
+        } else {
+            SESSION_REGISTRY_IDLE_TTL_MS
+        }
+    }
     pub fn idle_expired(&self, now: u64) -> bool {
-        now.saturating_sub(self.last_used_at) >= SESSION_REGISTRY_IDLE_TTL_MS
+        now.saturating_sub(self.last_used_at) >= self.idle_ttl_ms()
     }
     pub fn record_synced_stream(&mut self, hashes: &[String]) {
         self.sent_hashes = hashes.to_vec();

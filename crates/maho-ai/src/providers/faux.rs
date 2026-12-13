@@ -1506,6 +1506,7 @@ impl crate::auth::types::ApiKeyAuth for FauxApiKeyAuth {
             auth: Default::default(),
             env: None,
             source: None,
+            request_time_auth: false,
         }))
     }
 }

@@ -359,14 +359,10 @@ impl WorkerSessionRegistry {
             let Some(entry) = state.entries.get_mut(handle) else {
                 return Ok(());
             };
-            let surface = requested
-                .prompt_surface
-                .clone()
-                .filter(|surface| entry.profile.prompt_surface.as_ref() != Some(surface));
-            let engine = requested
-                .browser_engine
-                .clone()
-                .filter(|engine| entry.profile.browser_engine.as_ref() != Some(engine));
+            // Same rule as RpcSessionRegistry and the preset below: an attach that names a surface or engine sends it
+            // even when the record already names it, since only the worker sees its live session (senpi#2852).
+            let surface = requested.prompt_surface.clone();
+            let engine = requested.browser_engine.clone();
             let preset = requested.runtime.permission_preset.clone();
             if let Some(surface) = &surface {
                 entry.profile.prompt_surface = Some(surface.clone());

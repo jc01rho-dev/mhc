@@ -31,6 +31,7 @@ impl ModelRegistry for Registry {
         Box::pin(async {
             Ok(ResolvedRequestAuth {
                 ambient: false,
+                request_time_auth: false,
                 auth: maho_ai::models::ProviderAuthResult {
                     api_key: Some("side-secret".into()),
                     ..Default::default()

@@ -161,6 +161,7 @@ impl ApiKeyAuth for CloudflareWorkersAIAuth {
             },
             env: Some(resolved.env),
             source: Some(resolved.source),
+            request_time_auth: false,
         }))
     }
 }
@@ -250,6 +251,7 @@ impl ApiKeyAuth for CloudflareAIGatewayAuth {
             },
             env: Some(resolved.env),
             source: Some(resolved.source),
+            request_time_auth: false,
         }))
     }
 }

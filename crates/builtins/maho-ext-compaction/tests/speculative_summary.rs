@@ -321,6 +321,7 @@ async fn generated_compaction_extracts_task_intent_and_structural_metadata() {
         &snapshot,
         None,
         false,
+        false,
         None,
         None,
         Some(&runner),
@@ -335,6 +336,7 @@ async fn generated_compaction_extracts_task_intent_and_structural_metadata() {
         &snapshot,
         None,
         true,
+        false,
         None,
         None,
         Some(&runner),
@@ -347,6 +349,7 @@ async fn generated_compaction_extracts_task_intent_and_structural_metadata() {
     let result = maho_ext_compaction::speculative::run_extension_compaction(
         &snapshot,
         Some("faux".into()),
+        false,
         false,
         None,
         None,
@@ -361,6 +364,21 @@ async fn generated_compaction_extracts_task_intent_and_structural_metadata() {
     assert_eq!(details["taskIntent"], "original task");
     assert_eq!(details["schema"], "senpi.compaction.summary.v1");
     assert!(details["structuralYield"]["savedTokens"].as_f64().unwrap() > 0.);
+    // senpi#3840: request-time auth alone (a stored Bedrock profile) also authenticates summarization.
+    let request_time = maho_ext_compaction::speculative::run_extension_compaction(
+        &snapshot,
+        None,
+        false,
+        true,
+        None,
+        None,
+        Some(&runner),
+        &|_| {},
+    )
+    .await
+    .expect("request-time request")
+    .expect("request-time summary");
+    assert_eq!(request_time.summary, "continued work");
 }
 
 #[tokio::test(start_paused = true)]
@@ -420,6 +438,7 @@ async fn blocking_generation_retries_transient_failure_but_warm_generation_does_
         &snapshot,
         Some("faux".into()),
         false,
+        false,
         None,
         None,
         Some(&runner),
@@ -436,6 +455,7 @@ async fn blocking_generation_retries_transient_failure_but_warm_generation_does_
         maho_ext_compaction::speculative::run_extension_compaction(
             &snapshot,
             Some("faux".into()),
+            false,
             false,
             None,
             None,
@@ -500,6 +520,7 @@ async fn overflow_budget_stops_paid_requests_before_total_duration_expires() {
     let result = maho_ext_compaction::speculative::run_extension_compaction(
         &snapshot,
         Some("faux".into()),
+        false,
         false,
         None,
         None,
@@ -571,6 +592,7 @@ async fn overflow_attempt_cap_stops_paid_requests_with_time_remaining() {
     let result = maho_ext_compaction::speculative::run_extension_compaction(
         &snapshot,
         Some("faux".into()),
+        false,
         false,
         None,
         None,

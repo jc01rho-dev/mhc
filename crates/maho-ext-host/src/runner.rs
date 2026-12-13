@@ -2417,6 +2417,12 @@ impl ExtensionRunner {
                         if cancel {
                             return Ok(result);
                         }
+                    } else if kind == EventKind::SessionCompactRequested
+                        && let EventResult::SessionBefore(before) = &next
+                        && before.compaction.is_some()
+                    {
+                        result = next;
+                        break;
                     }
                 }
                 Err(error) => self.report(&path, kind, error),

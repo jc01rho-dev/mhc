@@ -3100,6 +3100,67 @@ async fn claimed_held_input_does_not_ride_two_turns() {
     assert_eq!(session.held_inputs().len(), 1);
 }
 
+/// senpi#7104: a peer's guarded resume asks its guard again where the turn carrying held input is finally admitted.
+/// A guard that refuses there leaves the input held and unclaimed; without the guard the same turn delivers it.
+#[tokio::test]
+async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+        ],
+        0,
+    );
+    session
+        .hold_input(json!({"inputId":"held-a","revision":0,"text":"first"}))
+        .expect("hold");
+    let manual_continue = || maho_agent::harness::messages::CustomMessage {
+        role: "custom".to_owned(),
+        custom_type: crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE.to_owned(),
+        content: maho_agent::harness::messages::CustomMessageContent::Text(
+            crate::manual_continue::MANUAL_CONTINUE_DIRECTIVE.to_owned(),
+        ),
+        display: false,
+        details: None,
+        timestamp: 0,
+    };
+    let refusing: ResumeGuard = Arc::new(|| false);
+    {
+        let mut state = session.state();
+        state.next_held_guard_token += 1;
+        let token = state.next_held_guard_token;
+        state.held_input_resume_guard = Some((token, refusing));
+    }
+    let generation = session.user_abort_generation.load(Ordering::SeqCst);
+    let delivered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("a refused admission is not an error");
+    assert!(
+        !delivered,
+        "the guard refuses the turn at its final admission"
+    );
+    assert_eq!(session.held_inputs().len(), 1);
+    assert!(lock(&session.delivered_held_inputs).is_empty());
+    // The same turn with no guard in the way is admitted and carries the held input.
+    session.state().held_input_resume_guard = None;
+    let delivered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("turn");
+    assert!(delivered, "without the guard the same turn is admitted");
+    // Settling the run drains the claim list and consumes what the turn carried: the held input is gone, unlike when
+    // the guard refused it.
+    assert!(lock(&session.delivered_held_inputs).is_empty());
+    assert!(session.held_inputs().is_empty());
+    session.dispose().await;
+}
 #[tokio::test]
 async fn concurrent_held_preparations_reserve_each_input_once() {
     let session = test_session();
@@ -5509,6 +5570,64 @@ fn reserving_queued_input_order_is_monotonic() {
     let session = test_session();
     assert_eq!(session.reserve_queued_input_order(), 1);
     assert_eq!(session.reserve_queued_input_order(), 2);
+}
+
+/// The public unguarded `resume_session` is an explicit person's Resume and reports the human input exactly once
+/// (interactive Resume and extension actions never pass through `begin_resume`).
+#[tokio::test]
+async fn resume_session_reports_one_human_input() {
+    let session = test_session();
+    let reported = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reported.clone();
+    let _unsubscribe = session.on_human_input_admitted(std::sync::Arc::new(move |event| {
+        if event.kind == HumanInputKind::Resume {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let _ = session.resume_session().await;
+    assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// An ahead order sorts below the smallest outstanding reservation, not just below the queue: the counter
+/// alone cannot tell it from the newest reservation it would otherwise collide with.
+#[test]
+fn an_ahead_order_sorts_below_the_smallest_outstanding_reservation() {
+    let session = test_session();
+    session.record_queued_input("queued", StreamingBehavior::FollowUp, Some(9), None, None);
+    assert_eq!(session.reserve_queued_input_order(), 10);
+    assert_eq!(session.reserve_queued_input_order(), 11);
+    let ahead = session.order_ahead_of_queued();
+    assert_eq!(ahead, 8, "below the queued floor, never a reserved order");
+    // Claiming a reservation moves it into the queue, where the floor still reads it: the floor stays the
+    // queued 9 (the claimed 10 sits above it), so the next ahead order is still 8.
+    session.record_queued_input("claimed", StreamingBehavior::FollowUp, Some(10), None, None);
+    assert_eq!(session.order_ahead_of_queued(), 8);
+}
+
+/// At the 0 floor the gap shift moves outstanding reservations with the queue and the counter, so a
+/// reservation issued before the shift keeps sorting after the ahead order it must follow.
+#[test]
+fn a_gap_shift_moves_outstanding_reservations_with_the_queue() {
+    let session = test_session();
+    session.record_queued_input("floor", StreamingBehavior::Steer, Some(0), None, None);
+    let reserved = session.reserve_queued_input_order();
+    assert_eq!(reserved, 1);
+    let ahead = session.order_ahead_of_queued();
+    assert_eq!(ahead, QUEUED_ORDER_GAP - 1);
+    let shifted: Vec<u64> = session
+        .get_queued_input_order()
+        .iter()
+        .map(|input| input.enqueue_order)
+        .collect();
+    assert_eq!(shifted, vec![QUEUED_ORDER_GAP]);
+    assert!(
+        ahead < reserved + QUEUED_ORDER_GAP,
+        "the ahead order still sorts before the shifted reservation"
+    );
+    assert_eq!(
+        session.reserve_queued_input_order(),
+        reserved + QUEUED_ORDER_GAP + 1
+    );
 }
 
 /// The carrier an external admission queues for `delivery_id`, built the way `delivery_message` shapes it.
@@ -19062,6 +19181,126 @@ async fn local_bash_records_native_custom_context_and_history() {
     assert_eq!(entry["message"]["excludeFromContext"], true);
 }
 
+/// senpi#3354: with nothing to summarize natively, a registered compaction owner's result serves manual /compact.
+#[tokio::test]
+async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty() {
+    let session = test_session();
+    // Upstream prompts once before compacting: the branch the owner is handed is not empty.
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"hi","timestamp":0}))
+    });
+    // Upstream's harness model has a real context window; the stub agent's has none, so any applied summary would
+    // overflow it. Give the compacted context room the way the other compaction tests here do.
+    let mut model = session.model();
+    model.context_window = 128_000;
+    session.agent.set_model(model);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"reserveTokens":0,"reserveScalingEnabled":false}),
+        )]))
+    });
+    let served = Arc::new(Mutex::new(false));
+    let flag = served.clone();
+    let before_called = Arc::new(Mutex::new(false));
+    let before_flag = before_called.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:owner-compact>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    // An owner-served compaction is precomputed: session_before_compact never runs for it (upstream asserts 0 calls).
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |_, _| {
+            *lock(&before_flag) = true;
+            Box::pin(async move { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionCompactRequested,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionCompactRequested(request) = event else {
+                panic!("compact requested");
+            };
+            assert_eq!(request.reason, "manual");
+            assert_eq!(request.native_outcome, "too-small");
+            // As upstream does: the owner keeps from the branch's first entry, so the id is on the current branch.
+            let first_kept = request
+                .branch_entries
+                .first()
+                .expect("branch entries")
+                .id
+                .clone();
+            *lock(&flag) = true;
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(maho_ext_api::CompactionResult {
+                            summary: "owner summary".into(),
+                            first_kept_entry_id: first_kept,
+                            tokens_before: 0,
+                            details: None,
+                        }),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let result = session.compact(None).await;
+    assert!(*lock(&served), "the owner must be asked");
+    assert!(
+        !*lock(&before_called),
+        "session_before_compact does not run for an owner-served compaction"
+    );
+    assert_eq!(result.expect("served").summary, "owner summary");
+}
+/// senpi#3890: a local failure's OS text can read like a provider's resource-exhausted wording, but the typed
+/// mark gates every model-side classifier: no retry prediction, no overflow compaction.
+#[tokio::test]
+async fn a_local_failure_is_never_a_retry_or_an_overflow() {
+    let session = test_session();
+    let mut local: maho_ai::types::AssistantMessage = serde_json::from_value(serde_json::json!({
+        "role": "assistant",
+        "content": [],
+        "api": "openai-completions",
+        "provider": "cursor",
+        "model": "cursor-auto",
+        "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+        "stopReason": "error",
+        "errorMessage": "resource_exhausted: 0 tokens available in this conversation",
+        "failureSource": "local",
+        "timestamp": 0
+    }))
+    .expect("local failure fixture");
+    assert!(
+        !session.will_retry(Some(&local)).await,
+        "a local failure never retries"
+    );
+    assert!(
+        !session.retry_can_admit_provider(&local).await,
+        "the retry handler is not admitted"
+    );
+    assert!(
+        !session.is_overflow_for_compaction(&local, true, true),
+        "a local failure is never an overflow"
+    );
+    local.failure_source = None;
+    assert!(
+        session.is_overflow_for_compaction(&local, true, true)
+            || session.retry_can_admit_provider(&local).await,
+        "without the mark the same wording is a provider failure"
+    );
+}
 #[tokio::test]
 async fn a_queued_prompt_keeps_its_client_message_id() {
     // The hub attributes a lane's events from the clientMessageId echoed on the user message_start, so the id has to
@@ -19074,6 +19313,7 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        false,
     );
     let queued = session.state().queued_messages.clone();
     assert_eq!(queued.len(), 1, "the prompt is queued");
@@ -19089,6 +19329,90 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     );
 }
 
+/// senpi#3785: an answer the agent asked for queues ahead of the input already waiting, in the text mirror, the
+/// native queue and the enqueue order.
+#[test]
+fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
+    let session = test_session();
+    for text in ["first", "second"] {
+        session.queue_expanded_input(
+            text.to_string(),
+            None,
+            StreamingBehavior::FollowUp,
+            None,
+            Some(InputSource::Extension),
+            None,
+            false,
+        );
+    }
+    session.queue_expanded_input(
+        "answer".to_string(),
+        None,
+        StreamingBehavior::FollowUp,
+        None,
+        Some(InputSource::Extension),
+        None,
+        true,
+    );
+    assert_eq!(
+        session.get_follow_up_messages(),
+        ["answer", "first", "second"]
+    );
+    let ordered = session.get_queued_input_order();
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|input| input.text.as_str())
+            .collect::<Vec<_>>(),
+        ["answer", "first", "second"]
+    );
+    let native: Vec<String> = session
+        .agent
+        .peek_queued_messages(true)
+        .iter()
+        .map(user_message_text)
+        .collect();
+    assert_eq!(native, ["answer", "first", "second"]);
+}
+
+/// Several inputs that go ahead each get their own order, even once the lowest queued order is 0: an unsigned order
+/// cannot go below it, so the queued orders move up and the relative order of everything queued is kept.
+#[test]
+fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
+    let session = test_session();
+    for (text, ahead) in [
+        ("first", false),
+        ("second", false),
+        ("ahead-1", true),
+        ("ahead-2", true),
+        ("ahead-3", true),
+    ] {
+        session.queue_expanded_input(
+            text.to_string(),
+            None,
+            StreamingBehavior::FollowUp,
+            None,
+            Some(InputSource::Extension),
+            None,
+            ahead,
+        );
+    }
+    let ordered = session.get_queued_input_order();
+    // Each later ahead input goes in front of the earlier ones, so the queue reads newest-ahead first.
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|input| input.text.as_str())
+            .collect::<Vec<_>>(),
+        ["ahead-3", "ahead-2", "ahead-1", "first", "second"]
+    );
+    let mut orders: Vec<u64> = ordered.iter().map(|input| input.enqueue_order).collect();
+    let sorted = orders.clone();
+    orders.sort_unstable();
+    orders.dedup();
+    assert_eq!(orders, sorted, "no two queued inputs share an order");
+    assert_eq!(orders.len(), 5);
+}
 #[test]
 fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
     // The message knows only its text, so two queued inputs with the same text cannot be told apart: attributing
@@ -19102,6 +19426,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
             None,
             Some(InputSource::Interactive),
             Some(id.to_string()),
+            false,
         );
     }
     assert_eq!(
@@ -19116,6 +19441,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        false,
     );
     assert_eq!(
         queued_input_client_message_id(&session.state(), "only").as_deref(),
