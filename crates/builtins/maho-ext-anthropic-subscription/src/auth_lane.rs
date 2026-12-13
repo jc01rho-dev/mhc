@@ -739,8 +739,8 @@ mod tests {
             TokenInjection::OAuthSlots
         );
     }
-    #[test]
-    fn managed_spawn_uses_only_selected_token_and_ambient_keeps_only_the_host_login() {
+    #[tokio::test]
+    async fn managed_spawn_uses_only_selected_token_and_ambient_keeps_only_the_host_login() {
         let environment: BTreeMap<_, _> = [
             ("CLAUDE_CODE_OAUTH_TOKEN".into(), "synthetic".into()),
             ("CLAUDE_CODE_OAUTH_TOKEN_2".into(), "other".into()),

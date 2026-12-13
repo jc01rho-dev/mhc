@@ -273,18 +273,20 @@ mod tests {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = calls.clone();
         let item_text = item(NOW + 60_000);
-        let run: SecurityRunner =
-            std::sync::Arc::new(move |args: &[String], _timeout: Duration| {
+        let run: SecurityRunner = std::sync::Arc::new(
+            move |args: &[String], _timeout: Duration| -> SecurityFuture {
                 let recorded = recorded.clone();
                 let item_text = item_text.clone();
+                let args = args.to_vec();
                 Box::pin(async move {
                     recorded
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(args.to_vec());
+                        .push(args);
                     Ok(item_text)
                 })
-            });
+            },
+        );
         let deps = KeychainReaderDeps {
             enabled: true,
             user: Some("owner".into()),

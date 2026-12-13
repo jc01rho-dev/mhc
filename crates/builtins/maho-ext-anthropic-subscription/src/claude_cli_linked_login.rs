@@ -88,7 +88,7 @@ impl Default for LinkedBoundary {
     fn default() -> Self {
         let deps = crate::claude_cli_keychain::KeychainReaderDeps::default_deps();
         Self {
-            now: Arc::new(|| maho_ai::utils::diagnostics::now_ms().max(0.0) as u64),
+            now: Arc::new(|| maho_ai::utils::diagnostics::now_ms().max(0) as u64),
             read_keychain: Arc::new(move |config_dir: &Path, now: u64| {
                 let config_dir = config_dir.to_path_buf();
                 let deps = deps.clone();
@@ -274,7 +274,9 @@ pub async fn linked_owner_access_token(
             Box::pin(async move { read_owner_login(engine, boundary).await.read })
         };
         let run_ref = run;
-        let refresh = move |signal: maho_ai::utils::abort::AbortSignal| {
+        let refresh = move |signal: maho_ai::utils::abort::AbortSignal| -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
+        > {
             let config_dir = stale_login.config_dir.clone();
             Box::pin(async move {
                 match run_owner_refresh(&config_dir, run_ref, signal.clone()).await {
@@ -333,6 +335,7 @@ pub async fn linked_owner_access_token(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const NOW: u64 = 1_800_000_000_000;

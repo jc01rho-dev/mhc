@@ -23,14 +23,22 @@ pub const OWNER_REFRESH_TIMEOUT: Duration = Duration::from_secs(45);
 const OWNER_REFRESH_LOCK_WAIT_BUDGET: Duration = Duration::from_secs(60);
 
 /// A refresh run that did not finish within its deadline: it was aborted and the lock released.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "owner_login_refresh_timeout: the claude CLI did not finish renewing the login within {} ms",
-    self.timeout.as_millis()
-)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerLoginRefreshTimeout {
     pub timeout: Duration,
 }
+
+impl std::fmt::Display for OwnerLoginRefreshTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "owner_login_refresh_timeout: the claude CLI did not finish renewing the login within {} ms",
+            self.timeout.as_millis()
+        )
+    }
+}
+
+impl std::error::Error for OwnerLoginRefreshTimeout {}
 
 /// The wait between tries at the lock (senpi `LockRetryWait`); the default is a plain timer.
 pub type LockRetryWait = Arc<
@@ -120,7 +128,7 @@ async fn acquire_login_refresh_lock(
         }
         match maho_core::file_lock::lock_with_loss_handling(lockfile_path, on_lost.clone()).await {
             Ok(held) => return Ok(held),
-            Err(error) => {
+            Err(_error) => {
                 let waited = started.elapsed();
                 if waited >= OWNER_REFRESH_LOCK_WAIT_BUDGET {
                     return Err(maho_core::lockfile_policy::CredentialStoreBusyError::new(
@@ -137,7 +145,8 @@ async fn acquire_login_refresh_lock(
                 let remaining = OWNER_REFRESH_LOCK_WAIT_BUDGET.saturating_sub(waited);
                 attempt += 1;
                 let fallback = AbortController::new();
-                let effective = signal.unwrap_or(&fallback.signal());
+                let fallback_signal = fallback.signal();
+                let effective = signal.unwrap_or(&fallback_signal);
                 wait(backoff.min(remaining), effective).await;
             }
         }
@@ -176,7 +185,7 @@ async fn refresh_within(
     let forward = stop.as_ref().map(|source| {
         let deadline = deadline.clone();
         source.add_abort_listener(move |reason| {
-            deadline.abort_arc_with_order(reason.clone());
+            deadline.abort(Some(reason.clone()));
         })
     });
     let deadline_signal = deadline.signal();
@@ -232,11 +241,11 @@ fn combined_stop(
             let combined = AbortController::new();
             let caller_abort = combined.clone();
             let caller_id = caller.add_abort_listener(move |reason| {
-                caller_abort.abort_arc_with_order(reason.clone());
+                caller_abort.abort(Some(reason.clone()));
             });
             let lost_abort = combined.clone();
             let lost_id = lost.add_abort_listener(move |reason| {
-                lost_abort.abort_arc_with_order(reason.clone());
+                lost_abort.abort(Some(reason.clone()));
             });
             if caller.aborted() {
                 combined.abort(caller.reason());
@@ -296,7 +305,9 @@ pub async fn refresh_owner_login(
             )));
         },
     ));
-    let (guard, held) = acquire_login_refresh_lock(&lock_key, input.signal, &wait, on_lost).await?;
+    let (guard, held) = acquire_login_refresh_lock(&lock_key, input.signal, &wait, on_lost)
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?;
     let result = async {
         let current = (input.read)().await;
         if !matches!(current, ClaudeCliLoginRead::Stale) {
@@ -333,7 +344,9 @@ pub async fn await_login_refresh(
     let _serial = tail.lock().await;
     // Released at once with no work under it, so a loss in between has nothing to stop.
     let (guard, _held) =
-        acquire_login_refresh_lock(&lock_key, signal, &wait, Some(Arc::new(|_| {}))).await?;
+        acquire_login_refresh_lock(&lock_key, signal, &wait, Some(Arc::new(|_| {})))
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
     drop(guard);
     Ok(())
 }
