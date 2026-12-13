@@ -488,7 +488,7 @@ async fn login_start_supplies_this_installations_device_id() {
     .await;
     assert_eq!(started["success"], true);
     let mut ended = None;
-    while (ended.is_none()) {
+    while ended.is_none() {
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv())
             .await
             .expect("the login settles")
