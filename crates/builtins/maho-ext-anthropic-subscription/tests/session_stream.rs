@@ -625,10 +625,12 @@ async fn a_cold_turn_resumes_the_native_frame_seed_it_wrote() {
         resumed,
     );
     let written = std::fs::read_to_string(&transcript).expect("the seed transcript is written");
-    // The seeded assistant uuid is injected under its sent count (user, assistant: 2).
+    // The seeded assistant uuid is injected under its sent count. Sent count only counts user and tool-result
+    // messages (upstream `isTransmittedMessage`); the assistant itself is not sent, so this history's whole
+    // preceding sent message is the one user turn: key 1, matching the live turn's `hashes.len()` key.
     let uuid = registry.entries["session"]
         .assistant_uuid_by_index
-        .get(&2)
+        .get(&1)
         .expect("the seeded assistant uuid")
         .clone();
     assert!(written.contains(&uuid), "{written}");
