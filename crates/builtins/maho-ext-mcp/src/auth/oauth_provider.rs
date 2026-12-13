@@ -6,7 +6,12 @@ use super::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-pub const REFRESH_LEEWAY_MS: f64 = 300000.0;
+/// A token is refreshed shortly before it expires: a tenth of its lifetime, at most a minute, so a freshly issued
+/// short-lived token is never stale and does not cost a discovery and a refresh-token rotation on every call
+/// (senpi#7859).
+pub const MAX_REFRESH_LEEWAY_MS: f64 = 60_000.0;
+/// A record written before `obtained_at` was stored has no measurable lifetime and gets this leeway.
+pub const UNKNOWN_LIFETIME_LEEWAY_MS: f64 = 30_000.0;
 pub type McpRedirectHandler = std::sync::Arc<
     dyn Fn(
             url::Url,
@@ -59,6 +64,7 @@ pub fn merge_tokens_into_stored_auth(
         next.refresh_token = Some(refresh.clone());
     }
     next.expires_at = token_expires_at(tokens, now);
+    next.obtained_at = tokens.expires_in.map(|_| now);
     next
 }
 /// Runs a store operation on a blocking thread so the file lock waits there rather than on an async worker.
@@ -541,6 +547,7 @@ impl McpOAuthProvider {
                         next.access_token = None;
                         next.refresh_token = None;
                         next.expires_at = None;
+                        next.obtained_at = None;
                     }
                     CredentialScope::Client => next.client_info = None,
                     CredentialScope::Verifier => next.code_verifier = None,
