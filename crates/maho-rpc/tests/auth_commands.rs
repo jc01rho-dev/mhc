@@ -590,9 +590,13 @@ fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     let session = make_session(temp.path()).await;
     eprintln!("stop-test: session ready");
     session.agent().set_stream_function(stream_fn);
+    // A Stop the stopped run has not finished answers early through the connection's output (senpi#7985).
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let handler = RpcConnectionHandler::create(
         session.clone(),
-        Arc::new(|_| {}),
+        Arc::new(move |record| {
+            let _sent = out_tx.send(record);
+        }),
         vec!["interactive_user".to_owned(), "person_inputs".to_owned()],
     )
     .await;
@@ -650,11 +654,20 @@ fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
 
         // The Stop keeps only the person's input and names it.
         eprintln!("stop-test: before stop");
-        let stopped = send(
-            &handler,
-            json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}),
-        )
-        .await;
+        let stop_line =
+            json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}).to_string();
+        let stopped = match handler.handle_input_line(&stop_line).await.expect("dispatch") {
+            Some(line) => serde_json::from_str::<Value>(&line).expect("JSON response"),
+            None => loop {
+                let record = tokio::time::timeout(std::time::Duration::from_secs(10), out_rx.recv())
+                    .await
+                    .expect("the stop answered")
+                    .expect("connection output open");
+                if record["type"] == "response" && record["id"] == "stop" {
+                    break record;
+                }
+            },
+        };
         assert_eq!(stopped["success"], true, "{stopped}");
         eprintln!("stop-test: stop accepted");
         assert_eq!(
