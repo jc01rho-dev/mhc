@@ -1,7 +1,7 @@
 use crate::{host_registry::HostMcpRegistry, service::McpService};
 use maho_ext_api::{
     BeforeAgentStartEventResult, EventKind, EventResult, ExtensionApi, ExtensionEvent,
-    ExtensionFailure,
+    ExtensionFailure, ExtensionHandlerOptions,
 };
 use std::sync::Arc;
 pub fn register_mcp_lifecycle(
@@ -17,7 +17,11 @@ pub fn register_mcp_lifecycle_with_tool_search(
     owner: u64,
     tool_search: Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 ) -> Arc<tokio::sync::Mutex<McpService>> {
-    let service = Arc::new(tokio::sync::Mutex::new(McpService::new(registry, owner)));
+    // The published registration snapshot the reveal hooks read: never the service mutex, so an input or a
+    // `read` never queues behind an in-flight attach (upstream reads `binding.registration` synchronously).
+    let mcp = McpService::new(registry, owner);
+    let skill_access = mcp.skill_reveal_access();
+    let service = Arc::new(tokio::sync::Mutex::new(mcp));
     let publish_events = api.events.clone();
     let inventory_service = service.clone();
     let inventory=api.events.on_native::<crate::control_inventory::McpControlInventoryRequest>(crate::control_inventory::MCP_CONTROL_INVENTORY_REQUEST_EVENT,Arc::new(move |request| {
@@ -83,21 +87,90 @@ pub fn register_mcp_lifecycle_with_tool_search(
     let binding: Arc<std::sync::Mutex<Option<Arc<crate::service::McpSessionBinding>>>> =
         Arc::default();
     let input_binding = binding.clone();
+    // skills-carry-MCP (senpi#8087): one reveal state per execution scope, shared by the `/skill:` input
+    // hook, the turn that lists each scope's skills and the `read` hook that recognizes a skill's own file.
+    let skill_reveal = Arc::new(crate::skill_reveal::McpSkillReveal::new());
+    let input_reveal = skill_reveal.clone();
+    let input_access = skill_access.clone();
     api.on(
         EventKind::Input,
-        Arc::new(move |_, ctx| {
+        Arc::new(move |event, ctx| {
             let binding = input_binding
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
+            let reveal = input_reveal.clone();
+            let access = input_access.clone();
             Box::pin(async move {
                 // Upstream `pi.on("input")`: `service.bindMcpMrtrPresentation(pi, ctx.ui)` on every input.
                 if let Some(binding) = binding {
                     binding.bind_presentation(&ctx.ui);
                 }
+                // Upstream `/^\s*\/skill:([A-Za-z0-9._-]+)/`: loading a skill reveals its MCP tools.
+                let loaded = match event {
+                    ExtensionEvent::Input(input) => {
+                        crate::skill_reveal::skill_invocation_name(&input.text).map(str::to_owned)
+                    }
+                    _ => None,
+                };
+                if let Some(name) = loaded {
+                    let scope = ctx.session_manager.session_id().to_owned();
+                    let published = access
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(published) = published {
+                        let targets = reveal.reveal(&scope, &name, &published.searchable);
+                        crate::skill_reveal::activate_targets(
+                            published.activate.as_ref(),
+                            &targets,
+                        );
+                    }
+                }
                 Ok(EventResult::None)
             })
         }),
+    );
+    // Upstream registers the read half as `pi.on("tool_call", ..., { tools: ["read"] })`: reading a listed
+    // skill's own SKILL.md reveals that skill, and no other tool call runs this handler at all.
+    let read_reveal = skill_reveal.clone();
+    let read_access = skill_access.clone();
+    api.on_with_options(
+        EventKind::ToolCall,
+        Arc::new(move |event, ctx| {
+            let reveal = read_reveal.clone();
+            let access = read_access.clone();
+            Box::pin(async move {
+                let ExtensionEvent::ToolCall(call) = event else {
+                    return Ok(EventResult::None);
+                };
+                let Some(path) = call.input.get("path").and_then(serde_json::Value::as_str) else {
+                    return Ok(EventResult::None);
+                };
+                let scope = ctx.session_manager.session_id().to_owned();
+                let named =
+                    crate::skill_reveal::revealed_skills_for_read(&reveal.skills(&scope), path);
+                if named.is_empty() {
+                    return Ok(EventResult::None);
+                }
+                let published = access
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let Some(published) = published else {
+                    return Ok(EventResult::None);
+                };
+                for name in named {
+                    let targets = reveal.reveal(&scope, &name, &published.searchable);
+                    crate::skill_reveal::activate_targets(published.activate.as_ref(), &targets);
+                }
+                Ok(EventResult::None)
+            })
+        }),
+        ExtensionHandlerOptions {
+            tools: Some(&["read"]),
+            ..Default::default()
+        },
     );
     api.on(
         EventKind::SessionStart,
@@ -216,11 +289,13 @@ pub fn register_mcp_lifecycle_with_tool_search(
     // turns (never previews) before composing the known MCP instructions.
     let before = service.clone();
     let before_events = publish_events.clone();
+    let before_reveal = skill_reveal.clone();
     api.on(
         EventKind::BeforeAgentStart,
-        Arc::new(move |event, _| {
+        Arc::new(move |event, ctx| {
             let service = before.clone();
             let events = before_events.clone();
+            let reveal = before_reveal.clone();
             Box::pin(async move {
                 let ExtensionEvent::BeforeAgentStart(event) = event else {
                     return Ok(EventResult::None);
@@ -276,7 +351,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             }),
                         })
                         .collect::<Vec<_>>();
-                    let declarations = crate::skills::parse_skill_mcp_declarations(&skills);
+                    // Upstream `skillReveal.startTurn(contextKey(ctx), skills)`: this scope's turn now lists
+                    // these skills, so a later read of one of their files can recognize it.
+                    let declarations = reveal.start_turn(ctx.session_manager.session_id(), &skills);
                     let mut warnings = declarations.warnings.clone();
                     if !declarations.servers.is_empty() {
                         warnings.extend(

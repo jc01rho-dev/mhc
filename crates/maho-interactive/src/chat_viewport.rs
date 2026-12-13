@@ -136,14 +136,24 @@ mod tests {
 
     const COLUMNS: u16 = 28;
     const ROWS: u16 = 8;
-    const LATIN: &str = "FIRSTWORD which engine should this service standardize on which engine should this \
-service standardize on which engine should this service standardize on which engine should this service \
-standardize on which engine should this service standardize on which engine should this service standardize \
-on LASTWORD";
-    const CJK: &str = "첫줄시작 이 서비스는 어떤 데이터베이스 엔진을 표준으로 이 서비스는 어떤 데이터베이스 엔진을 표준으로 이 \
-서비스는 어떤 데이터베이스 엔진을 표준으로 이 서비스는 어떤 데이터베이스 엔진을 표준으로 마지막줄";
     const WHEEL_UP: &str = "\x1b[<64;2;8M";
     const WHEEL_DOWN: &str = "\x1b[<65;2;8M";
+
+    /// The upstream fixture's Latin question, repeated so it is far taller than the screen.
+    fn latin() -> String {
+        format!(
+            "FIRSTWORD {}LASTWORD",
+            "which engine should this service standardize on ".repeat(6)
+        )
+    }
+
+    /// The same for CJK text, whose glyphs are two columns wide.
+    fn cjk() -> String {
+        format!(
+            "첫줄시작 {}마지막줄",
+            "이 서비스는 어떤 데이터베이스 엔진을 표준으로 ".repeat(5)
+        )
+    }
 
     struct TestTerminal {
         vt: VirtualTerminal,
@@ -251,7 +261,7 @@ on LASTWORD";
 
     fn viewport_with(question: &str) -> ChatViewport {
         create_chat_viewport(ChatViewportOptions {
-            document: empty(),
+            document: Rc::new(RefCell::new(Text::with_padding("transcript line", 0, 0))),
             pending_messages: empty(),
             status: empty(),
             hook_status: None,
@@ -338,7 +348,7 @@ on LASTWORD";
 
     #[test]
     fn dock_sits_in_a_hidden_follow_end_scroll_view_below_the_primary_transcript() {
-        let viewport = viewport_with(&LATIN.repeat(2));
+        let viewport = viewport_with(&latin());
         let root = Rc::clone(&viewport.root) as Rc<RefCell<dyn Component>>;
         let frame = render_layout_frame(&root, COLUMNS as usize, ROWS as usize);
         let mut views = Vec::new();
@@ -362,11 +372,13 @@ on LASTWORD";
 
     #[test]
     fn wheel_reaches_the_whole_latin_question_in_fullscreen() {
-        expect_whole_question(&fullscreen_reachable_lines(LATIN), LATIN);
+        let question = latin();
+        expect_whole_question(&fullscreen_reachable_lines(&question), &question);
     }
 
     #[test]
     fn wheel_reaches_the_whole_cjk_question_in_fullscreen() {
-        expect_whole_question(&fullscreen_reachable_lines(CJK), CJK);
+        let question = cjk();
+        expect_whole_question(&fullscreen_reachable_lines(&question), &question);
     }
 }
