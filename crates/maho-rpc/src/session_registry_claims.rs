@@ -162,6 +162,43 @@ pub fn follow_running_session(
     *entry.durable_session_id = Some(current_id);
 }
 
+/// senpi `reserveSwitchTarget` (senpi#6495): reserves the file a `switch_session` names before the runtime replaces
+/// anything. A file another handle of this host holds (open, opening or closing) is refused, so two handles never run
+/// one transcript. Answers the key reserved, `None` when the switch names the entry's own file (`entry_key`).
+pub fn reserve_switch_target(
+    entry_key: Option<&str>,
+    reservations: &mut HashSet<String>,
+    session_path: &str,
+) -> Result<Option<String>, RpcSessionRegistryError> {
+    let key = crate::session_path_key::canonical_session_path(std::path::Path::new(session_path))
+        .to_string_lossy()
+        .into_owned();
+    if entry_key == Some(key.as_str()) {
+        return Ok(None);
+    }
+    if reservations.contains(&key) {
+        return Err(RpcSessionRegistryError::new(
+            "session_path_in_use",
+            Some("another handle of this host holds the session file"),
+            Some(serde_json::json!({"reason": "held_by_another_handle"})),
+        ));
+    }
+    reservations.insert(key.clone());
+    Ok(Some(key))
+}
+
+/// `reserve_switch_target`'s give-back: drops the reservation unless the switch left the entry on that file
+/// (`entry_key`), whose record then owns the key.
+pub fn give_back_switch_target(
+    entry_key: Option<&str>,
+    reservations: &mut HashSet<String>,
+    key: &str,
+) {
+    if entry_key != Some(key) {
+        reservations.remove(key);
+    }
+}
+
 /// Waits out a teardown already in flight for this path before the open decides (senpi
 /// `settleClosingReservation`). A close frees the path, but the entry keeps its reservation until its runtime is
 /// disposed, so an open landing inside that window waits for the teardown instead of being refused; bounded by
@@ -338,6 +375,50 @@ mod tests {
             None,
         );
         assert_eq!(reservations, before);
+    }
+
+    // senpi#6495 `reserveSwitchTarget`: a file another handle holds is refused, the entry's own file reserves nothing,
+    // and a free file stays reserved only if the switch left the entry on it.
+    #[test]
+    fn a_switch_target_another_handle_holds_is_refused_and_a_free_one_is_given_back_unless_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = |name: &str| {
+            crate::session_path_key::canonical_session_path(&dir.path().join(name))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (own, held, free) = (
+            canonical("own.jsonl"),
+            canonical("held.jsonl"),
+            canonical("free.jsonl"),
+        );
+        let mut reservations = HashSet::from([own.clone(), held.clone()]);
+
+        let refused =
+            reserve_switch_target(Some(own.as_str()), &mut reservations, &held).unwrap_err();
+        assert_eq!(refused.code, "session_path_in_use");
+        assert_eq!(
+            refused.detail,
+            Some(serde_json::json!({"reason": "held_by_another_handle"}))
+        );
+        assert_eq!(
+            reserve_switch_target(Some(own.as_str()), &mut reservations, &own).unwrap(),
+            None
+        );
+
+        let key = reserve_switch_target(Some(own.as_str()), &mut reservations, &free)
+            .unwrap()
+            .unwrap();
+        assert_eq!(key, free);
+        assert!(reservations.contains(&free));
+        give_back_switch_target(Some(own.as_str()), &mut reservations, &key);
+        assert!(!reservations.contains(&free));
+
+        let key = reserve_switch_target(Some(own.as_str()), &mut reservations, &free)
+            .unwrap()
+            .unwrap();
+        give_back_switch_target(Some(free.as_str()), &mut reservations, &key);
+        assert!(reservations.contains(&free));
     }
 
     #[tokio::test(start_paused = true)]

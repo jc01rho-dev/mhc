@@ -152,9 +152,25 @@ fn follow_entry(
         path_reservations,
     );
 }
-/// The swap hook's half of senpi `followRunningSession`. senpi runs it synchronously on the registry it owns; here the
-/// registry sits behind the host's async lock, so the swap takes the lock when it is free and otherwise follows as soon
-/// as the holder lets go (the host's sync after each replacing command covers that gap).
+/// Runs `step` on the registry now when its lock is free, and otherwise as soon as the holder lets go. senpi runs
+/// these steps synchronously on the registry it owns; here a caller that cannot await (a swap hook, a drop) still never
+/// blocks on the host's async lock.
+pub(crate) fn when_unlocked(
+    registry: Arc<tokio::sync::Mutex<RpcSessionRegistry>>,
+    step: impl FnOnce(&mut RpcSessionRegistry) + Send + 'static,
+) {
+    if let Ok(mut locked) = registry.try_lock() {
+        step(&mut *locked);
+        return;
+    }
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            step(&mut *registry.lock().await);
+        });
+    }
+}
+/// The swap hook's half of senpi `followRunningSession`: when the lock is held, the host's sync after each replacing
+/// command covers the moment until the follow runs.
 fn follow_after_swap(
     registry: &std::sync::Weak<tokio::sync::Mutex<RpcSessionRegistry>>,
     handle: &str,
@@ -162,16 +178,10 @@ fn follow_after_swap(
     let Some(registry) = registry.upgrade() else {
         return;
     };
-    if let Ok(mut locked) = registry.try_lock() {
-        locked.follow_running_session(handle);
-        return;
-    }
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        let handle = handle.to_owned();
-        runtime.spawn(async move {
-            registry.lock().await.follow_running_session(&handle);
-        });
-    }
+    let handle = handle.to_owned();
+    when_unlocked(registry, move |registry| {
+        registry.follow_running_session(&handle)
+    });
 }
 /// senpi `ClientAdmissions.sealQueuedOnReplace` + `EffectLedger.sealOnReplace` for the ledgers published under
 /// `route`: the before-replace listener a host session (and the stdio session) installs.
@@ -392,6 +402,35 @@ impl RpcSessionRegistry {
                 self.path_reservations.as_mut(),
             );
         }
+    }
+    /// senpi#6495 `reserveSwitchTarget` for the entry `handle` names: reserves the file its `switch_session` names, or
+    /// refuses it while another handle of this host holds it. `Ok(None)` reserves nothing: the entry's own file, or no
+    /// such entry.
+    pub fn reserve_switch_target(
+        &mut self,
+        handle: &str,
+        session_path: &str,
+    ) -> Result<Option<String>, RpcSessionRegistryError> {
+        let Some(entry) = self.entries.get(handle) else {
+            return Ok(None);
+        };
+        crate::session_registry_claims::reserve_switch_target(
+            entry.close.reservation_key.as_deref(),
+            &mut self.reservations,
+            session_path,
+        )
+    }
+    /// Gives back what `reserve_switch_target` reserved for `handle`, unless the switch left the entry on that file.
+    pub fn give_back_switch_target(&mut self, handle: &str, key: &str) {
+        let entry_key = self
+            .entries
+            .get(handle)
+            .and_then(|entry| entry.close.reservation_key.as_deref());
+        crate::session_registry_claims::give_back_switch_target(
+            entry_key,
+            &mut self.reservations,
+            key,
+        );
     }
     /// senpi `followRunningSession` for the entry `handle` names.
     pub fn follow_running_session(&mut self, handle: &str) {
