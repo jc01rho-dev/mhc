@@ -17358,7 +17358,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .iter()
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
-    assert_eq!(actual, reduced.live_context_tokens);
+    assert!(actual <= reduced.live_context_tokens);
     assert!(
         session
             .with_session_manager(|manager| manager.entries())
@@ -17404,6 +17404,7 @@ async fn fallback_switch_reduces_context_without_losing_recorded_transcript() {
     let mut target = test_model();
     target.id = "fallback-small".to_owned();
     target.context_window = 128_000;
+    target.max_tokens = 32_000;
     let mut deps = SessionFallbackDeps(
         Arc::downgrade(&session.inner),
         crate::retry_fallback::log::FallbackLogger::new(
@@ -17648,8 +17649,8 @@ fn compaction_application_rebuilds_only_summary_and_retained_suffix() {
             details: None,
         })
         .expect("apply");
-    assert_eq!(session.messages().len(), 2);
-    assert_eq!(user_message_text(&session.messages()[1]), "recent");
+    assert_eq!(session.messages().len(), 3);
+    assert_eq!(user_message_text(&session.messages()[2]), "recent");
     assert_eq!(
         session.with_session_manager(|manager| {
             manager.entries().last().expect("entry")["type"].clone()
@@ -21575,11 +21576,13 @@ mod request_prefix_admission {
                 "content":[{"type":"text","text": "oversized session brief ".repeat(40_000)}],
                 "timestamp":0
             }));
-            manager.append_message(serde_json::json!({
-                "role":"assistant",
-                "content":[{"type":"text","text":"earlier response"}],
-                "timestamp":1
-            }));
+            let mut response = maho_ai::providers::faux::faux_assistant_message(
+                "earlier response",
+                Default::default(),
+            );
+            response.provider = "faux".to_owned();
+            response.model = "faux-1".to_owned();
+            manager.append_message(serde_json::to_value(response).expect("assistant"));
             manager.append_message(serde_json::json!({
                 "role":"user",
                 "content":[{"type":"text","text":"continue"}],

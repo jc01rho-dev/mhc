@@ -6113,7 +6113,7 @@ mod tests {
             "old"
         );
         let context = manager.build_context(after["id"].as_str());
-        assert_eq!(context.messages.len(), 3);
+        assert_eq!(context.messages.len(), 4);
         assert_eq!(context.thinking_level, "high");
         manager
             .set_leaf(Some(&first_id))

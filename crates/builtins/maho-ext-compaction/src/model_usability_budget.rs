@@ -263,6 +263,7 @@ mod tests {
             compaction: &settings,
             include_speculation_lead: Some(false),
             admission: None,
+            kept_first_message_tokens: None,
         });
         let expected = estimate_context_tokens(&Context {
             active_tool_names: None,

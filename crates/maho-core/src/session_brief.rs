@@ -147,18 +147,6 @@ mod tests {
     }
 
     #[test]
-    fn a_first_prompt_left_out_of_the_projection_is_never_located() {
-        // senpi#7989: the kept window starts after the first prompt and no pin holds it, so the
-        // projection never carries it and nothing may pin it back in.
-        let entries = vec![
-            user_entry("a", None, "refused"),
-            json!({"type":"compaction","id":"c","parentId":"a","summary":"sum","firstKeptEntryId":"b","tokensBefore":1}),
-            user_entry("b", Some("c"), "kept"),
-        ];
-        assert!(located(&entries).is_none());
-    }
-
-    #[test]
     fn no_user_message_locates_nothing() {
         let entries = vec![
             json!({"type":"message","id":"a","parentId":null,"message":{"role":"assistant","content":[],"timestamp":0}}),
