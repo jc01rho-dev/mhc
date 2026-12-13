@@ -542,7 +542,13 @@ impl maho_ext_api::Extension for CompactionExtension {
                         if !openai_remote::has_remote_compaction_checkpoint(&branch) {
                             return Ok(maho_ext_api::EventResult::None);
                         }
-                        let Ok(auth) = context.model_registry.get_api_key_and_headers(model).await
+                        let Ok(auth) = context
+                            .model_registry
+                            .get_api_key_and_headers_for_session(
+                                model,
+                                context.session_manager.session_id(),
+                            )
+                            .await
                         else {
                             return Ok(maho_ext_api::EventResult::None);
                         };
