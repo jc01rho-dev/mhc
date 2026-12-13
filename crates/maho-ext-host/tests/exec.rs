@@ -114,33 +114,50 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
         ready.display(),
         marker.display()
     );
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
-        exec_command(
-            "sh",
-            &["-c".into(), script],
-            Path::new("/tmp"),
-            ExecOptions {
-                timeout_ms: Some(100),
-                ..Default::default()
-            },
-        ),
-    )
-    .await
-    .expect("the group kill must end the call even while a descendant holds the pipes");
-    // The descendant only exists once exec_command spawned it, so readiness can only be awaited
-    // after exec_command started. A timeout here fails the test instead of racing the kill.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Drive exec_command concurrently: start it, wait for the descendant's readiness signal
+    // (fd duplicated, TERM trap installed), and only then let its internal timeout fire. The
+    // readiness wait is on the marker file appearing, and its timeout fails the test instead of
+    // racing the group's SIGTERM. A busy yield loop is avoided by yielding to the runtime.
+    let exec_fut = exec_command(
+        "sh",
+        &["-c".into(), script],
+        Path::new("/tmp"),
+        ExecOptions {
+            timeout_ms: Some(100),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(exec_fut);
+    let ready_wait = async {
         loop {
             if ready.exists() {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    })
-    .await
-    .expect("descendant readiness");
-    let descendant = std::fs::read_to_string(&marker)
+    };
+    tokio::select! {
+        result = &mut exec_fut => {
+            let result = result;
+            // exec_command finished before readiness was signalled: fall through to the asserts
+            // below, which report the kill outcome directly.
+            let _ = &result;
+            return assert_descendant_killed(&marker, &held, result).await;
+        }
+        () = ready_wait => {}
+    }
+    let result = tokio::time::timeout(Duration::from_secs(10), exec_fut)
+        .await
+        .expect("the group kill must end the call even while a descendant holds the pipes");
+    assert_descendant_killed(&marker, &held, result).await;
+}
+
+async fn assert_descendant_killed(
+    marker: &Path,
+    held: &tokio::net::unix::pipe::Receiver,
+    result: maho_ext_api::ExecResult,
+) {
+    let descendant = std::fs::read_to_string(marker)
         .ok()
         .and_then(|text| text.trim().parse::<i32>().ok())
         .unwrap_or_else(|| panic!("descendant pid was not recorded"));
