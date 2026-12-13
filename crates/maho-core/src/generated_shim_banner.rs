@@ -69,24 +69,17 @@ pub fn is_generated_shim(content: &str) -> bool {
 }
 
 /// The single `export { default } from "<specifier>";` line after the banner, when nothing else follows it.
-/// The banner is skipped by its own recorded text rather than assuming it is one line: a rebranded or
-/// older seed may carry a banner with a trailing blank line, and its re-export is still the seed's own.
+/// The banner line is skipped up to its own line break (not assumed to be the file's first `\n`), and any
+/// blank lines a multi-line historical banner or an extra newline left behind are skipped too: without
+/// that, such a shim would look like a user extension.
 fn seeded_shim_specifier(content: &str) -> Option<String> {
     let banner = accepted_shim_banner_prefixes()
         .iter()
         .find(|prefix| content.starts_with(prefix.as_str()))?;
-    let mut body = &content[banner.len()..];
-    // Tolerate the banner's own trailing blank lines (a multi-line historical banner, or a seed that
-    // wrote an extra newline): without this, such a shim would look like a user extension.
-    while let Some(rest) = body.strip_prefix('\r') {
-        body = rest;
-    }
-    while let Some(rest) = body.strip_prefix('\n') {
-        body = rest;
-        while let Some(rest) = body.strip_prefix('\r') {
-            body = rest;
-        }
-    }
+    // The prefix stops at the brand's period; the banner's own line continues to its first line break.
+    let after_prefix = &content[banner.len()..];
+    let body = &after_prefix[after_prefix.find('\n')? + 1..];
+    let body = skip_blank_lines(body);
     let line = body
         .strip_suffix("\r\n")
         .or_else(|| body.strip_suffix('\n'))
@@ -98,6 +91,19 @@ fn seeded_shim_specifier(content: &str) -> Option<String> {
         Some(specifier.to_owned())
     } else {
         None
+    }
+}
+
+/// Every leading blank line (a bare `\r\n` or `\n`) removed.
+fn skip_blank_lines(mut body: &str) -> &str {
+    loop {
+        match body
+            .strip_prefix("\r\n")
+            .or_else(|| body.strip_prefix('\n'))
+        {
+            Some(rest) => body = rest,
+            None => return body,
+        }
     }
 }
 
