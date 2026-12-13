@@ -214,3 +214,34 @@ fn a_compaction_projects_its_system_message_pin_and_summary_once_in_that_order()
     );
     assert_eq!(brief_count(&context.messages), 1);
 }
+
+#[test]
+fn the_preview_pin_matches_the_appended_pin_for_a_brief_big_enough_to_be_externalized() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_string_lossy().into_owned();
+    // Over the resident store's 32 KiB string threshold, so a reopened session holds it as a resident
+    // string the append path materializes.
+    let big = format!("{BRIEF} {}", "scope ".repeat(8_000));
+    let mut manager = SessionManager::create(&path, Some(&path), None);
+    manager.append_message(json!({"role":"user","content":big,"timestamp":0}));
+    manager.append_message(
+        json!({"role":"assistant","content":[{"type":"text","text":"first answer"}],"timestamp":1}),
+    );
+    let kept =
+        manager.append_message(json!({"role":"user","content":"latest request","timestamp":2}));
+    let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+    let file = manager.session_file().expect("session file").to_owned();
+    drop(manager);
+
+    let mut reopened = SessionManager::open(&file, Some(&path), None, None).expect("reopen");
+    let preview =
+        maho_core::session_brief::pin_before_kept_window(&reopened.current_branch(), &kept_id)
+            .expect("preview pin");
+    let appended = reopened.append_compaction("summary", &kept_id, 100, None, None, None);
+    assert_eq!(preview["message"], appended["firstUserMessage"]["message"]);
+    assert_eq!(preview["message"]["content"], big);
+    assert_eq!(
+        estimate_tokens(&preview["message"]),
+        estimate_tokens(&appended["firstUserMessage"]["message"])
+    );
+}
