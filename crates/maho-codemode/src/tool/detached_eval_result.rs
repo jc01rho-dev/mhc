@@ -86,7 +86,11 @@ pub fn result_for_detached_state(
         }
         cell["status"] = Value::String(
             match state {
-                EvalDetachedCellState::Detached if queued_behind.is_some() => "queued",
+                EvalDetachedCellState::Detached
+                    if queued_behind.is_some_and(|queued| !queued.is_empty()) =>
+                {
+                    "queued"
+                }
                 EvalDetachedCellState::Queued => "queued",
                 EvalDetachedCellState::Running => "running",
                 EvalDetachedCellState::Detached => "detached",
@@ -96,7 +100,7 @@ pub fn result_for_detached_state(
             }
             .into(),
         );
-        if let Some(queued) = queued_behind {
+        if let Some(queued) = queued_behind.filter(|queued| !queued.is_empty()) {
             cell["queuedBehind"] = json!(queued);
         }
     }

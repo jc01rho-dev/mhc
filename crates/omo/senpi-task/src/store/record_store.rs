@@ -944,6 +944,12 @@ impl TaskRecordStore {
     ) -> Result<(), StoreError> {
         let task_id = parse_task_id(&record.task_id)?;
         ensure_private_directory(&self.tasks_dir())?;
+        let stamped = crate::lifecycle::owner_process::with_host_claim(record, || {
+            crate::shared::iso_from_ms(
+                i64::try_from(crate::state::system_now_ms()).unwrap_or(i64::MAX),
+            )
+        });
+        let record = stamped.as_ref().unwrap_or(record);
         let payload = if record.status == TaskStatus::Paused {
             serde_json::to_string(
                 &to_storable_task_record(record)

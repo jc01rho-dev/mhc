@@ -52,6 +52,7 @@ pub(crate) fn base_record(task_id: &str, parent_session_id: &str) -> TaskRecord 
         pending_steering: None,
         pid: None,
         host_pid: None,
+        host_claim: None,
         child_session_id: None,
         final_response: Some("done".to_string()),
         error_message: None,

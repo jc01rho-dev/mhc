@@ -14890,7 +14890,7 @@ impl AgentSession {
                     .and_then(|value| value.get("reserveTokens"))
                     .and_then(Value::as_i64)
             })
-            .unwrap_or(16_384);
+            .unwrap_or(32_768);
         let preparation = branch_summarization::prepare_branch_entries(
             entries,
             if model.context_window == 0 {

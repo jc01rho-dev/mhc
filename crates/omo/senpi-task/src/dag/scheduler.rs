@@ -847,6 +847,7 @@ impl DagSchedulerContext {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         for (node_id, task_id) in pre_attached {
+            reflag_invalidated_inputs(self, &node_id);
             watch_self_resume(self, &node_id, &task_id);
             spawn_wait_for(self, node_id, task_id);
         }
@@ -1182,6 +1183,10 @@ fn run_frontier(
         {
             // A child that reopened itself while the run was settling is followed, not left behind.
             drain_self_resumes(context)?;
+            // A child can also reopen after this drain and before the run is recorded terminal: the
+            // fence still reads the run as running then and allows it, and its wake has no reader
+            // left. Its task record is the durable evidence, read as a takeover reads it.
+            follow_completed_node_tasks(context);
             snapshot = context.journal.snapshot();
             if snapshot
                 .nodes
@@ -1819,6 +1824,7 @@ fn attach_started(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(node_id.clone(), task.task_id.clone());
+    reflag_invalidated_inputs(context, node_id);
     watch_self_resume(context, node_id, &task.task_id);
     spawn_wait_for(context, node_id.clone(), task.task_id.clone());
     Ok(())
@@ -1886,14 +1892,62 @@ fn follow_completed_node_tasks(context: &DagSchedulerContext) {
             continue;
         };
         watch_self_resume(context, &node.id, task_id);
-        let resumed_live = task_record(context, task_id).is_some_and(|task| {
-            !task.status.is_terminal()
-                && task.resumed_run_epoch == Some(task.notification.run_epoch as f64)
+        let run_id = context.journal.snapshot().run_id;
+        let stored = crate::dag::results::read_dag_node_result_contents(
+            crate::dag::results::DagNodeResultReadInput {
+                store: &context.options.store,
+                run_id: &run_id,
+                node_id: &node.id,
+            },
+        );
+        let follows = task_record(context, task_id).is_some_and(|task| {
+            let resumed_live = !task.status.is_terminal() && is_self_resumed_run(&task);
+            resumed_live || ended_unfolded_resumed_run(&task, &run_id, &node.id, stored.as_ref())
         });
-        if resumed_live {
-            let _ = follow_self_resume(context, &node.id, task_id);
+        if follows && let Err(error) = follow_self_resume(context, &node.id, task_id) {
+            utils::logger::log(
+                "senpi-task could not follow a self-resumed node task",
+                Some(&serde_json::json!({
+                    "runId": run_id,
+                    "nodeId": node.id,
+                    "error": error.to_string(),
+                })),
+            );
         }
     }
+}
+
+// Durable evidence that a completed node never folded its task's latest run, read from facts that
+// already exist: the task record marks that run as self-resumed (resumed_run_epoch == run_epoch) and
+// it ended either not completed (a node that folded it would not read completed) or completed with an
+// outcome other than what the node holds. "What the node holds" is everything a completed fold derives
+// from the task record and persists (the response artifact and the run_stats sidecar), derived for the
+// resumed run by the same function the fold writes with. Any difference, a missing persisted result
+// included, re-folds; only a byte-identical outcome is left alone. A still-live resumed run is followed
+// by the watch instead.
+fn ended_unfolded_resumed_run(
+    task: &TaskRecord,
+    run_id: &str,
+    node_id: &str,
+    stored: Option<&crate::dag::results::DagNodeResultContents>,
+) -> bool {
+    let Some(owner) = task.owner.as_ref() else {
+        return false;
+    };
+    if owner.run_id != run_id || owner.node_id != node_id || !is_self_resumed_run(task) {
+        return false;
+    }
+    if matches!(
+        task.status,
+        TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
+    ) {
+        return false;
+    }
+    if task.status != TaskStatus::Completed {
+        return true;
+    }
+    let resumed = crate::dag::results::dag_node_result_contents(run_id, node_id, task);
+    stored != Some(&resumed)
 }
 
 // Follows the self-resume wakes that arrived while the run was settling; every other wake is kept.
@@ -2247,10 +2301,119 @@ fn fold_task_outcome(
         return Ok(());
     }
     let failure = task_failure(status, error_message.as_deref());
+    let self_resumed = is_self_resumed_run(&retry_candidate);
+    if self_resumed {
+        flag_consumed_dependents(context, node_id, node_id);
+    }
     fail_node(context, node_id, failure.0, &failure.1)?;
+    // A self-resumed run is a continuation of output other nodes already consumed, not a fresh
+    // attempt: its outcome stays visible, typed infrastructure failures included (#10487).
+    if self_resumed {
+        return Ok(());
+    }
     context
         .infrastructure_retries
         .retry(node_id, &retry_candidate)
+}
+
+/// Whether the task's latest run is one its child started on its own.
+fn is_self_resumed_run(task: &TaskRecord) -> bool {
+    task.resumed_run_epoch == Some(task.notification.run_epoch as f64)
+}
+
+/// The one rule for "a completed node's result is no longer good" (#12134): every dependent that
+/// already consumed it - transitively - keeps its own outcome and carries a node flag naming the node.
+/// A dependent that has not run is left to the ordinary failed-dependency rule.
+fn flag_consumed_dependents(
+    context: &DagSchedulerContext,
+    node_id: &DagNodeId,
+    invalidated_by: &DagNodeId,
+) {
+    let snapshot = context.journal.snapshot();
+    let flagged: std::collections::BTreeSet<DagNodeId> = snapshot
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| match diagnostic {
+            crate::dag::types::DagDiagnostic::NodeFlag {
+                node_id,
+                invalidated_by: Some(_),
+                ..
+            } => Some(node_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let attached: std::collections::BTreeSet<DagNodeId> = context
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect();
+    let mut invalidated = vec![node_id.clone()];
+    let mut index = 0;
+    while index < invalidated.len() {
+        let dependency_id = invalidated[index].clone();
+        index += 1;
+        for node in &snapshot.nodes {
+            if invalidated.contains(&node.id) || !node.depends_on.contains(&dependency_id) {
+                continue;
+            }
+            if matches!(
+                node.state,
+                DagNodeState::Pending | DagNodeState::Blocked | DagNodeState::Skipped
+            ) {
+                continue;
+            }
+            // Scheduled without an attached task: denied residency, never admitted, consumed nothing.
+            if node.state == DagNodeState::Scheduled && !attached.contains(&node.id) {
+                continue;
+            }
+            invalidated.push(node.id.clone());
+            if flagged.contains(&node.id) {
+                continue;
+            }
+            if let Err(error) = context.journal.append(DagRunEventPayload::DiagnosticAdded {
+                diagnostic: crate::dag::types::DagDiagnostic::NodeFlag {
+                    node_id: node.id.clone(),
+                    message: format!(
+                        "input from {invalidated_by} was invalidated by its resumed failure; this node retains its own outcome"
+                    ),
+                    at: crate::shared::iso_from_ms((context.now)()),
+                    invalidated_by: Some(invalidated_by.clone()),
+                },
+            }) {
+                utils::logger::log(
+                    "senpi-task could not record an invalidated-input flag",
+                    Some(&serde_json::json!({
+                        "runId": snapshot.run_id,
+                        "nodeId": node.id,
+                        "error": error.to_string(),
+                    })),
+                );
+            }
+        }
+    }
+}
+
+/// A node that starts after a resumed failure flagged its inputs carries the same mark, and so do
+/// the dependents that consume it in turn.
+fn reflag_invalidated_inputs(context: &DagSchedulerContext, node_id: &DagNodeId) {
+    let snapshot = context.journal.snapshot();
+    let Ok(node) = node_by_id(&snapshot, node_id) else {
+        return;
+    };
+    for diagnostic in &snapshot.diagnostics {
+        if let crate::dag::types::DagDiagnostic::NodeFlag {
+            node_id: flagged_id,
+            invalidated_by: Some(invalidated_by),
+            ..
+        } = diagnostic
+            && node.depends_on.contains(flagged_id)
+        {
+            flag_consumed_dependents(context, flagged_id, invalidated_by);
+        }
+    }
 }
 
 fn apply_dependent_skip_cascade(

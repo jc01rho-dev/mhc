@@ -46,6 +46,15 @@ pub struct DagNodeResultRead {
     pub run_stats: Option<TaskRunStats>,
 }
 
+/// The exact bytes a fold persists for a terminal node: the response artifact and, when the run has
+/// run_stats, the serialized stats sidecar. One derivation serves the write and any comparison with
+/// what is already on disk, so the two can never drift (#12134).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DagNodeResultContents {
+    pub output: String,
+    pub stats: Option<String>,
+}
+
 pub struct DagNodeResultPersistInput<'a> {
     pub store: &'a DagFileStore,
     pub run_id: DagRunId,
@@ -102,40 +111,71 @@ fn persist(
     input: &DagNodeResultPersistInput<'_>,
     output_path: &Path,
 ) -> Result<DagNodeResultArtifact, String> {
-    let output = input.record.final_response.as_deref().unwrap_or_default();
+    let contents = dag_node_result_contents(&input.run_id, &input.node_id, input.record);
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    write_artifact(output_path, output.as_bytes()).map_err(|error| error.to_string())?;
-    let stats =
-        write_stats_sidecar(input, &stats_path(output_path)).map_err(|error| error.to_string())?;
+    write_artifact(output_path, contents.output.as_bytes()).map_err(|error| error.to_string())?;
+    let sidecar_path = stats_path(output_path);
+    let stats = match &contents.stats {
+        Some(serialized) => {
+            write_artifact(&sidecar_path, serialized.as_bytes())
+                .map_err(|error| error.to_string())?;
+            Some(artifact_ref_from(
+                &input.store.state_dir,
+                &sidecar_path,
+                serialized.as_bytes(),
+            ))
+        }
+        None => {
+            // A run without run_stats must not leave an earlier fold's sidecar describing it.
+            match fs::remove_file(&sidecar_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            None
+        }
+    };
     Ok(DagNodeResultArtifact {
         stats,
-        ..artifact_ref(&input.store.state_dir, output_path, output.as_bytes())
+        ..artifact_ref(
+            &input.store.state_dir,
+            output_path,
+            contents.output.as_bytes(),
+        )
     })
 }
 
-fn write_stats_sidecar(
-    input: &DagNodeResultPersistInput<'_>,
-    path: &Path,
-) -> std::io::Result<Option<DagResultArtifactRef>> {
-    let Some(run_stats) = input.record.run_stats.clone() else {
-        return Ok(None);
-    };
-    let sidecar = StatsSidecar {
-        schema_version: SchemaVersion1,
-        run_id: input.run_id.clone(),
-        node_id: input.node_id.clone(),
-        run_stats,
-    };
-    // The sidecar shape is a fixed, always-serializable struct.
-    let serialized = serde_json::to_string(&sidecar).unwrap_or_default();
-    write_artifact(path, serialized.as_bytes())?;
-    Ok(Some(artifact_ref_from(
-        &input.store.state_dir,
-        path,
-        serialized.as_bytes(),
-    )))
+/// What a fold persists for `record` as node `node_id` of `run_id`.
+pub fn dag_node_result_contents(
+    run_id: &str,
+    node_id: &str,
+    record: &TaskRecord,
+) -> DagNodeResultContents {
+    let output = record.final_response.clone().unwrap_or_default();
+    let stats = record.run_stats.clone().map(|run_stats| {
+        let sidecar = StatsSidecar {
+            schema_version: SchemaVersion1,
+            run_id: run_id.to_string(),
+            node_id: node_id.to_string(),
+            run_stats,
+        };
+        // The sidecar shape is a fixed, always-serializable struct.
+        serde_json::to_string(&sidecar).unwrap_or_default()
+    });
+    DagNodeResultContents { output, stats }
+}
+
+/// The bytes a fold left on disk for a node, in the shape `dag_node_result_contents` derives;
+/// `None` when nothing was persisted.
+pub fn read_dag_node_result_contents(
+    input: DagNodeResultReadInput<'_>,
+) -> Option<DagNodeResultContents> {
+    let output_path = input.store.paths.result(input.run_id, input.node_id);
+    let output = read_text_file(&output_path)?;
+    let stats = read_text_file(&stats_path(&output_path));
+    Some(DagNodeResultContents { output, stats })
 }
 
 fn write_artifact(path: &Path, contents: &[u8]) -> std::io::Result<()> {

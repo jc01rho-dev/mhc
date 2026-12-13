@@ -30,9 +30,9 @@ pub use transitions::{
 pub use types::{
     AwaitingInputReason, BackgroundMode, COST_REPORT_STATUSES, CancelRequest, CostReportStatus,
     DeliverAs, DurationSourceStatus, EffectiveModelRecord, EffectiveModelSource,
-    FallbackClosingChild, HostSessionIdentity, LiveRunStats, MODEL_REFUSAL_REASONS, Messageability,
-    ModelRefusal, ModelRefusalReason, PARENT_MODEL_FALLBACK_REASONS, ParentModelFallback,
-    ParentModelFallbackPhase, ParentModelFallbackReason, PendingSteeringEntry,
+    FallbackClosingChild, HostClaim, HostSessionIdentity, LiveRunStats, MODEL_REFUSAL_REASONS,
+    Messageability, ModelRefusal, ModelRefusalReason, PARENT_MODEL_FALLBACK_REASONS,
+    ParentModelFallback, ParentModelFallbackPhase, ParentModelFallbackReason, PendingSteeringEntry,
     PendingSteeringWorkpoolMetadata, ProvisionalExit, RESIDENCY_STATES, RESOLVED_MODEL_SOURCES,
     RecordedRunPause, ResidencyState, ResolvedModelRecord, ResolvedModelSource,
     ReviveDeliveryUncertainty, RunPauseKind, RunPauseRef, RunnerKind, SpawnSpecV1, StartQueued,
