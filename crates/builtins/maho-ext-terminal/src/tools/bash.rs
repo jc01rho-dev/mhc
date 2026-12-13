@@ -1114,10 +1114,14 @@ mod tests {
     /// keeps the PTY slave open and chattering; abort and timeout must still release the tool.
     /// Linux only: `setsid` is a util-linux binary absent on macOS.
     /// The command records the escaped pid in `pid_file` so the test can kill it afterwards.
+    /// The escaped child is `<shell> -c ...` under `setsid` from the same shell (upstream's
+    /// `TREE_COMMAND` shape): it leaves the process group, which is what the group kill misses,
+    /// while its parent chain still leads back to the command's shell, so the tree snapshot finds
+    /// it. A bare `setsid cmd` would instead be reparented away from the shell the snapshot walks.
     #[cfg(target_os = "linux")]
     fn escaped_descendant_command(pid_file: &std::path::Path) -> String {
         format!(
-            "setsid sh -c 'while :; do echo orphan-tick; sleep 0.05; done' & echo $! > '{}'; while :; do sleep 1; done",
+            "setsid sh -c 'while :; do echo orphan-tick; sleep 0.05; done' & E=$!; echo $E > '{}'; while :; do sleep 1; done",
             pid_file.display()
         )
     }
