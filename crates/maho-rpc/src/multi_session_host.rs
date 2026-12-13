@@ -161,6 +161,10 @@ pub struct HostCoreOptions {
     /// observer in tests, the process exit (79) by default.
     pub on_telemetry_containment_lost: Option<crate::host_telemetry_delivery::ContainmentObserver>,
 }
+type SessionBindings = tokio::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<crate::session_binding::RpcSessionBinding>>,
+>;
+
 /// Process-local lifecycle owner for multi-session RPC runtimes (senpi's `createHostCore`
 /// result): one registry, one binding per session, and one event fanout every connection is
 /// registered with (senpi `SessionEventWriter`'s `SessionEventFanout`).
@@ -187,12 +191,7 @@ pub struct HostCore {
     /// The client each connection declared with `set_client_info { client_id }` (senpi#6443): two connections of one
     /// client share an id. A connection that named none is its own client, as it was without the capability.
     client_ids: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-    bindings: tokio::sync::Mutex<
-        std::collections::BTreeMap<
-            String,
-            std::sync::Arc<crate::session_binding::RpcSessionBinding>,
-        >,
-    >,
+    bindings: std::sync::Arc<SessionBindings>,
     options: HostCoreOptions,
     /// Resolved `--tool-runtime` (senpi `MultiSessionHostOptions.toolRuntime`); absent means `in-process`.
     /// Advertised as `tool_runtime:<value>`.
@@ -424,7 +423,7 @@ impl HostCore {
             pending_capabilities: Default::default(),
             opens_by_connection: Default::default(),
             client_ids: Default::default(),
-            bindings: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            bindings: Default::default(),
             options,
             tool_runtime: crate::host_capabilities::ToolRuntimeKind::InProcess,
             handoff_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -1317,6 +1316,7 @@ impl HostCore {
             hub.stream.forget(session_id);
         }
         self.presenters.dispose_session(session_id);
+        self.answerers.forget_session(session_id);
         self.fanout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3140,7 +3140,7 @@ impl HostCore {
                                     job: None,
                                 },
                                 worker.command(
-                                    value.clone(),
+                                    crate::prompt_answerer::without_answer_key(&value).into_owned(),
                                     connection.map(str::to_owned),
                                     self.declared_roles(connection),
                                 ),
@@ -4229,7 +4229,6 @@ impl HostCore {
                             .as_ref()
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_owned),
-                        designated_answerer: *designated_answerer,
                         browser_engine: browser_engine
                             .as_ref()
                             .and_then(serde_json::Value::as_str)
@@ -4323,6 +4322,7 @@ impl HostCore {
                 .open_worker_session(&workers, connection, profile, retain, overlay, attach_only)
                 .await;
         }
+        let designated_answerer = profile.designated_answerer;
         // senpi `attachToOpenSession`: a path still opening is waited on (bounded, this waiter only) with no
         // registry lock held, then admitted again so the reopen attaches to the session it opened.
         let admitted = loop {
@@ -4751,6 +4751,7 @@ impl HostCore {
         attach_only: bool,
     ) -> Result<serde_json::Value, OpenRefusal> {
         let requested = profile.clone();
+        let designated_answerer = profile.designated_answerer;
         let opened = workers
             .open_session(
                 profile,
@@ -4911,10 +4912,21 @@ impl HostCore {
         let state = worker
             .snapshot()
             .map_or_else(|| serde_json::json!({}), |snapshot| snapshot.state);
+        // senpi#7572: a worker run's opener becomes its answerer exactly as an in-process run's does, so the
+        // answerer gate in front of the worker has a run to admit against; the reply carries the key once.
+        if !attached {
+            self.answerers.open(
+                &handle,
+                connection,
+                designated_answerer
+                    .unwrap_or(crate::prompt_answerer::DESIGNATED_ANSWERER_BY_DEFAULT),
+            );
+        }
         let mut data = serde_json::json!({"sessionId":handle,"state":state});
         if attached {
             data["attached"] = true.into();
         }
+        self.extend_answerer_reply(&mut data, &handle, connection, None);
         self.publish_status(
             &handle,
             if attached { "attach" } else { "open" },
@@ -5152,21 +5164,18 @@ impl HostCore {
                     .or_else(|| self.public_socket.get().cloned()),
             )
             .await
-            .with_answerers(
-                std::sync::Arc::clone(&self.answerers),
-                std::sync::Arc::new({
-                    let core = std::sync::Arc::clone(self);
-                    let session_id = session_id.to_owned();
-                    move |connection: Option<&str>| {
-                        connection.is_none_or(|connection| {
-                            core.attachments
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .owns(Some(connection), &session_id)
-                        })
-                    }
-                }),
-            ),
+            .with_answerers(std::sync::Arc::clone(&self.answerers), {
+                let attachments = self.attachments.clone();
+                let session_id = session_id.to_owned();
+                std::sync::Arc::new(move |connection: Option<&str>| {
+                    connection.is_none_or(|connection| {
+                        attachments
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .owns(Some(connection), &session_id)
+                    })
+                }) as std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>
+            }),
         );
         // senpi session-binding.ts: `writeStructured` only when `structuredLaneEnabled()`.
         if crate::structured_session_records::structured_lane_enabled()

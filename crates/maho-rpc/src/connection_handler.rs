@@ -2832,7 +2832,7 @@ impl RpcConnectionHandler {
         Self {
             grant_presentation: std::sync::Mutex::new(grant_presentation),
             session,
-            ui,
+            ui: ui.clone(),
             pending,
             questions,
             shutdown_requested,
