@@ -242,7 +242,7 @@ fn canonical_base64(data: &str) -> Option<(String, String)> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            bytes.push((accumulator >> bits) as u8);
+            bytes.push(((accumulator >> bits) & 0xff) as u8);
         }
     }
     let digest = format!("{:x}", Sha256::digest(&bytes));

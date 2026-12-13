@@ -63,6 +63,7 @@ fn retained_at(
     options: &SessionQueuedInputPortOptions,
     message: &AgentMessage,
 ) -> Option<(PendingQueue, usize)> {
+    let message_id = (options.client_message_id_of)(message);
     let held = lock_retained(retained);
     for (queue, entry) in held.iter() {
         if !(entry.restorable)() {
@@ -70,9 +71,7 @@ fn retained_at(
         }
         if let Some(index) = entry.messages.iter().position(|candidate| {
             candidate == message
-                || ((options.client_message_id_of)(candidate).is_some()
-                    && (options.client_message_id_of)(candidate)
-                        == (options.client_message_id_of)(message))
+                || (message_id.is_some() && (options.client_message_id_of)(candidate) == message_id)
         }) {
             return Some((*queue, index));
         }
@@ -129,8 +128,8 @@ impl SessionQueuedInputPort {
             };
             entry.1.messages[index] = next.clone();
         }
-        let token = attempt_of(&self.attempts, &held_message);
-        forget(&self.attempts, &held_message);
+        let token = attempt_of(&self.options, &self.attempts, &held_message);
+        forget(&self.options, &self.attempts, &held_message);
         if let Some(token) = token {
             lock(&self.attempts).push((next.clone(), token));
         }
@@ -149,8 +148,8 @@ impl SessionQueuedInputPort {
             };
             entry.1.messages.remove(index)
         };
-        forget(&self.attempts, &held_message);
-        forget(&self.attempts, message);
+        forget(&self.options, &self.attempts, &held_message);
+        forget(&self.options, &self.attempts, message);
         true
     }
 }
@@ -161,16 +160,29 @@ fn lock(attempts: &Attempts) -> MutexGuard<'_, Vec<(AgentMessage, DeliveryToken)
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn attempt_of(attempts: &Attempts, message: &AgentMessage) -> Option<DeliveryToken> {
+fn attempt_of(
+    options: &SessionQueuedInputPortOptions,
+    attempts: &Attempts,
+    message: &AgentMessage,
+) -> Option<DeliveryToken> {
+    let message_id = (options.client_message_id_of)(message);
     lock(attempts)
         .iter()
-        .find(|(held, _)| held == message)
+        .find(|(held, token)| {
+            held == message
+                || (message_id.is_some()
+                    && token.client_message_id == message_id.as_deref().unwrap())
+        })
         .map(|(_, token)| token.clone())
 }
 
-fn forget(attempts: &Attempts, message: &AgentMessage) {
+fn forget(options: &SessionQueuedInputPortOptions, attempts: &Attempts, message: &AgentMessage) {
+    let message_id = (options.client_message_id_of)(message);
     let mut held = lock(attempts);
-    if let Some(index) = held.iter().position(|(candidate, _)| candidate == message) {
+    if let Some(index) = held.iter().position(|(candidate, token)| {
+        candidate == message
+            || (message_id.is_some() && token.client_message_id == message_id.as_deref().unwrap())
+    }) {
         held.remove(index);
     }
 }
@@ -190,7 +202,7 @@ async fn reserve(
     // A retained retry of a batch whose reservation already landed keeps that attempt: re-reserving would
     // mint a token the reducer refuses (the input is already `sending` under the live attempt).
     if input.phase == PendingInputPhase::Sending
-        && let Some(previous) = attempt_of(attempts, message)
+        && let Some(previous) = attempt_of(options, attempts, message)
         && input
             .attempt
             .as_ref()
@@ -221,7 +233,7 @@ async fn reserve(
         .and_then(|input| input.attempt)
         .map(|attempt| attempt.attempt_id);
     if reserved.as_deref() != Some(token.attempt_id.as_str()) {
-        forget(attempts, message);
+        forget(options, attempts, message);
         return Ok(false);
     }
     Ok(true)
@@ -229,6 +241,7 @@ async fn reserve(
 
 /// One journal record for the whole batch: a failed write leaves every input as it was, never half delivered.
 async fn settle(
+    options: &SessionQueuedInputPortOptions,
     attempts: &Attempts,
     tx: &PendingInputTransaction,
     messages: &[AgentMessage],
@@ -236,7 +249,7 @@ async fn settle(
 ) -> Result<(), PendingInputError> {
     let tokens: Vec<DeliveryToken> = messages
         .iter()
-        .filter_map(|message| attempt_of(attempts, message))
+        .filter_map(|message| attempt_of(options, attempts, message))
         .collect();
     if tokens.is_empty() {
         return Ok(());
@@ -254,7 +267,7 @@ async fn settle(
         .collect();
     tx.apply_all(changes).await?;
     for message in messages {
-        forget(attempts, message);
+        forget(options, attempts, message);
     }
     Ok(())
 }
@@ -271,6 +284,7 @@ fn cancel_of(client_message_id: String) -> PendingInputChange {
 }
 
 async fn cancel_claims(
+    options: &SessionQueuedInputPortOptions,
     attempts: &Attempts,
     tx: &PendingInputTransaction,
     messages: &[AgentMessage],
@@ -278,8 +292,8 @@ async fn cancel_claims(
     let ids: Vec<String> = messages
         .iter()
         .filter_map(|message| {
-            let token = attempt_of(attempts, message);
-            forget(attempts, message);
+            let token = attempt_of(options, attempts, message);
+            forget(options, attempts, message);
             token.map(|token| token.client_message_id)
         })
         .collect();
@@ -349,7 +363,7 @@ impl QueuedInputPort for SessionQueuedInputPort {
                         // no live attempt maps the held value, then its attempts are forgotten.
                         cancel_released(&options, &tx, &fenced).await?;
                         for message in &fenced {
-                            forget(&attempts, message);
+                            forget(&options, &attempts, message);
                         }
                     }
                     let generation = current_generation(&options);
@@ -414,9 +428,12 @@ impl QueuedInputPort for SessionQueuedInputPort {
     ) -> BoxFuture<'static, Result<(), String>> {
         let store = self.options.store.clone();
         let attempts = self.attempts.clone();
+        let options = self.options.clone();
         Box::pin(async move {
             store
-                .transaction(move |tx| async move { settle(&attempts, &tx, &messages, true).await })
+                .transaction(move |tx| async move {
+                    settle(&options, &attempts, &tx, &messages, true).await
+                })
                 .await
                 .and_then(|settled| settled)
                 .map_err(|error| error.to_string())
@@ -446,9 +463,9 @@ impl QueuedInputPort for SessionQueuedInputPort {
             let released = store
                 .transaction(move |tx| async move {
                     if !(give_back.restorable)() {
-                        return cancel_claims(&attempts, &tx, &messages).await;
+                        return cancel_claims(&options, &attempts, &tx, &messages).await;
                     }
-                    settle(&attempts, &tx, &messages, false).await?;
+                    settle(&options, &attempts, &tx, &messages, false).await?;
                     if !(give_back.restore)() {
                         cancel_released(&options, &tx, &messages).await?;
                     }
