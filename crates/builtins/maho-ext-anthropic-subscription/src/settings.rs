@@ -76,8 +76,8 @@ pub fn load(
         .cloned();
     let mut values = global_values;
     values.extend(project_values);
-    if let Some(invalid) = invalid_strategy {
-        values.insert("accountStrategy".into(), invalid);
+    if let Some(invalid) = &invalid_strategy {
+        values.insert("accountStrategy".into(), invalid.clone());
     }
     let mut env = Map::new();
     for (suffix, key) in [
