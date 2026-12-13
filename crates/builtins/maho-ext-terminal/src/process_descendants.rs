@@ -7,6 +7,8 @@
 //! still shows the same start instant, so a reused pid is never hit.
 
 use std::collections::BTreeMap;
+// Only the `ps` fallback below waits on a clock; the Linux table read has no deadline of its own.
+#[cfg(not(target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 /// Upper bound on one process-table read. Past it the caller signals the process group alone, as before senpi#7863: a

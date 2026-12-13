@@ -1,4 +1,5 @@
 use crate::todo_types::{TodoAsk, TodoPhase, TodoState};
+use crate::tools_todo::TodoAccessors;
 use serde_json::Value;
 pub struct NativeTodotoolsExtension {
     pub actions: std::sync::Arc<dyn maho_ext_api::ExtensionActions>,

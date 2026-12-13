@@ -1111,7 +1111,7 @@ async fn a_failing_reported_tool_result_handler_is_listed_and_the_others_still_r
             let ran = Arc::clone(&ran);
             Box::pin(async move {
                 ran.lock().unwrap().push("succeeding".into());
-                Ok(EventResult::SessionStop(SessionStopOwnerAnswer::default()))
+                Ok(EventResult::None)
             })
         })
     };
