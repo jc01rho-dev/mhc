@@ -21883,10 +21883,7 @@ mod request_prefix_admission {
             .model_budget_charged(&target, charge.live_context_tokens, false, kept)
             .expect("budget");
         assert!(kept > 0);
-        assert!(
-            kept + (budget.required_tokens - budget.live_context_tokens - kept)
-                > target.context_window
-        );
+        assert!(kept > budget.required_tokens - budget.live_context_tokens - kept);
         assert_eq!(
             budget.shortfall_tokens,
             budget.required_tokens - budget.context_window

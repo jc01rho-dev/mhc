@@ -1926,6 +1926,7 @@ pub fn prepare_compaction(
     };
 
     let only_the_pinned_brief = history_end > boundary_start
+        && settings.keep_recent_tokens >= 0
         && crate::session_brief::find_session_brief_in_entries(path_entries).is_some_and(
             |located| {
                 let holder_id = located.holder.get("id").and_then(Value::as_str);
