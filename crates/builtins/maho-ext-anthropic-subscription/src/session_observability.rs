@@ -17,6 +17,9 @@ pub struct Observation {
     /// senpi#1975: first diverged field path behind an assistant_rewritten decision. Paths only, never values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diverged_path: Option<String>,
+    /// senpi#1977: how a flatten/bootstrap re-sent the history, as native frames or one flat message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_mode: Option<String>,
     /// A flatten the user or session tree asked for (compaction, model switch, navigation), not lost continuity (senpi#1976).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_rebuild: Option<bool>,
@@ -72,6 +75,7 @@ pub struct SyncObservationInput<'a> {
     pub seat: Option<&'a str>,
     pub seat_changed: Option<bool>,
     pub diverged_path: Option<&'a str>,
+    pub replay_mode: Option<&'a str>,
 }
 pub fn observe(input: SyncObservationInput<'_>, pending: &mut PendingCloseCauses) -> Observation {
     // Only fork and flatten decisions name a diverged path; a delta never does.
@@ -132,6 +136,11 @@ pub fn observe(input: SyncObservationInput<'_>, pending: &mut PendingCloseCauses
         seat: input.seat.map(str::to_owned),
         seat_changed: input.seat_changed,
         diverged_path,
+        replay_mode: if cold {
+            input.replay_mode.map(str::to_owned)
+        } else {
+            None
+        },
         expected_rebuild,
         ..Default::default()
     }
@@ -197,6 +206,7 @@ mod tests {
             seat: None,
             seat_changed: None,
             diverged_path: Some("content[0].text"),
+            replay_mode: None,
         };
         let fork = observe(input("resume", Some("assistant_rewritten")), &mut pending);
         assert_eq!(fork.diverged_path.as_deref(), Some("content[0].text"));
@@ -235,6 +245,7 @@ mod tests {
                 seat: Some("12345678"),
                 seat_changed: Some(false),
                 diverged_path: None,
+                replay_mode: None,
             },
             &mut pending,
         );
@@ -289,6 +300,7 @@ mod tests {
                     seat: None,
                     seat_changed: None,
                     diverged_path: None,
+                    replay_mode: None,
                 },
                 &mut PendingCloseCauses::default(),
             );
@@ -316,6 +328,7 @@ mod tests {
                 seat: None,
                 seat_changed: None,
                 diverged_path: None,
+                replay_mode: None,
             },
             &mut pending,
         );

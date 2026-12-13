@@ -1483,13 +1483,15 @@ impl SessionManager {
             crate::session_entry_file::ForkSource::Session(entries)
             | crate::session_entry_file::ForkSource::Headerless(entries) => entries,
         };
+        // Validate the id before creating anything (senpi#5930): checked after the folder was created, a
+        // trailing-separator id left an empty folder behind.
+        if let Some(id) = options.as_ref().and_then(|options| options.id.as_deref()) {
+            assert_valid_session_id(id);
+        }
         let dir = session_dir
             .map(|session_dir| normalize_path(session_dir, &PathInputOptions::default()))
             .unwrap_or_else(|| get_default_session_dir(&resolved_target_cwd));
         let _ = std::fs::create_dir_all(&dir);
-        if let Some(id) = options.as_ref().and_then(|options| options.id.as_deref()) {
-            assert_valid_session_id(id);
-        }
         let new_session_id = options
             .as_ref()
             .and_then(|options| options.id.clone())
@@ -4627,6 +4629,41 @@ mod tests {
             Some(target_dir.to_str().expect("target path"))
         );
         forked.dispose();
+    }
+
+    // senpi#5930 custom-session-id.test.ts: a fork id ending in a separator is refused before the session folder
+    // is created.
+    #[test]
+    fn fork_from_rejects_an_id_ending_in_a_separator_before_creating_the_session_folder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let source_file = tmp.path().join("source.jsonl");
+        std::fs::write(
+            &source_file,
+            format!(
+                "{}\n",
+                serialize_entry(&header("source-session-id", Some(3), dir.as_str()))
+            ),
+        )
+        .expect("write source");
+        let target_dir = tmp.path().join("not-yet-created");
+        let (source, target) = (
+            source_file.to_string_lossy().into_owned(),
+            target_dir.to_string_lossy().into_owned(),
+        );
+        let forked = std::panic::catch_unwind(|| {
+            SessionManager::fork_from(
+                &source,
+                &dir,
+                Some(&target),
+                Some(NewSessionOptions {
+                    id: Some("copy-".to_owned()),
+                    ..Default::default()
+                }),
+            )
+        });
+        assert!(forked.is_err());
+        assert!(!target_dir.exists());
     }
 
     #[test]
