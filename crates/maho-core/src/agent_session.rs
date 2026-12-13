@@ -7161,6 +7161,14 @@ impl AgentSession {
             .collect();
         for listener in listeners {
             let _trace = TraceGuard::enter("human_listener_call");
+            {
+                let probe = 0u8;
+                eprintln!(
+                    "TRACEMARK listener={} hooksp={:p}",
+                    std::any::TypeId::of::<u8>() == std::any::TypeId::of::<u8>(),
+                    &probe
+                );
+            }
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&event))).is_err()
             {
                 self.session_logger
@@ -25496,6 +25504,10 @@ struct SessionLifecycleHost(std::sync::Weak<AgentSessionInner>);
 impl crate::lifecycle_session_binding::LifecycleBindingHost for SessionLifecycleHost {
     fn event(&self, _: &str, _: Value) {
         let _trace = TraceGuard::enter("lifecycle_host_event");
+        {
+            let probe = 0u8;
+            eprintln!("TRACE lifecycle_host_event sp={:p}", &probe);
+        }
         if let Some(inner) = self.0.upgrade() {
             AgentSession { inner }.refresh_lifecycle();
         }
