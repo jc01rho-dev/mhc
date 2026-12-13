@@ -1133,8 +1133,10 @@ mod tests {
             );
         }
     }
-    /// Whether the pid the command recorded is gone: `kill(pid, 0)` failing with `ESRCH` means the whole tree
-    /// the stop signalled took it (senpi#7863). A pid that is still alive is reported so a leak never hides.
+    /// Whether the pid the command recorded is gone: the whole tree the stop signalled took it (senpi#7863). A pid
+    /// that is still alive is reported so a leak never hides. A killed orphan can linger as a zombie under a
+    /// container init until that init reaps it, so a `/proc/<pid>/stat` state of `Z` counts as gone; without a
+    /// readable stat the `kill(pid, 0)` answer is used.
     #[cfg(target_os = "linux")]
     fn escaped_is_gone(pid_file: &std::path::Path) -> bool {
         let Some(pid) = std::fs::read_to_string(pid_file)
@@ -1143,10 +1145,24 @@ mod tests {
         else {
             return true;
         };
+        if escaped_is_zombie(pid) {
+            return true;
+        }
         matches!(
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
             Err(nix::errno::Errno::ESRCH)
         )
+    }
+    /// `/proc/<pid>/stat` reports `Z` (or `X`, a dying process) once the process has no code left to run.
+    #[cfg(target_os = "linux")]
+    fn escaped_is_zombie(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, after_comm)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        matches!(after_comm.split_whitespace().next(), Some("Z" | "X" | "x"))
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]
