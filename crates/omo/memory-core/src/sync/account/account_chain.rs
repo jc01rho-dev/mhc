@@ -6,6 +6,7 @@ use crate::sync::{
     crypto::{
         anchor::ChainAnchor,
         chain::{AcceptedBatch, AppendOutcome, ChainState, ChainStep, append_entries, empty_chain},
+        entry::{BatchEntry, SyncEntry},
         rejection::RejectionCounter,
     },
     engine::error::{EngineError, EngineResult},
@@ -112,6 +113,45 @@ impl AccountChain {
     }
     pub fn link_at(&self, seq: u64) -> Option<&str> {
         self.links.get(&seq).map(String::as_str)
+    }
+
+    /// Walks this device's own batch, which the service just appended at `entry.seq`, onto the
+    /// verified chain without reading it back: the next seal on that base needs its link (#14476).
+    /// It goes through the same checks as a served row and is taken only when it extends the
+    /// verified head and verifies; otherwise the next reach reads as before.
+    pub async fn accept_own(&mut self, entry: BatchEntry) {
+        let head = self.state.head().map_or(0, |h| h.seq);
+        if self.refused_at.is_some()
+            || self.held.is_some()
+            || head.checked_add(1) != Some(entry.seq)
+        {
+            return;
+        }
+        // A trial walk with its own counter: an own entry that does not verify is left to the
+        // served read.
+        let mut trial = RejectionCounter::default();
+        let wire = SyncEntry::Batch(entry.clone());
+        let AppendOutcome::Accepted { state, steps } =
+            append_entries(&self.state, &[wire.wire()], &mut trial)
+        else {
+            return;
+        };
+        self.state = state;
+        for step in steps {
+            match step {
+                ChainStep::Batch(batch) => {
+                    self.positions
+                        .insert(batch.seq, ChainPosition::Batch(batch));
+                }
+                ChainStep::Keyring { seq, .. } => {
+                    self.positions.insert(seq, ChainPosition::Keyring);
+                }
+                ChainStep::Vetoed { seq } => {
+                    self.positions.insert(seq, ChainPosition::Vetoed);
+                }
+            }
+        }
+        self.links.insert(entry.seq, entry.fields.link.clone());
     }
     async fn read_page(&mut self) -> EngineResult<usize> {
         let after = self.state.head().map_or(0, |h| h.seq);

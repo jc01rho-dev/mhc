@@ -188,7 +188,10 @@ pub async fn receive(deps: &EngineDeps, journal: &SyncJournal) -> EngineResult<R
     let mut after = state.applied;
     let mut snapshot: Option<u64> = None;
     loop {
-        let page = deps.transport.pull(after, PAGE).await?;
+        let page = deps
+            .transport
+            .pull(after, PAGE, Some(state.event_head))
+            .await?;
         if let Some(s) = page.snapshot.as_ref().filter(|s| s.covers_seq >= expected) {
             let entry = PulledEntry {
                 seq: s.covers_seq,
