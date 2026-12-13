@@ -293,6 +293,7 @@ fn kind_name(kind: SdkErrorKind) -> &'static str {
         SdkErrorKind::Billing => "billing",
         SdkErrorKind::OrgNotAllowed => "org_not_allowed",
         SdkErrorKind::Entitlement => "entitlement",
+        SdkErrorKind::ContextOverflow => "context_overflow",
         SdkErrorKind::LongContextUnavailable => "long_context_unavailable",
         SdkErrorKind::Other => "other",
     }
