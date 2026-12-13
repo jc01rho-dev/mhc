@@ -23,7 +23,7 @@ use maho_ext_api::{
 };
 use maho_rpc::custom_capability::{
     ENTRIES_TAIL_CAPABILITY, OBSERVE_READS_CAPABILITY, SESSION_STATUS_CAPABILITY,
-    TUI_OBSERVER_CAPABILITY,
+    STREAM_START_TIMEOUT_STATE_CAPABILITY, TUI_OBSERVER_CAPABILITY,
 };
 use maho_rpc::extension_ui_response::{
     answered_ui_request_id, settled_question_status, unanswered_question_ids,
@@ -174,6 +174,7 @@ pub async fn run_control_command(
                         TUI_OBSERVER_CAPABILITY,
                         OBSERVE_READS_CAPABILITY,
                         ENTRIES_TAIL_CAPABILITY,
+                        STREAM_START_TIMEOUT_STATE_CAPABILITY,
                         "snapshot_cursor",
                         "ui_answer_ledger",
                     ],
