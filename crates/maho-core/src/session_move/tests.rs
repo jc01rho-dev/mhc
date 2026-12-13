@@ -819,7 +819,7 @@ async fn prepare_and_import_refuse_an_occupied_landing_file_before_anything_is_r
             assert_eq!(session_text(&landing), before, "{case}");
         }
         // The import answers it the same way: a predecessor is replaced, anything else keeps its place.
-        let mut ledger = MoveLedger::new(f._root.path().join("import-ledger"));
+        let ledger = MoveLedger::new(f._root.path().join("import-ledger"));
         ledger.prepare("m1").await.expect("ready import");
         let imported = import::import_moved_session(import::ImportMovedSessionOptions {
             bundle_dir: &f.bundle,
@@ -952,7 +952,7 @@ async fn a_link_at_the_landing_place_keeps_it_whatever_it_leads_to() {
         LandingFile::Occupied
     );
     // The import refuses a link too and leaves it standing.
-    let mut ledger = MoveLedger::new(f._root.path().join("import-ledger"));
+    let ledger = MoveLedger::new(f._root.path().join("import-ledger"));
     ledger.prepare("m1").await.expect("ready import");
     let imported = import::import_moved_session(import::ImportMovedSessionOptions {
         bundle_dir: &f.bundle,
@@ -1008,8 +1008,8 @@ async fn finish_refuses_a_sealed_file_whose_header_id_is_blank_before_it_writes_
             "{answer:?}"
         );
         assert_eq!(session_text(&f.sender), before);
-        let types: Vec<&str> = entries(&f.sender)
-            .await
+        let owned = entries(&f.sender).await;
+        let types: Vec<&str> = owned
             .iter()
             .filter_map(|entry| entry["customType"].as_str())
             .collect();
