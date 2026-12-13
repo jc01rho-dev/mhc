@@ -169,7 +169,13 @@ fn a_stored_record_keeps_its_stamp_and_a_malformed_stamp_loses_only_the_evidence
         },
     );
     record.host_claim = None;
-    temp.store.save(&record).expect("save");
+    // `save` creates the file (seed_record already wrote it); a rewrite goes through `mutate`, the
+    // same path every record write takes.
+    temp.store
+        .mutate(&record.task_id, |fresh: &TaskRecord| TaskRecord {
+            host_claim: None,
+            ..fresh.clone()
+        });
 
     let loaded = temp
         .store

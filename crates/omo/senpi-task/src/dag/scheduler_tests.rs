@@ -2172,16 +2172,56 @@ fn resumed_takeover(
     store
         .write_checkpoint(&run_id(), &record)
         .expect("write checkpoint");
+    // The child runs to the shape `ended` names: settle its handle so the manager's own outcome
+    // thread writes the terminal record (a record mutated behind the manager's back is superseded
+    // by that thread), then mark the run self-resumed. The shape decides the outcome; for a
+    // completed run it only fixes the answer, which the handle carries.
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    let processed = manager.processed_outcomes();
+    let probe = manager.get(&task.task_id).expect("the started task");
+    let epoch = probe.notification.run_epoch;
+    let shaped = ended(&crate::state::TaskRecord {
+        resumed_run_epoch: Some(epoch as f64),
+        ..probe.clone()
+    });
+    match shaped.status {
+        TaskStatus::Completed => {
+            handle.complete(shaped.final_response.as_deref().unwrap_or_default());
+        }
+        TaskStatus::Error => {
+            // The kind outweighs the default: a shape may name the typed infrastructure failure a
+            // retry would normally take, and a resumed run's failure must still carry it (so the
+            // not-retried assertion really exercises the retry path and not an untyped failure).
+            let kind = match shaped.failure_kind.as_deref() {
+                Some("host_unavailable" | "child-unresponsive") => {
+                    crate::runners::in_process::child_handle::RunnerFailureKind::ChildUnresponsive
+                }
+                _ => crate::runners::in_process::child_handle::RunnerFailureKind::ChildTurnFailed,
+            };
+            handle.fail(kind, shaped.error_message.as_deref().unwrap_or_default());
+        }
+        other => panic!("the resumed shape must end completed or error, got {other:?}"),
+    }
+    crate::manager::manager_tests::fakes::wait_until(
+        "the manager to settle the resumed run",
+        || {
+            manager.processed_outcomes() > processed
+                && manager
+                    .get(&task.task_id)
+                    .is_some_and(|record| record.status == shaped.status)
+        },
+    );
+    // The child resumed on its own: its record marks the run it is on as self-resumed. A shape may
+    // judge the run not self-resumed at all (its record's marker is `None`); that word stands.
     manager
         .store()
         .mutate(&task.task_id, |fresh: &crate::state::TaskRecord| {
-            let resumed = crate::state::TaskRecord {
-                resumed_run_epoch: Some(fresh.notification.run_epoch as f64),
+            crate::state::TaskRecord {
+                resumed_run_epoch: shaped.resumed_run_epoch,
                 ..fresh.clone()
-            };
-            ended(&resumed)
+            }
         })
-        .expect("the resumed run ends");
+        .expect("mark the resumed run");
     let scheduler = create_dag_scheduler(DagSchedulerOptions {
         store: Arc::clone(&store),
         task_manager: Arc::clone(&manager),
