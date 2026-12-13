@@ -6794,4 +6794,27 @@ mod policy_refusal_exchange_tests {
         ];
         assert!(refused_turn_indexes(&messages).is_empty());
     }
+
+    /// senpi#7989: a policy block delivered as error text, with no typed stop details, still marks
+    /// its turn - the recorded message alone is enough to recognize it on load.
+    #[test]
+    fn a_wording_only_refusal_without_typed_details_marks_its_turn() {
+        let messages = [
+            user("flagged task"),
+            json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Cyber safeguards flagged this message. (invalid_request)", "timestamp": 1}),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        assert_eq!(refused, [0, 1].into_iter().collect());
+    }
+
+    /// The same wording on a locally-marked failure is local code reporting, not a classifier's
+    /// verdict, so its turn stays.
+    #[test]
+    fn a_locally_marked_failure_with_the_wording_marks_nothing() {
+        let messages = [
+            user("task"),
+            json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Cyber safeguards flagged this message.", "failureSource": "local", "timestamp": 1}),
+        ];
+        assert!(refused_turn_indexes(&messages).is_empty());
+    }
 }

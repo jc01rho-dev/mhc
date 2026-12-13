@@ -299,6 +299,50 @@ mod tests {
         }
     }
 
+    /// senpi `refusesProvider` (senpi#7832): any `auth` diagnostic rules out its provider for the rest
+    /// of the fallback walk, whether the key served moments ago or not; a rate limit or no diagnostic
+    /// leaves the provider usable.
+    #[test]
+    fn an_auth_diagnostic_refuses_the_provider_rate_limit_and_absence_do_not() {
+        fn message(
+            diagnostic: Option<ProviderDiagnostic>,
+            served_recently: Option<bool>,
+        ) -> maho_ai::types::AssistantMessage {
+            let mut message = maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(maho_ai::types::StopReason::Error),
+                    ..Default::default()
+                },
+            );
+            message.provider_diagnostic = diagnostic;
+            message.credential_served_recently = served_recently;
+            message
+        }
+        assert!(refuses_provider(&message(
+            Some(diagnostic(Category::Auth, None)),
+            None
+        )));
+        assert!(refuses_provider(&message(
+            Some(diagnostic(Category::Auth, None)),
+            Some(true)
+        )));
+        assert!(!refuses_provider(&message(
+            Some(diagnostic(Category::RateLimit, None)),
+            None
+        )));
+        assert!(!refuses_provider(&message(None, None)));
+        // The request-level refinement still needs the served-recently mark.
+        assert!(is_request_level_refusal(&message(
+            Some(diagnostic(Category::Auth, None)),
+            Some(true)
+        )));
+        assert!(!is_request_level_refusal(&message(
+            Some(diagnostic(Category::Auth, None)),
+            None
+        )));
+    }
+
     #[test]
     fn a_named_reset_extends_the_reason_with_an_iso_instant() {
         let failure = describe_provider_failure(

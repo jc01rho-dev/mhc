@@ -152,5 +152,17 @@ mod tests {
             );
             assert!(!transient.pinned, "{policy:?}");
         }
+        // And the one reason that does pin under a staying policy: billing on the original itself.
+        for policy in [
+            FallbackRevertPolicy::CooldownExpiry,
+            FallbackRevertPolicy::Never,
+        ] {
+            let billing = pin_after_switch(
+                None,
+                &staying("a/m1", FallbackReason::Billing, None, policy),
+            );
+            assert!(billing.pinned_by_billing && billing.pinned, "{policy:?}");
+            assert_eq!(billing.original_selector, "a/m1", "{policy:?}");
+        }
     }
 }
