@@ -172,6 +172,10 @@ mod tests {
                 &other_case.to_string_lossy(),
                 &strict
             ));
+        } else {
+            eprintln!(
+                "landing_target: strict case refusal not exercised (case-folding file system)"
+            );
         }
     }
 }

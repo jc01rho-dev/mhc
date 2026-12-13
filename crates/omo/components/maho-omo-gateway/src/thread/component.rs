@@ -594,14 +594,12 @@ mod tests {
     /// A component over a throwaway store: its `tools` is the list both registration paths
     /// (`register_session_tools` here and `native.rs`) draw from.
     fn component() -> GatewayThreadComponent {
-        // A per-process store dir: the tests run in parallel against the same temp dir name, and on
-        // macOS their SQLite files collide into DatabaseBusy errors the busy timeout cannot absorb.
-        let store = super::super::store::create_gateway_store(
+        // A store directory unique to this call: parallel tests share one process, so a pid-only
+        // name would still collide their SQLite files into DatabaseBusy errors on macOS.
+        let store_dir = tempfile::tempdir().expect("store dir");
+        let store: Arc<dyn GatewayStoreApi> = super::super::store::create_gateway_store(
             super::super::store::GatewayStoreOptions::new(
-                std::env::temp_dir()
-                    .join(format!("maho-component-test-{}", std::process::id()))
-                    .to_string_lossy()
-                    .into_owned(),
+                store_dir.path().to_string_lossy().into_owned(),
             ),
         )
         .expect("store");

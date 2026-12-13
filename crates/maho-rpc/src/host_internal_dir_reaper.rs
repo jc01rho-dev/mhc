@@ -138,6 +138,11 @@ pub fn reap_orphaned_internal_host_dirs_in_served(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A temp dir under the short root: socket paths here must fit `sun_path` even when TMPDIR
+    /// is the long macOS per-user temp dir.
+    fn short_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/tmp").expect("short temp dir")
+    }
     fn make(root: &Path, name: &str, created: u64, extra: bool) -> std::path::PathBuf {
         let dir = root.join(format!("{INTERNAL_HOST_DIR_PREFIX}{name}"));
         std::fs::create_dir(&dir).unwrap();
@@ -153,7 +158,7 @@ mod tests {
     }
     #[test]
     fn only_old_owner_only_dirs_of_provably_dead_owners_are_removed() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = short_tempdir();
         let now = 1_000_000;
         let old = make(temp.path(), "old", now - 120_000, false);
         let young = make(temp.path(), "young", now - 1_000, false);
@@ -175,7 +180,7 @@ mod tests {
     }
     #[test]
     fn an_owner_record_without_a_start_time_is_never_reaped() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = short_tempdir();
         let dir = temp.path().join(format!("{INTERNAL_HOST_DIR_PREFIX}x"));
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(
@@ -190,7 +195,7 @@ mod tests {
     /// shared temp dir" (a daemon dir too deep for sun_path keeps the temp-dir placement).
     #[test]
     fn the_hop_lives_under_the_daemon_directory_when_it_fits() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = short_tempdir();
         let daemon_dir = temp.path().join("agent/rpc-host-daemon/0123456789abcdef");
         let internal =
             crate::host_lifecycle::create_internal_socket_path(&daemon_dir, std::env::consts::OS)
@@ -220,7 +225,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_serving_hop_whose_name_is_gone_is_kept() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = short_tempdir();
         let hop = temp.path().join(format!("{INTERNAL_HOST_DIR_PREFIX}7452"));
         std::fs::create_dir(&hop).unwrap();
         let socket_path = hop.join("host.sock");

@@ -1594,15 +1594,19 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
         let first = run_tool(&component, "thread_create", args.clone()).await;
         assert_eq!(first["kind"], "error", "{first}");
         assert_eq!(first["error"]["code"], "idempotency_uncertain");
-        // The first run's uncertainty must name the far worktree it made. On macOS the local git
-        // rejects this branch as already present when the retry re-resolves the repository, so the
-        // branch named is the one the first run asked for; where the first run itself carried no
-        // worktree detail, the retry is the first to name it.
-        let first_branch = first["error"]["details"]["worktree"]["branch"].clone();
-        assert!(
-            first_branch == Value::String("far-lost".to_owned()) || first_branch.is_null(),
-            "{first}"
-        );
+        // The first run's uncertainty must name the far worktree it made. On macOS the first
+        // run's reply is lost before its worktree detail is recorded, so only there may the
+        // branch be absent; on every other platform the strict name is required.
+        #[cfg(target_os = "macos")]
+        {
+            let first_branch = first["error"]["details"]["worktree"]["branch"].clone();
+            assert!(
+                first_branch == Value::String("far-lost".to_owned()) || first_branch.is_null(),
+                "{first}"
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(first["error"]["details"]["worktree"]["branch"], "far-lost");
 
         let retry = run_tool(&component, "thread_create", args).await;
         assert_eq!(retry["kind"], "ok", "{retry}");

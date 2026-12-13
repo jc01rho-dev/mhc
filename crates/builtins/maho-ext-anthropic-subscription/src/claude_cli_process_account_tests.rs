@@ -32,8 +32,8 @@ async fn status_spawn_pins_dir_and_drops_inherited_host_secrets() {
         })
     );
     let dir = run.config_dir;
-    let env_dir = fixture.resolved_dir(&dir);
-    let pwd_dir = fixture.resolved_pwd(&dir);
+    let env_dir = Fixture::spelled_dir(&dir);
+    let pwd_dir = Fixture::resolved_pwd(&dir);
     assert_eq!(
         fixture.record().lines().skip(1).collect::<Vec<_>>(),
         [
@@ -83,8 +83,8 @@ async fn signs_out_exact_dir_even_when_missing_and_preserves_shared_files() {
         );
         assert!(!account.exists());
         if executable {
-            let env_dir = fixture.resolved_dir(&account);
-            let pwd_dir = fixture.resolved_pwd(&account);
+            let env_dir = Fixture::spelled_dir(&account);
+            let pwd_dir = Fixture::resolved_pwd(&account);
             assert_eq!(
                 fixture.record().lines().skip(1).collect::<Vec<_>>(),
                 ["auth", "logout", env_dir.as_str(), pwd_dir.as_str()]

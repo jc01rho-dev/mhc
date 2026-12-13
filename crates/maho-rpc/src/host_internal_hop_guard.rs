@@ -213,6 +213,12 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
+    /// A temp dir under the short root: the served hop binds a Unix socket whose path must fit
+    /// `sun_path` even when TMPDIR is the long macOS per-user temp dir.
+    fn short_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/tmp").expect("short temp dir")
+    }
+
     /// senpi rpc-internal-hop-guard.test.ts `servedHop`: a hop directory with one listener on `host.sock`.
     async fn served_hop(root: &Path) -> (String, Vec<tokio::net::UnixListener>) {
         let dir = root.join("senpi-rpc-host-internal-7452g");
@@ -242,7 +248,7 @@ mod tests {
     /// is removed".
     #[tokio::test]
     async fn a_vanished_hop_is_rebound_in_a_fresh_private_directory_named_by_the_supervisor() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = short_tempdir();
         let (socket, listeners) = served_hop(temp.path()).await;
         let dir = Path::new(&socket).parent().unwrap().to_path_buf();
         let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket)).unwrap();
@@ -290,7 +296,7 @@ mod tests {
     /// goes too, so the private directory cannot be recreated in place.
     #[tokio::test]
     async fn a_hop_whose_parent_is_gone_is_reported_lost() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = short_tempdir();
         let root = temp.path().join("hop-parent");
         std::fs::create_dir_all(&root).unwrap();
         let (socket, listeners) = served_hop(&root).await;
@@ -320,7 +326,7 @@ mod tests {
     /// senpi#7452 "leaves a healthy hop alone".
     #[tokio::test]
     async fn a_healthy_hop_is_left_alone() {
-        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let temp = short_tempdir();
         let (socket, listeners) = served_hop(temp.path()).await;
         let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket)).unwrap();
         let mut guard = InternalHopGuard::new(socket, identity, None);

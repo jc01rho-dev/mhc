@@ -127,6 +127,9 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
         .and_then(|text| text.trim().parse::<i32>().ok())
         .unwrap_or_else(|| panic!("descendant pid was not recorded"));
     assert!(result.killed);
+    // The kill reaches the descendant itself only when the FIFO the descendant holds open reaches
+    // EOF — the last writer is gone. That EOF, not a probe of the pid (a zombie still answers
+    // signal 0 on macOS), is the evidence the group kill took the descendant down.
     let released = tokio::time::timeout(Duration::from_secs(10), async {
         let mut byte = [0; 1];
         loop {

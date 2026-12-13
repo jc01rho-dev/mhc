@@ -101,9 +101,6 @@ fn record_dir(daemon_dir: &Path) -> PathBuf {
     daemon_dir.join("handover-parked")
 }
 
-/// The name under which a session's park is filed. The file is named for the session path's digest, so a
-/// clear that names the same file under another spelling (a symlinked temp root, macOS `/var` versus
-/// `/private/var`) hashed a different name and left the park behind for the next host to reopen.
 fn entry_file(daemon_dir: &Path, session_path: &str) -> PathBuf {
     let digest = Sha256::digest(session_path.as_bytes());
     let name: String = digest
@@ -112,22 +109,6 @@ fn entry_file(daemon_dir: &Path, session_path: &str) -> PathBuf {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     record_dir(daemon_dir).join(format!("{name}.json"))
-}
-
-/// The park files a clear for `session_path` must remove: the one filed under that spelling, and the one
-/// filed under its resolved spelling when it differs (a symlinked temp root spells `/var` unresolved and
-/// `/private/var` resolved). Both spellings are candidates because a park may have been written under
-/// either, and removing a file that is not there is a no-op. Matching is by the filed entry's own recorded
-/// path, never by guessing a digest from a respelled input.
-fn park_files_for_clear(daemon_dir: &Path, session_path: &str) -> Vec<PathBuf> {
-    let mut files = vec![entry_file(daemon_dir, session_path)];
-    let resolved = crate::session_registry::canonical_path(Path::new(session_path))
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| session_path.to_owned());
-    if resolved != session_path {
-        files.push(entry_file(daemon_dir, &resolved));
-    }
-    files
 }
 
 /// The name a park is set aside under while its reopen runs.
@@ -307,10 +288,9 @@ pub async fn read_handover_parked_sessions(daemon_dir: &Path) -> Vec<HandoverPar
 /// flight) goes with the plain one, so an explicit close that lands during the reopen is never undone by a restore.
 pub async fn clear_handover_parked_session(daemon_dir: &Path, session_path: &str) {
     let _guard = MUTATIONS.lock().await;
-    for file in park_files_for_clear(daemon_dir, session_path) {
-        let _ = std::fs::remove_file(&file);
-        let _ = std::fs::remove_file(claimed_file(&file));
-    }
+    let file = entry_file(daemon_dir, session_path);
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_file(claimed_file(&file));
 }
 
 /// Sets one park aside for its reopen only while it is still the park read: the stored record, read back through

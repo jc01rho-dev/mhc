@@ -24,17 +24,36 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// The config dir as passed: the product pins it verbatim in the spawn environment, and the
-    /// child shell resolves its own working directory, so on macOS (temp under the /var symlink)
-    /// the recorded environment and the recorded $PWD spell the same dir differently.
-    fn resolved_dir(&self, path: &Path) -> String {
+    /// The config dir exactly as configured: the product pins it verbatim in the spawn
+    /// environment (`CLAUDE_CONFIG_DIR`), so the recorded environment carries this spelling,
+    /// while the child shell resolves its own working directory — on macOS (temp under the
+    /// /var symlink) the recorded $PWD is the resolved spelling of the same dir.
+    fn spelled_dir(path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
 
-    /// The working directory as the child shell reports it: resolved from the spawn cwd.
-    fn resolved_pwd(&self, path: &Path) -> String {
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        resolved.to_string_lossy().into_owned()
+    /// The working directory as the child shell reports it: the spawn cwd resolved through
+    /// its nearest existing ancestor, so a dir already removed (sign-out) still resolves.
+    fn resolved_pwd(path: &Path) -> String {
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut base = path;
+        loop {
+            if let Ok(real) = std::fs::canonicalize(base) {
+                return tail
+                    .iter()
+                    .rev()
+                    .fold(real, |acc, part| acc.join(part))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            match (base.parent(), base.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_owned());
+                    base = parent;
+                }
+                _ => return path.to_string_lossy().into_owned(),
+            }
+        }
     }
 
     fn new(mode: &str) -> Self {
@@ -155,8 +174,8 @@ async fn copy_code_discards_automatic_url_and_pastes_only_to_stdin() {
         assert!(!login.codes.submit_code("too-late"), "{mode}");
         let record = fixture.record();
         let dir = fixture.run().config_dir;
-        let env_dir = fixture.resolved_dir(&dir);
-        let pwd_dir = fixture.resolved_pwd(&dir);
+        let env_dir = Fixture::spelled_dir(&dir);
+        let pwd_dir = Fixture::resolved_pwd(&dir);
         assert_eq!(
             record.lines().skip(1).collect::<Vec<_>>(),
             [
