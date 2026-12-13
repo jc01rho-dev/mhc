@@ -1591,9 +1591,9 @@ impl RpcClient {
         )
         .await
     }
-    /// Removes one account; an engine refusal (`account_not_found`, ...) is a typed [`RpcCommandError`] (senpi#7900).
     /// Removes one account slot and answers the account that takes over (`data.next`, senpi#7912): `{name}`,
-    /// `null` when none remains, or `None` when the engine named none.
+    /// `null` when none remains, or `None` when the engine named none. An engine refusal (`account_not_found`, ...)
+    /// is a typed [`RpcCommandError`] (senpi#7900).
     pub async fn remove_provider_account(
         &self,
         provider: &str,

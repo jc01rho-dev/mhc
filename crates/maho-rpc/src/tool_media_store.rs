@@ -181,7 +181,6 @@ fn write_image(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(call_directory)?;
-    // A link introduced after the directory step is caught here, before any byte is written.
     assert_real_directory_chain(root, call_directory)?;
     let mut suffix = [0u8; 6];
     getrandom::fill(&mut suffix).map_err(|error| std::io::Error::other(error.to_string()))?;
