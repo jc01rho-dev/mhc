@@ -20,6 +20,8 @@ struct FakeClient {
     listeners: Mutex<Vec<RpcEventListener>>,
     exit_listeners: Mutex<Vec<RpcExitListener>>,
     commands: Mutex<Vec<Value>>,
+    /// What a `get_state` command answers as `data`.
+    state: Mutex<Value>,
 }
 
 impl FakeClient {
@@ -45,7 +47,12 @@ impl RpcClientPort for FakeClient {
     }
 
     fn send(&self, command: Value) -> Result<Value, RpcClientError> {
+        let is_state = command["type"] == "get_state";
         self.commands.lock().expect("commands").push(command);
+        if is_state {
+            let data = self.state.lock().expect("state").clone();
+            return Ok(json!({ "success": true, "command": "get_state", "data": data }));
+        }
         Ok(json!({ "success": true }))
     }
 
@@ -393,4 +400,165 @@ fn stdio_inputs_carry_the_durable_identity_sequence() {
     let record = store.load(task_id).expect("load").expect("record");
     assert_eq!(record.effect_seq, Some(3));
     assert_eq!(record.last_effect_id.as_deref(), Some("ps-1-entry"));
+}
+
+fn lifecycle_record(background: Value) -> Value {
+    json!({
+        "type": "session_lifecycle",
+        "lifecycle": { "state": "idle", "waitingOn": { "background": background, "children": 0 } }
+    })
+}
+
+fn building_monitor() -> Value {
+    json!([{ "source": "monitor", "activeCount": 1, "items": [{ "id": "m1", "description": "build" }] }])
+}
+
+fn answer(text: &str) -> Value {
+    json!({
+        "type": "message_end",
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": text }], "stopReason": "stop" }
+    })
+}
+
+/// A harness whose heartbeat (and so the hold's confirmations) runs every few milliseconds.
+fn quick_harness(task_id: &str) -> (Arc<RpcChildHandle>, Arc<FakeClient>) {
+    let client = Arc::new(FakeClient::default());
+    let handle = RpcChildHandle::new(RpcChildHandleOptions {
+        client: Arc::clone(&client) as Arc<dyn RpcClientPort>,
+        task_id: task_id.to_string(),
+        heartbeat_interval_ms: 5,
+        now: Arc::new(|| 1),
+        input_store: None,
+    });
+    handle.set_async_work_timing(crate::runners::async_work_hold::HoldTiming {
+        interval_ms: 5,
+        stale_limit_ms: 60_000,
+        wake_grace_ms: 15,
+        max_unreadable: 3,
+    });
+    (handle, client)
+}
+
+/// #10487: a turn that ends while the child's own work runs is held; the turn the work wakes answers.
+#[test]
+fn given_a_turn_ending_while_the_childs_work_runs_when_its_wake_turn_answers_then_that_answer_is_the_result()
+ {
+    let (handle, client) = quick_harness("st_00000001");
+    *client.state.lock().expect("state") = json!({ "isStreaming": true, "lifecycle": { "state": "busy", "waitingOn": { "background": building_monitor(), "children": 0 } } });
+    client.emit(lifecycle_record(building_monitor()));
+    client.emit(answer("still watching the build"));
+    client.emit(agent_end());
+
+    client.emit(json!({ "type": "agent_start" }));
+    client.emit(lifecycle_record(json!([])));
+    client.emit(answer("the build is green"));
+    client.emit(agent_end());
+
+    assert_eq!(
+        handle.wait_for_outcome(),
+        RunnerOutcome::completed("the build is green")
+    );
+    handle.dispose().expect("dispose");
+}
+
+/// #10487 (review): a wake turn that adds no assistant text must not answer with the progress note:
+/// its observation starts clean with the note as its baseline.
+#[test]
+fn given_a_held_turn_when_its_wake_turn_ends_without_new_text_then_the_progress_note_is_not_the_result()
+ {
+    let (handle, client) = quick_harness("st_00000001");
+    *client.state.lock().expect("state") = json!({ "isStreaming": true, "lifecycle": { "state": "busy", "waitingOn": { "background": building_monitor(), "children": 0 } } });
+    client.emit(lifecycle_record(building_monitor()));
+    client.emit(answer("still watching the build"));
+    client.emit(agent_end());
+
+    client.emit(json!({ "type": "agent_start" }));
+    client.emit(lifecycle_record(json!([])));
+    client.emit(agent_end());
+
+    let outcome = handle.wait_for_outcome();
+    let RunnerOutcome::Error { failure, .. } = outcome else {
+        panic!("expected the wake turn's own failure, got {outcome:?}");
+    };
+    assert_eq!(failure.kind, RunnerFailureKind::ChildTurnFailed);
+    handle.dispose().expect("dispose");
+}
+
+/// #10487: work that ends without waking the child ends the task as `async_work_pending`, never with
+/// the progress note.
+#[test]
+fn given_a_held_turn_when_the_work_drains_without_waking_the_child_then_the_task_ends_as_async_work_pending()
+ {
+    let (handle, client) = quick_harness("st_00000001");
+    client.emit(lifecycle_record(building_monitor()));
+    client.emit(answer("still watching the build"));
+    client.emit(agent_end());
+    *client.state.lock().expect("state") = json!({
+        "isStreaming": false,
+        "lifecycle": { "state": "idle", "waitingOn": { "background": [], "children": 0 } }
+    });
+
+    let outcome = handle.wait_for_outcome();
+
+    let RunnerOutcome::Error { failure, .. } = outcome else {
+        panic!("expected async_work_pending, got {outcome:?}");
+    };
+    assert_eq!(failure.kind, RunnerFailureKind::AsyncWorkPending);
+    assert!(
+        failure.message.contains("monitor: 1 [build]"),
+        "{}",
+        failure.message
+    );
+    handle.dispose().expect("dispose");
+}
+
+/// #10487: a turn that ends with no work pending is not held.
+#[test]
+fn given_a_turn_ending_with_no_work_pending_then_it_completes_at_once() {
+    let (handle, client) = quick_harness("st_00000001");
+    client.emit(lifecycle_record(json!([])));
+    client.emit(answer("done"));
+    client.emit(agent_end());
+
+    assert_eq!(handle.wait_for_outcome(), RunnerOutcome::completed("done"));
+    handle.dispose().expect("dispose");
+}
+
+/// #10487: a cancel ends a held turn at once; no later turn runs.
+#[test]
+fn given_a_held_turn_when_the_task_is_cancelled_then_it_ends_cancelled_at_once() {
+    let (handle, client) = quick_harness("st_00000001");
+    *client.state.lock().expect("state") = json!({ "isStreaming": true, "lifecycle": { "state": "busy", "waitingOn": { "background": building_monitor(), "children": 0 } } });
+    client.emit(lifecycle_record(building_monitor()));
+    client.emit(answer("still watching the build"));
+    client.emit(agent_end());
+
+    handle.abort().expect("abort");
+
+    assert_eq!(handle.wait_for_outcome(), RunnerOutcome::Cancelled);
+    handle.dispose().expect("dispose");
+}
+
+/// #10487: the child exiting while its answer waited on work: the work died with it.
+#[test]
+fn given_a_held_turn_when_the_child_exits_then_its_answer_is_the_abandoned_work() {
+    let (handle, client) = harness("st_00000001");
+    client.emit(lifecycle_record(building_monitor()));
+    client.emit(answer("still watching the build"));
+    client.emit(agent_end());
+
+    client.exit(&ChildExitInput {
+        code: Some(0),
+        signal: None,
+        error: None,
+        pid: Some(4242),
+        stderr: String::new(),
+    });
+
+    let outcome = handle.wait_for_outcome();
+    let RunnerOutcome::Error { failure, .. } = outcome else {
+        panic!("expected async_work_pending, got {outcome:?}");
+    };
+    assert_eq!(failure.kind, RunnerFailureKind::AsyncWorkPending);
+    handle.dispose().expect("dispose");
 }

@@ -62,7 +62,12 @@ fn queued_snapshot_has_zero_duration_and_detached_projection() {
     let value = snapshot_detached_cell(&cell(), 5000.0);
     assert_eq!(value.state, EvalDetachedCellState::Detached);
     assert_eq!(value.result.details["durationMs"], 0.0);
-    assert_eq!(value.result.details["cells"][0]["status"], "queued");
+    assert_eq!(value.result.details["cells"][0]["status"], "detached");
+    assert!(
+        value.result.details["cells"][0]
+            .get("queuedBehind")
+            .is_none()
+    );
     assert_eq!(value.output_tail, "");
     assert!(value.hard_limit_seconds.is_none());
 }
