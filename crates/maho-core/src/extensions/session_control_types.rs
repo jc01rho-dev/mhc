@@ -50,6 +50,16 @@ pub trait SessionControlActions: Send + Sync {
     fn admission_gate(&self) -> Value;
     fn admit_external_message(&self, input: Value) -> Result<Value, String>;
     fn list_admitted_deliveries(&self) -> Value;
+    /// senpi `pi.session.reserveTurnsThrough` (omo#15871): numbers up to `epoch` are promised to queued
+    /// follow-ups, so no other run takes them. A value that is not a positive turn number is refused.
+    fn reserve_turns_through(&self, _epoch: Value) -> Result<(), String> {
+        Err("this session does not issue turn numbers".to_owned())
+    }
+    /// senpi `pi.session.restoreTurnEpoch`: the session issued numbers up to `epoch` before this engine
+    /// started, so none of them is issued again.
+    fn restore_turn_epoch(&self, _epoch: Value) -> Result<(), String> {
+        Err("this session does not issue turn numbers".to_owned())
+    }
     fn persist_header_now(&self) -> BoxFuture<'_, Result<(), String>>;
     fn relocation_offered(&self) -> bool {
         false

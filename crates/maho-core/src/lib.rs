@@ -231,6 +231,7 @@ pub mod terminal_settings;
 pub mod thinking_levels;
 pub mod timings;
 pub mod tool_call_display_name;
+pub mod turn_epochs;
 pub mod usage_totals;
 pub mod user_text_blocks;
 

@@ -51,7 +51,7 @@ pub enum ReserveOutcome {
 
 #[derive(Default)]
 struct AdmissionLedger {
-    epoch: u64,
+    epochs: crate::turn_epochs::TurnEpochs,
     pending: IndexMap<String, String>,
     /// Restored queued deliveries custody will replay, reserved before recovery or gateway admission (senpi#11209).
     restored: IndexMap<String, RestoredOwnership>,
@@ -189,13 +189,33 @@ impl ExternalAdmission {
         self.ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .epoch += 1;
+            .epochs
+            .begin();
     }
     pub fn turn_epoch(&self) -> u64 {
         self.ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .epoch
+            .epochs
+            .current()
+    }
+    /// senpi `reserveTurnsThrough`: a gateway promised turn numbers up to `epoch` to queued
+    /// follow-ups, so every other run skips them (omo#15871).
+    pub fn reserve_turns_through(&self, epoch: u64) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .epochs
+            .reserve_through(epoch);
+    }
+    /// senpi `restoreTurnEpoch`: the session issued turn numbers up to `epoch` before this engine
+    /// started, so none of them is issued again.
+    pub fn restore_turn_epoch(&self, epoch: u64) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .epochs
+            .restore(epoch);
     }
     pub fn close(&self, reason: String) {
         self.ledger
@@ -249,6 +269,7 @@ impl ExternalAdmission {
             return Err(reason.clone());
         }
         let id = input["delivery_id"].as_str().ok_or("missing delivery id")?;
+        let current = l.epochs.current();
         let result = |kind: &str, epoch: u64| json!({"kind":kind,"turn_epoch":epoch});
         // A placeholder lane is this caller's own atomic reservation (see
         // `reserve_admission`). Re-evaluate the ownership predicate NOW, under this same
@@ -261,26 +282,51 @@ impl ExternalAdmission {
             // first caller's payload unchecked (senpi#6074 hijack window): it is an
             // in-progress duplicate.
             let Some(accept) = accept else {
-                return Ok(result("already_admitted", l.epoch));
+                return Ok(result("already_admitted", current));
             };
             if !accept() {
                 l.pending.shift_remove(id);
                 return Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned());
             }
         } else if l.holds(id) {
-            return Ok(result("already_admitted", l.epoch));
+            return Ok(result("already_admitted", current));
         }
         if gate["can_admit"] != true {
-            return Ok(result("held_draft", l.epoch));
+            return Ok(result("held_draft", current));
         }
         if input
             .get("expected_turn_id")
-            .is_some_and(|e| e.as_u64() != Some(l.epoch))
+            .is_some_and(|e| e.as_u64() != Some(current))
         {
-            return Ok(result("turn_conflict", l.epoch));
+            return Ok(result("turn_conflict", current));
         }
+        // A follow-up a gateway reserved a turn number for opens its own run at that number, or nothing
+        // happens and it waits with its sender: it never joins, queues into or is held by another run
+        // (omo#15871). A number a run already took cannot be promised again, so the gateway reserves a
+        // fresh one and retries.
+        let reserved = match input.get("start_turn_epoch") {
+            None => None,
+            Some(value) => {
+                let epoch = crate::turn_epochs::turn_epoch_argument("start_turn_epoch", value)?;
+                if l.epochs.taken(epoch) {
+                    return Ok(result("turn_conflict", current));
+                }
+                Some(epoch)
+            }
+        };
         let busy = busy || l.pending.values().any(|p| p == "start");
+        if reserved.is_some() && (busy || input["whenIdle"] == "queue") {
+            // senpi's `busy` answer: nothing was delivered, and the sender sends again once idle.
+            return Ok(result("busy", current));
+        }
+        if reserved.is_some() && !held_by.is_empty() {
+            // A held session answers `busy` for a reserved start rather than joining a held run.
+            return Ok(result("busy", current));
+        }
         let (kind, lane, pending_lane, held) = if !busy && input["whenIdle"] != "queue" {
+            if let Some(reserved) = reserved {
+                l.epochs.start_at(reserved);
+            }
             if held_by.is_empty() {
                 ("started", "start", "start", false)
             } else {
@@ -288,7 +334,7 @@ impl ExternalAdmission {
             }
         } else if busy && input["deliverAs"] == "steer" {
             if input.get("expected_turn_id").is_none() {
-                return Ok(result("turn_conflict", l.epoch));
+                return Ok(result("turn_conflict", current));
             }
             ("steered", "steer", "steer", false)
         } else {
@@ -301,7 +347,7 @@ impl ExternalAdmission {
         };
         let message = delivery_message(input);
         l.pending.insert(id.into(), pending_lane.into());
-        let epoch = l.epoch;
+        let epoch = l.epochs.current();
         drop(l);
         deliver(message, lane)?;
         if held {
@@ -544,6 +590,74 @@ mod tests {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+
+    /// senpi#7890 (omo#15871): a follow-up a gateway reserved a turn number for opens its own run at that
+    /// number, a number a run already took is refused as a conflict, and an ordinary run skips the
+    /// numbers a gateway reserved.
+    #[test]
+    fn a_reserved_turn_starts_its_own_run_and_a_taken_number_conflicts() {
+        let admission = ExternalAdmission::default();
+        let reserved = json!({"delivery_id":"d","text":"hi","start_turn_epoch":4});
+        assert_eq!(
+            admission
+                .admit(&reserved, &json!({}), false, |_, lane| {
+                    assert_eq!(lane, "start");
+                    Ok(())
+                })
+                .expect("admit")["kind"],
+            "started"
+        );
+        // The run the reserved start opened takes exactly number 4.
+        admission.begin_turn();
+        assert_eq!(admission.turn_epoch(), 4);
+        // The same promise cannot be kept twice.
+        assert_eq!(
+            admission
+                .admit(
+                    &json!({"delivery_id":"d2","text":"x","start_turn_epoch":4}),
+                    &json!({}),
+                    false,
+                    |_, _| panic!("a taken number must not deliver")
+                )
+                .expect("gate")["kind"],
+            "turn_conflict"
+        );
+        // A reserved start that finds the session busy answers `busy` and delivers nothing.
+        assert_eq!(
+            admission
+                .admit(
+                    &json!({"delivery_id":"d3","text":"x","start_turn_epoch":9}),
+                    &json!({}),
+                    true,
+                    |_, _| panic!("busy must not deliver")
+                )
+                .expect("gate")["kind"],
+            "busy"
+        );
+    }
+
+    /// senpi#7890: ordinary runs skip the numbers a gateway promised, so a reserved id is never issued
+    /// to anyone else.
+    #[test]
+    fn an_ordinary_run_skips_reserved_numbers() {
+        let admission = ExternalAdmission::default();
+        admission.begin_turn();
+        admission.reserve_turns_through(5);
+        admission.begin_turn();
+        assert_eq!(admission.turn_epoch(), 6);
+    }
+
+    /// senpi#7890: a restarted engine is told the highest number its session already issued, so none of
+    /// them is issued again.
+    #[test]
+    fn a_restored_epoch_is_never_issued_again() {
+        let admission = ExternalAdmission::default();
+        admission.restore_turn_epoch(7);
+        assert_eq!(admission.turn_epoch(), 7);
+        admission.begin_turn();
+        assert_eq!(admission.turn_epoch(), 8);
+    }
+
     #[test]
     fn input_holds_fence_delivery_and_epoch_conflicts_do_not_enqueue() {
         let admission = ExternalAdmission::default();
