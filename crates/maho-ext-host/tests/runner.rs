@@ -467,6 +467,7 @@ fn failure() -> ExtensionHandler {
                 class: None,
                 code: None,
                 abort_reason: None,
+                user_facing: None,
             })
         })
     })
@@ -615,11 +616,30 @@ async fn failing_handler_is_isolated_and_reported() {
     assert_eq!(runner.errors.len(), 1);
     assert_eq!(runner.errors[0].event, "before_agent_start");
     assert_eq!(runner.errors[0].stack.as_deref(), Some("test-stack"));
-    println!(
-        "{}; later handler=good; systemPrompt={:?}",
-        format_extension_error_headline(&runner.errors[0]),
-        merged.system_prompt
-    );
+    assert_eq!(runner.errors[0].user_facing, None);
+}
+#[tokio::test]
+async fn a_coded_handler_failure_reaches_the_runner_error_with_its_contract() {
+    let info = UserFacingErrorInfo {
+        code: "QUOTA_EXHAUSTED".into(),
+        message: "The quota is used up.".into(),
+        action: Some("Wait.".into()),
+        docs_url: None,
+    };
+    let coded = info.clone();
+    let handler: ExtensionHandler = Arc::new(move |_, _| {
+        let failure: ExtensionFailure = UserFacingError::new(coded.clone()).into();
+        Box::pin(async move { Err(failure) })
+    });
+    let mut runner = runner(vec![extension(
+        "/ext/coded",
+        EventKind::BeforeAgentStart,
+        handler,
+    )]);
+    runner.emit_before_agent_start(before()).await.unwrap();
+    assert_eq!(runner.errors.len(), 1);
+    assert_eq!(runner.errors[0].event, "before_agent_start");
+    assert_eq!(runner.errors[0].user_facing.as_ref(), Some(&info));
 }
 #[tokio::test]
 async fn stale_context_panic_is_reported_as_handler_error() {
@@ -2400,63 +2420,6 @@ async fn shutdown_keeps_same_extension_handlers_sequential() {
         .unwrap();
     assert_eq!(*order.lock().unwrap(), vec![1, 2]);
 }
-#[test]
-fn extension_error_runtime_with_event() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "<runtime>".into(),
-            event: "title".into(),
-            error: "boom".into(),
-            stack: None
-        }),
-        "Runtime error (title): boom"
-    );
-}
-#[test]
-fn extension_error_runtime_without_event() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "<runtime>".into(),
-            event: "".into(),
-            error: "boom".into(),
-            stack: None
-        }),
-        "Runtime error: boom"
-    );
-}
-#[test]
-fn extension_error_real_extension_framing() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "/ext.ts".into(),
-            event: "tool_call".into(),
-            error: "boom".into(),
-            stack: None
-        }),
-        "Extension \"/ext.ts\" error: boom"
-    );
-}
-#[test]
-fn extension_error_strips_hostile_control_sequences() {
-    let error = ExtensionError { extension_path: "<runtime>".into(), event: "title".into(), error: "Overloaded\u{1b}]52;c;Zm9v\u{7}\u{1b}]0;pwned\u{1b}\\\u{1b}]8;;https://evil\u{7}link\u{1b}]8;;\u{7}\u{1b}[31mred\u{1b}[0m\u{9b}2Jclear\0\u{8}\u{7f}tail".into(), stack: None };
-    assert_eq!(
-        format_extension_error_headline(&error),
-        "Runtime error (title): Overloadedlinkredcleartail"
-    );
-}
-#[test]
-fn extension_error_sanitizes_path_and_event() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "/ext\u{1b}]52;c;Zm9v\u{7}.ts".into(),
-            event: "tool\u{1b}[31m_call".into(),
-            error: "boom".into(),
-            stack: None
-        }),
-        "Extension \"/ext.ts\" error: boom"
-    );
-}
-
 #[tokio::test]
 async fn static_registration_executes_real_extension_traits_in_order() {
     struct Append(&'static str);
@@ -2707,19 +2670,6 @@ fn widgets_support_both_senpi_placements() {
     assert_eq!(WidgetPlacement::default().as_str(), "aboveEditor");
     assert_eq!(WidgetPlacement::BelowEditor.as_str(), "belowEditor");
 }
-#[test]
-fn extension_error_normalizes_carriage_returns_and_spaces() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "/ext.ts".into(),
-            event: "x".into(),
-            error: "a\r\nb\rc\t  d".into(),
-            stack: None
-        }),
-        "Extension \"/ext.ts\" error: a\nb\nc d"
-    );
-}
-
 #[tokio::test]
 async fn model_select_merges_partial_results_and_preserves_null_reset() {
     let model = Model {

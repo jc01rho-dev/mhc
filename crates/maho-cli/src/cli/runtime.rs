@@ -1164,10 +1164,17 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                             maho_ext_api::ExtensionMode::Print
                         }),
                         // senpi print-mode.ts:123-125.
+                        // senpi#4990: the same calm notice every surface shows, never the stack.
                         on_error: Some(Arc::new(|error: &maho_ext_api::ExtensionError| {
+                            use maho_core::extensions::error_notice::{
+                                describe_extension_error, display_debug_log_path,
+                                extension_error_notice_lines,
+                            };
+                            let notice =
+                                describe_extension_error(error, Some(&display_debug_log_path()));
                             maho_core::output_guard::maho_write_stderr(&format!(
-                                "Extension error ({}): {}\n",
-                                error.extension_path, error.error
+                                "{}\n",
+                                extension_error_notice_lines(&notice).join("\n")
                             ));
                         })),
                         ..Default::default()

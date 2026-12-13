@@ -799,6 +799,8 @@ pub struct ExtensionFailure {
     pub code: Option<String>,
     /// Original cancellation reason; its native payload preserves identity across clones.
     pub abort_reason: Option<Box<maho_ai::utils::abort::AbortReason>>,
+    /// The user-facing contract (senpi `userFacing`): what happened and what to do, shown instead of the raw message.
+    pub user_facing: Option<crate::user_facing_error::UserFacingErrorInfo>,
 }
 impl ExtensionFailure {
     pub fn from_abort_reason(reason: maho_ai::utils::abort::AbortReason) -> Self {
@@ -808,6 +810,7 @@ impl ExtensionFailure {
             class: Some(reason.name.clone()),
             code: None,
             abort_reason: Some(Box::new(reason)),
+            user_facing: None,
         }
     }
 
@@ -818,6 +821,7 @@ impl ExtensionFailure {
             class: None,
             code: None,
             abort_reason: None,
+            user_facing: None,
         }
     }
     /// senpi `errorKind` = `${error.name}/${error.code}`: keep the machine classification (for
@@ -833,6 +837,7 @@ impl ExtensionFailure {
             class,
             code,
             abort_reason: None,
+            user_facing: None,
         }
     }
 }
@@ -5680,12 +5685,11 @@ impl ExtensionRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .provider_errors
-                    .push(ExtensionError {
-                        extension_path: path,
-                        event: "register_provider".into(),
-                        error: error.message,
-                        stack: error.stack,
-                    });
+                    .push(ExtensionError::from_failure(
+                        path,
+                        "register_provider",
+                        &error,
+                    ));
             } else {
                 self.state
                     .lock()
@@ -7290,7 +7294,10 @@ pub struct ExtensionError {
     pub extension_path: String,
     pub event: String,
     pub error: String,
+    /// Kept for programmatic listeners and the debug log; hosts never render it (senpi#4990).
     pub stack: Option<String>,
+    /// Present when the failure carried the user-facing contract (see `UserFacingError`).
+    pub user_facing: Option<crate::user_facing_error::UserFacingErrorInfo>,
 }
 
 /// Additional session-owned events from agent-session.ts:312-494. Agent lifecycle events

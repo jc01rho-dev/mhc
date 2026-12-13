@@ -15282,6 +15282,7 @@ impl AgentSession {
                     event: "session_title_generation".to_owned(),
                     error,
                     stack: None,
+                    user_facing: None,
                 };
                 // A bound runner forwards to the session error listener through its `on_error` hook.
                 let emitted = match self.extension_runner.lock().await.as_mut() {
@@ -16083,6 +16084,7 @@ impl AgentSession {
                 event: "skill_expansion".to_owned(),
                 error,
                 stack: None,
+                user_facing: None,
             };
             if let Ok(mut runner) = self.extension_runner.try_lock()
                 && let Some(runner) = runner.as_mut()
@@ -16219,13 +16221,11 @@ impl AgentSession {
             ))))
             .map_err(|error| error.to_string())?;
         if let Err(error) = runner.invoke_command(name, args, &context).await {
-            let error = ExtensionError {
-                extension_path: format!("command:{name}"),
-                event: "command".to_owned(),
-                error: error.message,
-                stack: error.stack,
-            };
-            runner.emit_error(error);
+            runner.emit_error(ExtensionError::from_failure(
+                format!("command:{name}"),
+                "command",
+                &error,
+            ));
         }
         Ok(true)
     }
@@ -19424,6 +19424,7 @@ impl AgentSession {
                 event: "reload".into(),
                 error,
                 stack: None,
+                user_facing: None,
             });
         }
     }
@@ -19435,9 +19436,12 @@ impl AgentSession {
         }
         // senpi `_applyExtensionBindings`: the bound `onError` listener observes every error the
         // runner emits (handler failures included), read at emit time so a later rebind wins. A
-        // listener copied onto a replacement runner stays inert once its session is disposed.
+        // listener copied onto a replacement runner stays inert once its session is disposed. The runner
+        // (maho-ext-host) cannot reach the debug log, so every failure it emits is recorded here before the
+        // bound listener runs (senpi `ExtensionRunner.emitError` -> `recordExtensionFailure`).
         let weak = Arc::downgrade(&self.inner);
         runner.set_session_error_listener(Some(Arc::new(move |error: &ExtensionError| {
+            crate::extensions::error_notice::record_extension_failure(error);
             let Some(inner) = weak.upgrade() else {
                 return;
             };

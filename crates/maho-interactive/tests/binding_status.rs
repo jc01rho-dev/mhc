@@ -151,6 +151,26 @@ async fn reload_preserves_host_lifecycle_status_and_receives_later_records() {
 }
 
 #[tokio::test]
+async fn an_extension_failure_request_renders_a_notice_without_the_stack() {
+    use maho_interactive::interactive_extension_ui::UiRequest;
+    use maho_tui::tui::Component;
+    let (mut mode, _directory, _session) = bound_mode().await;
+    mode.handle_ui_request(UiRequest::ExtensionError(maho_ext_api::ExtensionError {
+        extension_path: "/opt/app/flaky-ext.js".to_owned(),
+        event: "context".to_owned(),
+        error: "could not read /home/someone/state/cache.json".to_owned(),
+        stack: Some("Error: could not read\n    at stackframe (flaky-ext.js:1:1)".to_owned()),
+        user_facing: None,
+    }));
+    let rendered = maho_tui::utils::strip_terminal_sequences(&mode.render(160).join("\n"));
+    assert!(rendered.contains("flaky-ext"), "{rendered}");
+    assert!(rendered.contains("cache.json"), "{rendered}");
+    assert!(!rendered.contains("someone"), "{rendered}");
+    assert!(!rendered.contains("stackframe"), "{rendered}");
+    mode.dispose();
+}
+
+#[tokio::test]
 async fn each_binding_registers_the_terminal_presentation_until_the_terminal_ends() {
     use maho_tui::tui::Component;
     let (mut mode, _directory, _session) = bound_mode().await;

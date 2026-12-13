@@ -55,6 +55,7 @@ pub mod effect_status;
 pub mod effect_transcript_lookup;
 pub mod engine_trust;
 pub mod event_output_buffer;
+pub mod extension_error_event;
 pub mod extension_owner;
 pub mod extension_ui_response;
 pub mod get_entries_command;

@@ -55,6 +55,7 @@ pub fn load_extensions(
                         event: "load".into(),
                         error: format!("Failed to load extension: {}", error.message),
                         stack: error.stack,
+                        user_facing: None,
                     });
                 }
             },
@@ -77,6 +78,7 @@ pub fn load_extensions(
                     event: "load".into(),
                     error: format!("Failed to load extension: {message}"),
                     stack: failure.and_then(|error| error.stack.clone()),
+                    user_facing: None,
                 });
             }
         }
@@ -214,6 +216,7 @@ pub async fn load_extensions_async(
                     event: "load".into(),
                     error: format!("Failed to load extension: {}", error.message),
                     stack: error.stack,
+                    user_facing: None,
                 });
             }
         }
@@ -246,6 +249,7 @@ pub fn detect_extension_conflicts(extensions: &[LoadedExtension]) -> Vec<Extensi
             event: "load".into(),
             error,
             stack: None,
+            user_facing: None,
         })
     };
     for extension in extensions {
