@@ -190,6 +190,15 @@ impl From<PendingInputError> for SessionPendingInputError {
 
 type StoreOpening = Shared<BoxFuture<'static, Result<Arc<PendingInputStore>, PendingInputError>>>;
 
+/// Whether a clear has nothing to retire: neither a native id nor a moved input withheld at the open.
+fn ids_is_empty(ids: &[String], unrestored_requeued: &Mutex<Vec<String>>) -> bool {
+    ids.is_empty()
+        && unrestored_requeued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+}
+
 /// The pending inputs of one AgentSession (senpi#3549).
 pub struct SessionPendingInputs {
     pub lifetime_id: String,
@@ -202,8 +211,15 @@ pub struct SessionPendingInputs {
     /// Bumped synchronously by every clear, so a change can tell a clear it raced from a real divergence.
     clears: Arc<AtomicU64>,
     /// Moved inputs the store did not restore because a clear ran while it was opening: they never reached the
-    /// native queue, so that clear retires them in the journal instead (senpi#6481).
+    /// native queue, so that clear retires them in the journal instead (senpi#6481). A retired id leaves this
+    /// list in the same `record_cleared` that cancelled it, so later clears never hand it to the journal again;
+    /// an id whose retire failed stays listed for the next clear to retry.
     unrestored_requeued: Arc<Mutex<Vec<String>>>,
+    /// The opening's restore decision is atomic with a clear: `note_cleared` and the check-and-restore
+    /// inside the opening future both take this lock before moving, so a clear acknowledged while the store
+    /// opens can never be followed by that restore queuing its input after all (senpi#6481). Held only for
+    /// the atomic bump and the restore call itself, never across an await.
+    clears_gate: Arc<Mutex<()>>,
 }
 
 type EnqueueSlot = Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>;
@@ -223,6 +239,7 @@ impl SessionPendingInputs {
             attempts: Arc::new(AtomicU64::new(0)),
             clears: Arc::new(AtomicU64::new(0)),
             unrestored_requeued: Arc::new(Mutex::new(Vec::new())),
+            clears_gate: Arc::new(Mutex::new(())),
         });
         let journaled = inputs
             .options
@@ -516,6 +533,10 @@ impl SessionPendingInputs {
     /// Bumps the clear counter synchronously; call it when the native queue is emptied, before awaiting
     /// [`Self::record_cleared`].
     pub fn note_cleared(&self) {
+        let _gate = self
+            .clears_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.clears.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -525,13 +546,26 @@ impl SessionPendingInputs {
         &self,
         client_message_ids: Vec<String>,
     ) -> Result<(), PendingInputError> {
-        self.note_cleared();
         let Some(opening) = self.opening() else {
+            self.note_cleared();
             return Ok(());
         };
         // Even with nothing native to clear, a clear that raced the opening store waits for it: the moved inputs
-        // that opening withheld are retired before the clear is acknowledged (senpi#6481).
-        let store = opening.await?;
+        // that opening withheld are retired before the clear is acknowledged (senpi#6481). An opening that failed
+        // leaves `unrestored_requeued` empty (nothing was opened, so nothing was withheld), so an empty clear
+        // still succeeds over a broken journal and only fails when it has inputs to retire.
+        let store = match opening.await {
+            Ok(store) => Some(store),
+            Err(error) if ids_is_empty(&client_message_ids, &self.unrestored_requeued) => {
+                self.note_cleared();
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        self.note_cleared();
+        let Some(store) = store else {
+            return Ok(());
+        };
         let mut ids = client_message_ids;
         ids.extend(
             self.unrestored_requeued
@@ -543,33 +577,51 @@ impl SessionPendingInputs {
         if ids.is_empty() {
             return Ok(());
         }
-        // One record for the whole clear: it lands or not as a unit, never split around a later entry.
-        store
+        // One record for the whole clear: it lands or not as a unit, never split around a later entry. The
+        // transaction cancels the still-queued ids as one batch and reports the ids it settled, so only those
+        // leave `unrestored_requeued` below; an id already settled when it looked needs no journal cancel
+        // from this clear, and it leaves too, since the transaction read it as settled.
+        let settled = store
             .transaction(move |tx| async move {
-                let queued: Vec<PendingInputChange> = ids
+                let ids: Vec<String> = ids
                     .into_iter()
                     .collect::<std::collections::HashSet<_>>()
                     .into_iter()
+                    .collect();
+                let queued: Vec<PendingInputChange> = ids
+                    .iter()
                     .filter(|client_message_id| {
                         tx.current(client_message_id).map(|input| input.phase)
                             == Some(PendingInputPhase::Queued)
                     })
                     .map(|client_message_id| PendingInputChange {
-                        client_message_id,
+                        client_message_id: (*client_message_id).clone(),
                         event: PendingInputEvent::Cancel {
                             cause: CancelCause::Stop,
                             consumer_fenced: true,
                         },
                     })
-                    .collect::<Vec<_>>()
+                    .collect();
+                let settled: Vec<String> = ids
                     .into_iter()
+                    .filter(|client_message_id| {
+                        tx.current(client_message_id).map(|input| input.phase)
+                            != Some(PendingInputPhase::Queued)
+                    })
+                    .chain(queued.iter().map(|change| change.client_message_id.clone()))
                     .collect();
                 if !queued.is_empty() {
                     tx.apply_all(queued).await?;
                 }
-                Ok::<(), PendingInputError>(())
+                Ok::<(), PendingInputError>(settled)
             })
-            .await?
+            .await?;
+        let _ = settled;
+        self.unrestored_requeued
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id| !settled.contains(id));
+        Ok(())
     }
 
     /// Pending inputs (queued, sending, failed) and the outcome of each known id, consistent through
@@ -690,6 +742,7 @@ impl SessionPendingInputs {
         let restore_requeued = self.options.restore_requeued.clone();
         let unrestored_requeued = self.unrestored_requeued.clone();
         let clears = self.clears.clone();
+        let clears_gate = self.clears_gate.clone();
         let lifetime_id = self.lifetime_id.clone();
         let opened_store = self.opened_store.clone();
         let clears_at_open = self.clears.load(Ordering::SeqCst);
@@ -697,17 +750,24 @@ impl SessionPendingInputs {
             let store = PendingInputStore::open(options).await?;
             let requeued = requeued_inputs(&store);
             // A clear acknowledged while the journal was opening covers these too: they are retired, never queued.
-            if clears.load(Ordering::SeqCst) == clears_at_open {
-                if let Some(restore) = restore_requeued {
-                    restore(requeued);
-                }
-            } else {
-                *unrestored_requeued
+            // The decision and the restore are one step under the same gate `note_cleared` takes, so a clear
+            // cannot land between the check and the restore and still lose its input (senpi#6481).
+            {
+                let _gate = clears_gate
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = requeued
-                    .into_iter()
-                    .map(|input| input.client_message_id)
-                    .collect();
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if clears.load(Ordering::SeqCst) == clears_at_open {
+                    if let Some(restore) = restore_requeued {
+                        restore(requeued);
+                    }
+                } else {
+                    *unrestored_requeued
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = requeued
+                        .into_iter()
+                        .map(|input| input.client_message_id)
+                        .collect();
+                }
             }
             // The restore must beat every caller awaiting this opening, so it runs before `opened_store` is set:
             // a caller that saw the store open could otherwise drain, edit or clear before the moved input queued.
@@ -1439,6 +1499,14 @@ mod tests {
         assert_eq!(restored_now[0].client_message_id, "move:m1:0");
         assert_eq!(restored_now[0].text, "put back");
         assert_eq!(restored_now[0].mode, PendingInputMode::FollowUp);
+        // A second snapshot on the same instance opens the same store and must not restore again: the
+        // opening is shared, and its restore runs exactly once inside it.
+        assert!(after.snapshot(&[]).await.is_ok());
+        assert_eq!(
+            restored.lock().map(|slot| slot.len()).unwrap_or_default(),
+            1,
+            "the same instance does not restore twice"
+        );
         // A clear acknowledged while the store is opening withholds the moved-back input and retires it in the
         // journal instead, so a later open never queues it (senpi#6481).
         let clear_journal = Arc::new(MemoryJournal::default());
@@ -1510,6 +1578,15 @@ mod tests {
         assert_eq!(
             clear_journal.phases("move:m2:0").last(),
             Some(&PendingInputPhase::Removed)
+        );
+        // A second clear on the same instance has nothing left to retire: the first retire drained the
+        // withheld list, so no new journal record is written for the already-removed id.
+        let cleared_again = clearing.record_cleared(Vec::new()).await;
+        assert!(cleared_again.is_ok());
+        assert_eq!(
+            clear_journal.phases("move:m2:0").len(),
+            2,
+            "admitted once and removed once; the second clear journals nothing"
         );
         let again_restored = Arc::new(Mutex::new(Vec::new()));
         let again = inputs_with_restore(

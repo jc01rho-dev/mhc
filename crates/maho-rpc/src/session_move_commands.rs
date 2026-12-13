@@ -385,9 +385,9 @@ fn parse_prepare_landing<'a>(
             )
         };
     }
-    if cwd.is_none() {
+    if cwd.is_none() || cwd.and_then(Value::as_str).is_none() {
         return Err(
-            "prepare needs cwd, the folder the move lands in, together with session.".into(),
+            "prepare needs cwd to be the folder the move lands in, together with session.".into(),
         );
     }
     let Some(obj) = session.and_then(Value::as_object) else {
@@ -537,9 +537,11 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                         Some(dir) => PathBuf::from(dir),
                         None => {
                             PathBuf::from(maho_core::session_manager::get_default_session_dir_path(
-                                cwd.expect("prepare with session was validated to carry cwd")
-                                    .to_string_lossy()
-                                    .as_ref(),
+                                cwd.ok_or_else(|| {
+                                    "prepare with session was validated to carry cwd".to_string()
+                                })?
+                                .to_string_lossy()
+                                .as_ref(),
                                 agent_dir,
                             ))
                         }
@@ -1148,6 +1150,8 @@ mod tests {
         assert!(validate_move_request(&with_dir).is_ok());
         for bad in [
             json!({"op":"prepare","moveId":"m1","session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}}),
+            json!({"op":"prepare","moveId":"m1","cwd":null,"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}}),
+            json!({"op":"prepare","moveId":"m1","cwd":42,"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}}),
             json!({"op":"prepare","moveId":"m1","cwd":repo,"session":"plain"}),
             json!({"op":"prepare","moveId":"m1","cwd":repo,"session":{"id":"../escape","fileName":"2026-01-01_s1.jsonl"}}),
             json!({"op":"prepare","moveId":"m1","cwd":repo,"session":{"id":"s1","fileName":"sub/2026-01-01_s1.jsonl"}}),
@@ -1156,8 +1160,6 @@ mod tests {
         ] {
             assert!(validate_move_request(&bad).is_err(), "{bad}");
         }
-        let foldered = json!({"op":"prepare","moveId":"m1","cwd":repo,"sessionDir":"/custom","session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}});
-        assert!(validate_move_request(&foldered).is_ok());
         let unnamed = json!({"op":"prepare","moveId":"m1","cwd":repo,"repository":{"rootCommits":["a".repeat(40)]}});
         assert!(
             validate_move_request(&unnamed).is_ok(),
@@ -1208,7 +1210,11 @@ mod tests {
             move_session(&agent_dir.to_string_lossy(), &[], &prepare("m-occ", &root)).await;
         assert_eq!(occupied["success"], false);
         assert_eq!(occupied["errorCode"], "move_target_occupied");
-        assert!(!agent_dir.join("session-moves/ledger/m-occ.json").exists());
+        assert!(
+            !agent_dir.join("session-moves/ledger/m-occ.json").exists()
+                && !agent_dir.join("session-moves/ledger").exists(),
+            "a refused occupied prepare journals no ledger at all"
+        );
 
         let other_repository = "b".repeat(40);
         let mismatch = move_session(

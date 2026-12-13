@@ -1114,19 +1114,15 @@ async fn export_of_a_session_with_another_sessions_blob_beside_it_carries_none_o
         .iter()
         .flat_map(|payload| payload.files.iter().map(|file| file.path.clone()))
         .collect();
-    assert!(
-        bundled
-            .iter()
-            .all(|path| !path.contains("another-session") && !path.ends_with("secret.bin"))
-    );
+    assert!(bundled.iter().all(|path| !path.contains("another-session")
+        && !path.contains("resident-blobs/s2")
+        && !path.ends_with("secret.bin")));
     let mut files = Vec::new();
     collect_bundle_files(&bundle_dir, &bundle_dir, &mut files);
     assert!(files.iter().any(|path| path == bundle::MANIFEST_FILE));
-    assert!(
-        files
-            .iter()
-            .all(|path| !path.contains("another-session") && !path.ends_with("secret.bin"))
-    );
+    assert!(files.iter().all(|path| !path.contains("another-session")
+        && !path.contains("resident-blobs/s2")
+        && !path.ends_with("secret.bin")));
 }
 
 fn collect_bundle_files(dir: &Path, base: &Path, out: &mut Vec<String>) {
