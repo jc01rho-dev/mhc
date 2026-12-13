@@ -19484,6 +19484,92 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     );
 }
 
+/// senpi#4064 (ledger row 110): when queued image-only inputs arrive out of order, the delivered one leaves by
+/// identity, not by the first empty text. The state-level twin of
+/// test/suite/regressions/issue-3588-multi-block-queued-input-leaves-queue.test.ts.
+#[test]
+fn an_out_of_order_image_only_input_removes_its_own_queue_record() {
+    let session = test_session();
+    let image = |data: &str| maho_ai::types::ImageContent {
+        data: data.to_owned(),
+        mime_type: "image/png".to_owned(),
+    };
+    for data in ["YQ==", "Yg=="] {
+        session.queue_expanded_input(
+            String::new(),
+            Some(vec![image(data)]),
+            StreamingBehavior::Steer,
+            None,
+            Some(InputSource::Interactive),
+            None,
+            false,
+        );
+    }
+    let queued = session.get_queued_inputs();
+    assert_eq!(queued.len(), 2, "both image-only inputs are queued");
+    assert!(queued.iter().all(|input| input.text.is_empty()));
+    let (first_id, second_id) = (queued[0].queued_id.clone(), queued[1].queued_id.clone());
+    let delivered = session
+        .state()
+        .queued_messages
+        .iter()
+        .find(|(id, _)| *id == second_id)
+        .map(|(_, message)| message.clone())
+        .expect("the second image is queued");
+
+    let mode = session.remove_delivered_queued_input(&delivered, "");
+
+    assert_eq!(mode, Some(StreamingBehavior::Steer));
+    let remaining: Vec<String> = session
+        .get_queued_inputs()
+        .iter()
+        .map(|input| input.queued_id.clone())
+        .collect();
+    assert_eq!(remaining, vec![first_id]);
+    let state = session.state();
+    assert_eq!(
+        state.delivered_queued_ids.back().map(String::as_str),
+        Some(second_id.as_str())
+    );
+}
+
+/// senpi#4064: a text input still leaves by text when it has no client id, the first matching one in its mode.
+#[test]
+fn a_text_input_still_leaves_by_text_without_a_client_id() {
+    let session = test_session();
+    for text in ["same", "same"] {
+        session.queue_expanded_input(
+            text.to_string(),
+            None,
+            StreamingBehavior::FollowUp,
+            None,
+            Some(InputSource::Interactive),
+            None,
+            false,
+        );
+    }
+    let queued = session.get_queued_inputs();
+    let first_id = queued[0].queued_id.clone();
+    let delivered = session
+        .state()
+        .queued_messages
+        .iter()
+        .find(|(id, _)| *id == first_id)
+        .map(|(_, message)| message.clone())
+        .expect("the first text is queued");
+
+    let mode = session.remove_delivered_queued_input(&delivered, "same");
+
+    assert_eq!(mode, Some(StreamingBehavior::FollowUp));
+    let remaining: Vec<String> = session
+        .get_queued_inputs()
+        .iter()
+        .map(|input| input.queued_id.clone())
+        .collect();
+    assert_eq!(remaining.len(), 1);
+    assert_ne!(remaining[0], first_id);
+}
+
 /// senpi#3785: an answer the agent asked for queues ahead of the input already waiting, in the text mirror, the
 /// native queue and the enqueue order.
 #[test]

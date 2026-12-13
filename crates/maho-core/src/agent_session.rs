@@ -5571,31 +5571,10 @@ impl AgentSession {
                 controller.reset_turn();
             }
             let text = user_message_text(message);
-            let removed = {
-                let mut state = self.state();
-                if let Some(index) = state
-                    .steering_messages
-                    .iter()
-                    .position(|queued| queued == &text)
-                {
-                    state.steering_messages.remove(index);
-                    Some(StreamingBehavior::Steer)
-                } else if let Some(index) = state
-                    .follow_up_messages
-                    .iter()
-                    .position(|queued| queued == &text)
-                {
-                    state.follow_up_messages.remove(index);
-                    Some(StreamingBehavior::FollowUp)
-                } else {
-                    None
-                }
-            };
-            if let Some(mode) = removed {
+            if let Some(mode) = self.remove_delivered_queued_input(message, &text) {
                 if mode == StreamingBehavior::FollowUp {
                     self.clear_tool_barrier();
                 }
-                self.remove_queued_input(&text, mode);
                 self.emit_queue_update();
             }
         }
@@ -22934,17 +22913,88 @@ impl AgentSession {
         queued_id
     }
 
+    /// senpi agent-session.ts `message_start`: the user message a run started with leaves the queue before the
+    /// queue update is emitted. The record is found by identity - the queued message itself, or the input's
+    /// `clientMessageId` - so an image-only input with no text to match removes its own record, not the first
+    /// empty-text one (senpi#3592, senpi#4064). `None`: no queued input delivered it.
+    fn remove_delivered_queued_input(
+        &self,
+        message: &AgentMessage,
+        text: &str,
+    ) -> Option<StreamingBehavior> {
+        let mut state = self.state();
+        let image_only_queued = if text.is_empty() {
+            state.queued_input_order.iter().position(|input| {
+                state
+                    .queued_messages
+                    .iter()
+                    .any(|(id, queued)| id == &input.queued_id && queued == message)
+            })
+        } else {
+            None
+        };
+        if text.is_empty() && image_only_queued.is_none() {
+            return None;
+        }
+        let client_message_id = message.try_as_llm().and_then(|message| match message {
+            maho_ai::types::Message::User(user) => user.client_message_id.clone(),
+            _ => None,
+        });
+        let queued = image_only_queued.or_else(|| {
+            let client_message_id = client_message_id.as_deref()?;
+            state
+                .queued_input_order
+                .iter()
+                .position(|input| input.client_message_id.as_deref() == Some(client_message_id))
+        });
+        if queued.is_none() && client_message_id.is_some() {
+            return None;
+        }
+        let mode = queued.map_or_else(
+            || {
+                if state.steering_messages.iter().any(|queued| queued == text) {
+                    StreamingBehavior::Steer
+                } else {
+                    StreamingBehavior::FollowUp
+                }
+            },
+            |index| state.queued_input_order[index].mode,
+        );
+        let text_index = match queued {
+            Some(index) => queued_text_index(&state, index, mode),
+            None => {
+                let texts = match mode {
+                    StreamingBehavior::Steer => &state.steering_messages,
+                    StreamingBehavior::FollowUp => &state.follow_up_messages,
+                };
+                texts.iter().position(|queued| queued == text)
+            }
+        }?;
+        let texts = match mode {
+            StreamingBehavior::Steer => &mut state.steering_messages,
+            StreamingBehavior::FollowUp => &mut state.follow_up_messages,
+        };
+        texts.remove(text_index);
+        let index = queued.or_else(|| {
+            state
+                .queued_input_order
+                .iter()
+                .position(|input| input.mode == mode && input.text == text)
+        });
+        if let Some(index) = index {
+            drop(state);
+            self.remove_queued_input(index);
+        }
+        Some(mode)
+    }
+
     /// senpi `_removeQueuedInput`: a queued input reached a turn; forget its record and remember its id as
     /// delivered.
-    fn remove_queued_input(&self, text: &str, mode: StreamingBehavior) {
+    fn remove_queued_input(&self, index: usize) {
         let mut state = self.state();
-        let Some(index) = state
-            .queued_input_order
-            .iter()
-            .position(|message| message.mode == mode && message.text == text)
-        else {
+        if index >= state.queued_input_order.len() {
             return;
-        };
+        }
         let delivered = state.queued_input_order.remove(index);
         state
             .queued_messages
@@ -23179,20 +23229,11 @@ impl AgentSession {
                     Some(next) => deferred[position] = next.clone(),
                 }
             }
-            let text_occurrence = state.queued_input_order[..index]
-                .iter()
-                .filter(|input| input.mode == record.mode && input.text == record.text)
-                .count();
+            let text_index = queued_text_index(&state, index, record.mode);
             let texts = match record.mode {
                 StreamingBehavior::Steer => &mut state.steering_messages,
                 StreamingBehavior::FollowUp => &mut state.follow_up_messages,
             };
-            let text_index = texts
-                .iter()
-                .enumerate()
-                .filter(|(_, text)| **text == record.text)
-                .nth(text_occurrence)
-                .map(|(position, _)| position);
             match (next_text, next_message) {
                 (Some(text), Some(next_message)) => {
                     if let Some(position) = text_index {
@@ -24981,6 +25022,30 @@ fn user_message_text(message: &AgentMessage) -> String {
         },
         _ => String::new(),
     }
+}
+
+/// senpi `_queuedTextIndex`: where the queued record at `index` sits in its mode's text list. Equal queued inputs are
+/// told apart by their place among the inputs queued in the same mode, an occurrence the flat text list does not show.
+fn queued_text_index(
+    state: &AgentSessionState,
+    index: usize,
+    mode: StreamingBehavior,
+) -> Option<usize> {
+    let record = state.queued_input_order.get(index)?;
+    let occurrence = state.queued_input_order[..index]
+        .iter()
+        .filter(|input| input.mode == record.mode && input.text == record.text)
+        .count();
+    let texts = match mode {
+        StreamingBehavior::Steer => &state.steering_messages,
+        StreamingBehavior::FollowUp => &state.follow_up_messages,
+    };
+    texts
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| **text == record.text)
+        .nth(occurrence)
+        .map(|(position, _)| position)
 }
 
 /// senpi `estimateMessagesTokens` (agent-session.ts module helper).
