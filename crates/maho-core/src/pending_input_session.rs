@@ -581,7 +581,7 @@ impl SessionPendingInputs {
         // transaction cancels the still-queued ids as one batch and reports the ids it settled, so only those
         // leave `unrestored_requeued` below; an id already settled when it looked needs no journal cancel
         // from this clear, and it leaves too, since the transaction read it as settled.
-        let settled = store
+        let settled: Result<Vec<String>, PendingInputError> = store
             .transaction(move |tx| async move {
                 let ids: Vec<String> = ids
                     .into_iter()
@@ -615,7 +615,9 @@ impl SessionPendingInputs {
                 }
                 Ok::<Vec<String>, PendingInputError>(settled)
             })
-            .await?;
+            .await
+            .and_then(|settled| settled);
+        let settled = settled?;
         self.unrestored_requeued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
