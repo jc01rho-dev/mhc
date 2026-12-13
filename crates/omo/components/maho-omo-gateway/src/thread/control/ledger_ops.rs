@@ -128,28 +128,44 @@ async fn this_device_id(options: &ThreadToolsOptions) -> Option<String> {
     surface.sessions.this_device().await
 }
 
+/// The far devices a change spreads to, each with the folder its session opens in: the first absolute cwd
+/// named for that device wins, so a place with no folder hint never blocks a later place that has one.
+fn far_places(here: Option<&str>, places: &[Where]) -> BTreeMap<String, Option<String>> {
+    let mut far: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for place in places {
+        let Some(device) = &place.device else {
+            continue;
+        };
+        if here == Some(device.as_str()) {
+            continue;
+        }
+        let cwd = place
+            .cwd
+            .as_deref()
+            .filter(|cwd| Path::new(cwd).is_absolute())
+            .map(str::to_owned);
+        match far.entry(device.clone()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(cwd);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot)
+                if slot.get().is_none() && cwd.is_some() =>
+            {
+                slot.insert(cwd);
+            }
+            _ => {}
+        }
+    }
+    far
+}
+
 async fn spread(
     options: &ThreadToolsOptions,
     change: &LedgerChange,
     places: &[Where],
 ) -> (Vec<String>, Vec<Value>) {
     let here = this_device_id(options).await;
-    let mut far: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for place in places {
-        let Some(device) = &place.device else {
-            continue;
-        };
-        if here.as_deref() == Some(device.as_str()) {
-            continue;
-        }
-        far.entry(device.clone()).or_insert_with(|| {
-            place
-                .cwd
-                .as_deref()
-                .filter(|cwd| Path::new(cwd).is_absolute())
-                .map(str::to_owned)
-        });
-    }
+    let far = far_places(here.as_deref(), places);
     let mut recorded_on = vec![here.unwrap_or_else(|| "here".to_owned())];
     let mut not_recorded: Vec<Value> = Vec::new();
     let Some(surface) = options
@@ -216,6 +232,16 @@ async fn spread(
         match answered {
             Ok(answered) if answered.data.get("kind").and_then(Value::as_str) == Some("ok") => {
                 recorded_on.push(device.clone());
+                // The record landed, but the short-lived session that carried it may still be open on that
+                // device (a close that failed): name it among the follow-ups instead of dropping it.
+                if let Some(left_open) = &answered.left_open {
+                    not_recorded.push(json!({
+                        "device": device,
+                        "code": "session_left_open",
+                        "message": format!("The ledger change was recorded on {device}, but its session was left open: {left_open}"),
+                        "session": left_open,
+                    }));
+                }
             }
             Ok(answered) => {
                 let code = answered
@@ -399,6 +425,60 @@ pub async fn set_thread_metadata_op(
 
 fn error_value(failure: crate::thread::errors::ThreadToolFailure) -> Value {
     json!({ "kind": "error", "error": failure })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place(device: Option<&str>, cwd: Option<&str>) -> Where {
+        Where {
+            thread: String::new(),
+            device: device.map(str::to_owned),
+            cwd: cwd.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_place_without_a_folder_hint_does_not_block_a_later_place_with_one() {
+        let far = far_places(
+            Some("dev-here"),
+            &[
+                place(Some("dev-b"), None),
+                place(Some("dev-b"), Some("/work/app")),
+                place(Some("dev-here"), Some("/work/here")),
+                place(None, Some("/work/none")),
+            ],
+        );
+        assert_eq!(
+            far.get("dev-b").cloned().flatten().as_deref(),
+            Some("/work/app")
+        );
+        assert!(!far.contains_key("dev-here"));
+    }
+
+    #[test]
+    fn the_first_folder_hint_still_wins_and_relative_paths_never_qualify() {
+        let far = far_places(
+            None,
+            &[
+                place(Some("dev-b"), Some("relative/path")),
+                place(Some("dev-b"), Some("/work/app")),
+                place(Some("dev-c"), Some("/work/first")),
+                place(Some("dev-c"), Some("/work/second")),
+                place(Some("dev-d"), None),
+            ],
+        );
+        assert_eq!(
+            far.get("dev-b").cloned().flatten().as_deref(),
+            Some("/work/app")
+        );
+        assert_eq!(
+            far.get("dev-c").cloned().flatten().as_deref(),
+            Some("/work/first")
+        );
+        assert_eq!(far.get("dev-d"), Some(&None));
+    }
 }
 
 fn title_folder_hint(call: &ThreadCall, thread_id: &str) -> Option<String> {
