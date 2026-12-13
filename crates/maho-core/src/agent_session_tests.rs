@@ -473,6 +473,145 @@ async fn sequential_nested_call_can_reenter_without_waiting_on_its_own_queue() {
 }
 
 #[tokio::test]
+async fn nested_call_records_its_stage_times_and_an_empty_slowest_handler_list() {
+    // Given
+    let session = test_session();
+    let mut leaf = test_tool("leaf");
+    leaf.execute = Arc::new(|_, _, _, _| Box::pin(async { AgentToolResult::text("leaf") }));
+    session.register_tool_definition(test_definition("leaf"), empty_source_info(), leaf);
+    let weak = session.weak_accessor();
+    let mut root = test_tool("root");
+    root.execute = Arc::new(move |_, _, _, _| {
+        let session = weak().expect("live session");
+        Box::pin(async move {
+            session
+                .execute_tool("leaf", serde_json::json!({}), Default::default())
+                .await
+                .expect("leaf");
+            AgentToolResult::text("root")
+        })
+    });
+    session.register_tool_definition(test_definition("root"), empty_source_info(), root);
+    session.set_active_tools_by_name(vec!["root".into(), "leaf".into()]);
+    // When
+    let result = session
+        .execute_tool("root", serde_json::json!({}), Default::default())
+        .await
+        .expect("root");
+    // Then
+    let nested = result.nested_calls.expect("nested record");
+    let call = &nested.calls[0];
+    let total = call.duration_ms.expect("duration");
+    let stages = [call.preflight_ms, call.execute_ms, call.after_ms];
+    assert!(stages.iter().all(Option::is_some));
+    assert_eq!(stages.iter().flatten().sum::<u64>(), total);
+    assert_eq!(call.slowest_handlers, Some(Vec::new()));
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_task_carrying_the_parent_invocation_records_its_tool_calls_on_the_parent() {
+    // Given
+    let session = test_session();
+    let mut leaf = test_tool("leaf");
+    leaf.execute = Arc::new(|_, _, _, _| Box::pin(async { AgentToolResult::text("leaf") }));
+    session.register_tool_definition(test_definition("leaf"), empty_source_info(), leaf);
+    let weak = session.weak_accessor();
+    let mut root = test_tool("root");
+    root.execute = Arc::new(move |_, _, _, _| {
+        let session = weak().expect("live session");
+        Box::pin(async move {
+            let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+            let parent =
+                maho_ext_api::current_parent_invocation().expect("the running tool's invocation");
+            let spawned = tokio::spawn(maho_ext_api::with_parent_invocation(parent, async move {
+                maho_ext_api::ExtensionSessionActions::execute_tool(
+                    &actions,
+                    "leaf",
+                    serde_json::json!({}),
+                    Default::default(),
+                )
+                .await
+                .is_ok()
+            }))
+            .await
+            .expect("spawned call");
+            assert!(spawned);
+            AgentToolResult::text("root")
+        })
+    });
+    session.register_tool_definition(test_definition("root"), empty_source_info(), root);
+    session.set_active_tools_by_name(vec!["root".into(), "leaf".into()]);
+    // When
+    let result = session
+        .execute_tool("root", serde_json::json!({}), Default::default())
+        .await
+        .expect("root");
+    // Then
+    let nested = result
+        .nested_calls
+        .expect("the spawned call is on the parent");
+    assert_eq!(nested.calls.len(), 1);
+    assert_eq!(nested.calls[0].name, "leaf");
+    assert!(nested.calls[0].id.ends_with("/1"));
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_carried_call_inside_a_sequential_nested_call_does_not_wait_on_its_own_queue() {
+    // Given
+    let session = test_session();
+    session
+        .agent
+        .set_tool_execution(maho_agent::types::ToolExecutionMode::Sequential);
+    let mut leaf = test_tool("leaf");
+    leaf.execute = Arc::new(|_, _, _, _| Box::pin(async { AgentToolResult::text("leaf") }));
+    session.register_tool_definition(test_definition("leaf"), empty_source_info(), leaf);
+    for (name, child) in [("middle", "leaf"), ("root", "middle")] {
+        let weak = session.weak_accessor();
+        let mut tool = test_tool(name);
+        tool.execute = Arc::new(move |_, _, _, _| {
+            let session = weak().expect("live session");
+            Box::pin(async move {
+                let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+                let parent = maho_ext_api::current_parent_invocation()
+                    .expect("the running tool's invocation");
+                let called =
+                    tokio::spawn(maho_ext_api::with_parent_invocation(parent, async move {
+                        maho_ext_api::ExtensionSessionActions::execute_tool(
+                            &actions,
+                            child,
+                            serde_json::json!({}),
+                            Default::default(),
+                        )
+                        .await
+                        .is_ok()
+                    }))
+                    .await
+                    .expect("spawned call");
+                assert!(called);
+                AgentToolResult::text(name)
+            })
+        });
+        session.register_tool_definition(test_definition(name), empty_source_info(), tool);
+    }
+    session.set_active_tools_by_name(vec!["root".into(), "middle".into(), "leaf".into()]);
+    // When
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.execute_tool("root", serde_json::json!({}), Default::default()),
+    )
+    .await
+    .expect("the carried calls finish")
+    .expect("root");
+    // Then
+    let nested = result.nested_calls.expect("nested record");
+    assert_eq!(nested.calls.len(), 2);
+    assert_eq!(nested.calls[1].id, format!("{}/1", nested.calls[0].id));
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn nested_execute_tool_records_real_calls_and_persists_parent_result() {
     // Given
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
@@ -1049,6 +1188,246 @@ async fn prompt_admission_receipt_precedes_provider_completion() {
     session.dispose().await;
     assert!(pending, "provider response remains pending");
     assert_eq!(admitted, [PromptDisposition::Started]);
+}
+
+type SeenInput = (
+    maho_ext_api::InputSource,
+    Option<maho_ext_api::StreamingBehavior>,
+    String,
+);
+
+/// Installs an `input` handler that takes session-control text (`handled`) or lets it through, and returns what it
+/// saw plus a channel that receives once per `input_disposition` event.
+async fn answer_session_control_inputs(
+    session: &AgentSession,
+    handled: bool,
+) -> (
+    Arc<Mutex<Vec<SeenInput>>>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let (settled, settled_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:session-control-offer>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Input,
+        vec![Arc::new(move |event, _| {
+            let recorded = recorded.clone();
+            Box::pin(async move {
+                let mut result = maho_ext_api::InputEventResult::Continue;
+                if let maho_ext_api::ExtensionEvent::Input(input) = event
+                    && input.source == maho_ext_api::InputSource::SessionControl
+                {
+                    lock(&recorded).push((
+                        input.source,
+                        input.streaming_behavior,
+                        input.text.clone(),
+                    ));
+                    if handled {
+                        result = maho_ext_api::InputEventResult::Handled;
+                    }
+                }
+                Ok(maho_ext_api::EventResult::Input(result))
+            })
+        })],
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::InputDisposition,
+        vec![Arc::new(move |event, _| {
+            // Only the offer's own outcome: the prompt that opened the run reports `Started` first.
+            if matches!(
+                event,
+                maho_ext_api::ExtensionEvent::InputDisposition {
+                    disposition: maho_ext_api::InputDisposition::Queued,
+                    ..
+                }
+            ) {
+                let _ = settled.send(());
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(session),
+        ))
+        .await;
+    (seen, settled_rx)
+}
+
+/// How many session-control deliveries still wait for the turn to end, wherever admission stored them.
+fn waiting_deliveries(session: &AgentSession) -> Vec<String> {
+    let mut waiting: Vec<String> = session
+        .state()
+        .pending_custom_messages
+        .iter()
+        .filter_map(custom_delivery_id)
+        .collect();
+    for queue in [
+        maho_agent::types::PendingQueue::Steering,
+        maho_agent::types::PendingQueue::FollowUp,
+    ] {
+        waiting.extend(
+            session
+                .agent
+                .queued_messages(queue)
+                .iter()
+                .filter_map(queued_delivery_id),
+        );
+    }
+    waiting
+}
+
+fn pending_provider_session() -> AgentSession {
+    let session = retry_session(Vec::new(), 0);
+    session.agent.set_stream_function(Arc::new(|_, _, _| {
+        maho_ai::utils::event_stream::create_assistant_message_event_stream()
+    }));
+    session
+}
+
+#[tokio::test]
+async fn a_delivery_admitted_while_a_question_waits_is_taken_as_its_answer() {
+    use std::{future::Future, task::Poll};
+    let session = pending_provider_session();
+    let (seen, _dispositions) = answer_session_control_inputs(&session, true).await;
+    let mut prompt = Box::pin(session.prompt(
+        "input",
+        PromptOptions {
+            session_title_prompt: Some(SessionTitlePrompt::Disabled),
+            ..Default::default()
+        },
+    ));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(prompt.as_mut().poll(cx).is_pending())).await;
+    assert!(
+        pending && session.is_streaming(),
+        "a run waits on its provider"
+    );
+    let retire_reader =
+        maho_ext_api::register_blocking_question_reader(&session.session_id(), Arc::new(|| true));
+    let (emitted, mut emitted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session
+        .external_admission
+        .on_emitted(Arc::new(move |id: &str| {
+            let _ = emitted.send(id.to_owned());
+        }));
+    let mut input = json!({"delivery_id":"ctl-1","text":"answer it","deliverAs":"steer"});
+    input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+    let admitted = session
+        .admit_external_message(&input, &json!({}))
+        .expect("admit");
+    assert_eq!(admitted["kind"], "steered");
+    assert_eq!(waiting_deliveries(&session), ["ctl-1"]);
+    // Custody opens a ticket for the delivery and stamps it on the stored message, as the queue path does.
+    let ticket = session
+        .with_work_obligations(|registry| {
+            let token = registry.open(
+                "delivery:ctl-1",
+                crate::work_custody_record::ObligationKind::Background,
+                None,
+            );
+            token.ticket(registry)
+        })
+        .expect("ticket");
+    {
+        let mut state = session.state();
+        let stored = state
+            .pending_custom_messages
+            .first_mut()
+            .expect("the delivery waits among the pending custom messages");
+        stored.details.as_mut().expect("delivery details")["ticketId"] = json!(ticket);
+    }
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), emitted_rx.recv())
+        .await
+        .expect("the handled delivery settles");
+    assert_eq!(settled.as_deref(), Some("ctl-1"));
+    assert_eq!(
+        *lock(&seen),
+        vec![(
+            maho_ext_api::InputSource::SessionControl,
+            Some(maho_ext_api::StreamingBehavior::Steer),
+            "answer it".to_owned()
+        )]
+    );
+    assert!(
+        waiting_deliveries(&session).is_empty(),
+        "an answer is not also a steer"
+    );
+    assert!(!session.external_admission.holds_queued("ctl-1"));
+    assert!(matches!(
+        session.with_work_obligations(|registry| registry.admission(&ticket)),
+        crate::work_obligations::TicketAdmission::Closed
+    ));
+    drop(prompt);
+    retire_reader();
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn an_unhandled_delivery_returns_to_the_place_it_left() {
+    use std::{future::Future, task::Poll};
+    let session = pending_provider_session();
+    let (seen, mut dispositions) = answer_session_control_inputs(&session, false).await;
+    let mut prompt = Box::pin(session.prompt(
+        "input",
+        PromptOptions {
+            session_title_prompt: Some(SessionTitlePrompt::Disabled),
+            ..Default::default()
+        },
+    ));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(prompt.as_mut().poll(cx).is_pending())).await;
+    assert!(
+        pending && session.is_streaming(),
+        "a run waits on its provider"
+    );
+    // Only the first delivery is admitted while a question waits, so only it is offered; the second must keep
+    // its place behind it.
+    let question_waits = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reading = question_waits.clone();
+    let retire_reader = maho_ext_api::register_blocking_question_reader(
+        &session.session_id(),
+        Arc::new(move || reading.load(Ordering::SeqCst)),
+    );
+    for (id, text) in [("ctl-2", "first"), ("ctl-3", "second")] {
+        let mut input = json!({"delivery_id":id,"text":text,"deliverAs":"steer"});
+        input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+        let admitted = session
+            .admit_external_message(&input, &json!({}))
+            .expect("admit");
+        assert_eq!(admitted["kind"], "steered");
+        question_waits.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(waiting_deliveries(&session), ["ctl-2", "ctl-3"]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), dispositions.recv())
+        .await
+        .expect("the unhandled delivery is reported queued");
+    assert_eq!(
+        *lock(&seen),
+        vec![(
+            maho_ext_api::InputSource::SessionControl,
+            Some(maho_ext_api::StreamingBehavior::Steer),
+            "first".to_owned()
+        )]
+    );
+    assert_eq!(
+        waiting_deliveries(&session),
+        ["ctl-2", "ctl-3"],
+        "the offered delivery is back in front of the one admitted after it"
+    );
+    assert!(session.external_admission.holds_queued("ctl-2"));
+    assert!(session.external_admission.holds_queued("ctl-3"));
+    drop(prompt);
+    retire_reader();
+    session.dispose().await;
 }
 
 #[tokio::test]
@@ -19287,6 +19666,7 @@ async fn prompt_size_prefix_request_does_not_hold_extension_runner_lock_across_a
         vec![maho_ext_api::ExtensionHandlerOptions {
             preview_safe: true,
             mutates_messages: None,
+            tools: None,
         }],
     );
     extension.handlers.insert(

@@ -58,7 +58,7 @@ impl Extension for NestedAgentsMd {
             }),
         );
         let shared = Arc::clone(&state);
-        api.on(
+        api.on_with_options(
             EventKind::ToolResult,
             Arc::new(move |event, ctx| {
                 let shared = Arc::clone(&shared);
@@ -132,6 +132,10 @@ impl Extension for NestedAgentsMd {
                     }))
                 })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                tools: Some(&["read"]),
+                ..Default::default()
+            },
         );
         for kind in [EventKind::SessionCompact, EventKind::SessionShutdown] {
             let shared = Arc::clone(&state);

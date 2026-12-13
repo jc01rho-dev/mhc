@@ -95,6 +95,29 @@ fn image_only_has_no_preview() {
     )];
     assert_eq!(tool_call_result_preview(&result), None);
 }
+/// senpi#7209: the model-only empty-output placeholder is not a preview line.
+#[test]
+fn empty_output_placeholder_has_no_preview() {
+    let result = maho_ext_api::AgentToolResult {
+        content: vec![maho_tools::model_only_text::empty_output_placeholder_block()],
+        ..maho_ext_api::AgentToolResult::text("")
+    };
+    assert_eq!(tool_call_result_preview(&result), None);
+}
+/// senpi#7209: injected model-only context before visible output does not become the preview.
+#[test]
+fn injected_context_before_visible_output_previews_the_output() {
+    let mut result = maho_ext_api::AgentToolResult::text("visible");
+    result.content.insert(
+        0,
+        maho_ext_api::ContentBlock::Text(maho_ai::types::TextContent {
+            text: "<nested-agents>context</nested-agents>".into(),
+            audience: Some(maho_ai::types::TextAudience::Model),
+            text_signature: None,
+        }),
+    );
+    assert_eq!(tool_call_result_preview(&result), Some("visible".into()));
+}
 #[test]
 fn enriched_calls_stop_at_cap_but_metrics_continue() {
     let mut capture = ToolCallCapture {

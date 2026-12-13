@@ -11,6 +11,7 @@ use super::types::{
     AgentSessionSource, ProjectCandidate, RecentSessionOutcome, RecentSessionsQuery, ScanCounts,
     SessionHistoryOptions,
 };
+use crate::failure_kind::describe_io_failure;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SessionHistoryScanSource {
@@ -196,7 +197,7 @@ pub fn scan_session_history(
             continue;
         };
         if let Err(error) = digest_store.put(&scan_id, &digest) {
-            failure = Some(error.to_string());
+            failure = Some(describe_io_failure(&error));
             break;
         }
         let item = SessionScanItem {
@@ -348,11 +349,7 @@ mod tests {
         );
         let last = events.last().ok_or("no events")?;
         assert_eq!(last.kind, ScanEventKind::SourceFailed);
-        assert!(
-            last.error
-                .as_deref()
-                .is_some_and(|e| e.starts_with("invalid scanId: "))
-        );
+        assert_eq!(last.error.as_deref(), Some("EINVAL"));
         Ok(())
     }
 }

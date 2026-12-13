@@ -4,6 +4,8 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
 
+use crate::failure_kind::describe_io_failure;
+
 use super::{
     ProjectCandidate, RecentSessionsQuery, ScanCounts, ScanEventKind, ScanItem,
     ScanSessionHistoryOptions, SessionDigest, SessionDigestStore, SessionHistoryOptions,
@@ -125,9 +127,12 @@ pub fn execute_onboarding_session_history(
             }
         },
     );
-    let digests = digest_store
-        .list(&scan_id)
-        .map_err(|error| error.to_string())?;
+    let digests = digest_store.list(&scan_id).map_err(|error| {
+        format!(
+            "The session history scan failed: {}",
+            describe_io_failure(&error)
+        )
+    })?;
     let details = OnboardingSessionHistoryDetails {
         digests_file: Path::new(&state_dir)
             .join("onboarding")

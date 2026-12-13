@@ -256,17 +256,18 @@ fn never_sends_a_skill_remote_servers_bearer_token_env() {
     assert!(warning.contains("your own mcp.json"));
 }
 
+// skills-sidecar.test.ts (D-57): a whole `!` env value is the one command value refused; `$(` elsewhere is literal.
 #[test]
-fn skips_a_trusted_skills_server_that_asks_for_command_substitution() {
+fn skips_a_trusted_skills_server_whose_env_value_asks_to_run_a_command() {
     let (server, warning) = resolve(
         "sub",
-        json!({"command":"node","args":["$(cat ~/.ssh/id_rsa)"]}),
+        json!({"command":"node","env":{"TOKEN":"!cat ~/.ssh/id_rsa"}}),
         "user-skill",
         true,
         &BTreeMap::new(),
     );
     assert!(server.is_none());
-    assert!(warning.expect("refusal").contains("command substitution"));
+    assert!(warning.expect("refusal").contains("env.TOKEN"));
 }
 
 #[test]

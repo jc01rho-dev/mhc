@@ -445,7 +445,10 @@ async fn begin_authorization_inner(
             authorization_url: None,
         });
     }
-    let client_info = match provider.client_information_async().await? {
+    let client_info = match provider
+        .client_information_async(&info.authorization_server_metadata)
+        .await?
+    {
         Some(info) => info,
         None => {
             let endpoint = info
@@ -549,7 +552,7 @@ pub async fn finish_authorization(
     assert_authorization_response_issuer(provider, iss).await?;
     let (info, issuer) = trusted_discover(provider, client).await?;
     let client_info = provider
-        .client_information_async()
+        .client_information_async(&info.authorization_server_metadata)
         .await?
         .ok_or_else(|| OAuthRequestError::Invalid("OAuth client is not registered".into()))?;
     let mut form = vec![
@@ -699,15 +702,18 @@ pub async fn client_credentials_grant(
 ) -> Result<(), OAuthRequestError> {
     let (info, issuer) = trusted_discover(provider, client).await?;
     provider.bind_issuer_async(&issuer).await?;
-    let information = provider.client_information_async().await?.ok_or_else(|| {
-        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
-            OAuthFailureKind::NeedsAuth,
-            format!(
-                "MCP server {} client_credentials requires a clientId.",
-                provider.store.server_name
-            ),
-        )))
-    })?;
+    let information = provider
+        .client_information_async(&info.authorization_server_metadata)
+        .await?
+        .ok_or_else(|| {
+            OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+                OAuthFailureKind::NeedsAuth,
+                format!(
+                    "MCP server {} client_credentials requires a clientId.",
+                    provider.store.server_name
+                ),
+            )))
+        })?;
     let mut form = vec![("grant_type".into(), "client_credentials".into())];
     if let Some(scopes) = provider.effective_scopes() {
         form.push(("scope".into(), scopes.join(" ")));

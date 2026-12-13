@@ -86,9 +86,9 @@ async fn authorize_tool_call(
 ) -> Result<Option<ToolCallEventResult>, ExtensionFailure> {
     let home = home_dir()?;
     // The parser may call back into the host (definition resolver, custom permission parsers): run it unlocked.
-    let Some(registry) = lock_state(state)
+    let Some((registry, preset_bound)) = lock_state(state)
         .as_ref()
-        .map(|policy| policy.registry.clone())
+        .map(|policy| (policy.registry.clone(), policy.preset_bound))
     else {
         return Ok(None);
     };
@@ -98,6 +98,12 @@ async fn authorize_tool_call(
         (&ctx.cwd, std::path::Path::new(&home)),
     );
     for parsed in requests {
+        // The auto allowlist judges the parsed request itself, so it runs before `parsed` moves into the
+        // `Request` below (senpi index.ts passes `approveBlanketAsk` into the same ask).
+        let approve_blanket_ask = preset_bound
+            && crate::auto_policy::decide_auto(&event.tool_name, &event.input, &parsed, &ctx.cwd)
+                .await
+                .approve_blanket_ask;
         let mut metadata = event.input.as_object().cloned().unwrap_or_default();
         metadata.insert("toolName".into(), event.tool_name.clone().into());
         let path = metadata
@@ -125,12 +131,12 @@ async fn authorize_tool_call(
         let mut request = types::Request::new(
             format!("permission-{}", counter.fetch_add(1, Ordering::Relaxed) + 1),
             ctx.session_manager.session_id().into(),
-            parsed.permission,
-            parsed.patterns,
-            parsed.always,
+            parsed.permission.clone(),
+            parsed.patterns.clone(),
+            parsed.always.clone(),
             metadata,
         );
-        request.original_paths = parsed.original_paths;
+        request.original_paths = parsed.original_paths.clone();
         request.wider_always = parsed.wider_always.map(|scope| types::WiderAlways {
             label: scope.label,
             patterns: scope.patterns,
@@ -142,14 +148,16 @@ async fn authorize_tool_call(
             call_id: event.tool_call_id.clone(),
             parent_call_id: event.parent_tool_call_id.clone(),
         });
-        let ask = service::AskOptions {
-            auto_approve_ask: parsed.auto_approve_ask,
-            rule_aliases: parsed.rule_aliases,
-        };
         let (future, pending, preset_bound) = {
             let mut guard = lock_state(state);
             let Some(policy) = guard.as_mut() else {
                 return Ok(None);
+            };
+            let ask = service::AskOptions {
+                auto_approve_ask: parsed.auto_approve_ask,
+                rule_aliases: parsed.rule_aliases.clone(),
+                preset_bound: policy.preset_bound,
+                approve_blanket_ask,
             };
             let future = policy.service.ask_with(request.clone(), ask);
             let pending = policy
@@ -296,7 +304,8 @@ impl Extension for PermissionSystem {
                 let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir);
                 let rt = runtime.clone();
                 registry.set_definition_resolver(Arc::new(move |name: &str| rt.live_tool_definition(name)));
-                *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved,cwd:ctx.cwd.clone()});
+                let active_preset=types::ActivePermissionPreset{name:preset_in_force,layer:resolved.preset_layer};
+                *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::with_preset(rules.clone(),approved,events::PermissionEventEmitter{bus},Some(active_preset)).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved,cwd:ctx.cwd.clone()});
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
                 if let Some(notice)=&resolved.notice{ctx.ui.notify(notice,maho_ext_api::NotificationType::Warning);}
