@@ -250,18 +250,120 @@ const NETWORK_URL_SCHEMES: [&str; 12] = [
     "http", "https", "ftp", "ftps", "sftp", "ssh", "git", "ws", "wss", "s3", "gs", "smb",
 ];
 
-fn is_network_url(token: &str) -> bool {
-    let Some((scheme, rest)) = token.split_once("://") else {
+fn is_scheme_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')
+}
+
+fn is_network_url_at(chars: &[char], start: usize) -> bool {
+    let Some(&first) = chars.get(start) else {
         return false;
     };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    let mut end = start + 1;
+    while end < chars.len() && is_scheme_char(chars[end]) {
+        end += 1;
+    }
+    // A scheme of two or more letters keeps a drive (`C://`) out; `file:` names a local path and
+    // is not a network scheme, so it stays visible.
+    if end - start < 2 || end + 3 > chars.len() || !starts_with_at(&chars[end..], "://") {
+        return false;
+    }
+    let scheme: String = chars[start..end].iter().collect();
+    // Fork divergence (preserved): only reviewed network schemes are blanked, so an unknown
+    // scheme (`ab://../../x`) stays visible to the guard instead of being classified as a URL.
     NETWORK_URL_SCHEMES
         .iter()
         .any(|known| scheme.eq_ignore_ascii_case(known))
-        && !rest.is_empty()
+}
+
+fn starts_with_at(chars: &[char], prefix: &str) -> bool {
+    chars.len() >= prefix.len()
+        && chars[..prefix.len()]
+            .iter()
+            .zip(prefix.chars())
+            .all(|(ch, expected)| *ch == expected)
+}
+
+fn starts_local_path(chars: &[char]) -> bool {
+    match chars.first() {
+        Some('/') | Some('~') => true,
+        Some('$') => {
+            starts_with_at(chars, "$HOME")
+                || starts_with_at(chars, "${HOME}")
+                || starts_with_at(chars, "$env:USERPROFILE")
+        }
+        Some('%') => starts_with_at(chars, "%USERPROFILE%"),
+        Some(ch) if ch.is_ascii_alphabetic() => {
+            chars.get(1).copied() == Some(':') && matches!(chars.get(2).copied(), Some('/' | '\\'))
+        }
+        _ => false,
+    }
+}
+
+/// The command with every network URL token blanked, classified token by token rather than by one
+/// pattern over the whole text (upstream `withoutNetworkUrls`, senpi#3404 review of #5533): a
+/// quoted URL runs to its closing quote (its query may hold `&`, `;` or `=`), an unquoted one to
+/// whitespace or an unquoted shell metacharacter. Either ends at a comma that starts a local path,
+/// so a brace or comma alternative next to the URL is still extracted as a local operand. A
+/// backslash escapes the next character exactly as `extract_command_paths` reads it, so an escaped
+/// quote (`it\'s`) never opens a quote that would let a URL run past an unquoted metacharacter.
+fn without_network_urls(command: &str) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let mut out = String::with_capacity(command.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if escaped || ch == '\\' {
+            escaped = !escaped;
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        let at_scheme_start = index == 0 || !is_scheme_char(chars[index - 1]);
+        if at_scheme_start && is_network_url_at(&chars, index) {
+            let mut end = index;
+            while end < chars.len() {
+                let next = chars[end];
+                if next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '`' {
+                    break;
+                }
+                let ends_quoted = quote.is_some_and(|open| open == next);
+                if ends_quoted
+                    || (quote.is_none()
+                        && matches!(
+                            next,
+                            ';' | '|' | '&' | '<' | '>' | '(' | ')' | '"' | '\'' | '}'
+                        ))
+                {
+                    break;
+                }
+                if next == ',' && starts_local_path(&chars[end + 1..]) {
+                    break;
+                }
+                end += 1;
+            }
+            out.push_str(&" ".repeat(end - index));
+            index = end;
+            continue;
+        }
+        match quote {
+            Some(open) if ch == open => quote = None,
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            _ => {}
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
 }
 
 /// Path-like shell tokens (external or not), plus bare credential file names.
 pub fn extract_command_paths(command: &str) -> Vec<String> {
+    let command = without_network_urls(command);
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quote = None;
@@ -322,9 +424,6 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
                 || token.starts_with("..\\")
                 || token.contains('/')
                 || token.contains('\\');
-            if is_network_url(&token) {
-                return None;
-            }
             let credential_name = index > 0 && (token == "auth.json" || token == "auth.json.lock");
             if index == 0 && !pathlike {
                 return None;
@@ -382,6 +481,57 @@ mod tests {
         }
         assert!(extract_command_paths("curl HTTPS://host.example/a").is_empty());
         assert!(extract_command_paths("curl s3://bucket/key").is_empty());
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_hide_the_text_after_a_url() {
+        // An escaped quote opens nothing in the shell, so the URL ends at the unquoted `;` and the
+        // command after it stays visible to the path scan instead of being blanked with the URL.
+        for command in [
+            "echo it\\'s https://x;cat</outside/secret",
+            "echo \\\"x https://x;cat</outside/secret",
+        ] {
+            let visible = without_network_urls(command);
+            assert!(
+                visible.ends_with(";cat</outside/secret"),
+                "{command} blanked past the URL: {visible:?}"
+            );
+            assert!(!visible.contains("https://"), "{visible:?}");
+        }
+    }
+
+    #[test]
+    fn url_tokens_are_classified_as_whole_tokens() {
+        // Upstream senpi#3404 (review of #5533): a URL token is classified as a whole; a quoted
+        // query keeps its separators, so no `//host/share` tail of a query value is left behind.
+        for command in [
+            "https://docs.z.ai/devpack/overview",
+            "fetch(\"https://host.example/a/b\")",
+            "curl \"https://host.example/a?x=1&next=//other.example/share\"",
+            "curl 'https://host.example/a?x=1;y=/b/c'",
+            "curl https://host.example/a,b/c",
+        ] {
+            assert!(
+                extract_command_paths(command).is_empty(),
+                "{command} is one URL token and must yield no target"
+            );
+        }
+        // A brace or comma alternative, or a path after a quoted URL, stays a local operand.
+        for command in [
+            "cp {https://host.example/a,/old/project/file} dest",
+            "fetch-all https://host.example/a,/old/project/file",
+            "note \"see https://host.example/a /old/project/file\"",
+        ] {
+            let paths = extract_command_paths(command);
+            assert!(
+                paths.iter().any(|path| path.contains("/old/project/file")),
+                "{command} must keep the local operand next to the URL: {paths:?}"
+            );
+            assert!(
+                !paths.iter().any(|path| path.contains("https://")),
+                "{command} must not keep the URL as a path: {paths:?}"
+            );
+        }
     }
 
     #[cfg(windows)]
