@@ -319,6 +319,8 @@ pub enum PromptDisposition {
 pub struct KeptPersonPending {
     ended: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
+    /// Set by the one call that runs the kept input: a release and a run end racing on two tasks run it once.
+    fired: std::sync::atomic::AtomicBool,
     session: Arc<dyn Fn() -> Option<AgentSession> + Send + Sync>,
 }
 impl KeptPersonPending {
@@ -334,6 +336,18 @@ impl KeptPersonPending {
     fn maybe_run(&self) {
         if !self.ended.load(std::sync::atomic::Ordering::SeqCst)
             || !self.released.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        if self
+            .fired
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
         {
             return;
         }
@@ -9511,6 +9525,7 @@ impl AgentSession {
         let pending = Arc::new(KeptPersonPending {
             ended: std::sync::atomic::AtomicBool::new(false),
             released: std::sync::atomic::AtomicBool::new(false),
+            fired: std::sync::atomic::AtomicBool::new(false),
             session: self.weak_accessor(),
         });
         *lock(&self.stop_kept_person_input) = Some(Arc::clone(&pending));
