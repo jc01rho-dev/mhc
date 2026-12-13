@@ -309,6 +309,35 @@ async fn cancelling_session_stream_awaits_pending_header_setup_destruction() {
     session.dispose().await;
 }
 
+#[test]
+fn a_sign_in_required_cause_reaches_clients_with_its_account_labels() {
+    // senpi#7214: a local sign-in requirement is published as `sign_in_required` with the affected account
+    // labels, never as the provider rejecting these credentials.
+    let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    assistant.stop_reason = StopReason::Error;
+    assistant.error_cause = Some(maho_ai::types::AssistantErrorCause::SignInRequired {
+        account_names: vec!["alpha".into()],
+    });
+    let messages = vec![AgentMessage::from(maho_ai::types::Message::Assistant(
+        std::sync::Arc::new(assistant),
+    ))];
+
+    let failure = crate::provider_failure::provider_failure_of(&messages, None).expect("failure");
+
+    assert_eq!(
+        failure.category,
+        crate::provider_failure::ProviderFailureCategory::SignInRequired
+    );
+    assert_eq!(failure.account_names, Some(vec!["alpha".to_owned()]));
+    assert_eq!(
+        (failure.reason.as_str(), failure.action.as_str()),
+        (
+            "the provider requires a new sign-in",
+            "sign in again with the provider"
+        )
+    );
+}
+
 #[tokio::test]
 async fn message_end_replacement_retains_typed_error_cause_through_persistence() {
     // Given

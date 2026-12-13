@@ -734,6 +734,14 @@ pub fn stream_anthropic_subscription(
                 mapper.output.error_message = Some(message);
                 mapper.output.provider_diagnostic =
                     crate::provider_diagnostic::pool_refusal_diagnostic(&error);
+                // A local sign-in requirement travels as its own cause, never as rejected credentials
+                // (senpi#7214): the client then says `sign_in_required` with the accounts that need it.
+                if !aborted
+                    && let Some(required) =
+                        error.downcast_ref::<crate::sign_in_again::ClaudeSignInRequiredError>()
+                {
+                    mapper.output.error_cause = Some(required.cause());
+                }
                 crate::cold_seed_budget::mark_cold_seed_overflow(
                     &mut mapper.output,
                     context_window,
