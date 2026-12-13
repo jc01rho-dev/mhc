@@ -7,6 +7,23 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+/// What one authorization flow redirected the user with, recorded before the redirect next to its PKCE verifier
+/// (RFC 9207, senpi#7859): the answer is checked against, and its code redeemed at, this authorization server only,
+/// whatever discovery names by the time the answer arrives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthorizationFlow {
+    pub issuer: String,
+    pub authorization_server_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_server_metadata: Option<Value>,
+    pub iss_parameter_supported: bool,
+    pub resource: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+}
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStoredAuth {
@@ -18,6 +35,9 @@ pub struct McpStoredAuth {
     pub client_info: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_verifier: Option<String>,
+    /// The flow record written with `code_verifier` by the flow that started this sign-in (senpi#7859).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_flow: Option<McpAuthorizationFlow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
