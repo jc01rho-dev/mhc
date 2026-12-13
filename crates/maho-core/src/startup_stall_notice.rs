@@ -237,8 +237,14 @@ fn write_stderr_best_effort(line: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// A clock the test advances by hand, so every line is asserted at an exact instant.
+    /// A clock the test advances by hand, so every line is asserted at an exact instant. Its state is
+    /// shared (`Arc`) so a scheduled timer keeps a handle of its own to drop its pending entry with.
+    #[derive(Clone)]
     struct ManualClock {
+        state: Arc<ManualClockState>,
+    }
+
+    struct ManualClockState {
         current: Mutex<Instant>,
         pending: Mutex<Vec<(u64, Instant, Arc<dyn Fn() + Send + Sync>)>>,
         next_id: Mutex<u64>,
@@ -247,17 +253,19 @@ mod tests {
     impl ManualClock {
         fn start(start: Instant) -> Self {
             Self {
-                current: Mutex::new(start),
-                pending: Mutex::new(Vec::new()),
-                next_id: Mutex::new(0),
+                state: Arc::new(ManualClockState {
+                    current: Mutex::new(start),
+                    pending: Mutex::new(Vec::new()),
+                    next_id: Mutex::new(0),
+                }),
             }
         }
 
         fn advance(&self, delta: Duration) {
-            let target = *self.current.lock().expect("clock") + delta;
+            let target = *self.state.current.lock().expect("clock") + delta;
             loop {
                 let due = {
-                    let mut pending = self.pending.lock().expect("pending");
+                    let mut pending = self.state.pending.lock().expect("pending");
                     let next = pending
                         .iter()
                         .enumerate()
@@ -267,31 +275,35 @@ mod tests {
                     next.map(|index| pending.remove(index))
                 };
                 let Some((_, at, callback)) = due else { break };
-                *self.current.lock().expect("clock") = at;
+                *self.state.current.lock().expect("clock") = at;
                 callback();
             }
-            *self.current.lock().expect("clock") = target;
+            *self.state.current.lock().expect("clock") = target;
         }
 
         fn cancel(&self, id: u64) {
-            self.pending
+            self.state
+                .pending
                 .lock()
                 .expect("pending")
                 .retain(|(entry, _, _)| *entry != id);
         }
+    }
 
-        fn schedule_next(
-            self: &Arc<Self>,
-            callback: Arc<dyn Fn() + Send + Sync>,
-            after: Duration,
-        ) -> StallTimer {
-            let at = *self.current.lock().expect("clock") + after;
+    impl StartupStallClock for ManualClock {
+        fn now(&self) -> Instant {
+            *self.state.current.lock().expect("clock")
+        }
+
+        fn schedule(&self, callback: Arc<dyn Fn() + Send + Sync>, after: Duration) -> StallTimer {
+            let at = self.now() + after;
             let id = {
-                let mut next = self.next_id.lock().expect("id");
+                let mut next = self.state.next_id.lock().expect("id");
                 *next += 1;
                 *next
             };
-            self.pending
+            self.state
+                .pending
                 .lock()
                 .expect("pending")
                 .push((id, at, callback));
@@ -300,29 +312,17 @@ mod tests {
         }
     }
 
-    /// The trait is implemented for `Arc<ManualClock>`: `schedule` hands the timer a handle of its own to
-    /// drop the pending entry with, so the clock has to be shared before it is scheduled against.
-    impl StartupStallClock for Arc<ManualClock> {
-        fn now(&self) -> Instant {
-            *self.current.lock().expect("clock")
-        }
-
-        fn schedule(&self, callback: Arc<dyn Fn() + Send + Sync>, after: Duration) -> StallTimer {
-            self.schedule_next(callback, after)
-        }
+    /// The notice takes a `dyn` clock; a test's manual clock is one.
+    fn startup_clock(clock: &ManualClock) -> Arc<dyn StartupStallClock> {
+        Arc::new(clock.clone())
     }
 
-    /// The notice takes a `dyn` clock; a test's shared manual clock is one.
-    fn startup_clock(clock: &Arc<ManualClock>) -> Arc<dyn StartupStallClock> {
-        clock.clone()
-    }
-
-    fn manual_clock(start: Instant) -> Arc<ManualClock> {
-        Arc::new(ManualClock::start(start))
+    fn manual_clock(start: Instant) -> ManualClock {
+        ManualClock::start(start)
     }
 
     fn arm(
-        clock: &Arc<ManualClock>,
+        clock: &ManualClock,
         phase: Option<TimedPhase>,
     ) -> (StartupStallNotice, Arc<Mutex<Vec<String>>>) {
         let lines = Arc::new(Mutex::new(Vec::new()));
