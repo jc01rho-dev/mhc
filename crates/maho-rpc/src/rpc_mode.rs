@@ -451,6 +451,48 @@ mod drain_tests {
             "{\"type\":\"agent_start\"}\n{\"type\":\"agent_end\"}\n"
         );
     }
+    /// senpi#7658 (rpc-invalid-stream-event.test.ts): through the pump itself, an unprojectable stream event ends
+    /// the host with exit code 1 while input is still open (no EOF, no command read), so later input is never
+    /// processed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_invalid_stream_event_ends_the_pump_with_exit_code_1_before_later_input() {
+        let session = crate::connection_handler::test_support::session();
+        let handler = crate::connection_handler::RpcConnectionHandler::create(
+            session,
+            std::sync::Arc::new(|_| {}),
+            Vec::new(),
+        )
+        .await;
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let assistant =
+            serde_json::json!({"role":"assistant","content":[],"usage":{"totalTokens":20}});
+        events_tx
+            .send(Ok(serde_json::json!({"type":"message_update","sessionId":"session-a","message":assistant,
+                "assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"partial":assistant}})))
+            .unwrap();
+        // Input stays open with nothing written: the exit is driven by the event branch alone.
+        let (_input_write, input_read) = tokio::io::duplex(8192);
+        let mut output = Vec::new();
+        let mut signal = std::future::pending::<i32>();
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            pump(&handler, input_read, &mut output, &mut events, &mut signal),
+        )
+        .await
+        .expect("the pump ends on the invalid event")
+        .unwrap();
+        assert_eq!(code, 1);
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "only the refusal is written: {text}");
+        let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(record["type"], "response");
+        assert_eq!(record["command"], "prompt");
+        assert_eq!(record["success"], false);
+        assert_eq!(record["errorCode"], "invalid_stream_event");
+        assert_eq!(record["sessionId"], "session-a");
+    }
 }
 #[cfg(test)]
 mod tests {
