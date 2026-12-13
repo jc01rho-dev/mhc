@@ -1935,6 +1935,11 @@ impl HostCore {
         connection: Option<&str>,
         line: &str,
     ) -> Result<(), String> {
+        let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+        let _answer_watch = self.answered.watch(
+            connection,
+            parsed.as_ref().and_then(|value| value["id"].as_str()),
+        );
         match self.handle_line(connection, line).await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -1960,7 +1965,9 @@ impl HostCore {
         let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
-        if self.answered.was_answered(connection, id) {
+        // Check-and-claim in one lock: the failure answer takes this id's slot atomically, so a handler answer
+        // cannot slip between the check and the write and duplicate it.
+        if !self.answered.claim_answer(connection, id) {
             return;
         }
         self.respond(
@@ -2229,9 +2236,6 @@ impl HostCore {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             SessionlessGuard(&self.sessionless_requests)
         });
-        // senpi#6545 `answerLine`: the watch runs to the end of this line; an answer taken under the request's id
-        // while it ran keeps a later handler failure from answering it a second time.
-        let _answer_watch = self.answered.watch(connection, command.id.as_deref());
         // senpi router `handle`: every routed request counts against its session until it answers, so a
         // release can tell other work from itself.
         let _request = self.begin_request(command.session_id.as_deref());
@@ -5951,6 +5955,10 @@ impl HostCore {
     }
     /// `attach_session`: a caller presenting the run's key becomes its answerer; the reply says whether it is one
     /// (senpi#7572 `attachAnswerer`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "senpi attachAnswerer's inputs, one per attach field"
+    )]
     async fn attach_session_answerer(
         self: &std::sync::Arc<Self>,
         connection: Option<&str>,
@@ -6054,30 +6062,30 @@ impl HostCore {
                 let session_id = session_id.to_owned();
                 tokio::spawn(async move {
                     let bindings = bindings.lock().await;
-                    if let Some(binding) = bindings.get(&session_id) {
-                        if answerers.tracks(&session_id) {
-                            let attached = fanout
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .targets
-                                .attached_connections(&session_id);
-                            let present = answerers.answerer_attached(
-                                &session_id,
-                                attached
-                                    .iter()
-                                    .map(|id| Some(id.as_str()))
-                                    .chain(std::iter::once(None)),
-                            );
-                            binding.set_answerer_presence(present);
-                        }
+                    if let Some(binding) = bindings.get(&session_id)
+                        && answerers.tracks(&session_id)
+                    {
+                        let attached = fanout
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .targets
+                            .attached_connections(&session_id);
+                        let present = answerers.answerer_attached(
+                            &session_id,
+                            attached
+                                .iter()
+                                .map(|id| Some(id.as_str()))
+                                .chain(std::iter::once(None)),
+                        );
+                        binding.set_answerer_presence(present);
                     }
                 });
             }
         }
-        if let Some(workers) = &self.workers {
-            if let Some(worker) = workers.worker(session_id) {
-                worker.set_answerer_presence(present);
-            }
+        if let Some(workers) = &self.workers
+            && let Some(worker) = workers.worker(session_id)
+        {
+            worker.set_answerer_presence(present);
         }
     }
 
@@ -7160,14 +7168,24 @@ impl AnsweredRequests {
                 connection == &watch.connection && id == &watch.id && *answered
             })
     }
-    /// Whether `connection` already took an answer under `id` (asked by the one place that answers a throw).
-    fn was_answered(&self, connection: Option<&str>, id: &str) -> bool {
+    /// Claims `connection`'s answer slot for `id` in the same lock acquisition that checks it: the one place
+    /// that answers a throw takes the slot atomically, so a handler answer racing the failure answer cannot both
+    /// be written. `false` when the slot was already taken.
+    fn claim_answer(&self, connection: Option<&str>, id: &str) -> bool {
         let connection = connection.unwrap_or_default();
-        lock(&self.watching)
-            .iter()
-            .any(|(watched, watched_id, answered)| {
-                watched.as_str() == connection && watched_id == id && *answered
-            })
+        let mut watching = lock(&self.watching);
+        for (watched, watched_id, answered) in watching.iter_mut() {
+            if watched.as_str() == connection && watched_id == id {
+                if *answered {
+                    return false;
+                }
+                *answered = true;
+                return true;
+            }
+        }
+        // No watch is live for this id (the caller is outside `handle`'s watch span): nothing was taken, and the
+        // failure answer is the only one, so claim it outright.
+        true
     }
     /// `connection` took a `type:"response"` value under `id` for writing.
     fn taken(&self, connection: Option<&str>, id: Option<&str>) {
@@ -11692,7 +11710,14 @@ mod tests {
         assert!(!ledger.answered(&watch));
         ledger.taken(Some("c"), Some("r1"));
         assert!(ledger.answered(&watch));
-        assert!(ledger.was_answered(Some("c"), "r1"));
+        // Check-and-claim is atomic: a slot the handler already took cannot be claimed for a failure answer, and
+        // a slot claimed once cannot be claimed again.
+        assert!(!ledger.claim_answer(Some("c"), "r1"));
+        let claimed = ledger.watch(Some("c"), Some("r2")).expect("watch");
+        assert!(ledger.claim_answer(Some("c"), "r2"));
+        assert!(!ledger.claim_answer(Some("c"), "r2"));
+        assert!(ledger.answered(&claimed));
+        drop(claimed);
         drop(watch);
         assert!(lock(&ledger.watching).is_empty());
         assert!(ledger.watch(Some("c"), None).is_none());
@@ -11750,6 +11775,87 @@ mod tests {
         assert_eq!(first["errorData"]["detail"], "the handler failed");
         drop(lines);
         drop(client_read);
+    }
+    /// senpi#6545 `answerLine` through the real `handle` wrapper: the watch the wrapper takes for the line covers
+    /// the routed handler, so the handler's own answer is the one answer for its id, and the watch is released when
+    /// each line is done. A sentinel request sent after it is answered with no second answer for that id before it:
+    /// one connection's answers are queued in order, so a duplicate written while the first line ran would arrive
+    /// ahead of the sentinel's.
+    #[tokio::test]
+    async fn handle_takes_the_handlers_answer_once_through_its_own_watch() {
+        use tokio::io::AsyncBufReadExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        // Every record up to and including the answer to `id`, in arrival order.
+        async fn through(
+            client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+            id: &str,
+        ) -> Vec<serde_json::Value> {
+            let mut records = Vec::new();
+            loop {
+                let mut line = String::new();
+                let read = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    client.read_line(&mut line),
+                )
+                .await
+                .expect("a record in time")
+                .expect("the connection stays readable");
+                assert!(read > 0, "the connection stays open");
+                let record: serde_json::Value = serde_json::from_str(&line).expect("a JSON record");
+                let done = record["id"] == id;
+                records.push(record);
+                if done {
+                    return records;
+                }
+            }
+        }
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy()})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = through(&mut client, "o")
+            .await
+            .pop()
+            .expect("the open answer");
+        assert_eq!(opened["success"], true, "{opened}");
+        assert!(
+            lock(&core.answered.watching).is_empty(),
+            "the watch is released with the line"
+        );
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"s","type":"get_state","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let state = through(&mut client, "s")
+            .await
+            .pop()
+            .expect("the state answer");
+        assert_eq!(state["success"], true, "{state}");
+        assert_ne!(state["errorCode"], "internal_error", "{state}");
+        assert!(
+            lock(&core.answered.watching).is_empty(),
+            "the watch is released with the line"
+        );
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"z","type":"get_state","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let after = through(&mut client, "z").await;
+        assert!(
+            after.iter().all(|record| record["id"] != "s"),
+            "no second answer for s: {after:?}"
+        );
+        assert_eq!(after.last().expect("the sentinel answer")["success"], true);
     }
 
     #[tokio::test]
