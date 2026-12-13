@@ -8,8 +8,9 @@
 //! Upstream keeps one reveal state per execution scope (brain/hand S16c) in a `WeakMap<object, state>` keyed
 //! by `ctx.sessionManager` (or a runtime key when a scope has no session). A runtime serving several scopes
 //! keeps one state per scope, so one scope's turn does not replace another's skills and one scope's
-//! `/skill:<name>` does not use up another's reveal of the same skill. The native port keys the same state by
-//! the session id `ctx.session_manager.session_id()` reports.
+//! `/skill:<name>` does not use up another's reveal of the same skill. A `WeakMap` entry dies with its session
+//! object; the native port keys the same state by the session id `ctx.session_manager.session_id()` reports and
+//! drops it when the session shuts down.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Mutex, PoisonError},
@@ -88,15 +89,38 @@ impl McpSkillReveal {
         })
     }
 
-    /// The skills this scope's turn listed, to recognize a read of a skill's own file.
+    /// The skills this scope's turn listed, to recognize a read of a skill's own file. A scope with no state
+    /// lists nothing, and the lookup never creates one: upstream `skills()` goes through `stateOf`, but a
+    /// lookup that allocated an entry here would leave empty state behind for every id ever asked about.
     pub fn skills(&self, scope: &str) -> Vec<(String, SkillLike)> {
-        self.with_state(scope, |state| {
-            state
-                .skills
-                .iter()
-                .map(|(name, skill)| (name.clone(), skill.clone()))
-                .collect()
-        })
+        let scopes = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(state) = scopes.get(scope) else {
+            return Vec::new();
+        };
+        state
+            .skills
+            .iter()
+            .map(|(name, skill)| (name.clone(), skill.clone()))
+            .collect()
+    }
+
+    /// Drop this scope's state once its session is over (upstream's `WeakMap` entry goes away with the
+    /// session object). Without this a long-lived runtime keeps every session's skills and loaded marks, and a
+    /// later session that reuses an id would inherit a loaded mark while its own registration hides the tools
+    /// again, so the read that should reveal them would reveal nothing.
+    pub fn forget_scope(&self, scope: &str) {
+        self.scopes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(scope);
+    }
+
+    /// How many scopes still hold state, so a test can pin that a finished session leaves none behind.
+    pub fn retained_scopes(&self) -> usize {
+        self.scopes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Upstream `reveal`: a skill this scope never listed, or already revealed, reveals nothing again.
@@ -108,24 +132,29 @@ impl McpSkillReveal {
         skill_name: &str,
         registered: &[RegisteredSkillTool],
     ) -> Vec<String> {
-        self.with_state(scope, |state| {
-            if state.loaded.contains(skill_name) || !state.skills.contains_key(skill_name) {
-                return Vec::new();
-            }
-            state.loaded.insert(skill_name.to_owned());
-            skill_activation_targets(&state.declarations, skill_name, registered)
-        })
+        let mut scopes = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
+        // A scope with no state listed nothing, so nothing can be revealed for it; do not allocate one here.
+        let Some(state) = scopes.get_mut(scope) else {
+            return Vec::new();
+        };
+        if state.loaded.contains(skill_name) || !state.skills.contains_key(skill_name) {
+            return Vec::new();
+        }
+        state.loaded.insert(skill_name.to_owned());
+        skill_activation_targets(&state.declarations, skill_name, registered)
     }
 }
 
 /// The skills a `read` call's `path` names, each whose own file is that exact path or one it ends with
 /// (upstream `path === skill.filePath || path.endsWith(skill.filePath)`, checked for every listed skill).
+/// A skill with no file path never matches: `path.ends_with("")` is true, so an empty path would claim every
+/// read in the session and reveal that skill's tools for a file nobody touched.
 pub fn revealed_skills_for_read(skills: &[(String, SkillLike)], path: &str) -> Vec<String> {
     skills
         .iter()
         .filter(|(_, skill)| {
             let file_path = skill.file_path.to_string_lossy();
-            path == file_path || path.ends_with(&*file_path)
+            !file_path.is_empty() && (path == file_path || path.ends_with(&*file_path))
         })
         .map(|(name, _)| name.clone())
         .collect()
@@ -282,6 +311,78 @@ mod tests {
             "upstream `path.endsWith(skill.filePath)` recognizes a path that names the same file"
         );
         assert!(revealed_skills_for_read(&skills, "/elsewhere/OTHER.md").is_empty());
+    }
+
+    #[test]
+    fn a_lookup_does_not_create_scope_state() {
+        let reveal = McpSkillReveal::new();
+        assert!(reveal.skills("never-seen").is_empty());
+        assert!(reveal.reveal("never-seen", "one", &registered()).is_empty());
+        assert_eq!(
+            reveal.retained_scopes(),
+            0,
+            "recognizing a read must not leave empty state for a scope that has none"
+        );
+    }
+
+    #[test]
+    fn forgetting_a_scope_drops_its_skills_and_loaded_marks() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let reveal = McpSkillReveal::new();
+        let skills = [skill(root.path(), "one", "alpha")];
+        reveal.start_turn("scope", &skills);
+        assert_eq!(
+            reveal.reveal("scope", "one", &registered()),
+            vec!["mcp_fx_alpha"]
+        );
+        assert_eq!(reveal.retained_scopes(), 1);
+
+        reveal.forget_scope("scope");
+        assert_eq!(
+            reveal.retained_scopes(),
+            0,
+            "a finished session keeps no per-session state"
+        );
+        assert!(reveal.skills("scope").is_empty());
+
+        let servers = reveal
+            .start_turn("scope", &skills)
+            .servers
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(servers, vec!["fx"], "the scope starts over from nothing");
+        assert_eq!(
+            reveal.reveal("scope", "one", &registered()),
+            vec!["mcp_fx_alpha"],
+            "a later session that reuses the id reveals the skill its own registration hid again"
+        );
+    }
+
+    #[test]
+    fn a_skill_with_no_file_path_matches_no_read() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let real = skill(root.path(), "one", "alpha");
+        let pathless = SkillLike {
+            name: "two".into(),
+            file_path: std::path::PathBuf::new(),
+            base_dir: root.path().to_path_buf(),
+            ..Default::default()
+        };
+        let skills = vec![
+            ("one".to_owned(), real.clone()),
+            ("two".to_owned(), pathless),
+        ];
+
+        assert!(
+            revealed_skills_for_read(&skills, "/tmp/notes.md").is_empty(),
+            "a skill with an empty file path must not claim every read in the session"
+        );
+        assert_eq!(
+            revealed_skills_for_read(&skills, &real.file_path.to_string_lossy()),
+            vec!["one"],
+            "a skill that does have a file path still matches it"
+        );
     }
 
     #[test]

@@ -104,21 +104,21 @@ impl CredentialStore for AuthStorageCredentialStore {
         options: Option<AuthOperationOptions>,
     ) -> Result<Option<Credential>, maho_ai::auth::oauth_refresh::RefreshError> {
         use maho_ai::auth::oauth_refresh::RefreshError;
-        if let Some(path) = self.auth_path.as_ref() {
-            // senpi#7815: refused before the lock and the exchange. `RefreshError::Store` carries the message.
-            if crate::linked_sign_in::is_linked_sign_in_store(path) {
-                return Err(RefreshError::Store(
-                    crate::linked_sign_in::LinkedSignInError::new(path.to_string_lossy())
-                        .to_string(),
-                ));
-            }
-        }
         let signal = operation_signal(options.and_then(|options| options.signal));
         let auth_path = self
             .auth_path
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
             .or_else(|| self.credentials.storage_path().map(str::to_owned));
+        // senpi#7815: refused before the lock and the exchange — a refresh on a linked store would rotate the
+        // owner's refresh token. One check covers both sources of the path; `RefreshError::Store` carries it.
+        if let Some(path) = auth_path.as_deref()
+            && crate::linked_sign_in::is_linked_sign_in_store(path)
+        {
+            return Err(RefreshError::Store(
+                crate::linked_sign_in::LinkedSignInError::new(path).to_string(),
+            ));
+        }
         let Some(auth_path) = auth_path else {
             let lock = self.credentials.refresh_lock(provider_id, slot_name);
             let _guard = maho_ai::utils::abort::race_with_abort_signal(lock.lock(), &signal)
@@ -126,13 +126,6 @@ impl CredentialStore for AuthStorageCredentialStore {
                 .map_err(|reason| RefreshError::Aborted(reason.to_string()))?;
             return operation(signal).await;
         };
-        if let Some(path) = self.credentials.storage_path()
-            && crate::linked_sign_in::is_linked_sign_in_store(path)
-        {
-            return Err(RefreshError::Store(
-                crate::linked_sign_in::LinkedSignInError::new(path).to_string(),
-            ));
-        }
         let path = crate::lockfile_policy::refresh_lock_path(&auth_path, provider_id, slot_name);
         let acquire = crate::lockfile_policy::acquire_lock_async(&path, 35_000);
         let _guard = maho_ai::utils::abort::race_with_abort_signal(acquire, &signal)
@@ -3000,6 +2993,54 @@ mod tests {
             .expect("logout");
         assert!(work.signal.as_ref().is_some_and(AbortSignal::aborted));
         assert!(home.signal.as_ref().is_some_and(|signal| !signal.aborted()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_store_refuses_the_refresh_lock_before_any_exchange_from_either_path_source() {
+        // senpi#7815: a token exchange on a linked store would rotate the owner's refresh token. The refusal
+        // comes before the lock and the operation, whether the path is the store's own or the runtime's.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = dir.path().join("owner");
+        let dori = dir.path().join("dori");
+        std::fs::create_dir_all(&owner).expect("owner");
+        std::fs::create_dir_all(&dori).expect("dori");
+        std::fs::write(owner.join("auth.json"), "{}").expect("owner store");
+        let linked = dori.join("auth.json");
+        std::os::unix::fs::symlink(owner.join("auth.json"), &linked).expect("link");
+        for auth_path in [Some(linked.clone()), None] {
+            let store = AuthStorageCredentialStore {
+                credentials: Arc::new(crate::auth_storage::AuthStorage::create(
+                    &linked.to_string_lossy(),
+                )),
+                auth_path,
+            };
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let operation_ran = ran.clone();
+            let refused = store
+                .with_refresh_lock(
+                    "kimi-coding",
+                    "default",
+                    Box::new(move |_| {
+                        operation_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async { Ok(None) })
+                    }),
+                    None,
+                )
+                .await
+                .expect_err("linked refresh refused");
+            match refused {
+                maho_ai::auth::oauth_refresh::RefreshError::Store(message) => assert!(
+                    crate::linked_sign_in::is_linked_sign_in_refusal(&message),
+                    "{message}"
+                ),
+                other => panic!("expected a linked_signin store refusal, got {other:?}"),
+            }
+            assert!(
+                !ran.load(std::sync::atomic::Ordering::SeqCst),
+                "no exchange may run"
+            );
+        }
     }
 
     #[tokio::test]

@@ -181,6 +181,11 @@ pub fn skills_with_session(
     static LOCATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"<location>([^<]+)</location>").expect("location regex")
     });
+    static COMPACT_LOCATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^(\s*- \S+ \[)([^\]]+)(\])").expect("compact location regex")
+    });
+    // alias -> (decoded real root, opaque root) for every root row rendered opaque.
+    let mut opaque_roots = std::collections::HashMap::<String, (String, String)>::new();
     let with_roots = ROOTS_TABLE.replace_all(block, |table: &regex::Captures<'_>| {
         ROOT_ROW
             .replace_all(&table[0], |row: &regex::Captures<'_>| {
@@ -195,24 +200,59 @@ pub fn skills_with_session(
                     session_id,
                     true,
                 );
+                if rewritten.starts_with(maho_core::skill_read_paths::SKILL_LOCATION_SCHEME) {
+                    opaque_roots.insert(
+                        alias.to_owned(),
+                        (decode_path(&row[2]), decode_path(&rewritten)),
+                    );
+                }
                 format!("<{alias}>{rewritten}</{alias}>")
             })
             .into_owned()
     });
+    let with_locations = LOCATION.replace_all(&with_roots, |capture: &regex::Captures<'_>| {
+        let rewritten = match session_id
+            .and_then(|session| opaque_alias_location(&capture[1], &opaque_roots, session))
+        {
+            Some(opaque) => opaque,
+            None => claude_skills_path_with_session(
+                &capture[1],
+                global_root,
+                project_root,
+                session_id,
+                false,
+            ),
+        };
+        format!("<location>{rewritten}</location>")
+    });
     Some(
-        LOCATION
-            .replace_all(&with_roots, |capture: &regex::Captures<'_>| {
-                let rewritten = claude_skills_path_with_session(
-                    &capture[1],
-                    global_root,
-                    project_root,
-                    session_id,
-                    false,
-                );
-                format!("<location>{rewritten}</location>")
+        COMPACT_LOCATION
+            .replace_all(&with_locations, |capture: &regex::Captures<'_>| {
+                let location = session_id
+                    .and_then(|session| opaque_alias_location(&capture[2], &opaque_roots, session))
+                    .unwrap_or_else(|| capture[2].to_owned());
+                format!("{}{location}{}", &capture[1], &capture[3])
             })
             .into_owned(),
     )
+}
+
+/// A root-relative location under an opaque root: the alias expands to `<opaque root>/<rest>`, which names a
+/// readable file only when the skill sits directly under that root (senpi `skillDisplayPath` hashes the skill
+/// directory's parent). Otherwise the location is rendered as the file's own opaque path, so every advertised
+/// location resolves through `prepare_skill_read_arguments`. `None` keeps the location as written.
+fn opaque_alias_location(
+    location: &str,
+    opaque_roots: &std::collections::HashMap<String, (String, String)>,
+    session_id: &str,
+) -> Option<String> {
+    let decoded = decode_path(location);
+    let (alias, rest) = decoded.split_once('/')?;
+    let (root, opaque_root) = opaque_roots.get(alias)?;
+    let file = std::path::Path::new(root).join(rest);
+    let display =
+        maho_core::skill_read_paths::skill_display_path(&file.to_string_lossy(), session_id);
+    (display != format!("{opaque_root}/{rest}")).then(|| encode_path(&display))
 }
 #[cfg(test)]
 mod tests {
@@ -402,5 +442,106 @@ mod tests {
             )
             .is_err()
         );
+    }
+    /// Expands an advertised location the way the catalog tells the model to: `rN/<rest>` -> `<rN root>/<rest>`.
+    fn expand_advertised(rendered: &str, location: &str) -> String {
+        let decoded = decode_path(location);
+        let roots: std::collections::HashMap<String, String> =
+            regex::Regex::new(r"<(r\d+)>([^<]+)</r\d+>")
+                .expect("root regex")
+                .captures_iter(rendered)
+                .map(|row| (row[1].to_owned(), decode_path(&row[2])))
+                .collect();
+        match decoded.split_once('/') {
+            Some((alias, rest)) if roots.contains_key(alias) => format!("{}/{rest}", roots[alias]),
+            _ => decoded,
+        }
+    }
+    #[test]
+    fn root_relative_locations_under_an_opaque_root_resolve_to_each_loaded_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let flat = root.join("duplicate").join("SKILL.md");
+        let nested = root.join("team").join("duplicate").join("SKILL.md");
+        for file in [&flat, &nested] {
+            std::fs::create_dir_all(file.parent().expect("skill dir")).expect("skill dir");
+            std::fs::write(file, "SELECTED").expect("skill file");
+        }
+        let loaded: Vec<maho_core::skills::Skill> = [&flat, &nested]
+            .into_iter()
+            .map(|file| maho_core::skills::Skill {
+                name: "duplicate".into(),
+                file_path: file.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let prompt = format!(
+            "The following skills provide specialized instructions for specific tasks.\n<skill_roots>\n  <r0>{}</r0>\n</skill_roots>\n<available_skills>\n<location>r0/duplicate/SKILL.md</location>\n<location>r0/team/duplicate/SKILL.md</location>\n- duplicate [r0/team/duplicate/SKILL.md]: compact form\n- duplicate [r0]: compact alias\n</available_skills>",
+            root.display()
+        );
+        let rendered = skills_with_session(
+            Some(&prompt),
+            &root,
+            std::path::Path::new("/nonexistent/project/skills"),
+            Some("session-a"),
+        )
+        .expect("skills");
+        assert!(!rendered.contains(&root.display().to_string()));
+        let mut advertised: Vec<String> = regex::Regex::new(r"<location>([^<]+)</location>")
+            .expect("location regex")
+            .captures_iter(&rendered)
+            .map(|location| expand_advertised(&rendered, &location[1]))
+            .collect();
+        let compact: Vec<String> = regex::Regex::new(r"(?m)^- duplicate \[([^\]]+)\]")
+            .expect("compact regex")
+            .captures_iter(&rendered)
+            .map(|location| location[1].to_owned())
+            .collect();
+        assert_eq!(compact.len(), 2);
+        advertised.push(expand_advertised(&rendered, &compact[0]));
+        // A bare `rN` means `rN/<name>/SKILL.md`.
+        advertised.push(expand_advertised(
+            &rendered,
+            &format!("{}/duplicate/SKILL.md", compact[1]),
+        ));
+        let resolved: Vec<String> = advertised
+            .iter()
+            .map(|location| {
+                assert!(location.starts_with(maho_core::skill_read_paths::SKILL_LOCATION_SCHEME));
+                maho_core::skill_read_paths::prepare_skill_read_arguments(
+                    serde_json::json!({ "path": location }),
+                    "session-a",
+                    &loaded,
+                )
+                .expect("advertised location resolves")["path"]
+                    .as_str()
+                    .expect("path")
+                    .to_owned()
+            })
+            .collect();
+        let flat_path = flat.to_string_lossy().into_owned();
+        let nested_path = nested.to_string_lossy().into_owned();
+        assert_eq!(
+            resolved,
+            vec![
+                flat_path.clone(),
+                nested_path.clone(),
+                nested_path,
+                flat_path
+            ]
+        );
+        // The flat skill keeps its compact root-relative form; only the nested one needed its own opaque path.
+        assert!(rendered.contains("<location>r0/duplicate/SKILL.md</location>"));
+        assert!(!rendered.contains("r0/team/"));
+        // Without a session nothing is opaque, so root-relative locations stay as written.
+        let plain = skills_with_session(
+            Some(&prompt),
+            &root,
+            std::path::Path::new("/nonexistent/project/skills"),
+            None,
+        )
+        .expect("skills");
+        assert!(plain.contains("<location>r0/team/duplicate/SKILL.md</location>"));
+        assert!(plain.contains("- duplicate [r0/team/duplicate/SKILL.md]"));
     }
 }

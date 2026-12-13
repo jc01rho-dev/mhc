@@ -259,9 +259,13 @@ pub fn register_mcp_lifecycle_with_tool_search(
         }),
     );
     let shutdown = service.clone();
+    // A finished session's reveal state goes with it (upstream's `WeakMap<object, state>` entry dies with the
+    // session object); otherwise a long-lived runtime keeps every session's skills, and a reused id would
+    // inherit a loaded mark whose tools this session's registration hid again.
+    let shutdown_reveal = skill_reveal.clone();
     api.on(
         EventKind::SessionShutdown,
-        Arc::new(move |_, _| {
+        Arc::new(move |_, ctx| {
             inventory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -274,6 +278,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 publisher.abort();
             }
             let service = shutdown.clone();
+            shutdown_reveal.forget_scope(ctx.session_manager.session_id());
             Box::pin(async move {
                 service
                     .lock()

@@ -1146,13 +1146,11 @@ impl AuthStorage {
         Ok((migrated, repaired_flag, migrated_flag))
     }
 
-    /// The load seam of senpi `parseStorageContent`: after repair and the key migration, Claude logins of the
-    /// retired sign-in are signed out (`signOutLegacyClaudeLogins`); mutation paths read without that step.
-    /// Whether the store this storage serves is a link to another agent dir's sign-in (senpi#7815).
+    /// Refuses a mutation of a store that is a link to another agent dir's sign-in (senpi#7815).
     ///
     /// # Errors
-    /// Returns the refusal string when a mutation is attempted; callers needing a typed refusal
-    /// (`LinkedSignInError`) read it from `crate::linked_sign_in` directly against `storage_path`.
+    /// Returns the `linked_signin:` refusal string; callers needing a typed refusal (`LinkedSignInError`) read it
+    /// from `crate::linked_sign_in` directly against `storage_path`.
     fn refuse_linked(&self) -> Result<(), String> {
         match &self.storage {
             AuthStorageBackend::File(backend) => backend.refuse_linked_write(),
@@ -1160,6 +1158,8 @@ impl AuthStorage {
         }
     }
 
+    /// The load seam of senpi `parseStorageContent`: after repair and the key migration, Claude logins of the
+    /// retired sign-in are signed out (`signOutLegacyClaudeLogins`); mutation paths read without that step.
     fn parse_storage_load(
         content: Option<&str>,
     ) -> Result<(AuthStorageData, bool, bool, Option<String>), String> {

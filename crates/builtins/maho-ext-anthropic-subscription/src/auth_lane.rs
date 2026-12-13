@@ -453,7 +453,12 @@ async fn prepare_claude_cli_slot(
     let owner = maho_core::linked_sign_in::linked_sign_in_owner(agent_dir.join("auth.json"));
     let Some(owner) = owner else {
         // Unlinked: wait out any owner renewal in flight for this account dir before spawning (senpi#8194).
-        crate::claude_cli_owner_refresh::await_login_refresh(&account_dir, None, None).await?;
+        crate::claude_cli_owner_refresh::await_login_refresh(
+            &account_dir,
+            run_input.signal.as_ref(),
+            boundary.retry_wait.clone(),
+        )
+        .await?;
         return Ok(PreparedSlot {
             env,
             credential_digest: config_dir_digest(&account_dir),
@@ -688,6 +693,108 @@ mod tests {
             shared.join("projects")
         );
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_claude_cli_slot_runs_on_the_owners_token_in_its_own_config_dir() {
+        // senpi#7815/#8193: a store linked from the owner's agent dir serves the owner's current token; the CLI
+        // keeps this agent dir's own config dir, the leak check is off (this engine chose the token) and the
+        // digest is the token's.
+        let temp = tempfile::tempdir().expect("temp");
+        let root = std::fs::canonicalize(temp.path()).expect("root");
+        let owner = root.join("owner-agent");
+        let dori = root.join("dori-agent");
+        std::fs::create_dir_all(&owner).expect("owner");
+        std::fs::create_dir_all(&dori).expect("dori");
+        std::fs::write(owner.join("auth.json"), "{}").expect("owner store");
+        std::os::unix::fs::symlink(owner.join("auth.json"), dori.join("auth.json")).expect("link");
+        let dir_id = "0123456789abcdef0123456789abcdef";
+        let owner_seat =
+            crate::claude_cli_account_dir::account_dir_for(&owner, dir_id).expect("owner seat");
+        std::fs::create_dir_all(&owner_seat).expect("owner seat dir");
+        let expires = maho_ai::utils::diagnostics::now_ms() + 3_600_000;
+        std::fs::write(
+            owner_seat.join(".credentials.json"),
+            format!(
+                "{{\"claudeAiOauth\":{{\"accessToken\":\"owner-access\",\"expiresAt\":{expires}}}}}"
+            ),
+        )
+        .expect("owner login");
+        let before = std::fs::read(owner_seat.join(".credentials.json")).expect("owner bytes");
+        let environment: BTreeMap<String, String> = [
+            (
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                root.join("claude").to_string_lossy().into_owned(),
+            ),
+            ("CLAUDE_CODE_OAUTH_TOKEN".to_owned(), "host".to_owned()),
+            ("PATH".to_owned(), "/bin".to_owned()),
+        ]
+        .into();
+        let slot = AccountSlot {
+            name: "owner".into(),
+            store: Some(crate::accounts::AccountStore::ClaudeCli),
+            dir_id: Some(dir_id.into()),
+            ..Default::default()
+        };
+        let mut boundary = crate::claude_cli_linked_login::LinkedBoundary::default();
+        // The file store answers; no Keychain is consulted and no renewal may run.
+        boundary.read_keychain = Arc::new(
+            |_config_dir: &Path,
+             _now: u64|
+             -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Option<crate::claude_cli_login::ClaudeCliLoginRead>,
+                        > + Send,
+                >,
+            > { Box::pin(async { None }) },
+        );
+        boundary.run_refresh =
+            Some(Arc::new(
+                |_config_dir: std::path::PathBuf,
+                 _signal: maho_ai::utils::abort::AbortSignal|
+                 -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
+                > {
+                    Box::pin(async { anyhow::bail!("a live owner token is never renewed") })
+                },
+            ));
+        let prepared = prepared_environment(
+            &environment,
+            TokenInjection::OAuthSlots,
+            &slot,
+            &dori,
+            0,
+            &boundary,
+            &LinkedRunInput::default(),
+        )
+        .await
+        .expect("linked prepare");
+        let dori_seat =
+            crate::claude_cli_account_dir::account_dir_for(&dori, dir_id).expect("dori seat");
+        assert_eq!(prepared.lane, TokenInjection::ClaudeCli);
+        assert!(!prepared.verify_initialization);
+        assert_eq!(
+            prepared
+                .env
+                .get("CLAUDE_CODE_OAUTH_TOKEN")
+                .map(String::as_str),
+            Some("owner-access")
+        );
+        assert_eq!(
+            prepared.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(dori_seat.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            prepared.credential_digest,
+            format!("{:x}", sha2::Sha256::digest(b"owner-access"))
+        );
+        assert_eq!(
+            std::fs::read(owner_seat.join(".credentials.json")).expect("owner bytes"),
+            before,
+            "the owner's login is read, never written"
+        );
+    }
+
     #[tokio::test]
     async fn a_pool_left_with_only_nameless_claude_cli_accounts_refuses_instead_of_going_ambient() {
         use maho_ai::auth::{

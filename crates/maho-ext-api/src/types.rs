@@ -4722,7 +4722,11 @@ pub trait ExtensionSessionActions: Send + Sync {
     fn set_active_tools(&self, names: Vec<String>) -> Result<(), ExtensionFailure>;
     /// With `respect_default_tools` the host applies its tool-selection policy: a built-in tool that is neither
     /// already active nor in the session's default selection is not enabled.
-    fn set_active_tools_with_options(
+    ///
+    /// The default implementation ignores the option and behaves as `set_active_tools`: it is for hosts that have
+    /// no tool-selection policy (the test doubles). The production `AgentSession` host overrides it and applies the
+    /// policy, so a host that does have one must override this method too.
+    fn set_active_tools_with_options((
         &self,
         names: Vec<String>,
         _options: SetActiveToolsOptions,

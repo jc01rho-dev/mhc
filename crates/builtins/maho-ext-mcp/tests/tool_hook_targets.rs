@@ -15,7 +15,8 @@ use maho_ext_api::{
     ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFuture, ExtensionHandler,
     ExtensionMode, ExtensionRuntime, ExtensionSessionProfile, ExtensionUi,
     ExtensionUiDialogOptions, LoadedExtension, ModelRegistry, NotificationType, SessionEntry,
-    SessionManager, Skill, SourceInfo, ToolCallEvent, ToolSessionManager, UiFuture,
+    SessionManager, SessionReason, SessionShutdownEvent, Skill, SourceInfo, ToolCallEvent,
+    ToolSessionManager, UiFuture,
 };
 use maho_ext_host::ExtensionRunner;
 use maho_ext_mcp::{
@@ -312,11 +313,12 @@ async fn the_runner_skips_the_mcp_hook_for_an_unrelated_tool_and_runs_it_for_rea
     );
 }
 
-/// The registered pair the mcp extension builds: the turn hook that lists a scope's skills and the `read`
-/// hook that recognizes a skill's own file.
+/// The registered handlers the mcp extension builds: the `read` hook that recognizes a skill's own file, the
+/// turn hook that lists a scope's skills, and the shutdown hook that drops the finished session's state.
 struct Registered {
     before: ExtensionHandler,
     read: ExtensionHandler,
+    shutdown: ExtensionHandler,
 }
 
 fn register(root: &Path) -> (Arc<tokio::sync::Mutex<McpService>>, Registered) {
@@ -344,8 +346,22 @@ fn register(root: &Path) -> (Arc<tokio::sync::Mutex<McpService>>, Registered) {
         Registered {
             before: Arc::clone(&before_handlers[0]),
             read: read.expect("the read skill reveal"),
+            shutdown: Arc::clone(&api.registered.handlers[&EventKind::SessionShutdown][0]),
         },
     )
+}
+
+async fn shut_down(registered: &Registered, ctx: &ExtensionContext) {
+    let mut event = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        closed: true,
+        reason: SessionReason::Quit,
+        target_session_file: None,
+        signal: None,
+    });
+    let result = (registered.shutdown)(&mut event, ctx)
+        .await
+        .expect("shutdown");
+    assert!(matches!(result, EventResult::None));
 }
 
 async fn start_turn(registered: &Registered, ctx: &ExtensionContext, skill: Skill) {
@@ -449,6 +465,35 @@ async fn one_scope_reading_a_skill_does_not_use_up_anothers_reveal() {
         *activated.lock().expect("activated"),
         vec!["mcp_fx_alpha", "mcp_fx_alpha"],
         "the hand still reveals its own copy of the same skill"
+    );
+    service.lock().await.dispose().await.expect("dispose");
+}
+
+#[tokio::test]
+async fn a_finished_session_forgets_its_reveal_state() {
+    let root = tempfile::tempdir().expect("root");
+    let skill_file = write_skill(root.path(), "one", "alpha");
+    let observed_root = root.path().to_path_buf();
+    let (service, registered) = register(&observed_root);
+    let activated: Arc<Mutex<Vec<String>>> = Arc::default();
+    publish(&service, activated.clone());
+    let ctx = context("reused-session", &observed_root);
+
+    start_turn(&registered, &ctx, skill(&skill_file)).await;
+    read(&registered, &ctx, &skill_file.to_string_lossy()).await;
+    assert_eq!(*activated.lock().expect("activated"), vec!["mcp_fx_alpha"]);
+
+    // The session ends: its scope's skills and loaded mark go with it (upstream's WeakMap entry dies with the
+    // session object), and a dispose clears the published snapshot.
+    shut_down(&registered, &ctx).await;
+    publish(&service, activated.clone());
+
+    start_turn(&registered, &ctx, skill(&skill_file)).await;
+    read(&registered, &ctx, &skill_file.to_string_lossy()).await;
+    assert_eq!(
+        *activated.lock().expect("activated"),
+        vec!["mcp_fx_alpha", "mcp_fx_alpha"],
+        "a later session whose registration hid the tools again reveals them on its own read"
     );
     service.lock().await.dispose().await.expect("dispose");
 }
