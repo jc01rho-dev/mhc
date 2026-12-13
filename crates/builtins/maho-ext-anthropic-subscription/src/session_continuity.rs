@@ -289,6 +289,8 @@ pub fn sanitize_reason(reason: &str) -> String {
         "prefix_matched"
         | "registry_miss"
         | "idle_ttl"
+        | "idle_cap"
+        | "child_settled"
         | "capacity"
         | "model_selected"
         | "thinking_level_selected"

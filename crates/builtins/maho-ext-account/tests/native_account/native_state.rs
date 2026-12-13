@@ -11,7 +11,7 @@ pub struct GlobalNativeStateGuard {
 impl GlobalNativeStateGuard {
     pub async fn acquire() -> Self {
         let guard = NATIVE_GLOBAL_LOCK.lock().await;
-        maho_ext_imagegen::state::set_native_bypass(false);
+        maho_ext_imagegen::state::clear_native_bypass();
         maho_ext_imagegen::state::set_image_gen_registry_override(None);
         Self { _guard: guard }
     }
@@ -19,7 +19,7 @@ impl GlobalNativeStateGuard {
 
 impl Drop for GlobalNativeStateGuard {
     fn drop(&mut self) {
-        maho_ext_imagegen::state::set_native_bypass(false);
+        maho_ext_imagegen::state::clear_native_bypass();
         maho_ext_imagegen::state::set_image_gen_registry_override(None);
     }
 }

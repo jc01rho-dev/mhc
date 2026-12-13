@@ -552,6 +552,7 @@ impl ModelsAuth for RuntimeAuth {
             .map_err(models_error)?;
             Ok(result.map(|result| AuthResolution {
                 ambient: result.ambient,
+                request_time_auth: result.request_time_auth,
                 auth: crate::provider_api_key_auth::model_auth_to_result(result.auth),
                 env: result.env,
             }))
@@ -4514,6 +4515,7 @@ mod tests {
                 auth: Default::default(),
                 env: None,
                 source: Some("cloud chain".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -4586,6 +4588,7 @@ mod tests {
                     ),
                 ])),
                 source: Some("adc".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -4679,6 +4682,7 @@ mod tests {
                 },
                 env: None,
                 source: Some("ambient CLI".into()),
+                request_time_auth: false,
             }))
         }
     }

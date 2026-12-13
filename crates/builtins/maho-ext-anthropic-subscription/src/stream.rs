@@ -231,10 +231,11 @@ pub fn stream_anthropic_subscription(
             .get("resumeMode")
             .and_then(serde_json::Value::as_str)
             != Some("off");
+        // A summary (or any other non-main request) belongs to the same session: prefer the live session's
+        // account, or a restored binding's, exactly like the resident path does (senpi#2987).
         let preferred_account = match options
             .as_ref()
             .and_then(|options| options.stream.session_id.as_deref())
-            .filter(|_| resident_lane)
         {
             Some(session) => {
                 let registry = deps.registry.lock().await;
@@ -265,6 +266,11 @@ pub fn stream_anthropic_subscription(
         {
             pool_error = Some(error);
         }
+        let (warm_account, turn_key) = crate::cold_seat_budget::cold_seat_identity(
+            resident_lane,
+            preferred_account.as_deref(),
+            &serde_json::to_value(&context).unwrap_or_default(),
+        );
         let mut failover = pool.as_ref().map(|pool| {
             crate::failover::FailoverTurn::new(
                 &pool.accounts,
@@ -273,6 +279,8 @@ pub fn stream_anthropic_subscription(
                     provider: crate::auth_lane::PROVIDER_ID,
                     model: Some(&model.id),
                     session_key: session,
+                    warm_account,
+                    turn_key: turn_key.as_deref(),
                     account_fallback: Some(account_fallback),
                     base_block_ms: crate::failover::DEFAULT_RATE_LIMIT_BLOCK_MS,
                     now: (deps.now)() as f64,
@@ -355,6 +363,9 @@ pub fn stream_anthropic_subscription(
                         failover.select((deps.now)() as f64, select)?
                     };
                     selected = Some(slot.clone());
+                    // The one cold seat this turn may use (oh-my-openagent#10304): the same admission run_failover
+                    // makes, so a stream turn cannot seed seat after seat.
+                    failover.admit_cold_seat(&slot, (deps.now)() as f64)?;
                     pool.refresh_for_attempt(deps.store.as_ref(), &mut slot, (deps.now)() as f64, signal.clone().unwrap_or_else(|| maho_ai::utils::abort::AbortController::new().signal()), deps.refresh.clone()).await?;
                     // The failover verdict compares the token this attempt sent, so it carries the refreshed material.
                     selected = Some(slot.clone());
@@ -601,7 +612,17 @@ pub fn stream_anthropic_subscription(
                 crate::failover::FailureStep::Rotate {
                     blocked,
                     classification,
-                } => (blocked, classification, None),
+                } => {
+                    // A failed cold attempt stops the turn with the cold-seat limit instead of seeding a
+                    // further seat (oh-my-openagent#10304): only a rotation verdict reaches this point, so a
+                    // transient same-account retry or a non-retryable auth/400 failure keeps its own path.
+                    if !visible
+                        && let Some(cold_stop) = failover.cold_stop(&blocked, (deps.now)() as f64)
+                    {
+                        break Err(cold_stop);
+                    }
+                    (blocked, classification, None)
+                }
                 crate::failover::FailureStep::Stop {
                     blocked,
                     classification,

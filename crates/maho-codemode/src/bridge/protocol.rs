@@ -373,6 +373,16 @@ pub fn is_kernel_to_host_message(value: &Value) -> bool {
             nonempty(value, "cellId")
                 && value.get("durationMs").is_some_and(|v| integer(v, 0))
                 && optional(value, "memory", memory_report)
+                // senpi#8106 resultGlobalsSchema: the user globals defined after the cell.
+                && optional(value, "globalCount", |v| integer(v, 0))
+                && optional(value, "globalNames", |v| {
+                    v.as_array().is_some_and(|names| {
+                        names.len() <= 64
+                            && names
+                                .iter()
+                                .all(|name| name.as_str().is_some_and(|name| !name.is_empty()))
+                    })
+                })
                 && optional(value, "notice", Value::is_string)
                 && optional(value, "kernelState", |v| {
                     matches!(v.as_str(), Some("lost" | "restarted" | "not-run"))

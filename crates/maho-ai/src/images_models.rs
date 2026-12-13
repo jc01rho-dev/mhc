@@ -102,6 +102,7 @@ fn models_error(error: resolve::ModelsError) -> ModelsError {
 fn auth_resolution(result: AuthResult) -> AuthResolution {
     AuthResolution {
         ambient: result.ambient,
+        request_time_auth: result.request_time_auth,
         auth: ProviderAuthResult {
             api_key: result.auth.api_key,
             headers: result.auth.headers,
@@ -422,6 +423,7 @@ mod auth_integration_tests {
         let result = AuthResult {
             ambient: true,
             env: Some([("profile".into(), "shared".into())].into_iter().collect()),
+            request_time_auth: false,
             ..Default::default()
         };
         // When the image collection projects resolved authentication.

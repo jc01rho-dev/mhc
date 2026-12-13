@@ -286,7 +286,18 @@ async fn a_later_write_failure_removes_this_invocations_files() {
 async fn native_bypass_defers_without_calling_the_provider() {
     let _guard = support::GlobalStateGuard::acquire(None).await;
     let root = tempfile::tempdir().expect("temp");
-    set_native_bypass(true);
+    // The fixture session is named "session"; another session's bypass never reaches it.
+    set_native_bypass("another-session", true);
+    let other = support::run(
+        root.path(),
+        true,
+        Arc::new(support::StubImages::one()),
+        "other",
+        json!({"prompt":"a red fox"}),
+    )
+    .await;
+    assert_ne!(other.details["reason"], "provider_native_bypass");
+    set_native_bypass("session", true);
     let stub = Arc::new(support::StubImages::one());
     let result = support::run(
         root.path(),
@@ -296,7 +307,8 @@ async fn native_bypass_defers_without_calling_the_provider() {
         json!({"prompt":"a red fox"}),
     )
     .await;
-    set_native_bypass(false);
+    set_native_bypass("session", false);
+    set_native_bypass("another-session", false);
 
     assert_eq!(result.details["reason"], "provider_native_bypass");
     assert_eq!(stub.call_count(), 0);

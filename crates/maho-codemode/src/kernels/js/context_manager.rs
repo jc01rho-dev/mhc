@@ -36,6 +36,8 @@ enum Command {
         super::run_queue::PrepareCell,
         Option<crate::tool::types::HostCellExecutor>,
         oneshot::Sender<Result<Value, String>>,
+        // senpi#8167: the `%load` path this cell runs, remembered for loss notices when it succeeds.
+        Option<String>,
     ),
     Cancel(String, String, oneshot::Sender<bool>),
     Reply(Value),
@@ -386,6 +388,7 @@ impl JavaScriptKernel {
         let message = input.on_message.take();
         let started = input.on_started.take();
         let host = input.host_executor.take();
+        let loaded_path = input.loaded_path.take();
         let loader = self.loader.clone();
         let prepare = Box::new(move || {
             let (code, source) =
@@ -410,7 +413,13 @@ impl JavaScriptKernel {
         });
         self.commands
             .send(Command::Run(
-                queued, message, started, prepare, host, sender,
+                queued,
+                message,
+                started,
+                prepare,
+                host,
+                sender,
+                loaded_path,
             ))
             .map_err(|_| ProcessError::Closed)?;
         receiver
@@ -606,11 +615,15 @@ fn route(message: Value, runs: &mut JavaScriptRunQueue, calls: &mut SubprocessRu
     }
     if let Some(mut run) = runs.release_active() {
         run.settled_by_worker = true;
-        let message = runs
+        let settled = runs
             .memory
             .as_mut()
             .map_or_else(|| message.clone(), |memory| memory.settled(message.clone()));
-        let result = run.interrupt_result.take().unwrap_or(message);
+        let result = run.interrupt_result.take().unwrap_or(settled);
+        // senpi#8106/#8167: the worker's frame feeds the globals ledger; a pending loss notice rides on it.
+        let result = runs
+            .globals
+            .annotate_settled(result, &message, run.loaded_path.as_deref());
         JavaScriptRunQueue::settle(&mut run, result);
     }
     true
@@ -660,6 +673,8 @@ async fn stop_active(
             return Ok((true, None));
         }
     }
+    // senpi#8106 `onForcedRestart`: the worker could not settle cooperatively and takes its globals.
+    runs.globals.on_worker_lost(reason, false);
     let retirement = slot.retire().await?;
     if let Some(mut run) = runs.release_active() {
         let result = run.interrupt_result.take().expect("interrupt result");
@@ -698,6 +713,9 @@ async fn run_actor(
         JavaScriptRunQueue::with_memory(memory.with_cache(options.cached_memory.clone()));
     let mut memory_generation = slot.generation();
     let mut calls = SubprocessRunQueue::default();
+    runs.globals = super::js_globals_lifecycle::JsGlobalsLifecycle::new(
+        options.connection.artifacts_dir.as_deref().map(Path::new),
+    );
     let mut pending_memory_queries = std::collections::HashMap::<
         String,
         (oneshot::Sender<Result<Value, String>>, tokio::time::Instant),
@@ -726,6 +744,8 @@ async fn run_actor(
                 "JavaScript worker recycled",
                 None,
             ));
+            runs.globals
+                .on_worker_lost("exceeding its memory ceiling", false);
             if let Err(error) = slot.retire().await {
                 maho_ext_api::diagnostic(&format!("JS memory recycle failed: {error}"));
             }
@@ -831,9 +851,10 @@ async fn run_actor(
                 continue;
             },
             command=commands.recv()=>match command {
-                Some(Command::Run(input,message,started,prepare,host,response))=>{
+                Some(Command::Run(input,message,started,prepare,host,response,loaded_path))=>{
                     let mut result=runs.enqueue_prepared(input,started,message,Some(prepare));
                     runs.set_last_host(host);
+                    runs.set_last_loaded_path(loaded_path);
                     tokio::spawn(async move {let outcome=result.wait_for(Option::is_some).await.map(|value|value.as_ref().expect("run outcome").clone()).unwrap_or_else(|_|Err("JavaScript kernel is closed".into()));let _=response.send(outcome);});
                 }
                 Some(Command::Cancel(id,reason,response))=>{let _=response.send(runs.remove(&id,&reason));}
@@ -881,6 +902,7 @@ async fn run_actor(
                     let _=response.send(result);
                 }
                 Some(Command::Reset(response))=>{
+                    runs.globals.on_reset();
                     if let Some(starting)=recovery.take() {slot=starting.cancel().await;}
                     if let Some(entry)=host_entry.take() {entry.abort().await;}
                     for (_, (pending, _)) in pending_memory_queries.drain() { let _ = pending.send(Err("JavaScript worker reset".into())); }
@@ -932,7 +954,7 @@ async fn run_actor(
                     if route(message,&mut runs,&mut calls) {deadline=None;}
                 }
                 Err(error)=>{
-                    if let Some(memory)=&mut runs.memory {memory.mark_restarted(super::worker_host::bridge_error(&error)["message"].as_str().unwrap_or("JavaScript worker failed"));}
+                    runs.globals.on_worker_lost(super::worker_host::bridge_error(&error)["message"].as_str().unwrap_or("JavaScript worker failed"),options.isolation == crate::config::feature_settings::JsIsolation::Process);
                     if let Some(entry)=host_entry.take() {entry.abort().await;}
                     for (_, (pending, _)) in pending_memory_queries.drain() { let _ = pending.send(Err(error.to_string())); }
                     if let Some(mut run)=runs.release_active() {JavaScriptRunQueue::settle_crashed(&mut run,&error,origin.elapsed().as_secs_f64()*1000.0);}

@@ -36,12 +36,6 @@ impl KernelMemoryBridge {
         *self.cached.lock().expect("JS memory cache lock") = Some(bytes);
     }
 
-    pub fn mark_restarted(&mut self, reason: &str) {
-        if let Some(process) = &mut self.process {
-            process.mark_restarted(reason);
-        }
-    }
-
     pub fn consume(&mut self, message: &Value) -> bool {
         let reading = if message["type"] == "kernel-memory-collected" {
             Some(&message["liveBytes"])

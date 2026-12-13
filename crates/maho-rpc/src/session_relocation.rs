@@ -92,6 +92,8 @@ pub struct RelocationRequest {
 pub enum RelocationRunEvent {
     AgentEnd,
     AgentSettled,
+    SessionAbort,
+    AgentIdle,
     Other,
 }
 
@@ -248,6 +250,8 @@ pub struct RpcSessionRelocation {
     deps: RpcSessionRelocationDeps,
     pending: Mutex<BTreeMap<String, Pending>>,
     scheduled: Mutex<Option<Scheduled>>,
+    /// The run settled with a move scheduled that agent_idle has not announced yet (senpi#5870).
+    settled_awaiting_idle: Mutex<bool>,
     requesting: AtomicBool,
     timeout: std::time::Duration,
     unsubscribe: Mutex<Option<SubscriptionGuard>>,
@@ -260,6 +264,7 @@ impl RpcSessionRelocation {
             deps,
             pending: Mutex::new(BTreeMap::new()),
             scheduled: Mutex::new(None),
+            settled_awaiting_idle: Mutex::new(false),
             requesting: AtomicBool::new(false),
             timeout: std::time::Duration::from_millis(HOST_ANSWER_TIMEOUT_MS),
             unsubscribe: Mutex::new(None),
@@ -439,10 +444,28 @@ impl RpcSessionRelocation {
                     // agent_end still streams: wait until settlement so the correction is appended, not parked.
                     Some(reason) => self.drop_scheduled(reason),
                     None => {
+                        *lock(&self.settled_awaiting_idle) = true;
                         let host = Arc::clone(self);
                         tokio::spawn(async move { host.announce_when_releasable().await });
                     }
                 }
+            }
+            RelocationRunEvent::SessionAbort => {
+                // A user abort that joins the settle window after agent_settled (senpi#5870) emits session_abort
+                // before agent_idle: the move is dropped before it is announced, at once when the run has settled,
+                // else at settlement.
+                let mut due = lock(&self.scheduled);
+                if due.as_ref().is_some_and(|due| due.drop_reason.is_none()) {
+                    if *lock(&self.settled_awaiting_idle) {
+                        drop(due);
+                        self.drop_scheduled(DropReason::Aborted);
+                    } else if let Some(due) = due.as_mut() {
+                        due.drop_reason = Some(DropReason::Aborted);
+                    }
+                }
+            }
+            RelocationRunEvent::AgentIdle => {
+                *lock(&self.settled_awaiting_idle) = false;
             }
             RelocationRunEvent::Other => {}
         }
@@ -662,11 +685,13 @@ impl RelocationSession for AgentSessionRelocation {
                         maho_ext_api::AgentSessionEvent::AgentSettled => {
                             RelocationRunEvent::AgentSettled
                         }
+                        maho_ext_api::AgentSessionEvent::SessionAbort => {
+                            RelocationRunEvent::SessionAbort
+                        }
+                        maho_ext_api::AgentSessionEvent::AgentIdle => RelocationRunEvent::AgentIdle,
                         _ => RelocationRunEvent::Other,
                     };
-                    if run != RelocationRunEvent::Other {
-                        listener(run);
-                    }
+                    listener(run);
                 }));
         Box::new(subscription)
     }
