@@ -10,12 +10,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::constants::THREAD_METADATA_MAX_BYTES;
 use super::store_api::GatewayStoreApi;
 
 pub const OPENED_BY_CONTEXT_KEY: &str = "opened_by";
 pub const OPENED_BY_ENTRY: &str = "omo-opened-by";
 pub const METADATA_CONTEXT_KEY: &str = "metadata";
+
+/// Appends one custom entry to the session (`ExtensionApi::append_entry`).
+pub type AppendEntry = dyn Fn(&str, Option<Value>) -> Result<(), maho_ext_api::ExtensionFailure>;
 
 /// The session that opened a new thread and its device (#15221 row 25), carried on the context like
 /// `initial_skills`.
@@ -83,11 +85,6 @@ pub fn persisted_opener(entries: &[maho_ext_api::SessionEntry]) -> Option<Opened
     None
 }
 
-/// Whether a metadata value fits the store's limit (#15221 row 25): at most 4 KB as JSON.
-pub fn metadata_fits(value: &Value) -> bool {
-    serde_json::to_string(value).map_or(false, |json| json.len() <= THREAD_METADATA_MAX_BYTES)
-}
-
 /// The metadata a create sent on the context, stored the first time only: a later change through the SDK
 /// stays.
 fn keep_metadata(
@@ -129,7 +126,7 @@ pub fn record_opened_by(
     entries: &[maho_ext_api::SessionEntry],
     own: &str,
     this_device: Option<&str>,
-    append: &dyn Fn(&str, Option<Value>) -> Result<(), maho_ext_api::ExtensionFailure>,
+    append: &AppendEntry,
     log: &dyn Fn(&str),
 ) {
     let kept = persisted_opener(entries);

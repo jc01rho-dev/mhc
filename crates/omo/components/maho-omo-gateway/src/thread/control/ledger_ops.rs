@@ -362,7 +362,7 @@ pub async fn set_thread_metadata_op(
     if local != LedgerAnswer::Ok {
         return refusal(&local, &target.thread);
     }
-    let (recorded_on, not_recorded) = spread(options, &change, &[target.clone()]).await;
+    let (recorded_on, not_recorded) = spread(options, &change, std::slice::from_ref(&target)).await;
     json!({
         "kind": "ok",
         "thread": target.thread,

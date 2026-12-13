@@ -6,6 +6,8 @@
 
 pub type LogCallback = Option<Arc<dyn Fn(&str) + Send + Sync>>;
 pub type OnAdmittedCallback = Option<Arc<dyn Fn(&str, &str) + Send + Sync>>;
+/// Forwards an admitted sub-session notice by its delivery id (#15221 row 25).
+pub type OnNoticeAdmittedCallback = Option<Arc<dyn Fn(&str) + Send + Sync>>;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -93,7 +95,7 @@ pub struct InboxDrainOptions {
     pub on_admitted: OnAdmittedCallback,
     /// Forwards an admitted sub-session notice to the receiver's openers (#15221 row 25); absent, the notice
     /// stops at this session.
-    pub on_notice_admitted: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    pub on_notice_admitted: OnNoticeAdmittedCallback,
     /// Asked once per sender device for intake rows from another device (omo#13037 5.6).
     pub admit_intake: Option<AdmitIntake>,
     /// True while a wake lease still guards this session's drain from racing an opening carrier.

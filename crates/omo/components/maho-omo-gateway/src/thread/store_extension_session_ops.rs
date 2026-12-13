@@ -259,6 +259,7 @@ pub fn fallback_provenance() -> Provenance {
 mod tests {
     use super::*;
     use crate::thread::store_extensions::{SessionCallableOp, StoreExtensionRegistration};
+    use crate::thread::store_ops::SqlAccess;
 
     fn entry() -> DeclaredSessionOp {
         DeclaredSessionOp {

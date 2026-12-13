@@ -305,6 +305,7 @@ mod tests {
     use super::*;
     use crate::thread::store::create_gateway_store;
     use crate::thread::store_api::GatewayStoreApi;
+    use crate::thread::store_extension_facade::ThreadCreationRecord;
     use std::sync::Arc;
 
     fn store() -> (
@@ -319,8 +320,8 @@ mod tests {
         (dir, store)
     }
 
-    fn creation(creator: &str, created: &str) -> ThreadCreationRequest {
-        ThreadCreationRequest {
+    fn creation(creator: &str, created: &str) -> ThreadCreationRecord {
+        ThreadCreationRecord {
             creator_durable_id: creator.to_owned(),
             created_durable_id: created.to_owned(),
             creator_device: None,
