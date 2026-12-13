@@ -1594,20 +1594,9 @@ async fn handle_session_command_with_sink(
             ("resolve_path",Ok(Some(resolved_message_path_json(maho_core::message_path_resolution::resolve_message_path(path,&cwd,root.as_deref())))))
         },
         RpcCommandBody::GetSubscriptionLimits=>("get_subscription_limits",serde_json::to_value(maho_core::subscription_limits::limit_store::subscription_limits().snapshot()).map(|accounts|Some(serde_json::json!({"accounts":accounts}))).map_err(|error|error.to_string())),
-        RpcCommandBody::VerifyApiKey{provider,key,region}=>{
-            // senpi#5649: a region moves the probe to the host the region's accounts live on; without one the
-            // catalog host is probed, as before.
-            let base_url=match region{
-                None=>Ok(None),
-                Some(region)=>crate::api_key_login_credential::verify_api_key_region_base_url(session.model_runtime().get_provider(provider).as_deref(),key,region).await,
-            };
-            match base_url{
-                Err(error)=>("verify_api_key",Err(error)),
-                Ok(base_url)=>{
-                    let verification=maho_core::verify_api_key::verify_api_key_at(&session.model_registry().get_all(),provider,key,base_url.as_deref(),maho_core::verify_api_key::fetch_probe_status).await;
-                    ("verify_api_key",Ok(Some(api_key_verification_json(verification))))
-                }
-            }
+        RpcCommandBody::VerifyApiKey{provider,key}=>{
+            let verification=maho_core::verify_api_key::verify_api_key(&session.model_registry().get_all(),provider,key,maho_core::verify_api_key::fetch_probe_status).await;
+            ("verify_api_key",Ok(Some(api_key_verification_json(verification))))
         },
         RpcCommandBody::AccountOrder{provider,names}=>{
             let result=session.model_registry().order_credential_accounts(provider,names.as_deref(),&session.agent_dir()).await;

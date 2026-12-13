@@ -423,9 +423,6 @@ pub enum RpcCommandBody {
     VerifyApiKey {
         provider: String,
         key: String,
-        /// The same optional region as `login_api_key`: the key is checked on that region's host (senpi#5649).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        region: Option<String>,
     },
     AccountOrder {
         provider: String,
