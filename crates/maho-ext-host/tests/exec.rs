@@ -118,9 +118,10 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
     // (fd duplicated, TERM trap installed), and only then let its internal timeout fire. The
     // readiness wait is on the marker file appearing, and its timeout fails the test instead of
     // racing the group's SIGTERM. A busy yield loop is avoided by yielding to the runtime.
+    let args = ["-c".to_string(), script];
     let exec_fut = exec_command(
         "sh",
-        &["-c".into(), script],
+        &args,
         Path::new("/tmp"),
         ExecOptions {
             timeout_ms: Some(100),
