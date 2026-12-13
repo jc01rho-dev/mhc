@@ -522,7 +522,14 @@ fn refresh_manager(fixture: &Fixture) -> McpRefreshManager {
     )
 }
 async fn sign_in(fixture: &Fixture) {
-    let mut provider = fixture.provider(Some("static-client"));
+    sign_in_as(fixture, Some("static-client")).await
+}
+/// A sign-in whose provider configures no client, so the fixture's registration endpoint registers one.
+async fn sign_in_registered(fixture: &Fixture) {
+    sign_in_as(fixture, None).await
+}
+async fn sign_in_as(fixture: &Fixture, client_id: Option<&str>) {
+    let mut provider = fixture.provider(client_id);
     let begin = begin_authorization(&mut provider, &fixture.client)
         .await
         .unwrap();
@@ -893,15 +900,25 @@ async fn a_spent_verifier_is_cleared_and_a_refused_code_drops_no_tokens() {
 #[tokio::test]
 async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
     let fixture = fixture().await;
-    sign_in(&fixture).await;
+    sign_in_registered(&fixture).await;
     let signed_in = fixture.store().read().unwrap().unwrap();
     assert!(signed_in.client_info.is_some());
 
     // A sign-in command's provider registers a client of its own; that registration is staged, not promoted.
-    let mut flow = fixture.provider(Some("static-client"));
+    let signed_in_client = signed_in
+        .client_info
+        .as_ref()
+        .and_then(|info| info.get("client_id"))
+        .and_then(serde_json::Value::as_str)
+        .expect("the sign-in registered a client")
+        .to_owned();
+    let mut flow = fixture.provider(Some(&signed_in_client));
     flow.require_registered_redirect = true;
-    flow.save_client_information(json!({"client_id": "static-client"}), Some(&fixture.issuer))
-        .unwrap();
+    flow.save_client_information(
+        json!({"client_id": signed_in_client}),
+        Some(&fixture.issuer),
+    )
+    .unwrap();
     let record = fixture.store().read().unwrap().unwrap();
     assert_eq!(record.client_info, signed_in.client_info);
     assert!(
@@ -934,7 +951,7 @@ async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
 #[tokio::test]
 async fn a_completed_exchange_promotes_the_staged_client() {
     let fixture = fixture().await;
-    sign_in(&fixture).await;
+    sign_in_registered(&fixture).await;
     let mut flow = fixture.provider(Some("static-client"));
     flow.require_registered_redirect = true;
     flow.save_client_information(
