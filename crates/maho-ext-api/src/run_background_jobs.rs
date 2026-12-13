@@ -540,7 +540,7 @@ mod tests {
                 kind: RunBackgroundJobKind::Bash,
                 id: id.to_owned(),
                 description: Some(format!("{id} description")),
-                stop: Arc::new(move |turn_id: Option<String>| {
+                stop: Arc::new(move |_turn_id: Option<String>| {
                     let gate = Arc::clone(&gate);
                     let entered = Arc::clone(&entered);
                     let attempts = Arc::clone(&attempts);

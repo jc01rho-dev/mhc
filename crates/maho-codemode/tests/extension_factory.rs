@@ -1019,7 +1019,12 @@ async fn eval_cells_rpc_handlers_answer_before_session_start() {
     let handlers = &api.registered.rpc_handlers;
     assert_eq!(
         handlers.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["eval_cells.list", "eval_cells.peek", "eval_cells.stop"]
+        [
+            "eval_cells.list",
+            "eval_cells.peek",
+            "eval_cells.stop",
+            "eval_cells.stop_all"
+        ]
     );
     assert_eq!(
         (handlers["eval_cells.list"])(serde_json::json!({}))

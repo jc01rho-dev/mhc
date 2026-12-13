@@ -217,7 +217,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_on_the_tool_child_fails_the_stop_with_a_typed_reason() {
         let stop = child_stop("bash_9");
-        let failure = stop("7".to_owned()).await.unwrap_err();
+        let failure = stop(Some("7".to_owned())).await.unwrap_err();
         assert_eq!(
             failure.message,
             "bash_9 runs on the session's tool child, which this stop does not reach"
@@ -228,7 +228,7 @@ mod tests {
     async fn an_unknown_session_fails_the_stop_and_notes_no_turn() {
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
         let notifier = Arc::new(Mutex::new(TerminalNotifier::default()));
-        let failure = stop_for_interrupt(&manager, &notifier, "bash_404", "7")
+        let failure = stop_for_interrupt(&manager, &notifier, "bash_404", Some("7"))
             .await
             .unwrap_err();
         assert!(
