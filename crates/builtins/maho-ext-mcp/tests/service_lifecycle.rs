@@ -774,14 +774,17 @@ fn registration_identity_tracks_tool_contracts_resources_and_prompts() {
     );
 }
 
-/// senpi#8310: the raced attach-time connect is awaited on its outcome, not a clock: the wait resolves on the
-/// connected transition and has no deadline of its own (the caller bounds it).
+/// senpi#8310: the raced attach-time connect is awaited on its outcome, not a clock. The wait is armed while the
+/// connect is still in flight (attach_session returns after the startup race deadline, with the connect still
+/// running in the background), stays unresolved however far the paused clock advances, and resolves on the
+/// connected transition.
 #[tokio::test]
-async fn await_connected_resolves_when_the_attach_time_connect_lands() {
+async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
     let root = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
     let mut service = McpService::new(registry.clone(), 1);
-    let declaration = declaration("fx", root.path(), &[]);
+    let declaration = declaration("fx", root.path(), &["--tools=1"]);
+    tokio::time::pause();
     service
         .attach_session(
             root.path(),
@@ -792,12 +795,17 @@ async fn await_connected_resolves_when_the_attach_time_connect_lands() {
         )
         .await
         .unwrap();
-    let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        service.await_connected("fx"),
-    )
-    .await
-    .expect("the connect outcome settles the wait");
+    let waiting = tokio::spawn(service.await_connected("fx"));
+    tokio::time::advance(std::time::Duration::from_millis(10_050)).await;
+    assert!(
+        !waiting.is_finished(),
+        "a connect still in flight after ten seconds of clock must not settle the wait"
+    );
+    tokio::time::resume();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+        .await
+        .expect("the connect outcome settles the wait")
+        .expect("task");
     assert_eq!(outcome, Ok(()));
     let entry = service.connections["fx"].entry.clone();
     assert_eq!(
@@ -806,4 +814,39 @@ async fn await_connected_resolves_when_the_attach_time_connect_lands() {
     );
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
+}
+
+/// senpi#8310: await_connected rejects with the connection's own error on a terminal state instead of waiting.
+#[tokio::test]
+async fn await_connected_rejects_on_a_terminal_state() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let declaration = declaration("fx", root.path(), &["--tools=1"]);
+    service
+        .attach_session(
+            root.path(),
+            root.path(),
+            &Default::default(),
+            true,
+            &[declaration],
+        )
+        .await
+        .unwrap();
+    let waiting = tokio::spawn(service.await_connected("fx"));
+    let entry = service.connections["fx"].entry.clone();
+    let connection = entry.lock().await.connection.clone();
+    let error = maho_ext_mcp::errors::McpError::new(
+        maho_ext_mcp::errors::McpErrorKind::Connect,
+        "synthetic auth refusal",
+    );
+    connection.mark_failure(ServerConnectionState::NeedsAuth, Some(error));
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), waiting)
+        .await
+        .expect("the terminal transition settles the wait")
+        .expect("task");
+    let message = outcome.expect_err("a terminal state must reject");
+    assert!(message.contains("fx"), "{message}");
+    assert!(message.contains("NeedsAuth"), "{message}");
+    assert!(message.contains("synthetic auth refusal"), "{message}");
 }
