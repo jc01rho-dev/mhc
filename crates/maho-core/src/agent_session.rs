@@ -7420,6 +7420,7 @@ impl AgentSession {
         let admitted = guard.clone();
         let refused = guard.clone();
         let delivered_notices_cell = Arc::new(std::sync::Mutex::new(0usize));
+        let notices_cell = Arc::clone(&delivered_notices_cell);
         let guard_refused = move || refused.as_ref().is_some_and(|guard| !guard());
         let resume_result = self
             .engine_turn_release
@@ -7428,7 +7429,7 @@ impl AgentSession {
                 move |message, source, notice_ids| {
                     let session = sender.clone();
                     let guard = admitted.clone();
-                    let cell = Arc::clone(&delivered_notices_cell);
+                    let cell = Arc::clone(&notices_cell);
                     let count = notice_ids.len();
                     async move {
                         let delivered = session
