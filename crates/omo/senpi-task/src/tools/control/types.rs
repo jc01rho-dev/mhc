@@ -155,16 +155,14 @@ pub enum CancelOutcome {
 /// The engine surface the cancel tool drives (`Pick<TaskManager, "cancelTask" | "get">`).
 pub trait CancelManager: Send + Sync {
     fn cancel_task(&self, id_or_name: &str, reason: Option<&str>) -> CancelOutcome;
-    /// `cancel_task` for a calling session: only that session's own tasks are reachable. A manager
-    /// that does not know sessions answers like `cancel_task`.
+    /// `cancel_task` for a calling session: only that session's own tasks are reachable. Every
+    /// manager answers it itself; there is no default that would cancel past the session.
     fn cancel_task_as(
         &self,
-        _caller_session_id: &str,
+        caller_session_id: &str,
         id_or_name: &str,
         reason: Option<&str>,
-    ) -> CancelOutcome {
-        self.cancel_task(id_or_name, reason)
-    }
+    ) -> CancelOutcome;
     /// `manager.get(task_id)?.status`.
     fn get_status(&self, task_id: &str) -> Option<TaskStatus>;
 }

@@ -6,13 +6,16 @@ use pretty_assertions::assert_eq;
 
 use crate::manager::manager_tests::fakes::{Harness, base_spec, default_manager, started};
 use crate::manager::types::ManagerStartSpec;
+use crate::state::TaskStatus;
 use crate::tools::control::cancel::{
     TaskCancelDeps, TaskCancelInput, TaskCancelTool, create_task_cancel_tool, run_task_cancel,
     run_task_cancel_as, with_dropped_steering_notice,
 };
 use crate::tools::control::send::run_task_send;
 use crate::tools::control::send_schema::{TaskSendInput, TaskSendMessage};
-use crate::tools::control::types::{CancelManager, CancelResultDetails, SendResultDetails};
+use crate::tools::control::types::{
+    CancelManager, CancelOutcome, CancelResultDetails, SendResultDetails,
+};
 
 fn start_running(harness: &Harness) -> String {
     let spec = ManagerStartSpec {
@@ -196,4 +199,70 @@ fn given_a_task_of_another_session_when_the_caller_cancels_it_then_it_reads_as_n
     let own = run_task_cancel_as(&harness.manager, &by_id, Some("p1"));
     assert_eq!(own.details.kind(), "cancelled");
     assert_eq!(status_str(&harness, &task_id), Some("cancelled"));
+}
+
+#[test]
+fn given_a_call_without_a_session_when_it_cancels_then_nothing_is_cancelled() {
+    let harness = default_manager();
+    let task_id = start_running(&harness);
+    let by_id = TaskCancelInput {
+        task_id: Some(task_id.clone()),
+        ..TaskCancelInput::default()
+    };
+
+    let result = run_task_cancel_as(&harness.manager, &by_id, None);
+
+    assert_eq!(result.details.kind(), "not_found");
+    assert_eq!(status_str(&harness, &task_id), Some("running"));
+}
+
+/// Records which entry point the tool drove and with what session.
+#[derive(Default)]
+struct RecordingCancelManager {
+    calls: std::sync::Mutex<Vec<String>>,
+}
+
+impl CancelManager for RecordingCancelManager {
+    fn cancel_task(&self, id_or_name: &str, _reason: Option<&str>) -> CancelOutcome {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("unscoped:{id_or_name}"));
+        CancelOutcome::NotFound {
+            reason: "recorded".to_string(),
+        }
+    }
+
+    fn cancel_task_as(
+        &self,
+        caller_session_id: &str,
+        id_or_name: &str,
+        _reason: Option<&str>,
+    ) -> CancelOutcome {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{caller_session_id}:{id_or_name}"));
+        CancelOutcome::NotFound {
+            reason: "recorded".to_string(),
+        }
+    }
+
+    fn get_status(&self, _task_id: &str) -> Option<TaskStatus> {
+        None
+    }
+}
+
+#[test]
+fn given_the_calling_session_when_the_tool_cancels_then_the_scoped_entry_point_gets_that_session() {
+    let manager = RecordingCancelManager::default();
+    let by_name = TaskCancelInput {
+        name: Some("worker".to_string()),
+        ..TaskCancelInput::default()
+    };
+
+    run_task_cancel_as(&manager, &by_name, Some("ses_caller"));
+    run_task_cancel_as(&manager, &by_name, None);
+
+    assert_eq!(*manager.calls.lock().unwrap(), vec!["ses_caller:worker"]);
 }

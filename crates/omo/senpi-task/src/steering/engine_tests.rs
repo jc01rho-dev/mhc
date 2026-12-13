@@ -117,6 +117,9 @@ impl ManagedChildHandle for FakeHandle {
                 message: "the child refused the revival prompt".to_string(),
             });
         }
+        if *lock(&self.unresponsive) {
+            return Err(crate::runners::rpc_host::session_wire::host_session_unresponsive_error());
+        }
         if let Some(gate) = &self.follow_up_gate {
             let (state, changed) = &**gate;
             let mut state = lock(state);
@@ -546,6 +549,32 @@ fn a_refused_warm_revival_restores_the_finished_run_and_burns_its_epoch() {
     }
 }
 
+/// #12077: a host session that stops answering mid-prompt may have taken it, so the delivery is
+/// uncertain and the revived run stays: it is never put back as a finished run the child may be
+/// running again.
+#[test]
+fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_completed(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::InProcess);
+    *lock(&fake.unresponsive) = true;
+    h.set_live(&record.task_id, fake.clone());
+
+    let outcome = h
+        .engine
+        .send_to_task(&SendInput::new(&record.task_id, "second pass"));
+
+    assert!(
+        matches!(&outcome, Err(SteeringError::Host(error)) if is_host_session_unresponsive(error)),
+        "{outcome:?}"
+    );
+    let kept = h.load(&record.task_id);
+    assert_eq!(kept.status, TaskStatus::Running);
+    assert_eq!(kept.notification.run_epoch, 1);
+    assert_eq!(kept.burnt_epoch, None);
+}
+
 /// #12077: a stop accepted while the refused prompt was in flight owns the run's ending: the
 /// restore leaves that run alone, so it still ends cancelled instead of back at the finished status.
 #[test]
@@ -582,16 +611,26 @@ fn a_refused_warm_revival_never_takes_back_a_run_whose_stop_was_accepted() {
     assert_eq!(after.status, TaskStatus::Running);
     assert!(after.cancel_requested.is_some());
     assert_eq!(after.notification.run_epoch, 1);
-    // The ending belongs to the stop: finishing it cancels the record, never back to completed.
-    h.transition(
-        &task_id,
-        TaskTransition::Cancel {
-            timestamp: now_iso(),
-            error_message: None,
-            run_stats: None,
-        },
+    // The ending belongs to the stop: the engine's own cancel finishes it, never back to completed,
+    // and nothing may revive the run meanwhile.
+    let nobody_revives = h
+        .engine
+        .send_to_task(&SendInput::new(&task_id, "too late"))
+        .expect("send");
+    assert!(
+        matches!(nobody_revives, SendOutcome::NotContinuable { .. }),
+        "{nobody_revives:?}"
+    );
+    let ended = h
+        .engine
+        .cancel_task(&task_id, None, CancelOptions::default())
+        .expect("cancel");
+    assert!(
+        matches!(ended, CancelOutcome::Cancelled { .. }),
+        "{ended:?}"
     );
     assert_eq!(h.load(&task_id).status, TaskStatus::Cancelled);
+    assert_eq!(h.load(&task_id).burnt_epoch, None);
 }
 
 #[test]

@@ -443,3 +443,71 @@ fn dead_legacy_process_under_paused_run_is_deferred_never_lost() {
     );
     assert!(!read_events(&temp.store, "st_0000a001").contains(&"reconcile_lost".into()));
 }
+
+/// #12080: the legacy (all-sessions) sweep claims a paused resident orphan first, then parks it for
+/// its run: a process child is parked as detached (not persisted-only), the claim is released, and
+/// the next sweep leaves the parked record alone.
+#[test]
+fn legacy_sweep_claims_a_paused_process_orphan_then_parks_it_detached() {
+    let temp = temp_store();
+    let registry = Arc::new(FakeRegistry::default());
+    let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
+    deps.signaller = Some(FakeSignaller::alive([]));
+    deps.respawn = Some(Arc::new(|_, _| {
+        panic!("a paused orphan must be parked, never revived")
+    }));
+    deps.reattach = Some(Arc::new(|_, _| panic!("paused child must not attach")));
+    let lifecycle = create_task_lifecycle(deps);
+    let seeded = seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000a002",
+            status: Some(TaskStatus::Paused),
+            execution_mode: Some("process"),
+            pid: Some(900),
+            ..Default::default()
+        },
+    );
+    assert_eq!(seeded.residency_state, ResidencyState::Resident);
+    let directory =
+        crate::lifecycle::reconcile::child_session_dir(temp.store.state_dir(), "st_0000a002");
+    std::fs::create_dir_all(&directory).expect("sessions");
+    std::fs::write(directory.join("child.jsonl"), "{}\n").expect("transcript");
+
+    let result = lifecycle
+        .reconcile_on_session_start(None)
+        .expect("reconcile");
+
+    let outcome = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.task_id == "st_0000a002")
+        .expect("outcome");
+    assert_eq!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::Deferred
+    );
+    assert_eq!(outcome.reason.as_deref(), Some("run_paused"));
+    let parked = temp
+        .store
+        .load("st_0000a002")
+        .expect("load")
+        .expect("child");
+    assert_eq!(parked.status, TaskStatus::Paused);
+    assert_eq!(parked.residency_state, ResidencyState::RpcDetached);
+    assert_eq!(parked.host_pid, None);
+    assert_eq!(parked.residency_claim, None);
+    assert!(!read_events(&temp.store, "st_0000a002").contains(&"reconcile_lost".into()));
+
+    let again = lifecycle
+        .reconcile_on_session_start(None)
+        .expect("second reconcile");
+    assert!(
+        again
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.task_id != "st_0000a002"),
+        "{:?}",
+        again.outcomes
+    );
+}

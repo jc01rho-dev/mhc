@@ -349,7 +349,15 @@ impl SteeringEngine {
             json!({ "run_epoch": run_epoch }),
         )?;
         if let Err(error) = handle.follow_up(&input.message) {
-            if let Some(terminal) = terminal_before_revival.as_ref() {
+            // An unresponsive host session may have taken the prompt before it stopped answering:
+            // the revived run is kept (the child may be running it), never put back as finished.
+            // Only a refusal that says the prompt was not taken restores the finished run.
+            if is_host_session_unresponsive(&error) {
+                utils::logger::log(
+                    "senpi-task warm revival prompt delivery is uncertain; the revived run is kept",
+                    Some(&json!({ "taskId": record.task_id, "runEpoch": run_epoch })),
+                );
+            } else if let Some(terminal) = terminal_before_revival.as_ref() {
                 self.restore_refused_warm_revival(terminal, &revived);
             }
             return Err(SteeringError::Host(error));
