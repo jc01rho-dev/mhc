@@ -1446,10 +1446,16 @@ fn admit_frontier(
                     in_pass.insert(unblocked_id.clone());
                 }
                 emit_wave_admissions(&fresh, context, &unblocked, emitted)?;
-                for unblocked_id in unblocked.into_iter().rev() {
-                    queue.push_front(unblocked_id);
-                }
                 refreshed = Some(context.journal.snapshot());
+                if !unblocked.is_empty() {
+                    // The node taken for this turn goes back behind them: a dependent a finished
+                    // child just unblocked starts before every node the batch has not started.
+                    queue.push_front(node_id);
+                    for unblocked_id in unblocked.into_iter().rev() {
+                        queue.push_front(unblocked_id);
+                    }
+                    continue;
+                }
             }
             let current = refreshed.as_ref().unwrap_or(&snapshot);
             // A child that resumed on its own while this batch ran took a dependency back from
