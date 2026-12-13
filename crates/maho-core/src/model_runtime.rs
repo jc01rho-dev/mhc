@@ -2482,7 +2482,8 @@ impl ModelRuntime {
     }
 
     /// senpi#7912 `getSessionNextAccount`: the account this session's next turn on `model` starts on, the rotation
-    /// stream's own first pick (the pin, else the affinity order over the accounts that are not blocked).
+    /// stream's own first pick over the accounts that are not blocked (the pin, else the pool's order, strategy,
+    /// round-robin turn and headroom), previewed without taking a turn.
     pub async fn session_next_account(
         &self,
         model: &Model,
@@ -2502,16 +2503,10 @@ impl ModelRuntime {
             .into_iter()
             .filter(|slot| crate::credential_pool::failover::is_available(&slot.slot, now))
             .collect::<Vec<_>>();
-        Ok(
-            match crate::credential_pool::rotation_stream::select_rotation_slot(
-                &available,
-                session_id,
-                crate::credential_pool::rotation_stream::policy_affinity(&sources.policy),
-            ) {
-                Some(slot) => SessionNextAccount::Account(slot.slot.name),
-                None => SessionNextAccount::NoAccount,
-            },
-        )
+        Ok(match sources.preview_pick(&available, session_id) {
+            Some(slot) => SessionNextAccount::Account(slot.slot.name),
+            None => SessionNextAccount::NoAccount,
+        })
     }
 
     fn could_rotate_credentials(
