@@ -1722,10 +1722,30 @@ impl AuthStorage {
         Ok(results)
     }
 
+    /// `login` with this installation's device id handed to the flow (senpi#7133: Sign in with ChatGPT names it
+    /// over RPC as the TUI does, instead of failing with "requires a device ID").
+    pub async fn login_with_device_id(
+        &self,
+        provider_id: &str,
+        callbacks: Arc<dyn OAuthLoginCallbacks>,
+        device_id: Option<String>,
+    ) -> Result<(), String> {
+        self.login_inner(provider_id, callbacks, device_id).await
+    }
+
     pub async fn login(
         &self,
         provider_id: &str,
         callbacks: Arc<dyn OAuthLoginCallbacks>,
+    ) -> Result<(), String> {
+        self.login_inner(provider_id, callbacks, None).await
+    }
+
+    async fn login_inner(
+        &self,
+        provider_id: &str,
+        callbacks: Arc<dyn OAuthLoginCallbacks>,
+        device_id: Option<String>,
     ) -> Result<(), String> {
         let dynamic = self
             .extension_oauth_providers
@@ -1743,10 +1763,20 @@ impl AuthStorage {
         let signal = callbacks
             .signal()
             .unwrap_or_else(|| AbortController::new().signal());
-        let interaction = ProviderAuthInteraction::new(
-            signal.clone(),
-            Arc::new(LegacyInteraction { callbacks, signal }),
-        );
+        let interaction = match device_id {
+            Some(device_id) => ProviderAuthInteraction::new(
+                signal.clone(),
+                Arc::new(LegacyInteraction {
+                    callbacks,
+                    signal: signal.clone(),
+                }),
+            )
+            .with_device_id(device_id),
+            None => ProviderAuthInteraction::new(
+                signal.clone(),
+                Arc::new(LegacyInteraction { callbacks, signal }),
+            ),
+        };
         let before = self.get(provider_id);
         let credential = oauth
             .login(&interaction)

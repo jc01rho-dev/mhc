@@ -418,3 +418,93 @@ async fn logout_signs_out_only_the_sign_in_named_by_expected_login_id() {
     assert_eq!(storage.get("faux"), None);
     handler.dispose().await;
 }
+
+#[derive(Default)]
+struct DeviceIdOAuth {
+    seen_device_id: Arc<std::sync::Mutex<Option<Option<String>>>>,
+}
+
+#[async_trait::async_trait]
+impl maho_ai::auth::types::OAuthAuth for DeviceIdOAuth {
+    fn name(&self) -> &str {
+        "Requires Device ID Fixture"
+    }
+    async fn login(
+        &self,
+        interaction: &maho_ai::auth::types::ProviderAuthInteraction,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
+        *self.seen_device_id.lock().expect("lock") =
+            Some(interaction.device_id().map(str::to_owned));
+        anyhow::bail!("Sign in with ChatGPT requires a device ID (UUID) for this installation")
+    }
+    async fn refresh(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+        _: &maho_ai::utils::abort::AbortSignal,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
+        Ok(Default::default())
+    }
+    async fn to_auth(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+    ) -> anyhow::Result<maho_ai::auth::types::ModelAuth> {
+        Ok(Default::default())
+    }
+}
+
+/// senpi#7133 (7127-rpc-siwc-device-id.test.ts): a sign-in started over RPC reaches the flow with this
+/// installation's device ID, instead of failing before any URL is shown.
+#[tokio::test]
+async fn login_start_supplies_this_installations_device_id() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let flow = DeviceIdOAuth {
+        seen_device_id: Arc::clone(&seen),
+    };
+    session
+        .model_registry()
+        .auth_storage
+        .register_oauth_provider("chatgpt-subscription", Arc::new(flow));
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let handler = RpcConnectionHandler::create(
+        session.clone(),
+        Arc::new(move |event| {
+            let _ = event_tx.send(event);
+        }),
+        Vec::new(),
+    )
+    .await;
+    let started = send(
+        &handler,
+        json!({"id":"start","type":"login_start","provider":"chatgpt-subscription"}),
+    )
+    .await;
+    assert_eq!(started["success"], true);
+    let mut ended = None;
+    while (ended.is_none()) {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("the login settles")
+            .expect("an event");
+        if event["type"] == "auth_login_end" {
+            ended = Some(event);
+        }
+    }
+    let ended = ended.expect("one end event");
+    let recorded = seen.lock().expect("lock");
+    let device_id = recorded
+        .clone()
+        .flatten()
+        .expect("the login flow saw a device id");
+    assert!(uuid::Uuid::parse_str(&device_id).is_ok(), "{device_id}");
+    let expected =
+        maho_ai::cli::get_or_create_device_id_in(std::path::Path::new(&session.agent_dir()))
+            .expect("device id");
+    assert_eq!(device_id, expected);
+    assert_ne!(
+        ended["error"].as_str().unwrap_or_default(),
+        "Sign in with ChatGPT requires a device ID (UUID) for this installation"
+    );
+    handler.dispose().await;
+}

@@ -1678,6 +1678,7 @@ async fn handle_session_command_with_sink(
             let controller=maho_ai::utils::abort::AbortController::new();
             if let Some(previous)=active_logins.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(provider.clone(),controller.clone()){previous.abort(None);}
             let provider=provider.clone();let storage=session.model_registry().auth_storage.clone();let mut runtime=session.model_registry().model_runtime.clone();let active_logins=active_logins.clone();let event_sink=sink.clone();let ui=ui.unwrap_or_else(||std::sync::Arc::new(crate::connection_handler::RpcExtensionUi::new(event_sink.clone(),Default::default(),Default::default(),Vec::new())));
+            let agent_dir=session.agent_dir();
             tokio::spawn(async move{
                 let settled=maho_ai::utils::abort::AbortController::new();
                 let combined=maho_ai::utils::abort::AbortController::new();
@@ -1689,7 +1690,9 @@ async fn handle_session_command_with_sink(
                 let combined_for_settled=combined.clone();
                 let _settled_listener=settled_signal.add_abort_listener(move |_|combined_for_settled.abort(None));
                 let callbacks=std::sync::Arc::new(crate::login_prompts::RpcLoginPromptCallbacks::with_sink(combined_signal,provider.clone(),event_sink.clone(),ui));
-                let result=storage.login(&provider,callbacks).await;
+                // senpi#7133: a sign-in started over RPC names this installation, as the TUI does.
+                let device_id=maho_ai::cli::get_or_create_device_id_in(std::path::Path::new(&agent_dir)).ok();
+                let result=storage.login_with_device_id(&provider,callbacks,device_id).await;
                 if result.is_ok(){let _=runtime.refresh(Default::default()).await;}
                 if provider=="anthropic-subscription"&&result.is_ok(){maho_core::emit_provider_accounts_changed(&provider);}
                 let mut end=serde_json::json!({"type":"auth_login_end","provider":provider,"success":result.is_ok()});
