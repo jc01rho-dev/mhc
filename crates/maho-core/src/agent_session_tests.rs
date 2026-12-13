@@ -611,6 +611,62 @@ async fn a_carried_call_inside_a_sequential_nested_call_does_not_wait_on_its_own
     session.dispose().await;
 }
 
+fn register_tools_for_activation_policy(session: &AgentSession) {
+    let builtin = SourceInfo {
+        source: "builtin".to_owned(),
+        ..empty_source_info()
+    };
+    session.register_tool_definition(test_definition("read"), builtin.clone(), test_tool("read"));
+    session.register_tool_definition(test_definition("extra"), builtin, test_tool("extra"));
+    session.register_tool_definition(
+        test_definition("custom"),
+        empty_source_info(),
+        test_tool("custom"),
+    );
+}
+
+fn sorted_active_tools(session: &AgentSession) -> Vec<String> {
+    let mut active = session.get_active_tool_names();
+    active.sort();
+    active
+}
+
+#[tokio::test]
+async fn an_unasked_activation_enables_only_default_already_active_or_non_builtin_tools() {
+    // Given
+    let session = test_session();
+    register_tools_for_activation_policy(&session);
+    session.state().default_tool_names = Some(BTreeSet::from(["read".to_owned()]));
+    session.set_active_tools_by_name(vec!["read".into()]);
+    let all = || vec!["read".to_owned(), "extra".to_owned(), "custom".to_owned()];
+    // When
+    session.set_active_tools_by_name_with_options(all(), true);
+    let respected = sorted_active_tools(&session);
+    session.set_active_tools_by_name_with_options(all(), false);
+    let unrestricted = sorted_active_tools(&session);
+    // Then
+    assert_eq!(respected, ["custom", "read"]);
+    assert_eq!(unrestricted, ["custom", "extra", "read"]);
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn no_builtin_tools_leaves_an_unasked_activation_only_non_builtin_tools() {
+    // Given
+    let session = test_session();
+    register_tools_for_activation_policy(&session);
+    session.set_no_builtin_tools(true);
+    session.set_active_tools_by_name(Vec::new());
+    // When
+    session.set_active_tools_by_name_with_options(
+        vec!["read".into(), "extra".into(), "custom".into()],
+        true,
+    );
+    // Then
+    assert_eq!(sorted_active_tools(&session), ["custom"]);
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn nested_execute_tool_records_real_calls_and_persists_parent_result() {
     // Given

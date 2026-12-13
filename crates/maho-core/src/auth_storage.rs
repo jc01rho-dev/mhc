@@ -588,7 +588,20 @@ impl FileAuthStorageBackend {
         Ok(())
     }
 
+    /// senpi#7815: a store linked from another agent dir is never written. A write would replace the link with a copy
+    /// of another account's sign-in; the refusal names the store as `linked_signin`.
+    fn refuse_linked_write(&self) -> Result<(), String> {
+        if crate::linked_sign_in::is_linked_sign_in_store(&self.auth_path) {
+            return Err(crate::linked_sign_in::LinkedSignInError::new(&self.auth_path).to_string());
+        }
+        Ok(())
+    }
+
     fn ensure_file_exists(&self) -> Result<(), String> {
+        // A linked store, even a dangling link, is the owner's: nothing is created in its place.
+        if crate::linked_sign_in::is_linked_sign_in_store(&self.auth_path) {
+            return Ok(());
+        }
         if !Path::new(&self.auth_path).exists() {
             write_auth_file(&self.auth_path, "{}")?;
         } else {
@@ -610,6 +623,9 @@ impl FileAuthStorageBackend {
         let current = std::fs::read_to_string(&self.auth_path).ok();
         let (result, next) = action(current.as_deref())?;
         guard.assert_held()?;
+        if next.is_some() {
+            self.refuse_linked_write()?;
+        }
         if let Some(next) = next
             && !guard.broker_write(&next)?
         {
@@ -631,6 +647,7 @@ impl FileAuthStorageBackend {
         let (result, next) = action(current.as_deref()).await?;
         guard.assert_held()?;
         if let Some(next) = next {
+            self.refuse_linked_write()?;
             let path = self.auth_path.clone();
             tokio::task::spawn_blocking(move || {
                 if !guard.broker_write(&next)? {
@@ -994,6 +1011,21 @@ impl AuthStorage {
         self.auth_path.as_deref()
     }
 
+    /// Whether the store is a link to another agent dir's sign-in (senpi#7815): writes, token exchanges and
+    /// sign-outs are refused, reads are unaffected.
+    pub fn is_linked_sign_in_store(&self) -> bool {
+        self.auth_path
+            .as_deref()
+            .is_some_and(crate::linked_sign_in::is_linked_sign_in_store)
+    }
+
+    /// The owner names of a linked store (senpi#7968): `None` for an owned or dangling store.
+    pub fn linked_sign_in_owner(&self) -> Option<crate::linked_sign_in::LinkedSignInOwner> {
+        self.auth_path
+            .as_deref()
+            .and_then(crate::linked_sign_in::linked_sign_in_owner)
+    }
+
     pub(crate) fn refresh_lock(
         &self,
         provider_id: &str,
@@ -1116,6 +1148,18 @@ impl AuthStorage {
 
     /// The load seam of senpi `parseStorageContent`: after repair and the key migration, Claude logins of the
     /// retired sign-in are signed out (`signOutLegacyClaudeLogins`); mutation paths read without that step.
+    /// Whether the store this storage serves is a link to another agent dir's sign-in (senpi#7815).
+    ///
+    /// # Errors
+    /// Returns the refusal string when a mutation is attempted; callers needing a typed refusal
+    /// (`LinkedSignInError`) read it from `crate::linked_sign_in` directly against `storage_path`.
+    fn refuse_linked(&self) -> Result<(), String> {
+        match &self.storage {
+            AuthStorageBackend::File(backend) => backend.refuse_linked_write(),
+            AuthStorageBackend::InMemory(_) => Ok(()),
+        }
+    }
+
     fn parse_storage_load(
         content: Option<&str>,
     ) -> Result<(AuthStorageData, bool, bool, Option<String>), String> {
@@ -1129,17 +1173,19 @@ impl AuthStorage {
         ))
     }
 
-    /// Reload credentials from storage; a written repair or migration invalidates the revision.
+    /// A load writes nothing back; a `linked_signin` refusal is recorded but never overwrites the parsed
+    /// snapshot. senpi#7815.
     pub fn reload(&mut self) {
+        let linked = self.refuse_linked().is_err();
         let mut skipped = None;
         let result: Result<(AuthStorageData, bool, bool), String> = match &self.storage {
             AuthStorageBackend::File(backend) => backend.with_lock(|current| {
                 let (data, repaired, migrated, moved_skip) = Self::parse_storage_load(current)?;
                 skipped = moved_skip;
-                if migrated {
+                if migrated && !linked {
                     backup_auth_file(self.auth_path.as_deref(), current);
                 }
-                if repaired || migrated {
+                if (repaired || migrated) && !linked {
                     Ok((
                         (data.clone(), repaired, migrated),
                         Some(serialize_auth_data(&data)),
@@ -1695,6 +1741,8 @@ impl AuthStorage {
     }
 
     pub fn logout(&self, provider: &str) -> Result<(), String> {
+        // senpi#7815: a linked store is the owner's — a sign-out here would remove the owner's sign-in.
+        self.refuse_linked()?;
         self.runtime_overrides
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2496,6 +2544,64 @@ mod tests {
         assert!(ids.contains(&"radius".to_string()));
         assert!(ids.contains(&"devin".to_string()));
         assert!(ids.contains(&"anthropic-subscription".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_store_refuses_every_write_and_a_sync_set() {
+        // senpi#7815: a write to a linked store is refused before anything changes; the owner's bytes, inode
+        // and the link itself survive, and reads still serve the owner's credential.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner_dir = dir.path().join("owner");
+        let dori_dir = dir.path().join("dori");
+        std::fs::create_dir_all(&owner_dir).expect("owner dir");
+        std::fs::create_dir_all(&dori_dir).expect("dori dir");
+        let owner_auth = owner_dir.join("auth.json");
+        std::fs::write(
+            &owner_auth,
+            "{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-owner\"}}",
+        )
+        .expect("owner store");
+        let dori_auth = dori_dir.join("auth.json");
+        std::os::unix::fs::symlink(&owner_auth, &dori_auth).expect("link");
+        #[cfg(unix)]
+        let before = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                std::fs::read(&owner_auth).expect("owner bytes"),
+                std::fs::metadata(&owner_auth).expect("owner stat").ino(),
+            )
+        };
+        let storage = AuthStorage::create(&dori_auth.to_string_lossy());
+        let refused = storage
+            .set("openai", Some(api_key("sk-dori")))
+            .expect_err("linked write refused");
+        assert!(crate::linked_sign_in::is_linked_sign_in_refusal(&refused));
+        let refused = storage
+            .logout("openai")
+            .expect_err("linked sign-out refused");
+        assert!(crate::linked_sign_in::is_linked_sign_in_refusal(&refused));
+        assert_eq!(
+            credential_key(&storage.get("openai").expect("owner credential")),
+            Some("sk-owner")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                (
+                    std::fs::read(&owner_auth).expect("owner bytes"),
+                    std::fs::metadata(&owner_auth).expect("owner stat").ino(),
+                ),
+                before
+            );
+            assert!(
+                std::fs::symlink_metadata(&dori_auth)
+                    .expect("link statted")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
     }
 
     #[tokio::test]

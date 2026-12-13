@@ -96,6 +96,8 @@ impl AnthropicSubscriptionExtension {
                             registry: registry.clone(),
                             watch: watch.clone(),
                             now: Arc::new(maho_ai::utils::diagnostics::now_ms),
+                            linked_boundary:
+                                crate::claude_cli_linked_login::LinkedBoundary::default(),
                         },
                     )
                 },

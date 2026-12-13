@@ -63,6 +63,50 @@ pub fn project_rules(prompt: Option<&str>) -> Option<&str> {
     }
     None
 }
+fn claude_skills_path_with_session(
+    path: &str,
+    global_root: &std::path::Path,
+    project_root: &std::path::Path,
+    session_id: Option<&str>,
+    is_root: bool,
+) -> String {
+    let decoded = decode_path(path);
+    let rewritten = claude_skills_path(&decoded, global_root, project_root);
+    if rewritten != decoded {
+        return encode_path(&rewritten);
+    }
+    match session_id {
+        Some(session_id)
+            if std::path::Path::new(&decoded).starts_with(global_root)
+                || std::path::Path::new(&decoded).starts_with(project_root) =>
+        {
+            let opaque = if is_root {
+                maho_core::skill_read_paths::skill_display_root(&decoded, session_id)
+            } else {
+                maho_core::skill_read_paths::skill_display_path(&decoded, session_id)
+            };
+            encode_path(&opaque)
+        }
+        _ => encode_path(&decoded),
+    }
+}
+
+fn decode_path(path: &str) -> String {
+    path.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn encode_path(path: &str) -> String {
+    path.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 fn claude_skills_path(
     path: &str,
     global_root: &std::path::Path,
@@ -113,6 +157,16 @@ pub fn skills(
     global_root: &std::path::Path,
     project_root: &std::path::Path,
 ) -> Option<String> {
+    skills_with_session(prompt, global_root, project_root, None)
+}
+
+/// The catalog with the #6107 opaque fallback when a Claude-form copy is missing or divergent.
+pub fn skills_with_session(
+    prompt: Option<&str>,
+    global_root: &std::path::Path,
+    project_root: &std::path::Path,
+    session_id: Option<&str>,
+) -> Option<String> {
     let prompt = prompt?;
     let start =
         prompt.find("The following skills provide specialized instructions for specific tasks.")?;
@@ -134,7 +188,13 @@ pub fn skills(
                     return row[0].to_owned();
                 }
                 let alias = &row[1];
-                let rewritten = claude_skills_path(&row[2], global_root, project_root);
+                let rewritten = claude_skills_path_with_session(
+                    &row[2],
+                    global_root,
+                    project_root,
+                    session_id,
+                    true,
+                );
                 format!("<{alias}>{rewritten}</{alias}>")
             })
             .into_owned()
@@ -142,7 +202,13 @@ pub fn skills(
     Some(
         LOCATION
             .replace_all(&with_roots, |capture: &regex::Captures<'_>| {
-                let rewritten = claude_skills_path(&capture[1], global_root, project_root);
+                let rewritten = claude_skills_path_with_session(
+                    &capture[1],
+                    global_root,
+                    project_root,
+                    session_id,
+                    false,
+                );
                 format!("<location>{rewritten}</location>")
             })
             .into_owned(),
@@ -229,5 +295,105 @@ mod tests {
         )
         .expect("skills");
         assert!(kept.contains(&format!("<r0>{}</r0>", project_skills.display())));
+    }
+    #[test]
+    fn opposing_duplicate_skill_names_stay_opaque_and_distinct_per_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("skills");
+        let nested = root.join("team").join("duplicate").join("SKILL.md");
+        let flat = root.join("duplicate").join("SKILL.md");
+        for file in [&nested, &flat] {
+            std::fs::create_dir_all(file.parent().expect("skill dir")).expect("skill dir");
+            std::fs::write(file, "SELECTED").expect("skill file");
+        }
+        std::fs::write(
+            nested.parent().expect("skill dir").join("unadvertised.md"),
+            "no",
+        )
+        .expect("sibling");
+        let prompt = format!(
+            "The following skills provide specialized instructions for specific tasks.\n<skill_roots>\n<r0>{}</r0>\n</skill_roots>\n<available_skills><location>{}</location><location>{}</location></available_skills>",
+            root.display(),
+            flat.display(),
+            nested.display()
+        );
+        let rendered = skills_with_session(
+            Some(&prompt),
+            &root,
+            std::path::Path::new("/nonexistent/project/skills"),
+            Some("session-a"),
+        )
+        .expect("skills");
+        assert!(!rendered.contains(&root.display().to_string()));
+        let expected_root =
+            maho_core::skill_read_paths::skill_display_root(&root.to_string_lossy(), "session-a");
+        assert!(rendered.contains(&format!("<r0>{expected_root}</r0>")));
+        assert!(rendered.contains(&format!(
+            "<location>{expected_root}/duplicate/SKILL.md</location>"
+        )));
+        assert!(rendered.contains(&format!(
+            "<location>{expected_root}/team/duplicate/SKILL.md</location>"
+        )));
+        let other = skills_with_session(
+            Some(&prompt),
+            &root,
+            std::path::Path::new("/nonexistent/project/skills"),
+            Some("session-b"),
+        )
+        .expect("skills");
+        let other_root =
+            maho_core::skill_read_paths::skill_display_root(&root.to_string_lossy(), "session-b");
+        assert!(other.contains(&format!("<r0>{other_root}</r0>")));
+        assert_ne!(rendered, other);
+        let path_for = |skill_file: &std::path::Path| -> String {
+            maho_core::skill_read_paths::prepare_skill_read_arguments(
+                serde_json::json!({"path": maho_core::skill_read_paths::skill_display_path(&skill_file.to_string_lossy(), "session-a")}),
+                "session-a",
+                &[maho_core::skills::Skill {
+                    name: "duplicate".into(),
+                    file_path: skill_file.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+            )
+            .expect("exact loaded file")["path"]
+                .as_str()
+                .expect("path")
+                .to_owned()
+        };
+        assert_eq!(path_for(&flat), flat.to_string_lossy());
+        assert_eq!(path_for(&nested), nested.to_string_lossy());
+        let sibling = maho_core::skill_read_paths::skill_display_path(
+            &root
+                .join("team")
+                .join("duplicate")
+                .join("unadvertised.md")
+                .to_string_lossy(),
+            "session-a",
+        );
+        assert!(
+            maho_core::skill_read_paths::prepare_skill_read_arguments(
+                serde_json::json!({"path": sibling}),
+                "session-a",
+                &[maho_core::skills::Skill {
+                    name: "duplicate".into(),
+                    file_path: nested.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }]
+            )
+            .is_err()
+        );
+        let outside = format!("{expected_root}/../../outside");
+        assert!(
+            maho_core::skill_read_paths::prepare_skill_read_arguments(
+                serde_json::json!({"path": outside}),
+                "session-a",
+                &[maho_core::skills::Skill {
+                    name: "duplicate".into(),
+                    file_path: nested.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }]
+            )
+            .is_err()
+        );
     }
 }

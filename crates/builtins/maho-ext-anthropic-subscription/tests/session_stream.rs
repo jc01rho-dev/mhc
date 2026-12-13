@@ -41,6 +41,7 @@ async fn registry_reuses_process_for_delta_and_resumes_on_prompt_drift() {
                     signal: None,
                     credential_digest: None,
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |message| delivered.push(message),
             ),
@@ -148,6 +149,7 @@ async fn persisted_binding_reattaches_only_with_verified_transcript() {
                     signal: None,
                     credential_digest: None,
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |_| {},
             ),
@@ -214,6 +216,7 @@ async fn interrupt_receipt_controls_keep_or_close_without_taint() {
                     signal: Some(&signal),
                     credential_digest: None,
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |message| {
                     if message["type"] == "stream_event" {
@@ -303,6 +306,7 @@ async fn incomplete_interrupt_completion_expires_grace_and_closes_child() {
                     signal: Some(&signal),
                     credential_digest: None,
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |message| {
                     if message["type"] == "stream_event" {
@@ -364,6 +368,7 @@ async fn abort_from_stream_callback_wins_over_already_queued_result() {
                 signal: Some(&signal),
                 credential_digest: None,
                 context_window: 0,
+                verify_initialization: false,
             },
             |message| {
                 if message["type"] == "stream_event" {
@@ -426,6 +431,7 @@ async fn a_refreshed_credential_reattaches_instead_of_reusing_the_old_process() 
                     signal: None,
                     credential_digest: Some(digest),
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |message| delivered.push(message),
             ),
@@ -536,6 +542,7 @@ async fn a_turn_that_fails_before_dispatch_drops_the_previous_dispatch_shape() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                verify_initialization: false,
             },
             |_| {},
         ),
@@ -577,6 +584,7 @@ async fn a_failed_attempt_is_observed_as_failed_not_flatten() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                verify_initialization: false,
             },
             |_| {},
         ),
@@ -662,6 +670,7 @@ async fn a_rejected_fork_point_recovers_at_an_earlier_verified_boundary() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                verify_initialization: false,
             },
             |_| {},
         ),
