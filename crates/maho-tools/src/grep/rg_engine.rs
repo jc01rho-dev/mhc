@@ -8,6 +8,15 @@ pub struct RgEngineOptions {
     pub batch_budget: Option<usize>,
 }
 
+/// How many candidates at the head of `ordered` a resume cursor has already covered: every candidate
+/// whose display path sorts (bytes) at or before the cursor. Ordinals stay global, so the remaining
+/// candidates keep the positions the walk position and counts describe (#7252/#8031).
+fn covered_prefix(ordered: &[super::rg::enumerate::Candidate], cursor: &str) -> usize {
+    ordered.partition_point(|candidate| {
+        super::rg::paths::path_order(&candidate.display, cursor).is_le()
+    })
+}
+
 /// A recursive rg walk per ordered segment, never a second implementation of ignore rules.
 pub async fn search(
     request: GrepEngineRequest,
@@ -37,10 +46,10 @@ pub async fn search_with_options(
             exact: true,
         },
         files_searched: 0,
+        files_total: None,
+        resume_after: None,
         limit_reached: false,
         per_file_limit_reached: false,
-        skipped_oversized: 0,
-        prefix_searched: 0,
         skipped_binary: 0,
         missing_paths: Vec::new(),
         warnings: Vec::new(),
@@ -68,13 +77,16 @@ pub async fn search_with_options(
             "Pattern is too long to pass to ripgrep: {overflow}. Shorten it."
         )));
     }
+    let mut ordered: Vec<super::rg::enumerate::Candidate> = Vec::new();
+    let mut walked = false;
+    let mut skipped = 0usize;
     let work = async {
         super::rg::process::check(deadline, signal)?;
         let roots = super::rg::enumerate::resolve_roots(&request, &mut result).await?;
         super::rg::process::check(deadline, signal)?;
         let walk = super::rg::args::walker_flags(&request);
         let matcher = super::rg::args::matcher_flags(&request);
-        let candidates = super::rg::enumerate::enumerate_candidates(
+        ordered = super::rg::enumerate::enumerate_candidates(
             &roots,
             std::path::Path::new(&request.cwd),
             &walk,
@@ -84,8 +96,22 @@ pub async fn search_with_options(
             signal,
         )
         .await?;
+        walked = true;
+        skipped = request
+            .resume_after
+            .as_ref()
+            .map_or(0, |cursor| covered_prefix(&ordered, cursor));
+        // Ordinals stay global, so the walk position and counts cover the prefix an earlier call already searched.
+        result.files_searched = u32::try_from(skipped).unwrap_or(u32::MAX);
+        result.skipped_binary = u32::try_from(
+            ordered[skipped..]
+                .iter()
+                .filter(|candidate| candidate.binary)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         super::rg::segments::search_segments(
-            &candidates,
+            &ordered[skipped..],
             &request,
             &walk,
             &matcher,
@@ -110,6 +136,18 @@ pub async fn search_with_options(
         }
         Err(error) => return Err(error),
         Ok(()) => {}
+    }
+    // A timed-out walk returns no candidates, so its total is unknown.
+    result.files_total = walked.then(|| u32::try_from(ordered.len()).unwrap_or(u32::MAX));
+    if result.files_total != Some(result.files_searched) {
+        // Everything up to the cursor is covered; the cursor resumes right after the last covered file.
+        result.resume_after = if result.files_searched as usize > skipped {
+            ordered
+                .get(result.files_searched as usize - 1)
+                .map(|candidate| candidate.display.clone())
+        } else {
+            request.resume_after.clone()
+        };
     }
     result.counts.exact =
         !result.limit_reached && !result.per_file_limit_reached && !result.timed_out;

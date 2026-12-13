@@ -3,10 +3,12 @@ use futures::future::BoxFuture;
 use maho_ext_api::AbortSignal;
 use serde_json::{Value, json};
 pub const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
+/// How a delivery reaches a session: `steer` and `followUp` start a turn on an idle session or join the running one;
+/// `notice` never starts a turn and never adds one (senpi#7964).
 pub fn is_session_control_delivery_details(v: &Value) -> bool {
     v["delivery_id"].is_string()
         && v["source"] == "session_control"
-        && ["steer", "followUp"].contains(&v["deliverAs"].as_str().unwrap_or(""))
+        && ["steer", "followUp", "notice"].contains(&v["deliverAs"].as_str().unwrap_or(""))
 }
 pub fn session_control_sender_of(details: &Value) -> Option<Value> {
     if !is_session_control_delivery_details(details) {

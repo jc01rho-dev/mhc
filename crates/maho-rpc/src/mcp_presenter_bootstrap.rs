@@ -10,6 +10,25 @@ pub const MCP_PRESENTER_FD_FLAG: &str = "--mcp-presenter-fd";
 pub const MCP_PRESENTER_ENFORCEMENT_FLAG: &str = "--mcp-presenter-enforcement";
 const RELAY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How a relayed exchange ended: the host's `enrolled`, its explicit `unavailable`, or a channel that closed first
+/// (senpi `PresenterRelayResult`, senpi#4532).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenterRelayResult {
+    Enrolled,
+    Unavailable,
+    Closed,
+}
+
+impl PresenterRelayResult {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enrolled => "enrolled",
+            Self::Unavailable => "unavailable",
+            Self::Closed => "closed",
+        }
+    }
+}
+
 /// The launch this CLI is performing. A v2 enrollment for a different kind, or naming a predecessor other than the
 /// host this launch replaces (`None` inside `Some` for an initial launch), is dropped before the host sees it.
 /// `predecessor_host_instance: None` at the outer level means nothing proves the replaced host, so no replacement
@@ -224,7 +243,10 @@ pub fn spawn_with_presenter_bootstrap(
     configure: impl FnOnce(&mut tokio::process::Command),
     bootstrap: Option<BoxedPrivateStream>,
     launch: PresenterLaunch,
-) -> std::io::Result<(tokio::process::Child, Option<tokio::task::JoinHandle<()>>)> {
+) -> std::io::Result<(
+    tokio::process::Child,
+    Option<tokio::task::JoinHandle<PresenterRelayResult>>,
+)> {
     let Some(upstream) = bootstrap else {
         let mut command = tokio::process::Command::new(program);
         command.args(args);
@@ -246,7 +268,7 @@ pub fn spawn_with_presenter_bootstrap(
     } = channel;
     drop(inherited);
     let relay = tokio::spawn(async move {
-        relay_presenter_bootstrap(upstream, parent, Some(launch), std::future::pending()).await;
+        relay_presenter_bootstrap(upstream, parent, Some(launch), std::future::pending()).await
     });
     Ok((child, Some(relay)))
 }
@@ -257,16 +279,19 @@ fn line_of(value: &Value) -> String {
 
 /// Relay one bounded enrollment exchange between `upstream` (the CLI's channel) and the child's fd 4 (senpi
 /// `relayPresenterBootstrap`). It ends at the first `enrolled`/`unavailable` acknowledgement, on either side's
-/// EOF or error, at the 30 s deadline, or when the child exits (`exited` resolves).
+/// EOF or error, at the 30 s deadline, or when the child exits (`exited` resolves), and answers how it ended: the
+/// host's acknowledgement, or `Closed` when none came (senpi#4532).
 pub async fn relay_presenter_bootstrap<U, D>(
     upstream: U,
     downstream: D,
     launch: Option<PresenterLaunch>,
     exited: impl std::future::Future<Output = ()>,
-) where
+) -> PresenterRelayResult
+where
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     D: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    use PresenterRelayResult::Closed;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut up_read, mut up_write) = tokio::io::split(upstream);
     let (mut down_read, mut down_write) = tokio::io::split(downstream);
@@ -275,7 +300,7 @@ pub async fn relay_presenter_bootstrap<U, D>(
         crate::jsonl::JsonlLineReader::new(limit),
         crate::jsonl::JsonlLineReader::new(limit),
     ) else {
-        return;
+        return Closed;
     };
     let deadline = tokio::time::sleep(RELAY_DEADLINE);
     tokio::pin!(deadline);
@@ -284,15 +309,15 @@ pub async fn relay_presenter_bootstrap<U, D>(
     let mut down_chunk = [0u8; 4096];
     loop {
         tokio::select! {
-            () = &mut deadline => return,
-            () = &mut exited => return,
+            () = &mut deadline => return Closed,
+            () = &mut exited => return Closed,
             read = up_read.read(&mut up_chunk) => {
-                let Ok(count) = read else { return };
-                if count == 0 { return; }
+                let Ok(count) = read else { return Closed };
+                if count == 0 { return Closed; }
                 for record in up_lines.push(&up_chunk[..count]) {
-                    let crate::jsonl::LineRecord::Line(line) = record else { return };
+                    let crate::jsonl::LineRecord::Line(line) = record else { return Closed };
                     if let Some(launch) = &launch {
-                        let Ok(value) = serde_json::from_str::<Value>(&line) else { return };
+                        let Ok(value) = serde_json::from_str::<Value>(&line) else { return Closed };
                         if value["type"] == "enroll" && value["version"] == 2 {
                             let kind_matches = value.get("launchKind").and_then(Value::as_str) == Some(launch.kind);
                             let predecessor = value.get("predecessorHostInstance");
@@ -303,29 +328,34 @@ pub async fn relay_presenter_bootstrap<U, D>(
                                 _ => false,
                             };
                             if !kind_matches || !predecessor_matches {
-                                return;
+                                return Closed;
                             }
                         }
                     }
                     if down_write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
-                        return;
+                        return Closed;
                     }
                 }
             }
             read = down_read.read(&mut down_chunk) => {
-                let Ok(count) = read else { return };
-                if count == 0 { return; }
+                let Ok(count) = read else { return Closed };
+                if count == 0 { return Closed; }
                 for record in down_lines.push(&down_chunk[..count]) {
-                    let crate::jsonl::LineRecord::Line(line) = record else { return };
-                    let Ok(value) = serde_json::from_str::<Value>(&line) else { return };
-                    let acknowledging = matches!(value["type"].as_str(), Some("enrolled" | "unavailable"));
+                    let crate::jsonl::LineRecord::Line(line) = record else { return Closed };
+                    let Ok(value) = serde_json::from_str::<Value>(&line) else { return Closed };
+                    let acknowledged = match value["type"].as_str() {
+                        Some("enrolled") => Some(PresenterRelayResult::Enrolled),
+                        Some("unavailable") => Some(PresenterRelayResult::Unavailable),
+                        _ => None,
+                    };
+                    // The host's answer stands even when the CLI's side is gone before it is forwarded.
                     if up_write.write_all(line_of(&value).as_bytes()).await.is_err()
                         || up_write.flush().await.is_err()
                     {
-                        return;
+                        return acknowledged.unwrap_or(Closed);
                     }
-                    if acknowledging {
-                        return;
+                    if let Some(acknowledged) = acknowledged {
+                        return acknowledged;
                     }
                 }
             }
@@ -342,12 +372,12 @@ mod tests {
     async fn relay(
         launch: Option<PresenterLaunch>,
         enroll: Value,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<String>, Option<String>, PresenterRelayResult) {
         let (mut cli, upstream) = tokio::io::duplex(4096);
         let (downstream, host) = tokio::io::duplex(4096);
         let (host_read, mut host_write) = tokio::io::split(host);
         let relay = tokio::spawn(async move {
-            relay_presenter_bootstrap(upstream, downstream, launch, std::future::pending()).await;
+            relay_presenter_bootstrap(upstream, downstream, launch, std::future::pending()).await
         });
         cli.write_all(line_of(&enroll).as_bytes()).await.unwrap();
         let mut host_lines = tokio::io::BufReader::new(host_read).lines();
@@ -365,7 +395,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        relay.await.unwrap();
+        let result = relay.await.unwrap();
         let (cli_read, _) = tokio::io::split(cli);
         let answer = tokio::io::BufReader::new(cli_read)
             .lines()
@@ -373,7 +403,7 @@ mod tests {
             .await
             .ok()
             .flatten();
-        (seen, answer)
+        (seen, answer, result)
     }
 
     #[tokio::test]
@@ -382,7 +412,7 @@ mod tests {
             kind: "initial",
             predecessor_host_instance: Some(None),
         };
-        let (seen, answer) = relay(
+        let (seen, answer, result) = relay(
             Some(launch),
             json!({"type":"enroll","version":2,"launchKind":"initial","predecessorHostInstance":null}),
         )
@@ -391,6 +421,31 @@ mod tests {
         assert_eq!(
             answer.as_deref(),
             Some("{\"type\":\"enrolled\",\"version\":2}")
+        );
+        assert_eq!(result, PresenterRelayResult::Enrolled);
+    }
+
+    // senpi#4532: an explicit refusal and a channel that ends unanswered are told apart from an enrollment, so a
+    // usable host with no presenter is never a silent success.
+    #[tokio::test]
+    async fn reports_an_explicit_refusal_and_a_closed_channel_apart_from_an_enrollment() {
+        let (cli, upstream) = tokio::io::duplex(4096);
+        let (downstream, mut host) = tokio::io::duplex(4096);
+        let relay = tokio::spawn(async move {
+            relay_presenter_bootstrap(upstream, downstream, None, std::future::pending()).await
+        });
+        host.write_all(b"{\"type\":\"unavailable\",\"version\":2}\n")
+            .await
+            .unwrap();
+        assert_eq!(relay.await.unwrap(), PresenterRelayResult::Unavailable);
+        drop(cli);
+
+        let (cli, upstream) = tokio::io::duplex(4096);
+        let (downstream, _host) = tokio::io::duplex(4096);
+        drop(cli);
+        assert_eq!(
+            relay_presenter_bootstrap(upstream, downstream, None, std::future::pending()).await,
+            PresenterRelayResult::Closed
         );
     }
 
@@ -419,9 +474,10 @@ mod tests {
                 json!({"type":"enroll","version":2,"launchKind":"replacement","predecessorHostInstance":"old"}),
             ),
         ] {
-            let (seen, answer) = relay(Some(launch), enroll).await;
+            let (seen, answer, result) = relay(Some(launch), enroll).await;
             assert_eq!(seen, None);
             assert_eq!(answer, None);
+            assert_eq!(result, PresenterRelayResult::Closed);
         }
     }
 
