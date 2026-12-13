@@ -175,12 +175,13 @@ fn a_first_prompt_left_out_of_the_projection_is_never_pinned() {
     let kept_messages = [json!({"role":"user","content":"kept request","timestamp":0})];
     // The projection carries nothing for the first entry, so the brief is the next user message the
     // model still sees, never the left-out prompt.
-    let rows: Vec<(&Value, &[Value])> = vec![(&refused, &[]), (&kept, &kept_messages)];
+    let nothing: [Value; 0] = [];
+    let rows: Vec<(&Value, &[Value])> = vec![(&refused, &nothing[..]), (&kept, &kept_messages[..])];
     let located = maho_core::session_brief::find_session_brief(&rows).expect("brief");
     assert_eq!(located.brief.entry_id, "k1");
     assert_eq!(located.holder["id"], "k1");
     // With every user message left out there is nothing to pin.
-    let only_refused: Vec<(&Value, &[Value])> = vec![(&refused, &[])];
+    let only_refused: Vec<(&Value, &[Value])> = vec![(&refused, &nothing[..])];
     assert!(maho_core::session_brief::find_session_brief(&only_refused).is_none());
 }
 
