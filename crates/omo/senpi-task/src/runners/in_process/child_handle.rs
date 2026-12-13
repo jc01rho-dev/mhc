@@ -668,6 +668,8 @@ impl InProcessChildHandle {
             state.woken_done = false;
             state.followed_start = None;
             state.starts_at_turn_begin = state.starts_seen;
+            state.answer_window = false;
+            state.latched = None;
             state.turn += 1;
             state.outcome = None;
             state.observation = TurnObservation {
