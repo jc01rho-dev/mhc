@@ -1476,8 +1476,6 @@ fn convert_messages(
 pub struct AnthropicMessageParamsOptions {
     /// Replay same-model signed thinking as `thinking` blocks; the request path sets this when thinking is enabled.
     pub preserve_thinking: Option<bool>,
-    /// Rename tool calls to Claude Code's tool names, as an OAuth request does.
-    pub is_oauth_token: Option<bool>,
     /// How same-model thinking without a signature is replayed; `text` unless the endpoint accepts empty signatures.
     pub unsigned_thinking_replay: Option<String>,
 }

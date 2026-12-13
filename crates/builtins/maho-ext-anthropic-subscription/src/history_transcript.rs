@@ -242,7 +242,6 @@ pub fn build_seed_transcript(
         options.model,
         &AnthropicMessageParamsOptions {
             preserve_thinking: Some(true),
-            is_oauth_token: None,
             unsigned_thinking_replay: None,
         },
     );
