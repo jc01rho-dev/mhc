@@ -22,9 +22,12 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
     // redirect: track nesting depth so those `>` are left alone.
     let mut arithmetic_depth: usize = 0;
     let mut bracket_depth: usize = 0;
-    // Depth of `$(` / `<(` expansions and plain subshells still open. A `)` that closes one is part of
-    // a word, so a `#` right after it is not a comment; only an operator `)` at depth zero can start one.
-    let mut paren_depth: usize = 0;
+    // Open parens still unclosed, innermost last. Each entry records whether it started an expansion
+    // (`$(` or `<(`) whose closing `)` stays part of the word, so a `#` right after it is no comment;
+    // a plain subshell's closing `)` ends a command, so a `#` right after it starts a comment.
+    let mut paren_stack: Vec<bool> = Vec::new();
+    // Whether the most recently consumed `)` closed an expansion (meaningful only right after it).
+    let mut last_close_was_expansion = false;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
@@ -56,7 +59,7 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             && (i == 0
                 || chars[i - 1].is_whitespace()
                 || matches!(chars[i - 1], ';' | '&' | '|' | '(')
-                || (chars[i - 1] == ')' && paren_depth == 0))
+                || (chars[i - 1] == ')' && !last_close_was_expansion))
         {
             let end = chars[i..]
                 .iter()
@@ -76,17 +79,23 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             continue;
         }
         if ch == '(' {
-            paren_depth += 1;
+            // `<(` / `$(` reach here; a plain `(` is a subshell.
+            let is_expansion = matches!(chars.get(i.wrapping_sub(1)), Some('$' | '<'));
+            paren_stack.push(is_expansion);
+            last_close_was_expansion = false;
             out.push(ch);
             i += 1;
             continue;
         }
-        if ch == ')' && paren_depth > 0 {
-            paren_depth -= 1;
+        if ch == ')'
+            && let Some(is_expansion) = paren_stack.pop()
+        {
+            last_close_was_expansion = is_expansion;
             out.push(ch);
             i += 1;
             continue;
         }
+        last_close_was_expansion = false;
         if ch == '[' && chars.get(i + 1) == Some(&'[') {
             bracket_depth += 1;
             out.extend(&chars[i..i + 2]);
@@ -180,7 +189,7 @@ mod tests {
             // A `)` closing `$(`/`<(`/subshell is part of the word, so `#` after it is no comment.
             ("echo $(pwd)#x 2>nul", "echo $(pwd)#x 2>/dev/null"),
             ("diff <(cat a)#x 2>nul", "diff <(cat a)#x 2>/dev/null"),
-            ("(true)#x 2>nul", "(true)#x 2>/dev/null"),
+            ("echo <(true)#x 2>nul", "echo <(true)#x 2>/dev/null"),
         ] {
             assert_eq!(map_windows_nul_redirects(command), expected, "{command:?}");
         }
@@ -198,6 +207,7 @@ mod tests {
             "echo nul",
             "cmd # 2>nul",
             "(true)# don't\necho 'x >nul y'",
+            "(true)#x 2>nul",
             "case $x in a)# don't\necho 'x >nul y'",
             // The operator `)` of a case arm still starts a comment at depth zero.
             "case $x in a) # 2>nul\nesac",
