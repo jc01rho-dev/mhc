@@ -1312,6 +1312,10 @@ pub struct AgentSessionInner {
     /// outgoing `session_shutdown` handlers and before its extension runtime is invalidated.
     before_session_replace: Mutex<Vec<(u64, BeforeSessionReplaceListener)>>,
     next_before_session_replace: AtomicU64,
+    /// senpi `setAfterSessionSwap`: runs in the same step as an in-place replacement makes the next session current.
+    after_session_swap: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The in-place replacements (new, switch, import, fork) this session went through.
+    session_replacements: AtomicU64,
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
     user_abort_generation: AtomicU64,
     monitor_generation: AtomicU64,
@@ -5134,6 +5138,8 @@ impl AgentSession {
                 before_session_invalidate: Mutex::new(None),
                 before_session_replace: Mutex::new(Vec::new()),
                 next_before_session_replace: AtomicU64::new(0),
+                after_session_swap: Mutex::new(None),
+                session_replacements: AtomicU64::new(0),
                 settled_delivery: Mutex::new(
                     crate::agent_settled_delivery::AgentSettledDelivery::new(),
                 ),
@@ -13948,6 +13954,7 @@ impl AgentSession {
         self.run_before_session_replace();
         self.invalidate_extension_runtime().await;
         self.with_session_manager_mut(|manager| manager.new_session(options));
+        self.run_after_session_swap();
         self.finish_session_replacement(maho_ext_api::SessionReason::New, previous, previous_id)
             .await?;
         Ok(true)
@@ -14026,6 +14033,7 @@ impl AgentSession {
         // Nothing writes to the replaced manager any more, so it releases its writer claim.
         self.with_session_manager_mut(|manager| std::mem::replace(manager, target).dispose());
         self.state().cwd = self.with_session_manager(|manager| manager.cwd().to_owned());
+        self.run_after_session_swap();
         let cwd_changed = self.cwd() != previous_cwd;
         if cwd_changed {
             // senpi `createServices` for the target cwd: its project trust is decided before its settings and
@@ -14423,6 +14431,7 @@ impl AgentSession {
                 manager.append_entry_raw(entry);
             }
         });
+        self.run_after_session_swap();
         self.finish_session_replacement(maho_ext_api::SessionReason::Fork, previous, previous_id)
             .await?;
         Ok(AssistantEditResult {
@@ -19269,6 +19278,27 @@ impl AgentSession {
             .collect();
         for listener in listeners {
             listener();
+        }
+    }
+
+    /// senpi `setAfterSessionSwap`: `hook` runs right after an in-place replacement (new, switch, import, fork) makes
+    /// the next session current, before anything can run against it, so a host that keeps its own record of the
+    /// session behind a handle brings that record in line there. `None` removes it.
+    pub fn set_after_session_swap(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.after_session_swap) = hook;
+    }
+
+    /// How many in-place replacements this session went through: one that waited across a replacement reads a
+    /// different count, though the session object is the same.
+    pub fn session_replacements(&self) -> u64 {
+        self.session_replacements.load(Ordering::SeqCst)
+    }
+
+    fn run_after_session_swap(&self) {
+        self.session_replacements.fetch_add(1, Ordering::SeqCst);
+        let hook = lock(&self.after_session_swap).clone();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 

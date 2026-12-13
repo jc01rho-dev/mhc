@@ -17862,6 +17862,32 @@ async fn before_session_replace_runs_once_per_replacement_on_the_outgoing_sessio
     assert_eq!(lock(&seen).len(), 1);
 }
 
+/// senpi `setAfterSessionSwap` (senpi#6484): an in-place replacement runs the hook once, with the next session already
+/// current, and counts the replacement; a removed hook does not run.
+#[tokio::test]
+async fn after_session_swap_runs_once_per_replacement_on_the_incoming_session() {
+    let session = test_session();
+    let first = session.session_id();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let weak = session.weak_accessor();
+    let record = seen.clone();
+    session.set_after_session_swap(Some(Arc::new(move || {
+        if let Some(session) = weak() {
+            lock(&record).push(session.session_id());
+        }
+    })));
+    assert_eq!(session.session_replacements(), 0);
+    assert!(session.new_session(None).await.expect("new"));
+    let second = session.session_id();
+    assert_ne!(second, first);
+    assert_eq!(*lock(&seen), [second]);
+    assert_eq!(session.session_replacements(), 1);
+    session.set_after_session_swap(None);
+    assert!(session.new_session(None).await.expect("new"));
+    assert_eq!(lock(&seen).len(), 1);
+    assert_eq!(session.session_replacements(), 2);
+}
+
 #[tokio::test]
 async fn new_session_clears_context_and_changes_identity() {
     let session = test_session();
