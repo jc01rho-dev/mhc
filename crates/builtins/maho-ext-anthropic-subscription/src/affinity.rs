@@ -1,4 +1,8 @@
 use crate::accounts::AccountSlot;
+use crate::provider_id::ANTHROPIC_SUBSCRIPTION_PROVIDER_ID as PROVIDER;
+use maho_core::credential_pool::selection_order::{
+    AccountStrategy, HeadroomPreference, SelectionState, order_accounts, prefer_headroom,
+};
 use sha2::{Digest, Sha256};
 pub const DEFAULT_AFFINITY_KEY: &str = "claude-sdk-oauth-default";
 #[derive(Default)]
@@ -14,6 +18,8 @@ pub struct AffinityOptions<'a> {
     pub preferred_account: Option<&'a str>,
     /// The user's account order (senpi#3591): tried after the pin and the session's own account, before HRW.
     pub account_order: Option<&'a [String]>,
+    /// How a new session picks its account (omo#10146); `None` is cache-affine.
+    pub account_strategy: Option<AccountStrategy>,
     /// The requested model; an account blocked only for another model stays eligible for it (senpi#2555).
     pub model: Option<&'a str>,
 }
@@ -115,25 +121,20 @@ pub fn is_blocked_for(account: &AccountSlot, now: f64, model: Option<&str>) -> b
         || crate::model_blocks::active_model_block_until(account.model_blocks.as_ref(), model, now)
             .is_some()
 }
-/// Moves the named accounts, in the user's order, ahead of the HRW ranking; unknown names are skipped.
-pub fn apply_account_order(order: Option<&[String]>, ranked: Vec<AccountSlot>) -> Vec<AccountSlot> {
-    let Some(order) = order.filter(|order| !order.is_empty()) else {
-        return ranked;
-    };
-    let mut front: Vec<AccountSlot> = Vec::new();
-    for name in order {
-        if !front.iter().any(|slot| &slot.name == name)
-            && let Some(slot) = ranked.iter().find(|slot| &slot.name == name)
-        {
-            front.push(slot.clone());
-        }
-    }
-    let rest: Vec<_> = ranked
-        .into_iter()
-        .filter(|slot| !front.iter().any(|f| f.name == slot.name))
-        .collect();
-    front.extend(rest);
-    front
+/// The strategy's order (omo#10146): the user's stored order first, then HRW for cache-affine or the stored accounts
+/// (rotated by the round-robin turn) for the others.
+fn strategy_order(
+    accounts: &[AccountSlot],
+    options: &AffinityOptions<'_>,
+    round_robin_offset: usize,
+) -> Vec<AccountSlot> {
+    order_accounts(
+        accounts,
+        &rendezvous_order(get_affinity_key(options), accounts),
+        options.account_order,
+        options.account_strategy.unwrap_or_default(),
+        round_robin_offset,
+    )
 }
 pub fn clear_expired_blocks(accounts: &[AccountSlot], now: f64) -> Vec<AccountSlot> {
     accounts
@@ -153,10 +154,14 @@ pub fn clear_expired_blocks(accounts: &[AccountSlot], now: f64) -> Vec<AccountSl
         })
         .collect()
 }
+/// A usable pin wins; otherwise the usable accounts in strategy order, led by the preferred account and preferring
+/// accounts whose reported usage has headroom (omo#9234).
 fn select_unblocked(
+    state: SelectionState<'_>,
     accounts: &[AccountSlot],
     options: &AffinityOptions<'_>,
     now: f64,
+    round_robin_offset: usize,
 ) -> Option<AccountSlot> {
     if let Some(pin) = accounts
         .iter()
@@ -165,19 +170,22 @@ fn select_unblocked(
     {
         return Some(pin.clone());
     }
-    if let Some(preferred) = accounts
-        .iter()
-        .find(|a| Some(a.name.as_str()) == options.preferred_account)
-        && !is_blocked_for(preferred, now, options.model)
-    {
-        return Some(preferred.clone());
-    }
-    apply_account_order(
-        options.account_order,
-        rendezvous_order(get_affinity_key(options), accounts),
+    let usable: Vec<AccountSlot> = strategy_order(accounts, options, round_robin_offset)
+        .into_iter()
+        .filter(|a| !is_blocked_for(a, now, options.model))
+        .collect();
+    prefer_headroom(
+        &usable,
+        &HeadroomPreference {
+            provider: PROVIDER.to_owned(),
+            limits: state.limits.snapshot(),
+            now: now as i64,
+            preferred_account: options.preferred_account.map(str::to_owned),
+            headroom_memory: None,
+        },
     )
     .into_iter()
-    .find(|a| !is_blocked_for(a, now, options.model))
+    .next()
 }
 fn unblock_at(account: &AccountSlot, now: f64, model: Option<&str>) -> Option<f64> {
     let account_until = account.blocked_until.filter(|until| *until > now);
@@ -217,11 +225,38 @@ fn pool_rate_limited_until(accounts: &[AccountSlot], now: f64, model: Option<&st
     }
     resets.into_iter().min_by(f64::total_cmp)
 }
+/// Selects a pinned, resident, or strategy-ranked account; only round-robin holds a distribution cursor.
 pub fn select_account(
     accounts: &[AccountSlot],
     options: &AffinityOptions<'_>,
     now: f64,
 ) -> Result<AccountSlot, AllAccountsBlockedError> {
+    select_account_in(SelectionState::process(), accounts, options, now)
+}
+/// [`select_account`] against explicit reported usage and round-robin turns.
+pub fn select_account_in(
+    state: SelectionState<'_>,
+    accounts: &[AccountSlot],
+    requested: &AffinityOptions<'_>,
+    now: f64,
+) -> Result<AccountSlot, AllAccountsBlockedError> {
+    // A request without an affinity key takes a fresh turn; a pinned request or one with account fallback off reads
+    // the cursor without taking a turn (senpi#5100).
+    let turn_key = requested.affinity_key.or(requested.session_id);
+    let round_robin =
+        (requested.account_strategy == Some(AccountStrategy::RoundRobin)).then(|| {
+            if requested.pinned_account.is_some() || requested.account_fallback == Some(false) {
+                state.turns.peek(PROVIDER, turn_key)
+            } else {
+                state.turns.session(PROVIDER, turn_key)
+            }
+        });
+    let held = round_robin.as_ref().and_then(|turn| turn.account());
+    let options = &AffinityOptions {
+        preferred_account: requested.preferred_account.or(held.as_deref()),
+        ..*requested
+    };
+    let offset = round_robin.as_ref().map_or(0, |turn| turn.offset);
     let mut candidates = accounts;
     let single: Vec<AccountSlot>;
     let mut unavailable_account = None;
@@ -231,12 +266,9 @@ pub fn select_account(
             .or(options.preferred_account)
             .map(str::to_owned)
             .or_else(|| {
-                apply_account_order(
-                    options.account_order,
-                    rendezvous_order(get_affinity_key(options), accounts),
-                )
-                .first()
-                .map(|a| a.name.clone())
+                strategy_order(accounts, options, offset)
+                    .first()
+                    .map(|a| a.name.clone())
             });
         single = accounts
             .iter()
@@ -252,8 +284,18 @@ pub fn select_account(
         }
         candidates = &single;
     }
-    select_unblocked(candidates, options, now)
-        .or_else(|| select_unblocked(&clear_expired_blocks(candidates, now), options, now))
+    // A stale persisted rate-limit entry must not dead-end the pool: retry once against the cleared view. The
+    // selected account is held on the round-robin turn.
+    select_unblocked(state, candidates, options, now, offset)
+        .or_else(|| {
+            let cleared = clear_expired_blocks(candidates, now);
+            select_unblocked(state, &cleared, options, now, offset)
+        })
+        .inspect(|selected| {
+            if let Some(turn) = &round_robin {
+                turn.hold(&selected.name);
+            }
+        })
         .ok_or_else(|| AllAccountsBlockedError {
             soonest_unblock_at: candidates
                 .iter()
@@ -295,6 +337,109 @@ pub fn select_account(
 mod tests {
     use super::*;
     use crate::accounts::AccountSource;
+    use maho_core::credential_pool::round_robin_state::RoundRobinState;
+    use maho_core::subscription_limits::limit_store::SubscriptionLimitStore;
+    use maho_core::subscription_limits::limit_windows::LimitWindow;
+    /// 2026-10-30T00:00:00Z, the clock senpi's omo#10146 and omo#9234 regressions pin.
+    const NOW: f64 = 1_793_318_400_000.0;
+    const HOUR_MS: f64 = 3_600_000.0;
+    const STRATEGIES: [AccountStrategy; 3] = [
+        AccountStrategy::CacheAffine,
+        AccountStrategy::FillFirst,
+        AccountStrategy::RoundRobin,
+    ];
+    /// Reported usage and round-robin turns of its own, so a selection never touches the process-wide ones.
+    #[derive(Default)]
+    struct Lane {
+        limits: SubscriptionLimitStore,
+        turns: RoundRobinState,
+    }
+    impl Lane {
+        fn select(
+            &self,
+            accounts: &[AccountSlot],
+            options: &AffinityOptions<'_>,
+        ) -> Result<AccountSlot, AllAccountsBlockedError> {
+            let state = SelectionState {
+                limits: &self.limits,
+                turns: &self.turns,
+            };
+            select_account_in(state, accounts, options, NOW)
+        }
+        fn choose(&self, accounts: &[AccountSlot], options: &AffinityOptions<'_>) -> String {
+            self.select(accounts, options)
+                .expect("an account serves")
+                .name
+        }
+        fn report(&self, provider: &str, account: &str, windows: &[LimitWindow], reported_at: f64) {
+            let reported_at =
+                chrono::DateTime::from_timestamp_millis(reported_at as i64).expect("time");
+            self.limits.record(provider, account, windows, reported_at);
+        }
+    }
+    fn window(id: &str, used_percent: f64, resets_at: Option<f64>) -> LimitWindow {
+        LimitWindow {
+            id: id.into(),
+            label: "5h".into(),
+            window_minutes: None,
+            used_percent,
+            resets_at: resets_at.map(crate::model_blocks::iso_ms),
+        }
+    }
+    fn slots(names: &[&str]) -> Vec<AccountSlot> {
+        names
+            .iter()
+            .map(|name| AccountSlot {
+                name: (*name).into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+    fn owned(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+    fn with_blocked(accounts: &[AccountSlot], name: &str) -> Vec<AccountSlot> {
+        accounts
+            .iter()
+            .cloned()
+            .map(|mut account| {
+                if account.name == name {
+                    account.blocked_until = Some(NOW + 60_000.0);
+                    account.block_reason = Some("rate_limit".into());
+                }
+                account
+            })
+            .collect()
+    }
+    fn strategy(account_strategy: AccountStrategy, session_id: &str) -> AffinityOptions<'_> {
+        AffinityOptions {
+            session_id: Some(session_id),
+            account_strategy: Some(account_strategy),
+            ..Default::default()
+        }
+    }
+    /// omo#9234's Claude lane: alpha is the resident account, beta the next in the user's order.
+    fn resident_choice(lane: &Lane, pinned: bool) -> String {
+        let order = owned(&["alpha", "beta"]);
+        lane.choose(
+            &slots(&["alpha", "beta"]),
+            &AffinityOptions {
+                account_order: Some(order.as_slice()),
+                preferred_account: Some("alpha"),
+                pinned_account: pinned.then_some("alpha"),
+                ..Default::default()
+            },
+        )
+    }
+    /// A lane whose usage reports `windows` for alpha, or for alpha and beta when `all`.
+    fn reported(provider: &str, windows: &[LimitWindow], all: bool) -> Lane {
+        let lane = Lane::default();
+        let accounts: &[&str] = if all { &["alpha", "beta"] } else { &["alpha"] };
+        for account in accounts {
+            lane.report(provider, account, windows, NOW);
+        }
+        lane
+    }
     fn accounts() -> Vec<AccountSlot> {
         ["alpha", "bravo", "charlie"]
             .map(|name| AccountSlot {
@@ -680,5 +825,278 @@ mod tests {
         legacy_account.blocked_until = None;
         let legacy = clear_expired_blocks(&[legacy_account], 0.0);
         assert_eq!(legacy[0].block_reason, None);
+    }
+    #[test]
+    fn cache_affine_keeps_the_hrw_winner_and_fill_first_takes_the_first_stored_account() {
+        // omo#10146: an absent strategy is cache-affine; fill-first follows the user's order past a blocked account.
+        let pool = slots(&["alpha", "beta", "gamma"]);
+        let lane = Lane::default();
+        for key in ["default-a", "default-b", "default-c"] {
+            let winner = rendezvous_order(key, &pool)[0].name.clone();
+            let unset = AffinityOptions {
+                session_id: Some(key),
+                ..Default::default()
+            };
+            assert_eq!(lane.choose(&pool, &unset), winner);
+            assert_eq!(
+                lane.choose(&pool, &strategy(AccountStrategy::CacheAffine, key)),
+                winner
+            );
+        }
+        let key = (0..20)
+            .map(|index| format!("fill-{index}"))
+            .find(|key| rendezvous_order(key, &pool)[0].name != "alpha")
+            .expect("a key whose HRW winner is not alpha");
+        assert_eq!(
+            lane.choose(&pool, &strategy(AccountStrategy::FillFirst, &key)),
+            "alpha"
+        );
+        let order = owned(&["gamma", "beta"]);
+        let ordered = AffinityOptions {
+            account_order: Some(order.as_slice()),
+            ..strategy(AccountStrategy::FillFirst, "fill-ordered")
+        };
+        assert_eq!(lane.choose(&with_blocked(&pool, "gamma"), &ordered), "beta");
+    }
+    #[test]
+    fn round_robin_gives_new_sessions_consecutive_accounts_in_the_stored_order_and_keeps_them() {
+        let pool = slots(&["alpha", "beta", "gamma"]);
+        let lane = Lane::default();
+        let keys = ["rr-new-a", "rr-new-b", "rr-new-c", "rr-new-d"];
+        let chosen: Vec<String> = keys
+            .iter()
+            .map(|key| lane.choose(&pool, &strategy(AccountStrategy::RoundRobin, key)))
+            .collect();
+        assert_eq!(chosen, ["alpha", "beta", "gamma", "alpha"]);
+        for (key, first) in keys.iter().zip(&chosen) {
+            assert_eq!(
+                &lane.choose(&pool, &strategy(AccountStrategy::RoundRobin, key)),
+                first
+            );
+        }
+        let order = owned(&["gamma", "alpha", "beta"]);
+        let ordered = Lane::default();
+        let chosen: Vec<String> = ["rr-order-a", "rr-order-b", "rr-order-c"]
+            .iter()
+            .map(|key| {
+                let options = AffinityOptions {
+                    account_order: Some(order.as_slice()),
+                    ..strategy(AccountStrategy::RoundRobin, key)
+                };
+                ordered.choose(&pool, &options)
+            })
+            .collect();
+        assert_eq!(chosen, ["gamma", "alpha", "beta"]);
+    }
+    #[test]
+    fn a_round_robin_session_keeps_the_replacement_a_block_or_a_headroom_skip_gave_it() {
+        let pool = slots(&["alpha", "beta", "gamma"]);
+        let lane = Lane::default();
+        let blocked = strategy(AccountStrategy::RoundRobin, "rr-block");
+        assert_eq!(lane.choose(&pool, &blocked), "alpha");
+        assert_eq!(lane.choose(&with_blocked(&pool, "alpha"), &blocked), "beta");
+        assert_eq!(lane.choose(&pool, &blocked), "beta");
+        let near = strategy(AccountStrategy::RoundRobin, "rr-headroom");
+        let first = lane.choose(&pool, &near);
+        lane.report(PROVIDER, &first, &[window("quota", 100.0, None)], NOW);
+        let replacement = lane.choose(&pool, &near);
+        assert_ne!(replacement, first);
+        // The original account resets; the session stays on its replacement.
+        lane.report(PROVIDER, &first, &[window("quota", 0.0, None)], NOW);
+        assert_eq!(lane.choose(&pool, &near), replacement);
+    }
+    #[test]
+    fn a_pin_or_disabled_fallback_takes_no_round_robin_turn_and_a_keyless_request_takes_a_fresh_one()
+     {
+        // senpi#5100 (c, d).
+        let pool = slots(&["alpha", "beta", "gamma"]);
+        let lane = Lane::default();
+        assert_eq!(
+            lane.choose(&pool, &strategy(AccountStrategy::RoundRobin, "rr-pin-a")),
+            "alpha"
+        );
+        let pinned = AffinityOptions {
+            pinned_account: Some("gamma"),
+            ..strategy(AccountStrategy::RoundRobin, "rr-pin-b")
+        };
+        assert_eq!(lane.choose(&pool, &pinned), "gamma");
+        // With fallback off the request reads the next turn (beta) without taking it.
+        let fallback_off = AffinityOptions {
+            account_fallback: Some(false),
+            ..strategy(AccountStrategy::RoundRobin, "rr-fallback")
+        };
+        assert_eq!(lane.choose(&pool, &fallback_off), "beta");
+        assert_eq!(
+            lane.choose(&pool, &strategy(AccountStrategy::RoundRobin, "rr-pin-c")),
+            "beta"
+        );
+        let keyless = AffinityOptions {
+            account_strategy: Some(AccountStrategy::RoundRobin),
+            ..Default::default()
+        };
+        let turns: Vec<String> = (0..3).map(|_| lane.choose(&pool, &keyless)).collect();
+        assert_eq!(turns, ["gamma", "alpha", "beta"]);
+    }
+    #[test]
+    fn a_resident_account_with_fallback_off_serves_or_refuses_under_every_strategy() {
+        let pool = slots(&["alpha", "beta", "gamma"]);
+        let mut blocked = pool.clone();
+        blocked[1].blocked_until = Some(NOW + 60_000.0);
+        for account_strategy in STRATEGIES {
+            let lane = Lane::default();
+            let options = AffinityOptions {
+                preferred_account: Some("beta"),
+                account_fallback: Some(false),
+                ..strategy(account_strategy, "resident")
+            };
+            assert_eq!(lane.choose(&pool, &options), "beta", "{account_strategy:?}");
+            let error = lane
+                .select(&blocked, &options)
+                .expect_err("the resident account is blocked");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("All Anthropic Subscription accounts are blocked"),
+                "{error}"
+            );
+            assert_eq!(
+                error.unavailable_account.map(|account| account.name),
+                Some("beta".to_owned())
+            );
+        }
+    }
+    #[test]
+    fn every_strategy_prefers_headroom_honors_a_pin_and_keeps_serving_when_every_account_is_near() {
+        let pool = slots(&["alpha", "beta", "gamma"]);
+        let order = owned(&["alpha", "beta", "gamma"]);
+        for account_strategy in STRATEGIES {
+            let near = Lane::default();
+            for account in ["alpha", "beta"] {
+                near.report(PROVIDER, account, &[window("quota", 95.0, None)], NOW);
+            }
+            let options = AffinityOptions {
+                account_order: Some(order.as_slice()),
+                ..strategy(account_strategy, "headroom")
+            };
+            assert_eq!(
+                near.choose(&pool, &options),
+                "gamma",
+                "{account_strategy:?}"
+            );
+            let pinned = AffinityOptions {
+                pinned_account: Some("alpha"),
+                ..strategy(account_strategy, "pinned")
+            };
+            assert_eq!(near.choose(&pool, &pinned), "alpha", "{account_strategy:?}");
+            let all_near = Lane::default();
+            for account in ["alpha", "beta", "gamma"] {
+                all_near.report(PROVIDER, account, &[window("quota", 100.0, None)], NOW);
+            }
+            let unreported = Lane::default().choose(&pool, &strategy(account_strategy, "all-near"));
+            assert_eq!(
+                all_near.choose(&pool, &strategy(account_strategy, "all-near")),
+                unreported,
+                "{account_strategy:?}"
+            );
+        }
+    }
+    #[test]
+    fn a_near_limit_reading_without_a_reset_stops_counting_once_it_is_a_day_old() {
+        // senpi#5100 (b).
+        let pool = slots(&["alpha", "beta", "gamma"]);
+        let order = owned(&["alpha", "beta", "gamma"]);
+        let lane = Lane::default();
+        let options = AffinityOptions {
+            account_order: Some(order.as_slice()),
+            ..strategy(AccountStrategy::FillFirst, "reading")
+        };
+        let near = [window("quota", 99.0, None)];
+        lane.report(PROVIDER, "alpha", &near, NOW - 25.0 * HOUR_MS);
+        assert_eq!(lane.choose(&pool, &options), "alpha");
+        lane.report(PROVIDER, "alpha", &near, NOW - 23.0 * HOUR_MS);
+        assert_eq!(lane.choose(&pool, &options), "beta");
+    }
+    #[test]
+    fn a_resident_account_at_95_percent_of_any_live_window_is_skipped() {
+        // omo#9234: a preference over the resident account, not a block.
+        for used_percent in [95.0, 100.0] {
+            let lane = reported(
+                PROVIDER,
+                &[window("quota", used_percent, Some(NOW + 60_000.0))],
+                false,
+            );
+            assert_eq!(resident_choice(&lane, false), "beta", "{used_percent}");
+        }
+        let weekly = reported(
+            PROVIDER,
+            &[window("short", 20.0, None), window("weekly", 95.0, None)],
+            false,
+        );
+        assert_eq!(resident_choice(&weekly, false), "beta");
+    }
+    #[test]
+    fn headroom_never_moves_a_resident_account_without_live_evidence_or_past_a_pin() {
+        for (lane, why) in [
+            (
+                reported(PROVIDER, &[window("quota", 94.99, None)], false),
+                "below the threshold",
+            ),
+            (
+                reported(PROVIDER, &[window("quota", 100.0, Some(NOW))], false),
+                "a window whose reset passed",
+            ),
+            (
+                reported(PROVIDER, &[window("quota", 99.0, None)], true),
+                "every account near its limit",
+            ),
+            (reported(PROVIDER, &[], false), "no reported usage"),
+            (
+                reported("other-provider", &[window("quota", 100.0, None)], false),
+                "another provider's limits",
+            ),
+            (
+                reported(
+                    PROVIDER,
+                    &[
+                        window("short", 100.0, Some(NOW - 1.0)),
+                        window("weekly", 20.0, None),
+                    ],
+                    false,
+                ),
+                "an expired window beside a healthy one",
+            ),
+        ] {
+            assert_eq!(resident_choice(&lane, false), "alpha", "{why}");
+        }
+        let near = reported(PROVIDER, &[window("quota", 100.0, None)], false);
+        assert_eq!(resident_choice(&near, true), "alpha");
+    }
+    #[test]
+    fn a_near_resident_is_kept_over_a_blocked_or_fallback_off_pool_and_a_replacement_stays() {
+        let pool = slots(&["alpha", "beta"]);
+        let order = owned(&["alpha", "beta"]);
+        let replacement = AffinityOptions {
+            account_order: Some(order.as_slice()),
+            preferred_account: Some("beta"),
+            ..Default::default()
+        };
+        let reset = reported(PROVIDER, &[window("quota", 0.0, None)], false);
+        assert_eq!(reset.choose(&pool, &replacement), "beta");
+        let near = reported(PROVIDER, &[window("quota", 95.0, None)], false);
+        let resident = AffinityOptions {
+            account_order: Some(order.as_slice()),
+            preferred_account: Some("alpha"),
+            ..Default::default()
+        };
+        assert_eq!(
+            near.choose(&with_blocked(&pool, "beta"), &resident),
+            "alpha"
+        );
+        let fallback_off = AffinityOptions {
+            account_order: Some(order.as_slice()),
+            account_fallback: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(near.choose(&pool, &fallback_off), "alpha");
     }
 }

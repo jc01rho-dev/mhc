@@ -1834,6 +1834,161 @@ impl ModelRuntime {
         }
         self.get_auth_for_model_unchecked(model, overrides).await
     }
+    /// Auth for a request a session sends outside the rotation stream (compaction, /btw, look-at, cache keepalive):
+    /// the key belongs to the account the session's own turns use, so a pooled provider resolves the slot the stream
+    /// would pick for this session; without a pool, or when the stream would not rotate either, it is `get_auth(model)`.
+    pub async fn get_session_auth(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<Option<AuthResolution>, ModelsError> {
+        let overrides = self.session_slot_auth(model, session_id).await?;
+        self.get_auth_for_model(model, &overrides).await
+    }
+    /// The account this session's next turn on `model` starts on: the rotation stream's own first pick. `None` when
+    /// the stream would not rotate this provider; the stream's refusal when no account could serve.
+    pub async fn get_session_next_account(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<Option<String>, ModelsError> {
+        let Some(slot) = self.session_slot(model, session_id).await? else {
+            return Ok(None);
+        };
+        Ok(Some(slot.slot.name.clone()))
+    }
+    async fn session_slot_auth(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<AuthResolutionOverrides, ModelsError> {
+        let Some(slot) = self.session_slot(model, session_id).await? else {
+            return Ok(AuthResolutionOverrides::default());
+        };
+        let mut overrides = AuthResolutionOverrides::default();
+        if slot.lane == crate::credential_pool::rotation_stream::RotationLane::Env {
+            overrides.api_key = slot.env_key.clone();
+            overrides.env_slot_name = Some(slot.slot.name.clone());
+        } else {
+            overrides.slot_name = Some(slot.slot.name.clone());
+        }
+        Ok(overrides)
+    }
+    async fn session_slot(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<Option<crate::credential_pool::rotation_stream::RotationSlot>, ModelsError> {
+        use crate::credential_pool::rotation_stream::RotationLane;
+        use crate::credential_pool::selection_order::{
+            AccountStrategy, HeadroomPreference, SelectionState,
+        };
+        use crate::credential_pool::session_slot::{
+            SlotPickPolicy, remember_headroom_account, remembered_headroom_account,
+            select_session_slot,
+        };
+        // The stream's own admission check, so a provider the stream would not rotate costs nothing beyond getAuth.
+        let request = maho_ai::types::ProviderRequestOptions::default();
+        let Some(context) = self.could_rotate_credentials(model, &request) else {
+            return Ok(None);
+        };
+        let Some(sources) = context.sources(&model.provider).await else {
+            return Ok(None);
+        };
+        let slots = sources
+            .list_without_leases()
+            .await
+            .map_err(|message| ModelsError::new(ModelsErrorCode::Auth, message))?;
+        let strategy = sources.policy.account_strategy;
+        let use_affinity =
+            crate::credential_pool::rotation_stream::policy_affinity(&sources.policy);
+        let now = crate::credential_pool::rotation_stream::now_ms_pub();
+        let state = SelectionState::process();
+        // The stream prefers an account with headroom and remembers that move per session (omo#9234), and under
+        // round-robin holds this session's turn (omo#10146); reading the same limits, memory and turn keeps this the
+        // stream's own first pick.
+        let turn = if strategy == Some(AccountStrategy::RoundRobin) {
+            let pinned = sources
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.pinned.clone())
+                .is_some();
+            Some(if pinned {
+                state.turns.peek(&sources.provider_id, Some(session_id))
+            } else {
+                state.turns.session(&sources.provider_id, Some(session_id))
+            })
+        } else {
+            None
+        };
+        let remembered = if use_affinity {
+            remembered_headroom_account(&sources.repository, &sources.provider_id, session_id)
+        } else {
+            None
+        };
+        let policy = SlotPickPolicy {
+            affinity_key: session_id.to_owned(),
+            use_affinity,
+            order: sources
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.order.clone()),
+            strategy,
+            round_robin_offset: turn.as_ref().map_or(0, |turn| turn.offset),
+            headroom: Some(HeadroomPreference {
+                provider: sources.provider_id.clone(),
+                limits: state.limits.snapshot(),
+                now: now as i64,
+                preferred_account: turn.as_ref().and_then(|turn| turn.account()),
+                headroom_memory: remembered,
+            }),
+        };
+        let slot = match select_session_slot(&slots, &policy, now, Some(&sources.provider_id)) {
+            Ok(slot) => slot,
+            Err(error) => {
+                // The stream refuses before its first attempt; a refusal is not a pick, so it does not hold a turn
+                // or remember a headroom move.
+                return Err(ModelsError::new(ModelsErrorCode::Auth, error.detail));
+            }
+        };
+        if let Some(slot) = &slot
+            && slot.slot.pinned
+        {
+            // Upstream never takes a round-robin turn for a pinned pick, and a pin is never a headroom move.
+            return Ok(slot.clone());
+        }
+        if let Some(slot) = &slot
+            && slot.lane == RotationLane::Stored
+        {
+            let ordered_first = crate::credential_pool::session_slot::order_rotation_slots(
+                &slots
+                    .iter()
+                    .filter(|candidate| {
+                        crate::credential_pool::failover::is_available(&candidate.slot, now)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                &policy,
+            )
+            .into_iter()
+            .next()
+            .map(|first| first.slot.name);
+            if ordered_first.as_deref() != Some(slot.slot.name.as_str()) {
+                remember_headroom_account(
+                    &sources.repository,
+                    &sources.provider_id,
+                    session_id,
+                    &slot.slot.name,
+                );
+            }
+        }
+        if let Some(turn) = &turn
+            && let Some(slot) = &slot
+        {
+            turn.hold(&slot.slot.name);
+        }
+        Ok(slot)
+    }
     /// Un-gated `get_auth_for_model`, only for CLI auth diagnostics (SD-4).
     pub async fn get_auth_for_model_unchecked(
         &self,
@@ -2725,6 +2880,7 @@ impl RotationContext {
         };
         RotationPolicy {
             affinity: policy.affinity,
+            account_strategy: policy.account_strategy,
             cooldown_base_ms: policy.cooldown_base_ms.map(|ms| ms as u64),
             cooldown_cap_ms: policy.cooldown_cap_ms.map(|ms| ms as u64),
             slots: policy

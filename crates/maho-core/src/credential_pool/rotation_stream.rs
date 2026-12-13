@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 use crate::credential_pool::classify::CredentialBlock;
 use crate::credential_pool::env_slots::{EnvCredentialSlot, discover_env_slots};
 use crate::credential_pool::failover::{RunSlot, SlotLeaseRef};
+use crate::credential_pool::selection_order::{
+    AccountStrategy, HeadroomPreference, SelectionState,
+};
+use crate::credential_pool::session_slot::{
+    SlotPickPolicy, order_rotation_slots, pick_rotation_slot, remember_headroom_account,
+    remembered_headroom_account,
+};
 use crate::credential_pool::slots::{CredentialSlotSource, PooledCredential, rendezvous_order};
 use crate::credential_pool::state_store::{
     BlockReason, CredentialSlotRepository, CredentialSlotState, acquire_half_open_lease,
@@ -77,6 +84,8 @@ pub struct RotationSlot {
 #[derive(Debug, Clone, Default)]
 pub struct RotationPolicy {
     pub affinity: Option<bool>,
+    /// The configured account strategy; absent keeps the legacy affinity toggle's behaviour (senpi#5100).
+    pub account_strategy: Option<crate::credential_pool::selection_order::AccountStrategy>,
     pub cooldown_base_ms: Option<u64>,
     pub cooldown_cap_ms: Option<u64>,
     pub slots: BTreeMap<String, PolicySlotRef>,
@@ -192,6 +201,7 @@ fn slots_of_own_kind(
         expires: credential.expires.map(|expires| expires as f64),
         accounts: credential.accounts.clone(),
         pinned: credential.pinned.clone(),
+        order: credential.order.clone(),
         ..Default::default()
     };
     maho_ai::auth::pool::kinds::slots_of_own_kind(&pooled)
@@ -387,32 +397,22 @@ pub fn block_patch(
     patch
 }
 
-/// Selection follows the HRW order for the affinity key; a pinned slot always wins.
+pub fn policy_affinity(policy: &RotationPolicy) -> bool {
+    policy.account_strategy.is_some() || policy.affinity.unwrap_or(true)
+}
+
+/// Selection follows the configured strategy for the affinity key; a pinned slot always wins.
 pub fn select_rotation_slot(
     candidates: &[RotationSlot],
     affinity_key: &str,
     use_affinity: bool,
 ) -> Option<RotationSlot> {
-    if let Some(pinned) = candidates.iter().find(|candidate| candidate.slot.pinned) {
-        return Some(pinned.clone());
-    }
-    if !use_affinity {
-        return candidates.first().cloned();
-    }
-    let names: Vec<String> = candidates
-        .iter()
-        .map(|candidate| candidate.slot.name.clone())
-        .collect();
-    let ordered = rendezvous_order(&names, affinity_key, sha256_slot_hasher);
-    let winner = ordered.first()?;
-    candidates
-        .iter()
-        .find(|candidate| candidate.slot.name == *winner)
-        .cloned()
-}
-
-pub fn policy_affinity(policy: &RotationPolicy) -> bool {
-    policy.affinity.unwrap_or(true)
+    let policy = SlotPickPolicy {
+        affinity_key: affinity_key.to_owned(),
+        use_affinity,
+        ..SlotPickPolicy::default()
+    };
+    pick_rotation_slot(candidates, &policy)
 }
 
 pub fn rotation_error_from_event(event: &Value) -> Option<Value> {
@@ -452,6 +452,11 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The wall clock the session-slot pick reads (senpi `Date.now()` in `sessionSlot`).
+pub fn now_ms_pub() -> u64 {
+    now_ms()
+}
+
 impl OwnedRotationSources {
     async fn list(&self, acquire_leases: bool) -> Result<Vec<RotationSlot>, String> {
         let sources = RotationSources {
@@ -474,6 +479,8 @@ impl OwnedRotationSources {
 struct RotationHost {
     sources: OwnedRotationSources,
     affinity_key: String,
+    /// Whether the caller named a session, so headroom moves are remembered (senpi `rememberAffinity`).
+    has_session: bool,
     run_attempt: RunRotationAttempt,
     slots: Vec<RotationSlot>,
     target: maho_ai::types::AssistantMessageEventStream,
@@ -554,12 +561,77 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
             })
             .cloned()
             .collect();
-        select_rotation_slot(
-            &rotation,
-            &self.affinity_key,
-            policy_affinity(&self.sources.policy),
-        )
-        .map(|slot| slot.slot)
+        let state = SelectionState::process();
+        let turn = self.rotation_turn(state.turns);
+        let held = turn
+            .as_ref()
+            .and_then(crate::credential_pool::round_robin_state::RoundRobinSession::account);
+        let remembered = if self.has_session && policy_affinity(&self.sources.policy) {
+            remembered_headroom_account(
+                &self.sources.repository,
+                &self.sources.provider_id,
+                &self.affinity_key,
+            )
+        } else {
+            None
+        };
+        let policy = SlotPickPolicy {
+            affinity_key: self.affinity_key.clone(),
+            use_affinity: policy_affinity(&self.sources.policy),
+            order: self
+                .sources
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.order.clone()),
+            strategy: self.sources.policy.account_strategy,
+            round_robin_offset: turn.as_ref().map_or(0, |turn| turn.offset),
+            headroom: Some(HeadroomPreference {
+                provider: self.sources.provider_id.clone(),
+                limits: state.limits.snapshot(),
+                now: now_ms() as i64,
+                preferred_account: held.clone(),
+                headroom_memory: remembered.clone(),
+            }),
+        };
+        let winner = pick_rotation_slot(&rotation, &policy)?;
+        if let Some(turn) = &turn {
+            if !winner.slot.pinned {
+                turn.hold(&winner.slot.name);
+            }
+        } else if self.has_session
+            && policy_affinity(&self.sources.policy)
+            && !winner.slot.pinned
+            && Some(winner.slot.name.as_str())
+                != order_rotation_slots(&rotation, &policy)
+                    .first()
+                    .map(|slot| slot.slot.name.as_str())
+        {
+            remember_headroom_account(
+                &self.sources.repository,
+                &self.sources.provider_id,
+                &self.affinity_key,
+                &winner.slot.name,
+            );
+        }
+        Some(winner.slot)
+    }
+
+    /// The round-robin turn this request starts from, taken before the pick: a pinned pool peeks and never takes a
+    /// turn (senpi#5100); a pool with no pin takes one. No turn outside round-robin.
+    fn rotation_turn(
+        &self,
+        turns: &crate::credential_pool::round_robin_state::RoundRobinState,
+    ) -> Option<crate::credential_pool::round_robin_state::RoundRobinSession> {
+        if self.sources.policy.account_strategy != Some(AccountStrategy::RoundRobin) {
+            return None;
+        }
+        let key = Some(self.affinity_key.as_str());
+        match &self.sources.credential {
+            Some(credential) if credential.pinned.is_some() => {
+                Some(turns.peek(&self.sources.provider_id, key))
+            }
+            _ => Some(turns.session(&self.sources.provider_id, key)),
+        }
     }
 
     async fn run_attempt(&mut self, slot: &RunSlot) -> Result<Self::Attempt, Value> {
@@ -827,12 +899,14 @@ pub fn stream_with_credential_rotation(
             Ok(())
         })
     }));
+    let has_session = affinity_key.is_some();
     let affinity_key = affinity_key.unwrap_or_else(|| {
         maho_ai::utils::uuid::uuidv7(None).unwrap_or_else(|_| now_ms().to_string())
     });
     let mut host = RotationHost {
         sources,
         affinity_key,
+        has_session,
         run_attempt,
         slots: Vec::new(),
         target: target.clone(),
