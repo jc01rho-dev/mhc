@@ -51,6 +51,7 @@ pub mod frontmatter;
 pub mod high_reasoning_warning;
 pub mod keybindings;
 pub mod kill_guard;
+pub mod linked_sign_in;
 pub mod lockfile_policy;
 pub mod messages;
 pub mod model_config;
@@ -84,6 +85,7 @@ pub mod session_title_generator;
 pub mod settings_manager;
 pub mod skill_discovery;
 pub mod skill_invocation;
+pub mod skill_read_paths;
 pub mod skill_source_cache;
 #[cfg(test)]
 #[path = "skill_stat_once_tests.rs"]
