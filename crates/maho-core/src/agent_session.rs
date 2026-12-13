@@ -1418,6 +1418,9 @@ pub struct AgentSessionInner {
     /// Whether `session_shutdown` was already delivered to this session's extensions (a quit path delivers it before
     /// `dispose`). A bare `dispose()` delivers it itself (senpi#7785, ledger row 150).
     session_shutdown_delivered: std::sync::atomic::AtomicBool,
+    /// Set once the host closed this session on the user's request (senpi `closedOnRequest`), so quit-time handlers
+    /// learn the close was asked for.
+    closed_on_request: std::sync::atomic::AtomicBool,
 }
 
 pub type HtmlThemeResolver = Arc<
