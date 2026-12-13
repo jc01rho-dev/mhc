@@ -651,14 +651,15 @@ fn elicitation_url_length_is_measured_on_the_normalized_url() {
     use maho_ext_mcp::modern::url_elicitation::{
         MCP_ELICITATION_URL_MAX_LENGTH, parse_elicitation_url,
     };
-    let tail = "a".repeat(MCP_ELICITATION_URL_MAX_LENGTH - 15);
-    let exact = format!("https://e.com/{tail}");
+    let prefix = "https://e.com/";
+    let tail = "a".repeat(MCP_ELICITATION_URL_MAX_LENGTH - prefix.len());
+    let exact = format!("{prefix}{tail}");
     assert_eq!(exact.len(), MCP_ELICITATION_URL_MAX_LENGTH);
     assert!(parse_elicitation_url(&json!(exact)).is_some());
     let padded = format!("  {}  ", exact);
     assert!(padded.len() > MCP_ELICITATION_URL_MAX_LENGTH);
     assert!(parse_elicitation_url(&json!(padded)).is_some());
-    let over = format!("https://e.com/{tail}a");
+    let over = format!("{prefix}{tail}a");
     assert_eq!(over.len(), MCP_ELICITATION_URL_MAX_LENGTH + 1);
     assert!(parse_elicitation_url(&json!(over)).is_none());
 }

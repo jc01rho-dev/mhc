@@ -22,6 +22,15 @@ pub fn node() -> String {
         .into_owned()
 }
 
+/// A minimal legacy (2025-11-25) stdio MCP server for `node -e`: discovery answers as legacy, `initialize`
+/// succeeds, `resources/templates/list` returns `templates` (a JSON array literal), the other lists are empty, and
+/// any other request answers `{}`. Independent of the pinned senpi fixtures, which may predate a flag.
+#[allow(dead_code)]
+pub fn legacy_template_server(templates: &str) -> String {
+    r#"const readline=require('node:readline'); const send=x=>process.stdout.write(JSON.stringify(x)+'\n'); readline.createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line); if(x.id===undefined||x.method===undefined) return; if(x.method==='server/discover'){send({jsonrpc:'2.0',id:x.id,error:{code:-32601,message:'Method not found'}});} else if(x.method==='initialize'){send({jsonrpc:'2.0',id:x.id,result:{protocolVersion:'2025-11-25',capabilities:{tools:{},resources:{}},serverInfo:{name:'fx',version:'1'}}});} else if(x.method==='resources/templates/list'){send({jsonrpc:'2.0',id:x.id,result:{resourceTemplates:__TEMPLATES__}});} else if(x.method==='tools/list'){send({jsonrpc:'2.0',id:x.id,result:{tools:[]}});} else if(x.method==='resources/list'){send({jsonrpc:'2.0',id:x.id,result:{resources:[]}});} else {send({jsonrpc:'2.0',id:x.id,result:{}});}});"#
+        .replace("__TEMPLATES__", templates)
+}
+
 #[allow(dead_code)]
 pub fn senpi(rel: &str) -> String {
     let root = env::var_os("SENPI_SRC")

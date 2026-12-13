@@ -296,9 +296,10 @@ async fn templates_are_collected_from_the_server_and_round_trip_the_cache() {
         transport: Some(Transport::Stdio),
         command: Some(support::node()),
         args: Some(vec![
-            support::senpi("packages/coding-agent/test/mcp/fixtures/stdio-server.ts"),
-            "--resource-template".into(),
-            "fixture://template/{id}".into(),
+            "-e".into(),
+            support::legacy_template_server(
+                r#"[{"uriTemplate":"fixture://template/{id}","name":"fixture-template","mimeType":"text/plain"}]"#,
+            ),
         ]),
         connect_timeout_ms: Some(5000.0),
         ..Default::default()
@@ -361,6 +362,8 @@ async fn scoped_template_list_uses_the_scoped_servers_guard() {
         json!({"uriTemplate": "scoped://{id}", "name": "Scoped"}),
     ])
     .await;
+    // Both fixtures are named `fx`; the scoped one gets its own name so the scope really selects the second entry.
+    scoped.server = "scoped".into();
     // The scoped server spills any output over a tiny limit into its own agent_dir; using the first server's
     // guard (or first server's agent_dir) would either not spill or spill to the wrong directory.
     scoped.output_guard = Some(OutputGuardSettings {
@@ -376,7 +379,7 @@ async fn scoped_template_list_uses_the_scoped_servers_guard() {
         .expect("the template tool is registered");
     let list = (template_tool.execute)(ToolCall {
         id: "t1",
-        params: json!({"server": "fx"}),
+        params: json!({"server": "scoped"}),
         signal: AbortSignal::default(),
         on_update: None,
         context: None,
@@ -387,6 +390,7 @@ async fn scoped_template_list_uses_the_scoped_servers_guard() {
         panic!("template list is text");
     };
     assert!(text.contains("scoped://{id}"), "{text}");
+    assert!(!text.contains("first://{id}"), "{text}");
     assert!(text.contains("exceeded outputGuard"), "{text}");
     let spilled = scoped_root.path().join("tmp/mcp-out");
     let spilled_first = first_root.path().join("tmp/mcp-out");

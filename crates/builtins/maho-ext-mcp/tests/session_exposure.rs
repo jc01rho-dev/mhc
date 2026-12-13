@@ -212,7 +212,29 @@ async fn collected_templates_reach_the_session_through_the_cache_round_trip() {
     let registrar = Arc::new(CapturingRegistrar {
         tools: Mutex::new(Vec::new()),
     });
-    let entry = registration_entry("fx", root.path(), Some(normalized.servers["fx"].clone()));
+    let mut entry = registration_entry("fx", root.path(), Some(normalized.servers["fx"].clone()));
+    // A resource server is built only over a live client, so the cached entry rides a connected legacy server.
+    let connection = ServerConnection::new(
+        "fx",
+        McpServerConfig {
+            enabled: Some(true),
+            transport: Some(Transport::Stdio),
+            command: Some(crate::support::node()),
+            args: Some(vec![
+                "-e".into(),
+                crate::support::legacy_template_server("[]"),
+            ]),
+            connect_timeout_ms: Some(5000.0),
+            ..Default::default()
+        },
+        None,
+        entry.logger.clone(),
+    );
+    connection
+        .connect()
+        .await
+        .expect("the legacy server connects");
+    entry.connection = connection.clone();
     let mut registry = maho_ext_mcp::expose::tier_b::McpTierBRegistry::default();
     let registration = register_direct_mcp_tools(
         registrar.clone(),
@@ -252,6 +274,7 @@ async fn collected_templates_reach_the_session_through_the_cache_round_trip() {
     assert!(
         matches!(&list.content[0], ToolContent::Text { text, .. } if text.contains("fixture://template/{id}"))
     );
+    connection.dispose().await.expect("dispose");
 }
 
 #[tokio::test]
