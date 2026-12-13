@@ -1,7 +1,7 @@
 use super::{
     oauth::OAuthRequestError,
     oauth_errors::{OAuthFailureKind, OAuthFlowError},
-    token_store::{McpAuthorizationFlow, McpStoredAuth, McpTokenStore, TokenStoreError},
+    token_store::{McpStoredAuth, McpTokenStore, TokenStoreError},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -91,11 +91,6 @@ pub struct McpOAuthProvider {
     pub logger: Option<std::sync::Arc<std::sync::Mutex<crate::log::McpLogger>>>,
     pub on_redirect: Option<McpRedirectHandler>,
     expected_state: Option<String>,
-    /// The PKCE verifier this provider instance authorized with (senpi#7827): every connect that meets a token-less
-    /// 401 saves a verifier too, so the shared store slot is not the flow's own.
-    flow_verifier: std::sync::Mutex<Option<String>>,
-    /// The flow record this instance wrote, beside its verifier (senpi#7859).
-    flow_record: std::sync::Mutex<Option<McpAuthorizationFlow>>,
     pub last_authorization_url: Option<url::Url>,
     pub require_https: bool,
     escalated_scopes: std::sync::Mutex<Vec<String>>,
@@ -123,8 +118,6 @@ impl McpOAuthProvider {
             logger: None,
             on_redirect: None,
             expected_state: None,
-            flow_verifier: std::sync::Mutex::new(None),
-            flow_record: std::sync::Mutex::new(None),
             last_authorization_url: None,
             require_https: true,
             escalated_scopes: std::sync::Mutex::new(Vec::new()),
@@ -467,10 +460,6 @@ impl McpOAuthProvider {
     }
     /// `save_code_verifier` on a blocking thread: the store update waits on the file lock.
     pub async fn save_code_verifier_async(&self, verifier: &str) -> Result<(), OAuthRequestError> {
-        *self
-            .flow_verifier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verifier.to_owned());
         let store = self.store.clone();
         let verifier = verifier.to_owned();
         spawn_store(move || {
@@ -482,48 +471,6 @@ impl McpOAuthProvider {
             Ok(())
         })
         .await
-    }
-    /// Records the verifier together with the flow that redirected the user (senpi#7859), in one write: the answer
-    /// is validated against, and redeemed at, the authorization server recorded here. The verifier is also kept on
-    /// this instance, so a second flow's write never replaces the one this sign-in redeems with (senpi#7827).
-    pub async fn save_code_verifier_flow(
-        &self,
-        verifier: String,
-        flow: McpAuthorizationFlow,
-    ) -> Result<(), OAuthRequestError> {
-        *self
-            .flow_verifier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(verifier.clone());
-        *self
-            .flow_record
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(flow.clone());
-        let store = self.store.clone();
-        spawn_store(move || {
-            store.update(|r| {
-                let mut next = r.unwrap_or_default();
-                next.code_verifier = Some(verifier);
-                next.authorization_flow = Some(flow);
-                Some(next)
-            })?;
-            Ok(())
-        })
-        .await
-    }
-    /// The flow this sign-in started with: this instance's record first, then the store's (senpi#7859).
-    pub fn authorization_flow(&self) -> Option<McpAuthorizationFlow> {
-        self.flow_record
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .or_else(|| {
-                self.store
-                    .read()
-                    .ok()
-                    .flatten()
-                    .and_then(|record| record.authorization_flow)
-            })
     }
     pub fn code_verifier(&self) -> Result<String, ProviderError> {
         self.store
@@ -543,14 +490,6 @@ impl McpOAuthProvider {
     /// `code_verifier` on a blocking thread: the stored-record read may wait on the legacy
     /// migration lock.
     pub async fn code_verifier_async(&self) -> Result<String, OAuthRequestError> {
-        let own = self
-            .flow_verifier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(verifier) = own.filter(|verifier| !verifier.is_empty()) {
-            return Ok(verifier);
-        }
         let store = self.store.clone();
         let server_name = self.store.server_name.clone();
         let stored = spawn_store(move || Ok(store.read()?.and_then(|r| r.code_verifier))).await?;
@@ -579,16 +518,6 @@ impl McpOAuthProvider {
         url::Url::parse(resource.unwrap_or(server_url))
     }
     pub fn invalidate_credentials(&self, scope: CredentialScope) -> Result<(), TokenStoreError> {
-        if matches!(scope, CredentialScope::All | CredentialScope::Verifier) {
-            *self
-                .flow_verifier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            *self
-                .flow_record
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
         Self::invalidate_credentials_in(&self.store, scope)
     }
     /// `invalidate_credentials` on a blocking thread: the store update waits on the file lock.
@@ -596,16 +525,6 @@ impl McpOAuthProvider {
         &self,
         scope: CredentialScope,
     ) -> Result<(), OAuthRequestError> {
-        if matches!(scope, CredentialScope::All | CredentialScope::Verifier) {
-            *self
-                .flow_verifier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            *self
-                .flow_record
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
         let store = self.store.clone();
         spawn_store(move || Self::invalidate_credentials_in(&store, scope)).await
     }
@@ -631,10 +550,7 @@ impl McpOAuthProvider {
                         next.obtained_at = None;
                     }
                     CredentialScope::Client => next.client_info = None,
-                    CredentialScope::Verifier => {
-                        next.code_verifier = None;
-                        next.authorization_flow = None;
-                    }
+                    CredentialScope::Verifier => next.code_verifier = None,
                     CredentialScope::Discovery => (),
                 }
                 next

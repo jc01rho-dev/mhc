@@ -2,7 +2,6 @@ use super::oauth_errors::{OAuthFailureKind, OAuthFlowError};
 use super::{
     oauth_provider::{CredentialScope, McpOAuthProvider, OAuthTokens, ProviderError},
     oauth_refresh::assert_s256_supported,
-    token_store::McpAuthorizationFlow,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
@@ -377,31 +376,34 @@ pub async fn trusted_discovery_state(
     Ok(Some((info, issuer)))
 }
 /// RFC 9207: an authorization response that names another authorization server, or that omits `iss` although this
-/// server promises to send it, may have been injected by a mix-up attack; never exchange its code. The expected
-/// issuer is the one this sign-in redirected to (senpi#7859), never whatever discovery names at answer time.
+/// server promises to send it, may have been injected by a mix-up attack; never exchange its code.
 pub async fn assert_authorization_response_issuer(
     provider: &McpOAuthProvider,
     iss: Option<&str>,
-) -> Result<McpAuthorizationFlow, OAuthRequestError> {
+) -> Result<(), OAuthRequestError> {
     let server = &provider.store.server_name;
-    let refuse = |message: String| {
+    let flow = |message: String| {
         OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::NeedsAuth,
             message,
         )))
     };
-    let Some(flow) = provider.authorization_flow() else {
-        return Err(refuse(format!(
-            "MCP server {server} has no record of the sign-in this answer belongs to; restart with /mcp auth-start {server}."
+    let Some((info, issuer)) = trusted_discovery_state(provider).await? else {
+        return Err(flow(format!(
+            "MCP server {server} has no trusted authorization discovery; restart with /mcp auth-start {server}."
         )));
     };
+    let promised = info
+        .authorization_server_metadata
+        .get("authorization_response_iss_parameter_supported")
+        == Some(&Value::Bool(true));
     match iss {
-        None if !flow.iss_parameter_supported => Ok(flow),
-        Some(iss) if Some(iss) == Some(flow.issuer.as_str()) => Ok(flow),
-        None => Err(refuse(format!(
+        None if !promised => Ok(()),
+        Some(iss) if iss == issuer => Ok(()),
+        None => Err(flow(format!(
             "MCP server {server} authorization response has no issuer although its authorization server promises one; restart with /mcp auth-start {server}."
         ))),
-        Some(iss) => Err(refuse(format!(
+        Some(iss) => Err(flow(format!(
             "MCP server {server} authorization response names another authorization server ({iss}); restart with /mcp auth-start {server}."
         ))),
     }
@@ -483,23 +485,7 @@ async fn begin_authorization_inner(
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| OAuthRequestError::Invalid(error.to_string()))?;
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
-    // senpi#7859: the authorization server this flow redirects to is recorded with its verifier before the redirect,
-    // so the answer is validated against it and its code redeemed there, whatever discovery names by then.
-    let flow = McpAuthorizationFlow {
-        issuer: issuer.clone(),
-        authorization_server_url: info.authorization_server_url.clone(),
-        authorization_server_metadata: Some(info.authorization_server_metadata.clone()),
-        iss_parameter_supported: info
-            .authorization_server_metadata
-            .get("authorization_response_iss_parameter_supported")
-            == Some(&Value::Bool(true)),
-        resource: normalize_resource_url(&provider.store.server_url),
-        client_id: Some(client_id.to_owned()),
-        redirect_uri: provider.redirect_url.clone(),
-    };
-    provider
-        .save_code_verifier_flow(verifier.clone(), flow)
-        .await?;
+    provider.save_code_verifier_async(&verifier).await?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = provider
         .state()
@@ -567,41 +553,12 @@ pub async fn finish_authorization(
     iss: Option<&str>,
     client: &reqwest::Client,
 ) -> Result<(), OAuthRequestError> {
-    // senpi#7859: the code is redeemed at the authorization server this sign-in redirected to, with the client that
-    // flow authorized with; another session's re-discovery never moves the redeem target.
-    let flow = assert_authorization_response_issuer(provider, iss).await?;
-    let server_name = &provider.store.server_name;
-    let info = OAuthServerInfo {
-        authorization_server_url: flow.authorization_server_url.clone(),
-        // Without a recorded document the flow predates the record; discovery supplies it, held to the flow's issuer.
-        authorization_server_metadata: flow
-            .authorization_server_metadata
-            .clone()
-            .unwrap_or(Value::Null),
-        resource_metadata: Value::Null,
-    };
-    let info = if info.authorization_server_metadata.is_null() {
-        trusted_discover(provider, client).await?.0
-    } else {
-        info
-    };
-    let issuer = flow.issuer.clone();
+    assert_authorization_response_issuer(provider, iss).await?;
+    let (info, issuer) = trusted_discover(provider, client).await?;
     let client_info = provider
         .client_information_async(&info.authorization_server_metadata)
         .await?
-        .filter(|info| {
-            flow.client_id.as_deref().is_none_or(|client| {
-                info.get("client_id").and_then(Value::as_str) == Some(client)
-            })
-        })
-        .ok_or_else(|| {
-            OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
-                OAuthFailureKind::NeedsAuth,
-                format!(
-                    "MCP server {server_name} has no client registration for this sign-in; restart with /mcp auth-start {server_name}."
-                ),
-            )))
-        })?;
+        .ok_or_else(|| OAuthRequestError::Invalid("OAuth client is not registered".into()))?;
     let mut form = vec![
         ("grant_type".into(), "authorization_code".into()),
         ("code".into(), code.into()),
@@ -610,9 +567,12 @@ pub async fn finish_authorization(
             provider.code_verifier_async().await?,
         ),
     ];
-    add_resource_param(&mut form, &flow.resource);
-    if let Some(redirect) = flow.redirect_uri.clone().or(provider.redirect_url.clone()) {
-        form.push(("redirect_uri".into(), redirect));
+    add_resource_param(
+        &mut form,
+        &normalize_resource_url(&provider.store.server_url),
+    );
+    if let Some(redirect) = &provider.redirect_url {
+        form.push(("redirect_uri".into(), redirect.clone()));
     }
     match request_tokens(client, &info, &client_info, form).await {
         Ok(tokens) => {
