@@ -2212,6 +2212,9 @@ impl maho_ext_api::ExtensionSessionSettings for SessionExtensionActions {
             model_fallback: settings.model_fallback,
             chains: settings.chains.into_iter().collect(),
             revert_policy: match settings.revert_policy {
+                crate::retry_fallback::settings::FallbackRevertPolicy::Turn => {
+                    maho_ext_api::FallbackRevertPolicy::Turn
+                }
                 crate::retry_fallback::settings::FallbackRevertPolicy::Never => {
                     maho_ext_api::FallbackRevertPolicy::Never
                 }
@@ -2245,6 +2248,7 @@ impl maho_ext_api::ExtensionSessionSettings for SessionExtensionActions {
         Box::pin(async move {
             self.update_retry(|manager| {
                 manager.set_fallback_revert_policy(match policy {
+                    maho_ext_api::FallbackRevertPolicy::Turn => "turn",
                     maho_ext_api::FallbackRevertPolicy::Never => "never",
                     maho_ext_api::FallbackRevertPolicy::CooldownExpiry => "cooldown-expiry",
                 })
@@ -4326,12 +4330,14 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
                     to,
                     chain_key,
                     reason,
+                    scope,
                     limit,
                 } => AgentSessionEvent::RetryFallbackApplied {
                     from,
                     to,
                     chain_key,
                     limit,
+                    scope: scope.as_str().to_owned(),
                     reason: match reason {
                         FallbackReason::Transient => "transient",
                         FallbackReason::Refusal => "refusal",
@@ -10267,17 +10273,21 @@ impl AgentSession {
     /// senpi `_maybeRestoreFallbackPrimary`: a failed revert clears the fallback state instead of
     /// failing the turn.
     async fn restore_fallback_primary(&self) {
-        let policy = self.with_settings_manager(|manager| {
-            crate::retry_fallback::settings::resolve_retry_fallback_settings(
-                manager.get_value("retry"),
-            )
-            .revert_policy
-        });
+        self.restore_fallback_primary_at(
+            crate::retry_fallback::controller_types::FallbackBoundary::Turn,
+        )
+        .await;
+    }
+
+    async fn restore_fallback_primary_at(
+        &self,
+        boundary: crate::retry_fallback::controller_types::FallbackBoundary,
+    ) {
         let mut guard = self.retry_fallback.lock().await;
         let Some(controller) = guard.as_mut() else {
             return;
         };
-        if let Err(error) = controller.maybe_restore_primary(policy).await {
+        if let Err(error) = controller.maybe_restore_primary(boundary).await {
             controller.clear();
             crate::output_guard::maho_write_stderr(&format!(
                 "fallback revert failed; cleared fallback state {error}\n"
@@ -13025,7 +13035,10 @@ impl AgentSession {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
             }
             self.state().retry_abort_controller = None;
-            self.restore_fallback_primary().await;
+            self.restore_fallback_primary_at(
+                crate::retry_fallback::controller_types::FallbackBoundary::Continuation,
+            )
+            .await;
             // Model fallback can select a smaller window after the earlier checks: re-check the canonical
             // context right before the continuation so a failed compaction never admits that model.
             let model = self.model();

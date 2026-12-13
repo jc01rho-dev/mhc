@@ -155,6 +155,15 @@ fn component(
     host: Option<Arc<dyn ThreadHost>>,
     cwd: String,
 ) -> GatewayThreadComponent {
+    component_in(dir, host, cwd, None)
+}
+
+fn component_in(
+    dir: &tempfile::TempDir,
+    host: Option<Arc<dyn ThreadHost>>,
+    cwd: String,
+    sessions_directory: Option<std::path::PathBuf>,
+) -> GatewayThreadComponent {
     create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
         store: store(dir),
         runtime: runtime(RuntimePhase::Idle, Arc::new(Mutex::new(Vec::new()))),
@@ -178,7 +187,7 @@ fn component(
         log: None,
         host,
         caller_workspace_root: Arc::new(move || cwd.clone()),
-        sessions_directory: None,
+        sessions_directory,
         remote: None,
         caller_reply_targets: Arc::new(Vec::new),
         caller_reply_senders: Arc::new(Vec::new),
@@ -186,6 +195,8 @@ fn component(
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
+        remote_thread_port: None,
+        admit_intake: None,
     }))
 }
 
@@ -246,6 +257,7 @@ fn enqueue_promised_follow_up(
             },
             endpoint_kind: None,
             collapse_key: None,
+            notice: None,
         })
         .expect("enqueue");
     assert!(
@@ -509,6 +521,7 @@ fn thread_read_with_a_delivery_id_answers_that_deliverys_outcome_without_a_host(
             },
             endpoint_kind: None,
             collapse_key: None,
+            notice: None,
         })
         .expect("enqueue");
     assert!(matches!(enqueued, EnqueueOutcome::Inserted { .. }));
@@ -584,6 +597,7 @@ fn an_auto_send_to_a_running_session_steers_the_turn_its_runtime_reports() {
         log: None,
         notify: None,
         on_admitted: None,
+        on_notice_admitted: None,
         admit_intake: None,
         wake_gated: None,
     });
@@ -970,6 +984,7 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
             },
             endpoint_kind: None,
             collapse_key: None,
+            notice: None,
         })
         .expect("enqueue");
     assert!(matches!(enqueued, EnqueueOutcome::Inserted { .. }));
@@ -1006,6 +1021,8 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
+        remote_thread_port: None,
+        admit_intake: None,
     }));
 
     let listed = run(&comp, "thread_list", json!({}));
@@ -1145,4 +1162,355 @@ fn harnesses_and_devices_answer_through_the_tool_surface() {
     assert_eq!(listed.len(), 1, "{devices}");
     assert_eq!(listed[0]["local"], true, "{devices}");
     assert_eq!(devices["relay_error"], "no_remote", "{devices}");
+}
+
+// #15221 row 25 (PR #318 review MEDIUM 5): `thread_close` with `mine`, `thread_list` with `children_of`, and the
+// SDK's hand-over and metadata change, over the same faux host.
+
+fn opened(component: &GatewayThreadComponent, creator: &str, created: &str) {
+    component
+        .store
+        .record_thread_creation(
+            &maho_omo_gateway::thread::store_extension_facade::ThreadCreationRecord {
+                creator_durable_id: creator.into(),
+                created_durable_id: created.into(),
+                creator_device: None,
+                created_device: None,
+            },
+            component.store.now(),
+        )
+        .expect("record");
+}
+
+fn opener_of(store: &dyn GatewayStoreApi, thread: &str) -> Option<String> {
+    store
+        .thread_opener(thread)
+        .expect("read")
+        .map(|opener| opener.creator_durable_id)
+}
+
+/// Breaks the store's sub-session ledger under the running component, so every read of it fails.
+fn break_ledger(dir: &tempfile::TempDir) {
+    rusqlite::Connection::open(gateway_database_path(dir.path()))
+        .expect("store file")
+        .execute_batch("DROP TABLE thread_creations")
+        .expect("drop");
+}
+
+#[test]
+fn a_live_thread_the_caller_did_not_open_is_refused_not_creator_and_nothing_is_closed() {
+    let (_dir, host, component) = faux_device();
+    opened(&component, OPENER, REVIEWER);
+    let refused = run(
+        &component,
+        "thread_close",
+        json!({ "thread": "reviewer", "mine": true, "force": true }),
+    );
+    assert_eq!(refused["error"]["code"], "not_creator", "{refused}");
+    assert_eq!(
+        refused["error"]["details"],
+        json!({ "thread": REVIEWER, "opened_by": OPENER })
+    );
+    assert!(host.sent("unload_session").is_empty());
+}
+
+#[test]
+fn a_live_thread_the_caller_opened_closes_with_mine() {
+    let (_dir, host, component) = faux_device();
+    opened(&component, BUILDER, REVIEWER);
+    let closed = run(
+        &component,
+        "thread_close",
+        json!({ "thread": "reviewer", "mine": true, "force": true }),
+    );
+    assert_eq!(closed["kind"], "ok", "{closed}");
+    assert_eq!(closed["closed"], true);
+    assert!(!host.sent("unload_session").is_empty());
+}
+
+#[test]
+fn a_thread_that_is_not_live_is_refused_or_answered_by_who_opened_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let sessions_dir = dir.path().join("sessions");
+    let project_dir = sessions_dir.join(format!("{}-", session_directory_prefix(&cwd)));
+    std::fs::create_dir_all(&project_dir).expect("project dir");
+    let exited = "0ff00001-0000-4000-8000-000000000006";
+    std::fs::write(
+        project_dir.join(format!("2026-11-19T01-00-00-000Z_{exited}.jsonl")),
+        format!(
+            "{}\n",
+            json!({ "type": "session", "version": 3, "id": exited, "cwd": cwd, "timestamp": "2026-11-19T01:00:00.000Z" })
+        ),
+    )
+    .expect("session file");
+    let host = Arc::new(FakeHost {
+        cwd: cwd.clone(),
+        records: Mutex::new(Vec::new()),
+    });
+    let surface: Arc<dyn ThreadHost> = Arc::new(LiveThreadSurface::new(LiveThreadSurfaceOptions {
+        socket: "/run/maho-test/rpc.sock".into(),
+        transport: host.clone(),
+        status_all: None,
+        now: None,
+        enumerations: None,
+        registry: None,
+    }));
+    let component = component_in(&dir, Some(surface), cwd, Some(sessions_dir));
+    let args = json!({ "thread": exited, "mine": true, "all_scope": true });
+
+    let refused = run(&component, "thread_close", args.clone());
+    assert_eq!(refused["error"]["code"], "not_creator", "{refused}");
+    assert_eq!(refused["error"]["details"]["opened_by"], Value::Null);
+
+    opened(&component, BUILDER, exited);
+    let answered = run(&component, "thread_close", args);
+    assert_eq!(answered["kind"], "ok", "{answered}");
+    assert_eq!(answered["thread"], exited);
+    assert_eq!(answered["closed"], false);
+    assert!(host.sent("unload_session").is_empty());
+}
+
+#[test]
+fn children_of_lists_only_the_threads_that_thread_opened_naming_its_opener() {
+    let (_dir, _host, component) = faux_device();
+    opened(&component, BUILDER, REVIEWER);
+    let listed = run(&component, "thread_list", json!({ "children_of": BUILDER }));
+    assert_eq!(listed["kind"], "ok", "{listed}");
+    let threads = listed["threads"].as_array().expect("threads");
+    assert_eq!(threads.len(), 1, "{listed}");
+    assert_eq!(threads[0]["thread"], REVIEWER);
+    assert_eq!(threads[0]["created_by"], json!({ "thread": BUILDER }));
+
+    let whole = run(&component, "thread_list", json!({}));
+    let builder = whole["threads"]
+        .as_array()
+        .expect("threads")
+        .iter()
+        .find(|row| row["thread"] == BUILDER)
+        .cloned()
+        .expect("builder row");
+    assert_eq!(builder.get("created_by"), None);
+}
+
+#[test]
+fn an_unreadable_ledger_answers_host_unavailable_for_children_of_and_a_close_limited_to_mine() {
+    let (dir, host, component) = faux_device();
+    break_ledger(&dir);
+    let listed = run(&component, "thread_list", json!({ "children_of": BUILDER }));
+    assert_eq!(listed["error"]["code"], "host_unavailable", "{listed}");
+    let whole = run(&component, "thread_list", json!({}));
+    assert_eq!(whole["kind"], "ok", "{whole}");
+    assert!(whole["parentage_error"].is_string(), "{whole}");
+
+    let refused = run(
+        &component,
+        "thread_close",
+        json!({ "thread": "reviewer", "mine": true, "force": true }),
+    );
+    assert_eq!(refused["error"]["code"], "host_unavailable", "{refused}");
+    assert_eq!(refused["error"]["details"], json!({ "thread": REVIEWER }));
+    assert!(host.sent("unload_session").is_empty());
+}
+
+fn sdk(
+    dir: &tempfile::TempDir,
+    caller: &'static str,
+    with_surface: bool,
+) -> (
+    maho_omo_gateway::thread::sdk::ThreadSdk,
+    Arc<dyn GatewayStoreApi>,
+) {
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let store = store(dir);
+    let engine = GatewayEngine::new(GatewayEngineOptions {
+        sender_provenance: None,
+        store: store.clone(),
+        endpoints: GatewayEndpointPort::inert(),
+        resolve: Arc::new(|_, _| {
+            Box::pin(async {
+                GatewayResolution::Error(thread_tool_failure("not_found", "unused", "none", None))
+            })
+        }),
+        now: None,
+    });
+    let control = with_surface.then(|| {
+        let host: Arc<dyn ThreadHost> =
+            Arc::new(LiveThreadSurface::new(LiveThreadSurfaceOptions {
+                socket: "/run/maho-test/rpc.sock".into(),
+                transport: Arc::new(FakeHost {
+                    cwd: cwd.clone(),
+                    records: Mutex::new(Vec::new()),
+                }),
+                status_all: None,
+                now: None,
+                enumerations: None,
+                registry: None,
+            }));
+        let root = cwd.clone();
+        Arc::new(maho_omo_gateway::thread::tools::ThreadToolsOptions {
+            store: store.clone(),
+            engine: engine.clone(),
+            caller_session_id: Arc::new(move || caller.to_owned()),
+            caller_name: None,
+            caller_provenance: Arc::new(|| Provenance {
+                workspace: "unclassified".into(),
+                project: "test".into(),
+                lane: None,
+                session: None,
+            }),
+            host: Some(host),
+            caller_workspace_root: Arc::new(move || root.clone()),
+            sessions_directory: None,
+            remote: None,
+            caller_reply_targets: Arc::new(Vec::new),
+            caller_reply_senders: Arc::new(Vec::new),
+            installed_engine_version: None,
+        })
+    });
+    let sdk = maho_omo_gateway::thread::sdk::ThreadSdk::new(
+        maho_omo_gateway::thread::sdk::ThreadSdkOptions {
+            agent_dir: cwd.clone(),
+            cwd,
+            env: std::collections::BTreeMap::new(),
+            uid: 501,
+            user: "qa-user".into(),
+            store: store.clone(),
+            engine,
+            workspaces: None,
+            same_device_wake: None,
+            control,
+        },
+    );
+    (sdk, store)
+}
+
+fn record_opener(store: &dyn GatewayStoreApi, creator: &str, created: &str) {
+    store
+        .record_thread_creation(
+            &maho_omo_gateway::thread::store_extension_facade::ThreadCreationRecord {
+                creator_durable_id: creator.into(),
+                created_durable_id: created.into(),
+                creator_device: None,
+                created_device: None,
+            },
+            store.now(),
+        )
+        .expect("record");
+}
+
+#[test]
+fn the_sdk_hands_a_thread_over_for_the_account_and_records_where_it_did() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (sdk, store) = sdk(&dir, "", true);
+    record_opener(store.as_ref(), OPENER, REVIEWER);
+    let handed = block_on(sdk.hand_over("reviewer", "builder", None, false));
+    assert_eq!(
+        handed,
+        json!({
+            "kind": "ok",
+            "thread": REVIEWER,
+            "created_by": { "thread": BUILDER },
+            "handed_over_from": OPENER,
+            "recorded_on": ["here"],
+            "not_recorded": [],
+        })
+    );
+    assert_eq!(
+        opener_of(store.as_ref(), REVIEWER).as_deref(),
+        Some(BUILDER)
+    );
+
+    let to_itself = block_on(sdk.hand_over("reviewer", "reviewer", None, false));
+    assert_eq!(
+        to_itself["error"]["code"], "invalid_arguments",
+        "{to_itself}"
+    );
+}
+
+#[test]
+fn the_sdk_refuses_a_session_that_is_not_the_opener_and_one_it_cannot_resolve() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (as_builder, store) = sdk(&dir, BUILDER, true);
+    record_opener(store.as_ref(), OPENER, REVIEWER);
+    let refused = block_on(as_builder.hand_over("reviewer", "builder", None, false));
+    assert_eq!(refused["error"]["code"], "not_creator", "{refused}");
+    assert_eq!(opener_of(store.as_ref(), REVIEWER).as_deref(), Some(OPENER));
+
+    let other = tempfile::tempdir().expect("tempdir");
+    let (unknown, store) = sdk(&other, "unknown", true);
+    record_opener(store.as_ref(), OPENER, REVIEWER);
+    for answer in [
+        block_on(unknown.hand_over("reviewer", "builder", None, false)),
+        block_on(unknown.set_metadata("reviewer", &json!({ "role": "qa" }), false)),
+    ] {
+        assert_eq!(
+            answer["error"]["code"], "caller_context_missing",
+            "{answer}"
+        );
+    }
+    assert_eq!(opener_of(store.as_ref(), REVIEWER).as_deref(), Some(OPENER));
+    assert_eq!(store.thread_metadata(REVIEWER).expect("read"), None);
+}
+
+#[test]
+fn the_sdk_sets_metadata_by_the_calling_session_and_refuses_one_over_the_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (sdk, store) = sdk(&dir, BUILDER, true);
+    let set = block_on(sdk.set_metadata("reviewer", &json!({ "role": "qa" }), false));
+    assert_eq!(
+        set,
+        json!({ "kind": "ok", "thread": REVIEWER, "recorded_on": ["here"], "not_recorded": [] })
+    );
+    let stored = store.thread_metadata(REVIEWER).expect("read").expect("set");
+    assert_eq!(stored.value, json!({ "role": "qa" }));
+    assert_eq!(stored.updated_by.as_deref(), Some(BUILDER));
+
+    let refused = block_on(sdk.set_metadata("reviewer", &json!("x".repeat(4096)), false));
+    assert_eq!(refused["error"]["code"], "metadata_too_large", "{refused}");
+    assert_eq!(refused["error"]["details"]["limit"], 4096);
+    assert_eq!(
+        store
+            .thread_metadata(REVIEWER)
+            .expect("read")
+            .expect("kept")
+            .value,
+        json!({ "role": "qa" })
+    );
+}
+
+#[test]
+fn without_a_thread_surface_the_sdk_changes_this_devices_store_only() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (sdk, store) = sdk(&dir, "", false);
+    // No opener recorded: the new opener is recorded, as a device answering the ledger request does.
+    let handed = block_on(sdk.hand_over(REVIEWER, BUILDER, Some("dev-a"), false));
+    assert_eq!(handed["kind"], "ok", "{handed}");
+    assert_eq!(handed["handed_over_from"], Value::Null);
+    assert_eq!(
+        handed["created_by"],
+        json!({ "thread": BUILDER, "device": "dev-a" })
+    );
+    assert_eq!(
+        opener_of(store.as_ref(), REVIEWER).as_deref(),
+        Some(BUILDER)
+    );
+    // An opener recorded: the hand-over runs from it.
+    let again = block_on(sdk.hand_over(REVIEWER, OPENER, None, false));
+    assert_eq!(again["handed_over_from"], BUILDER, "{again}");
+    assert_eq!(opener_of(store.as_ref(), REVIEWER).as_deref(), Some(OPENER));
+
+    let set = block_on(sdk.set_metadata(REVIEWER, &json!([1, 2]), false));
+    assert_eq!(set["kind"], "ok", "{set}");
+    let stored = store.thread_metadata(REVIEWER).expect("read").expect("set");
+    assert_eq!(stored.value, json!([1, 2]));
+    assert_eq!(stored.updated_by, None);
+
+    // A thread handed to itself is refused on this surface too, and nothing changes.
+    let to_itself = block_on(sdk.hand_over(REVIEWER, REVIEWER, None, false));
+    assert_eq!(
+        to_itself["error"]["code"], "invalid_arguments",
+        "{to_itself}"
+    );
+    assert_eq!(opener_of(store.as_ref(), REVIEWER).as_deref(), Some(OPENER));
 }
