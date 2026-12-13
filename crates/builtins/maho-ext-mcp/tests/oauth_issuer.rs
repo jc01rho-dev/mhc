@@ -911,7 +911,6 @@ async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
     let mut flow = fixture.provider(Some(&signed_in_client));
     flow.require_registered_redirect = true;
     flow.save_client_information(json!({"client_id": "static-client"}), Some(&fixture.issuer))
-        .await
         .unwrap();
     let record = fixture.store().read().unwrap().unwrap();
     assert_eq!(record.client_info, signed_in.client_info);
@@ -924,7 +923,6 @@ async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
         json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]});
     staged["issuer"] = serde_json::Value::String(fixture.issuer.clone());
     flow.save_client_information(staged.clone(), Some(&fixture.issuer))
-        .await
         .unwrap();
     let record = fixture.store().read().unwrap().unwrap();
     assert_eq!(record.pending_client_info.as_ref(), Some(&staged));
@@ -984,7 +982,6 @@ async fn a_completed_exchange_promotes_the_staged_client() {
         json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]}),
         Some(&fixture.issuer),
     )
-    .await
     .unwrap();
     // The signed-in grant's tokens must not short-circuit this flow: it is a re-registration of its own client.
     let begin = begin_authorization_forced(&mut flow, &fixture.client)
