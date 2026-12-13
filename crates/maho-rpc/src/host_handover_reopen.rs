@@ -317,7 +317,7 @@ async fn reopen_one(
                     "senpi rpc successor stopped reopening parked sessions: {}",
                     why.host_log
                 );
-                stopped = true;
+                *stopped = true;
                 return;
             }
             // A damaged marker is this poll's refusal only: the operator's repair (`repair_retirement_marker`) is
@@ -335,7 +335,8 @@ async fn reopen_one(
                         entry.session_path, why.host_log
                     );
                 }
-                continue;
+                // This park stays for the next pass, and the others still reopen now.
+                return;
             }
             // Any other refusal for this identity alone: kept, never reopened unproven.
             Err(fault) => {
