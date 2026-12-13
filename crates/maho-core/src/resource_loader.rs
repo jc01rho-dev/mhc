@@ -637,6 +637,12 @@ pub async fn load_resources_with_refresh(
             &user_skill_roots,
         )
     };
+    // senpi resource-loader.ts: `noSkills` also drops the untrusted-skill warnings.
+    let untrusted_skills = if inputs.no_skills {
+        Vec::new()
+    } else {
+        resolved.untrusted_skills
+    };
     for skill in &mut skills.skills {
         if let Some(info) = find_source_info(&skill.file_path, &metadata_by_path) {
             skill.source_info = info;
@@ -671,6 +677,11 @@ pub async fn load_resources_with_refresh(
                 collision: None,
             });
         }
+    }
+    if !untrusted_skills.is_empty() {
+        skills.diagnostics.extend(
+            crate::untrusted_project_skills::untrusted_project_skill_diagnostics(&untrusted_skills),
+        );
     }
 
     let prompt_candidates = if inputs.no_prompt_templates {
@@ -1069,6 +1080,52 @@ mod tests {
             loaded.prompt_diagnostics[0].path.as_deref(),
             Some(invalid.to_string_lossy().as_ref())
         );
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_project_loads_text_skills_and_reports_the_others() {
+        let dir = crate::test_support::isolated_tempdir();
+        let cwd = dir.path().join("project");
+        let agent = dir.path().join("agent");
+        let project = cwd.join(crate::config::config_dir_name());
+        skill(&project.join("skills"), "plain");
+        let scripted = project.join("skills").join("scripted");
+        write(
+            &scripted.join("SKILL.md"),
+            "---\nname: scripted\ndescription: fixture\n---\nbody",
+        );
+        write(&scripted.join("scripts/run.sh"), "echo hi");
+        let settings =
+            SettingsManager::from_storage(Box::<InMemorySettingsStorage>::default(), false);
+
+        let loaded = load_resources(
+            &cwd.to_string_lossy(),
+            &agent.to_string_lossy(),
+            settings,
+            &ResourceLoaderInputs::default(),
+        )
+        .await
+        .expect("load resources");
+
+        let names: Vec<&str> = loaded
+            .skills
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert!(names.contains(&"plain"), "{names:?}");
+        assert!(!names.contains(&"scripted"), "{names:?}");
+        let expected = scripted.join("SKILL.md").to_string_lossy().into_owned();
+        let untrusted: Vec<&ResourceDiagnostic> = loaded
+            .skills
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.category.as_deref() == Some("skill-untrusted"))
+            .collect();
+        assert_eq!(untrusted.len(), 1, "{:?}", loaded.skills.diagnostics);
+        assert_eq!(untrusted[0].path.as_deref(), Some(expected.as_str()));
+        assert!(untrusted[0].message.contains("bundled file scripts/run.sh"));
+        assert!(untrusted[0].message.contains("/trust"));
     }
 
     #[test]

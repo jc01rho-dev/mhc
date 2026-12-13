@@ -631,6 +631,7 @@ impl SessionLifecycleController {
         };
         human.extend(self.ledger.attention.reconcile(&facts.synthetic));
         let mut waits = json!({"children":children,"background":facts.background,"human":human});
+        crate::lifecycle_children::cap_background_waits(&mut waits);
         if !child_sources.is_empty() {
             waits["childSources"] = json!(child_sources);
         }
