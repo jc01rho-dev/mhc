@@ -384,24 +384,24 @@ pub async fn assert_authorization_response_issuer(
     iss: Option<&str>,
 ) -> Result<McpAuthorizationFlow, OAuthRequestError> {
     let server = &provider.store.server_name;
-    let flow = |message: String| {
+    let refuse = |message: String| {
         OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::NeedsAuth,
             message,
         )))
     };
     let Some(flow) = provider.authorization_flow() else {
-        return Err(flow(format!(
+        return Err(refuse(format!(
             "MCP server {server} has no record of the sign-in this answer belongs to; restart with /mcp auth-start {server}."
         )));
     };
     match iss {
         None if !flow.iss_parameter_supported => Ok(flow),
         Some(iss) if Some(iss) == Some(flow.issuer.as_str()) => Ok(flow),
-        None => Err(flow(format!(
+        None => Err(refuse(format!(
             "MCP server {server} authorization response has no issuer although its authorization server promises one; restart with /mcp auth-start {server}."
         ))),
-        Some(iss) => Err(flow(format!(
+        Some(iss) => Err(refuse(format!(
             "MCP server {server} authorization response names another authorization server ({iss}); restart with /mcp auth-start {server}."
         ))),
     }
@@ -497,7 +497,9 @@ async fn begin_authorization_inner(
         client_id: Some(client_id.to_owned()),
         redirect_uri: provider.redirect_url.clone(),
     };
-    provider.save_code_verifier_flow(verifier, flow).await?;
+    provider
+        .save_code_verifier_flow(verifier.clone(), flow)
+        .await?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = provider
         .state()

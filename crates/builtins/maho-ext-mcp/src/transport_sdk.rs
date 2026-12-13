@@ -1316,7 +1316,12 @@ impl McpClient {
             None => request,
         }
     }
-    async fn http_request(&self, value: &Value) -> Result<reqwest::Response, McpError> {
+    /// `Ok((response, token))`, `token` being the access token the request carried, so a 401 refresh never
+    /// re-presents a refused one (senpi#7859).
+    async fn http_request(
+        &self,
+        value: &Value,
+    ) -> Result<(reqwest::Response, Option<String>), McpError> {
         let ClientTransport::Http {
             client,
             url,
@@ -1375,9 +1380,10 @@ impl McpClient {
         // Transient failures before the server ran the request are resent here; a 401/403 is never retried, so
         // the challenge handling of the caller still sees it.
         let class = crate::http_retry::classify_mcp_request(None, value);
-        crate::http_retry::send_with_mcp_retry(request, Some(class))
+        let response = crate::http_retry::send_with_mcp_retry(request, Some(class))
             .await
-            .map_err(|e| failure(&self.server, McpErrorKind::Connect, net_text(&e), "request"))
+            .map_err(|e| failure(&self.server, McpErrorKind::Connect, net_text(&e), "request"))?;
+        Ok((response, sent_access_token))
     }
     fn http_status_error(&self, status: u16, www_authenticate: Option<&str>) -> McpError {
         let mut error = failure(
@@ -1424,7 +1430,7 @@ impl McpClient {
             let mut stepped = false;
             let mut forced = false;
             let mut response = loop {
-                let response = self.http_request(value).await?;
+                let (response, sent_access_token) = self.http_request(value).await?;
                 if response.status().is_success() {
                     break response;
                 }
