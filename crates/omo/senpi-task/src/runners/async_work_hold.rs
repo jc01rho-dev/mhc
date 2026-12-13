@@ -72,6 +72,97 @@ impl PendingAsyncWork {
     }
 }
 
+/// What is known about the child's own async work when a turn's last answer is classified for good:
+/// the pending work the engine reported, `NonePending` when it reported none, or `Unrecorded` when it
+/// reported nothing at all (an engine without a lifecycle: the one documented case read as not held).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingWorkEvidence {
+    Pending(PendingAsyncWork),
+    NonePending,
+    Unrecorded,
+}
+
+impl PendingWorkEvidence {
+    pub fn pending(&self) -> Option<&PendingAsyncWork> {
+        match self {
+            Self::Pending(work) => Some(work),
+            Self::NonePending | Self::Unrecorded => None,
+        }
+    }
+}
+
+/// The one classifier for an answer whose turn has ended for good (an exit, a park, a teardown, a
+/// restore or reopen by a fresh parent): no later turn on this handle can answer the work it waited
+/// on, so an answer given while that work was pending is the abandoned work, never the result.
+pub fn finished_turn_outcome(
+    final_response: &str,
+    evidence: &PendingWorkEvidence,
+) -> RunnerOutcome {
+    match evidence.pending() {
+        Some(work) => abandoned_async_work_outcome(work),
+        None => RunnerOutcome::completed(final_response),
+    }
+}
+
+/// The work a lifecycle snapshot (`SessionLifecycle`: `state`, `waitingOn`) names. `None`: the snapshot
+/// is unreadable (an engine that sent no lifecycle); `Some(None)`: the engine says nothing is pending.
+pub fn read_lifecycle_pending_work(
+    lifecycle: &serde_json::Value,
+) -> Option<Option<PendingAsyncWork>> {
+    let object = lifecycle.as_object()?;
+    object.get("state")?.as_str()?;
+    let Some(waits) = object
+        .get("waitingOn")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Some(None);
+    };
+    let sources: Vec<PendingAsyncWorkSource> = waits
+        .get("background")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| entries.iter().filter_map(read_source).collect())
+        .unwrap_or_default();
+    let children = waits
+        .get("children")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|count| *count > 0)
+        .map_or(0, |count| u32::try_from(count).unwrap_or(u32::MAX));
+    Some((!sources.is_empty() || children > 0).then_some(PendingAsyncWork { sources, children }))
+}
+
+fn read_source(entry: &serde_json::Value) -> Option<PendingAsyncWorkSource> {
+    let source = entry.get("source")?.as_str()?;
+    if source == MEMBER_RESIDENCY_WAKE_SOURCE {
+        return None;
+    }
+    let count = entry
+        .get("activeCount")?
+        .as_u64()
+        .filter(|count| *count > 0)?;
+    Some(PendingAsyncWorkSource {
+        source: source.to_string(),
+        active_count: u32::try_from(count).unwrap_or(u32::MAX),
+        labels: wait_item_labels(entry.get("items")),
+    })
+}
+
+fn wait_item_labels(items: Option<&serde_json::Value>) -> Vec<String> {
+    let Some(items) = items.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            ["label", "description", "id"].iter().find_map(|key| {
+                item.get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+            })
+        })
+        .collect()
+}
+
 /// The typed ending of a hold that did not resolve into an answer.
 pub fn async_work_pending_outcome(work: &PendingAsyncWork, why: &str) -> RunnerOutcome {
     RunnerOutcome::error(

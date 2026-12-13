@@ -274,6 +274,8 @@ struct Inner {
     held_callback: Option<crate::manager::start_admission::HeldCallback>,
     dag_send_gate: Mutex<Option<crate::manager::types::DagSendGate>>,
     owner_resume_fence: Mutex<Option<crate::manager::types::OwnerResumeFence>>,
+    /// Children whose held self-resumed turn is being aborted: one abort thread each at a time.
+    hold_aborts: Mutex<std::collections::BTreeSet<String>>,
     self_resumed_listeners: Mutex<SelfResumedListeners>,
     host_transport: Option<Arc<dyn crate::lifecycle::HostTransport>>,
     on_child_liveness: Option<crate::manager::types::ChildLivenessCallback>,
@@ -621,6 +623,7 @@ impl TaskManager {
                 held_callback: options.on_held_admission,
                 dag_send_gate: Mutex::new(None),
                 owner_resume_fence: Mutex::new(None),
+                hold_aborts: Mutex::new(std::collections::BTreeSet::new()),
                 self_resumed_listeners: Mutex::new(SelfResumedListeners::default()),
                 host_transport: options.host_transport,
                 on_child_liveness: options.on_child_liveness,
@@ -1522,10 +1525,11 @@ impl TaskManager {
         if record.status != TaskStatus::Pending {
             return Err("held admission already_started".into());
         }
-        if record.host_pid.is_some_and(|pid| {
-            pid != self.inner.host_pid
-                && u32::try_from(pid).is_ok_and(utils::process_sweep::default_is_process_alive)
-        }) {
+        if record
+            .host_pid
+            .is_some_and(|pid| pid != self.inner.host_pid)
+            && claimant_process_alive(&record)
+        {
             return Err("held admission owner is still alive".into());
         }
         let admission = saved
@@ -2586,10 +2590,7 @@ impl TaskManager {
     ) -> bool {
         let host_pid = self.inner.host_pid;
         let ended = run_pause.end_lost_paused_task(task_id, reason, |fresh| {
-            fresh.host_pid.is_none_or(|pid| {
-                pid == host_pid
-                    || !u32::try_from(pid).is_ok_and(utils::process_sweep::default_is_process_alive)
-            })
+            fresh.host_pid.is_none_or(|pid| pid == host_pid) || !claimant_process_alive(fresh)
         });
         if ended {
             self.inner.settle_waiters(task_id);
@@ -2859,10 +2860,11 @@ impl TaskManager {
         if record.status != TaskStatus::Paused {
             return Err("task is not paused".into());
         }
-        if record.host_pid.is_some_and(|pid| {
-            pid != self.inner.host_pid
-                && u32::try_from(pid).is_ok_and(utils::process_sweep::default_is_process_alive)
-        }) {
+        if record
+            .host_pid
+            .is_some_and(|pid| pid != self.inner.host_pid)
+            && claimant_process_alive(&record)
+        {
             return Err("paused owner is still alive".into());
         }
         if !session_path.is_file() {
@@ -2881,9 +2883,15 @@ impl TaskManager {
                     return fresh.clone();
                 }
                 claimed = true;
+                // This host owns the child from here: a deferral another engine stamped while it
+                // could not take the child no longer describes it, and left in place it reads as
+                // "resuming" forever.
                 TaskRecord {
                     host_pid: Some(self.inner.host_pid),
                     residency_state: ResidencyState::Resident,
+                    suspension_reason: None,
+                    revival_deferred_reason: None,
+                    recovery_deadline_at: None,
                     ..fresh.clone()
                 }
             })
@@ -5059,14 +5067,33 @@ impl Inner {
                     crate::manager::types::OwnerResumeVerdict::Hold { reason } => {
                         // The turn is stopped and the child stays as finished and revivable as it was.
                         refuse_self_resumed_turn(&inner, &resumed_id, &reason, "hold");
-                        // Stopped before the turn can do anything: the abort runs here, on the thread
-                        // that announced the turn, so no repeated publish leaves a pile of threads.
-                        if let Err(error) = handle.abort() {
-                            log(
-                                "senpi-task self-resumed hold abort failed",
-                                &resumed_id,
-                                &error,
-                            );
+                        // The abort is a command the child answers on the very thread that announced
+                        // this turn (an RPC child's reader thread): waiting for the answer here would
+                        // block the one thread that can deliver it. It runs on its own thread, one per
+                        // child at a time, so a repeated publish leaves no pile of threads.
+                        if lock(&inner.hold_aborts).insert(resumed_id.clone()) {
+                            let abort_inner = Arc::clone(&inner);
+                            let abort_handle = Arc::clone(&handle);
+                            let abort_id = resumed_id.clone();
+                            let spawned = std::thread::Builder::new()
+                                .name("dag-self-resume-hold-abort".into())
+                                .spawn(move || {
+                                    if let Err(error) = abort_handle.abort() {
+                                        log(
+                                            "senpi-task self-resumed hold abort failed",
+                                            &abort_id,
+                                            &error,
+                                        );
+                                    }
+                                    lock(&abort_inner.hold_aborts).remove(&abort_id);
+                                });
+                            if let Err(error) = spawned {
+                                lock(&inner.hold_aborts).remove(&resumed_id);
+                                utils::logger::log(
+                                    "senpi-task could not start the self-resumed hold abort",
+                                    Some(&json!({ "error": error.to_string() })),
+                                );
+                            }
                         }
                         return;
                     }
@@ -5976,6 +6003,16 @@ impl OutcomeTrackerPorts for Inner {
     fn outcome_processed(&self) {
         lock(&self.state).processed_outcomes += 1;
     }
+}
+
+/// Whether the process that claimed `record` can still be running under its `host_pid`: the pid
+/// answers, and the owner's own start stamp does not contradict the process now under it.
+fn claimant_process_alive(record: &TaskRecord) -> bool {
+    crate::lifecycle::owner_process::record_owner_alive(
+        &|pid| u32::try_from(pid).is_ok_and(utils::process_sweep::default_is_process_alive),
+        &crate::lifecycle::owner_process::OsOwnerProcessView,
+        record,
+    )
 }
 
 #[cfg(test)]

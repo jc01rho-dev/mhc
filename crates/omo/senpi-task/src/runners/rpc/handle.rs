@@ -13,6 +13,9 @@ use crate::manager::child_handle::{
     InputIdentity, ManagedChildEvent, ManagedChildHandle, ManagedChildListener, Unsubscribe,
 };
 use crate::runners::RunnerOutcome;
+use crate::runners::async_work_hold::{
+    AsyncWorkHold, HoldStep, HoldTiming, async_work_pending_outcome, finished_turn_outcome,
+};
 use crate::runners::input_admission_read::read_stdio_admissions;
 use crate::runners::input_effects::{
     IdentifiedInput, InputCommand, InputCommandType, InputEffectError, InputEffects,
@@ -27,6 +30,7 @@ use crate::runners::rpc::heartbeat::{
 };
 use crate::runners::rpc::native_run_pause::RpcRunPause;
 use crate::runners::rpc::protocol_client::{RpcClientError, RpcClientPort};
+use crate::runners::rpc::turn_async_work::{TurnAsyncWork, session_is_idle};
 use crate::runners::rpc::turn_claim::{TurnClaim, create_turn_claim};
 use crate::runners::rpc::turn_outcome::{
     agent_end_outcome, exit_turn_outcome, extract_assistant_text, prompt_failure_outcome,
@@ -66,9 +70,21 @@ struct HandleState {
     last_seen_at: Option<i64>,
     exit: Option<ChildExitOutcome>,
     disposed: bool,
+    /// The child's own async work as its engine reports it (omo#10487).
+    tracker: TurnAsyncWork,
+    /// A completed turn held while the child's own async work is pending: the answer was a progress
+    /// note, so it settles only when the work's wake turn answers or the hold ends.
+    held: Option<HeldTurn>,
+}
+
+struct HeldTurn {
+    hold: AsyncWorkHold,
+    /// The work's completion woke the child into a turn: confirmations stop until that turn ends.
+    woken: bool,
 }
 
 struct HandleShared {
+    hold_timing: Mutex<HoldTiming>,
     /// `startHeartbeat`'s miss accounting; events feed its `activity()`.
     heartbeat: Mutex<HeartbeatMachine>,
     clock: Clock,
@@ -95,6 +111,7 @@ impl HandleShared {
         }
         let generation = state.turn_generation;
         state.settled_turns.insert(generation, settled.clone());
+        state.held = None;
         state.turn_outcome = Some(settled);
         state.reached_idle = true;
         self.changed.notify_all();
@@ -106,6 +123,23 @@ impl HandleShared {
             .unwrap_or_else(PoisonError::into_inner)
             .activity((self.clock)());
         let mut state = self.lock();
+        state.tracker.observe(event);
+        let mut wake_started = false;
+        if let Some(held) = state.held.as_mut() {
+            // The child is doing something: the hold's no-progress bound restarts.
+            held.hold.activity();
+            if event["type"] == "agent_start" {
+                wake_started = !held.woken;
+                held.woken = true;
+            }
+        }
+        if wake_started {
+            // The work's wake turn starts with a clean observation whose baseline is the progress
+            // note (upstream `resetObservation`): a wake that adds no text must not answer with it.
+            state.turn_baseline = state.final_text.clone();
+            state.terminal_assistant_message = None;
+            state.terminal_wire_message = None;
+        }
         if event["type"] == "agent_start" && state.turn_outcome.is_some() && state.exit.is_none() {
             state.turn_generation += 1;
             state.reached_idle = false;
@@ -150,9 +184,51 @@ impl HandleShared {
                         state.final_text.as_deref(),
                     )
                 };
+                // A completed answer given while the child's own async work is pending is a progress
+                // note, never the result: hold it until the turn the work wakes answers.
+                if matches!(settled, RunnerOutcome::Completed { .. })
+                    && let Some(work) = state.tracker.answer_work()
+                {
+                    state.held = Some(HeldTurn {
+                        hold: AsyncWorkHold::new(
+                            *self
+                                .hold_timing
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner),
+                            work,
+                        ),
+                        woken: false,
+                    });
+                    return;
+                }
                 self.settle_turn(&mut state, settled);
             }
             _ => {}
+        }
+    }
+
+    /// A `get_state` answer: the engine's lifecycle, and one confirmation of a held turn.
+    fn on_state(&self, data: &Value) {
+        let mut state = self.lock();
+        state.tracker.observe_state(data);
+        let HandleState { held, tracker, .. } = &mut *state;
+        let Some(held) = held.as_mut().filter(|held| !held.woken) else {
+            return;
+        };
+        let HoldStep::Fail(why) = held
+            .hold
+            .confirm(tracker.pending(), Some(session_is_idle(data)))
+        else {
+            return;
+        };
+        let ended = async_work_pending_outcome(held.hold.work(), &why);
+        self.settle_turn(&mut state, ended);
+    }
+
+    /// A cancel was accepted: a held turn ends cancelled now and no later turn runs.
+    fn cancel_held(&self, state: &mut HandleState) {
+        if state.held.is_some() {
+            self.settle_turn(state, RunnerOutcome::Cancelled);
         }
     }
 
@@ -162,7 +238,14 @@ impl HandleShared {
             return;
         }
         if state.turn_outcome.is_none() {
-            let settled = exit_turn_outcome(&built, state.final_text.as_deref());
+            // No later turn can answer the work an answer waited on: an answer given while it was
+            // pending is the abandoned work, never the result.
+            let settled = match exit_turn_outcome(&built, state.final_text.as_deref()) {
+                RunnerOutcome::Completed { final_response } => {
+                    finished_turn_outcome(&final_response, &state.tracker.evidence())
+                }
+                other => other,
+            };
             self.settle_turn(&mut state, settled);
         }
         state.exit = Some(built);
@@ -187,6 +270,10 @@ impl RpcChildHandle {
         let shared = Arc::new(HandleShared {
             heartbeat: Mutex::new(HeartbeatMachine::default()),
             clock: Arc::clone(&options.now),
+            hold_timing: Mutex::new(HoldTiming {
+                interval_ms: options.heartbeat_interval_ms.max(1),
+                ..HoldTiming::default()
+            }),
             claims: create_turn_claim(),
             resumed_listeners: Mutex::new(Vec::new()),
             next_listener: std::sync::atomic::AtomicU64::new(0),
@@ -394,6 +481,7 @@ impl RpcChildHandle {
         state.terminal_assistant_message = None;
         state.terminal_wire_message = None;
         state.aborted_by_user = false;
+        state.held = None;
         state.turn_baseline = state.final_text.clone();
     }
 
@@ -452,8 +540,22 @@ impl RpcChildHandle {
         self.run_prompt(text, true, client_message_id)
     }
 
+    /// The hold's bounds, for a test that cannot wait out the production ones.
+    #[cfg(test)]
+    pub(crate) fn set_async_work_timing(&self, timing: HoldTiming) {
+        *self
+            .shared
+            .hold_timing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = timing;
+    }
+
     pub fn abort_turn(&self) -> Result<(), RpcClientError> {
-        self.shared.lock().aborted_by_user = true;
+        {
+            let mut state = self.shared.lock();
+            state.aborted_by_user = true;
+            self.shared.cancel_held(&mut state);
+        }
         self.run_command(json!({ "type": "abort" }), "abort")
     }
 
@@ -801,7 +903,9 @@ impl ManagedChildHandle for RpcChildHandle {
 
     /// From here the run counts as aborted (upstream `markAborted`), so its turn settles cancelled.
     fn mark_stopping(&self) {
-        self.shared.lock().aborted_by_user = true;
+        let mut state = self.shared.lock();
+        state.aborted_by_user = true;
+        self.shared.cancel_held(&mut state);
     }
 }
 
@@ -923,10 +1027,17 @@ fn spawn_heartbeat(
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .answered();
-                    let mut state = strong.lock();
-                    state.last_seen_at = Some(now());
-                    if let Some(session_id) = read_session_id(&response) {
-                        state.session_id = Some(session_id);
+                    {
+                        let mut state = strong.lock();
+                        state.last_seen_at = Some(now());
+                        if let Some(session_id) = read_session_id(&response) {
+                            state.session_id = Some(session_id);
+                        }
+                    }
+                    if response.get("command").and_then(Value::as_str) == Some("get_state")
+                        && let Some(data) = response.get("data")
+                    {
+                        strong.on_state(data);
                     }
                 }
                 failed => {
