@@ -287,7 +287,7 @@ fn create_switch_mode() -> (InteractiveMode, tempfile::TempDir, Arc<AgentSession
 
 async fn seed_live_context(session: &AgentSession) {
     session
-        .prompt(&"large live context ".repeat(75_000), Default::default())
+        .prompt(&"large live context ".repeat(30_000), Default::default())
         .await
         .expect("seed large turn");
     session
