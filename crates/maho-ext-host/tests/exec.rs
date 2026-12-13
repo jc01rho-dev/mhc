@@ -84,16 +84,28 @@ async fn timeout_terminates_running_process() {
 
 #[tokio::test]
 async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
-    let marker = std::env::temp_dir().join(format!(
-        "maho-exec-group-kill-{}-{}.pid",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or_default()
-    ));
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let marker = scratch.path().join("descendant.pid");
+    // The descendant inherits this FIFO's write end and holds it for as long as it lives, so the
+    // read end reads EOF once the last holder is gone: its end is an event to wait for. Asking
+    // `kill(pid, 0)` is not one: `exec_command` returns once the pipes are drained or abandoned,
+    // which can be before a signalled descendant has been scheduled to take its signal, and a
+    // killed process answers until it is reaped.
+    let hold = scratch.path().join("hold");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&hold)
+            .status()
+            .expect("mkfifo")
+            .success()
+    );
+    // Opened for reading before the script opens it for writing, which would block without one.
+    let held = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(&hold)
+        .expect("open the hold fifo for reading");
     let script = format!(
-        "sh -c 'while :; do :; done' & echo $! > {}; wait",
+        "exec 3>{}; sh -c 'while :; do :; done' & echo $! > {}; wait",
+        hold.display(),
         marker.display()
     );
     let result = tokio::time::timeout(
@@ -114,23 +126,26 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
         .ok()
         .and_then(|text| text.trim().parse::<i32>().ok())
         .unwrap_or_else(|| panic!("descendant pid was not recorded"));
-    let _ = std::fs::remove_file(&marker);
     assert!(result.killed);
-    assert!(
-        !descendant_alive(descendant),
-        "the group kill must take the descendant down, not just end the drain"
-    );
-}
-
-fn descendant_alive(pid: i32) -> bool {
-    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
-        Ok(()) => {
-            let _ = nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-            true
+    let released = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut byte = [0; 1];
+        loop {
+            held.readable().await.expect("the hold fifo is readable");
+            match held.try_read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("read the hold fifo: {error}"),
+            }
         }
-        Err(_) => false,
+    })
+    .await;
+    if released.is_err() {
+        // Do not leave the busy loop running behind a failed test.
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(descendant),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        panic!("the group kill must take the descendant down, not just end the drain");
     }
 }
