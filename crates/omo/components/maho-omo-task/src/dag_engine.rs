@@ -1143,6 +1143,10 @@ impl TaskDagEngine {
                 read_output: None,
             },
         );
+        let stop_tasks = self.task_manager.clone();
+        surface.set_outstanding_stop_source(Arc::new(move |record: &DagRunRecordV1| {
+            senpi_task::dag::node_control_context::outstanding_stop_of(&stop_tasks, record)
+        }));
         let result = surface
             .wait(&run.to_owned(), session)
             .map_err(|error| maho_ext_api::ToolError::Message(error.to_string()))?;

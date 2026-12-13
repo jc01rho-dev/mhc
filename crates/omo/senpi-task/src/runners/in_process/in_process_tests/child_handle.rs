@@ -579,3 +579,23 @@ fn given_a_turn_ending_with_no_background_work_when_it_completes_then_it_is_not_
     assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("all done"));
     assert!(!handle.holding());
 }
+
+#[test]
+fn given_a_turn_held_for_its_background_work_when_the_session_is_disposed_then_the_work_is_abandoned_not_the_progress_note_returned()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 60_000);
+
+    handle.dispose_handle();
+
+    let outcome = handle.wait_for_idle();
+    let RunnerOutcome::Error { failure, .. } = outcome else {
+        panic!("expected async_work_pending, got {outcome:?}");
+    };
+    assert_eq!(failure.kind, RunnerFailureKind::AsyncWorkPending);
+    assert!(
+        failure.message.contains("stopped before that work settled"),
+        "{}",
+        failure.message
+    );
+}

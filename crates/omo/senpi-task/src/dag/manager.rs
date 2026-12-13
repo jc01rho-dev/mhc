@@ -778,7 +778,7 @@ fn start_run_locked(
         // Reuse never re-materializes skills: the run keeps its creation-time effective_prompt.
         return Ok(DagStartResult {
             reused: true,
-            snapshot: project_snapshot_with_state_dir(existing, Some(&inner.state_dir)),
+            snapshot: inner.project_snapshot(existing),
         });
     }
 
@@ -878,7 +878,7 @@ fn start_run_locked(
         .map_err(DagManagerError::from)?;
     Ok(DagStartResult {
         reused: false,
-        snapshot: project_snapshot_with_state_dir(journal.snapshot(), Some(&inner.state_dir)),
+        snapshot: inner.project_snapshot(journal.snapshot()),
     })
 }
 

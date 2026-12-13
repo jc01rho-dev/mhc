@@ -109,6 +109,10 @@ pub fn dag_owner_resume_fence(
             Ok(None) => return OwnerResumeVerdict::Allow,
             // A run that cannot be read may be stopped or settled: the turn is held, never allowed.
             Err(error) => {
+                utils::logger::log(
+                    "senpi-task could not read a DAG run to fence a self-started turn",
+                    Some(&serde_json::json!({ "runId": owner.run_id, "error": error.to_string() })),
+                );
                 return OwnerResumeVerdict::Hold {
                     reason: format!(
                         "its DAG run \"{}\" could not be read: {error}",

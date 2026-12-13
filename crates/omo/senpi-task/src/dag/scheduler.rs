@@ -459,7 +459,9 @@ fn apply_dag_scheduler_event_with_results(
         ),
         DagRunEventPayload::DiagnosticAdded { diagnostic } => {
             let mut diagnostics = record.diagnostics.clone();
-            diagnostics.push(diagnostic.clone());
+            let diagnostic =
+                crate::dag::types::fold_held_trigger(&mut diagnostics, diagnostic.clone());
+            diagnostics.push(diagnostic);
             with_nodes(record, record.nodes.clone(), diagnostics, event.at.clone())
         }
         DagRunEventPayload::NodeRetried {
@@ -1461,7 +1463,12 @@ fn admit_frontier(
             } else {
                 start_owned(context, &spec, &owner_of(current, &node_id))
             };
+            // A stop that landed while this start was answering retires the run without cancelling
+            // the child it just started: the child is attached, and the run's next holder follows it.
             if admission_stopped(context) && !cancellation_started(context) {
+                if let Ok(started @ OwnedStartResult::Started { .. }) = result {
+                    attach_or_fail(context, &node_id, started)?;
+                }
                 resolve_admission_idle(context);
                 return Ok(false);
             }

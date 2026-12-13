@@ -13,12 +13,12 @@ use crate::dag::types::{
     DagDiagnostic, DagNodeError, DagNodeId, DagNodeState, DagRunEventPayload, DagRunId,
 };
 
-/// The mark a held trigger leaves on its node, ahead of how often it was held and when.
-pub const HELD_TRIGGER_MARK: &str = "a trigger was held while the run is stopped";
+pub use crate::dag::types::HELD_TRIGGER_MARK;
 
 /// A finished node's child started work on its own while the user had stopped the run: the turn is
-/// held, and the node shows that (how often, first and last time). Resume shows the record; it does
-/// not continue the child by itself.
+/// held, and the node shows that (how often, first and last time) on its one held-trigger flag. The
+/// run's reducer folds each signal into that flag, so concurrent holds count correctly. Resume shows
+/// the record; it does not continue the child by itself.
 pub fn record_held_trigger(
     options: &DagSchedulerOptions,
     run: &DagRunRecordV1,
@@ -27,30 +27,12 @@ pub fn record_held_trigger(
     let now = options.now.clone().unwrap_or_else(|| {
         Arc::new(|| i64::try_from(crate::state::system_now_ms()).unwrap_or(i64::MAX))
     });
-    let at = crate::shared::iso_from_ms(now());
-    let earlier: Vec<&str> = run
-        .diagnostics
-        .iter()
-        .filter_map(|diagnostic| match diagnostic {
-            DagDiagnostic::NodeFlag {
-                node_id: flagged,
-                message,
-                at,
-            } if flagged == node_id && message.starts_with(HELD_TRIGGER_MARK) => Some(at.as_str()),
-            _ => None,
-        })
-        .collect();
-    let first = earlier.first().copied().unwrap_or(at.as_str()).to_string();
-    let message = format!(
-        "{HELD_TRIGGER_MARK}: held {} time(s), first {first}, last {at}",
-        earlier.len() + 1
-    );
     let journal = control_journal(options, run.clone(), BTreeMap::new())?;
     journal.append(DagRunEventPayload::DiagnosticAdded {
         diagnostic: DagDiagnostic::NodeFlag {
             node_id: node_id.clone(),
-            message,
-            at,
+            message: HELD_TRIGGER_MARK.to_string(),
+            at: crate::shared::iso_from_ms(now()),
         },
     })?;
     Ok(())

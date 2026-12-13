@@ -343,15 +343,20 @@ fn hold_once(
     completion: ChildCompletionPolicy,
     work: crate::runners::async_work_hold::PendingAsyncWork,
 ) -> Held {
-    use crate::runners::async_work_hold::{AsyncWorkHold, HoldStep, async_work_pending_outcome};
+    use crate::runners::async_work_hold::{
+        AsyncWorkHold, HoldStep, abandoned_async_work_outcome, async_work_pending_outcome,
+    };
 
     let timing = session.async_work_hold_timing();
     let mut hold = AsyncWorkHold::new(timing, work);
     let baseline = session.get_last_assistant_text();
     {
         let mut state = tracked.lock();
-        if state.turn != turn || state.aborted || state.disposed {
+        if state.aborted {
             return Held::Gone;
+        }
+        if state.turn != turn || state.disposed {
+            return Held::Failed(abandoned_async_work_outcome(hold.work()));
         }
         // Armed by the turn that ended (or by the woken turn that ended before this hold): events
         // seen since then are kept, so a wake that raced this call is not lost.
@@ -378,9 +383,13 @@ fn hold_once(
                     },
                 )
                 .unwrap_or_else(PoisonError::into_inner);
-            if state.turn != turn || state.aborted || state.disposed {
-                state.holding = false;
+            // A cancelled turn is the caller's to settle as cancelled; a session that went away (a
+            // dispose, a newer turn) leaves the work abandoned, never the progress note as the result.
+            if state.aborted {
                 return Held::Gone;
+            }
+            if state.turn != turn || state.disposed {
+                return Held::Failed(abandoned_async_work_outcome(hold.work()));
             }
             if state.woken_done {
                 let woken = turn_outcome(session, &state.observation, completion);
@@ -449,10 +458,8 @@ impl InProcessChildHandle {
         let unsubscribe = session.subscribe(Arc::new(move |event| {
             let mut state = observer.lock();
             state.observation.observe(event);
-            if !state.holding {
-                return;
-            }
-            state.activity += 1;
+            // The start and end of a turn are recorded whether or not a hold is armed yet, so a
+            // wake turn that started and ended before the hold looked is still adopted by it.
             match event.get("type").and_then(Value::as_str) {
                 Some("agent_start") => state.woken = true,
                 Some("agent_end") if state.woken => {
@@ -460,6 +467,9 @@ impl InProcessChildHandle {
                     observer.settled.notify_all();
                 }
                 _ => {}
+            }
+            if state.holding {
+                state.activity += 1;
             }
         }));
         let native_pause = session.hold_session().map(|hold| {
@@ -623,6 +633,8 @@ impl InProcessChildHandle {
         let turn = {
             let mut state = self.tracked.lock();
             state.aborted = false;
+            state.woken = false;
+            state.woken_done = false;
             state.turn += 1;
             state.outcome = None;
             state.observation = TurnObservation {

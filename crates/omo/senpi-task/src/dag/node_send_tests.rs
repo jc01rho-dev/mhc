@@ -560,11 +560,12 @@ fn given_a_finished_workflow_child_when_it_resumes_on_its_own_then_the_fence_dec
 
         match verdict {
             OwnerResumeVerdict::Allow => {
-                let status = harness
-                    .manager
-                    .get(&task.task_id)
-                    .map(|record| record.status);
-                assert_eq!(status, Some(TaskStatus::Running));
+                wait_until("the allowed turn to reopen the record", || {
+                    harness
+                        .manager
+                        .get(&task.task_id)
+                        .is_some_and(|record| record.status == TaskStatus::Running)
+                });
             }
             OwnerResumeVerdict::Retire { .. } => {
                 wait_until("the retired child to be stopped", || {
@@ -621,8 +622,11 @@ fn given_a_self_resumed_child_when_its_owner_subscribed_then_the_owner_is_told_a
             .expect("the owner is told"),
         Some(TaskStatus::Running)
     );
+    // Once the owner unsubscribed, a later reopen of the task tells it nothing.
     unsubscribe();
-    fake.publish_self_resumed();
+    harness
+        .manager
+        .announce_self_resumed_for_test(&task.task_id);
     assert!(told_rx.try_recv().is_err());
 }
 
@@ -666,10 +670,12 @@ fn given_a_user_stopped_run_when_a_turn_is_held_twice_then_the_node_shows_how_of
                 if message.starts_with(crate::dag::node_control_context::HELD_TRIGGER_MARK))
         })
         .collect();
-    assert_eq!(held.len(), 2);
+    // One flag per node: repeated holds fold into it instead of piling up.
+    assert_eq!(held.len(), 1);
     assert!(
-        matches!(held[1], crate::dag::types::DagDiagnostic::NodeFlag { message, .. }
-            if message.contains("held 2 time(s)"))
+        matches!(held[0], crate::dag::types::DagDiagnostic::NodeFlag { message, .. }
+            if message.contains("held 2 time(s)")),
+        "{held:?}"
     );
 }
 
