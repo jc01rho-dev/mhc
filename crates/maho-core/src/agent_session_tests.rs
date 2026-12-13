@@ -14927,10 +14927,6 @@ async fn refusal_recovery_session_with_history(
     fallback: bool,
     history: bool,
 ) -> AgentSession {
-    // senpi#8305: the seeded previous turn is the session's first user message and every
-    // compaction pins it, so a purpose-built too-small refusal needs no history at all; the
-    // `history` cases now seed it as a later turn a compaction can summarize.
-    let seed_first_turn = !history;
     use maho_ai::providers::faux::{
         FauxModelDefinition, RegisterFauxProviderOptions, faux_provider, faux_streams,
     };
@@ -14979,14 +14975,8 @@ async fn refusal_recovery_session_with_history(
             ),
         ]))
     });
-    if seed_first_turn {
+    if history {
         session.with_session_manager_mut(|manager| {
-            manager.append_message(json!({"role":"user","content":"opening","timestamp":0}));
-            manager.append_message(json!({"role":"user","content":"previous task","timestamp":0}))
-        });
-    } else if history {
-        session.with_session_manager_mut(|manager| {
-            manager.append_message(json!({"role":"user","content":"opening","timestamp":0}));
             manager.append_message(json!({"role":"user","content":"previous task","timestamp":0}))
         });
     }
@@ -17368,7 +17358,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .iter()
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
-    assert!(actual <= reduced.live_context_tokens + 6000);
+    assert_eq!(actual, reduced.live_context_tokens);
     assert!(
         session
             .with_session_manager(|manager| manager.entries())
@@ -17414,7 +17404,6 @@ async fn fallback_switch_reduces_context_without_losing_recorded_transcript() {
     let mut target = test_model();
     target.id = "fallback-small".to_owned();
     target.context_window = 128_000;
-    target.max_tokens = 32_000;
     let mut deps = SessionFallbackDeps(
         Arc::downgrade(&session.inner),
         crate::retry_fallback::log::FallbackLogger::new(
@@ -17455,14 +17444,7 @@ async fn fallback_switch_reduces_context_without_losing_recorded_transcript() {
         .iter()
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
-    let kept = session.switch_kept_first_message_tokens(SwitchFitCharge {
-        downswitch: true,
-        live_context_tokens: live,
-    });
-    let (budget, _) = session
-        .model_budget_charged(&target, live, false, kept)
-        .expect("budget");
-    assert_eq!(budget.shortfall_tokens, 0);
+    session.assert_model_usable(&target, live).unwrap();
 }
 
 #[tokio::test]
@@ -21899,10 +21881,7 @@ mod request_prefix_admission {
         let detail = session
             .assert_model_usable_for_switch(&target, charge)
             .expect_err("kept brief refusal");
-        assert!(
-            detail.contains("first user message") || detail.contains("cannot switch"),
-            "{detail}"
-        );
+        assert!(detail.contains("first user message"), "{detail}");
         assert_eq!(session.model().id, "million");
         assert!(session.pending_model_switch().is_none());
     }

@@ -107,6 +107,31 @@ pub fn find_session_brief_in_entries(path: &[Value]) -> Option<LocatedSessionBri
     find_session_brief(&rows)
 }
 
+/// The `firstUserMessage` pin a compaction keeping `first_kept_entry_id` onward carries over
+/// `path` (materialized entries): the brief an earlier compaction pinned, or the first user
+/// message when the kept window starts after it. Previews that estimate a compaction's context
+/// before it is appended use this so the estimate counts the pin the appended entry will hold.
+pub fn pin_before_kept_window(path: &[Value], first_kept_entry_id: &str) -> Option<Value> {
+    let located = find_session_brief_in_entries(path)?;
+    if entry_type(&located.holder) == "message" && !first_kept_entry_id.is_empty() {
+        let position = |id: Option<&str>| {
+            path.iter()
+                .position(|entry| id.is_some() && entry.get("id").and_then(Value::as_str) == id)
+        };
+        let kept = position(Some(first_kept_entry_id));
+        let holder = position(located.holder.get("id").and_then(Value::as_str));
+        if let (Some(kept), Some(holder)) = (kept, holder)
+            && holder >= kept
+        {
+            return None;
+        }
+    }
+    Some(serde_json::json!({
+        "entryId": located.brief.entry_id,
+        "message": located.brief.message,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +169,18 @@ mod tests {
         assert_eq!(found.brief.entry_id, "a");
         assert_eq!(found.holder["id"], "c");
         assert_eq!(found.holder["type"], "compaction");
+    }
+
+    #[test]
+    fn the_pin_for_a_preview_exists_only_when_the_kept_window_starts_after_the_brief() {
+        let entries = vec![
+            user_entry("a", None, "brief"),
+            user_entry("b", Some("a"), "kept"),
+        ];
+        let pin = pin_before_kept_window(&entries, "b").expect("pin");
+        assert_eq!(pin["entryId"], "a");
+        assert_eq!(pin["message"]["content"], "brief");
+        assert!(pin_before_kept_window(&entries, "a").is_none());
     }
 
     #[test]

@@ -13221,9 +13221,13 @@ impl AgentSession {
                     let id = id.as_str();
                     // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
                     let parent_id = entries.last().map(|entry| entry["id"].clone());
-                    entries.push(serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
+                    let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
                         "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
-                        "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false}));
+                        "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
+                    if let Some(pin) = crate::session_brief::pin_before_kept_window(&entries, id) {
+                        preview["firstUserMessage"] = pin;
+                    }
+                    entries.push(preview);
                     let after: u64 = crate::session_manager::build_session_context(
                         &entries,
                         Some("__senpi_resume_slice_preview__"),

@@ -174,7 +174,7 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
         .iter()
         .map(maho_core::compaction::compaction::estimate_tokens)
         .sum();
-    assert_eq!(measured as f64, plan.tokens_after + 6000.0);
+    assert_eq!(measured as f64, plan.tokens_after);
     assert!(
         measured as f64 + projection.required_tokens - projection.live_context_tokens
             <= projection.context_window

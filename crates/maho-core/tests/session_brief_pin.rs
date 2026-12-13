@@ -190,3 +190,14 @@ fn a_first_prompt_left_out_of_the_projection_is_never_pinned() {
         .collect();
     assert_eq!(texts.len(), 2);
 }
+
+#[test]
+fn a_session_whose_only_summarizable_content_is_the_pinned_brief_is_too_small_to_compact() {
+    let entries = vec![
+        user_entry("b0", None, BRIEF),
+        assistant_entry("a0", "b0", "answer"),
+    ];
+    let mut settings = default_compaction_settings();
+    settings.keep_recent_tokens = 1;
+    assert!(prepare_compaction(&entries, &settings, false, false).is_none());
+}
