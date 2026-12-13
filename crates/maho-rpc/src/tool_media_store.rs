@@ -174,13 +174,28 @@ fn stored_bytes(reserved: &mut HashMap<PathBuf, usize>, root: &Path) -> usize {
     })
 }
 
-fn write_image(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// How a call directory is created (senpi#7378 `MakeCallDirectory`); a caller may observe or replace the step
+/// that the recheck in [`write_image`] guards.
+pub type MakeCallDirectory<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+
+fn write_image(
+    root: &Path,
+    path: &Path,
+    bytes: &[u8],
+    make_directory: Option<MakeCallDirectory<'_>>,
+) -> std::io::Result<()> {
     let call_directory = path.parent().unwrap_or(root);
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(call_directory)?;
+    match make_directory {
+        Some(make_directory) => make_directory(call_directory)?,
+        None => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(call_directory)?;
+        }
+    }
+    // A link introduced after the directory step is caught here, before any byte is written.
     assert_real_directory_chain(root, call_directory)?;
     let mut suffix = [0u8; 6];
     getrandom::fill(&mut suffix).map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -215,6 +230,28 @@ pub fn persist_tool_image(
     mime_type: Option<&str>,
     limits: ToolMediaLimits,
 ) -> PersistedMedia {
+    persist_tool_image_with(
+        scope,
+        tool_call_id,
+        content_index,
+        data,
+        mime_type,
+        limits,
+        None,
+    )
+}
+
+/// [`persist_tool_image`] with the call directory created by `make_directory` instead of the default
+/// `mkdir -p` (mode 0700), senpi#7378 `persistToolImage(..., makeDirectory)`.
+pub fn persist_tool_image_with(
+    scope: &ToolMediaScope,
+    tool_call_id: &str,
+    content_index: usize,
+    data: &str,
+    mime_type: Option<&str>,
+    limits: ToolMediaLimits,
+    make_directory: Option<MakeCallDirectory<'_>>,
+) -> PersistedMedia {
     let key = (
         scope.clone(),
         tool_call_id.to_owned(),
@@ -231,6 +268,7 @@ pub fn persist_tool_image(
         data,
         mime_type.unwrap_or_default(),
         limits,
+        make_directory,
     );
     if outcome != PersistedMedia::Unavailable(MediaUnavailable::StorageError) {
         outcomes().insert(key, outcome.clone());
@@ -245,6 +283,7 @@ fn store(
     data: &str,
     mime_type: &str,
     limits: ToolMediaLimits,
+    make_directory: Option<MakeCallDirectory<'_>>,
 ) -> PersistedMedia {
     use MediaUnavailable::*;
     let Some(extension) = extension(mime_type) else {
@@ -281,7 +320,7 @@ fn store(
         }
         reserved.insert(root.clone(), used + bytes.len());
     }
-    if write_image(&root, &path, &bytes).is_err() {
+    if write_image(&root, &path, &bytes, make_directory).is_err() {
         let mut reserved = reserved();
         let used = stored_bytes(&mut reserved, &root);
         reserved.insert(root, used.saturating_sub(bytes.len()));
@@ -491,5 +530,45 @@ mod tests {
         assert_eq!(live_tool_media_scope(None, Some("d9")), None);
         let unscoped = tool_media_persister(|| None);
         assert_eq!(unscoped("c", 0, PNG, Some("image/png")), None);
+    }
+
+    /// senpi#7378 (issue-2628-tool-media-mkdir-recheck.test.ts): the first check cannot see a link introduced
+    /// after mkdir; the recheck after the directory step refuses to write through it.
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_write_through_a_symlink_introduced_after_mkdir() {
+        let fixture = tempfile::tempdir().expect("tempdir");
+        let scope = scope(
+            &fixture.path().join("session"),
+            "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001",
+        );
+        let call_directory = tool_media_root(&scope)
+            .expect("valid id")
+            .join(sha256_hex(b"call_1"));
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir(&outside).expect("outside");
+        let swap_after_mkdir = |directory: &Path| -> std::io::Result<()> {
+            std::fs::create_dir_all(directory)?;
+            if directory != call_directory {
+                return Ok(());
+            }
+            std::fs::remove_dir(directory)?;
+            std::os::unix::fs::symlink(&outside, directory)
+        };
+        let outcome = persist_tool_image_with(
+            &scope,
+            "call_1",
+            0,
+            "iVBORw0KGgo=",
+            Some("image/png"),
+            ToolMediaLimits::default(),
+            Some(&swap_after_mkdir),
+        );
+        assert_eq!(std::fs::read_link(&call_directory).expect("link"), outside);
+        assert_eq!(std::fs::read_dir(&outside).expect("outside").count(), 0);
+        assert_eq!(
+            outcome,
+            PersistedMedia::Unavailable(MediaUnavailable::StorageError)
+        );
     }
 }
