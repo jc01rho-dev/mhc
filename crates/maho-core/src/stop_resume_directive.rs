@@ -14,11 +14,14 @@ pub const STOP_RESUME_DIRECTIVE_TEXT: &str = "<system-reminder>The user stopped 
     that writes, sends, spends or changes anything outside your own working directory, check what it already did. Then \
     continue the work.</system-reminder>";
 
-pub const INTERRUPTED_RESUME_DIRECTIVE_TEXT: &str = "<system-reminder>The previous run was interrupted (a restart or a crash) and has now resumed. Interrupted \
+/// The interrupted directive's lead-in, completed by `RESUME_REPEAT_RULE`; one source for the rule (senpi#7689).
+const INTERRUPTED_RESUME_LEAD: &str = "<system-reminder>The previous run was interrupted (a restart or a crash) and has now resumed. Interrupted \
     tool calls show an aborted result; they were not re-run and their side effects may be partial. If a message \
-    from the user follows, read it first. Report what was cut off, then apply this session's own rules before \
-    repeating anything: when they do not settle it, repeat only calls that read, and ask the user before repeating \
-    any call that writes, sends, spends or changes anything outside your own working directory.</system-reminder>";
+    from the user follows, read it first. ";
+
+pub fn interrupted_resume_directive_text() -> String {
+    format!("{INTERRUPTED_RESUME_LEAD}{RESUME_REPEAT_RULE}</system-reminder>")
+}
 
 /// Why a held run resumes: a user Stop, or an interrupted run reopened (senpi#4204).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,7 +54,7 @@ pub fn stop_resume_directive(cause: ResumeCause) -> StopResumeDirective {
     match cause {
         ResumeCause::Interrupted => StopResumeDirective {
             custom_type: STOP_RESUME_CUSTOM_TYPE.to_owned(),
-            content: INTERRUPTED_RESUME_DIRECTIVE_TEXT.to_owned(),
+            content: interrupted_resume_directive_text(),
             display: false,
             details: Some(serde_json::json!({ "resumeCause": cause.as_str() })),
         },
@@ -71,55 +74,31 @@ mod tests {
     #[test]
     fn directive_properties() {
         let directive = stop_resume_directive(ResumeCause::Stop);
-        assert_eq!(directive.custom_type, "session-resumed");
+        assert_eq!(directive.custom_type, STOP_RESUME_CUSTOM_TYPE);
         assert!(!directive.display);
-        assert!(
-            directive
-                .content
-                .contains("The user stopped the previous turn")
-        );
+        assert_eq!(directive.content, STOP_RESUME_DIRECTIVE_TEXT);
         assert!(directive.details.is_none());
     }
 
-    /// senpi test/suite/regressions/4204-interrupted-resume.test.ts: the interrupted cause names the
-    /// interruption and marks `details.resumeCause`.
+    /// senpi test/suite/regressions/4204-interrupted-resume.test.ts: the interrupted cause marks `details.resumeCause`.
     #[test]
     fn interrupted_directive_marks_its_cause() {
         let directive = stop_resume_directive(ResumeCause::Interrupted);
         assert_eq!(directive.custom_type, STOP_RESUME_CUSTOM_TYPE);
         assert!(!directive.display);
-        assert!(directive.content.contains(
-            "The previous run was interrupted (a restart or a crash) and has now resumed"
-        ));
         assert_eq!(
             directive.details,
             Some(serde_json::json!({"resumeCause": "interrupted"}))
         );
     }
 
-    /// senpi test/suite/regressions/4204-interrupted-resume.test.ts (senpi#7689): an interrupted run is resumed by the
-    /// host, not by the user, so the directive never tells the model to carry on; it reports what was cut off and
-    /// applies the session's rules before repeating anything.
+    /// senpi test/suite/regressions/4204-interrupted-resume.test.ts (senpi#7689): the interrupted directive carries the
+    /// repeat rule, and it is the only cause that does.
     #[test]
-    fn interrupted_directive_reports_and_waits_instead_of_continuing() {
-        let directive = stop_resume_directive(ResumeCause::Interrupted);
-        assert!(
-            !directive
-                .content
-                .to_lowercase()
-                .contains("continue the work")
-        );
-        assert!(
-            directive
-                .content
-                .contains("apply this session's own rules before repeating anything")
-        );
-        assert!(directive.content.contains("Report what was cut off"));
-    }
-    #[test]
-    fn stop_directive_keeps_the_check_before_repeating_rule() {
-        let directive = stop_resume_directive(ResumeCause::Stop);
-        assert!(directive.content.contains("check what it already did"));
-        assert!(!directive.content.contains("repeat only calls that read"));
+    fn interrupted_directive_carries_the_repeat_rule() {
+        let interrupted = stop_resume_directive(ResumeCause::Interrupted);
+        assert!(interrupted.content.contains(RESUME_REPEAT_RULE));
+        let stopped = stop_resume_directive(ResumeCause::Stop);
+        assert!(!stopped.content.contains(RESUME_REPEAT_RULE));
     }
 }

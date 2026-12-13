@@ -19570,6 +19570,169 @@ fn a_text_input_still_leaves_by_text_without_a_client_id() {
     assert_ne!(remaining[0], first_id);
 }
 
+/// senpi#4064: a message a `message_start` reports need not be the object the queue stored (a rebuild gives a fresh
+/// timestamp), so an image-only input leaves through the `clientMessageId` it carries.
+#[tokio::test]
+async fn an_image_only_input_leaves_by_client_message_id_when_the_message_was_rebuilt() {
+    let session = test_session();
+    let image = maho_ai::types::ImageContent {
+        data: "YQ==".to_owned(),
+        mime_type: "image/png".to_owned(),
+    };
+    session.queue_expanded_input(
+        String::new(),
+        Some(vec![image.clone()]),
+        StreamingBehavior::Steer,
+        None,
+        Some(InputSource::Interactive),
+        Some("img-1".to_string()),
+        false,
+    );
+    let queued_id = session.get_queued_inputs()[0].queued_id.clone();
+    // The same input the queue stored, rebuilt as a `message_start` would carry it (a fresh timestamp).
+    let stored = session
+        .state()
+        .queued_messages
+        .iter()
+        .find(|(id, _)| *id == queued_id)
+        .map(|(_, message)| message.clone())
+        .expect("the image is queued");
+    let rebuilt = match stored.try_as_llm() {
+        Some(maho_ai::types::Message::User(user)) => {
+            let mut user = user.clone();
+            user.timestamp += 1;
+            AgentMessage::Llm(maho_ai::types::Message::User(user))
+        }
+        other => panic!("expected a user message, got {other:?}"),
+    };
+    assert_ne!(rebuilt, stored, "the rebuilt message is a different object");
+
+    deliver_message_start(&session, rebuilt).await;
+
+    assert!(session.get_queued_inputs().is_empty());
+    assert_eq!(
+        session
+            .state()
+            .delivered_queued_ids
+            .back()
+            .map(String::as_str),
+        Some(queued_id.as_str())
+    );
+}
+
+/// A steer the session queued nothing under delivers no queued input: its `clientMessageId` names no record, so the
+/// text fallback must not guess one (senpi#4064).
+#[test]
+fn a_client_message_id_the_session_never_queued_removes_nothing() {
+    let session = test_session();
+    session.queue_expanded_input(
+        "queued".to_string(),
+        None,
+        StreamingBehavior::Steer,
+        None,
+        Some(InputSource::Interactive),
+        None,
+        false,
+    );
+    let before = session.get_queued_inputs();
+    let stray = make_user_message("queued", None, Some("never-queued".to_string()));
+
+    let mode = session.remove_delivered_queued_input(&stray, "queued");
+
+    assert_eq!(mode, None);
+    assert_eq!(session.get_queued_inputs(), before);
+}
+
+/// The text mirror and the queued records stay one list: after an image-only removal the steering texts match the
+/// records still queued, and each removal settles exactly one text (senpi#4064).
+#[tokio::test]
+async fn an_image_only_removal_keeps_the_text_mirror_consistent() {
+    let session = test_session();
+    for data in ["YQ==", "Yg=="] {
+        session.queue_expanded_input(
+            String::new(),
+            Some(vec![maho_ai::types::ImageContent {
+                data: data.to_owned(),
+                mime_type: "image/png".to_owned(),
+            }]),
+            StreamingBehavior::Steer,
+            None,
+            Some(InputSource::Interactive),
+            None,
+            false,
+        );
+    }
+    let second_id = session.get_queued_inputs()[1].queued_id.clone();
+    let delivered = session
+        .state()
+        .queued_messages
+        .iter()
+        .find(|(id, _)| *id == second_id)
+        .map(|(_, message)| message.clone())
+        .expect("the second image is queued");
+
+    deliver_message_start(&session, delivered).await;
+
+    assert_eq!(session.get_steering_messages(), [String::new()]);
+    assert_eq!(
+        session
+            .get_queued_inputs()
+            .iter()
+            .map(|input| input.text.clone())
+            .collect::<Vec<_>>(),
+        session.get_steering_messages()
+    );
+}
+
+/// senpi#4064: with two entries sharing a text, a steer naming the later one by `clientMessageId` removes that one,
+/// leaving the earlier entry queued.
+#[test]
+fn a_client_message_id_removes_the_matching_record_not_the_first_same_text() {
+    let session = test_session();
+    for (text, client_message_id) in [("same", None), ("same", Some("late-1"))] {
+        session.queue_expanded_input(
+            text.to_string(),
+            None,
+            StreamingBehavior::FollowUp,
+            None,
+            Some(InputSource::Interactive),
+            client_message_id.map(str::to_string),
+            false,
+        );
+    }
+    let ids: Vec<String> = session
+        .get_queued_inputs()
+        .iter()
+        .map(|input| input.queued_id.clone())
+        .collect();
+    let delivered = make_user_message("same", None, Some("late-1".to_string()));
+
+    let mode = session.remove_delivered_queued_input(&delivered, "same");
+
+    assert_eq!(mode, Some(StreamingBehavior::FollowUp));
+    assert_eq!(
+        session
+            .get_queued_inputs()
+            .iter()
+            .map(|input| input.queued_id.clone())
+            .collect::<Vec<_>>(),
+        vec![ids[0].clone()]
+    );
+}
+
+/// Delivers one user message through the real `message_start` path a run reports.
+async fn deliver_message_start(session: &AgentSession, message: AgentMessage) {
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::MessageStart {
+                message,
+                streaming: None,
+            },
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+}
+
 /// senpi#3785: an answer the agent asked for queues ahead of the input already waiting, in the text mirror, the
 /// native queue and the enqueue order.
 #[test]

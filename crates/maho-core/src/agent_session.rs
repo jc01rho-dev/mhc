@@ -22923,31 +22923,29 @@ impl AgentSession {
         text: &str,
     ) -> Option<StreamingBehavior> {
         let mut state = self.state();
-        let image_only_queued = if text.is_empty() {
-            state.queued_input_order.iter().position(|input| {
-                state
-                    .queued_messages
-                    .iter()
-                    .any(|(id, queued)| id == &input.queued_id && queued == message)
-            })
-        } else {
-            None
-        };
-        if text.is_empty() && image_only_queued.is_none() {
-            return None;
-        }
+        // The message the queue handed the agent: exact for any input, image-only included.
+        let same_message = state.queued_input_order.iter().position(|input| {
+            state
+                .queued_messages
+                .iter()
+                .any(|(id, queued)| id == &input.queued_id && queued == message)
+        });
         let client_message_id = message.try_as_llm().and_then(|message| match message {
             maho_ai::types::Message::User(user) => user.client_message_id.clone(),
             _ => None,
         });
-        let queued = image_only_queued.or_else(|| {
+        // The message a `message_start` reports need not be the very object the queue stored (a rebuilt message, a
+        // fresh timestamp), so the id it carries is the second identity: an image-only input has no text to fall back
+        // on and leaves through it too.
+        let queued = same_message.or_else(|| {
             let client_message_id = client_message_id.as_deref()?;
             state
                 .queued_input_order
                 .iter()
                 .position(|input| input.client_message_id.as_deref() == Some(client_message_id))
         });
-        if queued.is_none() && client_message_id.is_some() {
+        // An id the session queued nothing under delivers no queued input, and text alone must not guess one.
+        if queued.is_none() && (client_message_id.is_some() || text.is_empty()) {
             return None;
         }
         let mode = queued.map_or_else(
@@ -22981,28 +22979,12 @@ impl AgentSession {
                 .iter()
                 .position(|input| input.mode == mode && input.text == text)
         });
+        // The record leaves under the same guard as its text: a re-lock could see the queue moved by another thread
+        // (an enqueue, a dequeue, a clear) and remove a different record at that index.
         if let Some(index) = index {
-            drop(state);
-            self.remove_queued_input(index);
+            forget_queued_input(&mut state, index);
         }
         Some(mode)
-    }
-
-    /// senpi `_removeQueuedInput`: a queued input reached a turn; forget its record and remember its id as
-    /// delivered.
-    fn remove_queued_input(&self, index: usize) {
-        let mut state = self.state();
-        if index >= state.queued_input_order.len() {
-            return;
-        }
-        let delivered = state.queued_input_order.remove(index);
-        state
-            .queued_messages
-            .retain(|(queued_id, _)| *queued_id != delivered.queued_id);
-        state.delivered_queued_ids.push_back(delivered.queued_id);
-        if state.delivered_queued_ids.len() > 256 {
-            state.delivered_queued_ids.pop_front();
-        }
     }
 
     /// senpi `dequeueQueuedInput`: removes one queued input before it reaches a turn, from the visible lists and
@@ -25021,6 +25003,22 @@ fn user_message_text(message: &AgentMessage) -> String {
             }
         },
         _ => String::new(),
+    }
+}
+
+/// senpi `_removeQueuedInput`: a queued input reached a turn; forget its record and remember its id as delivered.
+/// Free of the session so a caller can run it under the guard it already holds, with no second lock.
+fn forget_queued_input(state: &mut AgentSessionState, index: usize) {
+    if index >= state.queued_input_order.len() {
+        return;
+    }
+    let delivered = state.queued_input_order.remove(index);
+    state
+        .queued_messages
+        .retain(|(queued_id, _)| *queued_id != delivered.queued_id);
+    state.delivered_queued_ids.push_back(delivered.queued_id);
+    if state.delivered_queued_ids.len() > 256 {
+        state.delivered_queued_ids.pop_front();
     }
 }
 

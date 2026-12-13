@@ -156,7 +156,9 @@ pub fn engine_started_last_run(branch: &[Value]) -> bool {
 fn restart_verdict(branch: &[Value]) -> RestartVerdict {
     let mut continuations = 0usize;
     let mut progressed = false;
-    let mut last_response: Option<&str> = None;
+    // The newest model response, fixed at the first assistant entry met: its absence of a stop reason is still a
+    // response, so an older assistant's `error` is never mistaken for the newest (senpi#7449).
+    let mut last_response: Option<Option<&str>> = None;
     let mut engine_started: Option<bool> = None;
     for entry in branch.iter().rev() {
         if engine_started.is_some() {
@@ -170,10 +172,12 @@ fn restart_verdict(branch: &[Value]) -> RestartVerdict {
                 .and_then(Value::as_str)
                 == Some("assistant")
         {
-            last_response = entry
-                .get("message")
-                .and_then(|message| message.get("stopReason"))
-                .and_then(Value::as_str);
+            last_response = Some(
+                entry
+                    .get("message")
+                    .and_then(|message| message.get("stopReason"))
+                    .and_then(Value::as_str),
+            );
         }
         if continuations == 0 && is_progress(entry) {
             progressed = true;
@@ -203,8 +207,10 @@ fn restart_verdict(branch: &[Value]) -> RestartVerdict {
         };
     }
     // A run whose newest model response ended in an error was not cut by the restart: it had already stopped, so
-    // continuing it only repeats that request (senpi#7449).
-    if last_response == Some("error") {
+    // continuing it only repeats that request (senpi#7449). Upstream's criterion is exactly the newest assistant's
+    // `stopReason === "error"` - no `errorMessage` classification - so a reply the host's own shutdown cut records as
+    // `aborted`, not `error`, and a request still awaiting its retry has no error assistant yet: both still continue.
+    if last_response == Some(Some("error")) {
         return RestartVerdict {
             should_continue: false,
             reason: Some(RestartHoldReason::EndedOnProviderError),
