@@ -424,7 +424,12 @@ pub async fn answer_url_elicitation_required(
         })
         .await;
         signal.abort();
-        let answer = collected.ok()?;
+        // A timeout is a non-accept (the user did not continue), never the raw error: the guidance still
+        // tells the model the call did not run.
+        let answer = match collected {
+            Ok(answer) => answer,
+            Err(_) => crate::modern::elicitation::MrtrInputResponse::Cancel,
+        };
         if !answer.accepted() {
             let text = if opened {
                 "The MCP server needs the user to complete a step in the browser before this tool can run. "
@@ -452,21 +457,20 @@ pub async fn run_elicitation_form(
         return Err(reject());
     }
     let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
-    match tokio::time::timeout(timeout, async {
-        let signal = AbortSignal::default();
-        let collected = crate::modern::elicitation::collect_mrtr_form(
+    let signal = AbortSignal::default();
+    let collected = tokio::time::timeout(timeout, async {
+        crate::modern::elicitation::collect_mrtr_form(
             &presentation,
             server_label,
             message,
             schema,
             &signal,
         )
-        .await;
-        signal.abort();
-        collected
+        .await
     })
-    .await
-    {
+    .await;
+    signal.abort();
+    match collected {
         Ok(collected) => match collected {
             Ok(answer) => Ok(match answer {
                 crate::modern::elicitation::MrtrInputResponse::Accept { content } => {

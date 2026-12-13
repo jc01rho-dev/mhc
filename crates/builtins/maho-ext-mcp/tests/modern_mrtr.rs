@@ -1309,6 +1309,84 @@ async fn a_declined_url_consent_stops_the_batch_without_navigation() {
     server.close();
 }
 
+/// Review MEDIUM: opening a URL consent calls the injected browser opener once, the batch continues to the later
+/// form, and the URL key's accept carries no `content` while the form's does.
+#[tokio::test]
+async fn an_opened_url_consent_opens_once_and_the_batch_continues() {
+    let server = MrtrStub::start(
+        vec![
+            input_result(
+                "state",
+                json!({
+                    "first": {
+                        "method": "elicitation/create",
+                        "params": {"mode": "url", "message": "Sign in", "url": "https://idp.example.test/authorize"}
+                    },
+                    "second": form_input("second"),
+                }),
+            ),
+            json!({
+                "resultType": "complete",
+                "content": [{ "type": "text", "text": "final tool" }]
+            }),
+        ],
+        false,
+    )
+    .await;
+    let ui = MrtrUi::with_handlers(
+        |_title, choices| {
+            if choices.iter().any(|choice| choice == "Open") {
+                Some("Open".into())
+            } else if choices.iter().any(|choice| choice == "Submit") {
+                Some("Submit".into())
+            } else {
+                choices.first().cloned()
+            }
+        },
+        |_| Some("human answer".into()),
+    );
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_opened = opened.clone();
+    let opener: maho_ext_mcp::auth::challenge_login::BrowserOpener =
+        Arc::new(move |url: &url::Url| {
+            recorded_opened
+                .lock()
+                .unwrap()
+                .push(url.as_str().to_owned());
+            Ok(())
+        });
+    let (_conn, client, origin, _root) = connect_mrtr(&server, Some(ui)).await;
+    let mut options = mcp_request_options(Some(origin), None);
+    options.browser_opener = Some(opener);
+    let result = client
+        .request_with_options(
+            "tools/call",
+            json!({"name": "fixture"}),
+            Duration::from_secs(5),
+            &options,
+        )
+        .await
+        .expect("the batch completes");
+    assert_eq!(result["content"][0]["text"], "final tool");
+    assert_eq!(
+        opened.lock().unwrap().as_slice(),
+        ["https://idp.example.test/authorize"]
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let responses = &requests[1]["params"]["inputResponses"];
+    assert_eq!(responses["first"], json!({"action": "accept"}));
+    assert!(
+        !responses["first"]
+            .as_object()
+            .unwrap()
+            .contains_key("content")
+    );
+    assert_eq!(responses["second"]["action"], "accept");
+    assert_eq!(responses["second"]["content"]["value"], "human answer");
+    server.close();
+}
+
 // -------------------------------------------------------------------------------------------------
 // Suite 2: modern-mrtr-boundaries.test.ts ports
 // -------------------------------------------------------------------------------------------------

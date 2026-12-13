@@ -430,6 +430,25 @@ async fn url_mode_decline_never_opens_the_url() {
     assert!(opened.lock().unwrap().is_empty());
 }
 
+// Review MEDIUM: a browser that fails to launch answers Cancel (retryable), never Accept into the void.
+#[tokio::test]
+async fn a_failed_browser_launch_cancels_instead_of_accepting() {
+    let open: maho_ext_mcp::auth::challenge_login::BrowserOpener =
+        Arc::new(|_| Err("no browser".into()));
+    let ui = ui(default_input, |_| Some("Open".into()));
+    let response = handle_mcp_elicitation_with_browser(
+        &ui,
+        &json!({"mode":"url","message":"Sign in","url":"https://idp.example.test/authorize"}),
+        Duration::from_secs(5),
+        "fx",
+        &open,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.action, ElicitationAction::Cancel);
+    assert_eq!(response.content, None);
+}
+
 #[tokio::test]
 async fn an_unsafe_elicitation_url_is_rejected_before_any_dialog() {
     let ui = ui(default_input, |_| panic!("no dialog may be shown"));
