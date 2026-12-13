@@ -132,7 +132,7 @@ pub enum UiRequest {
     },
     Question {
         request: QuestionRequest,
-        options: QuestionOptions,
+        options: Box<QuestionOptions>,
         reply: tokio::sync::oneshot::Sender<QuestionResponse>,
     },
     /// senpi `resetExtensionUI`, queued by the before-session-invalidate hook so it lands ahead of
@@ -435,7 +435,7 @@ impl ExtensionUi for InteractiveExtensionUi {
             .collect();
         self.send(UiRequest::Question {
             request: request.clone(),
-            options,
+            options: Box::new(options),
             reply,
         });
         Box::pin(async move {

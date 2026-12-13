@@ -123,26 +123,33 @@ where
     let mut touched: Option<IndexPage> = None;
     let mut rows: BTreeMap<String, IndexRow> = BTreeMap::new();
     let mut removed: BTreeSet<String> = BTreeSet::new();
-    // Ready keys only, oldest first: a pass never re-looks-up the still-pending backlog (senpi#4575).
-    let entries: Vec<(String, Arc<IndexOverride>)> = {
-        let state = lock(&i.0.state);
-        state
-            .ready
-            .iter()
-            .filter_map(|key| {
-                i.0.overlays
-                    .get(&cut.overrides, key)
-                    .map(|value| (key.clone(), value.clone()))
-            })
-            .collect()
-    };
-    for batch in entries.chunks(128) {
-        if selected.len() >= 128 {
+    // Key-ordered ready keys preserve page locality without looking up the pending backlog (senpi#4575). The round is
+    // the ready set as this pass began: a key that leaves it meanwhile is skipped, one that joins waits for the next.
+    let mut round = lock(&i.0.state).ready.round();
+    let mut exhausted = false;
+    while selected.len() < 128 && !exhausted {
+        let mut batch: Vec<(String, Arc<IndexOverride>)> = Vec::new();
+        {
+            let state = lock(&i.0.state);
+            while batch.len() < 128 {
+                let Some(key) = round.next() else {
+                    exhausted = true;
+                    break;
+                };
+                if !state.ready.has(&key) {
+                    continue;
+                }
+                if let Some(value) = i.0.overlays.get(&cut.overrides, &key) {
+                    batch.push((key, value.clone()));
+                }
+            }
+        }
+        if batch.is_empty() {
             break;
         }
         let keys: Vec<String> = batch.iter().map(|(key, _)| key.clone()).collect();
         let locations = i.0.bases.get_many(cut.base.as_ref(), &keys).await?;
-        for (key, value) in batch {
+        for (key, value) in &batch {
             let page = locations.get(key).map(|row| row.page.clone());
             let pending = lock(&i.0.state).pending.has(key);
             let same_page = match (&page, &touched) {

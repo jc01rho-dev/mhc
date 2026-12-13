@@ -359,6 +359,8 @@ fn make_component(
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
+        remote_thread_port: None,
+        admit_intake: None,
     }))
 }
 
@@ -1225,6 +1227,7 @@ fn a_remote_live_read_does_not_consult_the_local_queue_for_the_same_durable_id()
             },
             endpoint_kind: None,
             collapse_key: None,
+            notice: None,
         })
         .expect("enqueue local leftover");
     assert!(

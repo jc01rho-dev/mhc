@@ -206,6 +206,15 @@ pub fn stream_anthropic_subscription(
                 .or(options.stream.session_id.as_deref())
         });
         let account_fallback = crate::settings::account_fallback(&deps.settings);
+        // omo#10146: an invalid `accountStrategy` fails the turn, and that refusal wins over an earlier pool
+        // failure, as senpi loads the settings before the pool.
+        let account_strategy = match crate::settings::account_strategy(&deps.settings) {
+            Ok(strategy) => strategy,
+            Err(error) => {
+                pool_error = Some(error);
+                None
+            }
+        };
         // The effective `env` of the settings files this stream's queries load (senpi#2988 item 4): a lifetime set
         // there is what Claude Code will actually use, so the pin must see it. Resolved once per stream.
         let settings_env = crate::claude_settings_env::resolve_query_settings_env(
@@ -319,6 +328,7 @@ pub fn stream_anthropic_subscription(
                 account_fallback: Some(account_fallback),
                 preferred_account: preferred_account.as_deref(),
                 account_order: pool.account_order.as_deref(),
+                account_strategy,
                 model: Some(&model.id),
                 ..Default::default()
             });
@@ -352,7 +362,10 @@ pub fn stream_anthropic_subscription(
                     );
                     let mut slot = if let Some(slot) = retry_account.take() {
                         slot
-                    } else if failover.accounts.len() > 1 && !rotation_consented {
+                    } else if failover.accounts.len() > 1
+                        && !rotation_consented
+                        && pool_error.is_none()
+                    {
                         let accounts = &failover.accounts;
                         let pin = cli_pin.as_deref().or(pool.pinned_account.as_deref());
                         pin.and_then(|name| accounts.iter().find(|s| s.name == name))
@@ -424,12 +437,12 @@ pub fn stream_anthropic_subscription(
                 // senpi checks `compact_boundary` in the loop both lanes share; the resident turn delivers through a
                 // callback, so the boundary is recorded here and the turn is stopped once the registry returns it.
                 let mut native_compaction = false;
-                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, verify_initialization }, |message| {
+                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, seed_model: Some(&model), cold_seed_replay: Some(crate::settings::resolve_cold_seed_replay(&deps.settings)), verify_initialization }, |message| {
                     crate::auth_attempt::record_limit_windows(&message, &account);
                     if native_compaction { return; }
                     if senpi_owns_compaction && message["type"] == "system" && message["subtype"] == "compact_boundary" { native_compaction = true; return; }
                     if !started { events.push(Event::Start { partial: mapper.output.clone() }); started = true; }
-                    if message["type"] == "stream_event" { saw_stream = true; visible |= matches!(message["event"]["type"].as_str(), Some("content_block_start" | "content_block_delta" | "content_block_stop")); if let Some(event) = mapper.apply_stream_event(&message["event"]) { events.push(event); } }
+                    if message["type"] == "stream_event" { saw_stream = true; visible |= matches!(message["event"]["type"].as_str(), Some("content_block_start" | "content_block_delta" | "content_block_stop")); for event in mapper.apply_stream_event(&message["event"]) { events.push(event); } }
                     else if message["type"] == "assistant" { mapper.note_response_id(message["message"]["id"].as_str()); if !saw_stream && message["message"]["usage"].is_object() { crate::stream_protocol::update_usage(&model, &mut mapper.output, &message["message"]["usage"], crate::stream_protocol::UsageScope::RequestStart); } }
                     else if message["type"] == "result" {
                         crate::stream_protocol::update_usage(&model, &mut mapper.output, &message["usage"], crate::stream_protocol::UsageScope::Query);
@@ -513,7 +526,7 @@ pub fn stream_anthropic_subscription(
                 if message["type"] == "stream_event" {
                     saw_stream = true;
                     visible |= matches!(message["event"]["type"].as_str(), Some("content_block_start" | "content_block_delta" | "content_block_stop"));
-                    if let Some(event) = mapper.apply_stream_event(&message["event"]) { events.push(event); }
+                    for event in mapper.apply_stream_event(&message["event"]) { events.push(event); }
                 } else if message["type"] == "assistant" {
                     mapper.note_response_id(message["message"]["id"].as_str());
                     if !saw_stream && message["message"]["usage"].is_object() { crate::stream_protocol::update_usage(&model, &mut mapper.output, &message["message"]["usage"], crate::stream_protocol::UsageScope::RequestStart); }

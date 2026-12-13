@@ -13,7 +13,7 @@ use crate::thread::addressing::ThreadAddressEntry;
 use crate::thread::contracts_results::{ThreadResultSummary, thread_link};
 use crate::thread::errors::{ThreadToolFailure, thread_tool_failure};
 use crate::thread::host_view::ThreadHostSession;
-use crate::thread::initial_skills::INITIAL_SKILLS_CONTEXT_KEY;
+use crate::thread::opened_by::open_context;
 use crate::thread::remote::address_book::relay_address_entry;
 use crate::thread::remote::outcome::relay_outcome_failure;
 use crate::thread::remote::ports::{
@@ -94,6 +94,7 @@ pub fn listed_thread(row: &RemoteSessionRow, machine: Option<&str>) -> ThreadRes
         skills: None,
         worktree: None,
         warnings: None,
+        created_by: None,
     }
 }
 
@@ -684,12 +685,12 @@ impl SessionHost for RelaySessionHost {
             if let Some(ref durable) = request.durable_session_id {
                 frame.insert("durableSessionId".to_owned(), json!(durable));
             }
-            if !request.initial_skills.is_empty() {
-                let encoded = serde_json::to_string(&request.initial_skills).unwrap_or_default();
-                frame.insert(
-                    "context".to_owned(),
-                    json!({ INITIAL_SKILLS_CONTEXT_KEY: encoded }),
-                );
+            if let Some(context) = open_context(
+                Some(&request.initial_skills),
+                request.opened_by.as_ref(),
+                request.metadata.as_ref(),
+            ) {
+                frame.insert("context".to_owned(), context);
             }
             if let Some(ref preset) = request.permission_preset {
                 frame.insert("permissionPreset".to_owned(), json!(preset));

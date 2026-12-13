@@ -280,6 +280,27 @@ impl LifecycleSessionBinding {
             let message = &record["payload"]["message"];
             let content = serde_json::from_value(message["content"].clone())
                 .map_err(|error| error.to_string())?;
+            // A notice is written again without a turn, never started or queued as one (senpi#7964).
+            if crate::external_admission::is_notice_delivery(message) {
+                let mut details = message["details"].as_object().cloned().unwrap_or_default();
+                details.insert("ticketId".into(), record["ticketId"].clone());
+                self.session
+                    .send_custom_message_content(
+                        message["customType"]
+                            .as_str()
+                            .ok_or("invalid queued custom type")?
+                            .into(),
+                        content,
+                        message["display"] == true,
+                        Some(Value::Object(details)),
+                        maho_ext_api::SendMessageOptions {
+                            trigger_turn: false,
+                            deliver_as: Some(maho_ext_api::DeliverAs::Notice),
+                        },
+                    )
+                    .await?;
+                continue;
+            }
             let mut details = message["details"].as_object().cloned().unwrap_or_default();
             details.insert("ticketId".into(), record["ticketId"].clone());
             let deliver_as = match record.pointer("/payload/deliverAs").and_then(Value::as_str) {
