@@ -646,6 +646,14 @@ fn project_trusted(agent_dir: &str, cwd: String) -> bool {
         .then(|| (store.trust_path().to_owned(), cwd, stamp, trusted));
     trusted
 }
+/// A published count as JSON: whole numbers stay integers on the wire, as a JS host writes them.
+fn wire_count(count: f64) -> serde_json::Value {
+    if count.fract() == 0.0 && count.abs() <= 9_007_199_254_740_991.0 {
+        (count as i64).into()
+    } else {
+        count.into()
+    }
+}
 /// Project one session into the wire state shape (senpi `buildRpcSessionState`).
 ///
 /// Shared with `open_session` so both surfaces answer with the SAME fields, instead of a
@@ -709,6 +717,24 @@ pub fn build_rpc_session_state_with_dialogs(
     if let Some(rate) = usage_totals.latest_cache_hit_rate {
         state["usageTotals"]["latestCacheHitRate"] = rate.into();
     }
+    // senpi#7283 `activity`: whether the session owns work and each live wake source's count, for a client
+    // that missed the extension wake events.
+    // senpi#7889: the provider stream-start timeout the next request runs with, read live from the agent (a settings
+    // change reassigns it mid-session); 0 means the guard is off.
+    state["streamStartTimeoutMs"] = session
+        .agent()
+        .stream_start_timeout_ms()
+        .unwrap_or(0)
+        .into();
+    let (busy, wake_sources) = session.owned_activity();
+    state["activity"] = serde_json::json!({
+        "busy": busy,
+        "wakeSources": wake_sources
+            .into_iter()
+            .map(|(source, count)| (source, wire_count(count)))
+            .collect::<serde_json::Map<_, _>>(),
+    });
+
     // Session-generation receipts of answered UI requests (senpi `answeredUiRequests`).
     state["answeredUiRequests"] =
         crate::ui_answer_ledger::session_ui_answer_ledger(&session.session_id())
@@ -756,7 +782,7 @@ pub fn build_rpc_session_state_with_dialogs(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 21] = [
+const CLASSIC_CAPABILITIES: [&str; 22] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -777,6 +803,7 @@ const CLASSIC_CAPABILITIES: [&str; 21] = [
     crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
     crate::custom_capability::PERSON_INPUTS_CAPABILITY,
+    crate::custom_capability::STREAM_START_TIMEOUT_STATE_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
 ];
 /// The abort an `abort` / `interrupt` runs: with `keepQueued` the input queued behind the ended run starts the next
@@ -4261,6 +4288,7 @@ mod new_session_tests {
                 "session_model_scope",
                 "resume_session",
                 "person_inputs",
+                "stream_start_timeout_state",
                 "entries_tail"
             ]
         );

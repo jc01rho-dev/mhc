@@ -17,6 +17,17 @@ use maho_rpc::{
 use serde_json::json;
 
 async fn session_in(temp: &tempfile::TempDir) -> maho_core::agent_session::AgentSession {
+    session_with_settings(
+        temp,
+        SettingsManager::from_storage(Box::new(InMemorySettingsStorage::default()), false),
+    )
+    .await
+}
+
+async fn session_with_settings(
+    temp: &tempfile::TempDir,
+    settings: SettingsManager,
+) -> maho_core::agent_session::AgentSession {
     let cwd = temp.path().to_string_lossy().into_owned();
     let provider =
         maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
@@ -36,10 +47,7 @@ async fn session_in(temp: &tempfile::TempDir) -> maho_core::agent_session::Agent
         model_runtime: Some(runtime),
         model: Some(model),
         session_manager: Some(SessionManager::in_memory(&cwd, None, None)),
-        settings_manager: Some(SettingsManager::from_storage(
-            Box::new(InMemorySettingsStorage::default()),
-            false,
-        )),
+        settings_manager: Some(settings),
         no_tools: Some(NoToolsMode::All),
         auto_title_sessions: Some(false),
         ..Default::default()
@@ -235,5 +243,100 @@ async fn registered_session_dispatch_get_state_correlates_and_preserves_runtime_
     assert_eq!(state["cwd"], json!(cwd));
     assert_eq!(state["projectTrusted"], json!(false));
 
+    session.dispose().await;
+}
+
+/// senpi#7283 (3733-rpc-session-activity.test.ts): `activity` reports the current wake-source counts to a
+/// client that did not see the transition, and returns to idle when the source drains.
+#[tokio::test]
+async fn state_reports_the_current_wake_source_counts() {
+    for source in [
+        "terminal-background-sessions",
+        "terminal-monitors",
+        "senpi-codemode",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let session = session_in(&temp).await;
+        assert_eq!(
+            build_rpc_session_state(&session, None)["activity"],
+            json!({"busy":false,"wakeSources":{}})
+        );
+        let ui = std::sync::Arc::new(maho_rpc::connection_handler::RpcExtensionUi::new(
+            std::sync::Arc::new(|_| {}),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        ));
+        let runner = maho_ext_host::ExtensionRunner::new(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            session.extension_context(ui),
+        );
+        // The extension's own bus: the session observes its wake sources through the runner it binds.
+        let events = runner.events.clone();
+        session.set_extension_runner(runner).await;
+        events.emit(
+            "wake_source_state",
+            &json!({"source":source,"activeCount":2}),
+        );
+        assert!(session.is_session_busy());
+        assert_eq!(
+            build_rpc_session_state(&session, None)["activity"],
+            json!({"busy":true,"wakeSources":{source:2}})
+        );
+        events.emit(
+            "wake_source_state",
+            &json!({"source":source,"activeCount":0}),
+        );
+        assert!(!session.is_session_busy());
+        assert_eq!(
+            build_rpc_session_state(&session, None)["activity"],
+            json!({"busy":false,"wakeSources":{}})
+        );
+        session.dispose().await;
+    }
+}
+
+/// senpi#7889 (stream-start-timeout-state.test.ts): session state carries the effective
+/// `streamStartTimeoutMs` from `retry.provider.streamStartTimeoutMs`, 0 when the guard is off, and reads the
+/// agent's value live.
+#[tokio::test]
+async fn state_carries_the_effective_stream_start_timeout() {
+    for (retry, expected) in [
+        (
+            Some(json!({"provider":{"streamStartTimeoutMs":45_000}})),
+            45_000,
+        ),
+        (Some(json!({"provider":{"streamStartTimeoutMs":0}})), 0),
+        (
+            None,
+            maho_core::settings_manager::DEFAULT_STREAM_START_TIMEOUT_MS,
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut global = serde_json::Map::new();
+        if let Some(retry) = retry {
+            global.insert("retry".into(), retry);
+        }
+        let session = session_with_settings(&temp, SettingsManager::in_memory(global, false)).await;
+        assert_eq!(
+            build_rpc_session_state(&session, None)["streamStartTimeoutMs"],
+            json!(expected)
+        );
+        session.dispose().await;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    session.agent().set_stream_start_timeout_ms(Some(12_000));
+    assert_eq!(
+        build_rpc_session_state(&session, None)["streamStartTimeoutMs"],
+        json!(12_000)
+    );
+    session.agent().set_stream_start_timeout_ms(None);
+    assert_eq!(
+        build_rpc_session_state(&session, None)["streamStartTimeoutMs"],
+        json!(0)
+    );
     session.dispose().await;
 }
