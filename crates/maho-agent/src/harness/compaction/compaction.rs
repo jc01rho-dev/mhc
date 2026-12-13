@@ -20,6 +20,7 @@ use crate::harness::session::types::{Entry, EntryKind, JsonValue};
 use crate::harness::utils::usage::add_usage;
 use crate::types::{AgentMessage, CustomAgentMessage};
 
+use super::session_brief::{find_session_brief, same_message};
 pub use super::utils::serialize_conversation;
 use super::utils::{
     FileOperations, compute_file_lists, content_text_for_summary, create_file_ops,
@@ -945,6 +946,8 @@ pub struct CompactionPreparation {
     pub messages_to_summarize: Vec<AgentMessage>,
     pub turn_prefix_messages: Vec<AgentMessage>,
     pub retained_tail: Vec<AgentMessage>,
+    /// The session's first user message, pinned on the entry when it lies before the retained tail (senpi#8307).
+    pub first_user_message: Option<AgentMessage>,
     pub is_split_turn: bool,
     pub tokens_before: i64,
     pub previous_summary: Option<String>,
@@ -1010,12 +1013,43 @@ pub fn prepare_compaction(
 
     let tokens_before = estimate_compaction_path_tokens(path_entries) as i64;
 
-    let cut_point = find_cut_point(
+    let brief = find_session_brief(path_entries);
+    let pinned_earlier = prev_compaction_index.is_some_and(|index| {
+        matches!(
+            &path_entries[index].kind,
+            EntryKind::Compaction {
+                first_user_message: Some(_),
+                ..
+            }
+        )
+    });
+    let brief_index = match &brief {
+        Some(brief) if !pinned_earlier => compactable_entries.iter().position(|entry| {
+            matches!(&entry.kind, EntryKind::Message { message, .. } if same_message(message, brief))
+        }),
+        _ => None,
+    };
+    let mut cut_point = find_cut_point(
         &compactable_entries,
         0,
         boundary_end,
         settings.keep_recent_tokens,
     );
+    // A brief that alone fills the kept window is pinned instead, so the window moves past it (senpi#8307).
+    if let (Some(brief), Some(brief_index)) = (&brief, brief_index)
+        && brief_index >= cut_point.first_kept_entry_index
+        && brief_index + 1 < boundary_end
+        && estimate_tokens(brief) >= settings.keep_recent_tokens
+    {
+        cut_point = find_cut_point(
+            &compactable_entries,
+            brief_index + 1,
+            boundary_end,
+            settings.keep_recent_tokens,
+        );
+    }
+    let first_user_message =
+        brief.filter(|_| brief_index.is_none_or(|index| index < cut_point.first_kept_entry_index));
     let history_end = if cut_point.is_split_turn {
         cut_point.turn_start_index.max(0) as usize
     } else {
@@ -1061,6 +1095,7 @@ pub fn prepare_compaction(
         messages_to_summarize,
         turn_prefix_messages,
         retained_tail,
+        first_user_message,
         is_split_turn: cut_point.is_split_turn,
         tokens_before,
         previous_summary,
@@ -1184,6 +1219,7 @@ pub async fn compact_with_request(
         previous_summary,
         file_ops,
         settings,
+        ..
     } = preparation;
 
     let summary: String;

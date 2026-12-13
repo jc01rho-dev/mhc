@@ -272,6 +272,7 @@ fn covers_cut_point_and_turn_start_edge_cases() {
         kind: EntryKind::Compaction {
             summary: "summary".to_owned(),
             retained_tail: Vec::new(),
+            first_user_message: None,
             tokens_before: 1,
             details: None,
             usage: None,
@@ -387,6 +388,7 @@ fn prepare_compaction_returns_none_for_empty_paths_and_trailing_compactions() {
         kind: EntryKind::Compaction {
             summary: "summary".to_owned(),
             retained_tail: Vec::new(),
+            first_user_message: None,
             tokens_before: 10,
             details: None,
             usage: None,
@@ -435,6 +437,157 @@ fn prepare_compaction_splits_history_and_retained_tail() {
     assert!(preparation.tokens_before > 0);
     assert_eq!(preparation.settings.keep_recent_tokens, 500);
     assert!(!preparation.messages_to_summarize.is_empty());
+}
+
+// senpi#8307: the session's first user message (its brief) survives every compaction verbatim.
+#[test]
+fn prepare_compaction_pins_the_first_user_message_that_lies_before_the_retained_tail() {
+    let brief = user_message(&format!("User 0 {}", "x".repeat(400)));
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut parent_id: Option<String> = None;
+    for index in 0..8 {
+        let message = if index == 0 {
+            brief.clone()
+        } else {
+            user_message(&format!("User {index} {}", "x".repeat(400)))
+        };
+        let user = message_entry(
+            &format!("u{index}"),
+            parent_id.as_deref(),
+            message,
+            (index * 2 + 1) as i64,
+        );
+        let user_id = user.id.clone();
+        entries.push(user);
+        let assistant = message_entry(
+            &format!("a{index}"),
+            Some(&user_id),
+            assistant_message(&format!("Assistant {index}"), usage(0, 100, 1000, 0)),
+            (index * 2 + 2) as i64,
+        );
+        parent_id = Some(assistant.id.clone());
+        entries.push(assistant);
+    }
+    let settings = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 500,
+    };
+
+    let preparation = prepare_compaction(&entries, settings)
+        .expect("prepare")
+        .expect("applicable");
+
+    assert_eq!(preparation.first_user_message, Some(brief.clone()));
+    assert!(!preparation.retained_tail.contains(&brief));
+}
+
+#[test]
+fn a_brief_that_alone_fills_the_kept_window_is_pinned_and_the_window_moves_past_it() {
+    let brief = user_message(&"B".repeat(4000));
+    let entries = vec![
+        message_entry("u0", None, brief.clone(), 1),
+        message_entry(
+            "a0",
+            Some("u0"),
+            assistant_message("ok", usage(0, 10, 0, 0)),
+            2,
+        ),
+        message_entry("u1", Some("a0"), user_message("next"), 3),
+        message_entry(
+            "a1",
+            Some("u1"),
+            assistant_message("done", usage(0, 10, 0, 0)),
+            4,
+        ),
+    ];
+    let settings = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 500,
+    };
+
+    let preparation = prepare_compaction(&entries, settings)
+        .expect("prepare")
+        .expect("applicable");
+
+    assert_eq!(preparation.first_user_message, Some(brief.clone()));
+    assert!(preparation.messages_to_summarize.contains(&brief));
+    assert!(!preparation.retained_tail.contains(&brief));
+}
+
+#[test]
+fn a_brief_inside_the_retained_tail_is_not_pinned() {
+    let entries = vec![
+        message_entry("u0", None, user_message("short brief"), 1),
+        message_entry(
+            "a0",
+            Some("u0"),
+            assistant_message("ok", usage(0, 10, 0, 0)),
+            2,
+        ),
+    ];
+    let settings = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 100_000,
+    };
+
+    let preparation = prepare_compaction(&entries, settings)
+        .expect("prepare")
+        .expect("applicable");
+
+    assert_eq!(preparation.first_user_message, None);
+}
+
+#[test]
+fn a_later_compaction_carries_the_pinned_brief_forward() {
+    let brief = user_message("the original brief");
+    let mut entries = vec![Entry {
+        id: "c1".to_owned(),
+        parent_id: None,
+        seq: 1,
+        timestamp: 1,
+        kind: EntryKind::Compaction {
+            summary: "summary".to_owned(),
+            retained_tail: Vec::new(),
+            first_user_message: Some(brief.clone()),
+            tokens_before: 10,
+            details: None,
+            usage: None,
+            from_hook: false,
+        },
+    }];
+    let mut parent_id = "c1".to_owned();
+    for index in 0..6 {
+        let user = message_entry(
+            &format!("u{index}"),
+            Some(&parent_id),
+            user_message(&format!("User {index} {}", "x".repeat(400))),
+            (index * 2 + 2) as i64,
+        );
+        let user_id = user.id.clone();
+        entries.push(user);
+        let assistant = message_entry(
+            &format!("a{index}"),
+            Some(&user_id),
+            assistant_message(&format!("Assistant {index}"), usage(0, 100, 1000, 0)),
+            (index * 2 + 3) as i64,
+        );
+        parent_id = assistant.id.clone();
+        entries.push(assistant);
+    }
+    let settings = CompactionSettings {
+        enabled: true,
+        reserve_tokens: 1000,
+        keep_recent_tokens: 500,
+    };
+
+    let preparation = prepare_compaction(&entries, settings)
+        .expect("prepare")
+        .expect("applicable");
+
+    assert_eq!(preparation.first_user_message, Some(brief));
 }
 
 fn agent(value: serde_json::Value) -> AgentMessage {
@@ -663,6 +816,7 @@ fn compaction_entry(
         kind: EntryKind::Compaction {
             summary: summary.to_owned(),
             retained_tail,
+            first_user_message: None,
             tokens_before: 1234,
             details,
             usage: None,
@@ -1055,6 +1209,7 @@ mod summaries {
             messages_to_summarize: to_summarize,
             turn_prefix_messages: turn_prefix,
             retained_tail: vec![user_message("Summarize this.")],
+            first_user_message: None,
             is_split_turn,
             tokens_before: 100,
             previous_summary: None,
