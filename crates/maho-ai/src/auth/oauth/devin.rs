@@ -569,16 +569,18 @@ mod tests {
         let (drive, interaction) = drive(transport.clone(), None);
         drive.configure(
             vec![
-                ("error".to_owned(), "access_denied".to_owned()),
-                ("error_description".to_owned(), "forged".to_owned()),
-            ],
-            vec![
-                ("error".to_owned(), "access_denied".to_owned()),
-                ("state".to_owned(), "forged-state".to_owned()),
-            ],
-            vec![
-                ("code".to_owned(), "forged-code".to_owned()),
-                ("state".to_owned(), "forged-state".to_owned()),
+                vec![
+                    ("error".to_owned(), "access_denied".to_owned()),
+                    ("error_description".to_owned(), "forged".to_owned()),
+                ],
+                vec![
+                    ("error".to_owned(), "access_denied".to_owned()),
+                    ("state".to_owned(), "forged-state".to_owned()),
+                ],
+                vec![
+                    ("code".to_owned(), "forged-code".to_owned()),
+                    ("state".to_owned(), "forged-state".to_owned()),
+                ],
             ],
             vec![("code".to_owned(), "authorization-code".to_owned())],
         );
