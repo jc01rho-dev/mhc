@@ -752,7 +752,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             json!({"id":command["id"],"type":"response","command":"move_session","success":true,"data":data})
         }
         Err(error) => {
-            let (code, detail) = refusal_for(&error);
+            let (code, detail) = refusal_for(&error, op);
             let extra = if code == "move_fenced" {
                 landed_when_fenced(&ledger, &error).await
             } else {
@@ -763,10 +763,22 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
     }
 }
 
+/// The `session_held` detail for the ops that take the move lock but make no export (`finish`, `revoke`) when every
+/// holder is this host's own process: the lock refusal changed nothing (senpi#8284 review).
+pub const HELD_HERE_STILL_STOPPING_NOTHING_CHANGED: &str = "This session has not finished stopping on this host, so nothing was changed. Send the same request again in a moment.";
+
 /// The wire code and detail a failed move step is refused with. The move core's `ESESSIONHELD` is the wire's
-/// `session_held` (senpi `RENAMED_CODES`); its detail is the message after the core code.
-fn refusal_for(error: &str) -> (&str, &str) {
+/// `session_held` (senpi `RENAMED_CODES`); its detail is the message after the core code, except that the
+/// still-stopping detail names what `op` left undone (senpi `refusalDetail(cause, op)`).
+fn refusal_for<'a>(error: &'a str, op: &str) -> (&'a str, &'a str) {
     if let Some(detail) = error.strip_prefix("ESESSIONHELD: ") {
+        let detail = if op != "export"
+            && detail == maho_core::session_move::session_lock::HELD_HERE_STILL_STOPPING
+        {
+            HELD_HERE_STILL_STOPPING_NOTHING_CHANGED
+        } else {
+            detail
+        };
         return (crate::session_held::RPC_ERROR_SESSION_HELD, detail);
     }
     let code = error
@@ -863,27 +875,44 @@ mod tests {
     fn a_session_this_host_still_holds_is_refused_session_held_with_the_still_stopping_detail() {
         let error = format!("ESESSIONHELD: {HELD_HERE_STILL_STOPPING}");
         assert_eq!(
-            refusal_for(&error),
+            refusal_for(&error, "export"),
             ("session_held", HELD_HERE_STILL_STOPPING)
         );
     }
 
+    // senpi 6593-export-held-here-stopping.test.ts (#8284 review): `finish` and `revoke` take the same move lock; refused
+    // while this host still stops the session, they say nothing was changed, never that an export was not made.
+    #[test]
+    fn a_refused_finish_or_revoke_while_this_host_still_stops_says_nothing_was_changed() {
+        let error = format!("ESESSIONHELD: {HELD_HERE_STILL_STOPPING}");
+        for op in ["finish", "revoke"] {
+            assert_eq!(
+                refusal_for(&error, op),
+                ("session_held", HELD_HERE_STILL_STOPPING_NOTHING_CHANGED),
+                "{op}"
+            );
+        }
+    }
+
     #[test]
     fn a_session_another_process_holds_is_refused_session_held_naming_it() {
-        assert_eq!(
-            refusal_for("ESESSIONHELD: /s/a.jsonl is held by 9"),
-            ("session_held", "/s/a.jsonl is held by 9")
-        );
+        for op in ["export", "finish", "revoke"] {
+            assert_eq!(
+                refusal_for("ESESSIONHELD: /s/a.jsonl is held by 9", op),
+                ("session_held", "/s/a.jsonl is held by 9"),
+                "{op}"
+            );
+        }
     }
 
     #[test]
     fn other_failed_steps_keep_their_code_and_the_whole_message() {
         assert_eq!(
-            refusal_for("move_fenced: gone"),
+            refusal_for("move_fenced: gone", "import"),
             ("move_fenced", "move_fenced: gone")
         );
         assert_eq!(
-            refusal_for("disk exploded"),
+            refusal_for("disk exploded", "finish"),
             ("move_failed", "disk exploded")
         );
     }
