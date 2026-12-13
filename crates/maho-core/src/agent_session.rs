@@ -11957,6 +11957,9 @@ impl AgentSession {
                             == Some(maho_ext_api::CompactionRejectionCause::WouldOverflow)
                     {
                         self.state().overflow_recovery_rungs = OVERFLOW_RECOVERY_RUNGS;
+                        // The second rung is the same auto compaction: it owns prompt admission
+                        // exactly as the first rung did.
+                        let _auto = self.begin_auto_compaction();
                         let model = self.model();
                         heap_future(|| {
                             self.compact_for_model_with_retry(
