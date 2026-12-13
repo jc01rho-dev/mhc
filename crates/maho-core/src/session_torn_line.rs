@@ -31,13 +31,12 @@ pub(crate) fn is_whole_entry(value: &Value) -> bool {
     ) && has_timestamp
 }
 
-/// Budgets for the backward candidate scan. A candidate whose suffix parses to the line end is settled at once,
-/// so what accumulates is the attempts that fail: each re-reads the rest of the line, which is quadratic when
-/// many large nested objects wrap the entry. Cap the failed attempts and the bytes they read together; the line
-/// itself comes from a session file and is bounded by its read buffer, but a bound that does not depend on it
-/// keeps this reader's cost predictable on any input.
-const MAX_FAILED_CANDIDATES: usize = 256;
-const MAX_CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
+/// Budgets for the backward candidate scan. Walking past a closed nested object costs one parse that fails on
+/// its trailing bytes, and a large entry can hold hundreds of those, so the count budget must sit well above
+/// that. What must stay bounded is the total bytes re-parsed: cap failed attempts and the bytes they read
+/// together, so a line wrapped in many closed objects over a large payload still stops early.
+const MAX_FAILED_CANDIDATES: usize = 1024;
+const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The entry that follows an unparsable prefix on `line`, with the byte index it starts at, or `None`
 /// when the line holds none. Call it only for a line that failed to parse whole.
@@ -137,9 +136,8 @@ mod tests {
     }
 
     #[test]
-    fn recovers_an_entry_holding_more_objects_than_the_failed_cap() {
-        // A large entry (here 300 nested objects) is reached by walking past its own closed objects first, so
-        // the failed-attempt cap must sit above what a real entry needs.
+    fn recovers_an_entry_holding_many_objects() {
+        // A large entry (here 300 nested objects) is reached by walking past its own closed objects first.
         let items: Vec<Value> = (0..300).map(|i| json!({"i": i})).collect();
         let entry =
             json!({"type": "custom", "id": "b", "parentId": "a", "timestamp": "t", "data": items});
@@ -160,16 +158,18 @@ mod tests {
 
     #[test]
     fn the_failed_attempt_budget_stops_a_line_wrapped_in_closed_objects() {
-        // 600 wrappers of an 8 KiB payload: a suffix parse walks the payload and fails on trailing bytes, so
-        // the attempts are charged by bytes as well as by count and the scan stops before the entry.
+        // 600 wrappers of an 8 KiB payload, then a whole entry. Nothing after a wrapper can parse to the line
+        // end (each parse fails on trailing bytes), and the byte budget stops the scan before the entry.
         let payload = "x".repeat(8_000);
+        let entry =
+            json!({"type": "custom", "id": "b", "parentId": null, "timestamp": "t", "d": payload});
         let mut line = String::new();
         for _ in 0..600 {
             line.push_str("{\"w\":\"");
             line.push_str(&payload);
             line.push_str("\",");
         }
-        line.push_str("{\"type\":\"custom\",\"id\":\"b\",\"parentId\":null,\"timestamp\":\"t\"}");
+        line.push_str(&serde_json::to_string(&entry).expect("serialize entry"));
         assert_eq!(entry_after_torn_prefix(&line), None);
     }
 }
