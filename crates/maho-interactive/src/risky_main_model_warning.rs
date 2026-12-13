@@ -58,12 +58,19 @@ mod tests {
     use super::*;
 
     fn model(provider: &str, id: &str, name: &str) -> Model {
-        Model {
-            provider: provider.to_owned(),
-            id: id.to_owned(),
-            name: name.to_owned(),
-            ..Default::default()
-        }
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "name": name,
+            "api": "openai-responses",
+            "provider": provider,
+            "baseUrl": "",
+            "reasoning": false,
+            "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 100000,
+            "maxTokens": 1000
+        }))
+        .expect("model")
     }
 
     /// senpi test/risky-main-model-warning-tui.test.ts: family names as their own word match, case aside.

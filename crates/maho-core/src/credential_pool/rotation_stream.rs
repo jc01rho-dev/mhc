@@ -978,6 +978,7 @@ pub fn stream_with_credential_rotation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credential_pool::failover::is_available;
     use crate::credential_pool::slots::CredentialSlot;
     use serde_json::json;
 
