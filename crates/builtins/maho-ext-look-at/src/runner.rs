@@ -20,11 +20,14 @@ pub struct LookAtRunResult {
     pub mime_types: Vec<String>,
     pub text: String,
 }
+/// senpi#3924 (look-at/runner.ts): `session_id` is the calling session, so the key belongs to the
+/// account that session's turns use.
 pub async fn preflight_model_auth(
     registry: &dyn maho_ext_api::ModelRegistry,
     model: &maho_ai::model::Model,
+    session_id: &str,
 ) -> Result<maho_ext_api::ResolvedRequestAuth, maho_ext_api::ExtensionFailure> {
-    registry.get_api_key_and_headers(model).await.map_err(|error|maho_ext_api::ExtensionFailure::new(format!("look_at cannot use {}/{}: {error}. Configure credentials with /login {} and try again.",model.provider,model.id,model.provider)))
+    registry.get_api_key_and_headers_for_session(model, session_id).await.map_err(|error|maho_ext_api::ExtensionFailure::new(format!("look_at cannot use {}/{}: {error}. Configure credentials with /login {} and try again.",model.provider,model.id,model.provider)))
 }
 pub type StreamService = dyn Fn(
         &maho_ext_api::ExtensionContext,
@@ -98,7 +101,12 @@ pub async fn run_look_at(
     .map_err(maho_ext_api::ExtensionFailure::new)?;
     let chain = crate::settings::load_chain_from_context(store, || ctx.get_look_at_settings())?;
     let resolved=crate::model_selector::resolve_vision_model(&chain,&ctx.model_registry.get_available()).ok_or_else(||maho_ext_api::ExtensionFailure::new("No image-capable model is available. Configure a vision-capable provider and try look_at again."))?;
-    preflight_model_auth(ctx.model_registry.as_ref(), &resolved.model).await?;
+    preflight_model_auth(
+        ctx.model_registry.as_ref(),
+        &resolved.model,
+        ctx.session_manager.session_id(),
+    )
+    .await?;
     check()?;
     let controller = AbortController::new();
     let request_signal = controller.signal();

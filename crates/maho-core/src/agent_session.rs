@@ -1684,6 +1684,38 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
     ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::ResolvedRequestAuth> {
         self.get_api_key_and_headers_for_slot(model, None)
     }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        session_id: &'a str,
+    ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::ResolvedRequestAuth> {
+        Box::pin(async move {
+            match self
+                .registry
+                .get_api_key_and_headers_for_session(model, session_id)
+                .await
+            {
+                crate::model_registry::ResolvedRequestAuth::Resolved {
+                    ambient,
+                    request_time_auth,
+                    auth,
+                    compatibility,
+                    env,
+                } => Ok(maho_ext_api::ResolvedRequestAuth {
+                    ambient,
+                    request_time_auth,
+                    auth,
+                    extra_body: compatibility.extra_body,
+                    upstream_model_id: compatibility.upstream_model_id,
+                    service_tier: compatibility.service_tier,
+                    env,
+                }),
+                crate::model_registry::ResolvedRequestAuth::Failed { error, class, code } => Err(
+                    maho_ext_api::ExtensionFailure::classified(error, class, code),
+                ),
+            }
+        })
+    }
     fn get_api_key_and_headers_for_slot<'a>(
         &'a self,
         model: &'a Model,
