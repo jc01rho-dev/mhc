@@ -562,13 +562,13 @@ async fn disposal_waits_for_a_pending_startup_continuation() {
         signal.notified().await;
     });
     assert_eq!(
-        deferred.settled(std::time::Duration::from_millis(50)).await,
+        deferred.wait(std::time::Duration::from_millis(50)).await,
         maho_ext_mcp::startup_race::McpStartupRaceResult::Timeout,
         "a pending continuation is not settled"
     );
     settled.notify_one();
     assert_eq!(
-        deferred.settled(std::time::Duration::from_secs(5)).await,
+        deferred.wait(std::time::Duration::from_secs(5)).await,
         maho_ext_mcp::startup_race::McpStartupRaceResult::Settled
     );
 }

@@ -143,6 +143,7 @@ fn modernize_keeps_supplied_capabilities_and_sets_the_negotiated_version() {
         &json!({}),
         "2026-08-01",
         Some(&params),
+        None,
     );
     assert_eq!(
         request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],

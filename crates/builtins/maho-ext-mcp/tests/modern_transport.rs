@@ -42,6 +42,7 @@ fn transport(url: url::Url) -> ModernHttpTransport {
         json!({}),
         MODERN_PROTOCOL_VERSION.into(),
         None,
+        None,
         Arc::new(|_| {}),
     )
     .unwrap()
