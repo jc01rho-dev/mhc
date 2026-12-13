@@ -23268,6 +23268,7 @@ impl AgentSession {
     fn install_pending_inputs(&self) {
         let weak = Arc::downgrade(&self.inner);
         let next_weak = weak.clone();
+        let restore_weak = weak.clone();
         let pending = crate::pending_input_session::SessionPendingInputs::new(
             crate::pending_input_session::SessionPendingInputsOptions {
                 session_manager: Arc::new(SessionJournal(weak)),
@@ -23279,6 +23280,33 @@ impl AgentSession {
                 }),
                 on_change: None,
                 journal: None,
+                // Input a move put back is in the journal only; the session queues it like any restored
+                // follow-up (senpi#6481).
+                restore_requeued: Some(Arc::new(move |inputs| {
+                    let Some(inner) = restore_weak.upgrade() else {
+                        return;
+                    };
+                    let session = AgentSession { inner };
+                    for input in inputs {
+                        let mode = match input.mode {
+                            crate::pending_input_types::PendingInputMode::Steer => {
+                                StreamingBehavior::Steer
+                            }
+                            crate::pending_input_types::PendingInputMode::FollowUp => {
+                                StreamingBehavior::FollowUp
+                            }
+                        };
+                        session.queue_expanded_input(
+                            input.text,
+                            None,
+                            mode,
+                            None,
+                            None,
+                            Some(input.client_message_id),
+                            false,
+                        );
+                    }
+                })),
                 client_message_id_of: Arc::new(|_| None),
             },
         );
