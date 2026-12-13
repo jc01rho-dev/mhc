@@ -67,6 +67,9 @@ pub struct EnsuredHostInfo {
     pub pid: u32,
     pub socket: String,
     pub reused: bool,
+    /// How the presenter exchange ended, present only when the caller supplied a presenter channel for this fresh
+    /// launch (senpi#4532).
+    pub presenter_enrollment: Option<crate::mcp_presenter_bootstrap::PresenterRelayResult>,
 }
 
 #[cfg(test)]
