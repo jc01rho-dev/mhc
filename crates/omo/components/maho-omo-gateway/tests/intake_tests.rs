@@ -48,6 +48,7 @@ fn intake(delivery_id: &str, device: &str, now: i64) -> IntakeRequest {
         },
         target_session_kind: "interactive".into(),
         chain_count_limit: None,
+        notice: None,
     }
 }
 

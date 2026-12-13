@@ -23,11 +23,14 @@ pub fn model_info(model: &maho_ext_api::Model) -> NativeModelInfo {
         api: Some(model.api.clone()),
     }
 }
+/// `session_id` is the calling session (senpi#3924 `buildNativeEntries(..., sessionId)`), so each
+/// route's key belongs to the account that session's turns use; `None` resolves session-less.
 pub async fn config_with_native_routes(
     mut config: super::types::WebsearchConfig,
     model: Option<&maho_ext_api::Model>,
     registry: Option<&std::sync::Arc<dyn maho_ext_api::ModelRegistry>>,
     signal: Option<&maho_tools::definition::AbortSignal>,
+    session_id: Option<&str>,
 ) -> Result<super::types::WebsearchConfig, maho_tools::definition::ToolError> {
     if !config.auto {
         return Ok(config);
@@ -52,21 +55,26 @@ pub async fn config_with_native_routes(
             .cloned();
         async move {
             match model {
-                Some(model) => registry
-                    .get_api_key_and_headers(&model)
-                    .await
-                    .ok()
-                    .and_then(|auth| {
-                        let headers = super::hosted_routes::credential_headers(
-                            model.headers.as_ref(),
-                            auth.auth.headers.as_ref(),
-                        );
-                        auth.auth.api_key.map(|api_key| NativeAuth {
-                            api_key,
-                            headers,
-                            base_url: auth.auth.base_url,
-                        })
-                    }),
+                Some(model) => match session_id {
+                    Some(session_id) => {
+                        registry
+                            .get_api_key_and_headers_for_session(&model, session_id)
+                            .await
+                    }
+                    None => registry.get_api_key_and_headers(&model).await,
+                }
+                .ok()
+                .and_then(|auth| {
+                    let headers = super::hosted_routes::credential_headers(
+                        model.headers.as_ref(),
+                        auth.auth.headers.as_ref(),
+                    );
+                    auth.auth.api_key.map(|api_key| NativeAuth {
+                        api_key,
+                        headers,
+                        base_url: auth.auth.base_url,
+                    })
+                }),
                 None => None,
             }
         }

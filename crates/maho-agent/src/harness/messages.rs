@@ -70,9 +70,12 @@ pub struct CompactionSummaryMessage {
     pub tokens_before: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
-    /// The non-Latin language of the user's own messages before the compaction (omo#11527).
+    /// The reply language the user's messages before the compaction established (omo#11527).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_language: Option<String>,
+    /// Whether the user explicitly asked for `user_language`, rather than writing in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_language_requested: Option<bool>,
     pub timestamp: i64,
 }
 
@@ -139,6 +142,7 @@ pub fn create_compaction_summary_message(
         tokens_before,
         details: None,
         user_language: None,
+        user_language_requested: None,
         timestamp: timestamp.into().to_millis(),
     }
 }
@@ -268,11 +272,21 @@ impl BranchSummaryMessage {
     }
 }
 
-/// senpi `replyLanguageNote` (omo#11527): the note naming the user's reply language after a long
-/// stretch of harness text. maho-core's reply-language insertion uses this same text.
-pub fn reply_language_note(language: &str) -> String {
+/// What a reply-language note says the language rests on: the user writes in it.
+pub const REPLY_LANGUAGE_WRITTEN: &str = "the language of the user's messages";
+/// What a reply-language note says the language rests on: the user asked for it.
+pub const REPLY_LANGUAGE_REQUESTED: &str = "the user asked for it";
+
+/// senpi `replyLanguageNote` (omo#11527): the note naming the reply language after a long stretch
+/// of harness text. maho-core's reply-language insertion and reading use this same text.
+pub fn reply_language_note(language: &str, requested: bool) -> String {
+    let basis = if requested {
+        REPLY_LANGUAGE_REQUESTED
+    } else {
+        REPLY_LANGUAGE_WRITTEN
+    };
     format!(
-        "Reply language: the language of the user's messages ({language}). The text since the user's last message is tool output, files, notices or a summary; keep writing to the user in {language}."
+        "Reply language: {language} ({basis}). The text since the user's last message is tool output, files, notices or a summary; keep writing to the user in {language}."
     )
 }
 
@@ -283,7 +297,7 @@ impl CompactionSummaryMessage {
         let suffix = match &self.user_language {
             Some(language) => format!(
                 "{COMPACTION_SUMMARY_SUFFIX}\n\n{}",
-                reply_language_note(language)
+                reply_language_note(language, self.user_language_requested == Some(true))
             ),
             None => COMPACTION_SUMMARY_SUFFIX.to_owned(),
         };
@@ -422,5 +436,51 @@ mod timestamp_tests {
         let millis = time_from_iso(timestamp);
         // Then the offset is subtracted from the local clock.
         assert_eq!(millis, Some(1_000));
+    }
+}
+
+#[cfg(test)]
+mod reply_language_note_tests {
+    use super::*;
+
+    fn summary_text(summary: &CompactionSummaryMessage) -> String {
+        let Message::User(user) = summary.to_llm() else {
+            panic!("a compaction summary converts to a user message");
+        };
+        let UserContent::Blocks(blocks) = user.content else {
+            panic!("a compaction summary converts to content blocks");
+        };
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_summary_says_whether_the_user_asked_for_the_reply_language() {
+        // Given a summary that carries a reply language the user wrote in.
+        let mut summary = create_compaction_summary_message("s", 5, 6);
+        summary.user_language = Some("English".to_owned());
+        let written = summary_text(&summary);
+
+        // When the same language was explicitly requested.
+        summary.user_language_requested = Some(true);
+        let requested = summary_text(&summary);
+
+        // Then each note names its own basis and only that one.
+        assert!(written.contains(&reply_language_note("English", false)));
+        assert!(!written.contains(&reply_language_note("English", true)));
+        assert!(requested.contains(&reply_language_note("English", true)));
+        assert!(!requested.contains(&reply_language_note("English", false)));
+    }
+
+    #[test]
+    fn a_summary_without_a_reply_language_carries_no_note() {
+        let summary = create_compaction_summary_message("s", 5, 6);
+
+        assert!(!summary_text(&summary).contains("Reply language:"));
     }
 }

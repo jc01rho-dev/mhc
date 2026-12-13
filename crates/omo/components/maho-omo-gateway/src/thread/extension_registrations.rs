@@ -72,10 +72,11 @@ fn internal_entry_problem(entry: &SessionCallableOp) -> Option<String> {
     if entry.internal != Some(true) {
         return Some(format!("{op}: internal must be true when present"));
     }
-    for field in ["toolName", "await", "wake"] {
+    for field in ["toolName", "await", "wake", "outbound"] {
         let present = match field {
             "toolName" => entry.tool_name.is_some(),
             "await" => entry.await_spec.is_some(),
+            "outbound" => entry.outbound.is_some(),
             _ => entry.wake.is_some(),
         };
         if present {
@@ -188,6 +189,9 @@ fn entry_problem(
         if wake_dir.is_none() {
             return Some(format!("{label}: wake needs the registration's wakeDir"));
         }
+    }
+    if entry.outbound.is_some() && entry.outbound != Some(true) {
+        return Some(format!("{label}: outbound must be true when present"));
     }
     None
 }
@@ -436,6 +440,7 @@ mod tests {
             description: Some("Open a request.".into()),
             await_spec: None,
             wake: None,
+            outbound: None,
         }
     }
 
