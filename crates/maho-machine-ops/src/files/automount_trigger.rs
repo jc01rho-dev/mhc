@@ -269,9 +269,13 @@ where
     let calls = Arc::new(StdMutex::new(Vec::new()));
     let settled: Arc<StdMutex<Option<MountView>>> = Arc::default();
     let recorded = Arc::clone(&settled);
+    // The recorded view is what `automount_trigger_path_sync` answers from, so the read itself is shared: the lookup
+    // may call it more than once, and a caller that cannot move out of this `Fn` closure must not lose the reader.
+    let read_view = Arc::new(read_view);
     let next = ActiveAutomount {
         lookup: create_automount_trigger_lookup(move || {
             let recorded = Arc::clone(&recorded);
+            let read_view = Arc::clone(&read_view);
             async move {
                 let view = read_view().await;
                 *recorded.lock().unwrap_or_else(PoisonError::into_inner) = Some(view.clone());
