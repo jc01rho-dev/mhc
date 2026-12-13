@@ -9532,12 +9532,14 @@ impl AgentSession {
             && self.agent.has_queued_messages()
     }
 
-    /// Whether an automatic hold other than the Stop's own `session_hold/stop` is live.
+    /// Whether an automatic hold other than the Stop's own `session_hold/stop` is live. A person's RPC Stop also
+    /// stamps its direct-stop hold `session_hold:<seq>` (`stop_for_run`) before it stops; that one is the Stop's own too.
     fn automatic_input_hold_live_after_stop(&self) -> bool {
         lock(&self.engine_turn_hold).holds().iter().any(|record| {
             (record.kind == crate::engine_turn_hold::HoldKind::SessionHold
                 && record.key != crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY
-                && record.key != "stop")
+                && record.key != "stop"
+                && !record.key.starts_with("session_hold:"))
                 || record.kind == crate::engine_turn_hold::HoldKind::InheritedHold
         })
     }
