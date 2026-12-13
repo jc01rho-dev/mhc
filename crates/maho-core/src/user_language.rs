@@ -86,19 +86,10 @@ fn noted_reply_language(text: &str) -> Option<ReplyLanguage> {
     None
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ReplyLanguageState {
     requested: Option<String>,
     written: Option<String>,
-}
-
-impl Default for ReplyLanguageState {
-    fn default() -> Self {
-        ReplyLanguageState {
-            requested: None,
-            written: None,
-        }
-    }
 }
 
 fn advance(state: ReplyLanguageState, content: &Value) -> ReplyLanguageState {
@@ -154,7 +145,7 @@ pub fn recorded_reply_language(
     requested: Option<bool>,
 ) -> Option<ReplyLanguage> {
     let language = language?;
-    if !REPLY_LANGUAGE_NAMES.iter().any(|name| *name == language) {
+    if !REPLY_LANGUAGE_NAMES.contains(&language) {
         return None;
     }
     Some(ReplyLanguage {

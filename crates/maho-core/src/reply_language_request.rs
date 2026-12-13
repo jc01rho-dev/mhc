@@ -144,14 +144,13 @@ fn has_dash_attribution(line: &str) -> bool {
                 .count();
             if (1..=2).contains(&dashes) {
                 let after = index + 1 + dashes;
-                if bytes.get(after) == Some(&b' ') {
-                    if line[after + 1..]
+                if bytes.get(after) == Some(&b' ')
+                    && line[after + 1..]
                         .chars()
                         .next()
                         .is_some_and(|ch| ch.is_alphabetic())
-                    {
-                        return true;
-                    }
+                {
+                    return true;
                 }
             }
         }
@@ -174,16 +173,16 @@ fn without_fenced_code(text: &str) -> String {
 /// The language the last whole-sentence directive on a line asks for.
 fn line_directive(line: &str) -> Option<String> {
     let mut requested: Option<String> = None;
-    for sentence in line.split(|ch| matches!(ch, '.' | '!' | '?' | '。' | '！' | '？' | '~')) {
+    for sentence in line.split(['.', '!', '?', '\u{3002}', '\u{ff01}', '\u{ff1f}', '~']) {
         let trimmed = sentence.trim();
         if trimmed.is_empty() {
             continue;
         }
         for directive in DIRECTIVES.iter() {
-            if let Some(captures) = directive.captures(trimmed) {
-                if let Some(name) = captures.get(1) {
-                    requested = language_of(name.as_str()).or(requested);
-                }
+            if let Some(captures) = directive.captures(trimmed)
+                && let Some(name) = captures.get(1)
+            {
+                requested = language_of(name.as_str()).or(requested);
             }
         }
     }

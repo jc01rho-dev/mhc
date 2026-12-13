@@ -133,7 +133,7 @@ pub fn without_tagged_blocks(text: &str, scan: &mut ProseScan) -> String {
 /// Drops fenced code: every second ``` segment; an unclosed fence keeps its text, like before.
 fn without_fenced_code(text: &str) -> String {
     let segments: Vec<&str> = text.split("```").collect();
-    let unclosed = segments.len() % 2 == 0;
+    let unclosed = segments.len().is_multiple_of(2);
     let kept = if unclosed {
         segments.len() - 1
     } else {

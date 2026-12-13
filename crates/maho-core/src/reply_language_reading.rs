@@ -225,10 +225,7 @@ fn read_words(text: &str) -> ReplyLanguageReading {
     if best_weight < total * SCRIPT_SHARE {
         return ReplyLanguageReading::Latin;
     }
-    let language = match language_of_script(best_script) {
-        Some(name) => name,
-        None => "Chinese",
-    };
+    let language = language_of_script(best_script).unwrap_or("Chinese");
     ReplyLanguageReading::Language(language.to_owned())
 }
 
