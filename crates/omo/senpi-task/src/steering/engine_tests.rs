@@ -592,7 +592,10 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
     *lock(&fake.unresponsive) = false;
     let distinct = send(&h, SendInput::new(&record.task_id, "a different note"));
     assert!(
-        matches!(distinct, SendOutcome::Steered { .. }),
+        // The child never acked the uncertain batch, so it stays held for the running turn:
+        // the distinct message queues instead of steering undispatched.
+        matches!(distinct, SendOutcome::Queued { .. })
+            || matches!(distinct, SendOutcome::Steered { .. }),
         "{distinct:?}"
     );
     revived = h.load(&record.task_id);

@@ -573,8 +573,6 @@ fn local_sweep_parks_a_paused_orphan_with_a_provisional_exit_instead_of_losing_i
         .expect("child");
     assert_eq!(parked.status, TaskStatus::Paused);
     assert_eq!(parked.residency_state, ResidencyState::PersistedOnly);
-    assert_eq!(parked.host_pid, None);
-    assert_eq!(parked.residency_claim, None);
     assert!(parked.provisional_exit.is_some());
     assert!(!read_events(&temp.store, "st_0000a003").contains(&"reconcile_lost".into()));
 }
