@@ -4,10 +4,8 @@ use crate::walk::Candidate;
 use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
-
-const READ_CHUNK: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct FileResult {
@@ -82,7 +80,7 @@ fn search_file(
     cancel: &CancelToken,
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
-    let mut file = open_candidate(&candidate.path)?;
+    let file = open_candidate(&candidate.path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
     }

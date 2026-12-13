@@ -231,32 +231,84 @@ impl Default for KeyGcProbes {
 const ENDPOINT_ANSWER_TIMEOUT_MS: u64 = 1_000;
 
 /// Whether something accepts a connection on this endpoint within the bound; nothing is sent.
-/// The connect is non-blocking and bounded by polling for completion, so a socket whose listener never accepts
-/// cannot strand a probe thread past the bound.
+/// The connect is non-blocking and bounded by its deadline, so a socket whose listener never accepts cannot
+/// strand a probe past the bound.
 fn endpoint_answers(endpoint: &str) -> bool {
-    use std::os::unix::net::UnixStream;
-    let Ok(stream) = UnixStream::connect_nonblocking(std::path::Path::new(endpoint)) else {
+    endpoint_answers_at(endpoint, ENDPOINT_ANSWER_TIMEOUT_MS)
+}
+
+/// Non-blocking unix connect bounded by its timeout: a listener that never accepts returns false at the bound,
+/// with no probe thread left behind. std has no non-blocking unix connect, so this goes through libc directly.
+#[allow(unsafe_code)]
+fn endpoint_answers_at(endpoint: &str, timeout_ms: u64) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::path::Path::new(endpoint);
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.len() >= libc::sockaddr_un::MAX_PATH_LEN {
         return false;
-    };
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_millis(ENDPOINT_ANSWER_TIMEOUT_MS);
+    }
+    // SAFETY: `socket` takes plain ints; the result is checked before use and closed exactly once below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let answered = endpoint_connect_bounded(fd, bytes, timeout_ms);
+    // SAFETY: `fd` is the socket opened above and no other owner exists.
+    unsafe { libc::close(fd) };
+    answered
+}
+
+#[allow(unsafe_code)]
+fn endpoint_connect_bounded(fd: libc::c_int, path: &[u8], timeout_ms: u64) -> bool {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return false;
+    }
+    // SAFETY: `fcntl` with F_SETFL and the current flags plus O_NONBLOCK on a live socket fd.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return false;
+    }
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    addr.sun_path[..path.len()].copy_from_slice(path);
+    // SAFETY: `addr` is zero-initialised with family and path set, and len is exactly its used size.
+    let len = libc::socklen_t::try_from(std::mem::size_of::<libc::sa_family_t>() + path.len())
+        .unwrap_or(0);
+    let started = unsafe { libc::connect(fd, std::ptr::addr_of!(addr).cast(), len) };
+    if started == 0 {
+        return true;
+    }
+    let first = std::io::Error::last_os_error();
+    if first.raw_os_error() != Some(libc::EINPROGRESS) {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     loop {
-        match stream.take_error() {
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
+        // getsockopt(SO_ERROR) on a live fd reports the pending connect result.
+        let mut pending: libc::c_int = 0;
+        let mut pending_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let status = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                std::ptr::addr_of_mut!(pending).cast(),
+                &mut pending_len,
+            )
+        };
+        if status == 0 {
+            match pending {
+                0 => return true,
+                libc::EINPROGRESS => {}
+                _ => return false,
             }
-            Ok(Some(_)) => return false,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if std::time::Instant::now() >= deadline {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            Err(_) => return false,
+        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return false;
         }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
