@@ -7,7 +7,7 @@ pub struct RunRef {
     pub kind: String,
     pub id: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InheritedData {
     pub parent_session_id: String,
@@ -108,19 +108,20 @@ impl<'a> RunHolds<'a> {
             .as_ref()
             .map_or(0, |owner| owner.high_water)
             .max(parent_pause_seq);
-        if current.is_some() {
+        let raised = current.is_some();
+        // A raised pause replaces the held record in place: the session never stops being held (senpi#3944).
+        let data = Some(json!(InheritedData {
+            parent_session_id: parent_session_id.into(),
+            run_ref,
+            high_water
+        }));
+        if raised {
             self.ledger
-                .release(&["inherited_hold".into()], HoldReleaseCause::RunResume)?;
+                .raise_hold(HoldKind::InheritedHold, Some("inherited_hold"), data);
+        } else {
+            self.ledger
+                .add_hold(HoldKind::InheritedHold, Some("inherited_hold"), data);
         }
-        self.ledger.add_hold(
-            HoldKind::InheritedHold,
-            Some("inherited_hold"),
-            Some(json!(InheritedData {
-                parent_session_id: parent_session_id.into(),
-                run_ref,
-                high_water
-            })),
-        );
         Ok(InheritResult::Inherited {
             child_seq: self.ledger.current_pause_seq(),
         })
@@ -226,5 +227,84 @@ mod tests {
             .release_fences(HoldReleaseCause::RunResume, None)
             .expect("release");
         assert!(!holds.holds_wake(&json!({"runRef":run})));
+    }
+
+    /// senpi test/suite/regressions/3944-run-hold-followups.test.ts item 3: a parent's newer pause raises the inherited
+    /// hold in place, with no `session_resumed`/`session_paused` pair, and a reopen replays the raised high-water mark.
+    #[test]
+    fn a_newer_parent_pause_raises_the_inherited_hold_in_place() {
+        let events: Arc<std::sync::Mutex<Vec<crate::engine_turn_hold::SessionHoldEvent>>> =
+            Arc::default();
+        let sink = Arc::clone(&events);
+        let log: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Arc::default();
+        let appends = Arc::clone(&log);
+        let mut ledger = EngineTurnHold::new(
+            &[],
+            false,
+            Arc::new(move |kind, data| {
+                if let Ok(mut log) = appends.lock() {
+                    log.push((kind.to_owned(), data));
+                }
+                Ok(())
+            }),
+            Arc::new(|_| {}),
+            Arc::new(move |event| {
+                if let Ok(mut events) = sink.lock() {
+                    events.push(event);
+                }
+            }),
+        );
+        let run = RunRef {
+            kind: "dag".into(),
+            id: "r1".into(),
+        };
+        RunHolds::new(&mut ledger)
+            .inherit("parent", 1, run.clone())
+            .expect("inherit");
+        let before = events.lock().map(|e| e.len()).unwrap_or_default();
+
+        let raised = RunHolds::new(&mut ledger)
+            .inherit("parent", 2, run.clone())
+            .expect("raise");
+
+        assert_eq!(events.lock().map(|e| e.len()).unwrap_or_default(), before);
+        assert!(ledger.is_held());
+        let seq = ledger.current_pause_seq();
+        assert_eq!(raised, InheritResult::Inherited { child_seq: seq });
+        assert_eq!(
+            RunHolds::new(&mut ledger).inherited_owner(),
+            Some(InheritedData {
+                parent_session_id: "parent".into(),
+                run_ref: run.clone(),
+                high_water: 2,
+            })
+        );
+        let entries: Vec<Value> = log
+            .lock()
+            .map(|log| {
+                log.iter()
+                    .map(|(kind, data)| json!({"type": "custom", "customType": kind, "data": data}))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut reopened = EngineTurnHold::new(
+            &entries,
+            false,
+            Arc::new(|_, _| Ok(())),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+        assert_eq!(
+            RunHolds::new(&mut reopened).inherited_owner(),
+            Some(InheritedData {
+                parent_session_id: "parent".into(),
+                run_ref: run,
+                high_water: 2,
+            })
+        );
+        assert_eq!(
+            RunHolds::new(&mut reopened).release_inherited("parent", 1, 9),
+            Ok(ReleaseInheritedResult::Stale)
+        );
     }
 }
