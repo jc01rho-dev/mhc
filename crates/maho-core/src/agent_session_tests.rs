@@ -21670,8 +21670,9 @@ async fn a_notice_is_written_on_an_idle_session_without_a_turn_and_read_by_the_n
     let answer = maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
         move |context, _options, _state, _model| {
             let seen = seen_recorder.clone();
+            let noticed = notice_seen_in(context);
             Box::pin(async move {
-                seen.lock().expect("seen").push(notice_seen_in(context));
+                seen.lock().expect("seen").push(noticed);
                 maho_ai::providers::faux::faux_assistant_message("ok", Default::default())
             })
         },
@@ -21776,8 +21777,9 @@ async fn a_notice_joins_a_busy_run_at_its_next_tool_boundary_without_a_new_turn(
     let answer = maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
         move |context, _options, _state, _model| {
             let seen = seen_answer.clone();
+            let noticed = notice_seen_in(context);
             Box::pin(async move {
-                seen.lock().expect("seen").push(notice_seen_in(context));
+                seen.lock().expect("seen").push(noticed);
                 maho_ai::providers::faux::faux_assistant_message("done", Default::default())
             })
         },

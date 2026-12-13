@@ -33,10 +33,10 @@ pub trait SystemPathFiles {
 }
 
 /// A [`SystemPathFiles`] over the real filesystem (the production reader, which only darwin reads).
-#[cfg(target_os = "darwin")]
+#[cfg(target_os = "macos")]
 pub struct FsPathFiles;
 
-#[cfg(target_os = "darwin")]
+#[cfg(target_os = "macos")]
 impl SystemPathFiles for FsPathFiles {
     fn read_file(&self, path: &str) -> Option<String> {
         std::fs::read_to_string(path).ok()
@@ -110,7 +110,7 @@ pub fn merged_system_path(
 }
 
 /// The machine's system directories, read once per process.
-#[cfg(target_os = "darwin")]
+#[cfg(target_os = "macos")]
 fn cached_system_entries() -> &'static [String] {
     static ENTRIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     ENTRIES.get_or_init(|| system_path_entries(&FsPathFiles))
@@ -120,10 +120,10 @@ fn cached_system_entries() -> &'static [String] {
 /// directories it lacks (senpi#8027 - `scutil`, `sysctl` and `lsof` live in `/usr/sbin`). `None` on any other platform
 /// and when the PATH already reaches them. The files are read once per process.
 pub fn merged_process_path(current: Option<&str>) -> Option<String> {
-    #[cfg(target_os = "darwin")]
+    #[cfg(target_os = "macos")]
     let entries: &[String] = cached_system_entries();
     // Every other platform has no path_helper: nothing is read and nothing is appended.
-    #[cfg(not(target_os = "darwin"))]
+    #[cfg(not(target_os = "macos"))]
     let entries: &[String] = &[];
     merged_system_path_from(current, entries)
 }

@@ -169,6 +169,7 @@ fn gated_core(
             create_runtime,
             capabilities: Vec::new(),
             close_grace_ms: 10_000,
+            on_telemetry_containment_lost: None,
         },
         writer,
     ));

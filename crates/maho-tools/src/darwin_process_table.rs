@@ -366,7 +366,7 @@ mod tests {
     }
 
     /// A source over a fixed table, recording whether the args call was made.
-    fn source(
+    fn fake_source(
         pids: Vec<i32>,
         table: Vec<DarwinRow>,
         args: Vec<(i32, Vec<u8>)>,
@@ -489,7 +489,7 @@ mod tests {
             uid: 501,
         };
         let sleeper_args = proc_args_buffer(2, "/bin/sleep", &["sleep", "30"], &["TERM=xterm"]);
-        let (source, asked) = source(
+        let (source, asked) = fake_source(
             // pid 0 is the kernel task and never a row.
             vec![0, 1, 900, 4242],
             vec![
@@ -529,7 +529,7 @@ mod tests {
             ppid: 1,
             uid: 501,
         };
-        let (source, _) = source(
+        let (source, _) = fake_source(
             vec![900, 901],
             vec![
                 table_row(900, 1, 501, "mhc"),
@@ -549,10 +549,10 @@ mod tests {
             uid: 501,
         };
         // The self row's parent disagrees with the kernel's own answer: the pinned offsets are wrong.
-        let (source, _) = source(vec![900], vec![table_row(900, 2, 501, "mhc")], Vec::new());
+        let (source, _) = fake_source(vec![900], vec![table_row(900, 2, 501, "mhc")], Vec::new());
         assert_eq!(darwin_rows(&source, own), None);
         // A kernel that never answers this process reads nothing either.
-        let (source, _) = source(vec![1], vec![table_row(1, 0, 0, "launchd")], Vec::new());
+        let (source, _) = fake_source(vec![1], vec![table_row(1, 0, 0, "launchd")], Vec::new());
         assert_eq!(darwin_rows(&source, own), None);
     }
 }

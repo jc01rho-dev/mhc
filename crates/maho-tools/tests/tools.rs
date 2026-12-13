@@ -344,10 +344,11 @@ async fn grep_marks_a_large_file_binary_when_a_nul_follows_four_mib() {
     std::fs::write(dir.path().join("late.bin"), body).unwrap();
     let tool = create_grep_tool_definition(dir.path().into(), GrepToolOptions::default());
     let result = execute(&tool, json!({"pattern":"needle"})).await.unwrap();
+    let rendered = text(&result);
     let details = result.details.unwrap();
     assert_eq!(details["scan"]["skippedBinary"], 1);
     assert_eq!(details["matchCount"], 0);
-    assert!(text(&result).contains("Skipped 1 binary file(s)."));
+    assert!(rendered.contains("Skipped 1 binary file(s)."));
 }
 #[tokio::test]
 async fn bash_runs_real_pty_and_reports_failure() {
