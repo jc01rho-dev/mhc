@@ -661,10 +661,17 @@ async fn wire_status_published_by_the_pre_reload_runtime_is_dropped_without_pani
         format!("{joined:?}").contains("stale after session replacement or reload"),
         "expected the stale-runtime failure as the publish outcome, got {joined:?}"
     );
-    assert!(
-        receive.try_recv().is_err(),
-        "a stale-runtime snapshot must not reach the live session"
-    );
+    // senpi#8095: the rebuilt runner now starts on the reload too, so its attach publishes a live
+    // snapshot that bind replays from retention; only the stale snapshot must stay out.
+    while let Ok(published) = receive.try_recv() {
+        assert!(
+            published
+                .servers
+                .iter()
+                .all(|server| server.name != "stale"),
+            "a stale-runtime snapshot must not reach the live session"
+        );
+    }
     assert!(
         session
             .mcp_wire_status_snapshot::<McpWireStatusSnapshot>()

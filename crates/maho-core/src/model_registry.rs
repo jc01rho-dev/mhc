@@ -73,7 +73,7 @@ impl ModelRegistry {
             .into_iter()
             .flat_map(|provider| {
                 let credential = self.auth_storage.get(provider.id());
-                if credential.is_none()
+                if !self.auth_storage.has(provider.id())
                     && !self
                         .model_runtime
                         .get_provider_auth_status(provider.id())
@@ -100,7 +100,7 @@ impl ModelRegistry {
             .len()
     }
     pub fn has_configured_auth(&self, model: &Model) -> bool {
-        self.auth_storage.get(&model.provider).is_some()
+        self.auth_storage.has(&model.provider)
             || self
                 .model_runtime
                 .get_provider_auth_status(&model.provider)

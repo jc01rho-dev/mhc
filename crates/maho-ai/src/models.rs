@@ -772,6 +772,15 @@ impl ModelsAuth for ProviderModelsAuth {
                 let Some(oauth) = &provider_auth.oauth else {
                     return Ok(None);
                 };
+                // A signed-out registration owns the provider like any stored credential, but
+                // serves no request (senpi#6884).
+                if crate::auth::pool::slots::is_signed_out_registration(Some(
+                    &crate::auth::pool::slots::PooledCredential::from(
+                        crate::auth::types::Credential::OAuth(credential.clone()),
+                    ),
+                )) {
+                    return Ok(None);
+                }
                 return oauth
                     .check(ctx, Some(credential), signal)
                     .await

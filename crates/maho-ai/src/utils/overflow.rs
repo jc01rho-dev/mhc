@@ -101,6 +101,22 @@ static RESOURCE_EXHAUSTED_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| build(r"resource.?exhausted", true));
 static CEREBRAS_BODYLESS_OVERFLOW_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| build(r"^4(?:00|13)\s*(?:status code)?\s*\(no body\)", true));
+static FIXED_OVERHEAD_OVERFLOW_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    build(
+        r"Fixed request overhead\b.*compaction cannot reduce it",
+        true,
+    )
+});
+
+/// A refusal the fixed request overhead (system prompt plus tool schemas) causes: compaction cannot
+/// shrink it, so the turn must not be retried or compacted in a loop (senpi#8071).
+pub fn is_non_recoverable_fixed_overhead_overflow(message: &AssistantMessage) -> bool {
+    message.stop_reason == StopReason::Error
+        && message
+            .error_message
+            .as_deref()
+            .is_some_and(|error| FIXED_OVERHEAD_OVERFLOW_PATTERN.is_match(error))
+}
 
 fn token_count(usage: &Usage) -> u64 {
     if usage.total_tokens != 0 {
@@ -328,6 +344,31 @@ mod tests {
         assert!(is_cursor_zero_token_resource_exhausted(
             &CursorExhaustionProbe::from_message(&cursor_error_message(limit))
         ));
+    }
+
+    #[test]
+    fn classifies_a_fixed_overhead_refusal_as_non_recoverable_overflow() {
+        let fixed = error_message(
+            "senpi:no-turn-retry:Fixed request overhead (system prompt ~40000 tokens + tool schemas ~200000 tokens = about 240000 tokens) exceeds the model context window (200000 tokens); compaction cannot reduce it. Disable unused tools or connectors, reduce the system prompt, or switch to a model with a larger context window.",
+        );
+        assert!(is_non_recoverable_fixed_overhead_overflow(&fixed));
+
+        // An ordinary overflow can still be compacted away.
+        assert!(!is_non_recoverable_fixed_overhead_overflow(&error_message(
+            "prompt is too long: 213462 tokens > 200000 maximum"
+        )));
+        // The bare refusal is the provider's context-limit wording (senpi#8071 row 35).
+        assert!(is_context_overflow(
+            &error_message("Prompt is too long (invalid_request)"),
+            Some(200_000)
+        ));
+        // The wording only counts on an error stop that carries it.
+        let mut stopped = fixed.clone();
+        stopped.stop_reason = StopReason::Stop;
+        assert!(!is_non_recoverable_fixed_overhead_overflow(&stopped));
+        let mut bare = fixed;
+        bare.error_message = None;
+        assert!(!is_non_recoverable_fixed_overhead_overflow(&bare));
     }
 
     #[test]

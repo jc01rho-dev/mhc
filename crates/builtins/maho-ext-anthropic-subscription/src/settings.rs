@@ -27,9 +27,8 @@ fn parse(value: &Value) -> Map<String, Value> {
     };
     for (key, value) in object {
         let valid = match key.as_str() {
-            "enabled" | "appendSystemPrompt" | "strictMcpConfig" | "accountFallback" => {
-                value.is_boolean()
-            }
+            "enabled" | "appendSystemPrompt" | "strictMcpConfig" | "accountFallback"
+            | "claudeAiConnectors" => value.is_boolean(),
             "systemPromptFile" | "pinnedAccount" => value.as_str().is_some_and(|s| !s.is_empty()),
             "settingSources" => value.as_array().is_some_and(|items| {
                 items.iter().all(|v| {
@@ -96,6 +95,10 @@ pub fn load(
     for (name, key) in [
         ("SENPI_CLAUDE_SDK_OAUTH_ENABLED", "enabled"),
         ("SENPI_CLAUDE_SDK_OAUTH_ACCOUNT_FALLBACK", "accountFallback"),
+        (
+            "SENPI_CLAUDE_SDK_OAUTH_CLAUDEAI_CONNECTORS",
+            "claudeAiConnectors",
+        ),
     ] {
         if let Some(value) = environment.get(name) {
             match value.to_lowercase().as_str() {
@@ -216,6 +219,14 @@ pub fn account_strategy(settings: &ProviderSettings) -> anyhow::Result<Option<Ac
         ACCOUNT_STRATEGY_FIELD,
     )
     .map_err(anyhow::Error::msg)
+}
+/// `claudeAiConnectors`: account-level `claude.ai` MCP connectors stay off unless explicitly opted in.
+pub fn resolve_claude_ai_connectors_enabled(settings: &ProviderSettings) -> bool {
+    settings
+        .values
+        .get("claudeAiConnectors")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 pub fn resolve_compaction_owner(settings: &ProviderSettings) -> &str {
     settings
@@ -352,6 +363,45 @@ mod tests {
             &BTreeMap::new(),
         );
         assert_eq!(resolve_compaction_owner(&settings), "senpi");
+    }
+    #[test]
+    fn claude_ai_connectors_default_off_and_obey_env_over_project_over_global() {
+        let global = json!({"anthropicSubscriptionProvider":{"claudeAiConnectors":true}});
+        let project = json!({"anthropicSubscriptionProvider":{"claudeAiConnectors":false}});
+        assert!(!resolve_claude_ai_connectors_enabled(&load(
+            &json!({}),
+            &json!({}),
+            &BTreeMap::new()
+        )));
+        assert!(!resolve_claude_ai_connectors_enabled(&load(
+            &global,
+            &project,
+            &BTreeMap::new()
+        )));
+        assert!(resolve_claude_ai_connectors_enabled(&load(
+            &global,
+            &json!({}),
+            &BTreeMap::new()
+        )));
+        let environment: BTreeMap<String, String> = [(
+            "SENPI_CLAUDE_SDK_OAUTH_CLAUDEAI_CONNECTORS".into(),
+            "true".into(),
+        )]
+        .into();
+        assert!(resolve_claude_ai_connectors_enabled(&load(
+            &json!({}),
+            &project,
+            &environment
+        )));
+        // An invalid value is ignored, so the project layer still wins.
+        let invalid: BTreeMap<String, String> = [(
+            "SENPI_CLAUDE_SDK_OAUTH_CLAUDEAI_CONNECTORS".into(),
+            "bad".into(),
+        )]
+        .into();
+        assert!(!resolve_claude_ai_connectors_enabled(&load(
+            &global, &project, &invalid
+        )));
     }
     #[test]
     fn disk_settings_cache_reuses_revision_and_invalidates_on_content_change() {
