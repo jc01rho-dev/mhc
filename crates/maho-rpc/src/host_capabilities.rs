@@ -173,7 +173,6 @@ pub fn multi_session_host_capabilities(
         // Both shared runtimes dispatch through the active session-writing holder guard.
         SESSION_HELD_CAPABILITY,
         RESUME_SESSION_CAPABILITY,
-        STOP_KEEP_PERSON_QUEUED_CAPABILITY,
         crate::prompt_answerer::PROMPT_ANSWERER_CAPABILITY,
         STREAM_START_TIMEOUT_STATE_CAPABILITY,
         ATTENDED_CAPABILITY,

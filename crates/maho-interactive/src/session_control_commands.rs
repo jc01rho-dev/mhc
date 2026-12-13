@@ -177,6 +177,7 @@ pub async fn run_control_command(
                         STREAM_START_TIMEOUT_STATE_CAPABILITY,
                         "snapshot_cursor",
                         "ui_answer_ledger",
+                        maho_rpc::custom_capability::STOP_KEEP_PERSON_QUEUED_CAPABILITY,
                     ],
                     "mode": "tui",
                     "endpoint_kind": "tui",
