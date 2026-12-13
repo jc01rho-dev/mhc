@@ -2722,7 +2722,7 @@ impl HostCore {
                 self.retire_session_by_durable_id(
                     connection,
                     command.id.clone(),
-                    durable_session_id,
+                    durable_session_id.clone(),
                 )
                 .await;
             }
