@@ -589,8 +589,9 @@ pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> Sessio
     })
 }
 
-/// The summary replaces the user's own turns, so it carries the language they were written in,
-/// read from the user messages before the compaction (omo#11527).
+/// The summary replaces the user's own turns, so it carries the reply language they established:
+/// the one the entry recorded, else (an entry written before the record existed) the one the user
+/// messages still on the path establish (omo#11527).
 fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], path: &[&Value]) {
     let Some((head_entry, head_messages)) = projected.first_mut() else {
         return;
@@ -598,26 +599,42 @@ fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], pat
     if entry_type(head_entry) != "compaction" {
         return;
     }
-    let Some(end) = path
-        .iter()
-        .position(|entry| entry.get("id") == head_entry.get("id"))
-    else {
-        return;
+    let reply_language = match head_entry.get("userLanguage").and_then(Value::as_str) {
+        Some(language)
+            if crate::user_language::recorded_reply_language(language, false).is_some() =>
+        {
+            crate::user_language::recorded_reply_language(
+                language,
+                head_entry
+                    .get("userLanguageRequested")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            )
+        }
+        _ => {
+            let Some(end) = path
+                .iter()
+                .position(|entry| entry.get("id") == head_entry.get("id"))
+            else {
+                return;
+            };
+            let user_messages: Vec<Value> = path[..end]
+                .iter()
+                .filter_map(|entry| {
+                    if entry_type(entry) == "message" {
+                        entry.get("message").filter(|message| {
+                            message.get("role").and_then(Value::as_str) == Some("user")
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .cloned()
+                .collect();
+            crate::user_language::reply_language_of(&user_messages)
+        }
     };
-    let user_messages: Vec<Value> = path[..end]
-        .iter()
-        .filter_map(|entry| {
-            if entry_type(entry) == "message" {
-                entry
-                    .get("message")
-                    .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-            } else {
-                None
-            }
-        })
-        .cloned()
-        .collect();
-    let Some(user_language) = crate::user_language::latest_reply_language(&user_messages) else {
+    let Some(reply_language) = reply_language else {
         return;
     };
     for message in head_messages.iter_mut() {
@@ -631,7 +648,11 @@ fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], pat
         if let Some(object) = object {
             object.insert(
                 "userLanguage".to_owned(),
-                Value::String(user_language.clone()),
+                Value::String(reply_language.language.clone()),
+            );
+            object.insert(
+                "userLanguageRequested".to_owned(),
+                Value::Bool(reply_language.requested),
             );
         }
     }
@@ -2653,6 +2674,11 @@ impl SessionManager {
         entry
     }
 
+    /// Append a compaction summary as child of current leaf, then advance leaf. Returns the
+    /// entry. `reply_language` is the `userLanguage` / `userLanguageRequested` pair the caller
+    /// read from the context the compaction replaces
+    /// (`compaction_reply_language_fields` over an awaited projection, omo#11527); the append
+    /// itself reads no history.
     pub fn append_compaction(
         &mut self,
         summary: &str,
@@ -2661,6 +2687,7 @@ impl SessionManager {
         details: Option<Value>,
         usage: Option<Value>,
         from_hook: Option<bool>,
+        reply_language: Option<crate::user_language::CompactionReplyLanguageFields>,
     ) -> Value {
         let mut entry = self.base_entry("compaction");
         entry.insert("summary".to_owned(), Value::from(summary));
@@ -2677,6 +2704,14 @@ impl SessionManager {
         }
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
+        }
+        if let Some(fields) = &reply_language {
+            if let Some(user_language) = &fields.user_language {
+                entry.insert("userLanguage".to_owned(), Value::from(user_language));
+            }
+            if let Some(requested) = fields.user_language_requested {
+                entry.insert("userLanguageRequested".to_owned(), Value::from(requested));
+            }
         }
         let entry = Value::Object(entry);
         self.append_entry(entry.clone());
@@ -2704,6 +2739,13 @@ impl SessionManager {
         if compaction_index < first_kept_index {
             return;
         }
+        let branch_ids: std::collections::HashSet<String> = self
+            .resident_path_refs(self.leaf_id.as_deref())
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let branch_id_refs: std::collections::HashSet<&str> =
+            branch_ids.iter().map(String::as_str).collect();
         let verbatim_start = self.file_entries.len().saturating_sub(
             self.full_entry_count
                 .saturating_sub(self.verbatim_from_count),
@@ -2718,16 +2760,18 @@ impl SessionManager {
             .iter()
             .find(|entry| entry_type(entry) == "session")
             .cloned();
-        let mut retained: Vec<Value> = self.file_entries[..first_kept_index]
-            .iter()
-            .filter(|entry| !matches!(entry_type(entry), "message" | "session"))
-            .cloned()
-            .chain(
-                self.file_entries[first_kept_index..=compaction_index]
-                    .iter()
-                    .cloned(),
-            )
-            .collect();
+        let mut retained: Vec<Value> = crate::session_loaded_tail::retained_before_window(
+            &self.file_entries[..first_kept_index],
+            &branch_id_refs,
+        )
+        .into_iter()
+        .cloned()
+        .chain(
+            self.file_entries[first_kept_index..=compaction_index]
+                .iter()
+                .cloned(),
+        )
+        .collect();
         let mut parent_id = Value::Null;
         for entry in &mut retained {
             entry["parentId"] = parent_id;
@@ -4372,6 +4416,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 3 }));
         let expected = |kind: &str, role: Option<&str>| {
@@ -5375,6 +5420,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(manager.count_compactions(), 1);
         assert_eq!(
@@ -5916,6 +5962,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         writer.append_message(json!({ "role": "user", "content": "after", "timestamp": 3 }));
         let path = writer.session_file().expect("session file").to_owned();
@@ -6006,7 +6053,7 @@ mod tests {
         let kept =
             manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
         let kept_id = kept["id"].as_str().expect("kept id").to_owned();
-        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        manager.append_compaction("digest", &kept_id, 10, None, None, None, None);
         assert!(manager.mirror_trimmed);
         assert!(!crate::session_holders::was_flushed(&manager));
         manager.append_message(
@@ -6032,10 +6079,11 @@ mod tests {
         let kept =
             manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
         let kept_id = kept["id"].as_str().expect("kept id").to_owned();
-        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        manager.append_compaction("digest", &kept_id, 10, None, None, None, None);
         let after =
             manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 3 }));
-        // Pre-compaction messages leave the mirror; non-message settings entries stay.
+        // Pre-compaction messages leave the mirror; the newest thinking-level marker stays
+        // (senpi#8168: only the newest marker of each kind before the window is resident).
         assert_eq!(manager.file_entries.len(), 5);
         assert_eq!(manager.entries().len(), 6);
         let first_id = manager.entries()[0]["id"]
@@ -6075,6 +6123,7 @@ mod tests {
             "digest",
             kept["id"].as_str().expect("kept id"),
             10,
+            None,
             None,
             None,
             None,
@@ -6123,6 +6172,7 @@ mod tests {
             "digest",
             kept["id"].as_str().expect("kept id"),
             10,
+            None,
             None,
             None,
             None,

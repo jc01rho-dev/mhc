@@ -17079,7 +17079,7 @@ mod tests {
         manager.append_message(json!({"role": "assistant", "content": []}));
         let kept = manager.append_message(json!({"role": "user", "content": "kept"}));
         let id = kept["id"].as_str().expect("kept id");
-        manager.append_compaction("digest", id, 9, None, None, None);
+        manager.append_compaction("digest", id, 9, None, None, None, None);
         assert!(manager.entries_after(0).is_none());
         assert!(manager.create_branched_session(id).expect("fork").is_some());
         let expected = build_context_entries(&manager.entries(), manager.leaf_id());

@@ -13352,6 +13352,7 @@ async fn footer_reads_on_a_compacted_session_do_not_materialize_the_history() {
             None,
             None,
             None,
+            None,
         );
         manager.append_message(serde_json::json!({"role":"user","content":"after","timestamp":2}));
     });
@@ -13379,6 +13380,7 @@ async fn context_usage_ignores_compaction_on_an_abandoned_branch() {
             "abandoned digest",
             root["id"].as_str().expect("root"),
             1000,
+            None,
             None,
             None,
             None,
@@ -13417,6 +13419,7 @@ async fn continuation_uses_post_compaction_usage_by_persistence_order() {
                 "digest",
                 kept["id"].as_str().expect("kept"),
                 1000,
+                None,
                 None,
                 None,
                 None,

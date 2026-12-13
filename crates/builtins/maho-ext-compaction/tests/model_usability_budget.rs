@@ -158,6 +158,7 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
         Some(json!({"schema":RESUME_SLICE_SCHEMA,"origin":RESUME_SLICE_ORIGIN})),
         None,
         Some(false),
+        None,
     );
     drop(reopened);
     let restored = SessionManager::open(&file, Some(path), None, None).expect("open");

@@ -771,6 +771,9 @@ struct AgentSessionState {
     post_compaction_usage_exempt_entries: BTreeSet<String>,
     /// senpi `_overflowRecoveryRungs`: compact-and-retry rungs spent in the current overflow episode.
     overflow_recovery_rungs: u8,
+    /// Why the newest compaction attempt was rejected; read by overflow recovery to climb a rung
+    /// (senpi#8308).
+    last_compaction_rejection_cause: Option<maho_ext_api::CompactionRejectionCause>,
     /// senpi `_compactionSkippedTooSmall`: the last overflow compaction found nothing to compact.
     compaction_skipped_too_small: bool,
     /// A compaction handoff is still running its `on_complete` callback: the transcript is already
@@ -4936,6 +4939,7 @@ impl AgentSession {
             session_stats_cache: None,
             context_usage_cache: None,
             overflow_recovery_rungs: 0,
+            last_compaction_rejection_cause: None,
             compaction_skipped_too_small: false,
             compaction_handoff_pending: false,
             messages_awaiting_persistence: Vec::new(),
@@ -10416,6 +10420,8 @@ impl AgentSession {
                 .map_err(|error| {
                     if error == "Compaction rejected: summary-would-overflow" {
                         rejection = Some(maho_ext_api::CompactionRejectionCause::WouldOverflow);
+                        self.state().last_compaction_rejection_cause =
+                            Some(maho_ext_api::CompactionRejectionCause::WouldOverflow);
                     }
                     error
                 })?;
@@ -10640,6 +10646,14 @@ impl AgentSession {
             .map(serde_json::to_value)
             .transpose()
             .map_err(|error| error.to_string())?;
+        // The reply language is read here, off the awaited branch, so the append reads no history.
+        let reply_language = crate::user_language::compaction_reply_language_fields(
+            &self
+                .with_session_manager(|manager| manager.current_branch())
+                .iter()
+                .flat_map(crate::session_manager::session_entry_to_context_messages)
+                .collect::<Vec<_>>(),
+        );
         let latest_configuration_effort = branch
             .iter()
             .rev()
@@ -10659,6 +10673,7 @@ impl AgentSession {
                 result.details.clone(),
                 usage,
                 from_hook,
+                Some(reply_language),
             )
         });
         if let Some(effort) = latest_configuration_effort
@@ -11594,6 +11609,7 @@ impl AgentSession {
         // A new turn admission is a fresh overflow episode, whatever an earlier turn spent: the
         // prompt it admits must reach a compaction, not a stale latch.
         self.state().overflow_recovery_rungs = 0;
+        self.state().last_compaction_rejection_cause = None;
         let keep_recent_tokens_override = self.begin_overflow_recovery_rung();
         let compacted = self
             .compact_for_model_with_retry(
@@ -11605,6 +11621,18 @@ impl AgentSession {
                 keep_recent_tokens_override,
             )
             .await;
+        // A first rung whose kept tail would itself still overflow is the case the second rung exists
+        // for: climb to it now instead of failing the turn, within the same rung bound (senpi#8308).
+        let compacted = if compacted.is_err()
+            && self.state().overflow_recovery_rungs < OVERFLOW_RECOVERY_RUNGS
+            && self.state().last_compaction_rejection_cause
+                == Some(maho_ext_api::CompactionRejectionCause::WouldOverflow)
+        {
+            self.compact_for_model_with_retry(None, &model, "overflow", true, false, Some(0))
+                .await
+        } else {
+            compacted
+        };
         if self.is_compaction_delegated() {
             return Ok(true);
         }
@@ -11920,6 +11948,7 @@ impl AgentSession {
                     } else {
                         None
                     };
+                    self.state().last_compaction_rejection_cause = None;
                     let execution = {
                         let _auto = self.begin_auto_compaction();
                         let model = self.model();
@@ -11938,6 +11967,29 @@ impl AgentSession {
                     if self.is_compaction_delegated() {
                         return Ok(());
                     }
+                    // A first rung whose kept tail would itself still overflow is the case the second rung
+                    // exists for: climb to it now instead of failing the turn, within the same rung bound
+                    // (senpi#8308).
+                    let execution = if execution.is_err()
+                        && self.state().overflow_recovery_rungs < OVERFLOW_RECOVERY_RUNGS
+                        && self.state().last_compaction_rejection_cause
+                            == Some(maho_ext_api::CompactionRejectionCause::WouldOverflow)
+                    {
+                        let model = self.model();
+                        heap_future(|| {
+                            self.compact_for_model_with_retry(
+                                None,
+                                &model,
+                                "overflow",
+                                will_retry,
+                                false,
+                                Some(0),
+                            )
+                        })
+                        .await
+                    } else {
+                        execution
+                    };
                     if let Err(error) = execution {
                         // senpi blocks the retry when required overflow compaction fails; the too-small flag is
                         // consumed by the next inline (pre-prompt) overflow check.
@@ -13077,8 +13129,15 @@ impl AgentSession {
                     .sum();
                     entries.pop();
                     if after.saturating_add(overhead) <= model.context_window {
+                        // The restored context this slice replaces is the agent's, so its user turns
+                        // name the reply language.
+                        let reply_language = crate::user_language::compaction_reply_language_fields(
+                            &self
+                                .with_session_manager(|manager| manager.current_context())
+                                .messages,
+                        );
                         self.with_session_manager_mut(|manager| manager.append_compaction(&summary, id, measured as i64,
-                            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None));
+                            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None, Some(reply_language)));
                         let context =
                             self.with_session_manager(|manager| manager.current_context());
                         self.agent.set_messages(
