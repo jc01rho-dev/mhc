@@ -289,7 +289,7 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
             current.push(ch);
             continue;
         }
-        if ch == ' ' || ch == '\t' {
+        if ch == ' ' || ch == '\t' || is_shell_operator(ch) {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
@@ -348,6 +348,13 @@ pub fn extract_command_paths(command: &str) -> Vec<String> {
             Some(token)
         })
         .collect()
+}
+/// Outside quotes and escapes these end a word: `;`, `&` and `|` separate commands, a line break
+/// ends one, and `<` and `>` open a redirection. The command after a separator and the target of a
+/// redirection are then operands of their own: `x;cat</etc/passwd` reads as `x`, `cat`, `/etc/passwd`.
+// SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/permission-system/external-dir.ts): upstream tokenizes on blanks only, so a separator or redirection operator glues an operand to its neighbour and hides it; mhc ends the word at the operator.
+fn is_shell_operator(ch: char) -> bool {
+    matches!(ch, ';' | '&' | '|' | '<' | '>' | '\n')
 }
 #[cfg(test)]
 mod tests {
