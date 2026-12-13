@@ -1,30 +1,238 @@
-//! Lifecycle bookkeeping-only history projection.
+//! Port of senpi packages/coding-agent/src/core/lifecycle-history.ts (senpi#7596, senpi#7784, senpi#7603).
+//!
+//! What lifecycle restoration reads, not the journal it is read from, bounded by what is live (senpi#7788):
+//! - per session, the `session-lifecycle` record with the highest `seq` (the first of equal ones);
+//! - per session and record id, the last `work-custody` record while that custody is open. A record that closes leaves
+//!   the fold and, when it holds a ticket, its ticket joins the session's closed tickets, all admission reads of a
+//!   closed record (senpi#7603, senpi#7621). A ticket a later record opens again leaves them. Open records keep the
+//!   order their custody opened in;
+//! - per session and task, the child report the children registry would keep;
+//! - every `interrupted-run` entry as written.
+//!
+//! A long-lived session writes tens of thousands of these records, so keeping them all held more than its conversation
+//! did. Records restoration cannot parse are dropped: no reader takes them.
+
+use indexmap::IndexMap;
 use serde_json::Value;
-/// Child lifecycle reports, the only entries `LifecycleChildren` reads. The memoized state is
-/// cloned on every refresh, so it keeps no other bookkeeping (session-lifecycle records grow by one
-/// per turn and are read once, at load, from `entries_of_types`).
-pub static LIFECYCLE_HISTORY: crate::session_history_reduce::HistoryReducer<Vec<Value>> =
-    crate::session_history_reduce::HistoryReducer {
-        initial: Vec::new,
-        add: |state, entry| {
-            if entry["type"] == "custom" && entry["customType"] == "child-lifecycle" {
-                state.push(entry.clone());
+
+use crate::entry_id_set::EntryIdSet;
+use crate::lifecycle_children::{read_child_report, replaces_child_report};
+use crate::lifecycle_record::read_lifecycle_record;
+use crate::session_history_reduce::HistoryReducer;
+use crate::work_custody_record::{custody_is_open, is_record, read_work_custody};
+
+/// What restoration reads of one session's bookkeeping, held as the fold runs.
+pub struct LifecycleFold {
+    lifecycle: IndexMap<String, (Value, f64)>,
+    custody: IndexMap<String, Value>,
+    children: IndexMap<String, (Value, Value)>,
+    interrupted: Vec<Value>,
+    closed: IndexMap<String, EntryIdSet>,
+}
+
+impl LifecycleFold {
+    fn new() -> Self {
+        Self {
+            lifecycle: IndexMap::new(),
+            custody: IndexMap::new(),
+            children: IndexMap::new(),
+            interrupted: Vec::new(),
+            closed: IndexMap::new(),
+        }
+    }
+
+    /// The folded entries restoration reads.
+    pub fn entries(&self) -> Vec<Value> {
+        let mut entries: Vec<Value> = self
+            .lifecycle
+            .values()
+            .map(|(entry, _)| entry.clone())
+            .collect();
+        entries.extend(self.custody.values().cloned());
+        entries.extend(self.children.values().map(|(entry, _)| entry.clone()));
+        entries.extend(self.interrupted.iter().cloned());
+        entries
+    }
+
+    /// A copy of the tickets whose custody the session `sessionId` closed: a restored registry adds to its own.
+    pub fn closed_tickets(&self, session_id: &str) -> EntryIdSet {
+        self.closed.get(session_id).cloned().unwrap_or_default()
+    }
+
+    fn session_id(entry: &Value) -> String {
+        entry
+            .get("data")
+            .filter(|data| is_record(data))
+            .and_then(|data| data.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn add(&mut self, entry: &Value) {
+        if entry.get("type").and_then(Value::as_str) != Some("custom") {
+            return;
+        }
+        let data = entry.get("data").cloned().unwrap_or(Value::Null);
+        match entry.get("customType").and_then(Value::as_str) {
+            Some("session-lifecycle") => {
+                let Some(record) = read_lifecycle_record(&data) else {
+                    return;
+                };
+                let session_id = record
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let seq = record.get("seq").and_then(Value::as_f64).unwrap_or(0.0);
+                match self.lifecycle.get(&session_id) {
+                    Some((_, held)) if *held >= seq => {}
+                    _ => {
+                        self.lifecycle.insert(session_id, (entry.clone(), seq));
+                    }
+                }
             }
-        },
-    };
+            Some("work-custody") => {
+                let Some(record) = read_work_custody(&data) else {
+                    return;
+                };
+                let session_id = Self::session_id(entry);
+                let key = format!("{session_id}:{}", record.id);
+                if custody_is_open(&record) {
+                    self.custody.insert(key, entry.clone());
+                    if let Some(ticket) = &record.ticket_id {
+                        self.closed.entry(session_id).or_default().delete(ticket);
+                    }
+                    return;
+                }
+                self.custody.shift_remove(&key);
+                if let Some(ticket) = &record.ticket_id {
+                    self.closed.entry(session_id).or_default().add(ticket);
+                }
+            }
+            Some("child-lifecycle") => {
+                let Some(report) = read_child_report(&data) else {
+                    return;
+                };
+                let task = report
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let key = format!("{}:{task}", Self::session_id(entry));
+                if replaces_child_report(self.children.get(&key).map(|(_, held)| held), &report) {
+                    self.children.insert(key, (entry.clone(), report));
+                }
+            }
+            Some("interrupted-run") => self.interrupted.push(entry.clone()),
+            _ => {}
+        }
+    }
+}
+
+/// The `lifecycleHistory` reducer (senpi#7596): restoration reads what this keeps, so a long session's bookkeeping
+/// stays bounded by what is live rather than by every record it ever wrote.
+pub static LIFECYCLE_HISTORY: HistoryReducer<LifecycleFold> = HistoryReducer {
+    initial: LifecycleFold::new,
+    add: |fold, entry| fold.add(entry),
+};
+
+/// The bookkeeping entries a restored session reads, folded (senpi#7596).
 pub fn lifecycle_history(entries: &[Value]) -> Vec<Value> {
-    entries
-        .iter()
-        .filter(|e| {
-            e["type"] == "custom"
-                && [
-                    "session-lifecycle",
-                    "work-custody",
-                    "child-lifecycle",
-                    "interrupted-run",
-                ]
-                .contains(&e["customType"].as_str().unwrap_or(""))
-        })
-        .cloned()
-        .collect()
+    let mut fold = LifecycleFold::new();
+    for entry in entries {
+        fold.add(entry);
+    }
+    fold.entries()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn lifecycle(session: &str, seq: u64) -> Value {
+        json!({"type":"custom","customType":"session-lifecycle","data":{"sessionId":session,"seq":seq,"state":"done","epoch":seq}})
+    }
+
+    fn custody(session: &str, id: &str, ticket: &str, state: &str) -> Value {
+        json!({"type":"custom","customType":"work-custody","data":{"sessionId":session,"id":id,"key":id,"kind":"delivery","state":state,"ticketId":ticket}})
+    }
+
+    /// senpi#7596: per session only the `session-lifecycle` record with the highest seq survives, whatever order it was
+    /// written in.
+    #[test]
+    fn keeps_only_the_newest_lifecycle_record_per_session() {
+        let entries = [
+            lifecycle("s", 1),
+            lifecycle("s", 3),
+            lifecycle("s", 2),
+            lifecycle("other", 1),
+        ];
+        let folded = lifecycle_history(&entries);
+        assert_eq!(folded.len(), 2, "one per session");
+        let session: Vec<&Value> = folded
+            .iter()
+            .filter(|e| e["data"]["sessionId"] == "s")
+            .collect();
+        assert_eq!(session.len(), 1);
+        assert_eq!(session[0]["data"]["seq"], 3);
+    }
+
+    /// senpi#7603/#7621: a closed custody leaves the fold, and its ticket joins the session's closed tickets; a later
+    /// record that opens the same ticket takes it out again.
+    #[test]
+    fn a_closed_custody_leaves_the_fold_and_closes_its_ticket() {
+        let entries = [
+            custody("s", "c1", "t1", "open"),
+            custody("s", "c1", "t1", "failed"),
+        ];
+        let mut fold = LifecycleFold::new();
+        for entry in &entries {
+            fold.add(entry);
+        }
+        assert!(fold.entries().is_empty(), "a closed record is not held");
+        assert!(fold.closed_tickets("s").has("t1"));
+
+        let reopened = [
+            custody("s", "c1", "t1", "failed"),
+            custody("s", "c2", "t1", "open"),
+        ];
+        let mut fold = LifecycleFold::new();
+        for entry in &reopened {
+            fold.add(entry);
+        }
+        assert_eq!(fold.entries().len(), 1, "the open record is kept");
+        assert!(!fold.closed_tickets("s").has("t1"), "opening reopens it");
+    }
+
+    /// An open custody record keeps the order its custody opened in, and an unparseable record is dropped because no
+    /// reader takes one.
+    #[test]
+    fn open_records_keep_their_order_and_unreadable_ones_are_dropped() {
+        let entries = [
+            custody("s", "b", "t2", "open"),
+            custody("s", "a", "t1", "queued"),
+            json!({"type":"custom","customType":"work-custody","data":{"sessionId":"s"}}),
+        ];
+        let folded = lifecycle_history(&entries);
+        let ids: Vec<&str> = folded
+            .iter()
+            .map(|e| e["data"]["id"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(ids, vec!["b", "a"]);
+    }
+
+    /// An `interrupted-run` entry is kept as written; a record that is not bookkeeping is ignored entirely.
+    #[test]
+    fn interrupted_entries_are_kept_as_written() {
+        let entries = [
+            json!({"type":"custom","customType":"interrupted-run","data":{"reason":"crash"}}),
+            json!({"type":"custom","customType":"something-else"}),
+            json!({"type":"message","message":{"role":"user"}}),
+        ];
+        let folded = lifecycle_history(&entries);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0]["data"]["reason"], "crash");
+    }
 }

@@ -6630,7 +6630,9 @@ impl AgentSession {
         }
         let activity = self.activity_snapshot();
         let entries = self.with_session_manager(|manager| {
-            manager.reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY)
+            manager
+                .reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY)
+                .entries()
         });
         let children = crate::lifecycle_children::LifecycleChildren::new(&entries);
         let pending = self.pending_message_count();

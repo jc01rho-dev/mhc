@@ -142,7 +142,7 @@ pub fn read_waits(v: &Value) -> Option<Value> {
 pub struct LifecycleChildren {
     records: IndexMap<String, Value>,
 }
-fn read_child_report(v: &Value) -> Option<Value> {
+pub(crate) fn read_child_report(v: &Value) -> Option<Value> {
     let state = read_lifecycle_state(v.get("state")?)?;
     let epoch = v.get("runEpoch")?.as_u64()?;
     let generation = v.get("generation")?.as_u64()?;
@@ -205,22 +205,37 @@ impl LifecycleChildren {
         append: impl FnOnce(&Value) -> Result<(), String>,
     ) -> Result<bool, String> {
         let key = r["taskId"].as_str().ok_or("missing task id")?.to_owned();
-        if let Some(p) = self.records.get(&key) {
-            let epoch = r["runEpoch"].as_u64();
-            let previous = p["runEpoch"].as_u64();
-            if epoch < previous
-                || (epoch == previous
-                    && (p.get("terminal").is_some()
-                        || r["generation"].as_u64() <= p["generation"].as_u64()))
-            {
-                return Ok(false);
-            }
+        if !replace_child_report(self.records.get(&key), &r) {
+            return Ok(false);
         }
         append(&r)?;
         self.records.insert(key, r);
         Ok(true)
     }
 }
+fn replace_child_report(previous: Option<&Value>, report: &Value) -> bool {
+    let Some(previous) = previous else {
+        return true;
+    };
+    let epoch = report["runEpoch"].as_u64();
+    let previous_epoch = previous["runEpoch"].as_u64();
+    if epoch < previous_epoch {
+        return false;
+    }
+    if epoch != previous_epoch {
+        return true;
+    }
+    // A terminal report is final for its epoch, and a generation only ever moves forward.
+    previous.get("terminal").is_none()
+        && report["generation"].as_u64() > previous["generation"].as_u64()
+}
+
+/// Whether `report` is the one the children registry would keep over `previous` (senpi#7596): a later run epoch, or a
+/// later generation of the same epoch while that epoch is not yet terminal.
+pub(crate) fn replaces_child_report(previous: Option<&Value>, report: &Value) -> bool {
+    replace_child_report(previous, report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
