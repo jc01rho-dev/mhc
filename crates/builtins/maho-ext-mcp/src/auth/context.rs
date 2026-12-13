@@ -111,7 +111,13 @@ pub fn resolve_auth_mode(config: &McpServerConfig) -> ServerAuthMode {
             if config.bearer_token_env.is_some() {
                 return ServerAuthMode::Bearer;
             }
-            if config.headers.as_ref().is_some_and(|h| !h.is_empty()) {
+            // OAuth autodetect: only an Authorization header disables it, so API-key servers never trigger
+            // discovery/registration; any other header (a tenant, a version) leaves OAuth on (senpi#7855).
+            if config.headers.as_ref().is_some_and(|headers| {
+                headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("authorization"))
+            }) {
                 return ServerAuthMode::None;
             }
             if config.transport == Some(Transport::Http)
