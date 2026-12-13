@@ -170,9 +170,10 @@ pub fn get_compact_read_classification(
     None
 }
 
-/// Transcript projection asks on every frame, so each directory is probed at most once per cwd
-/// and temp root (senpi#4405).
-type SkillRootKey = (PathBuf, PathBuf, PathBuf);
+/// Transcript projection asks on every frame, so each directory is probed at most once per cwd,
+/// temp root and home (senpi#4405). The walk also depends on `SKILL.md` presence, which the
+/// upstream cache likewise does not revalidate until its size cap clears it.
+type SkillRootKey = (PathBuf, PathBuf, PathBuf, PathBuf);
 type SkillRootCache = HashMap<SkillRootKey, Option<PathBuf>>;
 static SKILL_ROOT_CACHE: LazyLock<Mutex<SkillRootCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -189,7 +190,12 @@ fn find_skill_root(absolute_path: &Path, cwd: &Path, temp_root: &Path) -> Option
     let mut skill_root: Option<PathBuf> = None;
     let mut directory = absolute_path.parent().map(Path::to_path_buf);
     while let Some(current) = directory {
-        let key = (cwd.to_path_buf(), temp_root.to_path_buf(), current.clone());
+        let key = (
+            cwd.to_path_buf(),
+            temp_root.to_path_buf(),
+            home.clone(),
+            current.clone(),
+        );
         if let Some(cached) = SKILL_ROOT_CACHE
             .lock()
             .expect("skill root cache")
@@ -227,7 +233,11 @@ fn find_skill_root(absolute_path: &Path, cwd: &Path, temp_root: &Path) -> Option
 
 /// Display path for a file that lives inside a skill directory: `<skill>/<path inside the skill>`.
 pub fn get_skill_read_path(absolute_path: &Path, cwd: &Path) -> Option<String> {
-    let root = find_skill_root(absolute_path, cwd, &std::env::temp_dir())?;
+    skill_read_path_in(absolute_path, cwd, &std::env::temp_dir())
+}
+
+fn skill_read_path_in(absolute_path: &Path, cwd: &Path, temp_root: &Path) -> Option<String> {
+    let root = find_skill_root(absolute_path, cwd, temp_root)?;
     let skill_name = root.file_name()?.to_string_lossy().into_owned();
     let relative = absolute_path.strip_prefix(&root).ok()?;
     let mut segments = vec![skill_name];
@@ -389,8 +399,8 @@ impl ToolRenderers for ReadRenderers {
 }
 
 /// senpi#4405: the skill-root walk must not adopt a SKILL.md that sits at or above the temp
-/// root, and must not reuse a root found under an earlier temp root. The fourth case keeps
-/// labelling a file inside a genuine skill under the temp root.
+/// root, must not reuse a root found under an earlier temp root, and labels a file inside a
+/// genuine skill (`<skill>/<path inside the skill>`, kind Skill) before other classifiers.
 #[cfg(test)]
 mod skill_root_tests {
     use super::*;
@@ -455,5 +465,9 @@ mod skill_root_tests {
         let root = find_skill_root(&file, Path::new("/workspace"), &temp_root)
             .expect("genuine skill root");
         assert_eq!(root, skill);
+        assert_eq!(
+            skill_read_path_in(&file, Path::new("/workspace"), &temp_root).as_deref(),
+            Some("genuine-skill/sample.ts")
+        );
     }
 }
