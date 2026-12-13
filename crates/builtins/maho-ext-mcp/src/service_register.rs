@@ -250,7 +250,14 @@ impl CurrentLookup {
                 .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
                 / 1000.0,
         );
-        let tools = catalog.tools.clone();
+        let tools = catalog
+            .tools
+            .iter()
+            .filter(|tool| {
+                !modern || crate::modern::tool_schema::has_supported_modern_tool_schemas(tool)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         let mut entries =
             crate::catalog::cached_tools_to_catalog_entries(&entry.name, &tools, client, timeout);
         for candidate in &mut entries {

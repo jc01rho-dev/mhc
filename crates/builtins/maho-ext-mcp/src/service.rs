@@ -1757,24 +1757,13 @@ impl McpService {
         for result in results {
             result?;
         }
-        // senpi#7271: cancel the transports first, then wait (within the disposal deadline) for their background
-        // continuations to land, so a startup catalog write still in flight is never reported as settled.
-        let deadline = crate::startup_race::resolve_mcp_deferred_dispose_timeout_ms(
-            self.session_env
-                .get(crate::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV)
-                .map(String::as_str),
-        );
-        self.deferred.settled(deadline).await;
-        self.deferred_registration.settled(deadline).await;
-        // senpi#7271: past the deadline the work is abandoned, and its receivers go with it. It is not cleared before
-        // the wait above: a pending continuation would then be reported as settled.
-        self.deferred.clear();
-        self.deferred_registration.clear();
         self.output_artifacts.cleanup()?;
         self.config = None;
         self.agent_dir = None;
         self.session_cwd = None;
         self.session_env.clear();
+        self.deferred.clear();
+        self.deferred_registration.clear();
         self.pending_auth
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

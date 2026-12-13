@@ -193,11 +193,12 @@ pub fn cached_mcp_catalog_entries(
         }
         _ => catalog.modern,
     };
-    // A rejected schema no longer hides its siblings at catalog build time (senpi#7229): the entry is offered and
-    // its schema compiles on first use, so a startup catalog read never compiles a large catalog.
     catalog
         .tools
         .iter()
+        .filter(|tool| {
+            !modern || crate::modern::tool_schema::has_supported_modern_tool_schemas(tool)
+        })
         .map(|tool| McpToolCatalogEntry {
             server: server.into(),
             tool: tool

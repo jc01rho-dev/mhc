@@ -3,27 +3,6 @@ use super::errors::{McpMrtrError, McpMrtrErrorCode};
 use serde_json::{Map, Value, json};
 
 pub const SERVER_ERROR_TEXT_LIMIT: usize = 500;
-const SERVER_LOG_TEXT_LIMIT: usize = 2000;
-const SERVER_LOGGER_TEXT_LIMIT: usize = 100;
-/// The protocol's log levels; anything else becomes `info`.
-const LOG_LEVELS: [&str; 8] = [
-    "debug",
-    "info",
-    "notice",
-    "warning",
-    "error",
-    "critical",
-    "alert",
-    "emergency",
-];
-/// A log notification's data as text; structured data is serialized, never forwarded as an object.
-fn log_text(data: Option<&Value>) -> String {
-    match data {
-        Some(Value::String(text)) => text.clone(),
-        Some(value) => value.to_string(),
-        None => Value::Null.to_string(),
-    }
-}
 /// The key of the local `error.data` the sanitizer puts on a server JSON-RPC error; the server's own `data` never
 /// survives, so only the sanitizer can set it.
 const SERVER_ERROR_KEY: &str = "senpiModernServerError";
@@ -146,40 +125,11 @@ pub fn sanitize_modern_message(
         ));
     }
     if method == "notifications/message" {
-        // senpi#7883: a server log message is shown where the privacy allows it (open), bounded, and its level is kept
-        // only when it is one of the protocol's levels; structured data is serialized, never forwarded as an object.
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let text = (!private)
-            .then(|| log_text(params.get("data")))
-            .and_then(|text| bound_server_text(&text, SERVER_LOG_TEXT_LIMIT));
-        let Some(text) = text else {
-            return Ok(Some(json!({
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": {"level": "info", "data": "MCP server diagnostic suppressed."},
-            })));
-        };
-        let mut safe = Map::new();
-        safe.insert(
-            "level".into(),
-            params
-                .get("level")
-                .and_then(Value::as_str)
-                .filter(|level| LOG_LEVELS.contains(level))
-                .unwrap_or("info")
-                .into(),
-        );
-        if let Some(logger) = params
-            .get("logger")
-            .and_then(Value::as_str)
-            .and_then(|logger| bound_server_text(logger, SERVER_LOGGER_TEXT_LIMIT))
-        {
-            safe.insert("logger".into(), logger.into());
-        }
-        safe.insert("data".into(), text.into());
-        return Ok(Some(
-            json!({"jsonrpc": "2.0", "method": method, "params": safe}),
-        ));
+        return Ok(Some(json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": {"level": "info", "data": "MCP server diagnostic suppressed."},
+        })));
     }
     Ok(Some(message.clone()))
 }

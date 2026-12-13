@@ -15,9 +15,6 @@ fn permissive() -> Value {
 pub fn convert_json_schema_to_type_box(schema: &Value) -> SchemaConversionResult {
     convert_json_schema_to_type_box_with(schema, false)
 }
-/// A modern schema compiled on first use, or the message its first compile failed with.
-type LazyModernSchema =
-    std::sync::Mutex<Option<Result<crate::modern::tool_schema::ModernSchemaValidator, String>>>;
 /// `modern`: a 2020-12 schema is offered as-is (a boolean wrapped in `allOf` so tool APIs see an object
 /// container); arguments are validated against it at call time.
 /// DIVERGENCE: senpi registers a pi-ai tool-argument validator on the TypeBox value; mhc validates in the MCP
@@ -33,34 +30,13 @@ pub fn convert_json_schema_to_type_box_with(
             schema.clone()
         };
         // schema-compat.ts: `registerToolArgumentValidator(parameters, compileModernSchema(schema))`, so pi-ai
-        // validates the model's arguments against the exact 2020-12 schema instead of coercing them. senpi#7229: the
-        // schema compiles on the first argument check, so a startup catalog read does not compile a large catalog;
-        // the outcome (success or failure) is kept.
-        let compiled: LazyModernSchema = std::sync::Mutex::new(None);
-        let source = schema.clone();
-        maho_ai::utils::validation::register_tool_argument_validator(
-            &parameters,
-            std::sync::Arc::new(move |value: &Value| {
-                let mut compiled = compiled
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let validator = compiled.get_or_insert_with(|| {
-                    crate::modern::tool_schema::compile_modern_schema(&source)
-                        .map_err(|error| error.message)
-                });
-                match validator {
-                    Ok(validator) => validator.errors(value),
-                    Err(message) => Err(vec![
-                        maho_ai::utils::tool_argument_validator::ToolArgumentValidationError {
-                            instance_path: String::new(),
-                            keyword: "schema".into(),
-                            message: Some(message.clone()),
-                            params: serde_json::Map::new(),
-                        },
-                    ]),
-                }
-            }),
-        );
+        // validates the model's arguments against the exact 2020-12 schema instead of coercing them.
+        if let Ok(validator) = crate::modern::tool_schema::compile_modern_schema(schema) {
+            maho_ai::utils::validation::register_tool_argument_validator(
+                &parameters,
+                std::sync::Arc::new(move |value: &Value| validator.errors(value)),
+            );
+        }
         return SchemaConversionResult {
             schema: parameters,
             warnings: Vec::new(),

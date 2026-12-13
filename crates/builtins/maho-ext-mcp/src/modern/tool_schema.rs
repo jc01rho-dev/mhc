@@ -119,48 +119,25 @@ pub fn compile_modern_schema(schema: &Value) -> Result<ModernSchemaValidator, Mc
     })
 }
 
-/// Every modern tool's schema, compiled on first use (senpi#7229). A startup catalog read no longer compiles a large
-/// catalog, which froze input for seconds; an invalid tool fails when it is first invoked, with its own name, and its
-/// failure is kept so the same invalid schema is not recompiled on every call.
-pub fn modern_tool_schema_check(tool: &Value) -> Result<(), McpToolSchemaError> {
-    use std::sync::{LazyLock, Mutex};
-    static CHECKS: LazyLock<
-        Mutex<std::collections::HashMap<String, Result<(), McpToolSchemaError>>>,
-    > = LazyLock::new(Default::default);
-    let key = format!(
-        "{}\u{0}{}\u{0}{}",
-        tool.get("name").and_then(Value::as_str).unwrap_or(""),
-        tool.get("inputSchema")
-            .map_or_else(String::new, Value::to_string),
-        tool.get("outputSchema")
-            .map_or_else(String::new, Value::to_string)
-    );
-    let mut checks = CHECKS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(cached) = checks.get(&key) {
-        return cached.clone();
-    }
+/// Reject one unusable definition, never its valid siblings; diagnostics contain no schema or arguments.
+pub fn has_supported_modern_tool_schemas(tool: &Value) -> bool {
     let checked =
         compile_modern_schema(tool.get("inputSchema").unwrap_or(&Value::Null)).and_then(|_| {
             tool.get("outputSchema")
                 .map_or(Ok(()), |output| compile_modern_schema(output).map(|_| ()))
         });
-    if let Err(error) = &checked {
-        let name = tool.get("name").cloned().unwrap_or(Value::Null);
-        maho_ext_api::diagnostic(&format!(
-            "MCP tool {name} skipped: {}: {}",
-            error.code.as_str(),
-            error.message
-        ));
+    match checked {
+        Ok(()) => true,
+        Err(error) => {
+            let name = tool.get("name").cloned().unwrap_or(Value::Null);
+            maho_ext_api::diagnostic(&format!(
+                "MCP tool {name} skipped: {}: {}",
+                error.code.as_str(),
+                error.message
+            ));
+            false
+        }
     }
-    checks.insert(key, checked.clone());
-    checked
-}
-
-/// Reject one unusable definition, never its valid siblings; diagnostics contain no schema or arguments.
-pub fn has_supported_modern_tool_schemas(tool: &Value) -> bool {
-    modern_tool_schema_check(tool).is_ok()
 }
 
 fn check_bounds(schema: &Value) -> Result<(), McpToolSchemaError> {
