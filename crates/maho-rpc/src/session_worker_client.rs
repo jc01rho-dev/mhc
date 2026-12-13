@@ -1007,11 +1007,6 @@ impl SessionWorkerClient {
         });
         (Self { inner, pid: None }, outbox)
     }
-    /// Test-only: installs the snapshot `snapshot()` then reports, as a committed worker snapshot would.
-    #[cfg(test)]
-    pub(crate) fn install_snapshot_for_test(&self, snapshot: WorkerSnapshot) {
-        lock(&self.inner.state).snapshot = Some(snapshot);
-    }
     /// Starts the worker process and its pipe pumps; only the process's actual exit releases ownership.
     pub fn spawn(
         spawn: &SpawnSessionWorker,
