@@ -525,6 +525,7 @@ impl InProcessChildHandle {
             }
             // The start and end of a turn are recorded whether or not a hold is armed yet, so a
             // wake turn that started and ended before the hold looked is still adopted by it.
+            match event_type {
                 Some("agent_start") => {
                     state.starts_seen += 1;
                     // A new turn's observation starts clean, whatever turn it is: the previous
