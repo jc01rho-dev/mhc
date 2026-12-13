@@ -98,8 +98,10 @@ fn malformed_config_is_reported_as_not_loaded() {
 fn untrusted_project_resources_fail() {
     let root = tempfile::tempdir().expect("tempdir");
     let home = root.path().to_string_lossy().into_owned();
-    std::fs::create_dir_all(root.path().join(".omo")).expect("mkdir");
-    std::fs::write(root.path().join(".omo").join("settings.json"), "{}").expect("write");
+    // The project sits below home: home itself is never a project (senpi 243828491f `isHomeOrAboveDir`).
+    let project = root.path().join("project");
+    std::fs::create_dir_all(project.join(".omo")).expect("mkdir");
+    std::fs::write(project.join(".omo").join("settings.json"), "{}").expect("write");
     let env = BTreeMap::from([
         (String::from("HOME"), home.clone()),
         (String::from("USERPROFILE"), home.clone()),
@@ -110,7 +112,7 @@ fn untrusted_project_resources_fail() {
         .join("agent")
         .to_string_lossy()
         .into_owned();
-    let lines = doctor_lines(root.path(), &env, &agent_dir);
+    let lines = doctor_lines(&project, &env, &agent_dir);
     assert!(
         lines
             .iter()
@@ -122,8 +124,9 @@ fn untrusted_project_resources_fail() {
 fn missing_trust_store_does_not_create_agent_directory() {
     let root = tempfile::tempdir().expect("tempdir");
     let home = root.path().to_string_lossy().into_owned();
-    std::fs::create_dir_all(root.path().join(".omo")).expect("mkdir");
-    std::fs::write(root.path().join(".omo").join("settings.json"), "{}").expect("write");
+    let project = root.path().join("project");
+    std::fs::create_dir_all(project.join(".omo")).expect("mkdir");
+    std::fs::write(project.join(".omo").join("settings.json"), "{}").expect("write");
     let env = BTreeMap::from([
         (String::from("HOME"), home.clone()),
         (String::from("USERPROFILE"), home.clone()),
@@ -134,7 +137,7 @@ fn missing_trust_store_does_not_create_agent_directory() {
         .join("agent")
         .to_string_lossy()
         .into_owned();
-    let lines = doctor_lines(root.path(), &env, &agent_dir);
+    let lines = doctor_lines(&project, &env, &agent_dir);
     assert!(
         lines
             .iter()

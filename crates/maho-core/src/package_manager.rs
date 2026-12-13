@@ -8,6 +8,7 @@ use crate::skill_discovery::{
 };
 use crate::source_info::SourceOrigin;
 use crate::source_info::SourceScope;
+use crate::untrusted_project_skills::UntrustedSkill;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -2834,18 +2835,19 @@ impl DefaultPackageManager<'_> {
         // Keep that filesystem wait off the shared host's RPC executor.
         tokio::task::spawn_blocking(move || {
             let mut locations = Vec::new();
-            if trusted {
-                locations.push((project_base.clone(), SourceScope::Project, None));
-                for path in collect_ancestor_agents_skill_dirs(&cwd)
-                    .into_iter()
-                    .filter(|path| path != &user_agents)
-                {
-                    locations.push((
-                        parent_path(&path),
-                        SourceScope::Project,
-                        Some(SkillDiscoveryMode::Agents),
-                    ));
-                }
+            // senpi#8324: an untrusted project still brings its plain instruction-text skills; a
+            // skill that can run code or widen tools waits for trust, and is reported with why.
+            // Every other kind in the project config dir stays trust-gated below.
+            locations.push((project_base.clone(), SourceScope::Project, None));
+            for path in collect_ancestor_agents_skill_dirs(&cwd, trusted)
+                .into_iter()
+                .filter(|path| path != &user_agents)
+            {
+                locations.push((
+                    parent_path(&path),
+                    SourceScope::Project,
+                    Some(SkillDiscoveryMode::Agents),
+                ));
             }
             // The pinned legacy .pi discovery is independent of the current config-dir trust gate.
             if legacy != project_base {
@@ -2858,6 +2860,7 @@ impl DefaultPackageManager<'_> {
                 Some(SkillDiscoveryMode::Agents),
             ));
             let mut paths = paths;
+            let mut untrusted_skills: Vec<UntrustedSkill> = Vec::new();
             for (base, scope, agents) in locations {
                 let settings = if scope == SourceScope::Project {
                     &project_settings
@@ -2875,6 +2878,10 @@ impl DefaultPackageManager<'_> {
                     if agents.is_some() && kind != ResourceType::Skills {
                         continue;
                     }
+                    // The project config dir's non-skill resources stay trust-gated.
+                    if !trusted && kind != ResourceType::Skills && base == project_base {
+                        continue;
+                    }
                     let overrides: Vec<_> = strings(settings.get(kind.as_str()))
                         .into_iter()
                         .filter(|entry| is_override_pattern(entry))
@@ -2884,6 +2891,17 @@ impl DefaultPackageManager<'_> {
                         kind,
                         agents.unwrap_or(SkillDiscoveryMode::Pi),
                     ) {
+                        if kind == ResourceType::Skills && scope == SourceScope::Project && !trusted
+                        {
+                            let reasons =
+                                crate::untrusted_project_skills::untrusted_project_skill_blockers(
+                                    &path,
+                                );
+                            if !reasons.is_empty() {
+                                untrusted_skills.push(UntrustedSkill { path, reasons });
+                                continue;
+                            }
+                        }
                         let enabled = enabled_by_patterns(&path, &overrides, &base);
                         let mut selected = metadata.clone();
                         if kind == ResourceType::Skills {
@@ -2899,6 +2917,8 @@ impl DefaultPackageManager<'_> {
                     }
                 }
             }
+            untrusted_skills.sort_by(|left, right| left.path.cmp(&right.path));
+            paths.untrusted_skills = untrusted_skills;
             paths
         })
         .await
@@ -2933,6 +2953,9 @@ pub struct ResolvedPaths {
     pub prompts: Vec<ResolvedResource>,
     pub themes: Vec<ResolvedResource>,
     pub hooks: Vec<ResolvedResource>,
+    /// Project skills an untrusted project may not load, each with why: they can run code or
+    /// widen tools (senpi#8324).
+    pub untrusted_skills: Vec<UntrustedSkill>,
 }
 
 /// `MissingSourceAction`.
@@ -3210,21 +3233,30 @@ pub fn find_git_repo_root(start_dir: &str) -> Option<String> {
     }
 }
 
-/// senpi collectAncestorAgentsSkillDirs.
-pub fn collect_ancestor_agents_skill_dirs(start_dir: &str) -> Vec<String> {
+/// senpi `collectAncestorAgentsSkillDirs`: `<dir>/.agents/skills` from the cwd up to the git root, or up to the
+/// filesystem root outside a repository. For an untrusted project an ancestor folder that is world-writable (such as
+/// `/tmp`) is left out, since any local user could have created its skills; the cwd's own folder always counts. That
+/// is the rule senpi's `projectSettingsDirectory` applies to the settings folder; upstream does not apply it to
+/// skills (docs/divergences.md SD-24). A trusted project keeps every ancestor, as upstream does.
+pub fn collect_ancestor_agents_skill_dirs(start_dir: &str, project_trusted: bool) -> Vec<String> {
     let mut skill_dirs: Vec<String> = Vec::new();
     let resolved_start_dir = crate::paths::lexical_resolve(start_dir);
     let git_repo_root = find_git_repo_root(&resolved_start_dir);
 
-    let mut dir = resolved_start_dir;
+    let mut dir = resolved_start_dir.clone();
     loop {
-        skill_dirs.push(
-            std::path::Path::new(&dir)
-                .join(".agents")
-                .join("skills")
-                .to_string_lossy()
-                .into_owned(),
-        );
+        let world_writable_ancestor = !project_trusted
+            && dir != resolved_start_dir
+            && crate::nearest_parent_config::is_world_writable_dir_str(&dir);
+        if !world_writable_ancestor {
+            skill_dirs.push(
+                std::path::Path::new(&dir)
+                    .join(".agents")
+                    .join("skills")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
         if git_repo_root.as_deref() == Some(dir.as_str()) {
             break;
         }
@@ -3374,10 +3406,48 @@ mod discovery_tests {
         let nested = repo.join("a").join("b");
         std::fs::create_dir_all(&nested).expect("mkdir");
         std::fs::create_dir_all(repo.join(".git")).expect("mkdir");
-        let dirs = collect_ancestor_agents_skill_dirs(&nested.to_string_lossy());
+        let dirs = collect_ancestor_agents_skill_dirs(&nested.to_string_lossy(), true);
         assert_eq!(dirs.len(), 3);
         assert!(dirs[0].replace('\\', "/").ends_with("a/b/.agents/skills"));
         assert!(dirs[2].replace('\\', "/").ends_with("repo/.agents/skills"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_walk_skips_a_world_writable_ancestor_but_not_the_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        fn has(dirs: &[String], suffix: &str) -> bool {
+            dirs.iter()
+                .any(|dir| dir.replace('\\', "/").ends_with(suffix))
+        }
+        // The walk ends at the repository root, so the fixture's root bounds it below the shared temp folders.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join(".git")).expect("mkdir");
+        let writable = dir.path().join("writable");
+        let project = writable.join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        for folder in [&writable, &project] {
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o777))
+                .expect("chmod");
+        }
+        let project = project.to_string_lossy().into_owned();
+
+        let trusted = collect_ancestor_agents_skill_dirs(&project, true);
+        assert_eq!(trusted.len(), 3, "{trusted:?}");
+        assert!(has(&trusted, "writable/.agents/skills"), "{trusted:?}");
+
+        let untrusted = collect_ancestor_agents_skill_dirs(&project, false);
+        assert_eq!(untrusted.len(), 2, "{untrusted:?}");
+        assert!(!has(&untrusted, "writable/.agents/skills"), "{untrusted:?}");
+        // The cwd's own folder counts even when it is world-writable itself, as does the repository root.
+        assert!(has(&untrusted, "project/.agents/skills"), "{untrusted:?}");
+        assert!(
+            has(
+                &untrusted,
+                &format!("{}/.agents/skills", dir.path().display())
+            ),
+            "{untrusted:?}"
+        );
     }
 }
 

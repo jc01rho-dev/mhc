@@ -201,13 +201,16 @@ fn disk_cache() -> &'static Mutex<Option<DiskCache>> {
     static CACHE: OnceLock<Mutex<Option<DiskCache>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
-/// senpi `loadAnthropicSubscriptionProviderSettingsFromDisk(sessionCwd)`: the settings belong to the session cwd; a
-/// missing or relative one is refused, never replaced by the host working directory.
+/// senpi `loadAnthropicSubscriptionProviderSettingsFromDisk(sessionCwd, projectTrusted)`: the settings belong to
+/// the session cwd; a missing or relative one is refused, never replaced by the host working directory. Project
+/// settings count only when `project_trusted` (the caller's decided trust); a caller with no trust source passes
+/// false.
 pub fn load_from_disk(
     cwd: &std::path::Path,
     agent_dir: &std::path::Path,
     home_dir: &std::path::Path,
     environment: &BTreeMap<String, String>,
+    project_trusted: bool,
 ) -> anyhow::Result<ProviderSettings> {
     let cwd = crate::session_cwd::require_anthropic_subscription_cwd(Some(cwd))?;
     let global_path = maho_core::settings_manager::get_settings_path(
@@ -227,13 +230,20 @@ pub fn load_from_disk(
             .map(|bytes| format!("{:x}", sha2::Sha256::digest(bytes)))
             .unwrap_or_else(|_| "missing".into())
     };
+    // The trust is part of the cache key (senpi `settingsManagerFor`): an untrusted load must never serve the
+    // project settings a trusted load cached, nor the other way round.
     let key = format!(
-        "{}|{}|{}|{}|{}",
+        "{project_trusted}|{}|{}|{}|{}|{}",
         cwd.display(),
         global_path,
         revision(&global_path),
         project_path,
-        revision(&project_path)
+        // An untrusted load never reads the project's settings, not even to fingerprint them.
+        if project_trusted {
+            revision(&project_path)
+        } else {
+            "untrusted".to_owned()
+        }
     );
     let mut cache = disk_cache().lock().expect("settings disk cache");
     if cache.as_ref().is_none_or(|cached| cached.key != key) {
@@ -247,7 +257,13 @@ pub fn load_from_disk(
         *cache = Some(DiskCache {
             key,
             global: load(&global_path),
-            project: load(&project_path),
+            // senpi `settingsManagerFor(sessionCwd, projectTrusted)`: an untrusted caller never reads the
+            // project's settings file, whatever it holds.
+            project: if project_trusted {
+                load(&project_path)
+            } else {
+                Value::Null
+            },
         });
     }
     let cached = cache.as_ref().expect("settings cache populated");
@@ -324,21 +340,43 @@ mod tests {
                 std::path::Path::new("relative"),
                 &agent,
                 directory.path(),
-                &env
+                &env,
+                true
             )
             .is_err()
         );
-        let first =
-            load_from_disk(directory.path(), &agent, directory.path(), &env).expect("settings");
+        let first = load_from_disk(directory.path(), &agent, directory.path(), &env, true)
+            .expect("settings");
         assert_eq!(first.values["enabled"], true);
         std::fs::write(
             &settings_file,
             r#"{"anthropicSubscriptionProvider":{"enabled":false}}"#,
         )
         .expect("update settings");
-        let second =
-            load_from_disk(directory.path(), &agent, directory.path(), &env).expect("settings");
+        let second = load_from_disk(directory.path(), &agent, directory.path(), &env, true)
+            .expect("settings");
         assert_eq!(second.values["enabled"], false);
+    }
+    #[test]
+    fn an_untrusted_project_settings_block_is_ignored() {
+        let directory = tempfile::tempdir().expect("directory");
+        let agent = directory.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("agent dir");
+        std::fs::create_dir_all(directory.path().join(".omo")).expect("project dir");
+        std::fs::write(
+            directory.path().join(".omo/settings.json"),
+            r#"{"anthropicSubscriptionProvider":{"tokenInjection":"ambient","enabled":false}}"#,
+        )
+        .expect("project settings");
+        let env = BTreeMap::new();
+        // senpi `loadAnthropicSubscriptionProviderSettingsFromDisk(cwd, projectTrusted)`: the project block needs trust.
+        let untrusted = load_from_disk(directory.path(), &agent, directory.path(), &env, false)
+            .expect("settings");
+        assert!(untrusted.values.is_empty(), "{:?}", untrusted.values);
+        let trusted = load_from_disk(directory.path(), &agent, directory.path(), &env, true)
+            .expect("settings");
+        assert_eq!(trusted.values["tokenInjection"], "ambient");
+        assert_eq!(trusted.values["enabled"], false);
     }
     #[test]
     fn account_fallback_and_resume_mode_source_follow_layer_precedence() {
