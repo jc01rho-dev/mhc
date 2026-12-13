@@ -29,6 +29,9 @@ pub struct SyncSurfaceFailure {
     pub reason: String,
     pub action: String,
     pub paths: Vec<String>,
+    /// The service refusal code a client can act on (#12123), when the code was on the contract's
+    /// closed list; `None` otherwise.
+    pub code: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +159,7 @@ mod tests {
             reason: reason.to_string(),
             action: action.to_string(),
             paths: Vec::new(),
+            code: None,
         })
     }
 
@@ -220,6 +224,7 @@ mod tests {
                 reason: "A git lock blocks sync.".to_string(),
                 action: "Run /memory unlock /m/.git/index.lock.".to_string(),
                 paths: vec!["/m/.git/index.lock".to_string()],
+                code: None,
             }),
         )));
         let status_ref = current_status.clone();
@@ -237,6 +242,7 @@ mod tests {
             reason: "A git lock blocks sync.".to_string(),
             action: "Run /memory unlock /m/.git/HEAD.lock.".to_string(),
             paths: vec!["/m/.git/HEAD.lock".to_string()],
+            code: None,
         }));
         notifier.changed(Path::new("/repo"), Some(&ui)).await;
         notifier.changed(Path::new("/repo"), Some(&ui)).await;

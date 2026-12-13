@@ -781,6 +781,17 @@ impl Store {
             .collect())
     }
 
+    /// How many objects (uploaded batch bytes) the account holds.
+    pub fn object_count(&self, account: &str) -> Result<u64, StoreError> {
+        self.with(|connection| {
+            Ok(uint(connection.query_row(
+                "SELECT COUNT(*) FROM objects WHERE account = ?1",
+                params![account],
+                |row| row.get::<_, i64>(0),
+            )?))
+        })
+    }
+
     pub fn object(&self, account: &str, object_id: &str) -> Result<Vec<u8>, StoreError> {
         self.with(|connection| {
             connection
@@ -847,6 +858,49 @@ impl Store {
         })
     }
 
+    /// What an append of `base_seq` under `idempotency_key` would meet before any object is read:
+    /// the original seq of a repost, or a stale refusal. `Ok(None)` means it may go ahead. An inline
+    /// append asks this first so a repost or a stale base stores no orphan upload.
+    pub fn precheck_append(
+        &self,
+        account: &str,
+        idempotency_key: Option<&str>,
+        base_seq: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        self.with(|connection| {
+            Self::touch(connection, account)?;
+            Self::append_precheck(connection, account, idempotency_key, base_seq)
+        })
+    }
+
+    // A repost answers its original seq before the base or freeze check: a push resumed after a
+    // crash must not duplicate, and a frozen account must not turn it into a refusal.
+    fn append_precheck(
+        connection: &Connection,
+        account: &str,
+        idempotency_key: Option<&str>,
+        base_seq: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        if let Some(key) = idempotency_key
+            && let Some(existing) = connection
+                .query_row(
+                    "SELECT seq FROM entries WHERE account = ?1 AND batch_id = ?2",
+                    params![account, key],
+                    |row| Ok(uint(row.get::<_, i64>(0)?)),
+                )
+                .optional()?
+        {
+            return Ok(Some(existing));
+        }
+        if Self::rotation_pending(connection, account)? {
+            return Err(StoreError::Stale);
+        }
+        if base_seq != Self::head(connection, account)?.seq {
+            return Err(StoreError::Stale);
+        }
+        Ok(None)
+    }
+
     pub fn append_batch(
         &self,
         device: &DeviceToken,
@@ -855,26 +909,15 @@ impl Store {
         let account = device.account.as_str();
         self.with(|connection| {
             Self::touch(connection, account)?;
-            // A repost answers its original seq before the base or freeze check: a push resumed
-            // after a crash must not duplicate, and a frozen account must not turn it into a refusal.
-            if let Some(key) = &append.idempotency_key
-                && let Some(existing) = connection
-                    .query_row(
-                        "SELECT seq FROM entries WHERE account = ?1 AND batch_id = ?2",
-                        params![account, key],
-                        |row| Ok(uint(row.get::<_, i64>(0)?)),
-                    )
-                    .optional()?
-            {
+            if let Some(existing) = Self::append_precheck(
+                connection,
+                account,
+                append.idempotency_key.as_deref(),
+                append.base_seq,
+            )? {
                 return Ok(existing);
             }
-            if Self::rotation_pending(connection, account)? {
-                return Err(StoreError::Stale);
-            }
-            let head = Self::head(connection, account)?.seq;
-            if append.base_seq != head {
-                return Err(StoreError::Stale);
-            }
+            let head = append.base_seq;
             let digest = connection
                 .query_row(
                     "SELECT digest FROM objects WHERE account = ?1 AND object_id = ?2",

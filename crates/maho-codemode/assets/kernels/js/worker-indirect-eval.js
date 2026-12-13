@@ -1,3 +1,22 @@
+import { isAssignmentExpression } from "./assignment-expression.js";
+import {
+	EXPRESSION_PREFIX_KEYWORDS,
+	IDENTIFIER_RE,
+	isDecimalDigit,
+	isDeclarationContinuation,
+	isExpressionOperator,
+	isIdentifierStart,
+	isLineTerminator,
+	nextSignificantIndex,
+	readIdentifier,
+	REGEX_PREFIX_KEYWORDS,
+	skipBlockComment,
+	skipLineComment,
+	skipNumberLiteral,
+	skipQuotedLiteral,
+	skipRegexLiteral,
+	skipTemplateLiteral,
+} from "./js-source-scan.js";
 import { isKernelGlobal } from "./worker-shadow-guard.js";
 
 export function indirectEval(source, filename) {
@@ -14,31 +33,15 @@ export async function awaitMaybePromise(value) {
 
 export function wrapUserCode(code) {
 	const persistentCode = persistTopLevelDeclarations(code);
-	if (scanTopLevelStatements(persistentCode).hasTopLevelReturn) return `(async () => {\n${persistentCode}\n})()`;
-	return `(async () => {\n${captureLastExpression(persistentCode)}\n})()`;
+	const explicitReturn = scanTopLevelStatements(persistentCode).hasTopLevelReturn;
+	const body = explicitReturn ? persistentCode : captureLastExpression(persistentCode);
+	// Only an expression the kernel returned on the user's behalf is auto-displayed, and only that value is bounded:
+	// an explicit `return` is what the cell asked for, and a bare assignment displays nothing (senpi#8077).
+	const autoDisplay = !explicitReturn && body !== persistentCode;
+	return { source: `(async () => {\n${body}\n})()`, autoDisplay };
 }
 
-const IDENTIFIER_START_RE = /[$_\p{ID_Start}]/u;
-const IDENTIFIER_CONTINUE_RE = /[$_\p{ID_Continue}\u200c\u200d]/u;
-const IDENTIFIER_RE = /^[\p{ID_Start}$_][\p{ID_Continue}\u200c\u200d]*$/u;
 const DECLARATION_KEYWORDS = new Set(["const", "let", "var"]);
-const REGEX_PREFIX_KEYWORDS = new Set([
-	"await",
-	"case",
-	"delete",
-	"do",
-	"else",
-	"in",
-	"instanceof",
-	"new",
-	"of",
-	"return",
-	"throw",
-	"typeof",
-	"void",
-	"yield",
-]);
-const EXPRESSION_PREFIX_KEYWORDS = new Set(["await", "delete", "new", "throw", "typeof", "void", "yield"]);
 
 function persistTopLevelDeclarations(code) {
 	const edits = [];
@@ -558,166 +561,11 @@ function trimPattern(source) {
 	return source.slice(start, end);
 }
 
-function nextSignificantIndex(code, start) {
-	for (let index = start; index < code.length; index += 1) {
-		if (/\s/u.test(code[index])) continue;
-		if (code.startsWith("//", index)) {
-			index = skipLineComment(code, index) - 1;
-			continue;
-		}
-		if (code.startsWith("/*", index)) {
-			index = skipBlockComment(code, index) - 1;
-			continue;
-		}
-		return index;
-	}
-	return code.length;
-}
-
-function isDeclarationContinuation(char) {
-	return char !== undefined && /[.[(,+\-*/%&|^?:<>=!~]/u.test(char);
-}
-
-function isExpressionOperator(char) {
-	return /[=,+\-*/%&|^?:<>!~]/u.test(char);
-}
-
-function isIdentifierStart(char) {
-	return char !== undefined && IDENTIFIER_START_RE.test(char);
-}
-
-function readIdentifier(code, start) {
-	let index = start + 1;
-	while (index < code.length && IDENTIFIER_CONTINUE_RE.test(code[index])) index += 1;
-	return index;
-}
-
-function isDecimalDigit(char) {
-	return char !== undefined && /[0-9]/u.test(char);
-}
-
-function skipNumberLiteral(code, start) {
-	let index = start + 1;
-	while (index < code.length && /[0-9A-Fa-f_xXn.eE]/u.test(code[index])) index += 1;
-	return index;
-}
-
-function skipQuotedLiteral(code, start) {
-	const quote = code[start];
-	for (let index = start + 1; index < code.length; index += 1) {
-		if (code[index] === "\\") {
-			index += 1;
-			continue;
-		}
-		if (code[index] === quote) return index + 1;
-	}
-	return code.length;
-}
-
-function skipTemplateLiteral(code, start) {
-	for (let index = start + 1; index < code.length; index += 1) {
-		const char = code[index];
-		if (char === "\\") {
-			index += 1;
-			continue;
-		}
-		if (char === "`") return index + 1;
-		if (char === "$" && code[index + 1] === "{") {
-			index = skipTemplateExpression(code, index + 2) - 1;
-		}
-	}
-	return code.length;
-}
-
-function skipTemplateExpression(code, start) {
-	let curly = 1;
-	let canStartRegex = true;
-	for (let index = start; index < code.length; index += 1) {
-		const char = code[index];
-		const next = code[index + 1];
-		if (char === "/" && next === "/") {
-			index = skipLineComment(code, index) - 1;
-			continue;
-		}
-		if (char === "/" && next === "*") {
-			index = skipBlockComment(code, index) - 1;
-			continue;
-		}
-		if (char === "'" || char === '"') {
-			index = skipQuotedLiteral(code, index) - 1;
-			canStartRegex = false;
-			continue;
-		}
-		if (char === "`") {
-			index = skipTemplateLiteral(code, index) - 1;
-			canStartRegex = false;
-			continue;
-		}
-		if (char === "/" && canStartRegex) {
-			index = skipRegexLiteral(code, index) - 1;
-			canStartRegex = false;
-			continue;
-		}
-		if (isIdentifierStart(char)) {
-			const end = readIdentifier(code, index);
-			canStartRegex = REGEX_PREFIX_KEYWORDS.has(code.slice(index, end));
-			index = end - 1;
-			continue;
-		}
-		if (char === "{") curly += 1;
-		else if (char === "}" && --curly === 0) return index + 1;
-		canStartRegex = char === "(" || char === "[" || char === "{" || isExpressionOperator(char) || char === ",";
-	}
-	return code.length;
-}
-
-function skipRegexLiteral(code, start) {
-	let inClass = false;
-	for (let index = start + 1; index < code.length; index += 1) {
-		const char = code[index];
-		if (char === "\\") {
-			index += 1;
-			continue;
-		}
-		if (char === "[") {
-			inClass = true;
-			continue;
-		}
-		if (char === "]") {
-			inClass = false;
-			continue;
-		}
-		if (char === "/" && !inClass) {
-			let end = index + 1;
-			while (end < code.length && /[A-Za-z]/u.test(code[end])) end += 1;
-			return end;
-		}
-		if (isLineTerminator(char)) return index;
-	}
-	return code.length;
-}
-
-function skipLineComment(code, start) {
-	for (let index = start + 2; index < code.length; index += 1) {
-		if (isLineTerminator(code[index])) return index;
-	}
-	return code.length;
-}
-
-function isLineTerminator(char) {
-	return char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029";
-}
-
-function skipBlockComment(code, start) {
-	const end = code.indexOf("*/", start + 2);
-	return end < 0 ? code.length : end + 2;
-}
-
 function captureLastExpression(code) {
 	const start = scanTopLevelStatements(code).lastStatementStart;
 	const head = code.slice(0, start);
 	const tail = code.slice(start).trim();
-	if (!tail || isStatementOnly(tail)) return code;
+	if (!tail || isStatementOnly(tail) || isAssignmentExpression(tail)) return code;
 	return `${head}return ${tail.replace(/;+$/u, "")};`;
 }
 

@@ -2161,6 +2161,34 @@ impl TaskManager {
         Ok(outcome)
     }
 
+    /// `task_cancel` for a calling session: it stops only that session's own tasks (the task's
+    /// parent or root session, the rule `task_send` uses). A task outside it reads as not found,
+    /// and a name is looked up among the caller's own tasks first.
+    pub fn cancel_task_scoped(
+        &self,
+        caller_session_id: &str,
+        id_or_name: &str,
+        reason: Option<&str>,
+        options: CancelOptions,
+    ) -> Result<CancelOutcome, SteeringError> {
+        let not_found = || CancelOutcome::NotFound {
+            reason: format!("No task found for \"{id_or_name}\"."),
+        };
+        let own_by_name = self
+            .find_in_session_by_name(caller_session_id, id_or_name)
+            .map(|record| record.task_id);
+        let Some(target) = own_by_name.or_else(|| self.inner.resolve_cancel_id(id_or_name)) else {
+            return Ok(not_found());
+        };
+        let in_scope = self
+            .get(&target)
+            .is_some_and(|record| crate::manager::helpers::in_session(&record, caller_session_id));
+        if !in_scope {
+            return Ok(not_found());
+        }
+        self.cancel_task(&target, reason, options)
+    }
+
     pub fn cancel_task(
         &self,
         id_or_name: &str,

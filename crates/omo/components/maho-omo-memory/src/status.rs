@@ -409,6 +409,7 @@ mod tests {
                     kind: "auth".into(),
                     reason: "Token expired.".into(),
                     action: "Run /login.".into(),
+                    code: None,
                 },
             ))
         });

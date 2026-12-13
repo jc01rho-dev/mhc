@@ -121,6 +121,9 @@ fn reclaim_resident_exclusive(
         };
         return Ok(outcome(&claimed.task_id, kind, &reason));
     }
+    if claimed.status == TaskStatus::Paused {
+        return settle_paused_orphan(context, &claimed, session_path_for);
+    }
     if !is_revivable_status(claimed.status) {
         destroy_resident_task(context, &claimed.task_id, DestroyCause::ReconcileLost, None)?;
         return Ok(outcome(
@@ -169,6 +172,40 @@ fn dispose(context: &LifecycleContext, task_id: &str) -> Result<(), LifecycleErr
         },
     )?;
     Ok(())
+}
+
+/// The one disposition of a paused orphan this host just claimed, for the scoped and the legacy sweep
+/// alike (#12080). A child its own run paused waits for that run's Resume, which restores it from its
+/// transcript under whichever host then owns the run, so it is parked with its claim released instead
+/// of being disposed or marked lost. Without a transcript nothing can restore it, and it is disposed.
+pub fn settle_paused_orphan(
+    context: &LifecycleContext,
+    claimed: &TaskRecord,
+    session_path_for: &SessionPathResolver<'_>,
+) -> Result<ReconcileOutcome, LifecycleError> {
+    let session_path = host_session_resume_path(claimed)
+        .map(PathBuf::from)
+        .or_else(|| session_path_for(&claimed.task_id));
+    if session_path.is_none() {
+        destroy_resident_task(context, &claimed.task_id, DestroyCause::ReconcileLost, None)?;
+        return Ok(outcome(
+            &claimed.task_id,
+            ReconcileOutcomeKind::Resumed,
+            "non-revivable orphan disposed",
+        ));
+    }
+    let residency = if claimed.execution_mode == "process" {
+        ResidencyState::RpcDetached
+    } else {
+        ResidencyState::PersistedOnly
+    };
+    Ok(rollback_or_deferred(
+        context,
+        &claimed.task_id,
+        residency,
+        "run_paused",
+        Some(claimed),
+    ))
 }
 
 pub fn revive_claimed(

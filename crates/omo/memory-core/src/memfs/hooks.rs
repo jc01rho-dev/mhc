@@ -123,9 +123,10 @@ fn atomic_write_executable(path: &Path, content: &[u8]) -> io::Result<()> {
 
     fs::write(&tmp_path, content)?;
 
+    // 0700, not 0755: a memory store is owner-only, so no other user may read or run the hook.
     #[cfg(unix)]
     {
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o700))?;
     }
 
     if fs::rename(&tmp_path, path).is_err() {

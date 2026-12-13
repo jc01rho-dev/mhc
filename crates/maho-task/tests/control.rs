@@ -516,6 +516,98 @@ async fn cancel_running_then_noop_cases() {
     assert_eq!(missing.kind, "not_found");
 }
 
+/// Spec §2 (#15195): `task_cancel` reaches only the caller's own tasks, the rule `task_send` uses.
+/// A task outside that chain reads as not found and is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_reaches_only_the_callers_own_tasks() {
+    let mut fx = Fixture::new(0);
+    let record = fx.start("Long", "hold the line", "owner-session");
+    fx.next_start().await;
+
+    let denied = control::cancel(&fx.manager, &caller("intruder"), &record.id, None).await;
+    assert_eq!(denied.kind, "not_found", "{denied:?}");
+    assert!(denied.is_error());
+    assert_eq!(
+        fx.manager.get(&record.id).expect("record").status,
+        TaskStatus::Running,
+        "an out-of-scope cancel changes nothing"
+    );
+
+    // The owner's root session may cancel it too, as it may message it.
+    let mut nested_request = request(&fx.root, "Nested", "hold", "child-session");
+    nested_request.root_session = Some("root-session".into());
+    let nested = fx.manager.start(nested_request).expect("start");
+    fx.next_start().await;
+    let from_root = control::cancel(&fx.manager, &caller("root-session"), &nested.id, None).await;
+    assert_eq!(from_root.kind, "cancelled", "{from_root:?}");
+    fx.settle(&nested.id).await;
+
+    let own = control::cancel(&fx.manager, &caller("owner-session"), &record.id, None).await;
+    assert_eq!(own.kind, "cancelled", "{own:?}");
+    fx.settle(&record.id).await;
+}
+
+/// Two tasks carry the same name and the other session's holds the bare id; `task_cancel` by name
+/// still reaches the caller's own task (#15195).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_by_name_prefers_the_callers_own_task() {
+    let mut fx = Fixture::new(0);
+    let foreign = fx.start("Same", "hold foreign", "other-session");
+    let own = fx.start("Same", "hold own", "s1");
+    let mut starts = vec![fx.next_start().await, fx.next_start().await];
+    starts.sort();
+    assert_eq!(starts, ["hold foreign", "hold own"], "both runs started");
+    assert_eq!(own.id, "Same-2");
+    assert_eq!(
+        foreign.id, "Same",
+        "the other session's task holds the bare id"
+    );
+    assert_eq!(own.name.as_deref(), foreign.name.as_deref());
+
+    let outcome = control::cancel(&fx.manager, &caller("s1"), "Same", None).await;
+    assert_eq!(outcome.kind, "cancelled", "{outcome:?}");
+    assert_eq!(outcome.details["id"], json!(own.id));
+    fx.settle(&own.id).await;
+    assert_eq!(
+        fx.manager.get(&foreign.id).expect("record").status,
+        TaskStatus::Running,
+        "another session's task of the same name is untouched"
+    );
+
+    let cleanup = control::cancel(&fx.manager, &caller("other-session"), &foreign.id, None).await;
+    assert_eq!(cleanup.kind, "cancelled", "{cleanup:?}");
+    fx.settle(&foreign.id).await;
+}
+
+/// The same preference in `task_send`'s name lookup (#15195): a name resolves to the caller's own
+/// task first, so a message revives it instead of being refused as another session's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_by_name_prefers_the_callers_own_task() {
+    let mut fx = Fixture::new(0);
+    let foreign = fx.start("Same", "hold foreign", "other-session");
+    let own = fx.start("Same", "finish", "s1");
+    let mut starts = vec![fx.next_start().await, fx.next_start().await];
+    starts.sort();
+    assert_eq!(starts, ["finish", "hold foreign"], "both runs started");
+    assert_eq!(own.id, "Same-2");
+    fx.settle(&own.id).await;
+
+    let outcome = control::send(&fx.manager, &caller("s1"), "Same", "keep going", false);
+    assert_eq!(outcome.kind, "revived", "{outcome:?}");
+    assert_eq!(outcome.details["id"], json!(own.id));
+    assert_eq!(fx.next_start().await, "keep going");
+    fx.settle(&own.id).await;
+    assert_eq!(
+        fx.manager.get(&foreign.id).expect("record").status,
+        TaskStatus::Running,
+        "another session's task of the same name is untouched"
+    );
+
+    let cleanup = control::cancel(&fx.manager, &caller("other-session"), &foreign.id, None).await;
+    assert_eq!(cleanup.kind, "cancelled", "{cleanup:?}");
+    fx.settle(&foreign.id).await;
+}
+
 /// Acceptance test 8: a queued task is cancelled before it ever starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_queued_task_never_starts() {

@@ -17,6 +17,8 @@ pub struct PendingJavaScriptRun {
     pub interrupt_result: Option<Value>,
     pub interrupt_ack: Option<tokio::sync::oneshot::Sender<()>>,
     pub settled_by_worker: bool,
+    /// senpi#8167 `loadedPath`: the `%load` path this cell runs.
+    pub loaded_path: Option<String>,
     settlement: tokio::sync::watch::Sender<Option<Result<Value, String>>>,
 }
 
@@ -31,6 +33,8 @@ impl PendingJavaScriptRun {
 #[derive(Default)]
 pub struct JavaScriptRunQueue {
     pub memory: Option<super::kernel_memory_bridge::KernelMemoryBridge>,
+    /// senpi#8106 `JsGlobalsLifecycle`: annotates every worker-settled result.
+    pub globals: super::js_globals_lifecycle::JsGlobalsLifecycle,
     queue: VecDeque<PendingJavaScriptRun>,
     active: Option<PendingJavaScriptRun>,
 }
@@ -58,6 +62,11 @@ impl JavaScriptRunQueue {
     pub fn set_last_host(&mut self, host: Option<crate::tool::types::HostCellExecutor>) {
         if let Some(run) = self.queue.back_mut() {
             run.host_executor = host;
+        }
+    }
+    pub fn set_last_loaded_path(&mut self, loaded_path: Option<String>) {
+        if let Some(run) = self.queue.back_mut() {
+            run.loaded_path = loaded_path;
         }
     }
 
@@ -89,6 +98,7 @@ impl JavaScriptRunQueue {
             interrupt_result: None,
             interrupt_ack: None,
             settled_by_worker: false,
+            loaded_path: None,
             settlement,
         });
         receiver
