@@ -61,6 +61,12 @@ pub enum SendOutcome {
         retryable: bool,
         reason: String,
     },
+    /// The revival prompt may have been taken; inspect the task before sending again.
+    Uncertain {
+        task_id: String,
+        run_epoch: u64,
+        reason: String,
+    },
     Stale {
         task_id: String,
         run_epoch: u64,
@@ -208,6 +214,15 @@ impl SendManager for TaskManager {
             SteeringSendOutcome::Revived { task_id, run_epoch } => SendOutcome::Revived {
                 task_id,
                 run_epoch: u64::try_from(run_epoch).unwrap_or_default(),
+            },
+            SteeringSendOutcome::Uncertain {
+                task_id,
+                run_epoch,
+                reason,
+            } => SendOutcome::Uncertain {
+                task_id,
+                run_epoch: u64::try_from(run_epoch).unwrap_or_default(),
+                reason,
             },
             SteeringSendOutcome::Held {
                 task_id,
@@ -466,6 +481,12 @@ pub enum SendResultDetails {
     Revived {
         task_id: String,
         run_epoch: u64,
+    },
+    /// Delivery could not be confirmed durably; inspect the task before continuing.
+    Uncertain {
+        task_id: String,
+        run_epoch: u64,
+        reason: String,
     },
     Stale {
         task_id: String,

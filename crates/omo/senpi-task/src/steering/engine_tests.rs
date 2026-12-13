@@ -552,7 +552,7 @@ fn a_refused_warm_revival_restores_the_finished_run_and_burns_its_epoch() {
 
 /// #12077: a host session that stops answering mid-prompt may have taken it, so the delivery is
 /// uncertain and the revived run stays: it is never put back as a finished run the child may be
-/// running again.
+/// running again, and no later send replays the same message implicitly.
 #[test]
 fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
     let h = harness();
@@ -564,16 +564,33 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
 
     let outcome = h
         .engine
-        .send_to_task(&SendInput::new(&record.task_id, "second pass"));
+        .send_to_task(&SendInput::new(&record.task_id, "second pass"))
+        .expect("uncertain outcome");
 
     assert!(
-        matches!(&outcome, Err(SteeringError::Host(error)) if is_host_session_unresponsive(error)),
+        matches!(&outcome, SendOutcome::Uncertain { run_epoch: 1, .. }),
         "{outcome:?}"
     );
     let kept = h.load(&record.task_id);
     assert_eq!(kept.status, TaskStatus::Running);
     assert_eq!(kept.notification.run_epoch, 1);
     assert_eq!(kept.burnt_epoch, None);
+    let marker = kept.revive_delivery_uncertain.expect("uncertainty marker");
+    assert_eq!(marker.run_epoch, 1.0);
+    assert_eq!(marker.message_sha256, super::message_sha256("second pass"));
+    // The same message must not be replayed implicitly.
+    let again = send(&h, SendInput::new(&record.task_id, "second pass"));
+    assert!(
+        matches!(again, SendOutcome::Uncertain { run_epoch: 1, .. }),
+        "{again:?}"
+    );
+    assert_eq!(fake.follow_ups(), Vec::<String>::new());
+    // A distinct message may still steer the ordinary running turn.
+    let distinct = send(&h, SendInput::new(&record.task_id, "a different note"));
+    assert!(
+        matches!(distinct, SendOutcome::Steered { .. }),
+        "{distinct:?}"
+    );
 }
 
 /// #12077: a stop accepted while the refused prompt was in flight owns the run's ending: the

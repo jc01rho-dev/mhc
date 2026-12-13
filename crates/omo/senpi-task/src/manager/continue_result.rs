@@ -25,6 +25,13 @@ pub enum ContinueResult {
         reason: String,
         suggestion: String,
     },
+    /// Passed through from any send: nothing counts as delivered and no run advanced. Never written
+    /// back as a finished run — the caller must inspect the task before continuing it.
+    Uncertain {
+        task_id: String,
+        run_epoch: i64,
+        reason: String,
+    },
     /// Passed through from the send: nothing was sent, retry when the session responds.
     Unresponsive {
         task_id: String,
@@ -67,6 +74,15 @@ pub fn to_continue_result(outcome: SendOutcome) -> ContinueResult {
             task_id,
             status: TaskStatus::Running,
             delivered: ContinueDelivery::Revive,
+        },
+        SendOutcome::Uncertain {
+            task_id,
+            run_epoch,
+            reason,
+        } => ContinueResult::Uncertain {
+            task_id,
+            run_epoch,
+            reason,
         },
         SendOutcome::Held { task_id, .. } => ContinueResult::Continued {
             task_id,

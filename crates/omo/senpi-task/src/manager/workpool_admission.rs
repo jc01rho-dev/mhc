@@ -632,6 +632,18 @@ impl WorkpoolAdmission for ManagerWorkpoolAdmission {
                         ));
                         return;
                     }
+                    Ok(SendOutcome::Uncertain { reason, .. }) => {
+                        // The revival may have landed: the worker owns its slot now (`transferred`)
+                        // and recovery never replays it, so only the admission fails uncertain.
+                        request.event(event(
+                            request.as_ref(),
+                            crate::workpool::types::WorkpoolEventKind::AdmissionFailed,
+                            &task_id,
+                            epoch,
+                            Some((WorkpoolErrorCode::DeliveryUncertain, reason)),
+                        ));
+                        return;
+                    }
                     Ok(SendOutcome::Unresponsive { reason, .. }) => {
                         // Nothing was sent: the worker's session is unresponsive, so admission
                         // is refused with the send's reason (TS refusal(): unresponsive).

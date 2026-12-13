@@ -380,6 +380,10 @@ fn paused_orphan_without_a_transcript_is_disposed() {
         .find(|outcome| outcome.task_id == "st_0000a001")
         .expect("outcome");
     assert_eq!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::Resumed
+    );
+    assert_eq!(
         outcome.reason.as_deref(),
         Some("non-revivable orphan disposed")
     );
@@ -510,4 +514,68 @@ fn legacy_sweep_claims_a_paused_process_orphan_then_parks_it_detached() {
         "{:?}",
         again.outcomes
     );
+}
+
+/// #12080: the legacy sweep parks a paused orphan BEFORE any provisional-exit loss. Upstream
+/// (`lifecycle/reconcile.ts`) orders it the same way: a run-paused child waits for its run's Resume,
+/// which restores it from its transcript, so a stale provisional exit cannot lose it first.
+/// Seed default mode is in-process (RpcDetached would need a process record), so the parked residency
+/// is PersistedOnly here; the claim-and-park shape is the same as the scoped sweep.
+#[test]
+fn legacy_sweep_parks_a_paused_orphan_with_a_provisional_exit_instead_of_losing_it() {
+    let temp = temp_store();
+    let registry = Arc::new(FakeRegistry::default());
+    let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
+    deps.signaller = Some(FakeSignaller::alive([]));
+    deps.respawn = Some(Arc::new(|_, _| {
+        panic!("a paused orphan must be parked, never revived")
+    }));
+    deps.reattach = Some(Arc::new(|_, _| panic!("paused child must not attach")));
+    let lifecycle = create_task_lifecycle(deps);
+    let seeded = seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000a003",
+            status: Some(TaskStatus::Paused),
+            ..Default::default()
+        },
+    );
+    let mut with_exit = seeded;
+    with_exit.provisional_exit = Some(crate::state::ProvisionalExit {
+        observed_at: iso(0),
+        run_epoch: 0,
+        code: Some(1),
+        signal: None,
+    });
+    temp.store.replace(&with_exit).expect("seed exit");
+    let directory =
+        crate::lifecycle::reconcile::child_session_dir(temp.store.state_dir(), "st_0000a003");
+    std::fs::create_dir_all(&directory).expect("sessions");
+    std::fs::write(directory.join("child.jsonl"), "{}\n").expect("transcript");
+
+    let result = lifecycle
+        .reconcile_on_session_start(None)
+        .expect("reconcile");
+
+    let outcome = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.task_id == "st_0000a003")
+        .expect("outcome");
+    assert_eq!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::Deferred
+    );
+    assert_eq!(outcome.reason.as_deref(), Some("run_paused"));
+    let parked = temp
+        .store
+        .load("st_0000a003")
+        .expect("load")
+        .expect("child");
+    assert_eq!(parked.status, TaskStatus::Paused);
+    assert_eq!(parked.residency_state, ResidencyState::PersistedOnly);
+    assert_eq!(parked.host_pid, None);
+    assert_eq!(parked.residency_claim, None);
+    assert!(parked.provisional_exit.is_some());
+    assert!(!read_events(&temp.store, "st_0000a003").contains(&"reconcile_lost".into()));
 }

@@ -4,6 +4,8 @@
 //! `pending_steering`, so the queue survives a restart and drains in persisted order when the
 //! child launches. The record is the single source of truth - no in-memory shadow.
 
+use sha2::{Digest, Sha256};
+
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -21,13 +23,15 @@ use crate::manager::child_handle::InputIdentity;
 use crate::runners::rpc_host::session_wire::is_host_session_unresponsive;
 use crate::shared::iso_from_ms;
 use crate::state::{
-    CancelRequest, DeliverAs, Messageability, PendingSteeringEntry, ResidencyState, TaskRecord,
-    TaskStatus, TaskTransition, accepted_stop_owns_run, burn_undone_run, messageability,
-    next_run_epoch,
+    CancelRequest, DeliverAs, Messageability, PendingSteeringEntry, ResidencyState,
+    ReviveDeliveryUncertainty, TaskRecord, TaskStatus, TaskTransition, accepted_stop_owns_run,
+    burn_undone_run, messageability, next_run_epoch,
 };
 use crate::store::PersistedTaskEvent;
 
 const TASK_OUTPUT_SUGGESTION: &str = "Use task_output to read the final result.";
+/// Shown when a revival prompt's delivery could not be confirmed (senpi `deliveryUncertain`).
+const UNCERTAIN_DELIVERY_REASON: &str = "Message delivery could not be confirmed durably; inspect task_output before continuing. Do not resend automatically; inspect task_output and explicitly resolve the recorded delivery first.";
 const NOT_FOUND_SUGGESTION: &str =
     "Use /tasks to see available tasks, or task_output to read a known task.";
 
@@ -225,6 +229,24 @@ impl SteeringEngine {
             return outcome;
         }
         let deliver_as = input.deliver_as.unwrap_or(DEFAULT_SEND_DELIVERY);
+        // A retained uncertain revival batch is never replayed implicitly: an ordinary running turn
+        // without one still accepts distinct steering, but the same message, a non-running record,
+        // or a queued batch stays blocked until the delivery is resolved.
+        if let Some(uncertain) = &record.revive_delivery_uncertain
+            && (record.status != TaskStatus::Running
+                || record
+                    .pending_steering
+                    .as_deref()
+                    .is_some_and(|queue| !queue.is_empty())
+                || (uncertain.run_epoch as i64 == record.notification.run_epoch
+                    && uncertain.message_sha256 == message_sha256(&input.message)))
+        {
+            return Ok(SendOutcome::Uncertain {
+                task_id: record.task_id.clone(),
+                run_epoch: uncertain.run_epoch as i64,
+                reason: UNCERTAIN_DELIVERY_REASON.to_string(),
+            });
+        }
         if record.status == TaskStatus::Pending {
             return self.enqueue_pending(&record, &input.message, deliver_as);
         }
@@ -350,14 +372,18 @@ impl SteeringEngine {
         )?;
         if let Err(error) = handle.follow_up(&input.message) {
             // An unresponsive host session may have taken the prompt before it stopped answering:
-            // the revived run is kept (the child may be running it), never put back as finished.
-            // Only a refusal that says the prompt was not taken restores the finished run.
+            // the delivery is uncertain, so the revived run stays under a durable uncertainty
+            // marker and is never put back as finished. Only a refusal proves the prompt was not
+            // taken and restores the finished run.
             if is_host_session_unresponsive(&error) {
-                utils::logger::log(
-                    "senpi-task warm revival prompt delivery is uncertain; the revived run is kept",
-                    Some(&json!({ "taskId": record.task_id, "runEpoch": run_epoch })),
-                );
-            } else if let Some(terminal) = terminal_before_revival.as_ref() {
+                self.mark_uncertain_delivery(&record.task_id, run_epoch, &input.message);
+                return Ok(SendOutcome::Uncertain {
+                    task_id: record.task_id.clone(),
+                    run_epoch,
+                    reason: UNCERTAIN_DELIVERY_REASON.to_string(),
+                });
+            }
+            if let Some(terminal) = terminal_before_revival.as_ref() {
                 self.restore_refused_warm_revival(terminal, &revived);
             }
             return Err(SteeringError::Host(error));
@@ -371,6 +397,8 @@ impl SteeringEngine {
         {
             return Ok(stale_send(&acknowledged));
         }
+        // The prompt was acknowledged: resolve any uncertainty marker this run wrote.
+        self.clear_uncertainty_after_ack(&record.task_id, run_epoch);
         (self.port.reacquire_for_revive)(&record.task_id);
         Ok(SendOutcome::Revived {
             task_id: record.task_id,
@@ -868,14 +896,72 @@ impl SteeringEngine {
             }
             let mut restored = terminal.clone();
             restored.pending_steering = fresh.pending_steering.clone();
+            restored.updated_at = self.now_iso();
             // The undone epoch was issued (the revived event names it), so it is burnt exactly as the
             // cold rollback burns it.
-            burn_undone_run(restored, fresh)
+            let restored = burn_undone_run(restored, fresh);
+            restored
         });
+        // The restore moved the record, so the event log must say its run ended refused, not leave
+        // the revived run looking open.
+        self.event(
+            &terminal.task_id,
+            "revived_refused",
+            json!({ "run_epoch": revived.notification.run_epoch }),
+        )
+        .ok();
         if let Err(error) = result {
             utils::logger::log(
                 "senpi-task warm revival restore failed",
                 Some(&json!({ "taskId": terminal.task_id, "error": error.to_string() })),
+            );
+        }
+    }
+
+    /// Durable marker for a revival prompt whose delivery could not be confirmed: the child may be
+    /// running it, so no later send replays it implicitly. Fenced on the epoch this revival wrote.
+    fn mark_uncertain_delivery(&self, task_id: &str, run_epoch: i64, message: &str) {
+        let result = self.port.store.mutate(task_id, |fresh| {
+            if fresh.status != TaskStatus::Running || fresh.notification.run_epoch != run_epoch {
+                return fresh.clone();
+            }
+            TaskRecord {
+                revive_delivery_uncertain: Some(ReviveDeliveryUncertainty {
+                    run_epoch: run_epoch as f64,
+                    message_sha256: message_sha256(message),
+                }),
+                ..fresh.clone()
+            }
+        });
+        if let Err(error) = result {
+            utils::logger::log(
+                "senpi-task warm revival uncertainty mark failed",
+                Some(&json!({ "taskId": task_id, "error": error.to_string() })),
+            );
+        }
+    }
+
+    /// Only the marker this run wrote is resolved; a queued batch this delivery did not carry
+    /// (queued before it, or while the prompt was in flight) stays owed.
+    fn clear_uncertainty_after_ack(&self, task_id: &str, run_epoch: i64) {
+        let result = self.port.store.mutate(task_id, |fresh| {
+            if fresh.notification.run_epoch != run_epoch
+                || fresh
+                    .revive_delivery_uncertain
+                    .as_ref()
+                    .is_none_or(|marker| marker.run_epoch as i64 != run_epoch)
+            {
+                return fresh.clone();
+            }
+            TaskRecord {
+                revive_delivery_uncertain: None,
+                ..fresh.clone()
+            }
+        });
+        if let Err(error) = result {
+            utils::logger::log(
+                "senpi-task warm revival uncertainty clear failed",
+                Some(&json!({ "taskId": task_id, "error": error.to_string() })),
             );
         }
     }
@@ -1010,6 +1096,11 @@ fn fold_prior_runs_cost(record: &TaskRecord) -> Option<f64> {
         .unwrap_or(0.0);
     let total = record.prior_runs_cost_usd.unwrap_or(0.0) + finished;
     (total > 0.0).then_some(total)
+}
+
+/// sha256 hex of a message, the durable identity an uncertain revival batch is fenced on.
+fn message_sha256(message: &str) -> String {
+    format!("{:x}", Sha256::digest(message.as_bytes()))
 }
 
 /// run_stats describes the FINISHED run, so it is dropped with the terminal fields.

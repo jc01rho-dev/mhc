@@ -648,6 +648,8 @@ fn delivered_reference(
         SendOutcome::OneShotAgent { message, .. } => return Err(failure("SendRefused", &message)),
         // Nothing was sent: the child's host session is not running.
         SendOutcome::Unresponsive { reason, .. } => return Err(failure("SendRefused", &reason)),
+        // The prompt may have landed: never report it delivered, and never claim it was refused.
+        SendOutcome::Uncertain { reason, .. } => return Err(failure("SendRefused", &reason)),
     }
     Ok(delivered)
 }

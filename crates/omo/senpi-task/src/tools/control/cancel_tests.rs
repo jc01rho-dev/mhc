@@ -14,7 +14,8 @@ use crate::tools::control::cancel::{
 use crate::tools::control::send::run_task_send;
 use crate::tools::control::send_schema::{TaskSendInput, TaskSendMessage};
 use crate::tools::control::types::{
-    CancelManager, CancelOutcome, CancelResultDetails, SendResultDetails,
+    CancelManager, CancelOutcome, CancelResultDetails, SendResultDetails, SessionIdCarrier,
+    SessionIdSource,
 };
 
 fn start_running(harness: &Harness) -> String {
@@ -53,6 +54,7 @@ fn given_the_task_cancel_tool_when_created_then_it_exposes_custom_call_and_resul
 
     let tool = create_task_cancel_tool(TaskCancelDeps {
         manager: Arc::new(harness.manager.clone()) as Arc<dyn CancelManager>,
+        resolve_caller_session_id: None,
     });
 
     // Rust analogue of `typeof tool.renderCall === "function"`: the methods exist and resolve.
@@ -175,6 +177,7 @@ fn given_the_task_cancel_tool_when_reading_its_description_then_it_names_the_ter
 
     let description = create_task_cancel_tool(TaskCancelDeps {
         manager: Arc::new(harness.manager.clone()) as Arc<dyn CancelManager>,
+        resolve_caller_session_id: None,
     })
     .description;
 
@@ -265,4 +268,170 @@ fn given_the_calling_session_when_the_tool_cancels_then_the_scoped_entry_point_g
     run_task_cancel_as(&manager, &by_name, None);
 
     assert_eq!(*manager.calls.lock().unwrap(), vec!["ses_caller:worker"]);
+}
+
+struct P1Session;
+
+impl SessionIdSource for P1Session {
+    fn get_session_id(&self) -> String {
+        "p1".to_string()
+    }
+}
+
+struct P1Carrier {
+    session: P1Session,
+}
+
+impl SessionIdCarrier for P1Carrier {
+    fn session_manager(&self) -> &dyn SessionIdSource {
+        &self.session
+    }
+}
+
+/// The model-facing tool takes its caller from the carrier the way `task_send` does: it cancels the
+/// caller's own task, and no other session's — never the unscoped path.
+#[test]
+fn given_the_task_cancel_tool_when_executed_with_a_session_carrier_then_only_the_callers_task_is_cancelled()
+ {
+    let harness = default_manager();
+    let task_id = start_running(&harness);
+    let tool = create_task_cancel_tool(TaskCancelDeps {
+        manager: Arc::new(harness.manager.clone()) as Arc<dyn CancelManager>,
+        resolve_caller_session_id: None,
+    });
+    let by_id = TaskCancelInput {
+        task_id: Some(task_id.clone()),
+        ..TaskCancelInput::default()
+    };
+
+    let own = tool.execute("call-1", &by_id, &P1Carrier { session: P1Session });
+    // p1 owns the task, so this first pass cancels it; a foreign carrier must not.
+    assert_eq!(own.details.kind(), "cancelled");
+    assert_eq!(status_str(&harness, &task_id), Some("cancelled"));
+
+    let harness = default_manager();
+    let task_id = start_running(&harness);
+    let tool = create_task_cancel_tool(TaskCancelDeps {
+        manager: Arc::new(harness.manager.clone()) as Arc<dyn CancelManager>,
+        resolve_caller_session_id: None,
+    });
+    let by_id = TaskCancelInput {
+        task_id: Some(task_id.clone()),
+        ..TaskCancelInput::default()
+    };
+
+    let denied = tool.execute(
+        "call-2",
+        &by_id,
+        &RecordingCarrier {
+            session: RecordingSession("intruder".to_string()),
+        },
+    );
+    assert_eq!(denied.details.kind(), "not_found");
+    assert_eq!(status_str(&harness, &task_id), Some("running"));
+}
+
+struct RecordingSession(String);
+
+impl SessionIdSource for RecordingSession {
+    fn get_session_id(&self) -> String {
+        self.0.clone()
+    }
+}
+
+struct RecordingCarrier {
+    session: RecordingSession,
+}
+
+impl SessionIdCarrier for RecordingCarrier {
+    fn session_manager(&self) -> &dyn SessionIdSource {
+        &self.session
+    }
+}
+
+/// Name resolution prefers the caller's own task, and the owner's root session may cancel by name.
+#[test]
+fn given_same_named_tasks_when_the_caller_cancels_by_name_then_the_callers_own_task_is_cancelled() {
+    let harness = default_manager();
+    let start = |parent: &str| {
+        let spec = ManagerStartSpec {
+            parent_session_id: parent.to_string(),
+            name: Some("worker".to_string()),
+            ..base_spec()
+        };
+        let task = started(harness.manager.start(&spec));
+        harness.in_process.wait_handle(&task.task_id);
+        task.task_id
+    };
+    let foreign_id = start("other");
+    let own_id = start("p1");
+
+    let result = run_task_cancel_as(
+        &harness.manager,
+        &TaskCancelInput {
+            name: Some("worker".to_string()),
+            ..TaskCancelInput::default()
+        },
+        Some("p1"),
+    );
+
+    assert_eq!(result.details.kind(), "cancelled");
+    assert_eq!(status_str(&harness, &own_id), Some("cancelled"));
+    assert_eq!(status_str(&harness, &foreign_id), Some("running"));
+}
+
+#[test]
+fn given_a_task_whose_exact_id_is_the_callers_own_name_when_the_caller_cancels_by_id_then_the_own_task_is_cancelled()
+ {
+    let harness = default_manager();
+    let own_spec = ManagerStartSpec {
+        parent_session_id: "p1".to_string(),
+        ..base_spec()
+    };
+    let own = started(harness.manager.start(&own_spec));
+    harness.in_process.wait_handle(&own.task_id);
+    let foreign_spec = ManagerStartSpec {
+        parent_session_id: "other".to_string(),
+        name: Some(own.task_id.clone()),
+        ..base_spec()
+    };
+    let foreign = started(harness.manager.start(&foreign_spec));
+    harness.in_process.wait_handle(&foreign.task_id);
+
+    let result = run_task_cancel_as(
+        &harness.manager,
+        &TaskCancelInput {
+            task_id: Some(own.task_id.clone()),
+            ..TaskCancelInput::default()
+        },
+        Some("p1"),
+    );
+
+    assert_eq!(result.details.kind(), "cancelled");
+    assert_eq!(status_str(&harness, &own.task_id), Some("cancelled"));
+    assert_eq!(status_str(&harness, &foreign.task_id), Some("running"));
+}
+
+#[test]
+fn given_a_task_whose_root_session_calls_when_it_cancels_by_id_then_the_child_is_cancelled() {
+    let harness = default_manager();
+    let mut spec = base_spec();
+    spec.parent_session_id = "child-1".to_string();
+    spec.root_session_id = Some("root-1".to_string());
+    let task = started(harness.manager.start(&spec));
+    harness.in_process.wait_handle(&task.task_id);
+    let record = harness.manager.get(&task.task_id).expect("record");
+    assert_eq!(record.root_session_id, "root-1");
+
+    let result = run_task_cancel_as(
+        &harness.manager,
+        &TaskCancelInput {
+            task_id: Some(task.task_id.clone()),
+            ..TaskCancelInput::default()
+        },
+        Some("root-1"),
+    );
+
+    assert_eq!(result.details.kind(), "cancelled");
+    assert_eq!(status_str(&harness, &task.task_id), Some("cancelled"));
 }
