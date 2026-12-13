@@ -1507,6 +1507,8 @@ impl McpService {
                 if state == crate::connection::ServerConnectionState::Connected {
                     return Ok(());
                 }
+                // Upstream TERMINAL_CONNECTION_STATES: states a connection does not leave without a new attach or a
+                // manual reconnect. The enum has no Failed/Error variant; Degraded reconnects on a schedule.
                 if matches!(
                     state,
                     crate::connection::ServerConnectionState::Disabled
