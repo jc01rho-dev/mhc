@@ -30,20 +30,20 @@ fn comfortable_model_matches_fixture_budget() {
     let p = project("faux", "faux-comfortable", 200000, 32000, 25000.);
     assert_eq!(p.system_prompt_tokens, 15.);
     assert_eq!(p.active_tool_schema_tokens, 88.);
-    assert_eq!(p.required_tokens, 99179.);
+    assert_eq!(p.required_tokens, 115563.);
     assert!(p.usable);
 }
 #[test]
 fn small_switch_has_exact_shortfall() {
     let p = project("faux", "faux-shortfall", 48000, 8000, 25000.);
-    assert_eq!(p.required_tokens, 65871.);
-    assert_eq!(p.shortfall_tokens, 17871.);
+    assert_eq!(p.required_tokens, 82255.);
+    assert_eq!(p.shortfall_tokens, 34255.);
     assert!(!p.usable);
 }
 #[test]
 fn empty_session_removes_live_context_shortfall() {
-    let p = project("faux", "faux-shortfall", 48000, 8000, 0.);
-    assert_eq!(p.required_tokens, 40871.);
+    let p = project("faux", "faux-shortfall", 64000, 8000, 0.);
+    assert_eq!(p.required_tokens, 57255.);
     assert!(p.usable);
 }
 #[test]
@@ -125,7 +125,7 @@ fn pending_switch_targets_its_own_keep_recent_geometry() {
 }
 #[test]
 fn resume_slice_fits_without_mutating_transcript() {
-    let p = project("faux", "small", 48000, 8000, 25000.);
+    let p = project("faux", "small", 64000, 8000, 25000.);
     let entries:Vec<_>=(0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {None} else {Some(format!("e{}",i-1))},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"x".repeat(6000),"timestamp":i}})).collect();
     let before = entries.clone();
     let slice = maho_ext_compaction::resume_slice::plan_resume_slice(&entries, &p).expect("slice");
@@ -149,7 +149,7 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
     drop(session);
     let mut reopened = SessionManager::open(&file, Some(path), None, None).expect("open");
     let transcript = reopened.entries();
-    let projection = project("faux", "small", 48000, 8000, 25000.);
+    let projection = project("faux", "small", 64000, 8000, 25000.);
     let plan = plan_resume_slice(&reopened.branch(None), &projection).unwrap();
     reopened.append_compaction(
         &plan.summary,
