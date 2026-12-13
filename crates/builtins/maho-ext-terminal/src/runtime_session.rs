@@ -785,10 +785,13 @@ impl TerminalRuntimeSession {
         Ok(())
     }
     /// session.ts `stop()`: the default SIGTERM (registry-session.ts `DEFAULT_SIGNAL`), letting the
-    /// process tree clean up before a caller escalates to `kill`. The whole descendant tree is signalled,
-    /// not only the process group (senpi#7863).
+    /// process tree clean up before a caller escalates to `kill`. Only the process group is signalled: `stop` is the
+    /// polite step whose caller waits for the session to settle, so a session that ignores it must stay observable as
+    /// `stopping` (registry.test.ts "keeps a stopped-but-live session in stopping state until exit is observed").
+    /// The whole descendant tree is signalled by `kill`, which is what an abort, a timeout and a teardown use
+    /// (senpi#7863).
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
-        self.signal_tree("SIGTERM")
+        self.signal("SIGTERM")
     }
     pub fn kill(&mut self) -> Result<(), RuntimeError> {
         self.signal_tree("SIGKILL")

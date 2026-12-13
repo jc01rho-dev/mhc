@@ -1139,10 +1139,7 @@ mod tests {
     /// readable stat the `kill(pid, 0)` answer is used.
     #[cfg(target_os = "linux")]
     fn escaped_is_gone(pid_file: &std::path::Path) -> bool {
-        let Some(pid) = std::fs::read_to_string(pid_file)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-        else {
+        let Some(pid) = escaped_pid(pid_file) else {
             return true;
         };
         if escaped_is_zombie(pid) {
@@ -1152,6 +1149,28 @@ mod tests {
             nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
             Err(nix::errno::Errno::ESRCH)
         )
+    }
+    /// The escaped pid the command recorded, if it recorded one.
+    #[cfg(target_os = "linux")]
+    fn escaped_pid(pid_file: &std::path::Path) -> Option<i32> {
+        std::fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+    }
+    /// Bounded wait for the escaped pid to die, as upstream does (`GONE_DEADLINE_MS` 5000, `POLL_MS` 50): a signal is
+    /// delivered asynchronously, so the tool returning is not the same instant as the process being gone.
+    #[cfg(target_os = "linux")]
+    fn wait_escaped_gone(pid_file: &std::path::Path) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5000);
+        loop {
+            if escaped_is_gone(pid_file) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
     /// `/proc/<pid>/stat` reports `Z` (or `X`, a dying process) once the process has no code left to run.
     #[cfg(target_os = "linux")]
@@ -1206,7 +1225,7 @@ mod tests {
         assert_eq!(result.is_error, Some(true));
         assert!(text_of(&result).contains("Command aborted"));
         assert!(
-            escaped_is_gone(&pid_file),
+            wait_escaped_gone(&pid_file),
             "the abort must kill the escaped descendant too (senpi#7863)"
         );
         kill_escaped(&pid_file);
@@ -1235,7 +1254,7 @@ mod tests {
             text_of(&result)
         );
         assert!(
-            escaped_is_gone(&pid_file),
+            wait_escaped_gone(&pid_file),
             "the timeout must kill the escaped descendant too (senpi#7863)"
         );
         kill_escaped(&pid_file);

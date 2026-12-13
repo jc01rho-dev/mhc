@@ -1647,15 +1647,11 @@ mod tests {
     async fn teardown_continues_past_a_session_whose_pty_outlives_sigkill()
     -> Result<(), ManagerError> {
         let mut manager = TerminalManager::new(2);
-        // `stop` now signals the whole descendant tree (senpi#7863), so a plain shell would exit at once and there
-        // would be no stopped-but-live session to observe. The shell ignores SIGTERM (which cannot be trapped out of
-        // SIGKILL), so it stays registered and unsettled exactly like the registry test's mock session; the escaped
-        // `setsid` child keeps holding the PTY open until teardown escalates.
         let stuck = manager.create(
             "stuck",
-            PtySessionOptions::new("/bin/sh").arg("-c").arg(
-                "stty -echo; trap '' TERM; setsid sh -c \"printf 'ready\\\\n'; exec sleep 20\" & while :; do sleep 0.2; done",
-            ),
+            PtySessionOptions::new("/bin/sh")
+                .arg("-c")
+                .arg("stty -echo; setsid sh -c \"printf 'ready\\\\n'; exec sleep 20\" & wait"),
         )?;
         let other = manager.create(
             "other",
