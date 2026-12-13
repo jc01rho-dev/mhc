@@ -26,12 +26,11 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process"] }
 
-# Mirrors the workspace lints with `unsafe_code = "deny"`: `darwin_process_table`'s libproc/`sysctl` binding
-# (`target_os = "macos"`) calls `libc` under a module-scoped allow with SAFETY notes, as `maho-core` and
-# `maho-rpc` do for their own darwin and Win32 probes.
-# Cargo will not inherit workspace lints and override one in the same manifest, so the workspace lint set is
-# restated here (unsafe_code, unwrap_used from the workspace root) with only unsafe_code relaxed to deny for
-# the macOS libproc binding. Keep these two tables in sync with [workspace.lints] at the workspace root.
+# Cargo will not inherit workspace lints and override one in the same manifest, so the workspace
+# lint set is restated here with only unsafe_code relaxed to deny: `darwin_process_table`'s libproc/`sysctl`
+# binding (`target_os = "macos"`) calls `libc` under a module-scoped allow with SAFETY notes, as `maho-core`
+# and `maho-rpc` do for their own darwin and Win32 probes. `scripts/check-workspace-lints.py` fails when the
+# workspace lint set changes without this restatement following it.
 [lints.rust]
 unsafe_code = "deny"
 
