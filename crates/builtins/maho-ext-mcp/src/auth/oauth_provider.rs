@@ -309,6 +309,25 @@ impl McpOAuthProvider {
         &self,
         metadata: &Value,
     ) -> Result<Option<Value>, OAuthRequestError> {
+        // A flow in flight uses the registration staged for its own redirect URI (senpi#6339): the signed-in client
+        // may not name it, and using that one would redeem a code issued to the staged client — a configured id for
+        // this run must not mask the staged one either.
+        if self.flow_in_flight() {
+            let store = self.store.clone();
+            let redirect = self.redirect_url.clone();
+            if let Some(staged) = spawn_store(move || {
+                Ok(store.read()?.and_then(|record| {
+                    record
+                        .pending_client_info
+                        .clone()
+                        .filter(|info| registration_names_redirect(info, redirect.as_deref()))
+                }))
+            })
+            .await?
+            {
+                return Ok(Some(staged));
+            }
+        }
         if let Some(info) = self
             .configured_client_information(Some(metadata))
             .map_err(|error| OAuthRequestError::Flow(Box::new(error)))?
@@ -317,22 +336,11 @@ impl McpOAuthProvider {
         }
         let store = self.store.clone();
         let secret = self.client_secret.clone();
-        // A flow in flight uses the registration staged for its own redirect URI (senpi#6339): the signed-in client
-        // may not name it, and using that one would redeem a code issued to the staged client.
-        let flow_in_flight = self.flow_in_flight();
-        let redirect = self.redirect_url.clone();
         spawn_store(move || {
-            let record = store.read()?;
-            let staged = record.as_ref().and_then(|record| {
-                record.pending_client_info.clone().filter(|info| {
-                    flow_in_flight && registration_names_redirect(info, redirect.as_deref())
-                })
-            });
-            Ok(staged.or_else(|| {
-                record
-                    .and_then(|r| r.client_info)
-                    .map(|info| Self::with_configured_secret(info, secret.as_deref()))
-            }))
+            Ok(store
+                .read()?
+                .and_then(|r| r.client_info)
+                .map(|info| Self::with_configured_secret(info, secret.as_deref())))
         })
         .await
     }
