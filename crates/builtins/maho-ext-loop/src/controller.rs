@@ -306,7 +306,9 @@ impl NativeLoopController {
                 return Ok(());
             }
             ExtensionEvent::Input(input) => {
-                if input.source != InputSource::Extension {
+                if input.source != InputSource::Extension
+                    && input.source != InputSource::SessionControl
+                {
                     session.runtime.attribution.clear();
                     self.publish(session);
                 }

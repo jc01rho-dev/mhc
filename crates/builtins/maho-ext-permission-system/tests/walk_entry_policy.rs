@@ -33,6 +33,7 @@ fn text(path: &Path) -> String {
 }
 fn deny(permission: &str, pattern: &str) -> Rule {
     Rule {
+        preset: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action: Action::Deny,

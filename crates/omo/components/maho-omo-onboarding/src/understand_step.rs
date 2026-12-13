@@ -13,6 +13,7 @@ use maho_ext_api::ModelRegistry;
 use memory_core::facts::extraction::{FactsExtractionRecord, parse_facts_extraction_record};
 use serde_json::{Value, json};
 
+use crate::failure_kind::describe_io_failure;
 use crate::session_history::{SessionDigest, session_digest::digest_byte_length};
 use crate::understand_control::{Cancel, OnboardingUnderstandingControl};
 
@@ -222,7 +223,7 @@ pub fn run_step(input: RunStepInput<'_>) -> StepResult {
     };
     if let Err(error) = fs::create_dir_all(&run_dir) {
         return StepResult::Failed {
-            reason: error.to_string(),
+            reason: describe_io_failure(&error),
             records: Vec::new(),
         };
     }
@@ -230,7 +231,7 @@ pub fn run_step(input: RunStepInput<'_>) -> StepResult {
         let ledger = json!({"version": 1, "runId": run_id, "kind": "facts"}).to_string();
         if let Err(error) = fs::write(run_dir.join("ledger.json"), ledger) {
             return StepResult::Failed {
-                reason: error.to_string(),
+                reason: describe_io_failure(&error),
                 records: Vec::new(),
             };
         }
@@ -252,9 +253,9 @@ pub fn run_step(input: RunStepInput<'_>) -> StepResult {
         input.control.detach();
         let cancelled = match launched {
             Ok(cancelled) => cancelled,
-            Err(reason) => {
+            Err(_) => {
                 return StepResult::Failed {
-                    reason,
+                    reason: "the model call could not start".into(),
                     records: Vec::new(),
                 };
             }

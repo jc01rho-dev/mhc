@@ -7,7 +7,49 @@ pub const PERIOD_MIN: usize = 2;
 pub const PERIOD_MAX: usize = 64;
 pub const PERIOD_SPAN_MIN: u32 = 256;
 pub const PERIOD_REPS_MIN: usize = 8;
+fn decode_json_escaped_unit(unit: &[u16]) -> Option<Vec<u16>> {
+    let text: String = char::decode_utf16(unit.iter().copied())
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+    if !text.contains('\\') {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut shifts: Vec<usize> = (0..chars.len())
+        .filter(|shift| {
+            // A rotation can only be a valid JSON string when what it ends with cannot dangle an escape or a split
+            // surrogate: the char before the cut is not a backslash and not a high surrogate.
+            let before = chars[(shift + chars.len() - 1) % chars.len()];
+            !matches!(before, '\\') && !(0xd800..=0xdbff).contains(&(before as u32))
+        })
+        .collect();
+    // The unrotated form is the overwhelmingly common one.
+    shifts.sort_by_key(|shift| *shift != 0);
+    for shift in shifts {
+        let rotated: String = chars[shift..].iter().chain(&chars[..shift]).collect();
+        if let Ok(serde_json::Value::String(decoded)) =
+            serde_json::from_str::<serde_json::Value>(&format!("\"{rotated}\""))
+        {
+            return Some(decoded.encode_utf16().collect());
+        }
+    }
+    None
+}
+fn is_whitespace_only_units(units: &[u16]) -> bool {
+    units.iter().all(|c| is_ascii_whitespace(*c))
+}
+fn is_decorative_units(units: &[u16]) -> bool {
+    units
+        .iter()
+        .all(|c| is_ascii_whitespace(*c) || is_decorative_scalar(u32::from(*c)))
+}
 fn eligible(unit: &[u16]) -> bool {
+    if let Some(decoded) = decode_json_escaped_unit(unit)
+        && !is_whitespace_only_units(&decoded)
+        && is_decorative_units(&decoded)
+    {
+        return false;
+    }
     !unit.iter().all(|c| is_ascii_whitespace(*c))
         && !unit
             .iter()
@@ -48,9 +90,7 @@ fn read_unit(ring: &FixedRing<ScalarEntry>, period: usize) -> (Vec<u16>, usize) 
         let Some(scalar) = ring.get_back(back) else {
             break;
         };
-        let mut next = scalar.value.clone();
-        next.extend_from_slice(&text);
-        text = next;
+        text.extend_from_slice(&scalar.value);
         width += scalar.width;
     }
     (text, width)
@@ -129,6 +169,35 @@ mod tests {
         None
     }
     #[test]
+    fn decode_finds_the_escape_when_the_unit_starts_inside_it() {
+        // `n\` is the rotation of the escape `\n`; the unrotated form dangles a backslash.
+        let unit: Vec<u16> = "n\\".encode_utf16().collect();
+        assert_eq!(decode_json_escaped_unit(&unit), Some(vec![10]));
+    }
+    #[test]
+    fn decode_refuses_a_unit_with_no_valid_rotation() {
+        let unit: Vec<u16> = "ab\\".encode_utf16().collect();
+        assert_eq!(decode_json_escaped_unit(&unit), None);
+    }
+    #[test]
+    fn read_unit_orders_oldest_to_newest_first() {
+        // back=0 is the newest entry, so the unit reads oldest-to-newest.
+        let mut ring = FixedRing::new(4);
+        for (value, start) in [("a", 0), ("b", 1), ("c", 2), ("d", 3)] {
+            ring.push(ScalarEntry {
+                value: value.encode_utf16().collect(),
+                start_offset: start,
+                width: 1,
+            });
+        }
+        let (unit, width) = read_unit(&ring, 3);
+        let text: String = char::decode_utf16(unit.iter().copied())
+            .map(|result| result.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect();
+        assert_eq!(text, "bcd");
+        assert_eq!(width, 3);
+    }
+    #[test]
     fn repeated_words_fire_period_four() {
         let input = "foo ".repeat(100);
         let result = feed(&input).unwrap();
@@ -177,6 +246,57 @@ mod tests {
         let input = "123,abc; ".repeat(500);
         let result = feed(&input);
         assert!(result.is_none());
+    }
+    #[test]
+    fn box_drawing_divider_as_json_escapes_is_exempt() {
+        let divider = format!(
+            "// \u{2500}\u{2500} Scenes {}\nconst SCENES = {{\n",
+            "\u{2500}".repeat(69)
+        );
+        let json = serde_json::to_string(&serde_json::json!({"oldText": divider})).expect("json");
+        let escaped: String = json
+            .chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c.to_string()
+                } else {
+                    format!("\\u{:04x}", c as u32)
+                }
+            })
+            .collect();
+        assert!(feed(&escaped).is_none());
+        let mut state = create_short_period_state();
+        let mut ring = FixedRing::new(512);
+        for entry in ScalarScanner::default().push(&escaped.encode_utf16().collect::<Vec<_>>()) {
+            ring.push(entry.clone());
+            assert!(update_short_periods(&mut state, &entry, &ring).is_none());
+        }
+    }
+    #[test]
+    fn real_loop_as_json_escapes_still_fires() {
+        let text = "\u{43f}\u{440}\u{438}\u{432}\u{435}\u{442} ".repeat(60);
+        let json = serde_json::to_string(&serde_json::json!({"text": text})).expect("json");
+        let escaped: String = json
+            .chars()
+            .map(|c| {
+                if c.is_ascii() {
+                    c.to_string()
+                } else {
+                    format!("\\u{:04x}", c as u32)
+                }
+            })
+            .collect();
+        let mut state = create_short_period_state();
+        let mut ring = FixedRing::new(512);
+        let mut fired = false;
+        for entry in ScalarScanner::default().push(&escaped.encode_utf16().collect::<Vec<_>>()) {
+            ring.push(entry.clone());
+            if update_short_periods(&mut state, &entry, &ring).is_some() {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired);
     }
     #[test]
     fn code_punctuation_is_exempt() {

@@ -197,7 +197,7 @@ impl GoalExtension {
             }),
         );
         let reference = self.reference.clone();
-        api.on(
+        api.on_with_options(
             EventKind::ToolResult,
             Arc::new(move |event, ctx| {
                 let result = match event {
@@ -232,6 +232,10 @@ impl GoalExtension {
                 };
                 Box::pin(async move { Ok(result.unwrap_or(EventResult::None)) })
             }),
+            maho_ext_api::ExtensionHandlerOptions {
+                tools: Some(&["todo"]),
+                ..Default::default()
+            },
         );
         runtime
     }

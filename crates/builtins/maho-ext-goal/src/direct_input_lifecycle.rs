@@ -30,7 +30,7 @@ impl GoalDirectInputLifecycle {
         reference: &GoalStoreRef,
         hold: impl FnOnce(&str),
     ) -> Result<(), GoalError> {
-        if event.source == InputSource::Extension {
+        if event.source == InputSource::Extension || event.source == InputSource::SessionControl {
             return Ok(());
         }
         hold(&event.input_id);

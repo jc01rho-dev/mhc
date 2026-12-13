@@ -16129,6 +16129,7 @@ fn to_extension_response(
         "local_ui" => Some(maho_ext_api::QuestionResolvedBy::LocalUi),
         "rpc_connection" => Some(maho_ext_api::QuestionResolvedBy::RpcConnection),
         "control_endpoint" => Some(maho_ext_api::QuestionResolvedBy::ControlEndpoint),
+        "typed_message" => Some(maho_ext_api::QuestionResolvedBy::TypedMessage),
         _ => None,
     });
     maho_ext_api::QuestionResponse {

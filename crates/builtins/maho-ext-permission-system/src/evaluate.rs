@@ -33,6 +33,21 @@ fn evaluate_with(
     rulesets: &[&[Rule]],
     external: Option<&ExternalPathMatcher<'_>>,
 ) -> Rule {
+    evaluate_last_match(permission, patterns, rulesets, external).unwrap_or_else(|| Rule {
+        preset: false,
+        action: Action::Ask,
+        permission: permission.into(),
+        pattern: "*".into(),
+    })
+}
+/// The last matching rule across `rulesets` in order, or `None` when no rule matches (senpi#6918 asks the
+/// preset and user layers separately, so the no-match case must stay distinguishable from a matched ask).
+pub fn evaluate_last_match(
+    permission: &str,
+    patterns: &[&str],
+    rulesets: &[&[Rule]],
+    external: Option<&ExternalPathMatcher<'_>>,
+) -> Option<Rule> {
     rulesets
         .iter()
         .rev()
@@ -45,11 +60,6 @@ fn evaluate_with(
                 })
         })
         .cloned()
-        .unwrap_or_else(|| Rule {
-            action: Action::Ask,
-            permission: permission.into(),
-            pattern: "*".into(),
-        })
 }
 
 fn matches_pattern(value: &str, pattern: &str) -> bool {

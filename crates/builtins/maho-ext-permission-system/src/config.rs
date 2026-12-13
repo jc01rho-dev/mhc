@@ -5,6 +5,12 @@ use crate::{
 use std::{collections::BTreeSet, path::PathBuf};
 
 pub const EDIT_TOOLS: [&str; 4] = ["edit", "write", "apply_patch", "multiedit"];
+
+/// True only for a rule produced by a preset builder, never for a user's identical rule (senpi `isPresetRule`).
+pub fn is_preset_rule(rule: &Rule) -> bool {
+    rule.preset
+}
+
 pub const DEFAULT_PERMISSION_PRESET: PermissionPresetName = PermissionPresetName::FullAccess;
 pub const ACCEPT_EDITS_PERMISSION_PRESET_CAPABILITY: &str = "permission_preset_accept_edits";
 pub const AUTO_PERMISSION_PRESET_CAPABILITY: &str = "permission_preset_auto";
@@ -57,6 +63,7 @@ pub fn from_config(config: &PermissionConfig, home: &str) -> Result<Ruleset, ser
     for (permission, value) in config {
         match value {
             PermissionValue::Action(action) => rules.push(Rule {
+                preset: false,
                 permission: permission.clone(),
                 pattern: "*".into(),
                 action: *action,
@@ -64,6 +71,7 @@ pub fn from_config(config: &PermissionConfig, home: &str) -> Result<Ruleset, ser
             PermissionValue::Patterns(patterns) => {
                 for (pattern, action) in patterns {
                     rules.push(Rule {
+                        preset: false,
                         permission: permission.clone(),
                         pattern: expand(pattern, home),
                         action: serde_json::from_value(action.clone())?,
@@ -92,7 +100,11 @@ pub fn rules_for_preset(preset: PermissionPresetName) -> Ruleset {
     rules_for_preset_in(preset, &PresetContext::default())
 }
 pub fn rules_for_preset_in(preset: PermissionPresetName, context: &PresetContext) -> Ruleset {
+    rules_for_preset_built(preset, context)
+}
+fn rules_for_preset_built(preset: PermissionPresetName, context: &PresetContext) -> Ruleset {
     let rule = |permission: &str, action| Rule {
+        preset: true,
         permission: permission.into(),
         pattern: "*".into(),
         action,
@@ -104,6 +116,7 @@ pub fn rules_for_preset_in(preset: PermissionPresetName, context: &PresetContext
         PermissionPresetName::Auto => vec![rule("*", Action::Ask), credential],
         PermissionPresetName::Guarded => {
             let owned = |dir: String| Rule {
+                preset: true,
                 permission: "external_directory".into(),
                 pattern: format!("{dir}/*"),
                 action: Action::Allow,

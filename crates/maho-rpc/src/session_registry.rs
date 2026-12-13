@@ -32,6 +32,8 @@ pub struct RpcSessionLaunchProfile {
     pub session_start_reason: Option<maho_ext_api::SessionReason>,
     /// This session's own instructions and tool policy (senpi `persona`, senpi#7570); it narrows the host's flags.
     pub persona: Option<crate::session_persona::SessionPersona>,
+    /// `open_session.persistence: "none"` (senpi#7580): the session lives in memory only and never gets a file.
+    pub memory_only: bool,
     /// Router-owned park construction; never accepted directly from the wire.
     pub speculative: bool,
     /// The opener's telemetry answer (senpi#7446 `profile.telemetryConsent`); the standing answer a handover
@@ -626,6 +628,8 @@ impl RpcSessionRegistry {
             let mut row=serde_json::json!({"sessionId":handle,"cwd":entry.runtime.as_ref().map_or_else(||entry.profile.runtime.cwd.clone(),|runtime|runtime.session().cwd()),"status":status,"attachments":entry.close.attachments,"kind":if entry.identity.kind==maho_ext_api::SessionKind::Worker{"worker"}else{"interactive"},"tool_child":entry.runtime.as_ref().and_then(|runtime|serde_json::to_value(runtime.session().tool_child_row()).ok()).unwrap_or_else(||serde_json::json!({"state":"none"}))});
             row["idleMs"]=(now-entry.last_command_at).max(0.0).into();
             row["retain_on_disconnect"]=entry.close.retain_on_disconnect.into();
+            // senpi#7580: a memory-only session's row says so; it still counts as a live session.
+            if entry.profile.memory_only{row["persistence"]="none".into();}
             if let Some(id)=&entry.durable_session_id{row["durableSessionId"]=id.clone().into();}
             if let Some(path)=&entry.session_path{row["sessionPath"]=path.clone().into();}
             if let Some(name)=entry.runtime.as_ref().and_then(|runtime|runtime.session().session_name()){row["name"]=name.into();}

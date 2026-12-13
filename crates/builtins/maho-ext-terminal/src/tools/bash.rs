@@ -1,4 +1,6 @@
-use super::context::{TerminalToolResult, error_result, noticed_result, text_result};
+use super::context::{
+    TerminalToolResult, empty_output_placeholder, error_result, noticed_result, text_result,
+};
 use super::spawn::describe_exit;
 use crate::manager::TerminalManager;
 use crate::output_format::format_terminal_tool_output;
@@ -558,14 +560,17 @@ pub async fn execute_configured_bash_with_launch(
                 "{output_prefix}Command exited with code {code}"
             )));
         }
-        let mut result = noticed_result(
-            if formatted.text.is_empty() {
-                "(no output)"
-            } else {
-                &formatted.text
-            },
-            &[formatted.marker.as_deref()],
-        );
+        // senpi#7209: a silent success carries the model-only placeholder, not output, so a programmatic
+        // caller sees empty text while the model still receives `(no output)`.
+        let mut result = if formatted.text.is_empty() {
+            TerminalToolResult {
+                content: vec![empty_output_placeholder()],
+                details: None,
+                is_error: None,
+            }
+        } else {
+            noticed_result(&formatted.text, &[formatted.marker.as_deref()])
+        };
         result.details = Some(
             json!({"status":describe_exit(Some(&exit))})
                 .as_object()
@@ -941,6 +946,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(text_of(&completed), "(no output)");
+        // senpi#7209: the placeholder is model-only, so a programmatic caller's text is empty.
+        assert_eq!(completed.content.len(), 1);
+        assert_eq!(
+            completed.content[0].audience,
+            Some(maho_ai::types::TextAudience::Model)
+        );
         assert_eq!(completed.details.as_ref().unwrap()["status"], "completed");
         crate::manager::teardown_shared(&manager).await.unwrap();
     }

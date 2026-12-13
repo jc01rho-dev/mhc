@@ -1,4 +1,5 @@
 //! Native, statically registered extension contracts. No host or interactive dependency.
+pub mod blocking_question_registry;
 pub mod goal_lifecycle;
 /// Per-call input identity the host scopes over a call's hooks and body (permission dispatch).
 pub use maho_agent::invocation_input;
@@ -16,6 +17,9 @@ pub mod settle_observer;
 pub use secret_input::*;
 pub use settle_observer::*;
 pub mod types;
+pub use blocking_question_registry::{
+    BlockingQuestionReader, has_blocking_question, register_blocking_question_reader,
+};
 pub use maho_tools::secret_output_redactor::{RedactedStream, SecretOutputRedactor};
 pub use maho_tui::utils::wrap_text_with_ansi as notice_wrap_text;
 pub use offload::*;

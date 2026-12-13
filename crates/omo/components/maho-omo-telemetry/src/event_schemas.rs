@@ -313,7 +313,9 @@ pub fn omo_native_event_schemas() -> serde_json::Value {
                     "32_63_gb",
                     "64_plus_gb",
                 ]),
-                (_, "input_source") => Some(vec!["interactive", "rpc", "extension"]),
+                (_, "input_source") => {
+                    Some(vec!["interactive", "rpc", "extension", "session_control"])
+                }
                 (_, "invocation_stage") => {
                     Some(vec!["none", "first_arm", "remention", "post_compact_rearm"])
                 }

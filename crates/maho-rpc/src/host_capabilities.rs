@@ -219,6 +219,8 @@ pub fn multi_session_host_capabilities(
         RETRY_FALLBACK_PROFILE_CAPABILITY,
         // A no-tools session's `bash` is refused with `tools_disabled`, not only hidden from its model (senpi#7580).
         crate::session_persona::SESSION_TOOLS_NONE_ENFORCED_CAPABILITY,
+        // A session can be opened in memory only: no file, no record, gone with its last attachment (senpi#7580).
+        crate::session_persistence::SESSION_PERSISTENCE_NONE_CAPABILITY,
         // Each session's instructions and tool policy narrow its own runtime, held on its launch profile (senpi#7570).
         crate::session_persona::SESSION_PERSONA_CAPABILITY,
         // A persona session's file records its persona, so every open of the file restores it (senpi#7982).

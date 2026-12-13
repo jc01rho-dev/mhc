@@ -39,7 +39,11 @@ pub struct ControlLeakState {
     whitespace_only_since_token: bool,
     whitespace_since_token: usize,
     pub pending_evidence: Option<PendingControlEvidence>,
+    /// Every evidence pending at some point of the current delta, oldest first, so a collapse can see its own (senpi#3883).
+    pub delta_evidence: Vec<PendingControlEvidence>,
     pub latched: Option<DetectorMatch>,
+    /// Stream offset just past the token that completed the latched run, the leak's event (senpi#3883).
+    pub latched_at: usize,
     pub current_offset: usize,
     open_markup: BTreeMap<String, Vec<usize>>,
     markup_run_token_id: Option<String>,
@@ -51,12 +55,34 @@ fn threshold(context: LeakContextKind) -> u32 {
         LeakContextKind::Quotation => 8,
     }
 }
+fn set_evidence(
+    state: &mut ControlLeakState,
+    evidence: PendingControlEvidence,
+    replaces_pending: bool,
+) {
+    state.pending_evidence = Some(evidence.clone());
+    if replaces_pending && !state.delta_evidence.is_empty() {
+        if let Some(last) = state.delta_evidence.last_mut() {
+            *last = evidence;
+        }
+    } else {
+        state.delta_evidence.push(evidence);
+    }
+}
 fn note_non_whitespace(state: &mut ControlLeakState, offset: usize) {
-    if let Some(evidence) = &mut state.pending_evidence
-        && evidence.first_payload_offset.is_none()
-    {
-        evidence.gap_length = state.whitespace_since_token;
-        evidence.first_payload_offset = Some(offset);
+    let Some(evidence) = state.pending_evidence.clone() else {
+        return;
+    };
+    if evidence.first_payload_offset.is_none() {
+        set_evidence(
+            state,
+            PendingControlEvidence {
+                gap_length: state.whitespace_since_token,
+                first_payload_offset: Some(offset),
+                ..evidence
+            },
+            true,
+        );
     }
 }
 fn process_ground(state: &mut ControlLeakState, value: &[u16], offset: usize) {
@@ -141,16 +167,20 @@ fn process_token(state: &mut ControlLeakState, token: ControlToken) {
             count: 1,
         });
     }
-    state.pending_evidence = Some(PendingControlEvidence {
-        token_id: token.token_id,
-        family: token.family,
-        start_offset: token.start_offset,
-        end_offset: token.end_offset,
-        quotation_like: context == LeakContextKind::Quotation,
-        gap_length: 0,
-        first_payload_offset: None,
-        expires_at_offset: token.end_offset + EVIDENCE_TTL_CHARS,
-    });
+    set_evidence(
+        state,
+        PendingControlEvidence {
+            token_id: token.token_id,
+            family: token.family,
+            start_offset: token.start_offset,
+            end_offset: token.end_offset,
+            quotation_like: context == LeakContextKind::Quotation,
+            gap_length: 0,
+            first_payload_offset: None,
+            expires_at_offset: token.end_offset + EVIDENCE_TTL_CHARS,
+        },
+        false,
+    );
     state.whitespace_since_token = 0;
     state.whitespace_only_since_token = true;
     state
@@ -189,17 +219,31 @@ fn process_token(state: &mut ControlLeakState, token: ControlToken) {
             ]
             .into(),
         });
+        state.latched_at = token.end_offset;
     }
 }
 #[cfg(test)]
 #[path = "control_leak_matrix_tests.rs"]
 mod matrix_tests;
+/// The evidence that was pending when the stream reached `offset` (a collapse event inside the current delta).
+pub fn evidence_at(state: &ControlLeakState, offset: usize) -> Option<&PendingControlEvidence> {
+    state
+        .delta_evidence
+        .iter()
+        .rev()
+        .find(|evidence| evidence.end_offset <= offset)
+}
+/// Whether control evidence makes a collapse a control-token leak. Only unquoted angle-bracket control tokens count: a
+/// bracket label (`[MASK]`) or a token quoted in code is an annotation or an example, not a leak (senpi#3883). The
+/// evidence age is judged at the collapse event, so every split of the same text gets the same answer.
 pub fn corroborates_control_leak(
     evidence: &PendingControlEvidence,
     anomaly_start_offset: usize,
-    current_offset: usize,
+    collapse_event_offset: usize,
 ) -> bool {
-    current_offset <= evidence.expires_at_offset
+    !evidence.quotation_like
+        && evidence.family != TokenFamily::Bracket
+        && collapse_event_offset <= evidence.expires_at_offset
         && evidence.gap_length <= 32
         && evidence.first_payload_offset == Some(anomaly_start_offset)
 }
@@ -217,7 +261,9 @@ impl StreamDetector<ControlLeakState> for ControlLeakDetector {
             whitespace_only_since_token: true,
             whitespace_since_token: 0,
             pending_evidence: None,
+            delta_evidence: Vec::new(),
             latched: None,
+            latched_at: 0,
             current_offset: 0,
             open_markup: BTreeMap::new(),
             markup_run_token_id: None,
@@ -232,6 +278,7 @@ impl StreamDetector<ControlLeakState> for ControlLeakDetector {
         if state.latched.is_some() {
             return state.latched.clone();
         }
+        state.delta_evidence = state.pending_evidence.clone().into_iter().collect();
         for entry in state.scanner.push(delta) {
             for outcome in state.parser.feed(&entry.value, entry.start_offset) {
                 match outcome {

@@ -172,6 +172,12 @@ pub fn model_only_part(text: impl Into<String>) -> TextContent {
         text_signature: None,
     }
 }
+/// senpi `emptyOutputPlaceholder()` (senpi#7209): the stand-in for a run that printed nothing is not output,
+/// so a programmatic caller drops it while the model still sees it. The text is the shared constant, so the
+/// codemode marshal recognises exactly what this crate emits.
+pub fn empty_output_placeholder() -> TextContent {
+    model_only_part(maho_tools::model_only_text::EMPTY_OUTPUT_PLACEHOLDER)
+}
 pub fn resolve_terminal_id(manager: &TerminalManager, id: &str) -> String {
     manager.resolve_id(id).unwrap_or_else(|| id.to_owned())
 }

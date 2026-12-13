@@ -683,6 +683,14 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         persona: Option<Value>,
+        /// `"none"` is THIS session's `--no-session` (senpi#7580, host capability `session_persistence_none`): it
+        /// lives in memory only. Kept raw so any other value is refused with `invalid_launch_profile`.
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        persistence: Option<Value>,
     },
     ParkSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -785,6 +793,13 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         persona: Option<Value>,
+        /// Claiming a park persists it, so a memory-only open never takes one (senpi#7580).
+        #[serde(
+            default,
+            deserialize_with = "present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        persistence: Option<Value>,
     },
     /// Hands a session over to a runtime outside this host (senpi `release_session`). The session id travels in
     /// the routing envelope. `reason` and `moveId` stay raw so a malformed value is refused with

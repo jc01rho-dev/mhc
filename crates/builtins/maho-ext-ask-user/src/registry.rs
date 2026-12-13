@@ -1,3 +1,4 @@
+use maho_ai::types::ImageContent;
 use maho_ext_api::{
     ExtensionApi, ExtensionContext, QuestionCancelOrigin, QuestionRequest, QuestionResponse,
 };
@@ -6,6 +7,9 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::sync::watch;
+
+/// Settles a blocking question with a submitted message; `false` when it cannot.
+pub type AnswerWithMessage = dyn Fn(&str, Option<Vec<ImageContent>>) -> bool + Send + Sync;
 
 pub struct PendingQuestionEntry {
     pub request: QuestionRequest,
@@ -19,6 +23,8 @@ pub struct PendingQuestionEntry {
     pub attached: watch::Sender<bool>,
     pub publication: Arc<Mutex<watch::Sender<bool>>>,
     pub deadline_at_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Settles a blocking question with a message the user submitted; false when it cannot.
+    pub answer_with_message: Arc<AnswerWithMessage>,
 }
 #[derive(Clone)]
 pub struct QuestionOwner {
@@ -68,6 +74,12 @@ type Sessions = BTreeMap<String, Vec<Arc<PendingQuestionEntry>>>;
 fn sessions() -> &'static Mutex<Sessions> {
     static SESSIONS: OnceLock<Mutex<Sessions>> = OnceLock::new();
     SESSIONS.get_or_init(Mutex::default)
+}
+/// Whether a question the agent is blocked on waits in this session: the only one a submitted message can answer.
+pub fn has_blocking_question(session: &str) -> bool {
+    get_pending_questions(session)
+        .iter()
+        .any(|entry| entry.request.wait_for_answer)
 }
 pub fn get_pending_questions(session: &str) -> Vec<Arc<PendingQuestionEntry>> {
     sessions()
@@ -126,6 +138,7 @@ mod tests {
                 attached,
                 publication: Arc::new(Mutex::new(publication)),
                 deadline_at_ms: Arc::new(|| 100),
+                answer_with_message: Arc::new(|_, _| false),
             })
         };
         let session = "registry-insertion-order";

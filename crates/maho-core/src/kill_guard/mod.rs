@@ -36,9 +36,10 @@ pub use request::{
 };
 pub use runtime::{
     ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardRuntime,
-    activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_in,
-    active_kill_guard_runtime, install_kill_guard_shims, kill_guard_environment,
-    release_kill_guard_runtime, with_kill_guard_runtime,
+    activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_for,
+    active_kill_guard_runtime, held_kill_guard_runtime, install_kill_guard_shims,
+    kill_guard_environment, kill_guard_session_environment_for, release_kill_guard_runtime,
+    subscribe_restore_settled, with_kill_guard_runtime,
 };
 pub use shim_script::{
     KILL_GUARD_BASH_ENV, KILL_GUARD_BASH_KILL, KILL_GUARD_JUDGE_DEADLINE_SECONDS,
