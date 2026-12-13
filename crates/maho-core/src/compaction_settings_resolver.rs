@@ -110,7 +110,7 @@ mod tests {
     fn defaults_match_senpi() {
         let resolved = resolve_compaction_settings(None, None).expect("resolved");
         assert!(resolved.enabled);
-        assert_eq!(resolved.reserve_tokens, 16384);
+        assert_eq!(resolved.reserve_tokens, 32768);
         assert_eq!(resolved.keep_recent_tokens, 20000);
         assert!((resolved.speculative_fraction - 0.75).abs() < f64::EPSILON);
         assert!((resolved.speculative_cooldown_ms - 30000.0).abs() < f64::EPSILON);
