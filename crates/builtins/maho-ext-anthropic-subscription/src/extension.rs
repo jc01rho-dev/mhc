@@ -1,5 +1,23 @@
-use maho_ext_api::{Extension, ExtensionApi, ProviderConfig, types::ProviderModelConfig};
+use maho_ext_api::{
+    EventKind, EventResult, Extension, ExtensionApi, ProviderConfig, types::ProviderModelConfig,
+};
 use std::sync::Arc;
+
+/// The session's live project trust (its `is_project_trusted` closure).
+pub type ProjectTrustFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// senpi `projectTrusted()` from `session-project-trust.ts`: the bound session's live project trust, read on every
+/// turn, so a trust withdrawn mid-session (leaving Full access) stops the project settings at once, as the loop and
+/// codemode lanes read it. `None` means no session has bound yet, and nothing trusts the project then.
+pub type ProjectTrustSource = Arc<std::sync::Mutex<Option<ProjectTrustFn>>>;
+
+fn read_project_trust(source: &ProjectTrustSource) -> bool {
+    let trusted = source
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    trusted.is_some_and(|trusted| trusted())
+}
 
 pub struct AnthropicSubscriptionExtension {
     pub oauth: Arc<crate::oauth_login::AnthropicSubscriptionOAuth>,
@@ -7,6 +25,9 @@ pub struct AnthropicSubscriptionExtension {
     pub settings: Arc<dyn Fn() -> crate::settings::ProviderSettings + Send + Sync>,
     pub registry: Arc<tokio::sync::Mutex<crate::session_stream::SessionRegistry>>,
     pub watch: Arc<std::sync::Mutex<crate::tool_watch::ToolWatch>>,
+    /// senpi `projectTrusted()`: the session's live project trust, bound at `session_start`. Empty until a session
+    /// binds, and for a host that never binds one.
+    pub project_trusted: ProjectTrustSource,
 }
 
 impl AnthropicSubscriptionExtension {
@@ -18,7 +39,14 @@ impl AnthropicSubscriptionExtension {
         agent_dir: std::path::PathBuf,
         environment: std::collections::BTreeMap<String, String>,
     ) -> Self {
-        Self::native_with_resolver(oauth, Arc::new(move || -> anyhow::Result<(std::path::PathBuf, Option<crate::executable::ExecutableSource>)> { Ok((executable.clone(), source)) }), cwd, agent_dir, environment)
+        Self::native_with_resolver_and_trust(
+            oauth,
+            Arc::new(move || -> anyhow::Result<(std::path::PathBuf, Option<crate::executable::ExecutableSource>)> { Ok((executable.clone(), source)) }),
+            cwd,
+            agent_dir,
+            environment,
+            None,
+        )
     }
 
     /// senpi `stream.ts`: the Claude Code executable is resolved inside every turn
@@ -30,6 +58,20 @@ impl AnthropicSubscriptionExtension {
         cwd: std::path::PathBuf,
         agent_dir: std::path::PathBuf,
         environment: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        Self::native_with_resolver_and_trust(oauth, resolve, cwd, agent_dir, environment, None)
+    }
+
+    /// [`Self::native_with_resolver`] with the caller's decided project trust (senpi `projectTrusted()`): the
+    /// host binds it to the session's live trust once the session exists, so the disk-settings fallback inside a
+    /// turn reads the project's settings only once the project is trusted.
+    pub fn native_with_resolver_and_trust(
+        oauth: Arc<crate::oauth_login::AnthropicSubscriptionOAuth>,
+        resolve: crate::executable::ExecutableResolver,
+        cwd: std::path::PathBuf,
+        agent_dir: std::path::PathBuf,
+        environment: std::collections::BTreeMap<String, String>,
+        project_trusted: Option<ProjectTrustFn>,
     ) -> Self {
         let oauth = Arc::new(crate::oauth_login::AnthropicSubscriptionOAuth {
             cli: crate::oauth_login::ClaudeCliLoginContext {
@@ -47,10 +89,12 @@ impl AnthropicSubscriptionExtension {
             crate::tool_watch::ToolWatch::default(),
         ));
         let settings = oauth.settings.clone();
+        let project_trust: ProjectTrustSource = Arc::new(std::sync::Mutex::new(project_trusted));
         let stream = {
             let oauth = oauth.clone();
             let registry = registry.clone();
             let watch = watch.clone();
+            let project_trusted = project_trust.clone();
             Arc::new(
                 move |model: &maho_ai::model::Model, context: &maho_ai::types::Context, options| {
                     let (executable, source) = match resolve() {
@@ -62,11 +106,13 @@ impl AnthropicSubscriptionExtension {
                     let settings = (oauth.settings)();
                     let settings = if settings.values.is_empty() {
                         // senpi#2848: settings come from the session cwd, never the host working directory.
+                        // senpi 243828491f: the project's settings count only when the caller decided to trust it.
                         match crate::settings::load_from_disk(
                             &cwd,
                             &agent_dir,
                             &dirs::home_dir().unwrap_or_else(|| cwd.clone()),
                             &environment,
+                            read_project_trust(&project_trusted),
                         ) {
                             Ok(settings) => settings,
                             Err(error) => {
@@ -107,6 +153,7 @@ impl AnthropicSubscriptionExtension {
             settings,
             registry,
             watch,
+            project_trusted: project_trust,
         }
     }
 }
@@ -170,6 +217,22 @@ pub fn models_for(long_context: bool) -> Vec<ProviderModelConfig> {
 
 impl Extension for AnthropicSubscriptionExtension {
     fn register(&self, api: &mut ExtensionApi) {
+        // The bound session's live trust closure, taken from its `session_start` (senpi `projectTrusted()`).
+        let session_trusted = self.project_trusted.clone();
+        api.on(
+            EventKind::SessionStart,
+            Arc::new(move |_, ctx| {
+                let session_trusted = session_trusted.clone();
+                Box::pin(async move {
+                    *session_trusted
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        // The raw host closure, as the compaction lane reads it: no active-runtime assertion here.
+                        Some(ctx.is_project_trusted_fn.clone());
+                    Ok(EventResult::None)
+                })
+            }),
+        );
         crate::session_registry_wiring::register(api, self.registry.clone());
         crate::tool_watch::register(api, self.watch.clone());
         crate::account_command::register(
@@ -235,6 +298,21 @@ impl Extension for AnthropicSubscriptionExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The disk-settings fallback reads the bound session's trust on every turn: leaving Full access withdraws it
+    /// mid-session, and the next turn no longer reads the project's settings.
+    #[test]
+    fn the_bound_project_trust_is_read_live_on_every_turn() {
+        let trusted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let source: ProjectTrustSource = Arc::default();
+        assert!(!read_project_trust(&source), "no session bound yet");
+        let live = trusted.clone();
+        *source.lock().expect("trust source") = Some(Arc::new(move || {
+            live.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        assert!(read_project_trust(&source));
+        trusted.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!read_project_trust(&source));
+    }
     #[test]
     fn a_refused_long_context_plans_legacy_ids_at_the_standard_window() {
         let window = |long_context: bool, id: &str| {

@@ -51,6 +51,8 @@ mod eval_notifier;
 mod eval_prompt;
 #[path = "eval_request.rs"]
 mod eval_request;
+#[path = "eval_result_details.rs"]
+mod eval_result_details;
 #[path = "eval_schema.rs"]
 mod eval_schema;
 #[path = "eval_status.rs"]
@@ -67,10 +69,14 @@ mod extension_factory;
 mod host_package_installs;
 #[path = "idle_parking_kernel.rs"]
 mod idle_parking_kernel;
+#[path = "idle_parking_lost_state.rs"]
+mod idle_parking_lost_state;
 #[path = "image_collector.rs"]
 mod image_collector;
 #[path = "image_resize.rs"]
 mod image_resize;
+#[path = "interpreter_lazy_probe.rs"]
+mod interpreter_lazy_probe;
 #[path = "interrupt_bounds.rs"]
 mod interrupt_bounds;
 #[path = "interrupt_note.rs"]
@@ -81,10 +87,14 @@ mod js_crash_settlement;
 mod js_kernel;
 #[path = "js_kernel_contract.rs"]
 mod js_kernel_contract;
+#[path = "js_kernel_globals_ledger.rs"]
+mod js_kernel_globals_ledger;
 #[path = "js_rewrite_imports.rs"]
 mod js_rewrite_imports;
 #[path = "js_run_queue.rs"]
 mod js_run_queue;
+#[path = "js_value_repr_and_parallel.rs"]
+mod js_value_repr_and_parallel;
 #[path = "json_tree.rs"]
 mod json_tree;
 #[path = "kernel_path_env.rs"]
@@ -105,6 +115,8 @@ mod kernel_tools_scope;
 mod local_module_loader;
 #[path = "managed_cell.rs"]
 mod managed_cell;
+#[path = "nested_tool_timeout.rs"]
+mod nested_tool_timeout;
 #[path = "output_bridge.rs"]
 mod output_bridge;
 #[path = "output_buffer.rs"]
@@ -115,6 +127,8 @@ mod output_meta;
 mod process_isolation;
 #[path = "process_tree_host.rs"]
 mod process_tree_host;
+#[path = "qa_inproc_latency_probe.rs"]
+mod qa_inproc_latency_probe;
 #[path = "render.rs"]
 mod render;
 #[path = "render_golden.rs"]
@@ -137,6 +151,8 @@ mod schema_hint;
 mod session_cwd;
 #[path = "session_env.rs"]
 mod session_env;
+#[path = "session_manager_lazy_bridge.rs"]
+mod session_manager_lazy_bridge;
 #[path = "session_manager_proxy.rs"]
 mod session_manager_proxy;
 

@@ -54,6 +54,48 @@ const EMBEDDED_RUNTIME_ASSETS: &[(&str, &str)] = &[
         )),
     ),
     (
+        "kernels/js/assignment-expression.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/assignment-expression.js"
+        )),
+    ),
+    (
+        "kernels/js/js-source-scan.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/js-source-scan.js"
+        )),
+    ),
+    (
+        "kernels/js/promise-tracker.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/promise-tracker.js"
+        )),
+    ),
+    (
+        "kernels/js/value-repr.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/value-repr.js"
+        )),
+    ),
+    (
+        "kernels/js/parallel-settle.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/parallel-settle.js"
+        )),
+    ),
+    (
+        "kernels/js/shell-error-detail.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/shell-error-detail.js"
+        )),
+    ),
+    (
         "kernels/js/webview-host.js",
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -128,6 +170,13 @@ const EMBEDDED_RUNTIME_ASSETS: &[(&str, &str)] = &[
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/assets/kernels/js/display-image.js"
+        )),
+    ),
+    (
+        "kernels/js/image-payload-guard.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/image-payload-guard.js"
         )),
     ),
     (

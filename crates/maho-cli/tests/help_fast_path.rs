@@ -119,8 +119,8 @@ fn help_test_fails_naming_missing_entry() {
     }
 }
 
-// senpi help-fast-path.ts `resolveHelpProjectTrust` / `helpFlagsScope`: a help screen trusts a
-// project without trust-requiring resources, otherwise only a RECORDED decision lets it in.
+// senpi help-fast-path.ts `resolveHelpProjectTrust` / `helpFlagsScope`: only a RECORDED decision (or the CLI
+// override) lets a help screen into a project, whether or not the folder holds gated content (243828491f).
 #[test]
 fn help_trust_reads_only_a_recorded_decision_and_the_scope_mirrors_the_launch() {
     let root = tempfile::tempdir().unwrap();
@@ -164,4 +164,24 @@ fn help_trust_reads_only_a_recorded_decision_and_the_scope_mirrors_the_launch() 
     );
     assert!(!scope.no_extensions && scope.project_trusted);
     assert_eq!((scope.cwd, scope.agent_dir), (cwd.clone(), agent.clone()));
+}
+
+/// senpi 243828491f: a folder with nothing gated is not trusted for help without a saved decision either.
+#[test]
+fn help_trust_needs_a_saved_decision_in_a_clean_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("project");
+    let agent = root.path().join("agent");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    let (cwd_text, agent_text) = (cwd.to_str().unwrap(), agent.to_str().unwrap());
+    let args = Args {
+        help: true,
+        ..Default::default()
+    };
+    assert!(!resolve_help_project_trust(&args, cwd_text, agent_text).unwrap());
+    maho_core::trust_manager::ProjectTrustStore::new(agent_text)
+        .set(cwd_text, Some(true))
+        .unwrap();
+    assert!(resolve_help_project_trust(&args, cwd_text, agent_text).unwrap());
 }

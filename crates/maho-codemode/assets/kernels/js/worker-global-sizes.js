@@ -23,6 +23,23 @@ const read = (fn, value) => Reflect.apply(fn, value, []);
 
 export function captureGlobalBaseline() { return new Set(Object.getOwnPropertyNames(globalThis)); }
 
+// senpi#8106: a result reports at most this many user global names, plus the full count.
+export const REPORTED_GLOBAL_NAMES = 64;
+
+/**
+ * Sorted user-defined global names (own properties on globalThis; this kernel persists top-level
+ * declarations there), excluding the runtime baseline, extension prelude exports, and internal
+ * `__senpi*` properties. Never invokes getters.
+ */
+export function userGlobalNames(baseline, excluded) {
+	const names = [];
+	for (const name of Object.getOwnPropertyNames(globalThis)) {
+		if (name.length === 0 || baseline.has(name) || excluded?.has(name) || name.startsWith(INTERNAL_GLOBAL_PREFIX)) continue;
+		names.push(name);
+	}
+	return names.sort();
+}
+
 export function largestGlobals(baseline, limit) {
 	const sized = [];
 	const seen = new WeakSet();

@@ -109,12 +109,14 @@ pub fn anthropic_subscription_extension(request: OAuthExtensionRequest) -> Box<d
         Arc::clone(&request.settings),
         Arc::clone(&resolve),
     ));
-    Box::new(maho_ext_anthropic_subscription::extension::AnthropicSubscriptionExtension::native_with_resolver(
+    Box::new(maho_ext_anthropic_subscription::extension::AnthropicSubscriptionExtension::native_with_resolver_and_trust(
         oauth,
         resolve,
         request.cwd,
         request.agent_dir,
         request.environment,
+        // The lane captures the session's decided trust from its own `session_start`; nothing is bound yet here.
+        None,
     ))
 }
 

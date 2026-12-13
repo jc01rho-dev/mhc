@@ -96,6 +96,7 @@ pub mod text;
 pub mod tool_child_host_calls;
 pub mod tool_dispatch;
 pub mod trust_manager;
+pub mod untrusted_project_skills;
 pub mod utils;
 
 pub mod agent_abort_provenance;

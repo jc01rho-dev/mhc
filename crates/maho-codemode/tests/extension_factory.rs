@@ -1060,3 +1060,183 @@ async fn show_html_page_is_refused_inside_eval_execute_tool() {
             .contains("show_html_page cannot run inside eval")
     );
 }
+
+/// senpi#8095 (`test/extension-reload-recovery.test.ts`): eval re-creates a runtime that a reload's
+/// `session_shutdown` disposed when the reload's `session_start` never arrives.
+fn reload_recovery_api(root: &Path) -> (ExtensionApi, Arc<Host>) {
+    std::fs::create_dir_all(root.join(".omo")).expect("settings dir");
+    std::fs::write(
+        root.join(".omo/codemode.json"),
+        r#"{"languages":{"js":true}}"#,
+    )
+    .expect("settings");
+    let host = Arc::new(Host::default());
+    let runtime = ExtensionRuntime::default();
+    runtime.bind(host.clone());
+    runtime.bind_session_actions(host.clone());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("codemode", root.into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runtime,
+    );
+    maho_codemode::register(
+        &mut api,
+        maho_codemode::CodemodeExtensionOptions {
+            image_sdk: Arc::new(Images),
+            complete: Arc::new(|_, _| {
+                Box::pin(async { panic!("reload recovery does not use completion") })
+            }),
+            home_dir: root.into(),
+            environment: Default::default(),
+            js_runtime: maho_codemode::tool::types::EvalRuntimeInfo {
+                name: "bun".into(),
+                version: "1.4.0".into(),
+                path: None,
+                isolation: None,
+            },
+            env_passthrough: None,
+            kernel_shell_windows: None,
+            kernel_shell_is_file: None,
+        },
+    )
+    .expect("codemode registers");
+    (api, host)
+}
+
+async fn emit_reload_event(api: &ExtensionApi, mut event: ExtensionEvent, ctx: &ExtensionContext) {
+    let kind = event.kind();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        (api.registered.handlers[&kind][0])(&mut event, ctx),
+    )
+    .await
+    .expect("lifecycle handler settles")
+    .expect("lifecycle handler succeeds");
+}
+
+fn reload_start_event() -> ExtensionEvent {
+    ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    })
+}
+
+fn reload_shutdown_event(reason: SessionReason) -> ExtensionEvent {
+    ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        closed: false,
+        reason,
+        target_session_file: None,
+        signal: None,
+    })
+}
+
+async fn run_reload_cell(
+    host: &Host,
+    ctx: &ExtensionContext,
+    id: &str,
+    params: JsonValue,
+) -> Result<maho_tools::definition::ToolResult, String> {
+    let execute = host
+        .tools
+        .lock()
+        .expect("host tools")
+        .last()
+        .expect("eval registered")
+        .definition
+        .execute
+        .clone();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        execute(maho_tools::definition::ToolCall {
+            id,
+            params,
+            signal: Default::default(),
+            on_update: None,
+            context: Some(ctx),
+        }),
+    )
+    .await
+    .expect("eval settles")
+    .map_err(|error| error.to_string())
+}
+
+fn assert_answered_42(result: &maho_tools::definition::ToolResult) {
+    let details = result.details.as_ref().expect("eval details");
+    assert_eq!(details["cells"][0]["status"], "complete", "{details}");
+    assert!(
+        serde_json::to_string(result)
+            .expect("serializable result")
+            .contains("42"),
+        "{details}"
+    );
+}
+
+#[tokio::test]
+async fn reload_shutdown_without_session_start_is_recovered_by_the_next_eval_and_reset() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, host) = reload_recovery_api(root.path());
+    let ctx = context(root.path());
+    emit_reload_event(&api, reload_start_event(), &ctx).await;
+    let cell = |reset: bool| {
+        let mut params = serde_json::json!({"language":"js","code":"40 + 2","summary":"reload recovery","on_timeout":"error"});
+        if reset {
+            params["reset"] = serde_json::json!(true);
+        }
+        params
+    };
+    assert_answered_42(
+        &run_reload_cell(&host, &ctx, "before-reload", cell(false))
+            .await
+            .unwrap(),
+    );
+
+    emit_reload_event(&api, reload_shutdown_event(SessionReason::Reload), &ctx).await;
+    assert_answered_42(
+        &run_reload_cell(&host, &ctx, "after-reload", cell(false))
+            .await
+            .unwrap(),
+    );
+    assert_answered_42(
+        &run_reload_cell(&host, &ctx, "after-reload-2", cell(false))
+            .await
+            .unwrap(),
+    );
+
+    emit_reload_event(&api, reload_shutdown_event(SessionReason::Reload), &ctx).await;
+    assert_answered_42(
+        &run_reload_cell(&host, &ctx, "reset-after-reload", cell(true))
+            .await
+            .unwrap(),
+    );
+
+    emit_reload_event(&api, reload_shutdown_event(SessionReason::Quit), &ctx).await;
+}
+
+#[tokio::test]
+async fn terminal_session_shutdowns_keep_the_runtime_disposed() {
+    for reason in [
+        SessionReason::Quit,
+        SessionReason::New,
+        SessionReason::Resume,
+        SessionReason::Fork,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (api, host) = reload_recovery_api(root.path());
+        let ctx = context(root.path());
+        emit_reload_event(&api, reload_start_event(), &ctx).await;
+        emit_reload_event(&api, reload_shutdown_event(reason), &ctx).await;
+        let error = run_reload_cell(
+            &host,
+            &ctx,
+            "after-terminal-shutdown",
+            serde_json::json!({"language":"js","code":"1","summary":"after terminal shutdown"}),
+        )
+        .await
+        .expect_err("a terminal shutdown must not be recovered");
+        assert!(error.contains("disposed"), "{reason:?}: {error}");
+    }
+}
