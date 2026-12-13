@@ -119,7 +119,7 @@ impl crate::tools_todo::TodoAccessors for NativeTodoAccessors {
         {
             return;
         }
-        if !crate::todo_query::next_actionable_task(&self.get_current_phases()).is_some() {
+        if crate::todo_query::next_actionable_task(&self.get_current_phases()).is_none() {
             return;
         }
         let _ = self.sync_widget(ctx, &[]);
@@ -731,6 +731,7 @@ mod tests {
             surface: Default::default(),
             cue_kind: Default::default(),
             ui: Default::default(),
+            working: Default::default(),
             widget_sender: tokio::sync::mpsc::unbounded_channel().0,
         };
         // When: the run's prompt is persisted after TurnStart and the todo tool then creates a list.

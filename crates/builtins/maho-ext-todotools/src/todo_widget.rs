@@ -155,10 +155,13 @@ mod widget_model_tests {
     }
     #[test]
     fn a_terminal_list_has_no_widget_either_way() {
-        let closed = phases(vec![TodoItem {
-            content: "Closed".into(),
-            status: TodoStatus::Completed,
-        }]);
+        let closed = vec![TodoPhase {
+            name: "Delivery".into(),
+            tasks: vec![TodoItem {
+                content: "Closed".into(),
+                status: TodoStatus::Completed,
+            }],
+        }];
         assert!(get_todo_widget_lines_while(&closed, false).is_none());
     }
 }
