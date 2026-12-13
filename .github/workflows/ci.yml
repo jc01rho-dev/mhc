@@ -35,14 +35,23 @@ env:
   # the PINS.md row.
 
 jobs:
+  # Lightweight checks run first in every run: under runner-queue pressure they
+  # used to wait as long as the heavy jobs. Heavy jobs start once the required
+  # lightweight checks (deny, pins) pass; a red license-audit or sync-script
+  # still reports on its own job but does not keep build/clippy/test from
+  # reporting, and a red deny/pins blocks the merge through branch protection.
   clippy:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    needs: [deny, pins, license-audit, sync-script]
+    if: ${{ !cancelled() && needs.deny.result == 'success' && needs.pins.result == 'success' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           cache-key: clippy
+          need-senpi: "false"
+          need-search-tools: "false"
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
@@ -54,11 +63,15 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    needs: [deny, pins, license-audit, sync-script]
+    if: ${{ !cancelled() && needs.deny.result == 'success' && needs.pins.result == 'success' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           cache-key: build
+          need-senpi: "false"
+          need-search-tools: "false"
       - name: build mhc binary
         run: cargo build -p maho-cli --locked
       - name: disk usage
@@ -70,6 +83,8 @@ jobs:
   mit-profile:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    needs: [deny, pins, license-audit, sync-script]
+    if: ${{ !cancelled() && needs.deny.result == 'success' && needs.pins.result == 'success' }}
     env:
       CARGO_DENY_VERSION: "0.20.2"
     steps:
@@ -139,6 +154,8 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    needs: [deny, pins, license-audit, sync-script]
+    if: ${{ !cancelled() && needs.deny.result == 'success' && needs.pins.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
