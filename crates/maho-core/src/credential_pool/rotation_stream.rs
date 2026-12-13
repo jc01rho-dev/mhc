@@ -15,7 +15,7 @@ use crate::credential_pool::session_slot::{
     SlotPickPolicy, order_rotation_slots, pick_rotation_slot, remember_headroom_account,
     remembered_headroom_account,
 };
-use crate::credential_pool::slots::{CredentialSlotSource, PooledCredential, rendezvous_order};
+use crate::credential_pool::slots::{CredentialSlotSource, PooledCredential};
 use crate::credential_pool::state_store::{
     BlockReason, CredentialSlotRepository, CredentialSlotState, acquire_half_open_lease,
     applicable_stored_state,
@@ -536,6 +536,26 @@ fn with_pool_retry_at_event(
     }
 }
 
+/// The round-robin turn this request starts from, taken before the pick: a pinned pool peeks and never takes a
+/// turn (senpi#5100); a pool with no pin takes one. No turn outside round-robin.
+impl RotationHost {
+    fn rotation_turn(
+        &self,
+        turns: &crate::credential_pool::round_robin_state::RoundRobinState,
+    ) -> Option<crate::credential_pool::round_robin_state::RoundRobinSession> {
+        if self.sources.policy.account_strategy != Some(AccountStrategy::RoundRobin) {
+            return None;
+        }
+        let key = Some(self.affinity_key.as_str());
+        match &self.sources.credential {
+            Some(credential) if credential.pinned.is_some() => {
+                Some(turns.peek(&self.sources.provider_id, key))
+            }
+            _ => Some(turns.session(&self.sources.provider_id, key)),
+        }
+    }
+}
+
 impl crate::credential_pool::failover::FailoverHost for RotationHost {
     type Event = maho_ai::types::AssistantMessageEvent;
     type Attempt = maho_ai::types::AssistantMessageEventStream;
@@ -614,24 +634,6 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
             );
         }
         Some(winner.slot)
-    }
-
-    /// The round-robin turn this request starts from, taken before the pick: a pinned pool peeks and never takes a
-    /// turn (senpi#5100); a pool with no pin takes one. No turn outside round-robin.
-    fn rotation_turn(
-        &self,
-        turns: &crate::credential_pool::round_robin_state::RoundRobinState,
-    ) -> Option<crate::credential_pool::round_robin_state::RoundRobinSession> {
-        if self.sources.policy.account_strategy != Some(AccountStrategy::RoundRobin) {
-            return None;
-        }
-        let key = Some(self.affinity_key.as_str());
-        match &self.sources.credential {
-            Some(credential) if credential.pinned.is_some() => {
-                Some(turns.peek(&self.sources.provider_id, key))
-            }
-            _ => Some(turns.session(&self.sources.provider_id, key)),
-        }
     }
 
     async fn run_attempt(&mut self, slot: &RunSlot) -> Result<Self::Attempt, Value> {

@@ -2029,7 +2029,7 @@ impl ModelRuntime {
             && slot.slot.pinned
         {
             // Upstream never takes a round-robin turn for a pinned pick, and a pin is never a headroom move.
-            return Ok(slot.clone());
+            return Ok(Some(slot.clone()));
         }
         if let Some(slot) = &slot
             && slot.lane == RotationLane::Stored
