@@ -361,7 +361,7 @@ async fn the_metadata_resource_is_sent_verbatim_on_authorize_exchange_and_refres
         .collect();
     assert_eq!(
         sent,
-        [named.clone()],
+        std::slice::from_ref(&named),
         "authorize carries the metadata resource"
     );
 
