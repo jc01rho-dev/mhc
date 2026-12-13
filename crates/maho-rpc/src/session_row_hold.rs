@@ -11,6 +11,7 @@ const UNATTENDED_KEYS: [&str; 3] = ["unattended", "closing", "host-drain"];
 
 /// What a listing or status row says about why a session is paused.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionRowHold {
     pub kind: String,
     pub key: String,
@@ -24,9 +25,11 @@ pub struct SessionRowHold {
 pub fn session_row_hold(holds: &[SessionHold], pending: usize) -> Option<SessionRowHold> {
     let hold = holds
         .iter()
-        .find(|hold| {
-            hold.kind == HoldKind::InheritedHold
-                || (hold.kind == HoldKind::SessionHold && hold.key != "interrupted-run")
+        .find(|hold| hold.kind == HoldKind::InheritedHold)
+        .or_else(|| {
+            holds
+                .iter()
+                .find(|hold| hold.kind == HoldKind::SessionHold && hold.key != "interrupted-run")
         })
         .or_else(|| holds.iter().find(|hold| hold.kind == HoldKind::SessionHold))
         .or_else(|| holds.iter().find(|hold| hold.kind == HoldKind::Unattended))?;
@@ -106,6 +109,51 @@ mod tests {
             session_row_hold(&inherited, 0).map(|hold| (hold.kind, hold.key, hold.since)),
             Some(("inherited_hold".into(), "inherited_hold".into(), None))
         );
+        // An inherited hold outranks a session hold however the holds are ordered.
+        for holds in [
+            [
+                hold(
+                    HoldKind::SessionHold,
+                    "session_hold:12",
+                    "2026-11-27T00:00:00.000Z",
+                ),
+                hold(
+                    HoldKind::InheritedHold,
+                    "inherited_hold",
+                    "2026-11-27T00:00:00.000Z",
+                ),
+            ],
+            [
+                hold(
+                    HoldKind::InheritedHold,
+                    "inherited_hold",
+                    "2026-11-27T00:00:00.000Z",
+                ),
+                hold(
+                    HoldKind::SessionHold,
+                    "session_hold:12",
+                    "2026-11-27T00:00:00.000Z",
+                ),
+            ],
+        ] {
+            assert_eq!(
+                session_row_hold(&holds, 2).map(|hold| hold.kind),
+                Some("inherited_hold".into())
+            );
+        }
+        // The wire key is camelCase: clients read `queueDepth`, never `queue_depth`.
+        let row = session_row_hold(
+            &[hold(
+                HoldKind::SessionHold,
+                "session_hold:12",
+                "2026-11-27T00:00:00.000Z",
+            )],
+            3,
+        )
+        .expect("a hold row");
+        let wire = serde_json::to_value(&row).expect("the row serializes");
+        assert_eq!(wire["queueDepth"], 3, "{wire}");
+        assert!(wire.get("queue_depth").is_none(), "{wire}");
         assert_eq!(
             session_row_hold(
                 &[hold(HoldKind::RunFence, "r", "2026-11-27T00:00:00.000Z")],

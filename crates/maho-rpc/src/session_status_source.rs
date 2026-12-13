@@ -59,10 +59,13 @@ pub struct SessionStatusHub {
 pub fn live_row_hold(
     session: &maho_core::agent_session::AgentSession,
 ) -> Option<crate::session_row_hold::SessionRowHold> {
-    let pending = session.external_admission().list()["pending"]
-        .as_array()
-        .map_or(0, Vec::len);
-    crate::session_row_hold::session_row_hold(&session.holds(), pending)
+    // A session with no reportable hold carries no queue depth, so the pending count is read only when one is.
+    let holds = session.holds();
+    let row_hold = crate::session_row_hold::session_row_hold(&holds, 0)?;
+    Some(crate::session_row_hold::SessionRowHold {
+        queue_depth: session.external_admission().pending_count(),
+        ..row_hold
+    })
 }
 
 pub fn session_runtime_view(
@@ -104,10 +107,15 @@ pub fn worker_runtime_view(state: &Value) -> SessionStatusRuntimeView {
         hold: state
             .get("holds")
             .and_then(|holds| {
-                serde_json::from_value::<Vec<maho_core::engine_turn_hold::SessionHold>>(
+                match serde_json::from_value::<Vec<maho_core::engine_turn_hold::SessionHold>>(
                     holds.clone(),
-                )
-                .ok()
+                ) {
+                    Ok(holds) => Some(holds),
+                    Err(error) => {
+                        eprintln!("senpi rpc worker state holds are unreadable: {error}");
+                        None
+                    }
+                }
             })
             .and_then(|holds| {
                 crate::session_row_hold::session_row_hold(
@@ -222,6 +230,32 @@ mod tests {
             (1, 2, 1)
         );
         assert!(view.is_streaming && !view.is_compacting);
+    }
+
+    /// senpi#7583: a worker's published snapshot carries its holds in the same shape the session state serializes
+    /// (`kind`/`key`/`since`/`data`/`sourceCounts`); the row hold reads them with the snapshot's held-input count
+    /// as its queue depth, and an inherited hold outranks a session hold.
+    #[test]
+    fn worker_state_projects_its_holds_with_the_held_input_count() {
+        let view = worker_runtime_view(&json!({
+            "isStreaming": false, "isCompacting": false,
+            "model": {"provider": "p", "id": "m"}, "thinkingLevel": "high",
+            "pausedHeldInputCount": 2,
+            "holds": [
+                {"kind": "session_hold", "key": "closing",
+                 "since": "2026-11-27T00:00:00.000Z", "data": null, "sourceCounts": {}},
+                {"kind": "inherited_hold", "key": "inherited_hold",
+                 "since": "2026-11-27T01:00:00.000Z", "data": null, "sourceCounts": {"ext": 1}},
+            ],
+        }));
+        let hold = view.hold.expect("the worker snapshot carries a hold");
+        assert_eq!(hold.kind, "inherited_hold");
+        assert_eq!(hold.key, "inherited_hold");
+        assert_eq!(hold.since.as_deref(), Some("2026-11-27T01:00:00.000Z"));
+        assert_eq!(hold.queue_depth, 2);
+        // The shape is the real one: a hold the session-state serializer emits round-trips back.
+        let wire = serde_json::to_value(&hold).expect("the row hold serializes");
+        assert_eq!(wire["queueDepth"], 2, "{wire}");
     }
 
     #[test]
