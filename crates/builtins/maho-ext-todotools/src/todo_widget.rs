@@ -20,6 +20,40 @@ fn omitted(count: usize, direction: &str) -> TodoWidgetRow {
     ))
 }
 pub fn get_todo_widget_model(phases: &[TodoPhase]) -> Option<TodoWidgetModel> {
+    get_todo_widget_model_while(phases, true)
+}
+
+/// Whether the session is working or has live background work (senpi#7527, ledger rows 243/244): only then is an
+/// item drawn as active, and only then does the title read `Todo`. With no watcher bound the widget draws every
+/// item as before.
+pub fn get_todo_widget_model_while(phases: &[TodoPhase], working: bool) -> Option<TodoWidgetModel> {
+    let window = active_phase_window(phases)?;
+    if working {
+        return Some(window);
+    }
+    // Not working: no row carries the active mark and the title says so (senpi#7527).
+    let open = phases
+        .iter()
+        .flat_map(|phase| &phase.tasks)
+        .filter(|task| crate::todo_format::is_incomplete_todo(task))
+        .count();
+    let mut rows = vec![TodoWidgetRow::Label(format!("Todo · paused · {open} open"))];
+    rows.extend(window.rows.into_iter().skip(2).map(|row| match row {
+        TodoWidgetRow::Task(task) if task.status == TodoStatus::InProgress => {
+            TodoWidgetRow::Task(TodoItem {
+                status: TodoStatus::Pending,
+                ..task
+            })
+        }
+        other => other,
+    }));
+    Some(TodoWidgetModel {
+        phase_name: window.phase_name,
+        rows,
+    })
+}
+
+fn active_phase_window(phases: &[TodoPhase]) -> Option<TodoWidgetModel> {
     let active = next_actionable_task(phases)?;
     let phase = phases
         .iter()
@@ -84,10 +118,57 @@ mod widget_model_tests {
                 .all(|row| !matches!(row, TodoWidgetRow::Label(text) if text.starts_with("Ask:")))
         );
     }
+    #[test]
+    fn an_idle_session_draws_no_active_row_and_says_paused_with_the_open_count() {
+        // senpi#7527: the active mark is drawn only while a turn is active or background work is live.
+        let phases = vec![
+            TodoPhase {
+                name: "Delivery".into(),
+                tasks: vec![
+                    TodoItem {
+                        content: "Finished".into(),
+                        status: TodoStatus::Completed,
+                    },
+                    TodoItem {
+                        content: "Active".into(),
+                        status: TodoStatus::InProgress,
+                    },
+                ],
+            },
+            TodoPhase {
+                name: "Later".into(),
+                tasks: vec![TodoItem {
+                    content: "Queued".into(),
+                    status: TodoStatus::Pending,
+                }],
+            },
+        ];
+        let paused = get_todo_widget_lines_while(&phases, false).unwrap();
+        // The whole list's open count, not the active phase's.
+        assert_eq!(paused[0], "Todo · paused · 2 open");
+        assert!(paused.iter().any(|line| line == "[ ] Active"));
+        assert!(!paused.iter().any(|line| line.starts_with("[•]")));
+        // Working draws the same items with the active mark, as before.
+        let working = get_todo_widget_lines_while(&phases, true).unwrap();
+        assert_eq!(working[0], "Todo");
+        assert!(working.iter().any(|line| line == "[•] Active"));
+    }
+    #[test]
+    fn a_terminal_list_has_no_widget_either_way() {
+        let closed = phases(vec![TodoItem {
+            content: "Closed".into(),
+            status: TodoStatus::Completed,
+        }]);
+        assert!(get_todo_widget_lines_while(&closed, false).is_none());
+    }
 }
 pub fn get_todo_widget_lines(phases: &[TodoPhase]) -> Option<Vec<String>> {
+    get_todo_widget_lines_while(phases, true)
+}
+
+pub fn get_todo_widget_lines_while(phases: &[TodoPhase], working: bool) -> Option<Vec<String>> {
     Some(
-        get_todo_widget_model(phases)?
+        get_todo_widget_model_while(phases, working)?
             .rows
             .into_iter()
             .map(|row| match row {
