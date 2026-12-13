@@ -11,7 +11,8 @@ use crate::utils::event_stream::AssistantMessageEventStream;
 use super::recovery_content_lifecycle::{RecoveryContentKind, RecoveryContentLifecycle};
 use super::recovery_native_projection::{ProjectNativeStartResult, RecoveryNativeProjection};
 use super::recovery_stream_failure::{
-    RecoveryStreamFailure, TerminateRecoveryStreamOptions, terminate_recovery_stream_for_failure,
+    RecoveryFailureEvent, RecoveryStreamFailure, TerminateRecoveryStreamOptions,
+    terminate_recovery_stream_for_failure,
 };
 use super::recovery_stream_terminal::{
     AbortedOrError, DoneOrLengthOrToolUse, RecoveryStreamTerminal,
@@ -100,8 +101,22 @@ pub fn wrap_stream_with_invoke_recovery(
             }};
         }
 
+        // The refused event with the validator's state: a provider that breaks the sequential protocol (a block
+        // started while another is open, an index that does not grow) is diagnosed from the message, not guessed.
+        macro_rules! refused_event {
+            ($event_type:expr, $source:expr, $content_index:expr) => {
+                Some(RecoveryFailureEvent {
+                    event_type: $event_type,
+                    index: $content_index,
+                    blocks: $source.content.len(),
+                    lifecycle: content_lifecycle.snapshot(),
+                })
+            };
+        }
+
         macro_rules! terminate_for_failure {
-            ($source:expr, $failure:expr) => {{
+            ($source:expr, $failure:expr, $event:expr) => {{
+                let event = $event;
                 if let Err(error) = inner_stream.cancel().await {
                     let _ = finish_text!();
                     terminal.iterator_failure(projection.as_mut(), error);
@@ -118,10 +133,14 @@ pub fn wrap_stream_with_invoke_recovery(
                         source: $source,
                         failure: $failure,
                         protocol,
+                        event,
                     },
                 );
                 return;
             }};
+            ($source:expr, $failure:expr) => {
+                terminate_for_failure!($source, $failure, None)
+            };
         }
 
         macro_rules! prepare_content_event {
@@ -217,7 +236,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("text_start", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -255,7 +275,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("text_delta", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -287,7 +308,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("text_end", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -309,7 +331,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("thinking_start", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -343,7 +366,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("thinking_delta", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -370,7 +394,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidContentEventOrder
+                                    RecoveryStreamFailure::InvalidContentEventOrder,
+                                    refused_event!("thinking_end", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -401,7 +426,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("toolcall_start", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -448,7 +474,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("toolcall_delta", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -483,7 +510,8 @@ pub fn wrap_stream_with_invoke_recovery(
                             {
                                 terminate_for_failure!(
                                     &partial,
-                                    RecoveryStreamFailure::InvalidNativeEventOrder
+                                    RecoveryStreamFailure::InvalidNativeEventOrder,
+                                    refused_event!("toolcall_end", &partial, content_index)
                                 );
                             }
                             if !prepare_content_event!(&partial, content_index) {
@@ -650,6 +678,7 @@ fn synchronize_terminal(
                 source,
                 failure: RecoveryStreamFailure::Collision,
                 protocol,
+                event: None,
             },
         );
         false
@@ -701,6 +730,81 @@ mod tests {
             credential_served_recently: None,
             timing: None,
         }
+    }
+
+    #[tokio::test]
+    async fn labels_invalid_kimi_content_order_with_the_refused_event_and_validator_state() {
+        // senpi a204138bf9: a text block started while thinking 0 is open names the refused event and the
+        // validator's state in `details.event`, never the block content.
+        use crate::types::ThinkingContent;
+        let inner = AssistantMessageEventStream::assistant();
+        let outer = wrap_stream_with_invoke_recovery(
+            inner.clone(),
+            vec![tool("Bash")],
+            InvokeRecoveryOptions {
+                create_parser: Some(Arc::new(|tools| {
+                    crate::tool_call_middleware::protocols::kimi_xtml::recovery_stream::create_xtml_recovery_stream_parser(tools, None)
+                })),
+                protocol: ToolCallFormat::KimiXtml,
+            },
+        );
+        let thinking = ContentBlock::Thinking(ThinkingContent::default());
+        let text = ContentBlock::Text(TextContent::default());
+        inner.push(AssistantMessageEvent::Start {
+            partial: message(vec![], StopReason::Pending),
+        });
+        inner.push(AssistantMessageEvent::ThinkingStart {
+            content_index: 0,
+            partial: message(vec![thinking.clone()], StopReason::Pending),
+        });
+        inner.push(AssistantMessageEvent::TextStart {
+            content_index: 1,
+            partial: message(vec![thinking, text], StopReason::Pending),
+        });
+
+        let (kinds, terminal) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut kinds = Vec::new();
+            while let Ok(Some(event)) = outer.next().await {
+                match event {
+                    AssistantMessageEvent::Start { .. } => kinds.push("start"),
+                    AssistantMessageEvent::ThinkingStart { .. } => kinds.push("thinking_start"),
+                    AssistantMessageEvent::Error { error, .. } => {
+                        kinds.push("error");
+                        return (kinds, Some(error));
+                    }
+                    _ => kinds.push("other"),
+                }
+            }
+            (kinds, None)
+        })
+        .await
+        .expect("terminal deadline");
+
+        assert_eq!(kinds, ["start", "thinking_start", "error"]);
+        let diagnostics = terminal
+            .expect("error terminal")
+            .diagnostics
+            .expect("diagnostics");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].kind,
+            "text_tool_call_recovery_invalid_content_event"
+        );
+        assert_eq!(
+            diagnostics[0].details.clone().map(Value::Object),
+            Some(json!({
+                "protocol": "kimi-xtml",
+                "status": "invalid_content_event_order",
+                "event": {
+                    "type": "text_start",
+                    "index": 1,
+                    "blocks": 2,
+                    "activeIndex": 0,
+                    "activeKind": "thinking",
+                    "lastEndedIndex": -1,
+                },
+            }))
+        );
     }
 
     #[tokio::test]

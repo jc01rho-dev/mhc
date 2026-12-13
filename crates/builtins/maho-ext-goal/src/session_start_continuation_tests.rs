@@ -1,0 +1,161 @@
+//! senpi#4085: trailing-continuation reads over a branch. Pure counterparts of
+//! 4085-goal-limit-wait-survives-restart.test.ts (the handler-level cases live in delivery.rs tests).
+
+use super::*;
+use maho_ai::types::{
+    ProviderDiagnostic, ProviderDiagnosticCategory, ProviderDiagnosticEvidence, StopReason,
+};
+
+fn entry(kind: &str, data: serde_json::Value) -> maho_ext_api::SessionEntry {
+    maho_ext_api::SessionEntry {
+        id: String::new(),
+        parent_id: None,
+        timestamp: String::new(),
+        kind: kind.into(),
+        data,
+    }
+}
+
+fn user_entry() -> maho_ext_api::SessionEntry {
+    entry("message", serde_json::json!({"message":{"role":"user"}}))
+}
+
+fn continuation_entry() -> maho_ext_api::SessionEntry {
+    entry(
+        "custom_message",
+        serde_json::json!({"customType": crate::lifecycle_helpers::GOAL_CONTINUATION_MESSAGE_TYPE}),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    RateLimit,
+    StatusOnly429,
+    Outage,
+    Served,
+}
+
+fn wake(answers: &[Answer]) -> Vec<maho_ext_api::SessionEntry> {
+    let mut entries = vec![continuation_entry()];
+    for answer in answers {
+        entries.push(answer_entry(*answer));
+    }
+    entries
+}
+
+fn wakes(count: usize, answers: &[Answer]) -> Vec<maho_ext_api::SessionEntry> {
+    (0..count).flat_map(|_| wake(answers)).collect()
+}
+
+fn answer_entry(answer: Answer) -> maho_ext_api::SessionEntry {
+    let mut message = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    match answer {
+        Answer::Served => {
+            message.stop_reason = StopReason::Stop;
+        }
+        Answer::RateLimit | Answer::StatusOnly429 | Answer::Outage => {
+            message.stop_reason = StopReason::Error;
+            message.error_message = Some("refused".into());
+            let (category, http_status) = match answer {
+                Answer::RateLimit => (ProviderDiagnosticCategory::RateLimit, Some(429)),
+                Answer::StatusOnly429 => (ProviderDiagnosticCategory::Unknown, Some(429)),
+                Answer::Outage => (ProviderDiagnosticCategory::ProviderUnavailable, Some(503)),
+                Answer::Served => unreachable!(),
+            };
+            message.provider_diagnostic = Some(ProviderDiagnostic {
+                category,
+                http_status,
+                code: None,
+                evidence: ProviderDiagnosticEvidence::StructuredCode,
+                resets_at: None,
+                account_pool: None,
+            });
+        }
+    }
+    let value = serde_json::to_value(&message).expect("assistant fixture");
+    entry("message", serde_json::json!({"message": value}))
+}
+
+#[test]
+fn history_counter_resets_only_at_real_user_message() {
+    // Moved from index.rs (`count_trailing_goal_continuation_entries`): the `counted` half of the
+    // trailing read keeps the same reset rules.
+    let mut entries = vec![
+        continuation_entry(),
+        user_entry(),
+        continuation_entry(),
+        entry(
+            "message",
+            serde_json::json!({"message":{"role":"assistant"}}),
+        ),
+        entry("custom_message", serde_json::json!({"customType":"notice"})),
+        continuation_entry(),
+    ];
+    assert_eq!(read_trailing_goal_continuations(&entries).counted, 2);
+    entries.push(user_entry());
+    assert_eq!(read_trailing_goal_continuations(&entries).counted, 0);
+    assert_eq!(
+        read_trailing_goal_continuations(&[]),
+        TrailingGoalContinuations::default()
+    );
+}
+
+#[test]
+fn refused_wakes_are_not_counted_and_the_newest_decides_the_limit_wait() {
+    let refused = wakes(12, &[Answer::RateLimit]);
+    let mut entries = vec![user_entry()];
+    entries.extend(refused);
+    let trailing = read_trailing_goal_continuations(&entries);
+    assert_eq!(trailing.counted, 0);
+    assert!(trailing.waiting_out_limit);
+
+    // The newest wake ran: it is counted, and the wait is no longer a limit wait.
+    let mut entries = wakes(3, &[Answer::RateLimit]);
+    entries.extend(wake(&[Answer::Served]));
+    let trailing = read_trailing_goal_continuations(&entries);
+    assert_eq!(trailing.counted, 1);
+    assert!(!trailing.waiting_out_limit);
+}
+
+#[test]
+fn refusal_kind_table() {
+    // "status-only 429": a bare 429 diagnostic is still a limit.
+    let status_only = wakes(12, &[Answer::StatusOnly429]);
+    let trailing = read_trailing_goal_continuations(&status_only);
+    assert_eq!(trailing.counted, 0);
+    assert!(trailing.waiting_out_limit);
+
+    // A ladder outage-then-limit: the last answer (the limit) decides, so the wake is not counted.
+    let ladder = wakes(12, &[Answer::Outage, Answer::RateLimit]);
+    let trailing = read_trailing_goal_continuations(&ladder);
+    assert_eq!(trailing.counted, 0);
+    assert!(trailing.waiting_out_limit);
+
+    // An outage alone is a real (counted) turn failure, not a limit wait.
+    let outage = wakes(12, &[Answer::Outage]);
+    let trailing = read_trailing_goal_continuations(&outage);
+    assert_eq!(trailing.counted, 12);
+    assert!(!trailing.waiting_out_limit);
+}
+
+#[test]
+fn outage_that_ended_a_mixed_ladder_is_counted() {
+    // #6405 / 83b8fc2bb9: the branch is scanned backwards, so turn[0] is the LAST answer of the
+    // ladder; a ladder that ended in an outage counts even though an earlier rung hit a limit.
+    let mixed = wakes(12, &[Answer::RateLimit, Answer::Outage]);
+    let trailing = read_trailing_goal_continuations(&mixed);
+    assert_eq!(trailing.counted, 12);
+    assert!(!trailing.waiting_out_limit);
+}
+
+#[test]
+fn served_wakes_before_refused_wakes_are_counted() {
+    // "still holds back a flood of wakes that ran, whatever was refused after them" (4085):
+    // served wakes in older positions stay counted even under a refused newest wake.
+    let cap = usize::try_from(crate::continuation::GOAL_CONTINUATION_CAP).unwrap();
+    let mut entries = wakes(cap, &[Answer::Served]);
+    entries.extend(wakes(12, &[Answer::RateLimit]));
+    let trailing = read_trailing_goal_continuations(&entries);
+    assert_eq!(trailing.counted, crate::continuation::GOAL_CONTINUATION_CAP);
+    assert!(trailing.waiting_out_limit);
+}

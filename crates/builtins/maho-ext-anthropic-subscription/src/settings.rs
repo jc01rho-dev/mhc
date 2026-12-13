@@ -15,6 +15,7 @@ fn valid_choice(key: &str, value: &Value) -> bool {
         "resumeMode" => &["auto", "off"],
         "tokenInjection" => &["oauth-slots", "config-dir", "ambient"],
         "compactionOwner" => &["senpi", "sdk"],
+        "coldSeedReplay" => &["frames", "flat"],
         _ => return false,
     };
     value.as_str().is_some_and(|s| choices.contains(&s))
@@ -39,6 +40,9 @@ fn parse(value: &Value) -> Map<String, Value> {
             "compactionOwner" => value
                 .as_str()
                 .is_some_and(|s| ["senpi", "sdk"].contains(&s)),
+            "coldSeedReplay" => value
+                .as_str()
+                .is_some_and(|s| ["frames", "flat"].contains(&s)),
             _ => valid_choice(key, value),
         };
         if valid {
@@ -70,6 +74,7 @@ pub fn load(
         ("TOKEN_INJECTION", "tokenInjection"),
         ("PINNED_ACCOUNT", "pinnedAccount"),
         ("COMPACTION_OWNER", "compactionOwner"),
+        ("REPLAY", "coldSeedReplay"),
     ] {
         if let Some(value) = environment.get(&format!("SENPI_CLAUDE_SDK_OAUTH_{suffix}")) {
             env.insert(key.into(), Value::String(value.clone()));
@@ -185,6 +190,19 @@ pub fn account_fallback(settings: &ProviderSettings) -> bool {
         .and_then(Value::as_bool)
         .unwrap_or(true)
 }
+/// How a cold seed re-sends the history: `frames` seeds it as native turns of a resumed Claude Code transcript
+/// (senpi#1977); `flat` sends the legacy single `<conversation_history>` user message.
+pub fn resolve_cold_seed_replay(settings: &ProviderSettings) -> &'static str {
+    match settings
+        .values
+        .get("coldSeedReplay")
+        .and_then(Value::as_str)
+    {
+        Some("flat") => "flat",
+        _ => "frames",
+    }
+}
+
 pub fn resolve_compaction_owner(settings: &ProviderSettings) -> &str {
     settings
         .values

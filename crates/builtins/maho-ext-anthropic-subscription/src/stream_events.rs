@@ -5,14 +5,23 @@ use maho_ai::{
         ThinkingContent, ToolCall,
     },
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Diagnostic on the assistant message when one query streamed more than one Anthropic response.
+pub const RESPONSE_RESTART_DIAGNOSTIC: &str = "claude_sdk_oauth_response_restart";
+
 pub struct StreamEventContext {
     pub model: Model,
     pub output: AssistantMessage,
     pub custom_tool_name_to_pi: BTreeMap<String, String>,
     indices: Vec<Option<u64>>,
     partial_json: BTreeMap<usize, String>,
+    /// The Anthropic responses this query streamed (senpi `SdkResponseTracker`). Claude Code runs a second response
+    /// inside the same query when the first stops at its output cap (its output-limit recovery appends a nudge and
+    /// queries again) and when it retries a request; each response numbers its blocks from zero and reports usage
+    /// from zero. Kept across attempts, as senpi's tracker outlives `onAttemptStart`.
+    responses: usize,
 }
 impl StreamEventContext {
     pub fn new(model: Model, now: i64, custom: BTreeMap<String, String>) -> Self {
@@ -22,6 +31,7 @@ impl StreamEventContext {
             custom_tool_name_to_pi: custom,
             indices: Vec::new(),
             partial_json: BTreeMap::new(),
+            responses: 0,
         }
     }
     /// Turn identity: the first non-empty Anthropic message id wins on every lane.
@@ -38,18 +48,58 @@ impl StreamEventContext {
         self.indices.clear();
         self.partial_json.clear();
     }
-    pub fn apply_stream_event(&mut self, event: &Value) -> Option<Event> {
+    /// Ends every block the SDK left open, oldest first, appending their end events, and returns how many. The
+    /// provider's own event protocol must stay sequential (one open block, indices that only grow): the text-tool-call
+    /// recovery middleware ends the turn with "Invalid assistant content event order" otherwise. The SDK breaks that
+    /// protocol when Claude Code restarts a response inside the query (its output-limit continuation, a retried
+    /// request) or re-emits a block: the next `content_block_start` arrives without the open block's stop.
+    fn close_open_blocks(&mut self, events: &mut Vec<Event>) -> usize {
+        let open: Vec<usize> = self
+            .indices
+            .iter()
+            .enumerate()
+            .filter_map(|(position, index)| index.map(|_| position))
+            .collect();
+        for &position in &open {
+            events.extend(self.close_content_block(position));
+        }
+        open.len()
+    }
+    fn start_response(&mut self, event: &Value, events: &mut Vec<Event>) {
+        self.responses += 1;
+        if self.responses > 1 {
+            // A later response continues the same assistant message: its blocks append after the earlier ones (they
+            // are numbered by position); its usage counts from zero again (the request-start scope resets the
+            // per-request counters; the SDK's terminal result usage restores the cumulative billing).
+            let closed_blocks = self.close_open_blocks(events);
+            let details = json!({
+                "response": self.responses,
+                "closedBlocks": closed_blocks,
+                "previousStopReason": self.output.stop_reason.as_str(),
+            });
+            self.output.diagnostics.get_or_insert_with(Vec::new).push(
+                maho_ai::utils::diagnostics::AssistantMessageDiagnostic {
+                    kind: RESPONSE_RESTART_DIAGNOSTIC.into(),
+                    timestamp: maho_ai::utils::diagnostics::now_ms(),
+                    error: None,
+                    details: details.as_object().cloned(),
+                },
+            );
+        }
+        self.note_response_id(event["message"]["id"].as_str());
+        crate::stream_protocol::update_usage(
+            &self.model,
+            &mut self.output,
+            &event["message"]["usage"],
+            crate::stream_protocol::UsageScope::RequestStart,
+        );
+    }
+    /// The events one SDK stream event produces: usually one, none for bookkeeping events, and first the end of every
+    /// block the SDK left open when a response restarts or a block starts without the open one's stop.
+    pub fn apply_stream_event(&mut self, event: &Value) -> Vec<Event> {
+        let mut events = Vec::new();
         match event["type"].as_str() {
-            Some("message_start") => {
-                self.note_response_id(event["message"]["id"].as_str());
-                crate::stream_protocol::update_usage(
-                    &self.model,
-                    &mut self.output,
-                    &event["message"]["usage"],
-                    crate::stream_protocol::UsageScope::RequestStart,
-                );
-                None
-            }
+            Some("message_start") => self.start_response(event, &mut events),
             Some("message_delta") => {
                 self.output.stop_reason =
                     crate::stream_protocol::map_stop_reason(event["delta"]["stop_reason"].as_str());
@@ -59,135 +109,143 @@ impl StreamEventContext {
                     &event["usage"],
                     crate::stream_protocol::UsageScope::RequestDelta,
                 );
-                None
             }
             Some("content_block_start") => {
-                let block = &event["content_block"];
-                let index = self.output.content.len();
-                let content = match block["type"].as_str() {
-                    Some("text") => ContentBlock::Text(TextContent::default()),
-                    Some("thinking") => ContentBlock::Thinking(ThinkingContent {
-                        thinking_signature: Some(String::new()),
-                        ..Default::default()
-                    }),
-                    Some("tool_use") => {
-                        self.partial_json.insert(index, String::new());
-                        ContentBlock::ToolCall(ToolCall {
-                            id: block["id"].as_str()?.into(),
-                            name: crate::tools::map_sdk_tool_name(
-                                block["name"].as_str()?,
-                                &self.custom_tool_name_to_pi,
-                            ),
-                            arguments: block["input"].as_object().cloned().unwrap_or_default(),
-                            ..Default::default()
-                        })
-                    }
-                    _ => return None,
-                };
-                let kind = content.type_name();
-                self.output.content.push(content.clone());
-                self.indices.push(event["index"].as_u64());
-                match kind {
-                    "text" => Some(Event::TextStart {
-                        content_index: index,
-                        partial: self.output.clone(),
-                    }),
-                    "thinking" => Some(Event::ThinkingStart {
-                        content_index: index,
-                        partial: self.output.clone(),
-                    }),
-                    _ => Some(Event::ToolcallStart {
-                        content_index: index,
-                        partial: self.output.clone(),
-                    }),
-                }
+                self.close_open_blocks(&mut events);
+                events.extend(self.start_content_block(event));
             }
-            Some("content_block_delta") => {
-                let index = self
-                    .indices
-                    .iter()
-                    .position(|index| index.is_some() && *index == event["index"].as_u64())?;
-                let delta = &event["delta"];
-                match (delta["type"].as_str(), &mut self.output.content[index]) {
-                    (Some("text_delta"), ContentBlock::Text(block)) => {
-                        let text = delta["text"].as_str()?;
-                        block.text.push_str(text);
-                        Some(Event::TextDelta {
-                            content_index: index,
-                            delta: text.into(),
-                            partial: self.output.clone(),
-                        })
-                    }
-                    (Some("thinking_delta"), ContentBlock::Thinking(block)) => {
-                        let text = delta["thinking"].as_str()?;
-                        block.thinking.push_str(text);
-                        Some(Event::ThinkingDelta {
-                            content_index: index,
-                            delta: text.into(),
-                            partial: self.output.clone(),
-                        })
-                    }
-                    (Some("signature_delta"), ContentBlock::Thinking(block)) => {
-                        block
-                            .thinking_signature
-                            .get_or_insert_default()
-                            .push_str(delta["signature"].as_str()?);
-                        None
-                    }
-                    (Some("input_json_delta"), ContentBlock::ToolCall(block)) => {
-                        let text = delta["partial_json"].as_str()?;
-                        let partial = self.partial_json.entry(index).or_default();
-                        partial.push_str(text);
-                        block.arguments =
-                            maho_ai::utils::json_parse::parse_streaming_json(Some(partial))
-                                .as_object()
-                                .cloned()
-                                .unwrap_or_default();
-                        Some(Event::ToolcallDelta {
-                            content_index: index,
-                            delta: text.into(),
-                            partial: self.output.clone(),
-                        })
-                    }
-                    _ => None,
-                }
-            }
+            Some("content_block_delta") => events.extend(self.apply_delta(event)),
             Some("content_block_stop") => {
-                let index = self
-                    .indices
-                    .iter()
-                    .position(|index| index.is_some() && *index == event["index"].as_u64())?;
-                let event = match &mut self.output.content[index] {
-                    ContentBlock::Text(block) => Some(Event::TextEnd {
-                        content_index: index,
-                        content: block.text.clone(),
-                        partial: self.output.clone(),
-                    }),
-                    ContentBlock::Thinking(block) => Some(Event::ThinkingEnd {
-                        content_index: index,
-                        content: block.thinking.clone(),
-                        partial: self.output.clone(),
-                    }),
-                    ContentBlock::ToolCall(block) => {
-                        let partial = self.partial_json.remove(&index).unwrap_or_default();
-                        block.arguments = crate::tools::map_tool_args(
-                            &block.name,
-                            maho_ai::utils::json_parse::parse_streaming_json(Some(&partial))
-                                .as_object(),
-                        );
-                        Some(Event::ToolcallEnd {
-                            content_index: index,
-                            tool_call: block.clone(),
-                            partial: self.output.clone(),
-                        })
-                    }
-                    ContentBlock::Image(_) | ContentBlock::ProviderNative(_) => None,
-                };
-                self.indices[index] = None;
-                event
+                if let Some(position) = self.open_position(event) {
+                    events.extend(self.close_content_block(position));
+                }
+            }
+            _ => {}
+        }
+        events
+    }
+    /// The position of the open block an SDK event's `index` names.
+    fn open_position(&self, event: &Value) -> Option<usize> {
+        self.indices
+            .iter()
+            .position(|index| index.is_some() && *index == event["index"].as_u64())
+    }
+    fn start_content_block(&mut self, event: &Value) -> Option<Event> {
+        let block = &event["content_block"];
+        let index = self.output.content.len();
+        let content = match block["type"].as_str() {
+            Some("text") => ContentBlock::Text(TextContent::default()),
+            Some("thinking") => ContentBlock::Thinking(ThinkingContent {
+                thinking_signature: Some(String::new()),
+                ..Default::default()
+            }),
+            Some("tool_use") => {
+                self.partial_json.insert(index, String::new());
+                ContentBlock::ToolCall(ToolCall {
+                    id: block["id"].as_str()?.into(),
+                    name: crate::tools::map_sdk_tool_name(
+                        block["name"].as_str()?,
+                        &self.custom_tool_name_to_pi,
+                    ),
+                    arguments: block["input"].as_object().cloned().unwrap_or_default(),
+                    ..Default::default()
+                })
+            }
+            _ => return None,
+        };
+        let kind = content.type_name();
+        self.output.content.push(content.clone());
+        self.indices.push(event["index"].as_u64());
+        match kind {
+            "text" => Some(Event::TextStart {
+                content_index: index,
+                partial: self.output.clone(),
+            }),
+            "thinking" => Some(Event::ThinkingStart {
+                content_index: index,
+                partial: self.output.clone(),
+            }),
+            _ => Some(Event::ToolcallStart {
+                content_index: index,
+                partial: self.output.clone(),
+            }),
+        }
+    }
+    fn apply_delta(&mut self, event: &Value) -> Option<Event> {
+        let index = self.open_position(event)?;
+        let delta = &event["delta"];
+        match (delta["type"].as_str(), &mut self.output.content[index]) {
+            (Some("text_delta"), ContentBlock::Text(block)) => {
+                let text = delta["text"].as_str()?;
+                block.text.push_str(text);
+                Some(Event::TextDelta {
+                    content_index: index,
+                    delta: text.into(),
+                    partial: self.output.clone(),
+                })
+            }
+            (Some("thinking_delta"), ContentBlock::Thinking(block)) => {
+                let text = delta["thinking"].as_str()?;
+                block.thinking.push_str(text);
+                Some(Event::ThinkingDelta {
+                    content_index: index,
+                    delta: text.into(),
+                    partial: self.output.clone(),
+                })
+            }
+            (Some("signature_delta"), ContentBlock::Thinking(block)) => {
+                block
+                    .thinking_signature
+                    .get_or_insert_default()
+                    .push_str(delta["signature"].as_str()?);
+                None
+            }
+            (Some("input_json_delta"), ContentBlock::ToolCall(block)) => {
+                let text = delta["partial_json"].as_str()?;
+                let partial = self.partial_json.entry(index).or_default();
+                partial.push_str(text);
+                block.arguments = maho_ai::utils::json_parse::parse_streaming_json(Some(partial))
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                Some(Event::ToolcallDelta {
+                    content_index: index,
+                    delta: text.into(),
+                    partial: self.output.clone(),
+                })
             }
             _ => None,
         }
+    }
+    /// Ends the block at `position`: its end event, after which the block answers to no SDK index.
+    fn close_content_block(&mut self, position: usize) -> Option<Event> {
+        let event = match &mut self.output.content[position] {
+            ContentBlock::Text(block) => Some(Event::TextEnd {
+                content_index: position,
+                content: block.text.clone(),
+                partial: self.output.clone(),
+            }),
+            ContentBlock::Thinking(block) => Some(Event::ThinkingEnd {
+                content_index: position,
+                content: block.thinking.clone(),
+                partial: self.output.clone(),
+            }),
+            ContentBlock::ToolCall(block) => {
+                let partial = self.partial_json.remove(&position).unwrap_or_default();
+                block.arguments = crate::tools::map_tool_args(
+                    &block.name,
+                    maho_ai::utils::json_parse::parse_streaming_json(Some(&partial)).as_object(),
+                );
+                Some(Event::ToolcallEnd {
+                    content_index: position,
+                    tool_call: block.clone(),
+                    partial: self.output.clone(),
+                })
+            }
+            ContentBlock::Image(_) | ContentBlock::ProviderNative(_) => None,
+        };
+        self.indices[position] = None;
+        event
     }
 }
 #[cfg(test)]
@@ -205,13 +263,18 @@ mod tests {
             BTreeMap::new(),
         )
     }
+    /// The one event an SDK event must produce here.
+    fn single(events: Vec<Event>) -> Event {
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        events.into_iter().next().expect("one event")
+    }
     #[test]
     fn first_message_id_wins_across_lanes() {
         let mut context = context();
         assert!(
             context
                 .apply_stream_event(&json!({"type":"message_start","message":{"id":"","usage":{}}}))
-                .is_none()
+                .is_empty()
         );
         assert_eq!(context.output.response_id, None);
         context.apply_stream_event(
@@ -229,39 +292,146 @@ mod tests {
     #[test]
     fn text_and_thinking_blocks_follow_sdk_indices_and_signatures() {
         let mut context = context();
-        context.apply_stream_event(&json!({"type":"content_block_start","index":4,"content_block":{"type":"thinking"}})).expect("start");
-        context.apply_stream_event(&json!({"type":"content_block_delta","index":4,"delta":{"type":"thinking_delta","thinking":"why"}})).expect("delta");
-        assert!(context.apply_stream_event(&json!({"type":"content_block_delta","index":4,"delta":{"type":"signature_delta","signature":"sig"}})).is_none());
-        context
-            .apply_stream_event(&json!({"type":"content_block_stop","index":4}))
-            .expect("stop");
-        context.apply_stream_event(&json!({"type":"content_block_start","index":7,"content_block":{"type":"text","text":"ignored"}})).expect("start");
-        context.apply_stream_event(&json!({"type":"content_block_delta","index":7,"delta":{"type":"text_delta","text":"hello"}})).expect("delta");
-        let event = context
-            .apply_stream_event(&json!({"type":"content_block_stop","index":7}))
-            .expect("stop");
+        single(context.apply_stream_event(
+            &json!({"type":"content_block_start","index":4,"content_block":{"type":"thinking"}}),
+        ));
+        single(context.apply_stream_event(&json!({"type":"content_block_delta","index":4,"delta":{"type":"thinking_delta","thinking":"why"}})));
+        assert!(context.apply_stream_event(&json!({"type":"content_block_delta","index":4,"delta":{"type":"signature_delta","signature":"sig"}})).is_empty());
+        single(context.apply_stream_event(&json!({"type":"content_block_stop","index":4})));
+        single(context.apply_stream_event(&json!({"type":"content_block_start","index":7,"content_block":{"type":"text","text":"ignored"}})));
+        single(context.apply_stream_event(&json!({"type":"content_block_delta","index":7,"delta":{"type":"text_delta","text":"hello"}})));
+        let event =
+            single(context.apply_stream_event(&json!({"type":"content_block_stop","index":7})));
         assert!(matches!(event,Event::TextEnd {content_index:1,content,..} if content=="hello"));
         let ContentBlock::Thinking(block) = &context.output.content[0] else {
             panic!("thinking");
         };
         assert_eq!(block.thinking_signature.as_deref(), Some("sig"));
-        assert!(context.apply_stream_event(&json!({"type":"content_block_delta","index":4,"delta":{"type":"thinking_delta","thinking":"late"}})).is_none());
+        assert!(context.apply_stream_event(&json!({"type":"content_block_delta","index":4,"delta":{"type":"thinking_delta","thinking":"late"}})).is_empty());
     }
     #[test]
     fn tool_json_is_incremental_and_arguments_are_mapped_on_close() {
         let mut context = context();
-        context.apply_stream_event(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Read","input":{}}})).expect("start");
+        single(context.apply_stream_event(&json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call","name":"Read","input":{}}})));
         for partial in ["{\"file_path\":\"", "src\"}"] {
-            context.apply_stream_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":partial}})).expect("delta");
+            single(context.apply_stream_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":partial}})));
         }
-        let event = context
-            .apply_stream_event(&json!({"type":"content_block_stop","index":0}))
-            .expect("stop");
+        let event =
+            single(context.apply_stream_event(&json!({"type":"content_block_stop","index":0})));
         let Event::ToolcallEnd { tool_call, .. } = event else {
             panic!("tool");
         };
         assert_eq!(tool_call.name, "read");
         assert_eq!(tool_call.arguments["path"], "src");
+    }
+    #[test]
+    fn a_block_restarted_without_its_stop_is_ended_before_the_next_starts() {
+        // senpi a204138bf9: the SDK re-emits a block at the same index without the open block's stop.
+        let mut context = context();
+        assert!(
+            context
+                .apply_stream_event(
+                    &json!({"type":"message_start","message":{"id":"msg_1","usage":{}}})
+                )
+                .is_empty()
+        );
+        single(context.apply_stream_event(
+            &json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
+        ));
+        single(context.apply_stream_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first"}})));
+        let events = context.apply_stream_event(
+            &json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
+        );
+        assert!(
+            matches!(&events[..], [Event::ThinkingEnd { content_index: 0, content, .. }, Event::ThinkingStart { content_index: 1, .. }] if content == "first"),
+            "{events:?}"
+        );
+        single(context.apply_stream_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"second"}})));
+        let end =
+            single(context.apply_stream_event(&json!({"type":"content_block_stop","index":0})));
+        assert!(
+            matches!(end, Event::ThinkingEnd { content_index: 1, content, .. } if content == "second")
+        );
+        assert!(
+            context.output.diagnostics.is_none(),
+            "one response is no restart"
+        );
+    }
+    #[test]
+    fn a_second_response_ends_open_blocks_and_records_one_restart_diagnostic() {
+        // senpi a204138bf9: Claude Code's output-limit continuation streams a second response inside the same query
+        // while the first response's block is still open.
+        let mut context = context();
+        context.apply_stream_event(
+            &json!({"type":"message_start","message":{"id":"msg_1","usage":{}}}),
+        );
+        single(context.apply_stream_event(
+            &json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
+        ));
+        single(context.apply_stream_event(&json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"cut mid-"}})));
+        assert!(context.apply_stream_event(&json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":64_000}})).is_empty());
+        let events = context.apply_stream_event(
+            &json!({"type":"message_start","message":{"id":"msg_2","usage":{}}}),
+        );
+        assert!(
+            matches!(&events[..], [Event::ThinkingEnd { content_index: 0, content, .. }] if content == "cut mid-"),
+            "{events:?}"
+        );
+        assert_eq!(
+            context.output.response_id.as_deref(),
+            Some("msg_1"),
+            "the first response id wins"
+        );
+        let diagnostics = context
+            .output
+            .diagnostics
+            .as_deref()
+            .expect("restart diagnostic");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].kind, RESPONSE_RESTART_DIAGNOSTIC);
+        assert_eq!(
+            diagnostics[0].details.clone().map(Value::Object),
+            Some(json!({"response": 2, "closedBlocks": 1, "previousStopReason": "length"}))
+        );
+        let start = single(context.apply_stream_event(
+            &json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}),
+        ));
+        assert!(
+            matches!(
+                start,
+                Event::ThinkingStart {
+                    content_index: 1,
+                    ..
+                }
+            ),
+            "the later response's blocks append after the earlier ones"
+        );
+    }
+    #[test]
+    fn a_restarted_response_counts_its_own_usage_as_the_request_context() {
+        // senpi a204138bf9: each response reports its usage from zero, so the message carries the latest response's
+        // numbers as the request context; the SDK's terminal result restores the billing (tests/stream.rs).
+        let mut context = context();
+        let start = |id: &str, cache_read: u64| json!({"type":"message_start","message":{"id":id,"usage":{"input_tokens":2,"output_tokens":0,"cache_read_input_tokens":cache_read,"cache_creation_input_tokens":100}}});
+        context.apply_stream_event(&start("msg-1", 488_121));
+        context.apply_stream_event(&json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":64_000}}));
+        context.apply_stream_event(&start("msg-2", 515_000));
+        context.apply_stream_event(&json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}}));
+        let usage = &context.output.usage;
+        assert_eq!(
+            (
+                usage.input,
+                usage.output,
+                usage.cache_read,
+                usage.cache_write
+            ),
+            (2, 50, 515_000, 100)
+        );
+        assert_eq!(usage.total_tokens, 2 + 50 + 515_000 + 100);
+        let Some(Some(request)) = &usage.context_usage else {
+            panic!("request context usage");
+        };
+        assert_eq!((request.input, request.output), (2 + 515_000 + 100, 50));
     }
     #[test]
     fn begin_attempt_resets_response_id_and_usage() {

@@ -39,7 +39,9 @@ use crate::api::simple_options::{
     ANTHROPIC_RESERVED_BODY_KEYS, adjust_max_tokens_for_thinking, build_base_options,
     clamp_max_tokens_to_context,
 };
-use crate::api::transform_messages::{TransformMessagesOptions, transform_messages};
+use crate::api::transform_messages::{
+    TransformMessagesOptions, transform_messages, transform_messages_with_sources,
+};
 use crate::models::calculate_cost;
 use crate::session_resources::register_session_resource_cleanup;
 use crate::types::{
@@ -1185,6 +1187,8 @@ fn convert_messages(
     let mut params: Vec<Value> = Vec::new();
     let mut pending_system_messages = Vec::new();
     let mut assistant_levels: BTreeMap<usize, String> = BTreeMap::new();
+    /// The transformed assistant message each assistant param was converted from, keyed by param index.
+    let mut assistant_sources: BTreeMap<usize, AssistantMessage> = BTreeMap::new();
     let mut loaded_tool_names: HashSet<String> = HashSet::new();
     let discarded_fallback_tool_call_ids =
         collect_discarded_fallback_tool_call_ids(transformed_messages, model);
@@ -1372,6 +1376,7 @@ fn convert_messages(
                     stable_prefix_checkpoints += 1;
                 }
                 params.push(json!({ "role": "assistant", "content": blocks }));
+                assistant_sources.insert(message_index, (**assistant).clone());
                 if let Some(managed_provider) = managed_provider
                     && assistant.api == "anthropic-messages"
                     && assistant.provider == managed_provider
@@ -1448,7 +1453,7 @@ fn convert_messages(
         let last_index = params.len() - 1;
         if params[last_index].get("role").and_then(Value::as_str) == Some("system") {
             mark_system_message_cache_checkpoint(&mut params[last_index], cache_control);
-            return (params, assistant_levels);
+            return (params, assistant_levels, assistant_sources);
         }
         let retain_preceding_checkpoint =
             stable_prefix_checkpoints == 0 && is_tool_loop_continuation(&params);
@@ -1465,7 +1470,77 @@ fn convert_messages(
         }
     }
 
-    (params, assistant_levels)
+    (params, assistant_levels, assistant_sources)
+}
+
+pub struct AnthropicMessageParamsOptions {
+    /// Replay same-model signed thinking as `thinking` blocks; the request path sets this when thinking is enabled.
+    pub preserve_thinking: Option<bool>,
+    /// Rename tool calls to Claude Code's tool names, as an OAuth request does.
+    pub is_oauth_token: Option<bool>,
+    /// How same-model thinking without a signature is replayed; `text` unless the endpoint accepts empty signatures.
+    pub unsigned_thinking_replay: Option<String>,
+}
+
+pub struct AnthropicMessageParams {
+    pub messages: Vec<Value>,
+    /// The assistant message each assistant param was converted from, keyed by param index.
+    pub assistant_sources: BTreeMap<usize, AssistantMessage>,
+    /// The index in the input `messages` each assistant source was derived from, keyed by param index.
+    /// `None` only for the fallback pair, whose assistant was itself read back from a param.
+    pub assistant_source_indices: BTreeMap<usize, Option<usize>>,
+}
+
+/// Convert a senpi history to Anthropic message params with the same rules a Messages API request applies: tool-call
+/// id normalization and result pairing, thinking replay (signed same-model thinking kept, anything else as text),
+/// and tool results with their images. No cache breakpoints are set. The model only needs to be Anthropic-shaped:
+/// its provider, api and id decide which assistant messages count as same-model (senpi#1977).
+pub fn to_anthropic_message_params(
+    messages: &[Message],
+    model: &Model,
+    options: &AnthropicMessageParamsOptions,
+) -> AnthropicMessageParams {
+    let transformed_with_sources = transform_messages_with_sources(
+        messages,
+        model,
+        Some(&|id: &str, _model: &Model, _assistant: &AssistantMessage| normalize_tool_call_id(id)),
+        &TransformMessagesOptions {
+            preserve_thinking: Some(options.preserve_thinking.unwrap_or(true)),
+            preserve_unsigned_thinking: Some(true),
+            ..TransformMessagesOptions::default()
+        },
+    );
+    let transformed_messages: Vec<Message> = transformed_with_sources
+        .iter()
+        .map(|(message, _)| message.clone())
+        .collect();
+    let (messages, _assistant_levels, assistant_sources) = convert_messages(
+        &transformed_messages,
+        model,
+        None,
+        options
+            .unsigned_thinking_replay
+            .as_deref()
+            .unwrap_or("text"),
+        &HashSet::new(),
+        None,
+        false,
+        0,
+    );
+    let assistant_source_indices: BTreeMap<usize, Option<usize>> = assistant_sources
+        .keys()
+        .map(|param_index| {
+            let source_index = transformed_with_sources
+                .get(*param_index)
+                .and_then(|(_, source)| *source);
+            (*param_index, source_index)
+        })
+        .collect();
+    AnthropicMessageParams {
+        messages,
+        assistant_sources,
+        assistant_source_indices,
+    }
 }
 
 fn insert_thinking_level_messages(
@@ -1848,7 +1923,7 @@ fn build_params(
     if native_tool_changes {
         beta_features.push("mid-conversation-tool-changes-2026-07-01".into());
     }
-    let (converted_messages, assistant_levels) = convert_messages(
+    let (converted_messages, assistant_levels, _assistant_sources) = convert_messages(
         &transformed_messages,
         model,
         cache_control.as_ref(),

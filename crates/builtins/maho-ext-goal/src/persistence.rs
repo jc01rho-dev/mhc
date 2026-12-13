@@ -610,7 +610,7 @@ mod tests {
                 &reference,
                 "signature",
                 Some(&goal.id),
-                true,
+                crate::store::ContinuationDeliveryCounts::from_count_unattended(true),
             )
             .await
             .unwrap()

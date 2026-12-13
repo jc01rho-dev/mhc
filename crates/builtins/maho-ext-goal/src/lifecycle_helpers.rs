@@ -7,6 +7,10 @@ use maho_agent::types::AgentMessage;
 use maho_ai::types::ContentBlock;
 use maho_ext_api::{ExtensionContext, ExtensionFailure};
 
+/// `GOAL_CONTINUATION_MESSAGE_TYPE` in senpi goal/messages.ts: the custom type of a queued goal
+/// continuation prompt.
+pub const GOAL_CONTINUATION_MESSAGE_TYPE: &str = "goal-continuation";
+
 pub fn queue_hidden_goal_prompt(
     api: &maho_ext_api::ExtensionApi,
     content: String,
@@ -81,11 +85,25 @@ pub async fn admit_and_record_goal_continuation(
                     "Cannot queue a goal continuation without a progress signature",
                 )
             })?;
+            // senpi#4085: a limit-wait wake spends no continuation budget at all (neither the streak
+            // nor the unattended/no-progress counters); every other wake counts the streak and,
+            // unless it is a monitor-delayed wait, the unattended counters too.
+            let counts = if input.limit_wait {
+                crate::store::ContinuationDeliveryCounts {
+                    count_unattended: false,
+                    count_streak: false,
+                }
+            } else {
+                crate::store::ContinuationDeliveryCounts {
+                    count_unattended: input.path != GoalContinuationPath::MonitorDelayed,
+                    ..Default::default()
+                }
+            };
             let recorded = crate::store::record_continuation_delivered(
                 reference,
                 signature,
                 Some(&goal.id),
-                input.path != GoalContinuationPath::MonitorDelayed,
+                counts,
             )
             .await
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
@@ -420,6 +438,7 @@ mod tests {
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
+            limit_wait: false,
         }
     }
     #[tokio::test]
@@ -752,6 +771,7 @@ mod tests {
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
+            limit_wait: false,
         }
     }
     #[tokio::test]

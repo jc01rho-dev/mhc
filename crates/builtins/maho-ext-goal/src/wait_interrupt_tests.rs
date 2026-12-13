@@ -313,3 +313,47 @@ async fn a_successful_stop_is_not_reported_on_a_stale_context() {
         "stale ctx reports nothing"
     );
 }
+
+/// A UI with no actions/on_idle_escape capability — the host surface senpi#4050 guards against
+/// (`ctx.ui.onTerminalInput` missing). It implements only the required `ExtensionUi` methods;
+/// `on_idle_escape` falls back to the trait default (`Ok(None)`).
+struct NoIdleEscapeUi;
+impl maho_ext_api::ExtensionUi for NoIdleEscapeUi {}
+
+// senpi#4050, issue-4050-goal-wait-input.test.ts: "starts a %s host without terminal-input
+// capability" for tui/rpc/print. The fork's idle-Escape registration is the guarded subscription:
+// a host without the capability yields no unsubscribe and no failure in every mode.
+#[test]
+fn starts_each_host_mode_without_idle_escape_capability() {
+    for mode in [
+        maho_ext_api::ExtensionMode::Tui,
+        maho_ext_api::ExtensionMode::Rpc,
+        maho_ext_api::ExtensionMode::Print,
+    ] {
+        let mut context = crate::test_context::context();
+        context.mode = mode;
+        context.ui = Arc::new(NoIdleEscapeUi);
+        // Precondition: this host really has no idle-Escape capability to subscribe to.
+        assert_eq!(
+            context
+                .ui
+                .on_idle_escape(Arc::new(|| true))
+                .expect("host without the capability must not fail"),
+            None
+        );
+        let monitor = Arc::new(Mutex::new(
+            crate::monitor_continuation::MonitorAwareGoalContinuation::default(),
+        ));
+        let unsubscribe = crate::wait_interrupt::register_goal_wait_interrupt(
+            context,
+            monitor,
+            Arc::new(|_| -> maho_ext_api::ExtensionFuture<'static, ()> {
+                Box::pin(async { Ok(()) })
+            }),
+        );
+        assert!(
+            unsubscribe.is_none(),
+            "{mode:?} host without the capability registers nothing and does not fail"
+        );
+    }
+}

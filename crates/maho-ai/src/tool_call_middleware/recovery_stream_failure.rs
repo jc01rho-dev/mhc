@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value};
 
+use super::recovery_content_lifecycle::{RecoveryContentKind, RecoveryContentSnapshot};
 use super::recovery_stream_terminal::{remove_tool_calls, rewrite_hint};
 use super::stream_wrapper_shared::StreamMessageProjection;
 use super::types::ToolCallFormat;
@@ -54,10 +55,21 @@ pub fn is_tool_call_recovery_stream_failure(message: &AssistantMessage) -> bool 
     })
 }
 
+/// The refused event and the validator's state at that moment: what the provider stream actually sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryFailureEvent {
+    pub event_type: &'static str,
+    pub index: usize,
+    pub blocks: usize,
+    pub lifecycle: RecoveryContentSnapshot,
+}
+
 pub struct TerminateRecoveryStreamOptions<'a> {
     pub source: &'a AssistantMessage,
     pub failure: RecoveryStreamFailure,
     pub protocol: ToolCallFormat,
+    /// Written as the diagnostic's `details.event`; it never carries block content.
+    pub event: Option<RecoveryFailureEvent>,
 }
 
 pub fn terminate_recovery_stream_for_failure(
@@ -82,6 +94,19 @@ pub fn terminate_recovery_stream_for_failure(
         "status".to_string(),
         Value::String(details.status.to_string()),
     );
+    if let Some(event) = options.event {
+        detail_map.insert(
+            "event".to_string(),
+            serde_json::json!({
+                "type": event.event_type,
+                "index": event.index,
+                "blocks": event.blocks,
+                "activeIndex": event.lifecycle.active_index,
+                "activeKind": event.lifecycle.active_kind.map(RecoveryContentKind::as_str),
+                "lastEndedIndex": event.lifecycle.last_ended_index,
+            }),
+        );
+    }
     diagnostics.push(crate::types::AssistantMessageDiagnostic {
         kind: details.diagnostic_type.to_string(),
         timestamp: crate::utils::diagnostics::now_ms(),
@@ -160,6 +185,7 @@ mod tests {
                 source: &source,
                 failure: RecoveryStreamFailure::Collision,
                 protocol: ToolCallFormat::Antml,
+                event: None,
             },
         );
 

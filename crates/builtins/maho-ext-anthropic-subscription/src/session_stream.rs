@@ -45,6 +45,11 @@ pub struct ResidentInput<'a> {
     pub credential_digest: Option<&'a str>,
     /// The model's window; a cold-seed re-send that cannot fit it is refused before dispatch. 0 disables the check.
     pub context_window: u64,
+    /// The model the seeded session runs on; a native-frame seed (senpi#1977) needs it for same-model thinking
+    /// replay. `None` keeps the flat replay.
+    pub seed_model: Option<&'a maho_ai::types::Model>,
+    /// How a cold seed re-sends the history (`frames` or `flat`); `None` defaults to frames (senpi#1977).
+    pub cold_seed_replay: Option<&'a str>,
 }
 impl SessionRegistry {
     pub async fn close(&mut self, session: &str) -> anyhow::Result<()> {
@@ -230,6 +235,62 @@ impl SessionRegistry {
             } => (*from, Some(Some(at_uuid.as_str())), sdk_session_id.clone()),
             _ => (0, None, maho_ai::utils::uuid::uuidv7(None)?),
         };
+        // senpi#1977: a cold turn replays the history as native frames of a resumed transcript when frames
+        // apply. The seed chooses the entry's sdk id and resume shape before the process spawns (upstream
+        // creates the entry with the seed's id), so the child resumes the seeded transcript instead of
+        // starting a fresh line under a swapped-in id the query options never carried.
+        let cold_decision = matches!(
+            decision,
+            Decision::Bootstrap { .. } | Decision::Flatten { .. }
+        );
+        let mut frames_seed: Option<crate::cold_seed_frames::ColdSeedFrames> = None;
+        let mut frames_transcript_path: Option<std::path::PathBuf> = None;
+        if cold_decision
+            && input.cold_seed_replay != Some("flat")
+            && let Some(seed_model) = input.seed_model
+            && let Some(cwd) = input.options["cwd"].as_str()
+            && let Some(config_dir) = crate::cold_seed_frames::seed_config_dir(input.environment)
+            && let Ok(context_messages) =
+                serde_json::from_value::<Vec<Message>>(input.context["messages"].clone())
+            && crate::cold_seed_frames::frames_apply(&context_messages)
+        {
+            let frames = crate::cold_seed_frames::build_cold_seed_frames(
+                &context_messages,
+                &crate::cold_seed_frames::ColdSeedFramesOptions {
+                    // `now` is a u64 millisecond count, so the no-argument form cannot be out of range.
+                    sdk_session_id: maho_ai::utils::uuid::uuidv7(None)
+                        .expect("current-time uuidv7"),
+                    cwd: Path::new(cwd),
+                    model: seed_model,
+                    custom_tool_name_to_sdk: input.custom,
+                    tool_watch_note: input.tool_note,
+                    cache_ttl: crate::prompt_cache_ttl::pinned_prompt_cache_ttl(input.environment),
+                },
+            );
+            match crate::history_transcript::write_seed_transcript(
+                Some(&config_dir),
+                Path::new(cwd),
+                &frames.entries,
+            ) {
+                Ok(path) => {
+                    frames_transcript_path = Some(path);
+                    frames_seed = Some(frames);
+                }
+                Err(error) => {
+                    maho_ext_api::diagnostic(&format!(
+                        "Anthropic Subscription could not write the native-frame seed transcript, replaying flat: {error}"
+                    ));
+                }
+            }
+        }
+        let (sdk_id, resume) = if let Some(frames) = &frames_seed {
+            (frames.sdk_session_id.clone(), Some(None))
+        } else {
+            (sdk_id, resume)
+        };
+        // A frames seed resumes the transcript it just wrote, not a checkpoint lineage: it takes the plain
+        // create-with-resume shape below and never the checkpoint-recovery reattach the `resume` arm runs.
+        let frames_resume = frames_seed.is_some();
         if !matches!(decision, Decision::Delta { .. }) {
             self.close(input.session).await?;
             self.evict_expired(input.now).await;
@@ -253,8 +314,8 @@ impl SessionRegistry {
             let recovered = std::sync::Mutex::new(None);
             let recovered = &recovered;
             let create = async {
-                let Some(resume_at) = resume else {
-                    return SessionEntry::create(CreateEntry {
+                let plain_create = |resume_at: Option<Option<&str>>| async move {
+                    SessionEntry::create(CreateEntry {
                         session_id: input.session,
                         sdk_session_id: &sdk_id,
                         account_name: input.account,
@@ -266,11 +327,17 @@ impl SessionRegistry {
                         environment: input.environment,
                         generation,
                         now: input.now,
-                        resume_at: None,
+                        resume_at,
                         verify_initialization: input.auth_lane == "claude-cli",
                     })
                     .await
-                    .map(|entry| (entry, from));
+                    .map(|entry| (entry, from))
+                };
+                if frames_resume {
+                    return plain_create(Some(None)).await;
+                }
+                let Some(resume_at) = resume else {
+                    return plain_create(None).await;
                 };
                 // senpi `reattachRecoveringCheckpoint`: a fork point Claude Code reports missing from its transcript
                 // forks at the next earlier verified boundary instead of re-sending the whole conversation.
@@ -393,6 +460,7 @@ impl SessionRegistry {
                             seat: Some(seat.clone()),
                             seat_changed,
                             diverged_path: None,
+                            replay_mode: None,
                         },
                     );
                     return Err(error);
@@ -414,11 +482,20 @@ impl SessionRegistry {
         if let Some(entry) = self.entries.get_mut(input.session) {
             entry.credential_digest = input.credential_digest.map(str::to_owned);
         }
+        // The seeded lineage is resumable at every replayed assistant, so a later divergence can fork instead
+        // of re-seeding; the entry was created resuming the seed, so its pump already carries the seed's id.
+        if let Some(frames) = &frames_seed
+            && let Some(entry) = self.entries.get_mut(input.session)
+        {
+            entry.assistant_uuid_by_index = frames.assistant_uuid_by_sent_count.clone();
+        }
         let cold = matches!(
             decision,
             Decision::Bootstrap { .. } | Decision::Flatten { .. }
         );
-        let blocks = if cold {
+        let blocks = if let Some(frames) = &frames_seed {
+            frames.prompt.clone()
+        } else if cold {
             let blocks = crate::prompt_bridge::build_prompt_blocks(
                 input.context["messages"].as_array().expect("messages"),
                 input.custom,
@@ -465,6 +542,7 @@ impl SessionRegistry {
                     seat: Some(seat.clone()),
                     seat_changed,
                     diverged_path: None,
+                    replay_mode: None,
                 },
             );
             return Err(overflow.into());
@@ -515,8 +593,61 @@ impl SessionRegistry {
                 seat: Some(seat.clone()),
                 seat_changed,
                 diverged_path,
+                replay_mode: cold
+                    .then(|| {
+                        if frames_seed.is_some() {
+                            "frames"
+                        } else {
+                            "flat"
+                        }
+                    })
+                    .map(str::to_owned),
             },
         );
+        // senpi#1977: a rejected frames seed (before anything visible) is re-run once flat: the resident process
+        // is closed, the binding forgotten, the transcript deleted, and the turn dispatched flat. No second fallback.
+        if frames_seed.is_some()
+            && result.is_err()
+            && result.as_ref().err().is_some_and(|error| {
+                crate::cold_seed_frames::is_frames_seed_rejection(&error.to_string())
+            })
+        {
+            maho_ext_api::diagnostic(&format!(
+                "claude_sdk_oauth_frames_seed_rejected {}",
+                result.as_ref().expect_err("rejection").to_string()
+            ));
+            if let Some(mut entry) = self.entries.remove(input.session) {
+                let _ = entry.close().await;
+            }
+            self.bindings.forget(input.session);
+            if let Some(path) = frames_transcript_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+            return self
+                .turn(
+                    ResidentInput {
+                        session: input.session,
+                        account: input.account,
+                        model: input.model,
+                        context: input.context,
+                        options: input.options,
+                        executable: input.executable,
+                        environment: input.environment,
+                        auth_lane: input.auth_lane,
+                        custom: input.custom,
+                        tool_note: input.tool_note,
+                        now: input.now,
+                        transcript_available: input.transcript_available,
+                        signal: input.signal,
+                        credential_digest: input.credential_digest,
+                        context_window: input.context_window,
+                        seed_model: input.seed_model,
+                        cold_seed_replay: Some("flat"),
+                    },
+                    deliver,
+                )
+                .await;
+        }
         if result.is_err()
             || self.entries.get(input.session).is_some_and(|entry| {
                 entry.pump.state == crate::session_registry_state::SessionState::Closed

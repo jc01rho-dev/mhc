@@ -29,6 +29,18 @@ fn is_truthy(value: Option<&str>) -> bool {
     })
 }
 
+/// The lifetime Claude Code will write with this child environment, or undefined when it picks one per request.
+pub fn pinned_prompt_cache_ttl(environment: &BTreeMap<String, String>) -> Option<PromptCacheTtl> {
+    if is_truthy(
+        environment
+            .get(FORCE_PROMPT_CACHING_5M_ENV)
+            .map(String::as_str),
+    ) {
+        return Some(PromptCacheTtl::FiveMinutes);
+    }
+    parse_prompt_cache_ttl(environment.get(PROMPT_CACHE_TTL_ENV).map(String::as_str))
+}
+
 fn parse_prompt_cache_ttl(value: Option<&str>) -> Option<PromptCacheTtl> {
     match value {
         Some("5m") => Some(PromptCacheTtl::FiveMinutes),

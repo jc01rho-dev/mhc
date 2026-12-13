@@ -7,6 +7,25 @@ pub enum RecoveryContentKind {
     ToolCall,
 }
 
+impl RecoveryContentKind {
+    /// The kind as senpi names it, for the diagnostic of a refused event.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Thinking => "thinking",
+            Self::ToolCall => "toolCall",
+        }
+    }
+}
+
+/// The validator's state, for the diagnostic of an event it refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryContentSnapshot {
+    pub active_index: Option<usize>,
+    pub active_kind: Option<RecoveryContentKind>,
+    pub last_ended_index: i64,
+}
+
 #[derive(Clone, Copy)]
 struct ActiveContent {
     inner_index: usize,
@@ -33,6 +52,15 @@ impl RecoveryContentLifecycle {
 
     pub fn start(&mut self, inner_index: usize, kind: RecoveryContentKind) {
         self.active = Some(ActiveContent { inner_index, kind });
+    }
+
+    /// The validator's state, for the diagnostic of an event it refused.
+    pub fn snapshot(&self) -> RecoveryContentSnapshot {
+        RecoveryContentSnapshot {
+            active_index: self.active.map(|active| active.inner_index),
+            active_kind: self.active.map(|active| active.kind),
+            last_ended_index: self.last_ended_inner_index,
+        }
     }
 
     pub fn is_active(&self, inner_index: usize, kind: RecoveryContentKind) -> bool {
