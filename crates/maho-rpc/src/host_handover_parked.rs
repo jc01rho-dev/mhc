@@ -114,11 +114,12 @@ fn entry_file(daemon_dir: &Path, session_path: &str) -> PathBuf {
     record_dir(daemon_dir).join(format!("{name}.json"))
 }
 
-/// The park file a clear for `session_path` must remove: the one filed under that spelling, or, when the
-/// path's parent resolves to another (a symlinked temp root spells `/var` unresolved and `/private/var`
-/// resolved), the one filed under the resolved spelling. Matching is by the filed entry's own recorded
+/// The park files a clear for `session_path` must remove: the one filed under that spelling, and the one
+/// filed under its resolved spelling when it differs (a symlinked temp root spells `/var` unresolved and
+/// `/private/var` resolved). Both spellings are candidates because a park may have been written under
+/// either, and removing a file that is not there is a no-op. Matching is by the filed entry's own recorded
 /// path, never by guessing a digest from a respelled input.
-fn park_file_for_clear(daemon_dir: &Path, session_path: &str) -> Vec<PathBuf> {
+fn park_files_for_clear(daemon_dir: &Path, session_path: &str) -> Vec<PathBuf> {
     let mut files = vec![entry_file(daemon_dir, session_path)];
     let resolved = crate::session_registry::canonical_path(Path::new(session_path))
         .map(|path| path.to_string_lossy().into_owned())
@@ -306,7 +307,7 @@ pub async fn read_handover_parked_sessions(daemon_dir: &Path) -> Vec<HandoverPar
 /// flight) goes with the plain one, so an explicit close that lands during the reopen is never undone by a restore.
 pub async fn clear_handover_parked_session(daemon_dir: &Path, session_path: &str) {
     let _guard = MUTATIONS.lock().await;
-    for file in park_file_for_clear(daemon_dir, session_path) {
+    for file in park_files_for_clear(daemon_dir, session_path) {
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(claimed_file(&file));
     }

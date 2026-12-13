@@ -32,10 +32,17 @@ async fn status_spawn_pins_dir_and_drops_inherited_host_secrets() {
         })
     );
     let dir = run.config_dir;
-    let dir = fixture.resolved_dir(&dir);
+    let env_dir = fixture.resolved_dir(&dir);
+    let pwd_dir = fixture.resolved_pwd(&dir);
     assert_eq!(
         fixture.record().lines().skip(1).collect::<Vec<_>>(),
-        ["auth", "status", "--json", dir.as_str(), dir.as_str()]
+        [
+            "auth",
+            "status",
+            "--json",
+            env_dir.as_str(),
+            pwd_dir.as_str()
+        ]
     );
 }
 
@@ -76,10 +83,11 @@ async fn signs_out_exact_dir_even_when_missing_and_preserves_shared_files() {
         );
         assert!(!account.exists());
         if executable {
-            let dir = fixture.resolved_dir(&account);
+            let env_dir = fixture.resolved_dir(&account);
+            let pwd_dir = fixture.resolved_pwd(&account);
             assert_eq!(
                 fixture.record().lines().skip(1).collect::<Vec<_>>(),
-                ["auth", "logout", dir.as_str(), dir.as_str()]
+                ["auth", "logout", env_dir.as_str(), pwd_dir.as_str()]
             );
         } else {
             assert!(!fixture.root.path().join("record").exists());

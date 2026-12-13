@@ -19,10 +19,15 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// The fixture root spelled the way the product spells it: it canonicalizes the config dir
-    /// before spawning, so on macOS (where the temp dir sits under the /var symlink) the recorded
-    /// arguments carry the /private/var spelling.
+    /// The config dir as passed: the product pins it verbatim in the spawn environment, and the
+    /// child shell resolves its own working directory, so on macOS (temp under the /var symlink)
+    /// the recorded environment and the recorded $PWD spell the same dir differently.
     fn resolved_dir(&self, path: &PathBuf) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The working directory as the child shell reports it: resolved from the spawn cwd.
+    fn resolved_pwd(&self, path: &PathBuf) -> String {
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
         resolved.to_string_lossy().into_owned()
     }
@@ -145,15 +150,16 @@ async fn copy_code_discards_automatic_url_and_pastes_only_to_stdin() {
         assert!(!login.codes.submit_code("too-late"), "{mode}");
         let record = fixture.record();
         let dir = fixture.run().config_dir;
-        let dir = fixture.resolved_dir(&dir);
+        let env_dir = fixture.resolved_dir(&dir);
+        let pwd_dir = fixture.resolved_pwd(&dir);
         assert_eq!(
             record.lines().skip(1).collect::<Vec<_>>(),
             [
                 "auth",
                 "login",
                 "--claudeai",
-                dir.as_str(),
-                dir.as_str(),
+                env_dir.as_str(),
+                pwd_dir.as_str(),
                 "pasted#fixture"
             ],
             "{mode}"

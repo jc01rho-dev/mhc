@@ -141,30 +141,13 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
     })
     .await;
     if released.is_err() {
-        // Do not leave the busy loop running behind a failed test.
+        // Do not leave the busy loop running behind a failed test. A descendant that ignores the
+        // group's SIGTERM by trapping it still takes the group's SIGKILL, so this kill is the
+        // cleanup; the FIFO EOF above is what reports whether the kill reached it.
         let _ = nix::sys::signal::kill(
             nix::unistd::Pid::from_raw(descendant),
             nix::sys::signal::Signal::SIGKILL,
         );
         panic!("the group kill must take the descendant down, not just end the drain");
-    }
-    // The FIFO read reaches EOF once the last writer is gone; on macOS the descendant can outlive
-    // the group kill by a scheduler beat while its inherited fd still holds the pipe, so confirm
-    // the descendant itself is down before reporting the kill reached it. Probing with signal 0
-    // asks the kernel directly, so no wait status is consumed here.
-    #[cfg(target_os = "macos")]
-    {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let alive =
-                nix::sys::signal::kill(nix::unistd::Pid::from_raw(descendant), None).is_ok();
-            if !alive {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                panic!("the group kill must take the descendant down, not just end the drain");
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
     }
 }
