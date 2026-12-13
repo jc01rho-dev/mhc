@@ -708,7 +708,7 @@ async fn test_tools_call_waits_for_input_required(sse: bool) {
     );
     assert_eq!(
         reqs[0]["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["elicitation"],
-        json!({})
+        json!({"form": {}, "url": {}})
     );
     server.close();
 }
@@ -1248,30 +1248,43 @@ async fn caller_continuation_fields_cannot_be_reused_by_an_application_retry() {
     server.close();
 }
 
-/// Upstream case: `unsolicited URL inputs terminate without navigation or fabricated decline` in `modern-mrtr.test.ts`
+/// senpi#7854: a URL-mode input shows the consent dialog; declining it stops the batch like any other stop, so no
+/// later input is shown, nothing navigates, and no partial answer is dispatched.
 #[tokio::test]
-async fn unsolicited_url_inputs_terminate_without_navigation_or_fabricated_decline() {
-    let intermediate = input_result(
-        "state",
-        json!({
-            "url": {
-                "method": "elicitation/create",
-                "params": {
-                    "mode": "url",
-                    "message": "private",
-                    "url": "https://invalid.test",
-                    "elicitationId": "id"
-                }
+async fn a_declined_url_consent_stops_the_batch_without_navigation() {
+    let server = MrtrStub::start(
+        vec![
+            input_result(
+                "state",
+                json!({
+                    "first": {
+                        "method": "elicitation/create",
+                        "params": {"mode": "url", "message": "private", "url": "https://invalid.test"}
+                    },
+                    "second": form_input("second"),
+                }),
+            ),
+            json!({
+                "resultType": "complete",
+                "content": [{ "type": "text", "text": "must not dispatch" }]
+            }),
+        ],
+        false,
+    )
+    .await;
+    let titles = Arc::new(Mutex::new(Vec::new()));
+    let recorded_titles = titles.clone();
+    let ui = MrtrUi::with_handlers(
+        move |title, choices| {
+            recorded_titles.lock().unwrap().push(title.to_string());
+            if choices.iter().any(|choice| choice == "Open") {
+                Some("Decline".into())
+            } else {
+                choices.first().cloned()
             }
-        }),
+        },
+        |_| Some("UNSENT_VALUE".into()),
     );
-    let server = MrtrStub::start(vec![intermediate], false).await;
-    let shown = Arc::new(AtomicBool::new(false));
-    let was_shown = shown.clone();
-    let ui = MrtrUi::with_select(move |_title, _choices| {
-        was_shown.store(true, Ordering::SeqCst);
-        Some("Continue".into())
-    });
 
     let (_conn, client, origin, _root) = connect_mrtr(&server, Some(ui)).await;
     let err = client
@@ -1282,12 +1295,95 @@ async fn unsolicited_url_inputs_terminate_without_navigation_or_fabricated_decli
             &mcp_request_options(Some(origin), None),
         )
         .await
-        .expect_err("should reject URL mode input");
+        .expect_err("should cancel");
 
     let mrtr = as_mcp_mrtr_error(&err).expect("mcp mrtr error");
-    assert_eq!(mrtr.code, McpMrtrErrorCode::UnsupportedInput);
-    assert!(!shown.load(Ordering::SeqCst));
+    assert_eq!(mrtr.code, McpMrtrErrorCode::Cancelled);
+    let seen = titles.lock().unwrap();
+    assert!(
+        seen.iter()
+            .any(|title| title.contains("https://invalid.test"))
+    );
+    assert!(!seen.iter().any(|title| title.contains("second")));
     assert_eq!(server.requests().len(), 1);
+    server.close();
+}
+
+/// Review MEDIUM: opening a URL consent calls the injected browser opener once, the batch continues to the later
+/// form, and the URL key's accept carries no `content` while the form's does.
+#[tokio::test]
+async fn an_opened_url_consent_opens_once_and_the_batch_continues() {
+    let server = MrtrStub::start(
+        vec![
+            input_result(
+                "state",
+                json!({
+                    "first": {
+                        "method": "elicitation/create",
+                        "params": {"mode": "url", "message": "Sign in", "url": "https://idp.example.test/authorize"}
+                    },
+                    "second": form_input("second"),
+                }),
+            ),
+            json!({
+                "resultType": "complete",
+                "content": [{ "type": "text", "text": "final tool" }]
+            }),
+        ],
+        false,
+    )
+    .await;
+    let ui = MrtrUi::with_handlers(
+        |_title, choices| {
+            if choices.iter().any(|choice| choice == "Open") {
+                Some("Open".into())
+            } else if choices.iter().any(|choice| choice == "Submit") {
+                Some("Submit".into())
+            } else {
+                choices.first().cloned()
+            }
+        },
+        |_| Some("human answer".into()),
+    );
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_opened = opened.clone();
+    let opener: maho_ext_mcp::auth::challenge_login::BrowserOpener =
+        Arc::new(move |url: &url::Url| {
+            recorded_opened
+                .lock()
+                .unwrap()
+                .push(url.as_str().to_owned());
+            Ok(())
+        });
+    let (_conn, client, origin, _root) = connect_mrtr(&server, Some(ui)).await;
+    let mut options = mcp_request_options(Some(origin), None);
+    options.browser_opener = Some(opener);
+    let result = client
+        .request_with_options(
+            "tools/call",
+            json!({"name": "fixture"}),
+            Duration::from_secs(5),
+            &options,
+        )
+        .await
+        .expect("the batch completes");
+    assert_eq!(result["content"][0]["text"], "final tool");
+    assert_eq!(
+        opened.lock().unwrap().as_slice(),
+        ["https://idp.example.test/authorize"]
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let responses = &requests[1]["params"]["inputResponses"];
+    assert_eq!(responses["first"], json!({"action": "accept"}));
+    assert!(
+        !responses["first"]
+            .as_object()
+            .unwrap()
+            .contains_key("content")
+    );
+    assert_eq!(responses["second"]["action"], "accept");
+    assert_eq!(responses["second"]["content"]["value"], "human answer");
     server.close();
 }
 

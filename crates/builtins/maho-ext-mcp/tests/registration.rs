@@ -243,6 +243,7 @@ fn seed_cache(
             fetched_at: chrono::Utc::now().timestamp_millis() as f64,
             tools: vec![json!({"name":"tool_1","inputSchema":{"type":"object"}})],
             resources: vec![],
+            resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
         },
@@ -616,7 +617,6 @@ fn direct_mode_mcp_tools_keep_one_order_whichever_server_connects_first_and_util
         vec![
             "read".to_owned(),
             "bash".to_owned(),
-            "mcp_list_resources".to_owned(),
             "mcp_read_resource".to_owned(),
             "mcp_fxhttp_tool_1".to_owned(),
             "mcp_fxstdio_tool_1".to_owned()
@@ -682,6 +682,7 @@ async fn cached_service_registration_connects_on_first_call_and_reads_current_cl
         fetched_at: 0.0,
         tools: vec![json!({"name":"tool_1","inputSchema":{"type":"object"}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     });

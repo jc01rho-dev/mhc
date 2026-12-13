@@ -8,7 +8,7 @@ use super::{
     elicitation::{MrtrInputResponse, collect_mrtr_form},
     errors::{McpMrtrError, McpMrtrErrorCode, McpMrtrErrorDetails, as_mcp_mrtr_error},
     form_schema::validate_mrtr_form,
-    inputs::parse_inputs,
+    inputs::{McpMrtrInputMode, parse_inputs},
     tasks::{MCP_TASK_EXTENSION, McpTaskOptions, follow_mcp_task, mcp_task_timeout_ms},
     wire::HEADER_MISMATCH,
 };
@@ -54,6 +54,8 @@ pub struct ModernProtocolState {
     legacy_form_eligible: Mutex<Option<bool>>,
     version: Mutex<Option<String>>,
     pub legacy: AtomicBool,
+    /// Upstream `elicitation-url-required.ts` consents: the legacy URL consenter registered for this client.
+    pub legacy_url_consent: Mutex<Option<crate::elicitation::LegacyUrlConsent>>,
     /// Upstream `resolveStdioDiagnostics`: the stdio child's stderr, held until the era is classified.
     pub stdio_diagnostics: Mutex<Option<Arc<crate::transport_sdk::StderrDiagnostics>>>,
 }
@@ -161,6 +163,7 @@ struct Operation {
     tasks_enabled: bool,
     authority: Mutex<Option<String>>,
     consent_spent: Mutex<f64>,
+    browser_opener: crate::auth::challenge_login::BrowserOpener,
     on_progress: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }
 
@@ -241,7 +244,20 @@ impl Operation {
             None => false,
         };
         if forms {
-            capabilities.insert("elicitation".into(), json!({}));
+            // Private presenters show forms only; a host presentation also shows URL-mode consent.
+            let private = self
+                .origin
+                .as_ref()
+                .is_some_and(|origin| origin.private_forms_enforced);
+            capabilities.insert(
+                "elicitation".into(),
+                if private {
+                    json!({})
+                } else {
+                    super::url_elicitation::mcp_elicitation_form_and_url_capability()["elicitation"]
+                        .clone()
+                },
+            );
         }
         if self.tasks_enabled {
             capabilities.insert("extensions".into(), json!({ MCP_TASK_EXTENSION: {} }));
@@ -286,6 +302,11 @@ impl Operation {
                 return Err(code(McpMrtrErrorCode::ProcessingUnavailable));
             }
             let origin = self.origin.as_ref();
+            if let McpMrtrInputMode::Url(_) = input.mode
+                && origin.is_some_and(|origin| origin.private_forms_enforced)
+            {
+                return Err(code(McpMrtrErrorCode::UnsupportedInput));
+            }
             let answer = if let Some(origin) = origin.filter(|origin| origin.private_forms_enforced)
             {
                 let Some(presenter) = origin.private_form.as_ref().filter(|form| (form.ready)())
@@ -361,16 +382,32 @@ impl Operation {
                     vec![presentation.signal.clone()],
                 );
                 let presented = AtomicBool::new(false);
+                let opener = self.browser_opener.clone();
                 let answer = mcp_interrupted(
                     queued_form(origin.binding, &linked.signal, || {
                         presented.store(true, Ordering::Release);
-                        collect_mrtr_form(
-                            &presentation,
-                            &origin.server_label,
-                            &input.message,
-                            &input.requested_schema,
-                            &linked.signal,
-                        )
+                        match &input.mode {
+                            McpMrtrInputMode::Url(url) => async {
+                                Ok(super::url_elicitation::collect_url_consent(
+                                    &presentation,
+                                    &origin.server_label,
+                                    &input.message,
+                                    url,
+                                    &linked.signal,
+                                    &opener,
+                                )
+                                .await)
+                            }
+                            .boxed(),
+                            McpMrtrInputMode::Form => collect_mrtr_form(
+                                &presentation,
+                                &origin.server_label,
+                                &input.message,
+                                &input.requested_schema,
+                                &linked.signal,
+                            )
+                            .boxed(),
+                        }
                     }),
                     active,
                 )
@@ -393,7 +430,15 @@ impl Operation {
                 answer
             };
             cancelled = !answer.accepted();
-            responses.insert(key, serde_json::to_value(&answer).unwrap_or(Value::Null));
+            let mut response = serde_json::to_value(&answer).unwrap_or(Value::Null);
+            // A URL-mode consent accepts without content.
+            if matches!(input.mode, McpMrtrInputMode::Url(_))
+                && answer.accepted()
+                && let Some(object) = response.as_object_mut()
+            {
+                object.remove("content");
+            }
+            responses.insert(key, response);
         }
         if serde_json::to_string(&responses).map_or(0, |text| text.len()) > 512 * 1024 {
             return Err(code(McpMrtrErrorCode::InputLimit));
@@ -562,6 +607,10 @@ pub async fn mcp_request_with_clock(
         tasks_enabled,
         authority: Mutex::new(None),
         consent_spent: Mutex::new(0.0),
+        browser_opener: options
+            .browser_opener
+            .clone()
+            .unwrap_or_else(crate::auth::challenge_login::system_browser_opener),
         on_progress: options.on_progress.clone(),
     });
     // Watchers: caller abort cancels, owner abort or a connection transition changes context, the operation
