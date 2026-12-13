@@ -70,7 +70,9 @@ delivered.
 ## 2. `task_cancel` (extends `task.md` §6)
 
 Parameters: `id` (task id or name, required), `reason` (optional string, recorded as the record's
-`error`).
+`error`). Scope is `task_send`'s (§1): a task that belongs to neither the calling session nor its
+root session reads as `not_found` and is left untouched, and a name is resolved among the caller's
+own tasks before any other session's.
 
 | Task state | Outcome | Effect |
 | --- | --- | --- |
@@ -207,3 +209,6 @@ implementer's choice); the details carry the full item.
 15. A move by a non-owner fails with `cross_owner`; `deleted` by a non-owner succeeds.
 16. `team_task_list` skips a corrupt item file and filters by status and owner;
     `team_task_get` of a missing id returns `not_found`.
+17. `task_cancel` from another session returns `not_found` and leaves the task running; the
+    owner's root session may cancel it; by name it reaches the caller's own task before another
+    session's newer one, as `task_send` does.
