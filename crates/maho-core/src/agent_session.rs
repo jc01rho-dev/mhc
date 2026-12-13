@@ -1248,6 +1248,15 @@ pub struct AgentSessionInner {
     structured_lane: crate::structured_session_lane::StructuredSessionLane,
     /// senpi `_unregisterMemoryReport`: a no-op unless `SENPI_MEMORY_REPORT=1`; released on dispose.
     memory_report_unregister: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Keeps the `on_admitted` listener registered for as long as the session lives (senpi#7610): the subscription
+    /// unregisters when dropped, so a local would have unregistered at the end of the constructor.
+    external_admitted_subscription: Mutex<
+        Option<
+            crate::external_admission::EmittedSubscription<
+                crate::external_admission::AdmittedListener,
+            >,
+        >,
+    >,
     settings_manager: Arc<Mutex<SettingsManager>>,
     model_registry: ModelRegistry,
     state: Mutex<AgentSessionState>,
@@ -5134,6 +5143,7 @@ impl AgentSession {
                     internal_channel,
                 ),
                 memory_report_unregister: Mutex::new(None),
+                external_admitted_subscription: Mutex::new(None),
                 recovery_identity: Mutex::new(
                     crate::engine_socket_flag::compact_updates_enabled()
                         .then(crate::session_recovery_identity::SessionRecoveryIdentity::default),
@@ -5427,14 +5437,21 @@ impl AgentSession {
                 }
             }));
         // senpi#7610: read at admission, so a reloaded runner hears it, and emitted detached like every other
-        // event a handler may await in.
-        let admitted_session = session.clone();
-        let _admitted = session.external_admission.on_admitted(Arc::new(
+        // event a handler may await in. The listener holds the session weakly (it lives ON the session, so a strong
+        // capture would keep it alive forever), and its subscription is held on the session so it stays registered.
+        let weak_session = std::sync::Arc::downgrade(&session.inner);
+        let subscription = session.external_admission.on_admitted(Arc::new(
             move |delivery_id: &str, text: &str| {
-                let runner_owner = admitted_session.clone();
-                let task_owner = admitted_session.clone();
+                let Some(inner) = weak_session.upgrade() else {
+                    return;
+                };
+                let runner_owner = AgentSession {
+                    inner: std::sync::Arc::clone(&inner),
+                };
+                drop(inner);
                 let delivery_id = delivery_id.to_owned();
                 let text = text.to_owned();
+                let task_owner = runner_owner.clone();
                 runner_owner.spawn_session_task(async move {
                     let mut runner = task_owner.extension_runner.lock().await.clone();
                     if let Some(runner) = runner.as_mut() {
@@ -5445,6 +5462,7 @@ impl AgentSession {
                 });
             },
         ));
+        *lock(&session.inner.external_admitted_subscription) = Some(subscription);
         lock(&session.lifecycle).release_restore_barrier();
         session.install_agent_next_turn_refresh();
         session.install_pending_inputs();
