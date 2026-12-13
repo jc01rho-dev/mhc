@@ -23,7 +23,10 @@ fn timing(interval_ms: u64, stale_limit_ms: u64, wake_grace_ms: u64) -> HoldTimi
 #[test]
 fn given_a_drained_idle_session_when_the_wake_grace_passes_then_the_hold_ends_as_async_work_pending()
  {
+    // Three ticks of grace: the first quiet read opens the window, three reads stay inside it, and the
+    // fourth is exactly one grace after the window opened.
     let mut hold = AsyncWorkHold::new(timing(10, 1_000, 30), work("monitor", 1));
+    assert_eq!(hold.confirm(None, Some(true)), HoldStep::Wait);
     assert_eq!(hold.confirm(None, Some(true)), HoldStep::Wait);
     assert_eq!(hold.confirm(None, Some(true)), HoldStep::Wait);
     assert!(matches!(
@@ -37,6 +40,8 @@ fn given_child_activity_when_the_session_was_quiet_then_the_wake_grace_restarts(
     let mut hold = AsyncWorkHold::new(timing(10, 1_000, 20), work("monitor", 1));
     assert_eq!(hold.confirm(None, Some(true)), HoldStep::Wait);
     hold.activity();
+    // The window reopens: two ticks of grace again, the failure comes one grace after the last open.
+    assert_eq!(hold.confirm(None, Some(true)), HoldStep::Wait);
     assert_eq!(hold.confirm(None, Some(true)), HoldStep::Wait);
     assert!(matches!(hold.confirm(None, Some(true)), HoldStep::Fail(_)));
 }
