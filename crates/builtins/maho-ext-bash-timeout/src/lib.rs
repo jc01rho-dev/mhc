@@ -56,6 +56,41 @@ impl Extension for BashTimeout {
                         .tools
                         .iter()
                         .any(|tool| tool == "eval");
+                    // A session with no `bash` tool has nothing this policy can describe. A host that exposes
+                    // only the handler surface (no tool list) keeps the policy, as the terminal section does.
+                    let tools = live
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_all_tools()
+                        .ok();
+                    let bash = tools
+                        .as_ref()
+                        .and_then(|tools| tools.iter().find(|tool| tool.name == "bash"));
+                    // Core bash has no foreground window: its commands run to the applied deadline.
+                    let core_bash = bash.is_some_and(|tool| {
+                        tool.parameters == maho_tools::bash::core_bash_parameters()
+                    });
+                    // A trimmed sections view carries no terminal section: core bash still gets its
+                    // one-line deadline note, and no other bash gets any policy there (senpi#5345).
+                    // The prompt options' tool list is the view; `bash` absent there means not full.
+                    let full_sections = event
+                        .system_prompt_options
+                        .tools
+                        .iter()
+                        .any(|tool| tool == "bash");
+                    if !full_sections {
+                        if !core_bash {
+                            return Ok(EventResult::None);
+                        }
+                        return Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                            system_prompt: Some(format!(
+                                "{}{}",
+                                event.system_prompt,
+                                core_bash_deadline_note(defaults)
+                            )),
+                            ..Default::default()
+                        }));
+                    }
                     if maho_ext_anthropic_bash::is_anthropic_bash_enabled()
                         && ctx
                             .model
@@ -71,20 +106,6 @@ impl Extension for BashTimeout {
                             ..Default::default()
                         }));
                     }
-                    // A session with no `bash` tool has nothing this policy can describe. A host that exposes
-                    // only the handler surface (no tool list) keeps the policy, as the terminal section does.
-                    let tools = live
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .get_all_tools()
-                        .ok();
-                    let bash = tools
-                        .as_ref()
-                        .and_then(|tools| tools.iter().find(|tool| tool.name == "bash"));
-                    // Core bash has no foreground window: its commands run to the applied deadline.
-                    let core_bash = bash.is_some_and(|tool| {
-                        tool.parameters == maho_tools::bash::core_bash_parameters()
-                    });
                     let window = std::env::var("PI_BASH_FOREGROUND_SECONDS")
                         .ok()
                         .and_then(|value| value.parse::<f64>().ok())

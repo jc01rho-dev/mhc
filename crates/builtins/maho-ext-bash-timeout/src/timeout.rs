@@ -87,6 +87,15 @@ pub fn bash_timeout_policy(
     }
 }
 
+/// The one-line deadline note for a trimmed sections view on core bash: core bash has no foreground
+/// window, so the applied deadline is the fact the model needs (senpi#5345).
+pub fn core_bash_deadline_note(defaults: BashTimeoutDefaults) -> String {
+    format!(
+        "\nBash commands without an explicit timeout are killed after {}s.",
+        defaults.default_seconds
+    )
+}
+
 pub fn build_bash_timeout_prompt(
     defaults: BashTimeoutDefaults,
     foreground_window_seconds: Option<f64>,
