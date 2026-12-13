@@ -643,6 +643,7 @@ pub fn factories_with_mcp_registry(
             factory("webfetch", maho_ext_webfetch::index::WebfetchExtension),
             factory("rules", maho_ext_rules::Rules),
             factory("goal", maho_ext_goal::GoalExtension::default()),
+            factory("stop", maho_ext_stop::StopExtension),
             factory("codemode", Codemode { parent: parent.clone() }),
             // RESERVED (assembly, sequential): the builtin-mcps owner's native MCP declaration is
             // added here once its source receipt lands; this is the MCP declaration seam the plan

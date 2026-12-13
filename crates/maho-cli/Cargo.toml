@@ -71,6 +71,7 @@ maho-ext-cache-keepalive = { path = "../builtins/maho-ext-cache-keepalive" }
 maho-ext-handoff-hint = { path = "../builtins/maho-ext-handoff-hint" }
 maho-ext-webfetch = { path = "../builtins/maho-ext-webfetch" }
 maho-ext-goal = { path = "../builtins/maho-ext-goal" }
+maho-ext-stop = { path = "../builtins/maho-ext-stop" }
 maho-ext-schedule = { path = "../builtins/maho-ext-schedule" }
 maho-ext-html-render = { path = "../builtins/maho-ext-html-render" }
 maho-ext-vertex-model-garden = { path = "../builtins/maho-ext-vertex-model-garden" }

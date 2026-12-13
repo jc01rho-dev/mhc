@@ -56,6 +56,7 @@ pub const BUILTIN_EXTENSION_IDS: [&str; 49] = [
     "nested-agents-md",
     "rules",
     "goal",
+    "stop",
     "loop",
     "schedule",
     "cache-keepalive",
@@ -171,6 +172,10 @@ fn rules() -> Box<dyn Extension> {
 
 /// `goal` binds its store through the owning crate's context helper
 /// (`store_ref::goal_store_ref_from_context`).
+fn stop() -> Box<dyn Extension> {
+    Box::new(maho_ext_stop::StopExtension)
+}
+
 fn goal() -> Box<dyn Extension> {
     let reference: maho_ext_goal::accounting_hooks::GoalStoreReference =
         Arc::new(|context: &maho_ext_api::ExtensionContext| {
@@ -354,6 +359,11 @@ static BUILTIN_FACTORIES: [NativeExtension; 31] = [
         id: "goal",
         crate_name: "maho-ext-goal",
         factory: goal,
+    },
+    NativeExtension {
+        id: "stop",
+        crate_name: "maho-ext-stop",
+        factory: stop,
     },
     NativeExtension {
         id: "loop",

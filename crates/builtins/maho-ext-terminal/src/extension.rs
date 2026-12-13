@@ -1190,6 +1190,70 @@ impl Extension for TerminalExtension {
             flush_restore_digest(&digests,&sender,ctx,ctx.model.is_some());
             Ok(EventResult::None)
         })}));
+        {
+            // senpi#7084: a full stop ends every monitor (persistent ones included, so none is restored after a
+            // restart) and every background shell this session owns, and says what it stopped. Unlike shutdown,
+            // the session's manifest is not flushed for a restore: the stop is for good.
+            let stop_monitors = monitors.clone();
+            let stop_manager = manager.clone();
+            let stop_dir = terminal_dir.clone();
+            api.on(
+                EventKind::SessionStop,
+                Arc::new(move |_event, _ctx| {
+                    let stop_monitors = stop_monitors.clone();
+                    let stop_manager = stop_manager.clone();
+                    let stop_dir = stop_dir.clone();
+                    Box::pin(async move {
+                        let mut stopped: Vec<String> = Vec::new();
+                        let (monitor_ids, file_count, rpc_count) = {
+                            let mut monitors = stop_monitors
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let ids = monitors
+                                .snapshot()
+                                .iter()
+                                .filter_map(|entry| entry.monitor_id.clone())
+                                .collect::<Vec<String>>();
+                            let files = monitors.stop_all_files();
+                            let rpc = monitors.stop_all_rpc();
+                            monitors.stop_all_commands();
+                            (ids, files, rpc)
+                        };
+                        if file_count > 0 {
+                            stopped.push(format!("{file_count} file monitor(s)"));
+                        }
+                        if rpc_count > 0 {
+                            stopped.push(format!("{rpc_count} rpc monitor(s)"));
+                        }
+                        for monitor_id in &monitor_ids {
+                            if let Some(dir) = stop_dir.as_ref()
+                                && let Err(error) =
+                                    crate::monitor_state_dir::remove_monitor_state_dir_sync(
+                                        dir, monitor_id,
+                                    )
+                            {
+                                maho_ext_api::diagnostic(&format!(
+                                    "Could not remove the state dir of {monitor_id}: {error}"
+                                ));
+                            }
+                        }
+                        let shell_count = stop_manager
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .size();
+                        if let Err(error) = crate::manager::teardown_shared(&stop_manager).await {
+                            return Err(ExtensionFailure::new(error.to_string()));
+                        }
+                        if shell_count > 0 {
+                            stopped.push(format!("{shell_count} background shell(s)"));
+                        }
+                        Ok(EventResult::SessionStop(
+                            maho_ext_api::SessionStopOwnerAnswer { stopped },
+                        ))
+                    })
+                }),
+            );
+        }
         let shutdown_lifecycle = state_lifecycle.clone();
         let shutdown_monitors = monitors.clone();
         let shutdown_keeper = lease_keeper.clone();

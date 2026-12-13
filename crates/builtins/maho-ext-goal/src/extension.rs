@@ -1,5 +1,5 @@
 use crate::{accounting_hooks::GoalStoreReference, runtime::GoalRuntime};
-use maho_ext_api::{EventKind, EventResult, Extension, ExtensionApi};
+use maho_ext_api::{EventKind, EventResult, Extension, ExtensionApi, ExtensionFailure};
 use std::sync::Arc;
 pub struct GoalExtension {
     pub reference: GoalStoreReference,
@@ -183,6 +183,32 @@ impl GoalExtension {
                         }
                         continuation.event(event, context, goal.as_ref()).await?;
                         Ok(EventResult::None)
+                    })
+                }),
+            );
+        }
+        // senpi#7084: a full stop clears the goal for good, so nothing resumes it after a restart.
+        {
+            let runtime = runtime.clone();
+            let reference = self.reference.clone();
+            api.on(
+                EventKind::SessionStop,
+                Arc::new(move |_, context| {
+                    let runtime = runtime.clone();
+                    let reference = Arc::clone(&reference);
+                    Box::pin(async move {
+                        let reference = reference(context);
+                        let cleared = crate::store::clear_goal(&reference)
+                            .await
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        runtime
+                            .event(&ExtensionEvent::SessionAbort, context)
+                            .await?;
+                        Ok(EventResult::SessionStop(
+                            maho_ext_api::SessionStopOwnerAnswer {
+                                stopped: cleared.then_some("goal".to_owned()).into_iter().collect(),
+                            },
+                        ))
                     })
                 }),
             );

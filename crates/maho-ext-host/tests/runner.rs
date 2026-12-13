@@ -395,6 +395,7 @@ fn new_runtime_event_names_round_trip() {
         (EventKind::AgentBeforeSettle, "agent_before_settle"),
         (EventKind::SessionControlWake, "session_control_wake"),
         (EventKind::ToolActivated, "tool_activated"),
+        (EventKind::SessionStop, "session_stop"),
     ] {
         assert_eq!(EventKind::parse(name), Some(kind));
         assert!(EventKind::ALL.contains(&kind));

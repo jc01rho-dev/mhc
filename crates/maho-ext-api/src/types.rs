@@ -3468,7 +3468,8 @@ pub struct SessionStopOwnerAnswer {
 }
 
 /// One `session_stop` handler's answer (senpi#7084): what it stopped, or why it could not.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionStopOwnerReport {
     /// The extension path that owns the stopped work.
     pub owner: String,
@@ -3479,7 +3480,7 @@ pub struct SessionStopOwnerReport {
 }
 
 /// What a full stop stopped, owner by owner (senpi#7084).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SessionStopReport {
     pub owners: Vec<SessionStopOwnerReport>,
 }
