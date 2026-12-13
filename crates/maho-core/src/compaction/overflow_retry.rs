@@ -228,7 +228,7 @@ fn truncate_request_to_budget(messages: &[Value], target: u64) -> Option<Vec<Val
     let available = target.saturating_sub(
         estimate_total_tokens(messages).saturating_sub(estimate_wire_tokens(request)),
     );
-    let mut plain = with_request_text(request, text);
+    let plain = with_request_text(request, text);
     let mut keep = (chars.len() as u64 * available / estimate_wire_tokens(&plain).max(1))
         .max(200)
         .min(chars.len() as u64 - 1) as usize;

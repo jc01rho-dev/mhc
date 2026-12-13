@@ -344,6 +344,10 @@ fn tag_name_len(after_open: &str) -> usize {
 
 /// senpi `/<([A-Za-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/g`: a tag, its attributes, and everything up to
 /// the nearest closing tag of the same name.
+pub fn strip_tagged_blocks_public(text: &str) -> String {
+    strip_tagged_blocks(text)
+}
+
 fn strip_tagged_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

@@ -526,7 +526,7 @@ pub fn serialize_summarization_input(source: &[Value], kept: &[Value]) -> String
     let mut run: Vec<Value> = Vec::new();
     let mut omitted = 0usize;
     let mut next = 0usize;
-    let mut flush = |run: &mut Vec<Value>, parts: &mut Vec<String>| {
+    let flush = |run: &mut Vec<Value>, parts: &mut Vec<String>| {
         if run.is_empty() {
             return;
         }
