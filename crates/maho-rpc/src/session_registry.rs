@@ -738,7 +738,7 @@ impl RpcSessionRegistry {
             if let Some(name)=entry.runtime.as_ref().and_then(|runtime|runtime.session().session_name()){row["name"]=name.into();}
             if let Some(runtime)=&entry.runtime && runtime.session().is_streaming() && let Some(wait)=runtime.session().retry_wait() && let Ok(redacted)=serde_json::to_value(maho_core::retry_wait::redacted_retry_wait(&wait)){row["waiting"]=redacted;}
             // senpi#7583: a paused session reports why, since when, and how many peer deliveries wait behind the hold.
-            if let Some(runtime)=&entry.runtime { if let Some(hold)=crate::session_status_source::live_row_hold(runtime.session()) { if let Ok(value)=serde_json::to_value(&hold){row["hold"]=value;} } }
+            if let Some(runtime)=&entry.runtime && let Some(hold)=crate::session_status_source::live_row_hold(runtime.session()) && let Ok(value)=serde_json::to_value(&hold){row["hold"]=value;}
             if include_workers{row["context"]=serde_json::Value::Object(crate::session_context_patch::published_session_context(&entry.identity.context,entry.context_overlay.as_ref()));}
             row
         }).collect()

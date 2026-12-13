@@ -5897,6 +5897,10 @@ impl HostCore {
     }
     /// `attach_session`: a caller presenting the run's key becomes its answerer; the reply says whether it is one
     /// (senpi#7572 `attachAnswerer`).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "senpi attachAnswerer's inputs, one per attach field"
+    )]
     async fn attach_session_answerer(
         self: &std::sync::Arc<Self>,
         connection: Option<&str>,
@@ -6000,30 +6004,30 @@ impl HostCore {
                 let session_id = session_id.to_owned();
                 tokio::spawn(async move {
                     let bindings = bindings.lock().await;
-                    if let Some(binding) = bindings.get(&session_id) {
-                        if answerers.tracks(&session_id) {
-                            let attached = fanout
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .targets
-                                .attached_connections(&session_id);
-                            let present = answerers.answerer_attached(
-                                &session_id,
-                                attached
-                                    .iter()
-                                    .map(|id| Some(id.as_str()))
-                                    .chain(std::iter::once(None)),
-                            );
-                            binding.set_answerer_presence(present);
-                        }
+                    if let Some(binding) = bindings.get(&session_id)
+                        && answerers.tracks(&session_id)
+                    {
+                        let attached = fanout
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .targets
+                            .attached_connections(&session_id);
+                        let present = answerers.answerer_attached(
+                            &session_id,
+                            attached
+                                .iter()
+                                .map(|id| Some(id.as_str()))
+                                .chain(std::iter::once(None)),
+                        );
+                        binding.set_answerer_presence(present);
                     }
                 });
             }
         }
-        if let Some(workers) = &self.workers {
-            if let Some(worker) = workers.worker(session_id) {
-                worker.set_answerer_presence(present);
-            }
+        if let Some(workers) = &self.workers
+            && let Some(worker) = workers.worker(session_id)
+        {
+            worker.set_answerer_presence(present);
         }
     }
 
