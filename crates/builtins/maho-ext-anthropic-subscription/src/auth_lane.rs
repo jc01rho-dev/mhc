@@ -735,21 +735,20 @@ mod tests {
             dir_id: Some(dir_id.into()),
             ..Default::default()
         };
-        let mut boundary = crate::claude_cli_linked_login::LinkedBoundary::default();
         // The file store answers; no Keychain is consulted and no renewal may run.
-        boundary.read_keychain = Arc::new(
-            |_config_dir: &Path,
-             _now: u64|
-             -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = Option<crate::claude_cli_login::ClaudeCliLoginRead>,
-                        > + Send,
-                >,
-            > { Box::pin(async { None }) },
-        );
-        boundary.run_refresh =
-            Some(Arc::new(
+        let boundary = crate::claude_cli_linked_login::LinkedBoundary {
+            read_keychain: Arc::new(
+                |_config_dir: &Path,
+                 _now: u64|
+                 -> std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Option<crate::claude_cli_login::ClaudeCliLoginRead>,
+                            > + Send,
+                    >,
+                > { Box::pin(async { None }) },
+            ),
+            run_refresh: Some(Arc::new(
                 |_config_dir: std::path::PathBuf,
                  _signal: maho_ai::utils::abort::AbortSignal|
                  -> std::pin::Pin<
@@ -757,7 +756,9 @@ mod tests {
                 > {
                     Box::pin(async { anyhow::bail!("a live owner token is never renewed") })
                 },
-            ));
+            )),
+            ..Default::default()
+        };
         let prepared = prepared_environment(
             &environment,
             TokenInjection::OAuthSlots,
