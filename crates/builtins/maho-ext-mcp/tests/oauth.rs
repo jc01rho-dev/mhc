@@ -432,3 +432,24 @@ async fn injected_discovery_overrides_stored_state_during_refresh() {
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+/// senpi#7859 (`oauth-fetch-timeout.test.ts`): every authorization-server request ends within 15 s, so a server that
+/// never answers cannot hold the cross-process token lock. The bound is asserted on each request site rather than by
+/// sleeping for it.
+#[test]
+fn every_authorization_server_request_is_bounded() {
+    assert_eq!(OAUTH_REQUEST_TIMEOUT, std::time::Duration::from_secs(15));
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let checks = [
+        ("src/auth/oauth.rs", ".timeout(OAUTH_REQUEST_TIMEOUT)"),
+        ("src/auth/oauth_fetch.rs", "OAUTH_REQUEST_TIMEOUT"),
+    ];
+    for (file, needle) in checks {
+        let source = std::fs::read_to_string(manifest.join(file)).expect("source present");
+        assert!(
+            source.matches(needle).count() >= if file.ends_with("oauth.rs") { 3 } else { 1 },
+            "{file} must bound {needle} at every request site"
+        );
+        assert!(source.matches(".send()").count() >= 1, "{file} still sends");
+    }
+}

@@ -193,6 +193,7 @@ async fn get_metadata(
 ) -> Result<reqwest::Response, OAuthRequestError> {
     Ok(client
         .get(url)
+        .timeout(OAUTH_REQUEST_TIMEOUT)
         .header("accept", "application/json")
         .header("mcp-protocol-version", "2025-11-25")
         .send()
@@ -462,6 +463,7 @@ async fn begin_authorization_inner(
                 })?;
             let registered = client
                 .post(endpoint)
+                .timeout(OAUTH_REQUEST_TIMEOUT)
                 .json(&provider.client_metadata())
                 .send()
                 .await?
@@ -721,8 +723,8 @@ pub async fn request_tokens(
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(&form)
         .finish();
-    // senpi#7859: every authorization-server request ends within this bound, so an unresponsive server cannot hold
-    // the cross-process token lock.
+    // senpi#7859: every authorization-server request ends within this bound (connecting through the body), so an
+    // unresponsive server cannot hold the cross-process token lock.
     let response = request
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .body(body)
