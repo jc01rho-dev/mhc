@@ -31,11 +31,13 @@ pub(crate) fn is_whole_entry(value: &Value) -> bool {
     ) && has_timestamp
 }
 
-/// Budgets for the backward candidate scan. Walking past a closed nested object costs one parse that fails on
-/// its trailing bytes, and a large entry can hold hundreds of those, so the count budget must sit well above
-/// that. What must stay bounded is the total bytes re-parsed: cap failed attempts and the bytes they read
-/// together, so a line wrapped in many closed objects over a large payload still stops early.
-const MAX_FAILED_CANDIDATES: usize = 1024;
+/// Budgets for the backward candidate scan, which walks from the line end toward the entry's opening brace.
+/// Each closed object inside the entry costs one parse that fails on its trailing bytes, and a large entry can
+/// hold thousands of those, so the count budget sits well above that. What must stay bounded is the bytes the
+/// failed parses actually read (the error's column on this one-line input): an object nested in an object
+/// re-reads everything inside it, so many levels over a large payload are charged per re-read and stop early,
+/// while sibling objects are charged only their own size.
+const MAX_FAILED_CANDIDATES: usize = 4096;
 const MAX_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
 
 /// The entry that follows an unparsable prefix on `line`, with the byte index it starts at, or `None`
@@ -51,9 +53,9 @@ pub(crate) fn entry_after_torn_prefix(line: &str) -> Option<(Value, usize)> {
         match serde_json::from_str::<Value>(&line[found..]) {
             // Anything that starts further left would have to close after this value, past the line end.
             Ok(value) => return is_whole_entry(&value).then_some((value, found)),
-            Err(_) => {
+            Err(error) => {
                 failed += 1;
-                failed_bytes += line.len() - found;
+                failed_bytes += error.column();
                 if failed >= MAX_FAILED_CANDIDATES || failed_bytes > MAX_CANDIDATE_BYTES {
                     return None;
                 }
@@ -157,20 +159,28 @@ mod tests {
     }
 
     #[test]
-    fn the_failed_attempt_budget_stops_a_line_wrapped_in_closed_objects() {
-        // 3000 wrappers of an 8 KiB payload (24 MiB), then a whole entry. Nothing after a wrapper can parse to
-        // the line end (each parse fails on trailing bytes), and the cumulative failed bytes pass the budget
-        // long before the scan reaches the entry.
-        let payload = "x".repeat(8_000);
-        let entry =
-            json!({"type": "custom", "id": "b", "parentId": null, "timestamp": "t", "d": payload});
-        let mut line = String::new();
-        for _ in 0..3000 {
-            line.push_str("{\"w\":\"");
-            line.push_str(&payload);
-            line.push_str("\",");
-        }
-        line.push_str(&serde_json::to_string(&entry).expect("serialize entry"));
-        assert_eq!(entry_after_torn_prefix(&line), None);
+    fn the_byte_budget_stops_nesting_over_a_large_payload_but_not_a_small_one() {
+        // Each nested object holds the payload, so each failed attempt re-reads it: 100 levels over 200 KB cost
+        // about 20 MB of parsing and pass the byte budget before the entry's own brace; over 1 KB they do not.
+        let nested_entry = |payload_len: usize| {
+            let mut entry = String::from(
+                "{\"type\":\"custom\",\"id\":\"b\",\"parentId\":null,\"timestamp\":\"t\",\"d\":",
+            );
+            entry.push_str(&"{\"w\":".repeat(100));
+            entry.push('"');
+            entry.push_str(&"x".repeat(payload_len));
+            entry.push('"');
+            entry.push_str(&"}".repeat(100));
+            entry.push('}');
+            format!(
+                "{}{}",
+                "{\"type\":\"custom\",\"id\":\"torn\",\"data\":{\"kept\":fal", entry
+            )
+        };
+        let small = nested_entry(1_000);
+        let (recovered, _) =
+            entry_after_torn_prefix(&small).expect("small nested entry is recovered");
+        assert_eq!(recovered["id"], "b");
+        assert_eq!(entry_after_torn_prefix(&nested_entry(200_000)), None);
     }
 }
