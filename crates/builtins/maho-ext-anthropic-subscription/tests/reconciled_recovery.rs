@@ -595,6 +595,7 @@ fn observability_buckets_failure_vocabulary_and_cold_seed_fields() {
             seat: None,
             seat_changed: None,
             diverged_path: None,
+            replay_mode: None,
         },
         &mut pending,
     );
@@ -613,6 +614,7 @@ fn observability_buckets_failure_vocabulary_and_cold_seed_fields() {
             seat: None,
             seat_changed: None,
             diverged_path: None,
+            replay_mode: None,
         },
         &mut pending,
     );
@@ -1144,6 +1146,7 @@ fn cold_seed_observations_project_telemetry_only_for_cold_seed() {
             seat: None,
             seat_changed: None,
             diverged_path: None,
+            replay_mode: None,
         },
         &mut pending,
     );
@@ -1163,6 +1166,7 @@ fn cold_seed_observations_project_telemetry_only_for_cold_seed() {
             seat: None,
             seat_changed: None,
             diverged_path: None,
+            replay_mode: None,
         },
         &mut pending,
     );
@@ -1393,6 +1397,7 @@ fn telemetry_is_omitted_for_resume_and_delta_observations() {
             seat: None,
             seat_changed: None,
             diverged_path: None,
+            replay_mode: None,
         },
         &mut pending,
     );
@@ -1412,6 +1417,7 @@ fn telemetry_is_omitted_for_resume_and_delta_observations() {
             seat: None,
             seat_changed: None,
             diverged_path: None,
+            replay_mode: None,
         },
         &mut pending,
     );

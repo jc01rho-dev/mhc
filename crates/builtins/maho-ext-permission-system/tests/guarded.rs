@@ -214,3 +214,123 @@ fn shell_detection_limits_are_documented_best_effort() {
         vec!["/etc/passwd"]
     );
 }
+
+#[test]
+fn a_command_after_a_shell_separator_keeps_its_external_operands() {
+    let cwd = Path::new("/workspace/project");
+    let home = Path::new("/home/u");
+    let mut hidden = Vec::new();
+    for (command, expected) in [
+        ("a;b /outside/x", vec!["/outside/x"]),
+        ("x;cat</outside/secret", vec!["/outside/secret"]),
+        (
+            "echo it\\'s https://x;cat</outside/secret",
+            vec!["/outside/secret"],
+        ),
+        ("true&&cat /outside/x", vec!["/outside/x"]),
+        ("false||cat /outside/x", vec!["/outside/x"]),
+        ("ls|cat /outside/x", vec!["/outside/x"]),
+        ("sleep 1&cat /outside/x", vec!["/outside/x"]),
+        (
+            "cd /workspace/project;/outside/bin/tool arg",
+            vec!["/outside/bin/tool"],
+        ),
+        ("cd src\n/outside/bin/tool arg", vec!["/outside/bin/tool"]),
+    ] {
+        let found = extract_external_paths(command, cwd, home);
+        if found != expected {
+            hidden.push(format!(
+                "{command:?}: expected {expected:?}, found {found:?}"
+            ));
+        }
+    }
+    assert!(
+        hidden.is_empty(),
+        "operands hidden by a shell separator:\n{}",
+        hidden.join("\n")
+    );
+}
+
+#[test]
+fn a_redirection_target_is_an_operand_wherever_it_is_written() {
+    let cwd = Path::new("/workspace/project");
+    let home = Path::new("/home/u");
+    let mut hidden = Vec::new();
+    for (command, expected) in [
+        ("cat</outside/secret", vec!["/outside/secret"]),
+        ("cat </outside/secret", vec!["/outside/secret"]),
+        ("echo hi>/outside/x", vec!["/outside/x"]),
+        ("echo hi >>/outside/x", vec!["/outside/x"]),
+        ("cat<<</outside/x", vec!["/outside/x"]),
+        ("echo hi 2>/outside/x", vec!["/outside/x"]),
+        ("echo hi &>/outside/x", vec!["/outside/x"]),
+        ("a&&cat>/outside/x", vec!["/outside/x"]),
+        ("echo hi>../escaped", vec!["../escaped"]),
+        ("cmd 2>&1", vec![]),
+    ] {
+        let found = extract_external_paths(command, cwd, home);
+        if found != expected {
+            hidden.push(format!(
+                "{command:?}: expected {expected:?}, found {found:?}"
+            ));
+        }
+    }
+    assert!(
+        hidden.is_empty(),
+        "redirection targets hidden from the guard:\n{}",
+        hidden.join("\n")
+    );
+}
+
+#[test]
+fn quoted_and_escaped_operators_do_not_end_a_word() {
+    let cwd = Path::new("/workspace/project");
+    let home = Path::new("/home/u");
+    for command in [
+        "echo 'x;cat</outside/secret'",
+        "echo \"x;/outside/y\"",
+        "echo \"a>/outside/x\"",
+        "echo x\\;cat\\</outside/secret",
+    ] {
+        assert!(
+            extract_external_paths(command, cwd, home).is_empty(),
+            "{command}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_bash_parser_requests_the_operands_behind_shell_operators() {
+    let agent = tempfile::tempdir().expect("agent dir");
+    let registry =
+        maho_ext_permission_system::parsers::create_builtin_parser_registry_in(agent.path());
+    let location = (Path::new("/workspace/project"), Path::new("/home/u"));
+    for command in [
+        "x;cat</outside/secret",
+        "cat</outside/secret",
+        "a&&cat>/outside/secret",
+    ] {
+        let requests = registry.parse("bash", &serde_json::json!({ "command": command }), location);
+        let external = requests
+            .iter()
+            .find(|request| request.permission == "external_directory");
+        assert_eq!(
+            external.map(|request| request.patterns.clone()),
+            Some(vec!["/outside/secret".to_string()]),
+            "{command}"
+        );
+    }
+    let credential = format!("true;cat<{}", agent.path().join("auth.json").display());
+    let requests = registry.parse(
+        "bash",
+        &serde_json::json!({ "command": credential.as_str() }),
+        location,
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.permission == "credential_file"),
+        "{credential}"
+    );
+}
