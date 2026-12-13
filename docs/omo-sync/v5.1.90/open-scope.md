@@ -26,12 +26,12 @@ By category: Fixed 103, Changed 42, Added 27, Security 1.
 
 | verdict | entries |
 |---|---:|
-| `ported` | 58 |
-| `port` | 70 |
-| `n/a` | 45 |
+| `ported` | 104 |
+| `port` | 20 |
+| `n/a` | 49 |
 | **total** | **173** |
 
-The 70 `port` rows are the porting agenda for this range. Each names the mhc module its behaviour
+Recount 2026-12-13 after the ledger-senpi-12.6-omo-5.1.90 port track (PRs #304-#318): `ported` includes 3 `ported (already present)` rows. The 20 `port` rows are the porting agenda for this range. Each names the mhc module its behaviour
 belongs in, so a row can be picked up on its own; nothing in the range is still unmeasured.
 
 ## Entries
