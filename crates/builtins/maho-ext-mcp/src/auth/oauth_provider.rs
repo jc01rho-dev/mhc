@@ -473,6 +473,27 @@ impl McpOAuthProvider {
         })?;
         Ok(())
     }
+    /// Records the verifier together with the `resource` the authorization request carried (senpi#7875 D-04), in one
+    /// write: the code exchange sends that value back unchanged.
+    pub async fn save_code_verifier_and_resource_async(
+        &self,
+        verifier: &str,
+        resource: &str,
+    ) -> Result<(), OAuthRequestError> {
+        let store = self.store.clone();
+        let verifier = verifier.to_owned();
+        let resource = resource.to_owned();
+        spawn_store(move || {
+            store.update(|record| {
+                let mut next = record.unwrap_or_default();
+                next.code_verifier = Some(verifier);
+                next.authorization_resource = Some(resource);
+                Some(next)
+            })?;
+            Ok(())
+        })
+        .await
+    }
     /// `save_code_verifier` on a blocking thread: the store update waits on the file lock.
     pub async fn save_code_verifier_async(&self, verifier: &str) -> Result<(), OAuthRequestError> {
         let store = self.store.clone();

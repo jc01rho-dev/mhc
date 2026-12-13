@@ -107,8 +107,10 @@ pub fn select_mcp_resource(
     }
     Ok(Some(named.to_owned()))
 }
-/// `checkResourceAllowed` of the MCP SDK: same origin, and with trailing slashes dropped the paths are equal or
-/// one is a path-prefix of the other (`/mcp` and `/mcp/sub`, never `/mcp` and `/mcpx`).
+/// `checkResourceAllowed` of the MCP SDK (`@modelcontextprotocol/sdk/shared/auth-utils.ts`): same origin, and the
+/// server's path must start with the metadata's path (a trailing `/` is added to both, so `/mcp` covers `/mcp/sub`
+/// but never `/mcpx`, and a metadata resource that names a deeper path than the server is refused). The check is
+/// one-directional there, and it is one-directional here.
 fn resource_names_this_server(server_url: &str, named: &str) -> bool {
     let (Ok(server), Ok(resource)) = (url::Url::parse(server_url), url::Url::parse(named)) else {
         return false;
@@ -116,16 +118,18 @@ fn resource_names_this_server(server_url: &str, named: &str) -> bool {
     if server.origin() != resource.origin() {
         return false;
     }
-    let trim = |path: &str| path.trim_end_matches('/').to_owned();
-    let (server_path, resource_path) = (trim(server.path()), trim(resource.path()));
-    if resource_path.is_empty() {
-        return true;
+    let with_slash = |path: &str| {
+        if path.ends_with('/') {
+            path.to_owned()
+        } else {
+            format!("{path}/")
+        }
+    };
+    let (server_path, resource_path) = (with_slash(server.path()), with_slash(resource.path()));
+    if server_path.len() < resource_path.len() {
+        return false;
     }
-    if server_path == resource_path {
-        return true;
-    }
-    server_path.starts_with(&format!("{resource_path}/"))
-        || resource_path.starts_with(&format!("{server_path}/"))
+    server_path.starts_with(&resource_path)
 }
 /// The resource a token request carries, and whether the protected resource metadata named it: the metadata's
 /// string verbatim when it names this server (senpi#7875 D-04: a server comparing byte for byte accepts only
@@ -150,15 +154,27 @@ static CHALLENGE_METADATA: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, String>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Records the metadata URL a challenge named for `server_url`; an empty or absent value records nothing.
+/// Records the metadata URL a challenge named for `server_url`; an empty or absent value records nothing. The record
+/// is keyed exactly like the discovery lookup (`normalize_resource_url`), and the URL is only kept when it passes
+/// `trusted_metadata_url`: the challenge comes from the network, so a plaintext URL off loopback must not redirect
+/// the sign-in (senpi#7875).
 pub fn record_challenge_resource_metadata(server_url: &str, resource_metadata: Option<&str>) {
-    let Some(resource_metadata) = resource_metadata.filter(|url| !url.is_empty()) else {
+    let key = normalize_resource_url(server_url);
+    let Some(resource_metadata) = resource_metadata
+        .filter(|url| !url.is_empty())
+        .filter(|url| trusted_metadata_url(url))
+    else {
+        // A challenge naming an untrusted URL must not leave an earlier one in place either.
+        locked(&CHALLENGE_METADATA).remove(&key);
         return;
     };
-    locked(&CHALLENGE_METADATA).insert(
-        normalize_resource_url(server_url),
-        resource_metadata.to_owned(),
-    );
+    locked(&CHALLENGE_METADATA).insert(key, resource_metadata.to_owned());
+}
+
+/// Forgets the metadata URL a challenge named for `server_url`, so a URL that stopped answering is not handed to
+/// every later sign-in (senpi#7875).
+pub fn forget_challenge_resource_metadata(server_url: &str) {
+    locked(&CHALLENGE_METADATA).remove(&normalize_resource_url(server_url));
 }
 
 /// The metadata URL the last challenge for `server_url` named, if any.
@@ -349,24 +365,62 @@ pub async fn discover(
     provider: &McpOAuthProvider,
     client: &reqwest::Client,
 ) -> Result<OAuthServerInfo, OAuthRequestError> {
-    // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13). The document is cached under
-    // the server URL like a discovered one, so a later refresh and the callback's issuer check read the same record.
-    if let Some(metadata_url) = provider.auth_server_metadata_url.clone() {
-        let info = configured_authorization_server(
-            &provider.store.server_url,
-            &metadata_url,
-            client,
-            provider.require_https,
-        )
-        .await?;
-        locked(&DISCOVERY_CACHE).insert(
-            normalize_resource_url(&provider.store.server_url),
-            info.clone(),
-        );
-        return Ok(info);
-    }
     let server_url = provider.store.server_url.clone();
     let key = normalize_resource_url(&server_url);
+    // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13). Its document is cached under
+    // the server URL like a discovered one, and read back the same way, so a later refresh and the callback's issuer
+    // check reuse it instead of fetching the document again.
+    if let Some(metadata_url) = provider.auth_server_metadata_url.clone() {
+        if let Some(info) = locked(&DISCOVERY_CACHE).get(&key).cloned() {
+            if provider.require_https {
+                validate_info_https(&server_url, &info)?;
+            }
+            return Ok(info);
+        }
+        let shared = {
+            let mut inflight = locked(&DISCOVERY_INFLIGHT);
+            match inflight.get(&key) {
+                Some((_, existing)) => existing.clone(),
+                None => {
+                    let id = NEXT_FLIGHT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (fetch_url, http, flight_key, require_https) = (
+                        server_url.clone(),
+                        client.clone(),
+                        key.clone(),
+                        provider.require_https,
+                    );
+                    let shared: InfoFuture =
+                        futures::FutureExt::shared(futures::FutureExt::boxed(async move {
+                            let result = configured_authorization_server(
+                                &fetch_url,
+                                &metadata_url,
+                                &http,
+                                require_https,
+                            )
+                            .await;
+                            if let Ok(info) = &result {
+                                locked(&DISCOVERY_CACHE).insert(flight_key.clone(), info.clone());
+                            }
+                            let mut inflight = locked(&DISCOVERY_INFLIGHT);
+                            if inflight
+                                .get(&flight_key)
+                                .is_some_and(|(current, _)| *current == id)
+                            {
+                                inflight.remove(&flight_key);
+                            }
+                            result
+                        }));
+                    inflight.insert(key, (id, shared.clone()));
+                    shared
+                }
+            }
+        };
+        let info = shared.await?;
+        if provider.require_https {
+            validate_info_https(&server_url, &info)?;
+        }
+        return Ok(info);
+    }
     let cached = locked(&DISCOVERY_CACHE).get(&key).cloned();
     if let Some(info) = cached {
         if provider.require_https {
@@ -447,18 +501,19 @@ async fn discover_fetch(
     metadata_url.set_query(None);
     metadata_url.set_fragment(None);
     // The URL the server's own challenge named comes first: it is where this deployment publishes its metadata.
-    // A URL that does not answer falls back to the well-known one (senpi#7875).
+    // A URL that does not answer — an error status, or a transport failure such as a refused connection — falls
+    // back to the well-known one and is forgotten, so one unreachable answer cannot break every later sign-in for
+    // the life of the process (senpi#7875).
     let challenged =
         challenge_resource_metadata(&server_url).and_then(|url| url::Url::parse(&url).ok());
     let response = match &challenged {
-        Some(url) => {
-            let challenged_response = get_metadata(&client, url.clone()).await?;
-            if challenged_response.status().is_success() {
-                challenged_response
-            } else {
+        Some(url) => match get_metadata(&client, url.clone()).await {
+            Ok(response) if response.status().is_success() => response,
+            _ => {
+                forget_challenge_resource_metadata(&server_url);
                 get_metadata(&client, metadata_url).await?
             }
-        }
+        },
         None => get_metadata(&client, metadata_url).await?,
     };
     let status = response.status();
@@ -731,7 +786,11 @@ async fn begin_authorization_inner(
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|error| OAuthRequestError::Invalid(error.to_string()))?;
     let verifier = URL_SAFE_NO_PAD.encode(bytes);
-    provider.save_code_verifier_async(&verifier).await?;
+    // The resource this request carried travels with the verifier, so the exchange sends the same string even when
+    // discovery names another one by the time the answer arrives (senpi#7875 D-04).
+    provider
+        .save_code_verifier_and_resource_async(&verifier, &resource)
+        .await?;
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = provider
         .state()
@@ -810,19 +869,30 @@ pub async fn finish_authorization(
             provider.code_verifier_async().await?,
         ),
     ];
-    // The exchange carries the resource the authorization request used: the metadata's string verbatim when it
-    // names this server, else the stored value, else the normalized server URL (senpi#7875 D-04).
-    let (resource, named_by_metadata) = request_resource(
-        &provider.store.server_url,
-        &info,
-        provider
-            .store
-            .read_async()
-            .await?
-            .and_then(|record| record.resource)
-            .as_deref(),
-        &provider.store.server_name,
-    )?;
+    // The exchange carries the resource the authorization request carried (senpi#7875 D-04): the value recorded
+    // with this sign-in's verifier, else the normal selection, so a metadata change between the two steps cannot
+    // turn an approved sign-in into `invalid_target`.
+    let recorded = provider
+        .store
+        .read_async()
+        .await?
+        .and_then(|record| record.authorization_resource);
+    // The resource named by the authorization request is what the exchange sends. A value recorded by this flow
+    // is itself the metadata-verbatim value when the metadata named one, so it is not re-stamped as discovered here.
+    let (resource, named_by_metadata) = match recorded {
+        Some(resource) => (resource, false),
+        None => request_resource(
+            &provider.store.server_url,
+            &info,
+            provider
+                .store
+                .read_async()
+                .await?
+                .and_then(|record| record.resource)
+                .as_deref(),
+            &provider.store.server_name,
+        )?,
+    };
     add_resource_param(&mut form, &resource);
     if let Some(redirect) = &provider.redirect_url {
         form.push(("redirect_uri".into(), redirect.clone()));
@@ -973,6 +1043,9 @@ pub async fn client_credentials_grant(
             )))
         })?;
     let mut form = vec![("grant_type".into(), "client_credentials".into())];
+    // Upstream sends `scopeUnion(configured, step-up)`: only configured scopes, never the protected resource
+    // metadata's `scopes_supported` (senpi#7875). `authorization_scope` would be wrong here since there is no
+    // authorization request to steer.
     if let Some(scopes) = provider.effective_scopes() {
         form.push(("scope".into(), scopes.join(" ")));
     }

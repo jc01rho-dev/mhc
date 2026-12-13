@@ -30,6 +30,8 @@ struct Fixture {
     hits: Arc<Mutex<Vec<String>>>,
     scopes: Arc<Mutex<Option<Vec<String>>>>,
     task: tokio::task::JoinHandle<()>,
+    /// The resource the document names, shared with the app state.
+    named: Arc<Mutex<Option<String>>>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -51,8 +53,9 @@ struct AppState {
     hits: Arc<Mutex<Vec<String>>>,
     /// This fixture server's origin, echoed as the `authorization_servers` entry.
     base: String,
-    /// The `resource` the protected resource metadata names, if the server publishes any.
-    resource: Option<String>,
+    /// The `resource` the protected resource metadata names, if the server publishes any. A test may change it
+    /// mid-flow to prove the exchange still sends what the authorization request carried.
+    resource: Arc<Mutex<Option<String>>>,
     /// `scopes_supported` of that metadata.
     scopes: Arc<Mutex<Option<Vec<String>>>>,
 }
@@ -88,7 +91,7 @@ async fn authorize(State(state): State<AppState>) -> Response {
 
 async fn protected_resource(State(state): State<AppState>) -> Response {
     record(&state, "/.well-known/oauth-protected-resource").await;
-    let Some(resource) = &state.resource else {
+    let Some(resource) = state.resource.lock().expect("test fixture").clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mut metadata = json!({
@@ -114,17 +117,26 @@ enum Named {
 
 /// `Some` publishes protected resource metadata naming that resource; `None` answers 404, i.e. no metadata at all.
 async fn fixture_with(named: Option<Named>) -> Fixture {
+    fixture_with_named_resource(move |base| match named {
+        None => None,
+        Some(Named::Origin) => Some(base.to_owned()),
+        Some(Named::Exact(resource)) => Some(resource.to_owned()),
+    })
+    .await
+}
+
+/// A fixture whose protected-resource document names what `named` computes from the fixture's own origin.
+async fn fixture_with_named_resource(named: impl FnOnce(&str) -> Option<String>) -> Fixture {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("test fixture");
     let base = format!("http://{}", listener.local_addr().expect("test fixture"));
     let (forms, receiver) = unbounded_channel();
     let hits: Arc<Mutex<Vec<String>>> = Arc::default();
-    let resource = named.map(|named| match named {
-        Named::Origin => base.clone(),
-        Named::Exact(resource) => resource.to_owned(),
-    });
+    let named_cell: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let named_resource = named(&base);
     let scopes: Arc<Mutex<Option<Vec<String>>>> = Arc::default();
+    *named_cell.lock().expect("test fixture") = named_resource;
     let metadata = {
         let base = base.clone();
         json!({
@@ -154,7 +166,7 @@ async fn fixture_with(named: Option<Named>) -> Fixture {
             forms,
             hits: hits.clone(),
             base: base.clone(),
-            resource,
+            resource: named_cell.clone(),
             scopes: scopes.clone(),
         });
     let task = tokio::spawn(async move {
@@ -166,6 +178,7 @@ async fn fixture_with(named: Option<Named>) -> Fixture {
         hits,
         scopes,
         task,
+        named: named_cell,
     }
 }
 
@@ -502,7 +515,29 @@ async fn challenged_server() -> Challenged {
             "code_challenge_methods_supported": ["S256"],
         })
     };
+    let challenged_mcp = {
+        let metadata_url = format!("{base}/custom/resource-metadata");
+        move |Json(body): Json<serde_json::Value>| {
+            let metadata_url = metadata_url.clone();
+            async move {
+                // senpi#7875: the 401 names where this deployment publishes its metadata.
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [(
+                        "www-authenticate",
+                        format!(
+                            r#"Bearer error="invalid_token", resource_metadata="{metadata_url}""#
+                        ),
+                    )],
+                    Json(
+                        json!({"jsonrpc":"2.0","id":body["id"],"error":{"code":-32001,"message":"unauthorized"}}),
+                    ),
+                )
+            }
+        }
+    };
     let app = axum::Router::new()
+        .route("/mcp", post(challenged_mcp))
         .route(
             "/custom/resource-metadata",
             get({
@@ -757,4 +792,277 @@ async fn a_configured_authorization_server_metadata_without_an_issuer_is_refused
         "{error}"
     );
     task.abort();
+}
+
+/// senpi#7875 (review MEDIUM 4): the transports record the challenge under the key discovery reads. The modern POST
+/// path receives a 401 naming its metadata URL, and the sign-in that follows reads exactly that URL — a key or
+/// normalization mismatch would silently fall back to the well-known path here.
+#[tokio::test]
+async fn a_401_on_the_modern_transport_names_the_metadata_the_next_sign_in_reads() {
+    use maho_ext_mcp::{
+        modern::{
+            era::{ProbeHttpRequest, ProbeHttpResponse},
+            http_fetch::modern_http_fetch,
+        },
+        transport_sdk::McpTransportSpec,
+    };
+    use std::collections::BTreeMap;
+    let server = challenged_server().await;
+    let url = format!("{}/mcp", server.base);
+    let spec = McpTransportSpec::Http {
+        url: url.parse().expect("test fixture"),
+        headers: BTreeMap::new(),
+    };
+    let request = ProbeHttpRequest {
+        body: r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.into(),
+        headers: BTreeMap::new(),
+    };
+    let response = modern_http_fetch(&spec, None, request, Duration::from_secs(5), false)
+        .await
+        .unwrap_or_else(|error| panic!("a 401 is a response, not a transport failure: {error:?}"));
+    assert_eq!(response.status, 401);
+    // The server answered only with the URL the next sign-in must read.
+    assert_eq!(
+        maho_ext_mcp::auth::oauth::challenge_resource_metadata(&url),
+        Some(server.metadata_url()),
+        "the transport records under the key discovery reads"
+    );
+
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let mut provider = provider(root.path(), "modern-401", &url);
+    provider.scopes = None;
+    begin_authorization(&mut provider, &client)
+        .await
+        .expect("the sign-in reads the challenged metadata");
+    assert!(
+        server.hits().contains(&"custom".to_owned()),
+        "the sign-in read the URL the 401 named: {:?}",
+        server.hits()
+    );
+}
+
+/// senpi#7875 (review MEDIUM 4): the legacy HTTP invocation records the 401's metadata URL under the key discovery
+/// reads, so the sign-in that follows reads exactly what the server named.
+#[tokio::test]
+async fn a_401_on_the_legacy_transport_names_the_metadata_the_next_sign_in_reads() {
+    use maho_ext_mcp::{
+        log::McpLogger,
+        transport_sdk::{McpClient, McpTransportSpec},
+    };
+    let server = challenged_server().await;
+    let url = format!("{}/mcp", server.base);
+    let root = tempfile::tempdir().expect("test fixture");
+    let logger = Arc::new(Mutex::new(
+        McpLogger::new("legacy-401", root.path(), None).expect("test fixture"),
+    ));
+    let spec = McpTransportSpec::Http {
+        url: url.parse().expect("test fixture"),
+        headers: Default::default(),
+    };
+    let client = McpClient::materialize("legacy-401", &spec, logger)
+        .await
+        .expect("test fixture");
+    let failure = client
+        .request("tools/list", json!({}), Duration::from_secs(5))
+        .await
+        .expect_err("a 401 is a failure");
+    assert_eq!(
+        failure.kind,
+        maho_ext_mcp::errors::McpErrorKind::Auth,
+        "{failure}"
+    );
+    assert_eq!(
+        maho_ext_mcp::auth::oauth::challenge_resource_metadata(&url),
+        Some(server.metadata_url()),
+        "the legacy transport records under the key discovery reads"
+    );
+
+    let mut provider = provider(root.path(), "legacy-401-flow", &url);
+    provider.scopes = None;
+    begin_authorization(&mut provider, &reqwest::Client::new())
+        .await
+        .expect("the sign-in reads the challenged metadata");
+    assert!(
+        server.hits().contains(&"custom".to_owned()),
+        "the sign-in read the URL the 401 named: {:?}",
+        server.hits()
+    );
+}
+
+/// senpi#7875 (review MEDIUM 1): a challenged URL whose host refuses the connection is a transport failure, so the
+/// sign-in still discovers the well-known path, and the unreachable recording is forgotten.
+#[tokio::test]
+async fn an_unreachable_challenge_url_falls_back_and_is_forgotten() {
+    let server = challenged_server().await;
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let server_url = format!("{}/mcp", server.base);
+    let mut provider = provider(root.path(), "unreachable", &server_url);
+    provider.scopes = None;
+    // A loopback port nothing listens on: connecting is refused instead of answering a status.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("test fixture");
+    let dead_port = dead.local_addr().expect("test fixture").port();
+    drop(dead);
+    maho_ext_mcp::auth::oauth::record_challenge_resource_metadata(
+        &server_url,
+        Some(&format!("http://127.0.0.1:{dead_port}/resource-metadata")),
+    );
+
+    let begin = begin_authorization(&mut provider, &client)
+        .await
+        .expect("a refused challenge URL does not fail the sign-in");
+    let authorization = begin.authorization_url.expect("test fixture");
+    assert_eq!(server.hits(), ["well-known"]);
+    assert_eq!(
+        authorization
+            .query_pairs()
+            .find(|(key, _)| key == "resource")
+            .map(|(_, value)| value.into_owned()),
+        Some(format!("{}/mcp", server.base))
+    );
+    assert_eq!(
+        maho_ext_mcp::auth::oauth::challenge_resource_metadata(&server_url),
+        None,
+        "an unreachable recording is dropped so it cannot break a later sign-in"
+    );
+}
+
+/// senpi#7875 (review MEDIUM 2): a challenge naming a plaintext URL off loopback is not trusted, so the sign-in reads
+/// the well-known path instead of fetching metadata over cleartext.
+#[tokio::test]
+async fn a_cleartext_challenge_url_off_loopback_is_ignored() {
+    let server = challenged_server().await;
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let server_url = format!("{}/mcp", server.base);
+    let mut provider = provider(root.path(), "cleartext-challenge", &server_url);
+    provider.scopes = None;
+    let challenge =
+        r#"Bearer error="invalid_token", resource_metadata="http://metadata.example.test/prm""#;
+    maho_ext_mcp::auth::oauth::record_challenge(&server_url, Some(challenge));
+    assert_eq!(
+        maho_ext_mcp::auth::oauth::challenge_resource_metadata(&server_url),
+        None,
+        "a cleartext challenge URL is not recorded"
+    );
+
+    let begin = begin_authorization(&mut provider, &client)
+        .await
+        .expect("test fixture");
+    let authorization = begin.authorization_url.expect("test fixture");
+    assert_eq!(server.hits(), ["well-known"]);
+    assert_eq!(
+        authorization
+            .query_pairs()
+            .find(|(key, _)| key == "resource")
+            .map(|(_, value)| value.into_owned()),
+        Some(format!("{}/mcp", server.base))
+    );
+}
+
+/// senpi#7875 (review LOW 5): `checkResourceAllowed` is one-directional — the server's path must start with the
+/// metadata's path. A metadata resource naming a deeper path than the server is refused, even on the same origin.
+#[tokio::test]
+async fn metadata_naming_a_deeper_path_than_the_server_is_refused() {
+    let fixture = fixture_with_named_resource(|base| Some(format!("{base}/mcp/sub"))).await;
+    let root = tempfile::tempdir().expect("test fixture");
+    let mut provider = provider(root.path(), "deeper", &format!("{}/mcp", fixture.base));
+    let client = reqwest::Client::new();
+    let error = match begin_authorization(&mut provider, &client).await {
+        Err(error) => error,
+        Ok(_) => panic!("a deeper metadata path must be refused"),
+    };
+    assert_eq!(
+        failure_kind(&error),
+        Some(OAuthFailureKind::ResourceMismatch)
+    );
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("{}/mcp/sub", fixture.base)),
+        "{error}"
+    );
+}
+
+/// senpi#7875 (review LOW 5): the metadata's path may be a prefix of the server's, so a parent resource is allowed.
+#[tokio::test]
+async fn metadata_naming_a_parent_path_of_the_server_is_sent_verbatim() {
+    let fixture = fixture_with_named_resource(|base| Some(base.to_owned())).await;
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let mut provider = provider(root.path(), "parent", &format!("{}/mcp", fixture.base));
+    let begin = begin_authorization(&mut provider, &client)
+        .await
+        .expect("test fixture");
+    let authorization = begin.authorization_url.expect("test fixture");
+    assert_eq!(
+        authorization
+            .query_pairs()
+            .find(|(key, _)| key == "resource")
+            .map(|(_, value)| value.into_owned()),
+        Some(fixture.base.clone())
+    );
+}
+
+/// senpi#7875 (review LOW 6): the code exchange sends the resource the authorization request carried, recorded with
+/// the sign-in's verifier, even when the metadata's document changes in between.
+#[tokio::test]
+async fn the_exchange_sends_the_resource_the_authorization_request_carried() {
+    let mut fixture = fixture_with(Some(Named::Origin)).await;
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let mut provider = provider(
+        root.path(),
+        "flow-resource",
+        &format!("{}/mcp", fixture.base),
+    );
+    let begin = begin_authorization(&mut provider, &client)
+        .await
+        .expect("test fixture");
+    let authorization = begin.authorization_url.expect("test fixture");
+    let sent_at_begin = authorization
+        .query_pairs()
+        .find(|(key, _)| key == "resource")
+        .map(|(_, value)| value.into_owned())
+        .expect("test fixture");
+    assert_eq!(sent_at_begin, fixture.base);
+
+    // The protected-resource document now names nothing: the exchange still sends the approved resource.
+    *fixture.named.lock().expect("test fixture") = None;
+    finish_authorization(&provider, "fixture-code", Some(&fixture.base), &client)
+        .await
+        .expect("the exchange succeeds");
+    let form = next_form(&mut fixture).await;
+    assert!(form.contains(&("grant_type".into(), "authorization_code".into())));
+    assert_eq!(resources(&form), [sent_at_begin.as_str()]);
+}
+
+/// senpi#7875 (review LOW 9): client-credentials requests carry the metadata's `resource` verbatim and the configured
+/// scopes only, never the metadata's `scopes_supported`.
+#[tokio::test]
+async fn client_credentials_sends_the_metadata_resource_and_configured_scopes_only() {
+    let mut fixture = fixture_with(Some(Named::Origin)).await;
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let mut provider = provider(root.path(), "cred-grant", &format!("{}/mcp", fixture.base));
+    provider.scopes = Some(vec!["configured:only".into()]);
+    fixture
+        .scopes
+        .lock()
+        .expect("test fixture")
+        .replace(vec!["meta:one".into(), "meta:two".into()]);
+    client_credentials_grant(&mut provider, &client)
+        .await
+        .expect("test fixture");
+    let form = next_form(&mut fixture).await;
+    assert!(form.contains(&("grant_type".into(), "client_credentials".into())));
+    assert_eq!(
+        form.iter()
+            .find(|(key, _)| key == "scope")
+            .map(|(_, value)| value.clone()),
+        Some("configured:only".to_owned())
+    );
+    // `Named::Origin` names the server's origin, which is sent byte for byte.
+    assert_eq!(resources(&form), [fixture.base.as_str()]);
 }
