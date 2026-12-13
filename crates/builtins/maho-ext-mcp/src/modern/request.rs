@@ -54,6 +54,8 @@ pub struct ModernProtocolState {
     legacy_form_eligible: Mutex<Option<bool>>,
     version: Mutex<Option<String>>,
     pub legacy: AtomicBool,
+    /// Upstream `elicitation-url-required.ts` consents: the legacy URL consenter registered for this client.
+    pub legacy_url_consent: Mutex<Option<crate::elicitation::LegacyUrlConsent>>,
     /// Upstream `resolveStdioDiagnostics`: the stdio child's stderr, held until the era is classified.
     pub stdio_diagnostics: Mutex<Option<Arc<crate::transport_sdk::StderrDiagnostics>>>,
 }
@@ -161,6 +163,7 @@ struct Operation {
     tasks_enabled: bool,
     authority: Mutex<Option<String>>,
     consent_spent: Mutex<f64>,
+    browser_opener: crate::auth::challenge_login::BrowserOpener,
     on_progress: Option<Arc<dyn Fn(Value) + Send + Sync>>,
 }
 
@@ -379,6 +382,7 @@ impl Operation {
                     vec![presentation.signal.clone()],
                 );
                 let presented = AtomicBool::new(false);
+                let opener = self.browser_opener.clone();
                 let answer = mcp_interrupted(
                     queued_form(origin.binding, &linked.signal, || {
                         presented.store(true, Ordering::Release);
@@ -390,7 +394,7 @@ impl Operation {
                                     &input.message,
                                     url,
                                     &linked.signal,
-                                    &crate::auth::challenge_login::system_browser_opener(),
+                                    &opener,
                                 )
                                 .await)
                             }
@@ -603,6 +607,10 @@ pub async fn mcp_request_with_clock(
         tasks_enabled,
         authority: Mutex::new(None),
         consent_spent: Mutex::new(0.0),
+        browser_opener: options
+            .browser_opener
+            .clone()
+            .unwrap_or_else(crate::auth::challenge_login::system_browser_opener),
         on_progress: options.on_progress.clone(),
     });
     // Watchers: caller abort cancels, owner abort or a connection transition changes context, the operation

@@ -105,9 +105,13 @@ pub async fn collect_url_consent(
     match chosen.as_deref() {
         Some("Decline") => MrtrInputResponse::Decline,
         Some("Open") => {
-            let _ = open(url);
-            MrtrInputResponse::Accept {
-                content: Default::default(),
+            // A launch failure answers Cancel so the user can retry instead of accepting into the void: the
+            // prompt is ephemeral, so the URL is gone once the dialog closes.
+            match open(url) {
+                Ok(()) => MrtrInputResponse::Accept {
+                    content: Default::default(),
+                },
+                Err(_) => MrtrInputResponse::Cancel,
             }
         }
         _ => MrtrInputResponse::Cancel,

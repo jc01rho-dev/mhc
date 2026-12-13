@@ -463,3 +463,52 @@ async fn invalid_field_values_require_re_entry_and_cannot_submit_partial_data() 
     );
     assert_eq!(ui.input_calls(), 2);
 }
+
+/// Review MEDIUM: the collector's boolean branch accepts yes/no/y/n (any case, trimmed) as data, and an
+/// unrecognized answer is invalid input that fails the form — never a fabricated `false`.
+#[tokio::test]
+async fn boolean_answers_accept_yes_no_spellings_and_reject_garbage() {
+    for (answer, expected) in [
+        ("Yes", true),
+        ("yes", true),
+        ("y", true),
+        ("Y", true),
+        (" true ", true),
+        ("No", false),
+        ("no", false),
+        ("n", false),
+        ("False", false),
+    ] {
+        let ui = ScriptedUi::new(vec!["Continue", answer, "Submit"], vec![]);
+        let result = run_elicitation_form(
+            ui.clone(),
+            "question",
+            json!({
+                "properties": { "flag": { "type": "boolean" } },
+                "required": ["flag"]
+            }),
+        )
+        .await
+        .unwrap();
+        let expected_content = serde_json::Map::from_iter([("flag".into(), json!(expected))]);
+        assert_eq!(
+            result,
+            MrtrInputResponse::Accept {
+                content: expected_content
+            },
+            "answer {answer:?}"
+        );
+    }
+    let ui = ScriptedUi::new(vec!["Continue", "maybe", "Submit"], vec![]);
+    let result = run_elicitation_form(
+        ui,
+        "question",
+        json!({
+            "properties": { "flag": { "type": "boolean" } },
+            "required": ["flag"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, MrtrInputResponse::Cancel);
+}

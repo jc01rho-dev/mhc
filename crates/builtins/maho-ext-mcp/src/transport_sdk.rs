@@ -1964,6 +1964,42 @@ impl McpClient {
         self: &Arc<Self>,
         ui: Option<Arc<dyn maho_ext_api::ExtensionUi>>,
     ) -> tokio::task::JoinHandle<()> {
+        // Upstream `configureMcpElicitation`: a host UI registers the legacy URL consenter on this client, so a
+        // `-32042` tool error can show the same consent dialog (`call_mcp_tool_request` answers it).
+        if let Some(ui) = &ui
+            && crate::form_types::private_mcp_forms(ui).is_none()
+        {
+            let consent_ui = ui.clone();
+            let consent_label = self.server.clone();
+            let opener = crate::auth::challenge_login::system_browser_opener();
+            let timeout = Duration::from_millis(crate::elicitation::MCP_ELICITATION_TIMEOUT_MS);
+            crate::elicitation::register_legacy_url_consent(
+                self,
+                Arc::new(move |message, url| {
+                    let ui = consent_ui.clone();
+                    let label = consent_label.clone();
+                    let open = opener.clone();
+                    Box::pin(async move {
+                        let presentation = crate::modern::url_elicitation::presentation_for_ui(&ui);
+                        let signal = maho_ext_api::AbortSignal::default();
+                        let collected = tokio::time::timeout(timeout, async {
+                            crate::modern::url_elicitation::collect_url_consent(
+                                &presentation,
+                                &label,
+                                &message,
+                                &url,
+                                &signal,
+                                &open,
+                            )
+                            .await
+                        })
+                        .await;
+                        signal.abort();
+                        collected.ok().map(|answer| answer.accepted())
+                    })
+                }),
+            );
+        }
         let mut requests = self.notifications.subscribe();
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {

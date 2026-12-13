@@ -279,3 +279,70 @@ async fn no_template_tool_is_registered_without_templates() {
         .await
         .unwrap();
 }
+
+// Row 69: the catalog collects `resources/templates/list` from the live server, and a non-empty template set
+// survives the cache serialize -> normalize round trip under its `resourceTemplates` field name.
+#[tokio::test]
+async fn templates_are_collected_from_the_server_and_round_trip_the_cache() {
+    use maho_ext_mcp::{
+        catalog::collect_client_pages,
+        catalog_cache::{McpCachedServerCatalog, normalize_cache_file},
+        config_schema::*,
+        log::McpLogger,
+        transport::*,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let config = McpServerConfig {
+        transport: Some(Transport::Stdio),
+        command: Some(support::node()),
+        args: Some(vec![
+            support::senpi("packages/coding-agent/test/mcp/fixtures/stdio-server.ts"),
+            "--resource-template".into(),
+            "fixture://template/{id}".into(),
+        ]),
+        connect_timeout_ms: Some(5000.0),
+        ..Default::default()
+    };
+    let transport = create_mcp_transport(
+        "fx",
+        &config,
+        None,
+        Arc::new(Mutex::new(McpLogger::new("fx", root.path(), None).unwrap())),
+    )
+    .unwrap();
+    let client = connect_mcp_transport(&transport).await.unwrap();
+    let templates = collect_client_pages(
+        &client,
+        "resources/templates/list",
+        "resourceTemplates",
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap()
+    .items;
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0]["uriTemplate"], "fixture://template/{id}");
+    let catalog = McpCachedServerCatalog {
+        modern: false,
+        config_hash: "hash".into(),
+        credential_identity: None,
+        fetched_at: 1.0,
+        tools: Vec::new(),
+        resources: Vec::new(),
+        resource_templates: templates,
+        prompts: Vec::new(),
+        instructions: None,
+    };
+    let cache_value =
+        json!({"version": 1, "servers": {"fx": serde_json::to_value(&catalog).unwrap()}});
+    assert_eq!(
+        cache_value["servers"]["fx"]["resourceTemplates"][0]["uriTemplate"],
+        "fixture://template/{id}"
+    );
+    let normalized = normalize_cache_file(&cache_value);
+    assert_eq!(
+        normalized.servers["fx"].resource_templates[0]["uriTemplate"],
+        "fixture://template/{id}"
+    );
+    shutdown_mcp_transport(&transport).await.unwrap();
+}

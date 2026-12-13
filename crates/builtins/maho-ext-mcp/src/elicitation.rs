@@ -17,7 +17,33 @@ use crate::{
 use maho_ext_api::{AbortSignal, ExtensionUi};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+
+/// Upstream `UrlConsent`: answers one `-32042` URL request by showing the consent dialog. `None` means no human
+/// can answer, so the caller keeps the original error.
+pub type LegacyUrlConsent = Arc<
+    dyn Fn(String, url::Url) -> Pin<Box<dyn Future<Output = Option<bool>> + Send>> + Send + Sync,
+>;
+
+/// Upstream `registerLegacyUrlConsent`: store the consenter on the physical client so a `-32042` tool error can
+/// reach it (`answer_url_elicitation_required`). Hosts without elicitation never register one.
+pub fn register_legacy_url_consent(client: &McpClient, consent: LegacyUrlConsent) {
+    *client
+        .protocol
+        .legacy_url_consent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(consent);
+}
+
+/// The consenter stored for a client (upstream `consents.get(physicalMcpClient(client))`).
+pub fn legacy_url_consent(client: &McpClient) -> Option<LegacyUrlConsent> {
+    client
+        .protocol
+        .legacy_url_consent
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
 
 pub const MCP_ELICITATION_TIMEOUT_MS: u64 = 300000;
 /// JSON-RPC `ErrorCode.InternalError`.
@@ -253,32 +279,25 @@ pub async fn handle_mcp_elicitation_with_browser(
     open: &crate::auth::challenge_login::BrowserOpener,
 ) -> Result<ElicitationResponse, ElicitationRejection> {
     let message = params.get("message").and_then(Value::as_str).unwrap_or("");
-    if params.get("mode").and_then(Value::as_str) == Some("url") {
-        let Some(url) = params
-            .get("url")
-            .and_then(crate::modern::url_elicitation::parse_elicitation_url)
-        else {
-            return Err(ElicitationRejection {
-                code: -32602,
-                message: "Elicitation URL is not allowed".into(),
-            });
-        };
-        return run_mcp_elicitation_with_timeout(timeout, || {
-            let open = open.clone();
-            async move {
-                let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
-                collect_url_consent(
-                    &presentation,
-                    server_label,
-                    message,
-                    &url,
-                    &AbortSignal::default(),
-                    &open,
-                )
-                .await
-            }
-        })
-        .await;
+    match params.get("mode").and_then(Value::as_str) {
+        Some("url") => {
+            let Some(url) = params
+                .get("url")
+                .and_then(crate::modern::url_elicitation::parse_elicitation_url)
+            else {
+                return Err(ElicitationRejection {
+                    code: -32602,
+                    message: "Elicitation URL is not allowed".into(),
+                });
+            };
+            let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
+            return run_mcp_elicitation_with_timeout(timeout, move |signal| async move {
+                collect_url_consent(&presentation, server_label, message, &url, &signal, open).await
+            })
+            .await;
+        }
+        None | Some("form") => {}
+        Some(_) => return Err(reject()),
     }
     let Some(schema) = params.get("requestedSchema") else {
         return Err(reject());
@@ -293,11 +312,11 @@ async fn run_mcp_elicitation_with_timeout<F, Fut>(
     collect: F,
 ) -> Result<ElicitationResponse, ElicitationRejection>
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(AbortSignal) -> Fut,
     Fut: std::future::Future<Output = crate::modern::elicitation::MrtrInputResponse>,
 {
     let abort = AbortSignal::default();
-    let result = tokio::time::timeout(timeout, collect()).await;
+    let result = tokio::time::timeout(timeout, collect(abort.clone())).await;
     abort.abort();
     match result {
         // URL-mode consent: an accept carries no content.
@@ -317,6 +336,52 @@ where
     }
 }
 
+/// Answer a legacy `-32042` through a registered consenter (upstream `answerUrlElicitationRequired` with the
+/// client's consent): a malformed payload, or a consenter that cannot answer, yields `None` so the caller
+/// keeps the original error. `server_label`/`open` are unused here — the consenter already bound them.
+pub async fn answer_url_elicitation_required_with(
+    consent: &LegacyUrlConsent,
+    error: &Value,
+    entries: &[Value],
+    server_label: &str,
+    open: &crate::auth::challenge_login::BrowserOpener,
+) -> Option<Value> {
+    if error.get("code").and_then(Value::as_i64) != Some(URL_ELICITATION_REQUIRED) {
+        return None;
+    }
+    let _ = (server_label, open);
+    let mut requests = Vec::new();
+    for entry in entries {
+        let url = (entry.get("mode").and_then(Value::as_str) == Some("url"))
+            .then(|| {
+                entry
+                    .get("url")
+                    .and_then(crate::modern::url_elicitation::parse_elicitation_url)
+            })
+            .flatten()?;
+        let message = entry.get("message")?.as_str()?;
+        requests.push((message.to_owned(), url));
+    }
+    let mut opened = false;
+    for (message, url) in requests {
+        let accepted = consent(message, url).await?;
+        if !accepted {
+            let text = if opened {
+                "The MCP server needs the user to complete a step in the browser before this tool can run. "
+                    .to_owned()
+                    + "The user completed an earlier step, then did not continue. The tool call did not run."
+            } else {
+                "The MCP server needs the user to complete a step in the browser before this tool can run, and the user did not continue. The tool call did not run.".to_owned()
+            };
+            return Some(json!({"content":[{"type":"text","text":text}],"isError":true}));
+        }
+        opened = true;
+    }
+    Some(
+        json!({"content":[{"type":"text","text":"The MCP server needs the user to complete a step in the browser before this tool can run. The user was sent to complete it. Retry this tool call after the user confirms the step is done."}],"isError":true}),
+    )
+}
+
 /// Answer a legacy `-32042` tool-call error: show each requested URL through the consent dialog, then tell the
 /// model the call needs a retry. `None` when the error is not a well-formed `-32042` or no human can answer, so
 /// the caller keeps the original error.
@@ -325,6 +390,7 @@ pub async fn answer_url_elicitation_required(
     error: &Value,
     server_label: &str,
     open: &crate::auth::challenge_login::BrowserOpener,
+    timeout: Duration,
 ) -> Option<Value> {
     if error.get("code").and_then(Value::as_i64) != Some(URL_ELICITATION_REQUIRED) {
         return None;
@@ -349,22 +415,27 @@ pub async fn answer_url_elicitation_required(
     if private_mcp_forms(ui).is_some() {
         return None;
     }
+    let mut opened = false;
     for (message, url) in &requests {
         let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
-        let answer = collect_url_consent(
-            &presentation,
-            server_label,
-            message,
-            url,
-            &AbortSignal::default(),
-            open,
-        )
+        let signal = AbortSignal::default();
+        let collected = tokio::time::timeout(timeout, async {
+            collect_url_consent(&presentation, server_label, message, url, &signal, open).await
+        })
         .await;
+        signal.abort();
+        let answer = collected.ok()?;
         if !answer.accepted() {
-            return Some(
-                json!({"content":[{"type":"text","text":"The MCP server needs the user to complete a step in the browser before this tool can run, and the user did not continue. The tool call did not run."}],"isError":true}),
-            );
+            let text = if opened {
+                "The MCP server needs the user to complete a step in the browser before this tool can run. "
+                    .to_owned()
+                    + "The user completed an earlier step, then did not continue. The tool call did not run."
+            } else {
+                "The MCP server needs the user to complete a step in the browser before this tool can run, and the user did not continue. The tool call did not run.".to_owned()
+            };
+            return Some(json!({"content":[{"type":"text","text":text}],"isError":true}));
         }
+        opened = true;
     }
     Some(
         json!({"content":[{"type":"text","text":"The MCP server needs the user to complete a step in the browser before this tool can run. The user was sent to complete it. Retry this tool call after the user confirms the step is done."}],"isError":true}),
@@ -382,15 +453,21 @@ pub async fn run_elicitation_form(
     }
     let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
     match tokio::time::timeout(timeout, async {
-        match crate::modern::elicitation::collect_mrtr_form(
+        let signal = AbortSignal::default();
+        let collected = crate::modern::elicitation::collect_mrtr_form(
             &presentation,
             server_label,
             message,
             schema,
-            &AbortSignal::default(),
+            &signal,
         )
-        .await
-        {
+        .await;
+        signal.abort();
+        collected
+    })
+    .await
+    {
+        Ok(collected) => match collected {
             Ok(answer) => Ok(match answer {
                 crate::modern::elicitation::MrtrInputResponse::Accept { content } => {
                     ElicitationResponse {
@@ -406,11 +483,7 @@ pub async fn run_elicitation_form(
                 }
             }),
             Err(_) => Err(reject()),
-        }
-    })
-    .await
-    {
-        Ok(result) => result,
+        },
         Err(_) => Ok(response(ElicitationAction::Cancel)),
     }
 }

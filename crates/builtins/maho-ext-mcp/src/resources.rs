@@ -95,7 +95,12 @@ fn create_mcp_resource_templates_tool(
                     &text,
                     "<redacted>",
                 );
-                let guarded = servers.first().map_or_else(
+                // The output guard context is the scoped server's, never a different server's `first`.
+                let guard_server = match scope {
+                    Some(name) => servers.iter().find(|entry| entry.server == name),
+                    None => servers.first(),
+                };
+                let guarded = guard_server.map_or_else(
                     || vec![json!({"type": "text", "text": text.clone()})],
                     |first| {
                         apply_mcp_output_guard(
@@ -230,11 +235,13 @@ pub fn create_mcp_resource_tools(
     );
     read.label = "Read MCP resource".into();
     read.execution_mode = Some(ToolExecutionMode::Parallel);
+    // One snapshot decides both registrations, so the two conditions cannot disagree.
+    let snapshot = servers();
     let mut tools = Vec::new();
-    if servers().iter().any(|entry| !entry.resources.is_empty()) {
+    if snapshot.iter().any(|entry| !entry.resources.is_empty()) {
         tools.push(list);
     }
-    if servers()
+    if snapshot
         .iter()
         .any(|entry| !entry.resource_templates.is_empty())
     {

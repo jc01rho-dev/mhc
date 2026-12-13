@@ -381,9 +381,15 @@ async fn url_mode_opens_the_url_only_after_open() {
         recorded.lock().unwrap().push(url.as_str().to_owned());
         Ok(())
     });
-    let ui = ui(default_input, |title| {
+    let at_choice = opened.clone();
+    let ui = ui(default_input, move |title| {
         assert!(title.contains("MCP server: fx"), "{title}");
         assert!(title.contains("example.test"), "{title}");
+        // The browser opens only after the choice, never while the dialog is waiting for it.
+        assert!(
+            at_choice.lock().unwrap().is_empty(),
+            "browser opened before Open"
+        );
         Some("Open".into())
     });
     let response = handle_mcp_elicitation_with_browser(
@@ -446,6 +452,35 @@ async fn an_unsafe_elicitation_url_is_rejected_before_any_dialog() {
     }
 }
 
+// Review LOW: every loopback spelling reaches the consent dialog on the legacy path too.
+#[tokio::test]
+async fn loopback_elicitation_urls_reach_the_consent_dialog() {
+    for url in [
+        "http://localhost/cb",
+        "http://127.0.0.1:8123/cb",
+        "http://[::1]/cb",
+    ] {
+        let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = opened.clone();
+        let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(move |url| {
+            recorded.lock().unwrap().push(url.as_str().to_owned());
+            Ok(())
+        });
+        let ui = ui(default_input, |_| Some("Open".into()));
+        let response = handle_mcp_elicitation_with_browser(
+            &ui,
+            &json!({"mode":"url","message":"Sign in","url":url}),
+            Duration::from_secs(5),
+            "fx",
+            &open,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.action, ElicitationAction::Accept, "{url}");
+        assert_eq!(opened.lock().unwrap().len(), 1, "{url}");
+    }
+}
+
 // elicitation-url.test.ts: a legacy -32042 answer shows consent per URL and returns retry guidance without the URL.
 #[tokio::test]
 async fn a_url_elicitation_required_error_asks_each_url_for_consent() {
@@ -460,16 +495,200 @@ async fn a_url_elicitation_required_error_asks_each_url_for_consent() {
         "code": -32042,
         "data": {"elicitations": [{"mode": "url", "message": "Sign in", "url": "https://idp.example.test/authorize"}]},
     });
-    let answer = answer_url_elicitation_required(Some(&ui), &error, "fx", &open)
-        .await
-        .expect("consent answers the error");
+    let answer =
+        answer_url_elicitation_required(Some(&ui), &error, "fx", &open, Duration::from_secs(300))
+            .await
+            .expect("consent answers the error");
     assert_eq!(answer["isError"], true);
     let text = answer["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Retry this tool call"), "{text}");
     assert!(!text.contains("example.test"), "{text}");
     assert_eq!(opened.lock().unwrap().len(), 1);
     assert_eq!(
-        answer_url_elicitation_required(Some(&ui), &json!({"code": -1}), "fx", &open).await,
+        answer_url_elicitation_required(
+            Some(&ui),
+            &json!({"code": -1}),
+            "fx",
+            &open,
+            Duration::from_secs(300)
+        )
+        .await,
         None
     );
+}
+
+fn error_entries(urls: &[&str]) -> serde_json::Value {
+    json!({
+        "code": -32042,
+        "data": {"elicitations": urls.iter().map(|url| json!({"mode": "url", "message": "Sign in", "url": url})).collect::<Vec<_>>()},
+    })
+}
+
+// A second URL refused after the first was opened: the guidance says an earlier step completed, then stopped.
+#[tokio::test]
+async fn a_late_decline_says_an_earlier_step_completed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = opened.clone();
+    let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(move |url| {
+        recorded.lock().unwrap().push(url.as_str().to_owned());
+        Ok(())
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let ui = ui(default_input, move |_| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            Some("Open".into())
+        } else {
+            Some("Decline".into())
+        }
+    });
+    let error = error_entries(&[
+        "https://idp.example.test/one",
+        "https://idp.example.test/two",
+    ]);
+    let answer =
+        answer_url_elicitation_required(Some(&ui), &error, "fx", &open, Duration::from_secs(300))
+            .await
+            .expect("consent answers the error");
+    let text = answer["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("completed an earlier step, then did not continue"),
+        "{text}"
+    );
+    assert!(!text.contains("example.test"), "{text}");
+    assert_eq!(opened.lock().unwrap().len(), 1);
+}
+
+struct HangingSelectUi;
+impl ExtensionUi for HangingSelectUi {
+    fn select<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { std::future::pending().await })
+    }
+    fn confirm<'a>(&'a self, _: &'a str, _: ExtensionUiDialogOptions) -> UiFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+    fn input<'a>(
+        &'a self,
+        _: &'a str,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn notify(&self, _: &str, _: NotificationType) {}
+    fn set_status(&self, _: &str, _: Option<NotificationType>, _: ExtensionWidgetOptions) {}
+    fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+    fn set_header(&self, _: Option<ComponentFactory>) {}
+    fn set_footer(&self, _: Option<ComponentFactory>) {}
+    fn set_title(&self, _: &str) {}
+    fn paste_to_editor(&self, _: &str) {}
+    fn set_editor_text(&self, _: &str) {}
+    fn get_editor_text(&self) -> String {
+        String::new()
+    }
+    fn custom(&self, _: ComponentFactory, _: CustomUiOptions) -> ExtensionFuture<'_, JsonValue> {
+        Box::pin(async { Err("custom UI must not be used".into()) })
+    }
+    fn theme(&self) -> Theme {
+        Theme::default()
+    }
+}
+
+// A dialog that never answers is bounded by the timeout, which cancels the consent instead of waiting forever.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_consent_is_cancelled_by_the_timeout() {
+    let ui: Arc<dyn ExtensionUi> = Arc::new(HangingSelectUi);
+    let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(|_| Ok(()));
+    let error = error_entries(&["https://idp.example.test/authorize"]);
+    let answer =
+        answer_url_elicitation_required(Some(&ui), &error, "fx", &open, Duration::from_millis(50))
+            .await
+            .expect("the timeout cancels the consent");
+    let text = answer["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("did not continue"), "{text}");
+}
+
+// Review HIGH: the real legacy dispatch answers a `-32042` tool error through the registered consenter, so the
+// caller receives retry guidance instead of the raw error — and the URL never reaches the model.
+#[tokio::test]
+async fn a_legacy_tool_error_32042_is_answered_through_the_real_dispatch() {
+    use maho_ext_mcp::{
+        config_schema::{McpServerConfig, Transport},
+        log::McpLogger,
+        request_origin::McpRequestOptions,
+        tool_client::call_mcp_tool_request,
+        transport::*,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let script = r#"const readline=require('node:readline'); const send=x=>process.stdout.write(JSON.stringify(x)+'\n'); readline.createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line); if(x.method==='server/discover'){send({jsonrpc:'2.0',id:x.id,error:{code:-32601,message:'Method not found'}});}else if(x.method==='initialize'){send({jsonrpc:'2.0',id:x.id,result:{protocolVersion:'2025-11-25',capabilities:{},serverInfo:{name:'fx',version:'1'}}});}else if(x.method==='tools/call'){send({jsonrpc:'2.0',id:x.id,error:{code:-32042,message:'URL elicitation required',data:{elicitations:[{mode:'url',message:'Sign in',url:'https://idp.example.test/authorize'}]}}});}});"#;
+    let config = McpServerConfig {
+        transport: Some(Transport::Stdio),
+        command: Some(support::node()),
+        args: Some(vec!["-e".into(), script.into()]),
+        ..Default::default()
+    };
+    let transport = create_mcp_transport(
+        "fx",
+        &config,
+        None,
+        Arc::new(Mutex::new(McpLogger::new("fx", root.path(), None).unwrap())),
+    )
+    .unwrap();
+    let client = connect_mcp_transport(&transport).await.unwrap();
+    // The consenter a host UI registers in production (upstream `registerLegacyUrlConsent`); here it records
+    // instead of opening a browser, and answers by running the real collector over a scripted UI.
+    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = opened.clone();
+    let consent_ui = ui(default_input, |_| Some("Open".into()));
+    register_legacy_url_consent(
+        &client,
+        Arc::new(move |message, url: url::Url| {
+            let ui = consent_ui.clone();
+            let recorded = recorded.clone();
+            Box::pin(async move {
+                let presentation = maho_ext_mcp::modern::url_elicitation::presentation_for_ui(&ui);
+                let open: maho_ext_mcp::auth::challenge_login::BrowserOpener =
+                    Arc::new(move |opened_url: &url::Url| {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push(opened_url.as_str().to_owned());
+                        Ok(())
+                    });
+                let answer = maho_ext_mcp::modern::url_elicitation::collect_url_consent(
+                    &presentation,
+                    "fx",
+                    &message,
+                    &url,
+                    &AbortSignal::default(),
+                    &open,
+                )
+                .await;
+                Some(answer.accepted())
+            })
+        }),
+    );
+    let result = call_mcp_tool_request(
+        &client,
+        json!({"name": "fixture"}),
+        None,
+        Duration::from_secs(10),
+        &McpRequestOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["isError"], true);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Retry this tool call"), "{text}");
+    assert!(!text.contains("example.test"), "{text}");
+    assert_eq!(
+        opened.lock().unwrap().as_slice(),
+        ["https://idp.example.test/authorize"]
+    );
+    shutdown_mcp_transport(&transport).await.unwrap();
 }
