@@ -17,7 +17,6 @@ use crate::config::config_dir_name;
 use crate::lockfile_policy::{
     CredentialStoreBusyError, FILE_STORAGE_SYNC_LOCK_BUDGET_MS, acquire_lock_sync,
 };
-use crate::nearest_parent_config::find_nearest_parent_config_dir;
 use crate::paths::{PathInputOptions, resolve_path};
 use crate::settings_overrides::without_override;
 use crate::text::strip_bom;
@@ -328,13 +327,21 @@ pub fn get_settings_directory(
         return resolve_path(agent_dir, agent_dir, &PathInputOptions::default());
     }
     let resolved_cwd = resolve_path(cwd, cwd, &PathInputOptions::default());
-    find_nearest_parent_config_dir(&resolved_cwd, home_dir, &config_dir_name(), None, None)
-        .unwrap_or_else(|| {
-            Path::new(&resolved_cwd)
-                .join(config_dir_name())
-                .to_string_lossy()
-                .into_owned()
-        })
+    // senpi `resolveProjectSettingsDirectory`: an ancestor `<cfg>` in a world-writable folder (such as `/tmp`) is
+    // ignored, since any local user can create it; the cwd's own `<cfg>` always counts.
+    crate::nearest_parent_config::find_nearest_project_config_dir(
+        &resolved_cwd,
+        home_dir,
+        &config_dir_name(),
+        None,
+        None,
+    )
+    .unwrap_or_else(|| {
+        Path::new(&resolved_cwd)
+            .join(config_dir_name())
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 /// Resolve the existing settings source, preferring JSONC when both formats exist.

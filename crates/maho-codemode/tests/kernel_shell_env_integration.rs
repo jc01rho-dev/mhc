@@ -531,8 +531,10 @@ async fn off_win32_the_inherited_kernel_bash_is_deleted_before_the_cell_runs() {
 /// ESM namespace first, Bun would have fixed it and this would see the unpatched class.
 #[tokio::test]
 async fn cell_worker_patch_is_observed_through_import() {
+    // Trusted: the project codemode.json that selects `isolation.js: process` is read only for a trusted
+    // project (senpi 243828491f).
     let seen = session_start_cell(
-        false,
+        true,
         "JSON.stringify(await (async () => { const entry = process.argv[1] ?? null; const live = process.getBuiltinModule('node:worker_threads'); const original = live.Worker; live.Worker = function PatchedWorker() {}; const ns = await import('node:worker_threads'); const observed = ns.Worker === live.Worker && ns.Worker.name === 'PatchedWorker'; live.Worker = original; return { entry, observed }; })())",
     )
     .await;
@@ -546,8 +548,9 @@ async fn cell_worker_patch_is_observed_through_import() {
 /// senpi#4527 baseline: without any patch, import() and the CJS object agree.
 #[tokio::test]
 async fn import_and_cjs_worker_exports_agree_without_a_patch() {
+    // Trusted, as the patch case above: the same process-entry.js kernel.
     let differ = session_start_cell(
-        false,
+        true,
         "JSON.stringify(await (async () => { const differ=[]; for (const [name,keys] of Object.entries({'node:worker_threads':['Worker','isMainThread','parentPort']})) { const ns=await import(name); const live=process.getBuiltinModule(name); for (const k of keys) if (ns[k]!==live[k]) differ.push(name+'.'+k); } return differ; })())",
     )
     .await;
