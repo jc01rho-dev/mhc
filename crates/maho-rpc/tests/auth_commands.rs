@@ -361,3 +361,60 @@ async fn account_remove_names_the_account_that_takes_over() {
     assert_eq!(removed_c["data"], json!({"next":null}));
     handler.dispose().await;
 }
+
+/// senpi#7407 (rpc-auth-and-connection-handler.test.ts): a client signs out the sign-in it showed
+/// (`get_auth_providers` `loginId`); a newer one is kept and the stale request is refused as `stale_login`.
+#[tokio::test]
+async fn logout_signs_out_only_the_sign_in_named_by_expected_login_id() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let storage = session.model_registry().auth_storage.clone();
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    async fn shown_login_id(handler: &RpcConnectionHandler) -> Option<String> {
+        let reply = send(
+            handler,
+            json!({"id":"providers","type":"get_auth_providers"}),
+        )
+        .await;
+        reply["data"]["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .filter(|row| row["id"] == "faux")
+            .find_map(|row| row["loginId"].as_str())
+            .map(str::to_owned)
+    }
+    let first = send(
+        &handler,
+        json!({"id":"first","type":"login_api_key","provider":"faux","key":"sk-FAKEKEY-first"}),
+    )
+    .await;
+    assert_eq!(first["success"], true);
+    let confirmed = shown_login_id(&handler).await.expect("a sign-in id");
+    let second = send(
+        &handler,
+        json!({"id":"second","type":"login_api_key","provider":"faux","key":"sk-FAKEKEY-second"}),
+    )
+    .await;
+    assert_eq!(second["success"], true);
+    let newer = shown_login_id(&handler).await.expect("a sign-in id");
+    assert_ne!(newer, confirmed);
+    let newer_entry = storage.get("faux");
+    let stale = send(
+        &handler,
+        json!({"id":"stale","type":"logout","provider":"faux","expectedLoginId":confirmed}),
+    )
+    .await;
+    assert_eq!(stale["success"], false);
+    assert_eq!(stale["errorCode"], "stale_login");
+    assert_eq!(storage.get("faux"), newer_entry);
+    assert_eq!(shown_login_id(&handler).await, Some(newer.clone()));
+    let current = send(
+        &handler,
+        json!({"id":"current","type":"logout","provider":"faux","expectedLoginId":newer}),
+    )
+    .await;
+    assert_eq!(current["success"], true);
+    assert_eq!(storage.get("faux"), None);
+    handler.dispose().await;
+}

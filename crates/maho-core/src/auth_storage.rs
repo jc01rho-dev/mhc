@@ -1384,6 +1384,51 @@ impl AuthStorage {
         }
     }
 
+    /// senpi#7407 `deleteLogin`: removes the provider's credential only while it still carries `login_id`, compared
+    /// under the store's write lock. `false` when the stored sign-in is another one (or none): nothing changed.
+    pub fn delete_login(&self, provider_id: &str, login_id: &str) -> Result<bool, String> {
+        let mut cached = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        type Applied = ((AuthStorageData, bool), Option<String>);
+        let apply = |current: Option<&str>| -> Result<Applied, String> {
+            let (mut data, _, _) = Self::parse_storage_content(current)?;
+            if data
+                .get(provider_id)
+                .and_then(|credential| credential.get("loginId"))
+                .and_then(Value::as_str)
+                != Some(login_id)
+            {
+                return Ok(((data, false), None));
+            }
+            data.remove(provider_id);
+            let serialized = serialize_auth_data(&data);
+            Ok(((data, true), Some(serialized)))
+        };
+        let outcome = match &self.storage {
+            AuthStorageBackend::File(backend) => backend.with_lock(apply),
+            AuthStorageBackend::InMemory(backend) => backend.with_lock(apply),
+        };
+        match outcome {
+            Ok((data, deleted)) => {
+                *cached = data;
+                drop(cached);
+                if deleted {
+                    self.remove_runtime_api_key(provider_id);
+                }
+                Ok(deleted)
+            }
+            Err(error) => {
+                self.errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(error.clone());
+                Err(error)
+            }
+        }
+    }
+
     /// Atomically appends a completed OAuth login to the provider's credential pool.
     /// The receipt is returned only after the serialized auth.json write succeeds.
     pub async fn append_oauth_account(

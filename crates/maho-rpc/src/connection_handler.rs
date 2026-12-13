@@ -1654,6 +1654,8 @@ async fn handle_session_command_with_sink(
                 // senpi connection-handler.ts `get_auth_providers`: `...storedKeyHint(...)` and `...(origin ? { origin } : {})`.
                 if let Some(hint)=maho_core::verify_api_key::stored_key_hint(auth_type,registry.auth_storage.get(&info.id).as_ref()){provider["keyHint"]=hint.into();}
                 if let Some(origin)=registry.get_provider_origin(&info.id).and_then(|origin|serde_json::to_value(origin).ok()){provider["origin"]=origin;}
+                // senpi#7407: the stored sign-in's random, non-secret id, sent back as `logout.expectedLoginId`.
+                if let Some(login_id)=registry.auth_storage.get(&info.id).as_ref().and_then(|credential|credential.get("loginId")).and_then(serde_json::Value::as_str){provider["loginId"]=login_id.into();}
                 provider
                 }).collect::<Vec<_>>())
             }).map_err(|error|error.to_string());
@@ -1694,18 +1696,31 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::LoginApiKey{provider,key,region}=>{
             let registered=session.model_runtime().get_provider(provider);
-            let credential=crate::api_key_login_credential::api_key_login_credential(registered.as_deref(),key,region.as_deref()).await.and_then(|credential|serde_json::to_value(maho_ai::auth::types::Credential::ApiKey(credential)).map_err(|error|error.to_string()));
+            // Every sign-in stores a fresh `loginId` (senpi `stampLogin`), the id `get_auth_providers` shows (senpi#7407).
+            let credential=crate::api_key_login_credential::api_key_login_credential(registered.as_deref(),key,region.as_deref()).await.and_then(|credential|serde_json::to_value(maho_ai::auth::pool::login_id::stamp_login(maho_ai::auth::types::Credential::ApiKey(credential))).map_err(|error|error.to_string()));
             let result=credential.and_then(|credential|session.model_registry().auth_storage.set(provider,Some(credential)).map(|()|{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});None}));
             ("login_api_key",result)
         },
-        RpcCommandBody::Logout{provider}=>{
+        RpcCommandBody::Logout{provider,expected_login_id}=>{
+            let storage=&session.model_registry().auth_storage;
+            // senpi#7407: with `expectedLoginId` only that sign-in is signed out, compared under the store's write lock;
+            // any other stored sign-in (or none) is refused as `stale_login` and nothing changes.
             // senpi#7815: a sign-out of a linked store is refused with the `linked_signin` error code, so the
             // client re-reads and asks again elsewhere; other failures travel uncoded, as before.
-            match session.model_registry().auth_storage.logout(provider) {
+            let signed_out=match expected_login_id{
+                Some(expected)=>match storage.delete_login(provider,expected){
+                    Ok(false)=>return Some(coded_error(command,"logout",format!("The {provider} sign-in changed since it was shown; nothing was signed out"),"stale_login")),
+                    Ok(true)=>Ok(()),
+                    Err(error)=>Err(error),
+                },
+                None=>storage.logout(provider),
+            };
+            match signed_out {
                 Ok(())=>{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
                 Err(error) if maho_core::linked_sign_in::is_linked_sign_in_refusal(&error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"logout".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error,error_code:Some(maho_core::linked_sign_in::LINKED_SIGN_IN_CODE.into()),error_data:default_error_data(session,"logout")}}),
                 Err(error)=>("logout",Err(error)),
             }
+        },
         },
         RpcCommandBody::GetProviderAccounts{provider}=>{
             // senpi `listCredentialAccounts`: every summary field the account carries, plus whether a user order applies.

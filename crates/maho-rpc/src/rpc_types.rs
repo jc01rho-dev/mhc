@@ -533,6 +533,10 @@ pub enum RpcCommandBody {
     },
     Logout {
         provider: String,
+        /// A `get_auth_providers` row's `loginId`: sign out only while that sign-in is stored, else `stale_login`
+        /// (senpi#7407).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_login_id: Option<String>,
     },
     GetProviderAccounts {
         provider: String,
