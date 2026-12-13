@@ -617,7 +617,7 @@ mod tests {
             reserve_turns_through: None,
             list_admitted_deliveries: Arc::new(super::super::types::AdmissionLedger::default),
         };
-        create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
+        let built = create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
             store,
             runtime,
             durable_id: "receiver".into(),
@@ -653,7 +653,7 @@ mod tests {
             caller_reply_senders: Arc::new(Vec::new),
             installed_engine_version: None,
         }));
-        (store_dir, component)
+        (store_dir, built)
     }
 
     #[test]
