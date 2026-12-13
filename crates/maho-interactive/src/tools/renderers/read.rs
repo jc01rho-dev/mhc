@@ -186,7 +186,7 @@ fn is_same_or_inside(parent: &Path, child: &Path) -> bool {
 fn find_skill_root(absolute_path: &Path, cwd: &Path, temp_root: &Path) -> Option<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
     let inside_temp = is_same_or_inside(temp_root, absolute_path);
-    let mut visited: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut visited: Vec<SkillRootKey> = Vec::new();
     let mut skill_root: Option<PathBuf> = None;
     let mut directory = absolute_path.parent().map(Path::to_path_buf);
     while let Some(current) = directory {
