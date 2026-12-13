@@ -600,39 +600,28 @@ fn install_eval(
     let weak_cells = Arc::downgrade(&cells);
     // senpi#7986: a detached cell registers as a job of the running turn, so `interrupt { background: "stop" }`
     // stops and names it.
-    let cells_for_job = Arc::clone(&cells);
-    let detached_cell_job_registrar = {
-        let cells = cells_for_job.clone();
-        let actions = Arc::new(api.clone());
-        move |cell_id: String,
-              description: Option<String>,
-              stop: maho_ext_api::RunBackgroundJobStop| {
-            let manager = cells.clone();
-            let stop = Arc::new(move |turn_id: String| {
-                let manager = manager.clone();
-                let cell_id = cell_id.clone();
-                Box::pin(async move {
-                    tool::detached_cell_manager::EvalDetachedCellManager::stop(
-                        &manager,
-                        &cell_id,
-                        &format!("stopped by interrupt of turn {turn_id}"),
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(maho_ext_api::ExtensionFailure::new)
-                })
-            });
-            match actions.register_run_background_job(maho_ext_api::RunBackgroundJob {
-                kind: maho_ext_api::RunBackgroundJobKind::EvalCell,
-                id: cell_id,
-                description,
-                stop,
-            }) {
-                Ok(release) => release,
-                Err(_) => Box::new(|| {}),
-            }
-        }
-    };
+    let detached_cell_job_registrar = state.context.clone().map(|context| {
+        Arc::new(
+            move |cell_id: String,
+                  description: Option<String>,
+                  stop: maho_ext_api::RunBackgroundJobStop| {
+                match context.register_run_background_job(maho_ext_api::RunBackgroundJob {
+                    kind: maho_ext_api::RunBackgroundJobKind::EvalCell,
+                    id: cell_id,
+                    description,
+                    stop,
+                }) {
+                    Ok(release) => release,
+                    Err(error) => {
+                        maho_ext_api::diagnostic(&format!(
+                            "codemode background job registration failed: {error}"
+                        ));
+                        Box::new(|| {}) as maho_ext_api::RunBackgroundJobRelease
+                    }
+                }
+            },
+        ) as tool::eval_tool_options::DetachedCellJobRegistrar
+    });
     let complete = options.complete.clone();
     let completion_state = settled_state.clone();
     let completion_cells = weak_cells.clone();
@@ -747,7 +736,7 @@ fn install_eval(
             .as_ref()
             .map(|context| context.session_manager.session_id().to_owned()),
         completion_handles: state.completion_handles.clone(),
-        register_detached_cell_job: Some(detached_cell_job_registrar),
+        register_detached_cell_job: detached_cell_job_registrar,
     }))
     .map_err(ExtensionFailure::new)?;
     state.eval_execute = Some(definition.execute.clone());

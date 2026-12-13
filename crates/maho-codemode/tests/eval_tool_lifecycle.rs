@@ -111,6 +111,8 @@ async fn host_tool_panic_settles_cell_and_releases_kernel_queue() {
         let (entered, mut host_calls) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(tokio::sync::Notify::new());
         let (settled, mut settlements) = tokio::sync::mpsc::unbounded_channel();
+        let (registered, mut registrations) = tokio::sync::mpsc::unbounded_channel();
+        let (released, mut releases) = tokio::sync::mpsc::unbounded_channel();
         let mut options = CreateEvalToolOptions::new(
             Arc::new(Manager(kernel.clone())),
             Arc::new(PanickingExecutor {
@@ -123,6 +125,13 @@ async fn host_tool_panic_settles_cell_and_releases_kernel_queue() {
         options.mode = "tui".into();
         options.on_cell_settled = Some(Arc::new(move |event| {
             settled.send(event).expect("settled receiver");
+        }));
+        options.register_detached_cell_job = Some(Arc::new(move |id, _, _| {
+            registered.send(id).expect("registration receiver");
+            let released = released.clone();
+            Box::new(move || {
+                released.send(()).expect("release receiver");
+            })
         }));
         let options = Arc::new(options);
         let tool = create_eval_tool(options.clone()).expect("eval tool");
@@ -169,6 +178,13 @@ async fn host_tool_panic_settles_cell_and_releases_kernel_queue() {
                 .expect("join")
                 .expect("result");
             assert_eq!(result.details["cells"][0]["status"], "detached");
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), registrations.recv())
+                    .await
+                    .expect("job registered")
+                    .as_deref(),
+                Some("panicking-cell")
+            );
         }
 
         release.notify_one();
@@ -177,6 +193,14 @@ async fn host_tool_panic_settles_cell_and_releases_kernel_queue() {
             .await
             .expect("settled")
             .expect("settlement event");
+        if detached {
+            tokio::time::timeout(Duration::from_secs(5), releases.recv())
+                .await
+                .expect("job released")
+                .expect("release event");
+        } else {
+            assert!(registrations.try_recv().is_err());
+        }
         if let Some(run) = run {
             let error = run
                 .await
@@ -401,6 +425,7 @@ async fn resolved_file_and_environment_capacity_is_enforced_by_callable() {
             completion_handles: std::sync::Arc::new(Default::default()),
             eval_handle_host: None,
             owner_session_id: None,
+            register_detached_cell_job: None,
             kernel_manager: Arc::new(CapacityManager(kernel)),
             executor: Arc::new(Executor(host)),
             list_tools: None,
@@ -478,6 +503,7 @@ async fn callable_eval_is_cancelled_by_session_replacement_before_worker_retirem
         completion_handles: std::sync::Arc::new(Default::default()),
         eval_handle_host: None,
         owner_session_id: None,
+        register_detached_cell_job: None,
         kernel_manager: proxy.clone(),
         executor: Arc::new(Executor(started)),
         list_tools: None,
@@ -569,6 +595,7 @@ fn capacity_tool(
         completion_handles: Arc::new(Default::default()),
         eval_handle_host: None,
         owner_session_id: None,
+        register_detached_cell_job: None,
         kernel_manager: Arc::new(CapacityManager(kernel)),
         executor: Arc::new(Executor(host)),
         list_tools: None,
