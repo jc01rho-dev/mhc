@@ -52,7 +52,7 @@ pub fn session_row_hold(holds: &[SessionHold], pending: usize) -> Option<Session
         key: keys
             .iter()
             .find(|literal| **literal == family)
-            .map_or_else(|| "other".to_owned(), str::to_owned),
+            .map_or_else(|| "other".to_owned(), |literal| (*literal).to_owned()),
         since: valid_since(&hold.since),
         queue_depth: pending,
     })

@@ -112,7 +112,10 @@ async fn pump(
             completed=std::future::poll_fn(|cx|{
                 for(index,command)in commands.iter_mut().enumerate(){if let Poll::Ready(response)=command.as_mut().poll(cx){return Poll::Ready((index,response));}}
                 Poll::Pending
-            }),if !commands.is_empty()=>{let(index,response)=completed;drop(commands.remove(index));if let Some(code)=finish_command(output,events,response).await?{return Ok(code);}if handler.is_shutdown_requested(){return Ok(0);}continue;},
+            }),if !commands.is_empty()=>{let(index,response)=completed;drop(commands.remove(index));
+                if let Some(code)=finish_command(output,events,response).await?{return Ok(code);}
+                if handler.is_shutdown_requested(){return Ok(0);}
+                continue;},
             count=input.read(&mut bytes)=>count?,
         };
         let records = if count == 0 {

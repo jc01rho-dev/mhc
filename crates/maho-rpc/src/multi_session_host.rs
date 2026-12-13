@@ -1900,6 +1900,32 @@ impl HostCore {
             }
         }
     }
+    fn answer_line_failure(&self, connection: Option<&str>, line: &str, detail: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if self.answered.was_answered(connection, id) {
+            return;
+        }
+        self.respond(
+            connection,
+            &crate::rpc_types::RpcResponse {
+                id: Some(id.to_owned()),
+                record_type: crate::rpc_types::ResponseRecordType::Response,
+                command: value["type"].as_str().unwrap_or_default().to_owned(),
+                session_id: value["sessionId"].as_str().map(str::to_owned),
+                result: crate::rpc_types::RpcResponseResult::Error {
+                    error: "internal_error".to_owned(),
+                    error_code: Some("internal_error".to_owned()),
+                    error_data: Some(serde_json::json!({ "detail": detail })),
+                },
+            },
+        );
+    }
+    async fn handle_line(
     async fn handle_line(
         self: &std::sync::Arc<Self>,
         connection: Option<&str>,
