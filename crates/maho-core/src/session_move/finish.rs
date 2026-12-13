@@ -99,6 +99,7 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, S
     )
     .map_err(|error| error.to_string())?;
     match answer {
+        MoveStatus::Receiving => return Ok(FinishOutcome { held_this_move: true }),
         MoveStatus::Accepted => {
             super::append_custom(session_file, SESSION_MOVED, json!({"move_id":move_id,"session_id":session_id,"target":owner.target,"moved_at":crate::session_manager::now_iso_millis()})).await?;
             move_step(MoveStep::FinishRecorded)?;
