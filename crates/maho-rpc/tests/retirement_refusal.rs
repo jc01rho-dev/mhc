@@ -154,11 +154,34 @@ async fn a_damaged_marker_is_named_relative_to_the_agent_dir_in_a_failed_close()
         .as_str()
         .expect("a durable id")
         .to_owned();
+    let session_file = opened["data"]["state"]["sessionFile"]
+        .as_str()
+        .expect("a transcript path")
+        .to_owned();
 
     // A marker that cannot be read: every retirement answer this host gives names it relative to the agent dir.
     let store = agent_dir.join("retired-sessions");
     std::fs::create_dir_all(&store).unwrap();
     std::fs::write(store.join(format!("{durable}.json")), "{").unwrap();
+    // A park record for this session, which the close must clear like any other.
+    let daemon_dir = agent_dir.join("daemon");
+    core.set_handover_parked_dir(daemon_dir.clone());
+    let mut parked = maho_rpc::host_handover_parked::HandoverParkedEntry {
+        session_path: session_file.clone(),
+        durable_session_id: Some(durable.clone()),
+        ..Default::default()
+    };
+    parked.parked_by = Some("predecessor".into());
+    maho_rpc::host_handover_parked::record_handover_parked_session(&daemon_dir, &parked)
+        .await
+        .unwrap();
+    assert!(
+        maho_rpc::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+            .await
+            .iter()
+            .any(|entry| entry.session_path == session_file),
+        "the fixture park record is there before the close"
+    );
 
     core.handle(
         Some("c"),
@@ -218,6 +241,14 @@ async fn a_damaged_marker_is_named_relative_to_the_agent_dir_in_a_failed_close()
         std::fs::read_to_string(store.join(format!("{durable}.json"))).unwrap(),
         "{",
         "a failed retirement leaves the operator's marker as it was"
+    );
+    // The close cleared this session's park record too: a closed session must never come back as a dormant row.
+    assert!(
+        maho_rpc::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+            .await
+            .iter()
+            .all(|entry| entry.session_path != session_file),
+        "the closed session's park record was cleared"
     );
 
     // No retirement answer carries this host's absolute agent directory; only the host log keeps the path.

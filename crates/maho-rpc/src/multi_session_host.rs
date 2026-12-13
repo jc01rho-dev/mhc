@@ -9015,6 +9015,17 @@ done"#
     /// then stays up.
     #[cfg(unix)]
     fn stand_in_worker_core(path: &str, on_commit: &str) -> std::sync::Arc<HostCore> {
+        stand_in_worker_core_in(path, on_commit, std::path::PathBuf::from("/tmp"))
+    }
+
+    /// [`stand_in_worker_core`] with the host's agent directory chosen by the caller, so a test can place the
+    /// retirement store it wants the close to meet.
+    #[cfg(unix)]
+    fn stand_in_worker_core_in(
+        path: &str,
+        on_commit: &str,
+        agent_dir: std::path::PathBuf,
+    ) -> std::sync::Arc<HostCore> {
         let script = format!(
             r#"while IFS= read -r line; do
   r=$(printf '%s' "$line" | sed -n 's/.*"request":\([0-9]*\).*/\1/p')
@@ -9035,7 +9046,7 @@ done"#
                     .kill_on_drop(true)
                     .spawn()
             });
-        let core = std::sync::Arc::try_unwrap(idle_core())
+        let core = std::sync::Arc::try_unwrap(idle_core_in(agent_dir))
             .ok()
             .expect("the idle core is uniquely owned")
             .with_worker_registry(crate::worker_session_registry::WorkerSessionRegistry::new(
@@ -9044,6 +9055,93 @@ done"#
                 0,
             ));
         std::sync::Arc::new(core)
+    }
+
+    /// senpi#7626 review (a): the worker close path. A retirement that cannot be recorded still ends the worker
+    /// FIRST - its registry entry and its park record leave - and only then answers the typed fault, so a retry
+    /// finds nothing to close instead of failing again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_close_that_cannot_retire_still_ends_the_worker_and_answers_the_fault() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        // The transcript names durable session "d", and its marker is unreadable: the retirement cannot be recorded.
+        std::fs::write(&path, "{\"type\":\"session\",\"version\":3,\"id\":\"d\"}\n").unwrap();
+        let store = agent_dir.join("retired-sessions");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("d.json"), "{").unwrap();
+        let core = stand_in_worker_core_in(&path, ":;", agent_dir.clone());
+        // A park record this close must clear, whichever spelling it was recorded under.
+        let daemon_dir = temp.path().join("daemon");
+        core.set_handover_parked_dir(daemon_dir.clone());
+        let parked = crate::host_handover_parked::HandoverParkedEntry {
+            session_path: path.clone(),
+            durable_session_id: Some("d".into()),
+            ..Default::default()
+        };
+        crate::host_handover_parked::record_handover_parked_session(&daemon_dir, &parked)
+            .await
+            .unwrap();
+        assert!(
+            !crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                .await
+                .is_empty()
+        );
+
+        let mut client = peer(&core, "c");
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"c","type":"close_session","sessionId":handle,"retire":true})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let closed = reply_to(&mut client, "c").await;
+        assert_eq!(closed["success"], false, "{closed}");
+        assert_eq!(closed["errorCode"], "retirement_failed");
+        assert_eq!(
+            closed["errorData"],
+            serde_json::json!({
+                "detail": "retirement_marker_unavailable",
+                "marker": "retired-sessions/d.json",
+                "action": "repair_retirement_marker",
+            })
+        );
+        // No answer names this host's own agent directory; only the host log keeps the path.
+        assert!(
+            !closed
+                .to_string()
+                .contains(&agent_dir.to_string_lossy().into_owned())
+        );
+        // The close itself ended the worker: its registry entry is gone and its park record is cleared.
+        let workers = core.workers.clone().unwrap();
+        assert_eq!(
+            workers.with_entry(&handle, |entry| entry.close.attachments),
+            None,
+            "the worker's registry entry left with the close"
+        );
+        assert!(
+            crate::host_handover_parked::read_handover_parked_sessions(&daemon_dir)
+                .await
+                .iter()
+                .all(|entry| entry.session_path != path),
+            "the closed session's park record was cleared"
+        );
+        // The operator's marker is untouched: the refusal is what tells them to repair it.
+        assert_eq!(std::fs::read_to_string(store.join("d.json")).unwrap(), "{");
     }
     #[cfg(unix)]
     #[tokio::test]

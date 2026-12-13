@@ -717,18 +717,29 @@ mod tests {
                 .push(parked.session_path);
             Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
         };
-        // Two passes: the repair lands after the watch's first pass read the damaged marker. The fix is driven by
-        // the watch's own progress report (`on_progress`), not by wall-clock time.
+        // The passes are driven by the watch's own progress report, not by wall-clock time. `report` runs at the
+        // START of each pass, so the second report marks the boundary where pass 1 has finished: by then the
+        // damaged park must NOT have opened (only the healthy one has), and the repair lands right after that
+        // boundary, so pass 2 reads the repaired store.
         let passes = Arc::new(AtomicUsize::new(0));
+        let opened_at_boundary: Arc<Mutex<Vec<String>>> = Arc::default();
         let repair = marker.clone();
         let should = || true;
         let pass_count = Arc::clone(&passes);
+        let boundary_open = Arc::clone(&opened_at_boundary);
+        let opened_so_far = Arc::clone(&opened);
         let on_progress = move |state: Option<InheritedHandover>| {
             if state.is_none_or(|state| state.pending == 0) {
                 return;
             }
-            // After the first pass classified the damaged marker, the operator's repair is what the next pass sees.
-            if pass_count.fetch_add(1, Ordering::SeqCst) == 0 {
+            if pass_count.fetch_add(1, Ordering::SeqCst) == 1 {
+                // Pass 1 is over. What it opened is the proof that the damaged park did not open unproven.
+                *boundary_open
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = opened_so_far
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let _ = std::fs::remove_file(&repair);
             }
         };
@@ -752,6 +763,15 @@ mod tests {
         assert_eq!(
             opened, expected,
             "the repaired park reopens on a later pass"
+        );
+        // The pass that met the damaged marker opened only the healthy park: a park whose retirement cannot be read
+        // is never reopened unproven.
+        assert_eq!(
+            *opened_at_boundary
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            [healthy.clone()],
+            "the failed pass opened only the park whose store read is sound"
         );
         assert!(
             store
