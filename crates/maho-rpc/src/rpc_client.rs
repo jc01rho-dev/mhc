@@ -1605,7 +1605,7 @@ impl RpcClient {
                 true,
             )
             .await?;
-        Ok(answer.and_then(|answer| answer.get("next").cloned()))
+        Ok(answer.get("next").cloned())
     }
 
     /// Reset one account's local health on a host advertising `account_reset`; rejects with RpcCommandError on failure.
