@@ -307,3 +307,21 @@ async fn login_start_prompt_response_emits_exact_url_and_success_events() {
     );
     handler.dispose().await;
 }
+
+/// senpi#7900 (host-session-accounts.test.ts): an `account_remove` refused before anything changed carries its
+/// `errorCode`.
+#[tokio::test]
+async fn account_remove_refusals_carry_their_error_code() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    let response = send(
+        &handler,
+        json!({"id":"remove","type":"account_remove","provider":"faux","name":"ghost"}),
+    )
+    .await;
+    assert_eq!(response["success"], false);
+    assert_eq!(response["errorCode"], "account_not_found");
+    assert_eq!(response["error"], "Provider account not found: ghost");
+    handler.dispose().await;
+}
