@@ -26,11 +26,12 @@ pub struct ExternalAdmission {
     next_admitted_listener: Arc<std::sync::atomic::AtomicU64>,
 }
 /// Removes an `on_emitted` listener when dropped.
-pub struct EmittedSubscription {
-    listeners: std::sync::Weak<Mutex<Vec<(u64, EmittedListener)>>>,
+/// Removes a listener registered with `on_emitted` or `on_admitted` when dropped.
+pub struct EmittedSubscription<L = EmittedListener> {
+    listeners: std::sync::Weak<Mutex<Vec<(u64, L)>>>,
     id: u64,
 }
-impl Drop for EmittedSubscription {
+impl<L> Drop for EmittedSubscription<L> {
     fn drop(&mut self) {
         if let Some(listeners) = self.listeners.upgrade() {
             listeners
@@ -510,7 +511,7 @@ impl ExternalAdmission {
 
     /// senpi `onAdmitted` (senpi#7610): a delivery entered the runtime (started, queued, steered or held), reported
     /// once per id and never for a refusal. Listeners run with no ledger lock held, so one may read the ledger.
-    pub fn on_admitted(&self, listener: AdmittedListener) -> EmittedSubscription {
+    pub fn on_admitted(&self, listener: AdmittedListener) -> EmittedSubscription<AdmittedListener> {
         let id = self
             .next_admitted_listener
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

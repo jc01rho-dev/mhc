@@ -5356,11 +5356,12 @@ impl AgentSession {
         let admitted_session = session.clone();
         let _admitted = session.external_admission.on_admitted(Arc::new(
             move |delivery_id: &str, text: &str| {
-                let session = admitted_session.clone();
+                let runner_owner = admitted_session.clone();
+                let task_owner = admitted_session.clone();
                 let delivery_id = delivery_id.to_owned();
                 let text = text.to_owned();
-                session.spawn_session_task(async move {
-                    let mut runner = session.extension_runner.lock().await.clone();
+                runner_owner.spawn_session_task(async move {
+                    let mut runner = task_owner.extension_runner.lock().await.clone();
                     if let Some(runner) = runner.as_mut() {
                         let _ = runner
                             .emit_external_message_admitted(delivery_id, text)
