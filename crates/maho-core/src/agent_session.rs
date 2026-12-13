@@ -13006,12 +13006,9 @@ impl AgentSession {
         ((charged - summary_tokens as f64) / other_tokens as f64).max(1.0)
     }
 
-    fn switch_context_messages(&self) -> Vec<Value> {
-        self.context_message_values().unwrap_or_default()
-    }
-
     fn kept_first_message_tokens(&self, token_scale: f64) -> u64 {
-        let entries = self.with_session_manager(|manager| manager.current_branch());
+        let (entries, context) = self
+            .with_session_manager(|manager| (manager.current_branch(), manager.current_context()));
         let Some(located) = crate::session_brief::find_session_brief_in_entries(&entries) else {
             return 0;
         };
@@ -13019,8 +13016,8 @@ impl AgentSession {
             .holder
             .get("id")
             .and_then(Value::as_str)
-            .unwrap_or_default();
-        let context = self.with_session_manager(|manager| manager.current_context());
+            .unwrap_or_default()
+            .to_owned();
         let brief = context
             .messages
             .iter()
@@ -13165,7 +13162,6 @@ impl AgentSession {
         model: &Model,
         charge: SwitchFitCharge,
     ) -> Result<SwitchFitCharge, String> {
-        let live = charge.live_context_tokens;
         let charged = |tokens: u64| SwitchFitCharge {
             downswitch: charge.downswitch,
             live_context_tokens: if charge.downswitch {
@@ -13512,8 +13508,13 @@ impl AgentSession {
                         previous_model: Some(previous.clone()),
                     });
                 }
-                let (post_hook_budget, post_hook_repairable) =
-                    self.model_budget(&model, live, self.messages().is_empty())?;
+                let post_kept = self.switch_kept_first_message_tokens(charge);
+                let (post_hook_budget, post_hook_repairable) = self.model_budget_charged(
+                    &model,
+                    charge.live_context_tokens,
+                    self.messages().is_empty(),
+                    post_kept,
+                )?;
                 if allow_deferral && post_hook_budget.shortfall_tokens > 0 && post_hook_repairable {
                     restore(self, previous, old_prompt);
                     let notice = format!(
