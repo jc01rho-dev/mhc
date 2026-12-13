@@ -516,10 +516,10 @@ impl InProcessChildHandle {
             };
             let mut state = observer.lock();
             state.observation.observe(event);
-            if event_type == Some("agent_start") {
-                state.answer_window = false;
-                state.latched = None;
-            } else if ends_turn {
+            // The window closes only when the follow-up the manager sends starts a turn
+            // (begin_turn), never at any agent_start: a wake that starts in the reply gap is
+            // still the answer this window describes.
+            if ends_turn {
                 state.answer_window = true;
                 state.latched = pending_at_end;
             }
@@ -734,6 +734,8 @@ impl InProcessChildHandle {
             state.woken_done = false;
             state.followed_start = None;
             state.starts_at_turn_begin = state.starts_seen;
+            state.answer_window = false;
+            state.latched = None;
             state.turn += 1;
             state.outcome = None;
             state.observation = TurnObservation {
