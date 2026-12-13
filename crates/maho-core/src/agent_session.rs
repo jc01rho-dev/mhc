@@ -12081,12 +12081,7 @@ impl AgentSession {
 
     async fn finish_provider_turn(&self) -> Result<(), String> {
         loop {
-            let mut retry_owned_deferred_queue = false;
-            let outcome = {
-                let deferred = &mut retry_owned_deferred_queue;
-                heap_future(move || self.finish_provider_turn_retrying(deferred))
-            }
-            .await;
+            let outcome = heap_future(|| self.finish_provider_turn_retrying()).await;
             self.end_unhandled_retry();
             outcome?;
             let had_pending_title = self.state().pending_session_title_prompt.is_some();
@@ -12143,25 +12138,36 @@ impl AgentSession {
                     continue;
                 }
             }
-            // senpi `retryExhaustionAllowsQueuedContinuation`: provider-timeout retries skip their
-            // first queue poll so steering cannot be consumed by another doomed retry request. Once
-            // the retry owner stops retrying, hand that retained queue back to the continuation
-            // path instead of parking it until an unrelated later prompt arrives.
-            let allows_queued_continuation = retry_owned_deferred_queue
-                && !self.state().user_aborted
-                && self
-                    .messages()
-                    .last()
-                    .and_then(AgentMessage::as_assistant)
-                    .is_some_and(|tail| {
-                        matches!(tail.stop_reason, StopReason::Error | StopReason::Aborted)
-                    })
+            // senpi `retryExhaustionAllowsQueuedContinuation` (senpi#6868): a terminal provider error ends the agent
+            // loop before it polls for queued follow-ups, so a remote sender could not wake its own queued input.
+            // The queue continues unless a provider usage hold refuses it before dispatch; a user abort still
+            // leaves the input waiting, and so does a LOCAL failure, which is this program's own verdict and no
+            // reason to ask the provider again.
+            let tail = self
+                .messages()
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .cloned();
+            let allows_queued_continuation = !self.state().user_aborted
+                && tail.as_ref().is_some_and(|tail| {
+                    matches!(tail.stop_reason, StopReason::Error | StopReason::Aborted)
+                        && !(tail.stop_reason == StopReason::Error && Self::is_local_failure(tail))
+                })
                 && self.agent.has_queued_messages();
             // A concurrent prompt already owns the agent: a benign takeover (senpi "taken-over").
             if !allows_queued_continuation || self.agent.signal().is_some() {
                 if self.agent.signal().is_none() {
                     self.clear_tool_barrier();
                 }
+                return Ok(());
+            }
+            // senpi `queuedUsageHold`: a spent account (or a held model family) refuses the queued input explicitly
+            // instead of dispatching it into a request that cannot serve, so the waiting sender gets a terminal
+            // receipt rather than redelivering forever.
+            if let Some(refusal) = self.queued_usage_hold() {
+                self.reject_queued_inputs_for_usage_hold(&refusal).await;
+                self.clear_tool_barrier();
                 return Ok(());
             }
             self.flush_model_switch_markers();
@@ -12200,20 +12206,13 @@ impl AgentSession {
         });
     }
 
-    /// The retry loop of senpi's `agent_end` handling. `retry_owned_deferred_queue` reports whether
-    /// the run that produced the final tail was a retry continuation that deferred queued messages
-    /// (senpi `DEFERRED_RETRY_QUEUE_OWNERS`).
-    async fn finish_provider_turn_retrying(
-        &self,
-        retry_owned_deferred_queue: &mut bool,
-    ) -> Result<(), String> {
+    /// The retry loop of senpi's `agent_end` handling.
+    async fn finish_provider_turn_retrying(&self) -> Result<(), String> {
         use crate::retry_fallback::controller::FallbackReason;
         use maho_ai::utils::retry_hint::parse_retry_after_ms_marker;
         let mut overflow_compacted = false;
-        let mut deferred_by_retry = false;
         'turn: loop {
             self.agent.wait_for_idle().await;
-            *retry_owned_deferred_queue = std::mem::take(&mut deferred_by_retry);
             let Some(message) = self
                 .messages()
                 .iter()
@@ -13055,7 +13054,6 @@ impl AgentSession {
                     stream_start_timeout_ms: self.agent.stream_start_timeout_ms(),
                 },
             );
-            deferred_by_retry = plan.options.defer_queued_messages == Some(true);
             // senpi `_continueAgentAfterCurrentRun` (senpi#6524): the fallback switch this retry made is
             // written before the request the fallback model answers.
             self.flush_model_switch_markers();
@@ -24003,6 +24001,87 @@ impl AgentSession {
     /// user input queued. An interrupt does this once the aborted work settled, so a delivery the aborted run left
     /// queued never pins the session; its sender redelivers it (oh-my-openagent#14169).
     pub fn take_queued_deliveries(&self) {
+        self.take_queued_deliveries_with(None);
+    }
+
+    /// senpi `queuedUsageHold` (senpi#6868): a queued continuation is automatic, so it cannot use a fresh human
+    /// prompt's hold bypass (#3131). The refusal of the spend the provider still holds, or of the model family a
+    /// weekly limit holds, or `None` when nothing is held.
+    fn queued_usage_hold(
+        &self,
+    ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
+        let model = self
+            .pending_model_switch()
+            .map_or_else(|| self.model(), |pending| pending.model);
+        let spent = self.state().spent_accounts.clone();
+        let now = self.fallback_now();
+        let raw = spent.account_error(&model.provider, now);
+        let resets_at = spent.account_reset_at(&model.provider, now);
+        raw.map(|raw| {
+            crate::retry_fallback::usage_limit::account_usage_limit_refusal(
+                &model.provider,
+                Some(&raw),
+                resets_at,
+            )
+        })
+    }
+
+    /// senpi `_rejectQueuedInputsForUsageHold`: every queued input the hold rules out fails it explicitly, its
+    /// journal record written before its native copy comes out, so a waiting sender gets a terminal receipt and a
+    /// reopen never queues it again.
+    async fn reject_queued_inputs_for_usage_hold(
+        &self,
+        refusal: &crate::retry_fallback::usage_limit::AccountUsageLimitRefusal,
+    ) {
+        let rejected: Vec<String> = self
+            .get_queued_inputs()
+            .into_iter()
+            .filter_map(|input| input.client_message_id)
+            .collect();
+        let queued_ids: Vec<String> = self
+            .get_queued_inputs()
+            .into_iter()
+            .map(|input| input.queued_id)
+            .collect();
+        if let Some(pending) = self.pending_inputs.get() {
+            let session = self.clone();
+            let ids = queued_ids.clone();
+            let recorded = pending
+                .reject_before_dispatch(
+                    &rejected,
+                    &refusal.message,
+                    Some(crate::retry_fallback::usage_limit::AccountUsageLimitRefusal::CODE),
+                    move || {
+                        for queued_id in &ids {
+                            let _ = session.change_queued_input_now(queued_id, None, None, true);
+                        }
+                    },
+                )
+                .await;
+            if let Err(error) = recorded {
+                // The inputs stay queued, as before this refusal; the run still settles.
+                self.session_logger.warn(
+                    "pending_input_hold_refusal_unrecorded",
+                    Some(&std::collections::BTreeMap::from([(
+                        "error".to_owned(),
+                        json!(error),
+                    )])),
+                );
+            }
+        }
+        *lock(&self.last_usage_limit_refusal) = Some(refusal.clone());
+        self.take_queued_deliveries_with(Some(refusal));
+        self.emit(AgentSessionEvent::ContinuationError {
+            error_message: refusal.message.clone(),
+        });
+    }
+
+    /// [`Self::take_queued_deliveries`], with the refusal that caused it so a waiting sender settles on the typed
+    /// failure rather than a bare clear (senpi#6868).
+    fn take_queued_deliveries_with(
+        &self,
+        refusal: Option<&crate::retry_fallback::usage_limit::AccountUsageLimitRefusal>,
+    ) {
         let removed: Vec<AgentMessage> = self
             .agent
             .peek_queued_messages(true)

@@ -78,9 +78,14 @@ fn reduce_lifecycle(current: &PendingInput, event: &PendingInputEvent) -> Pendin
         }
     };
     match event {
-        PendingInputEvent::RejectBeforeDispatch { reason } => when(
+        PendingInputEvent::RejectBeforeDispatch { reason, code } => when(
             current.phase == PendingInputPhase::Queued,
-            fail(current, DeliveryCertainty::NotDelivered, reason),
+            fail(
+                current,
+                DeliveryCertainty::NotDelivered,
+                reason,
+                code.clone(),
+            ),
         ),
         PendingInputEvent::Reserve { token } => {
             if current.phase != PendingInputPhase::Queued || !token_fits_input(current, token) {
@@ -126,11 +131,11 @@ fn reduce_lifecycle(current: &PendingInput, event: &PendingInputEvent) -> Pendin
         ),
         PendingInputEvent::Refused { token, reason } => when(
             holds_attempt(current, token),
-            fail(current, DeliveryCertainty::NotDelivered, reason),
+            fail(current, DeliveryCertainty::NotDelivered, reason, None),
         ),
         PendingInputEvent::Ambiguous { token, reason } => when(
             holds_attempt(current, token),
-            fail(current, DeliveryCertainty::Uncertain, reason),
+            fail(current, DeliveryCertainty::Uncertain, reason, None),
         ),
         PendingInputEvent::OwnerLost { token } => when(
             holds_attempt(current, token),
@@ -152,7 +157,7 @@ fn reduce_lifecycle(current: &PendingInput, event: &PendingInputEvent) -> Pendin
                 .unwrap_or_default();
             when(
                 uncertain_about(current, attempt_id),
-                fail(current, DeliveryCertainty::NotDelivered, &reason),
+                fail(current, DeliveryCertainty::NotDelivered, &reason, None),
             )
         }
         PendingInputEvent::Teardown => when(
@@ -264,7 +269,12 @@ fn deliver(input: &PendingInput, delivered_by: DeliveryWitness) -> PendingInput 
     settled(next)
 }
 
-fn fail(input: &PendingInput, delivery: DeliveryCertainty, reason: &str) -> PendingInput {
+fn fail(
+    input: &PendingInput,
+    delivery: DeliveryCertainty,
+    reason: &str,
+    code: Option<String>,
+) -> PendingInput {
     let failed_attempt = input
         .attempt
         .clone()
@@ -275,6 +285,7 @@ fn fail(input: &PendingInput, delivery: DeliveryCertainty, reason: &str) -> Pend
     next.failure = Some(PendingInputFailure {
         delivery,
         reason: reason.to_owned(),
+        code,
         attempt: failed_attempt,
     });
     next
@@ -508,6 +519,7 @@ mod tests {
             &queued(),
             PendingInputEvent::RejectBeforeDispatch {
                 reason: "target unavailable".into(),
+                code: None,
             },
         );
         let next = decision.next.clone().unwrap_or_else(queued);
@@ -521,6 +533,30 @@ mod tests {
             project_pending_input(&next)
                 .actions
                 .contains(&PendingInputAction::Retry)
+        );
+    }
+
+    /// senpi#6868: a usage hold refuses a queued input with its typed code, so a waiting sender can tell a
+    /// definite refusal from a lost frame.
+    #[test]
+    fn a_usage_hold_refusal_carries_its_code() {
+        let decision = reduce(
+            &queued(),
+            PendingInputEvent::RejectBeforeDispatch {
+                reason: "The faux account usage limit has been reached.".into(),
+                code: Some("account_usage_limit".into()),
+            },
+        );
+        let failure = decision
+            .next
+            .as_ref()
+            .and_then(|next| next.failure.clone())
+            .expect("the refusal is recorded");
+        assert_eq!(failure.delivery, DeliveryCertainty::NotDelivered);
+        assert_eq!(failure.code.as_deref(), Some("account_usage_limit"));
+        assert_eq!(
+            failure.reason,
+            "The faux account usage limit has been reached."
         );
     }
 

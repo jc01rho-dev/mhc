@@ -498,6 +498,49 @@ impl SessionPendingInputs {
         self.clears.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// senpi `rejectBeforeDispatch` (senpi#6868): record the refusal of `client_message_ids` before the native copies
+    /// come out, so a reopen never queues an input the session already refused. The caller removes the native
+    /// copies inside the same transaction.
+    pub async fn reject_before_dispatch(
+        &self,
+        client_message_ids: &[String],
+        reason: &str,
+        code: Option<&str>,
+        remove_native: impl FnOnce(),
+    ) -> Result<(), String> {
+        let Some(opening) = self.opening() else {
+            remove_native();
+            return Ok(());
+        };
+        if client_message_ids.is_empty() {
+            remove_native();
+            return Ok(());
+        }
+        let store = opening.await.map_err(|error| error.to_string())?;
+        let ids = client_message_ids.to_vec();
+        let reason = reason.to_owned();
+        let code = code.map(str::to_owned);
+        store
+            .transaction(move |tx| async move {
+                let changes: Vec<PendingInputChange> = ids
+                    .into_iter()
+                    .map(|client_message_id| PendingInputChange {
+                        client_message_id,
+                        event: PendingInputEvent::RejectBeforeDispatch {
+                            reason: reason.clone(),
+                            code: code.clone(),
+                        },
+                    })
+                    .collect();
+                tx.apply_all(changes).await?;
+                Ok::<(), PendingInputError>(())
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        remove_native();
+        Ok(())
+    }
+
     /// Records an explicit clear (Stop, `clear_queue`, unload with clearQueue) of identified inputs that just
     /// left the native queue: each still-queued one is removed, so a reopen never queues it again.
     pub async fn record_cleared(
