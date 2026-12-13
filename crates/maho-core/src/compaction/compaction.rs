@@ -1925,29 +1925,31 @@ pub fn prepare_compaction(
         Vec::new()
     };
 
-    let only_the_pinned_brief = crate::session_brief::find_session_brief_in_entries(path_entries)
-        .is_some_and(|located| {
-            let holder_id = located.holder.get("id").and_then(Value::as_str);
-            let unpinned_first_kept = find_cut_point(
-                path_entries,
-                boundary_start,
-                boundary_end,
-                settings.keep_recent_tokens,
-            )
-            .first_kept_entry_index;
-            let brief_in_kept_window = located.holder.get("type").and_then(Value::as_str)
-                == Some("message")
-                && path_entries
-                    .iter()
-                    .position(|entry| entry_id(entry).as_deref() == holder_id)
-                    .is_some_and(|index| index >= unpinned_first_kept);
-            brief_in_kept_window
-                && turn_prefix_messages.is_empty()
-                && (boundary_start..history_end).all(|index| {
-                    entry_id(&path_entries[index]).as_deref() == holder_id
-                        || get_message_from_entry_for_compaction(&path_entries[index]).is_none()
-                })
-        });
+    let only_the_pinned_brief = history_end > boundary_start
+        && crate::session_brief::find_session_brief_in_entries(path_entries).is_some_and(
+            |located| {
+                let holder_id = located.holder.get("id").and_then(Value::as_str);
+                let unpinned_first_kept = find_cut_point(
+                    path_entries,
+                    boundary_start,
+                    boundary_end,
+                    settings.keep_recent_tokens,
+                )
+                .first_kept_entry_index;
+                let brief_in_kept_window = located.holder.get("type").and_then(Value::as_str)
+                    == Some("message")
+                    && path_entries
+                        .iter()
+                        .position(|entry| entry_id(entry).as_deref() == holder_id)
+                        .is_some_and(|index| index >= unpinned_first_kept);
+                brief_in_kept_window
+                    && turn_prefix_messages.is_empty()
+                    && (boundary_start..history_end).all(|index| {
+                        entry_id(&path_entries[index]).as_deref() == holder_id
+                            || get_message_from_entry_for_compaction(&path_entries[index]).is_none()
+                    })
+            },
+        );
     if (messages_to_summarize.is_empty() || only_the_pinned_brief)
         && turn_prefix_messages.is_empty()
         && (previous_summary.is_none() || !allow_summary_only)

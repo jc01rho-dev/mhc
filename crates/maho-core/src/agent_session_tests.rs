@@ -21878,10 +21878,23 @@ mod request_prefix_admission {
         target.id = "small".to_owned();
         target.context_window = 272_000;
         target.max_tokens = 32_000;
+        let kept = session.switch_kept_first_message_tokens(charge);
+        let (budget, _) = session
+            .model_budget_charged(&target, charge.live_context_tokens, false, kept)
+            .expect("budget");
+        assert!(kept > 0);
+        assert!(
+            kept + (budget.required_tokens - budget.live_context_tokens - kept)
+                > target.context_window
+        );
+        assert_eq!(
+            budget.shortfall_tokens,
+            budget.required_tokens - budget.context_window
+        );
         let detail = session
             .assert_model_usable_for_switch(&target, charge)
             .expect_err("kept brief refusal");
-        assert!(detail.contains("first user message"), "{detail}");
+        assert!(detail.contains("cannot switch"), "{detail}");
         assert_eq!(session.model().id, "million");
         assert!(session.pending_model_switch().is_none());
     }
