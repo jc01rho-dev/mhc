@@ -384,6 +384,7 @@ pub(crate) mod test_support {
     }
 }
 
+pub mod engine_only_env;
 pub mod extensions;
 pub mod external_admission;
 pub mod file_lock;
