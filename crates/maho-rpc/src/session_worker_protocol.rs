@@ -258,6 +258,11 @@ pub enum HostToSessionWorker {
         display: WorkerDisplay,
     },
     CancelUi,
+    /// senpi#7572: whether one of the run's designated answerers is attached; the flag only, never the key.
+    #[serde(rename = "answerer_presence")]
+    AnswererPresence {
+        present: bool,
+    },
     CancelGrant {
         id: String,
     },

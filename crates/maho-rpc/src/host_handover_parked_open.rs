@@ -90,6 +90,9 @@ pub fn parked_entry_from_profile(
         telemetry_consent: profile.and_then(|profile| profile.telemetry_consent),
         persona: profile.and_then(|profile| profile.persona.clone()),
         parked_by: None,
+        designated_answerer: profile
+            .and_then(|profile| profile.designated_answerer)
+            .filter(|designated| *designated),
     }
 }
 
@@ -270,6 +273,10 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
     put(
         "persona",
         entry.persona.as_ref().map(|persona| json!(persona)),
+        "designatedAnswerer",
+        entry
+            .designated_answerer
+            .map(|designated| json!(designated)),
     );
     command.insert(
         "retain_on_disconnect".into(),

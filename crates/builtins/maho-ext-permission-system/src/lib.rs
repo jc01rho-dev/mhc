@@ -174,7 +174,10 @@ async fn authorize_tool_call(
                 state,
                 id: Some(request.id.clone()),
             };
-            let reply = if ctx.has_ui {
+            // senpi#7572: a run whose designated answerer is not connected has nobody to ask, now or when a raised
+            // prompt is settled because that answerer left.
+            let no_answerer = ctx.ui.answerer() == Some("absent");
+            let reply = if ctx.has_ui && !no_answerer {
                 // A "Deny" refuses every other pending request of the session too (`PermissionService::reply`).
                 let other_pending = lock_state(state).as_ref().map_or(0, |policy| {
                     policy
@@ -186,13 +189,29 @@ async fn authorize_tool_call(
                         })
                         .count()
                 });
-                prompt::show_permission_prompt_with_pending(ctx, &request, other_pending).await
+                let shown =
+                    prompt::show_permission_prompt_with_pending(ctx, &request, other_pending).await;
+                if shown.reply == crate::types::Reply::Reject
+                    && shown.message.is_none()
+                    && ctx.ui.answerer() == Some("absent")
+                {
+                    non_interactive::handle_no_ui_with(
+                        &request,
+                        preset_bound,
+                        &events::PermissionEventEmitter::default(),
+                        true,
+                    )
+                    .map_err(|error| ExtensionFailure::new(error.to_string()))?
+                } else {
+                    shown
+                }
             } else {
                 // The service already emitted asked; a private bus keeps it from being emitted twice.
-                non_interactive::handle_no_ui(
+                non_interactive::handle_no_ui_with(
                     &request,
                     preset_bound,
                     &events::PermissionEventEmitter::default(),
+                    no_answerer,
                 )
                 .map_err(|error| ExtensionFailure::new(error.to_string()))?
             };

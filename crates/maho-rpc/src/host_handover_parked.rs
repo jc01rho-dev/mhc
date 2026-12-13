@@ -86,6 +86,10 @@ pub struct HandoverParkedEntry {
     /// generation (senpi#3485). Absent on entries an older generation wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_by: Option<String>,
+    /// senpi#7572: the run asked for a designated answerer; its successor reopens it with no answerer. The flag
+    /// only - never the key or its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub designated_answerer: Option<bool>,
 }
 
 const PERMISSION_PRESET_NAMES: [&str; 7] = [

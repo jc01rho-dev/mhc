@@ -616,6 +616,10 @@ pub struct RpcSessionBinding {
             PresenterReply,
         )>,
     >,
+    /// senpi#7572: this run's designated-answerer registry, shared with the host that binds it.
+    answerers: Option<std::sync::Arc<crate::prompt_answerer::PromptAnswerers>>,
+    /// Whether `connection` is attached to this session (senpi `sessionsByConnection`).
+    attached_to: Option<std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
 }
 /// Writes one private `mcp_form_reply` raw to the sending connection, outside every session queue.
 pub type PresenterReply = std::sync::Arc<dyn Fn(Option<&str>, &serde_json::Value) + Send + Sync>;
@@ -734,9 +738,23 @@ pub async fn create_rpc_session_binding(
         connection_roles,
         mcp_forms: Default::default(),
         presenters: Default::default(),
+        answerers: None,
+        attached_to: None,
     }
 }
 impl RpcSessionBinding {
+    /// senpi#7572: the host's answerer registry and attachment view this binding gates answers by.
+    pub fn with_answerers(
+        self,
+        answerers: std::sync::Arc<crate::prompt_answerer::PromptAnswerers>,
+        attached_to: std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>,
+    ) -> Self {
+        Self {
+            answerers: Some(answerers),
+            attached_to: Some(attached_to),
+            ..self
+        }
+    }
     /// senpi session-binding.ts `writeStructured` (only when `structuredLaneEnabled()`): the session's structured
     /// records, tagged with this routing handle, go to `lanes` while `scope` is open; never to a legacy destination.
     pub fn install_structured_lane(
@@ -847,6 +865,56 @@ impl RpcSessionBinding {
         {
             write(connection.as_deref(), &reply);
             return Ok(());
+        }
+        // senpi#7572 `answererGate`: only this run's designated answerer (or a carrier of its key) may answer its
+        // prompts; anyone else is refused before the session sees it, and the prompt stays pending. A secret input
+        // keeps its own raiser route and is not checked here.
+        if matches!(
+            command["type"].as_str(),
+            Some("extension_ui_response" | "extension_ui_progress")
+        ) && command["secret"] != true
+            && let Some(answerers) = &self.answerers
+        {
+            let attached = self
+                .attached_to
+                .as_ref()
+                .is_none_or(|attached| attached(connection.as_deref()));
+            if !answerers.admits(
+                &self.session_id,
+                connection.as_deref(),
+                attached,
+                command["answerKey"].as_str(),
+            ) {
+                let handover = answerers.unavailable(&self.session_id)
+                    == Some(crate::prompt_answerer::AnswererUnavailable::HostHandover);
+                let kind = command["type"].as_str().unwrap_or_default();
+                let mut refusal = serde_json::json!({
+                    "type":"response",
+                    "command":kind,
+                    "success":false,
+                    "error":crate::prompt_answerer::RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
+                    "errorCode":crate::prompt_answerer::RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
+                    "errorData":{
+                        "reason": if handover { "host_handover" } else { "not_answerer" },
+                        "detail": if handover {
+                            "the host reopened this run after a handover, so no client holds its key"
+                        } else {
+                            "only this run's designated answerer answers its prompts"
+                        },
+                        "action": if handover {
+                            "close_session and open_session again to take a new answerKey"
+                        } else {
+                            "answer from the client that opened the run, or attach_session with its answerKey"
+                        },
+                    },
+                    "sessionId": self.session_id.clone(),
+                });
+                if let Some(id) = command.get("id").filter(|id| id.is_string()) {
+                    refusal["id"] = id.clone();
+                }
+                (self.sink)(refusal);
+                return Ok(());
+            }
         }
         let line = serde_json::to_string(command).map_err(|error| error.to_string())?;
         if command["type"] == "extension_ui_response"

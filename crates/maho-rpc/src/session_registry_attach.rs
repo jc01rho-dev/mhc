@@ -158,6 +158,10 @@ pub fn attach_to_open_session(
 
 /// The live launch choices shared by attach-on-open and claiming an already-built session.
 pub fn apply_attached_profile(entry: &mut RpcSessionEntry, profile: &RpcSessionLaunchProfile) {
+    // senpi#7572: the designated-answerer flag follows the opener, as the surface and browser engine do.
+    if profile.designated_answerer.is_some() {
+        entry.profile.designated_answerer = profile.designated_answerer;
+    }
     // The surface, browser engine and permission preset follow the client: an attach that names one moves the
     // live session to it; an attach without one keeps what the session has. Each is applied even when the record
     // already names it: the record is not the live session, so a resent attach also repairs a session that

@@ -1961,6 +1961,8 @@ pub struct RpcExtensionUi {
     retained_renderer_factories: std::sync::Mutex<
         std::collections::BTreeMap<String, (maho_ext_api::ComponentFactory, RenderedTarget)>,
     >,
+    /// senpi#7572: whether one of the run's designated answerers is attached.
+    answerer_presence: std::sync::Arc<crate::answerer_presence::AnswererPresence>,
 }
 /// Where a rendered component's lines go on the wire (senpi's three `createLiveComponentRenderer` emits).
 #[derive(Clone, Copy)]
@@ -2056,6 +2058,7 @@ impl RpcExtensionUi {
             client_width: std::sync::atomic::AtomicUsize::new(80),
             live_renderers: Default::default(),
             retained_renderer_factories: Default::default(),
+            answerer_presence: Default::default(),
         }
     }
     /// Live select/confirm/input/editor request frames in insertion order.
@@ -2254,6 +2257,13 @@ impl RpcExtensionUi {
     }
 }
 impl maho_ext_api::ExtensionUi for RpcExtensionUi {
+    fn answerer(&self) -> Option<&'static str> {
+        self.answerer_presence.answerer()
+    }
+    /// senpi#7572: whether one of the run's designated answerers is attached.
+    pub fn set_answerer_presence(&self, present: bool) {
+        self.answerer_presence.set(present);
+    }
     fn question<'a>(
         &'a self,
         request: maho_ext_api::QuestionRequest,
@@ -2530,6 +2540,8 @@ pub struct RpcConnectionHandler {
     tool_runtime: Option<crate::host_capabilities::ToolRuntimeKind>,
     /// senpi `sessionControl`: the session's `registerControlEndpoint` host and the `wake` command's target.
     session_control: std::sync::Arc<crate::host_session_control::HostSessionControl>,
+    /// senpi#7572: whether one of the run's designated answerers is attached (host-reported for workers).
+    answerer_presence: std::sync::Arc<crate::answerer_presence::AnswererPresence>,
 }
 /// senpi connection-handler.ts `get_protocol_info` capability tail: the classic binding's own tool-runtime answer
 /// (when it has one) goes ahead of the negotiated client capabilities, and a client flag can never advertise a tool
@@ -2637,12 +2649,31 @@ impl RpcConnectionHandler {
         let extension_events = capabilities
             .iter()
             .any(|capability| capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY);
-        let ui = std::sync::Arc::new(RpcExtensionUi::new(
-            out.clone(),
-            pending.clone(),
-            questions.clone(),
-            capabilities,
-        ));
+        let answerer_presence = std::sync::Arc::new(
+            crate::answerer_presence::AnswererPresence::new(std::sync::Arc::new({
+                let pending = pending.clone();
+                let questions = questions.clone();
+                move || {
+                    pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all();
+                    questions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all(0);
+                }
+            })),
+        );
+        let ui = std::sync::Arc::new(
+            RpcExtensionUi::new(
+                out.clone(),
+                pending.clone(),
+                questions.clone(),
+                capabilities,
+            )
+            .with_answerer_presence(answerer_presence.clone()),
+        );
         let shutdown_requested: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
         let account_out = out.clone();
         let provider_account_unsubscribe = maho_core::subscribe_provider_account_events(
@@ -2802,6 +2833,7 @@ impl RpcConnectionHandler {
             connection_roles: Default::default(),
             tool_runtime: None,
             session_control,
+            answerer_presence: ui.answerer_presence.clone(),
         }
     }
     /// senpi `options.toolRuntime`: advertise this process's `--tool-runtime` in `get_protocol_info`.
@@ -3338,6 +3370,10 @@ impl RpcConnectionHandler {
         std::sync::Mutex<crate::session_extension_ui_requests::SessionExtensionUiRequests>,
     > {
         self.pending.clone()
+    }
+    /// senpi#7572: whether one of the run's designated answerers is attached (`AnswererPresence`).
+    pub fn set_answerer_presence(&self, present: bool) {
+        self.answerer_presence.set(present);
     }
     /// Cancel UI requests that can no longer be answered by this connection.
     pub fn cancel_pending_extension_ui_requests(&self) {
