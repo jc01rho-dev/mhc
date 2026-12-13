@@ -166,17 +166,79 @@ fn oversized_input_is_rejected_before_ui_for_a_string() {
     assert_eq!(parse_error(&result), McpMrtrErrorCode::InputLimit);
 }
 
-/// modern-mrtr.test.ts "unsolicited URL inputs terminate without navigation or fabricated decline".
+/// elicitation-url.test.ts (senpi#7854): a URL-mode input parses (an older server's elicitationId is ignored);
+/// unsafe URLs are rejected before any dialog.
 #[test]
-fn unsolicited_url_inputs_terminate_without_navigation_or_fabricated_decline() {
-    let result = input_result(
-        "state",
-        json!({"url": {
-            "method": "elicitation/create",
-            "params": {"mode": "url", "message": "private", "url": "https://invalid.test", "elicitationId": "id"},
-        }}),
-    );
-    assert_eq!(parse_error(&result), McpMrtrErrorCode::UnsupportedInput);
+fn url_mode_inputs_parse_and_unsafe_urls_are_rejected() {
+    use maho_ext_mcp::modern::inputs::McpMrtrInputMode;
+    for extra in [json!({}), json!({"elicitationId": "pre-2026 id"})] {
+        let mut params = json!({"mode": "url", "message": "Sign in", "url": "https://idp.example.test/authorize?state=1"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap());
+        let result = input_result(
+            "state",
+            json!({"signin": {"method": "elicitation/create", "params": params}}),
+        );
+        let inputs = parse_inputs(&result).unwrap().unwrap();
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(
+            inputs[0].1.mode,
+            McpMrtrInputMode::Url(
+                url::Url::parse("https://idp.example.test/authorize?state=1").unwrap()
+            )
+        );
+    }
+    for url in [
+        "http://example.com/x",
+        "https://user:pw@example.com/",
+        "ftp://example.com/x",
+        &format!("https://e.com/{}", "a".repeat(2050)),
+    ] {
+        let result = input_result(
+            "state",
+            json!({"signin": {"method": "elicitation/create", "params": {"mode": "url", "message": "Sign in", "url": url}}}),
+        );
+        assert_eq!(
+            parse_error(&result),
+            McpMrtrErrorCode::InvalidInput,
+            "{url}"
+        );
+    }
+}
+
+/// Review LOW: every loopback spelling is an allowed elicitation URL; a non-loopback http host is not.
+#[test]
+fn loopback_elicitation_urls_are_allowed() {
+    use maho_ext_mcp::modern::inputs::McpMrtrInputMode;
+    for url in [
+        "http://localhost/cb",
+        "http://127.0.0.1:8123/cb",
+        "http://[::1]/cb",
+    ] {
+        let result = input_result(
+            "state",
+            json!({"signin": {"method": "elicitation/create", "params": {"mode": "url", "message": "Sign in", "url": url}}}),
+        );
+        let inputs = parse_inputs(&result).unwrap().unwrap();
+        assert_eq!(
+            inputs[0].1.mode,
+            McpMrtrInputMode::Url(url::Url::parse(url).unwrap()),
+            "{url}"
+        );
+    }
+    for url in ["http://192.168.1.10/cb", "http://example.local/cb"] {
+        let result = input_result(
+            "state",
+            json!({"signin": {"method": "elicitation/create", "params": {"mode": "url", "message": "Sign in", "url": url}}}),
+        );
+        assert_eq!(
+            parse_error(&result),
+            McpMrtrErrorCode::InvalidInput,
+            "{url}"
+        );
+    }
 }
 
 /// modern-mrtr.test.ts "modern diagnostic messages are suppressed before consent reaches the logger": the

@@ -336,6 +336,7 @@ async fn cached_native_tool_connects_only_on_execute_and_uses_entry_artifacts() 
         fetched_at: 0.0,
         tools: vec![json!({"name":"tool_1","inputSchema":{"type":"object"}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };
@@ -421,6 +422,7 @@ async fn terminal_auth_refresh_blocks_cached_connect_and_marks_needs_auth() {
         fetched_at: 0.0,
         tools: vec![json!({"name":"tool","inputSchema":{"type":"object"}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };
@@ -494,6 +496,7 @@ async fn transient_auth_refresh_does_not_trigger_failed_send_reconnect() {
         fetched_at: 0.0,
         tools: vec![json!({"name":"tool","inputSchema":{"type":"object"}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };

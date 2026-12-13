@@ -316,7 +316,7 @@ impl DagRunHandle {
     pub fn snapshot(&self) -> Result<DagRunSnapshot, DagManagerError> {
         self.manager
             .owned_record(&self.run_id, &self.parent_session_id)
-            .map(|record| project_snapshot_with_state_dir(record, Some(&self.manager.state_dir)))
+            .map(|record| self.manager.project_snapshot(record))
     }
 }
 
@@ -380,9 +380,27 @@ struct DagManagerInner {
     materialize_skills: Option<DagMaterializeSkills>,
     summary_cache: std::sync::Mutex<HashMap<DagRunId, CachedRunSummary>>,
     state_dir: PathBuf,
+    outstanding_stop: std::sync::Mutex<Option<DagOutstandingStopSource>>,
 }
 
+/// Reads the stop a settled run owes from the task records the DAG layer does not own.
+pub type DagOutstandingStopSource =
+    Arc<dyn Fn(&DagRunRecordV1) -> Option<crate::dag::types::DagOutstandingStop> + Send + Sync>;
+
 impl DagManagerInner {
+    /// The snapshot of `record`, with the stop its run owes when a source for it is installed.
+    fn project_snapshot(&self, record: DagRunRecordV1) -> DagRunSnapshot {
+        let source = self
+            .outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let outstanding_stop = source.and_then(|source| source(&record));
+        let mut snapshot = project_snapshot_with_state_dir(record, Some(&self.state_dir));
+        snapshot.outstanding_stop = outstanding_stop;
+        snapshot
+    }
+
     fn owned_record(
         &self,
         run_id: &DagRunId,
@@ -450,6 +468,7 @@ pub fn create_dag_manager(options: DagManagerOptions) -> DagManager {
             materialize_skills: options.materialize_skills,
             summary_cache: std::sync::Mutex::new(HashMap::new()),
             state_dir,
+            outstanding_stop: std::sync::Mutex::new(None),
         }),
     }
 }
@@ -502,7 +521,16 @@ impl DagManager {
     ) -> Result<DagRunSnapshot, DagManagerError> {
         self.inner
             .owned_record(run_id, parent_session_id)
-            .map(|record| project_snapshot_with_state_dir(record, Some(&self.inner.state_dir)))
+            .map(|record| self.inner.project_snapshot(record))
+    }
+
+    /// Installs the reader of the stop a settled run owes (its live children no node runs).
+    pub fn set_outstanding_stop_source(&self, source: DagOutstandingStopSource) {
+        *self
+            .inner
+            .outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
     }
 
     pub fn record(
@@ -750,7 +778,7 @@ fn start_run_locked(
         // Reuse never re-materializes skills: the run keeps its creation-time effective_prompt.
         return Ok(DagStartResult {
             reused: true,
-            snapshot: project_snapshot_with_state_dir(existing, Some(&inner.state_dir)),
+            snapshot: inner.project_snapshot(existing),
         });
     }
 
@@ -850,7 +878,7 @@ fn start_run_locked(
         .map_err(DagManagerError::from)?;
     Ok(DagStartResult {
         reused: false,
-        snapshot: project_snapshot_with_state_dir(journal.snapshot(), Some(&inner.state_dir)),
+        snapshot: inner.project_snapshot(journal.snapshot()),
     })
 }
 
@@ -1004,6 +1032,23 @@ fn amend_run(
         .with_run_id(selected));
     }
     if old.status.is_terminal() {
+        // A settled run still owes the stop of a child no node runs: cancelling it again comes first.
+        let source = inner
+            .outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(owed) = source.and_then(|source| source(&old)) {
+            return Err(DagManagerError::new(
+                DagManagerErrorCode::RunStillActive,
+                format!(
+                    "dag run \"{selected}\" is {} but its children {} are still live; cancel the run again to finish stopping them",
+                    old.status.as_str(),
+                    owed.live_task_ids.join(", ")
+                ),
+            )
+            .with_run_id(selected));
+        }
         // A settled run a live process took over to run a revived node is not this call's to change.
         if let Some(pid) = live_foreign_lease_holder(&old) {
             return Err(DagManagerError::new(
@@ -1692,6 +1737,7 @@ fn project_snapshot_with_state_dir(
         diagnostics: record.diagnostics,
         amend_history: record.amend_history,
         lease_holder_pid: record.lease_holder_pid,
+        outstanding_stop: None,
     }
 }
 

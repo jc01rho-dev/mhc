@@ -424,51 +424,289 @@ fn given_the_dag_send_gate_when_task_send_targets_a_gated_workflow_child_then_no
     assert!(fake.follow_up_calls().is_empty());
 }
 
-/// `manager.ts` (#15292): a finished workflow child that starts a turn on its own after its node
-/// moved on is stopped; one the gate does not refuse is left running.
+fn verdict_for(
+    status: crate::dag::types::DagRunStatus,
+    edit: impl FnOnce(&mut DagRunRecordV1),
+    stamp: impl FnOnce(&DagRunRecordV1) -> crate::dag::owner::DagTaskOwner,
+    task_id: &str,
+    cancelling: bool,
+) -> crate::manager::types::OwnerResumeVerdict {
+    let mut record = test_record(status, test_node(DagNodeState::Completed, Some("task-1")));
+    edit(&mut record);
+    let owner = stamp(&record);
+    crate::dag::self_resume::self_resume_verdict(&record, &owner, task_id, cancelling)
+}
+
+fn current_stamp(record: &DagRunRecordV1) -> crate::dag::owner::DagTaskOwner {
+    crate::dag::scheduler::owner_of(record, &"node".to_string())
+}
+
+/// `dag/owner-resume-fence.ts` (#11381): the one decision about a turn a settled child starts on
+/// its own.
 #[test]
-fn given_a_finished_workflow_child_when_it_resumes_on_its_own_then_it_is_stopped_only_when_the_gate_refuses()
- {
+fn given_a_settled_workflow_child_when_it_starts_a_turn_on_its_own_then_the_run_decides() {
+    use crate::dag::types::DagRunStatus;
+    use crate::manager::types::OwnerResumeVerdict::{Allow, Hold, Retire};
+
+    let running = verdict_for(
+        DagRunStatus::Running,
+        |_| {},
+        current_stamp,
+        "task-1",
+        false,
+    );
+    assert_eq!(running, Allow);
+
+    let superseded = verdict_for(
+        DagRunStatus::Running,
+        |_| {},
+        current_stamp,
+        "task-0",
+        false,
+    );
+    assert!(matches!(&superseded, Retire { reason } if reason.contains("current attempt")));
+
+    let removed = verdict_for(
+        DagRunStatus::Running,
+        |record| record.nodes.clear(),
+        current_stamp,
+        "task-1",
+        false,
+    );
+    assert!(matches!(&removed, Retire { reason } if reason.contains("was removed")));
+
+    let cancelled = verdict_for(
+        DagRunStatus::Cancelled,
+        |_| {},
+        current_stamp,
+        "task-1",
+        false,
+    );
+    assert!(matches!(&cancelled, Retire { reason } if reason.contains("was cancelled")));
+
+    let cancelling = verdict_for(DagRunStatus::Running, |_| {}, current_stamp, "task-1", true);
+    assert!(matches!(&cancelling, Retire { reason } if reason.contains("being cancelled")));
+
+    for status in [DagRunStatus::Failed, DagRunStatus::Completed] {
+        let ended = verdict_for(status, |_| {}, current_stamp, "task-1", false);
+        assert!(matches!(&ended, Hold { reason } if reason.contains(status.as_str())));
+    }
+
+    let user_stop = |record: &mut DagRunRecordV1| {
+        record.pause = Some(crate::dag::types::DagRunPause {
+            reason: "user_stop".to_string(),
+            pause_seq: 1,
+        });
+    };
+    let stopped = verdict_for(
+        DagRunStatus::Paused,
+        user_stop,
+        current_stamp,
+        "task-1",
+        false,
+    );
+    assert!(matches!(&stopped, Hold { reason } if reason.contains("stopped by the user")));
+
+    let shutdown = |record: &mut DagRunRecordV1| {
+        record.pause = Some(crate::dag::types::DagRunPause {
+            reason: "session_shutdown".to_string(),
+            pause_seq: 0,
+        });
+    };
+    let paused = verdict_for(
+        DagRunStatus::Paused,
+        shutdown,
+        current_stamp,
+        "task-1",
+        false,
+    );
+    assert_eq!(paused, Allow);
+}
+
+/// `manager.ts` (#15292): the task manager asks the owner's fence before a finished child's record
+/// reopens; a retired child ends cancelled, a held one keeps its finished record and loses the turn.
+#[test]
+fn given_a_finished_workflow_child_when_it_resumes_on_its_own_then_the_fence_decides_its_fate() {
     use crate::manager::manager_tests::fakes::{
         HarnessOptions, base_spec, make_manager, wait_terminal, wait_until,
     };
+    use crate::manager::types::OwnerResumeVerdict;
 
-    for refused in [false, true] {
+    for verdict in [
+        OwnerResumeVerdict::Allow,
+        OwnerResumeVerdict::Retire {
+            reason: "its node was removed".to_string(),
+        },
+        OwnerResumeVerdict::Hold {
+            reason: "its run is stopped by the user".to_string(),
+        },
+    ] {
         let harness = make_manager(HarnessOptions::default());
-        let crate::manager::types::OwnedStartResult::Started { task, .. } =
-            harness.manager.start_owned(
-                &base_spec(),
-                &owner_stamp(if refused { "gone" } else { "node" }),
-            )
+        let crate::manager::types::OwnedStartResult::Started { task, .. } = harness
+            .manager
+            .start_owned(&base_spec(), &owner_stamp("node"))
         else {
             panic!("the owned child did not start");
         };
         let fake = harness.in_process.wait_handle(&task.task_id);
         fake.complete("first turn");
         wait_terminal(&harness.manager, &task.task_id);
-        harness.manager.set_dag_send_gate(Arc::new(
-            move |_owner: &crate::dag::owner::DagTaskOwner, _task_id: &str| {
-                refused.then(|| "its node was removed".to_string())
-            },
+        let answer = verdict.clone();
+        harness.manager.set_owner_resume_fence(Arc::new(
+            move |_task: &crate::state::TaskRecord| answer.clone(),
         ));
 
         fake.publish_self_resumed();
 
-        if refused {
-            wait_until("the self-resumed child to be stopped", || {
-                harness
+        match verdict {
+            OwnerResumeVerdict::Allow => {
+                wait_until("the allowed turn to reopen the record", || {
+                    harness
+                        .manager
+                        .get(&task.task_id)
+                        .is_some_and(|record| record.status == TaskStatus::Running)
+                });
+            }
+            OwnerResumeVerdict::Retire { .. } => {
+                wait_until("the retired child to be stopped", || {
+                    harness
+                        .manager
+                        .get(&task.task_id)
+                        .is_some_and(|record| record.status == TaskStatus::Cancelled)
+                });
+            }
+            OwnerResumeVerdict::Hold { .. } => {
+                wait_until("the held turn to be aborted", || fake.abort_calls() == 1);
+                let status = harness
                     .manager
                     .get(&task.task_id)
-                    .is_some_and(|record| record.status == TaskStatus::Cancelled)
-            });
-        } else {
-            assert_eq!(
-                harness
-                    .manager
-                    .get(&task.task_id)
-                    .map(|record| record.status),
-                Some(TaskStatus::Running)
-            );
+                    .map(|record| record.status);
+                assert_eq!(status, Some(TaskStatus::Completed));
+            }
         }
     }
+}
+
+#[test]
+fn given_a_self_resumed_child_when_its_owner_subscribed_then_the_owner_is_told_after_the_reopen() {
+    use crate::manager::manager_tests::fakes::{
+        HarnessOptions, base_spec, make_manager, wait_terminal,
+    };
+
+    let harness = make_manager(HarnessOptions::default());
+    let crate::manager::types::OwnedStartResult::Started { task, .. } = harness
+        .manager
+        .start_owned(&base_spec(), &owner_stamp("node"))
+    else {
+        panic!("the owned child did not start");
+    };
+    let fake = harness.in_process.wait_handle(&task.task_id);
+    fake.complete("first turn");
+    wait_terminal(&harness.manager, &task.task_id);
+    let (told, told_rx) = std::sync::mpsc::channel();
+    let manager = harness.manager.clone();
+    let watched = task.task_id.clone();
+    let unsubscribe = harness.manager.subscribe_self_resumed(
+        &task.task_id,
+        Arc::new(move || {
+            let status = manager.get(&watched).map(|record| record.status);
+            told.send(status).expect("the test is listening");
+        }),
+    );
+
+    fake.publish_self_resumed();
+
+    assert_eq!(
+        told_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the owner is told"),
+        Some(TaskStatus::Running)
+    );
+    // Once the owner unsubscribed, a later reopen of the task tells it nothing.
+    unsubscribe();
+    harness
+        .manager
+        .announce_self_resumed_for_test(&task.task_id);
+    assert!(told_rx.try_recv().is_err());
+}
+
+/// `dag/held-trigger.ts` (#15292): a turn held while the user stopped the run is recorded on its
+/// node, how often and when.
+#[test]
+fn given_a_user_stopped_run_when_a_turn_is_held_twice_then_the_node_shows_how_often() {
+    let (_harness, options, mut record) = lease_fixture(
+        crate::dag::types::DagRunStatus::Paused,
+        DagNodeState::Completed,
+    );
+    record.pause = Some(crate::dag::types::DagRunPause {
+        reason: "user_stop".to_string(),
+        pause_seq: 1,
+    });
+    options
+        .store
+        .write_checkpoint(&record.run_id, &record)
+        .expect("stopped checkpoint");
+
+    for _ in 0..2 {
+        let current: DagRunRecordV1 = options
+            .store
+            .read_checkpoint(&record.run_id)
+            .expect("read")
+            .expect("record");
+        crate::dag::node_control_context::record_held_trigger(&options, &current, &"node".into())
+            .expect("record the hold");
+    }
+
+    let after: DagRunRecordV1 = options
+        .store
+        .read_checkpoint(&record.run_id)
+        .expect("read")
+        .expect("record");
+    let held: Vec<&crate::dag::types::DagDiagnostic> = after
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            matches!(diagnostic, crate::dag::types::DagDiagnostic::NodeFlag { message, .. }
+                if message.starts_with(crate::dag::node_control_context::HELD_TRIGGER_MARK))
+        })
+        .collect();
+    // One flag per node: repeated holds fold into it instead of piling up.
+    assert_eq!(held.len(), 1);
+    assert!(
+        matches!(held[0], crate::dag::types::DagDiagnostic::NodeFlag { message, .. }
+            if message.contains("held 2 time(s)")),
+        "{held:?}"
+    );
+}
+
+/// #11381: a settled run owes a stop exactly while it owns a live child no node of it runs.
+#[test]
+fn given_a_settled_run_when_it_owns_a_live_child_no_node_runs_then_its_stop_is_owed() {
+    use crate::dag::node_control_context::outstanding_stop_of;
+    use crate::manager::manager_tests::fakes::{HarnessOptions, base_spec, make_manager};
+
+    let harness = make_manager(HarnessOptions::default());
+    let crate::manager::types::OwnedStartResult::Started { task, .. } = harness
+        .manager
+        .start_owned(&base_spec(), &owner_stamp("node"))
+    else {
+        panic!("the owned child did not start");
+    };
+    let mut record = test_record(
+        crate::dag::types::DagRunStatus::Failed,
+        test_node(DagNodeState::Completed, None),
+    );
+
+    let owed = outstanding_stop_of(&harness.manager, &record).expect("the stop is owed");
+    assert_eq!(owed.live_task_ids, vec![task.task_id.clone()]);
+
+    // A node a message revived runs that child: the run holds it, nothing is owed.
+    record.nodes[0].state = DagNodeState::Running;
+    record.nodes[0].task_id = Some(task.task_id.clone());
+    assert_eq!(outstanding_stop_of(&harness.manager, &record), None);
+
+    // A run that is still running owes nothing either.
+    record.nodes[0].state = DagNodeState::Completed;
+    record.status = crate::dag::types::DagRunStatus::Running;
+    assert_eq!(outstanding_stop_of(&harness.manager, &record), None);
 }

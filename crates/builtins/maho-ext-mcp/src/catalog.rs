@@ -271,6 +271,7 @@ mod tests {
             fetched_at: 0.0,
             tools: vec![],
             resources: vec![json!({"uri":"r"})],
+            resource_templates: Vec::new(),
             prompts: vec![json!({"name":"p"})],
             instructions: None,
         };

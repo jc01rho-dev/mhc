@@ -9,19 +9,46 @@ pub use crate::dag::scheduler::{
     DagNodeControlError, DagNodeControlErrorCode, DagSchedulerOptions, apply_dag_scheduler_event,
 };
 use crate::dag::store::{DagFileStore, DagStoreError};
-use crate::dag::types::{DagNodeError, DagNodeId, DagNodeState, DagRunId};
+use crate::dag::types::{
+    DagDiagnostic, DagNodeError, DagNodeId, DagNodeState, DagRunEventPayload, DagRunId,
+};
 
-/// Why a settled run refuses a verb while it still owes a stop, or `None`: a terminal run owes a
-/// stop exactly while it owns a live child that no node of it is running (a node a send revived
-/// runs its child under this process's lease, so that child is not owed). `except` leaves out the
-/// task the verb acts on itself. A repeated cancel is what finishes the job.
-pub fn outstanding_stop_refusal(
+pub use crate::dag::types::HELD_TRIGGER_MARK;
+
+/// A finished node's child started work on its own while the user had stopped the run: the turn is
+/// held, and the node shows that (how often, first and last time) on its one held-trigger flag. The
+/// run's reducer folds each signal into that flag, so concurrent holds count correctly. Resume shows
+/// the record; it does not continue the child by itself.
+pub fn record_held_trigger(
     options: &DagSchedulerOptions,
+    run: &DagRunRecordV1,
+    node_id: &DagNodeId,
+) -> Result<(), DagStoreError> {
+    let now = options.now.clone().unwrap_or_else(|| {
+        Arc::new(|| i64::try_from(crate::state::system_now_ms()).unwrap_or(i64::MAX))
+    });
+    let journal = control_journal(options, run.clone(), BTreeMap::new())?;
+    journal.append(DagRunEventPayload::DiagnosticAdded {
+        diagnostic: DagDiagnostic::NodeFlag {
+            node_id: node_id.clone(),
+            message: HELD_TRIGGER_MARK.to_string(),
+            at: crate::shared::iso_from_ms(now()),
+            invalidated_by: None,
+        },
+    })?;
+    Ok(())
+}
+
+/// The live children a settled run owes a stop for: those it owns that no node of it runs (a node a
+/// send revived runs its child under this process's lease, so that child is not owed). Empty for a
+/// run that is not settled. `except` leaves out the task a verb acts on itself.
+pub fn outstanding_live_task_ids(
+    task_manager: &crate::manager::TaskManager,
     record: &DagRunRecordV1,
     except: Option<&str>,
-) -> Option<String> {
+) -> Vec<String> {
     if !record.status.is_terminal() {
-        return None;
+        return Vec::new();
     }
     let running: Vec<&str> = record
         .nodes
@@ -29,13 +56,31 @@ pub fn outstanding_stop_refusal(
         .filter(|node| matches!(node.state, DagNodeState::Running | DagNodeState::Scheduled))
         .filter_map(|node| node.task_id.as_deref())
         .collect();
-    let live: Vec<String> = options
-        .task_manager
+    task_manager
         .live_owned_tasks(&record.run_id)
         .into_iter()
         .map(|task| task.task_id)
         .filter(|task_id| !running.contains(&task_id.as_str()) && Some(task_id.as_str()) != except)
-        .collect();
+        .collect()
+}
+
+/// The snapshot's form of the stop a settled run owes.
+pub fn outstanding_stop_of(
+    task_manager: &crate::manager::TaskManager,
+    record: &DagRunRecordV1,
+) -> Option<crate::dag::types::DagOutstandingStop> {
+    let live_task_ids = outstanding_live_task_ids(task_manager, record, None);
+    (!live_task_ids.is_empty()).then_some(crate::dag::types::DagOutstandingStop { live_task_ids })
+}
+
+/// Why a settled run with an outstanding stop refuses a verb, or `None` when it owes none. A
+/// repeated cancel is what finishes the job.
+pub fn outstanding_stop_refusal(
+    options: &DagSchedulerOptions,
+    record: &DagRunRecordV1,
+    except: Option<&str>,
+) -> Option<String> {
+    let live = outstanding_live_task_ids(&options.task_manager, record, except);
     if live.is_empty() {
         return None;
     }

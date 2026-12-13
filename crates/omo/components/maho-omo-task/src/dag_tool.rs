@@ -591,9 +591,10 @@ pub fn run_dag_tool_in_context(
         }
         "snapshot" => {
             let quiet = quiet_nodes_notice(&snapshot.nodes, chrono::Utc::now().timestamp_millis());
+            let owed = stop_owed_notice(&snapshot);
             Ok(tool_text(
                 format!(
-                    "Dag run {run_id} is {status} ({}/{} nodes complete).{}",
+                    "Dag run {run_id} is {status} ({}/{} nodes complete).{}{owed}",
                     snapshot.counts.completed, snapshot.counts.total, quiet
                 ),
                 json!({
@@ -1056,4 +1057,16 @@ pub fn create_dag_tool(deps: DagToolDeps) -> ToolDefinition {
 
 pub fn create_workflow_tool(deps: DagToolDeps) -> ToolDefinition {
     create_dag_tool(deps)
+}
+
+/// What a settled run that still owns a live child says about the stop it owes: until a repeated
+/// cancel finishes the job, the run refuses to be amended, retried, sent to or re-entered.
+fn stop_owed_notice(snapshot: &senpi_task::dag::types::DagRunSnapshot) -> String {
+    match &snapshot.outstanding_stop {
+        Some(owed) => format!(
+            " It still owns live children ({}): its stop is owed; cancel the run again to finish stopping them.",
+            owed.live_task_ids.join(", ")
+        ),
+        None => String::new(),
+    }
 }

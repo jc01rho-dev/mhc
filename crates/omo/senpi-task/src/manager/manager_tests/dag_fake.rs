@@ -95,6 +95,19 @@ impl FakeTaskManager {
             .insert(node_id.to_string());
     }
 
+    /// The finished child of `node_id` starts a turn on its own: its record is running again.
+    pub fn reopen(&self, node_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        let record = state
+            .records
+            .values_mut()
+            .find(|record| record.name.as_deref() == Some(node_id))
+            .expect("started task");
+        record.status = TaskStatus::Running;
+        record.final_response = None;
+        self.changed.notify_all();
+    }
+
     pub fn when_waiting(&self, node_id: &str) {
         self.wait_state(node_id, |state| state.waits.contains(node_id));
     }

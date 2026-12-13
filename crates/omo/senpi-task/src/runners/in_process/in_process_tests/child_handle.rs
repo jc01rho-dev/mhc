@@ -472,3 +472,193 @@ fn given_a_running_child_when_marked_stopping_then_queued_input_is_cleared_witho
     fake.resolve_prompt();
     assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("partial"));
 }
+
+fn pending_monitor() -> crate::runners::async_work_hold::PendingAsyncWork {
+    crate::runners::async_work_hold::PendingAsyncWork {
+        sources: vec![crate::runners::async_work_hold::PendingAsyncWorkSource {
+            source: "monitor".to_string(),
+            active_count: 1,
+            labels: vec!["build".to_string()],
+        }],
+        children: 0,
+    }
+}
+
+fn quick_hold(wake_grace_ms: u64) -> crate::runners::async_work_hold::HoldTiming {
+    crate::runners::async_work_hold::HoldTiming {
+        interval_ms: 5,
+        stale_limit_ms: 60_000,
+        wake_grace_ms,
+        max_unreadable: 3,
+    }
+}
+
+/// A child whose turn ends while its own background work runs is held, not completed with its
+/// progress note (omo#10487).
+fn start_held_child(
+    fake: &std::sync::Arc<FakeSession>,
+    wake_grace_ms: u64,
+) -> std::sync::Arc<InProcessChildHandle> {
+    fake.set_pending_work(Some(pending_monitor()));
+    fake.set_idle(Some(false));
+    fake.set_hold_timing(quick_hold(wake_grace_ms));
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("still watching the build", "stop", None));
+    fake.resolve_prompt();
+    // The hold read the pending work and confirmed it once: it is running its confirmations.
+    crate::manager::manager_tests::fakes::wait_until("the turn to be held", || {
+        handle.holding() && fake.pending_polls() >= 2
+    });
+    handle
+}
+
+#[test]
+fn given_a_turn_ending_while_its_background_work_runs_when_the_work_wakes_the_child_then_the_woken_turn_answers()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 60_000);
+
+    fake.set_pending_work(None);
+    fake.emit(&json!({ "type": "agent_start" }));
+    fake.emit(&assistant_end("the build is green", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+
+    assert_eq!(
+        handle.wait_for_idle(),
+        RunnerOutcome::completed("the build is green")
+    );
+}
+
+#[test]
+fn given_a_turn_ending_while_its_background_work_runs_when_the_work_ends_without_waking_the_child_then_the_task_ends_as_async_work_pending()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 20);
+
+    fake.set_pending_work(None);
+    fake.set_idle(Some(true));
+
+    let outcome = handle.wait_for_idle();
+    let RunnerOutcome::Error { failure, .. } = outcome else {
+        panic!("expected async_work_pending, got {outcome:?}");
+    };
+    assert_eq!(failure.kind, RunnerFailureKind::AsyncWorkPending);
+    assert!(
+        failure.message.contains("nothing woke the child"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        failure.message.contains("monitor: 1 [build]"),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
+fn given_a_turn_held_for_its_background_work_when_the_task_is_cancelled_then_the_child_ends_at_once()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 60_000);
+
+    handle.abort_turn().expect("abort");
+
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::Cancelled);
+    assert_eq!(fake.abort_calls(), 1);
+}
+
+#[test]
+fn given_a_turn_ending_with_no_background_work_when_it_completes_then_it_is_not_held() {
+    let fake = FakeSession::new("child-session-1");
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "review this");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("all done", "stop", None));
+    fake.resolve_prompt();
+
+    assert_eq!(handle.wait_for_idle(), RunnerOutcome::completed("all done"));
+    assert!(!handle.holding());
+}
+
+#[test]
+fn given_a_turn_held_for_its_background_work_when_the_session_is_disposed_then_the_work_is_abandoned_not_the_progress_note_returned()
+ {
+    let fake = FakeSession::new("child-session-1");
+    let handle = start_held_child(&fake, 60_000);
+
+    handle.dispose_handle();
+
+    let outcome = handle.wait_for_idle();
+    let RunnerOutcome::Error { failure, .. } = outcome else {
+        panic!("expected async_work_pending, got {outcome:?}");
+    };
+    assert_eq!(failure.kind, RunnerFailureKind::AsyncWorkPending);
+    assert!(
+        failure.message.contains("stopped before that work settled"),
+        "{}",
+        failure.message
+    );
+}
+
+/// #10487 (review): the work's wake can start and end in the gap between the turn's end (its
+/// `agent_end`, after which `prompt()` returns) and the reply thread regaining the tracked lock. The
+/// completion branch must not clear it: the wake's answer is adopted even though the work has
+/// already drained.
+#[test]
+fn given_a_wake_that_ran_in_the_gap_before_the_reply_thread_regained_the_lock_when_the_work_has_drained_then_the_wake_answers()
+ {
+    let fake = FakeSession::new("child-session-1");
+    fake.set_pending_work(Some(pending_monitor()));
+    fake.set_idle(Some(false));
+    fake.set_hold_timing(quick_hold(60_000));
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("still watching the build", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+    // The wake runs after the turn ended and before the reply thread settles it: this is the gap
+    // the completion branch must not clear (the ended turn is set aside, the wake's observation kept).
+    fake.set_pending_work(None);
+    fake.emit(&json!({ "type": "agent_start" }));
+    fake.emit(&assistant_end("the build is green", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+    fake.resolve_prompt();
+
+    assert_eq!(
+        handle.wait_for_idle(),
+        RunnerOutcome::completed("the build is green")
+    );
+}
+
+/// #10487 (review): a wake still running in that gap has already drained the pending work; the
+/// progress note must not be returned as completed while it runs.
+#[test]
+fn given_a_wake_still_running_in_the_gap_before_the_reply_thread_regained_the_lock_then_the_progress_note_is_not_the_result()
+ {
+    let fake = FakeSession::new("child-session-1");
+    fake.set_pending_work(Some(pending_monitor()));
+    fake.set_idle(Some(false));
+    fake.set_hold_timing(quick_hold(60_000));
+    let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
+    fake.wait_prompt_calls(1);
+    fake.emit(&assistant_end("still watching the build", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+    // The wake starts after the turn ended and before the reply thread settles it, so it is
+    // already running when the reply thread arms the hold.
+    fake.set_pending_work(None);
+    fake.emit(&json!({ "type": "agent_start" }));
+    fake.resolve_prompt();
+
+    // The hold is armed and following the running wake, not completed with the note.
+    crate::manager::manager_tests::fakes::wait_until("the turn to be held", || handle.holding());
+    // `wait_for_idle` would block here, so the armed hold (not a settled outcome) is the observable
+    // fact: the note is held while the wake runs.
+    assert!(handle.holding());
+
+    fake.emit(&assistant_end("the build is green", "stop", None));
+    fake.emit(&json!({ "type": "agent_end" }));
+
+    assert_eq!(
+        handle.wait_for_idle(),
+        RunnerOutcome::completed("the build is green")
+    );
+}

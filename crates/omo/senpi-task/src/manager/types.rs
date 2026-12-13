@@ -385,6 +385,17 @@ pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub type TraceparentFor = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// The DAG layer's check on a message to a workflow child (its owner stamp and task id): the reason
 /// the child no longer takes messages, or `None` when it does.
+/// The owner's answer to a turn a settled child starts on its own: it may run, the child is retired
+/// (stopped, ending cancelled), or the turn is stopped and the child stays as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnerResumeVerdict {
+    Allow,
+    Retire { reason: String },
+    Hold { reason: String },
+}
+
+/// Asked before a settled child's record reopens for a turn it started on its own.
+pub type OwnerResumeFence = Arc<dyn Fn(&TaskRecord) -> OwnerResumeVerdict + Send + Sync>;
 pub type DagSendGate =
     Arc<dyn Fn(&crate::shared::DagTaskOwner, &str) -> Option<String> + Send + Sync>;
 pub type PausedChildCallback =

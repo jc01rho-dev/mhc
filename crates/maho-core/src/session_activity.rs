@@ -93,10 +93,43 @@ impl WakeSourceTracker {
             .collect()
     }
 
+    /// Every live source with its count, kind and the labels of the items it published.
+    pub fn details(&self) -> Vec<WakeSourceDetail> {
+        self.counts
+            .iter()
+            .map(|(source, record)| WakeSourceDetail {
+                source: source.clone(),
+                active_count: record.active_count,
+                children: record.children,
+                labels: record
+                    .detail
+                    .items
+                    .as_ref()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| item.description.clone().unwrap_or_else(|| item.id.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
     /// The named items a live source last published (normalized: deduped, sorted, capped).
     pub fn source_items(&self, source: &str) -> Option<&WaitSourceItems> {
         self.counts.get(source).map(|record| &record.detail)
     }
+}
+
+/// One live wake source: what it waits on, as the session's lifecycle reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WakeSourceDetail {
+    pub source: String,
+    pub active_count: f64,
+    /// A source of the session's own child tasks, not background work.
+    pub children: bool,
+    pub labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -179,6 +212,33 @@ mod tests {
         );
         tracker.observe(&json!({"source":"monitor", "activeCount":0}));
         assert_eq!(tracker.active_counts().background, 3.0);
+    }
+
+    #[test]
+    fn details_name_each_live_source_with_its_count_kind_and_labels() {
+        let mut tracker = WakeSourceTracker::default();
+        tracker.observe(&json!({"source":"terminal","activeCount":2,"items":[{"id":"b"},{"id":"a","description":"tail"}]}));
+        tracker.observe(&json!({"source":"child","activeCount":1,"kind":"children"}));
+
+        let details = tracker.details();
+
+        assert_eq!(
+            details,
+            vec![
+                WakeSourceDetail {
+                    source: "child".into(),
+                    active_count: 1.0,
+                    children: true,
+                    labels: vec![],
+                },
+                WakeSourceDetail {
+                    source: "terminal".into(),
+                    active_count: 2.0,
+                    children: false,
+                    labels: vec!["tail".into(), "b".into()],
+                },
+            ]
+        );
     }
 
     #[test]

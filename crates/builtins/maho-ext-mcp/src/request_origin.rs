@@ -87,6 +87,8 @@ pub struct McpRequestOptions {
     pub reset_timeout_on_progress: bool,
     /// Upstream `onprogress`, for task status the engine synthesizes.
     pub on_progress: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    /// Browser opener for a URL-mode consent (`None` uses the system opener). Tests inject a recording opener.
+    pub browser_opener: Option<crate::auth::challenge_login::BrowserOpener>,
 }
 pub fn mcp_request_options(
     origin: Option<Arc<McpRequestOrigin>>,

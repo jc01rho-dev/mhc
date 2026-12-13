@@ -35,10 +35,50 @@ pub async fn call_mcp_tool_request(
     options: &McpRequestOptions,
 ) -> Result<Map<String, Value>, McpError> {
     if !is_modern_mcp_client(client) {
-        let raw = client
+        // Upstream `callMcpToolRequest`: a legacy `-32042` (URL elicitation required) is answered with the
+        // registered consenter's tool result; anything else keeps the original error.
+        match client
             .request_with_options("tools/call", params, timeout, options)
-            .await?;
-        return Ok(raw.as_object().cloned().unwrap_or_default());
+            .await
+        {
+            Ok(raw) => return Ok(raw.as_object().cloned().unwrap_or_default()),
+            Err(error) => {
+                let Some(cause) = error.cause.as_deref() else {
+                    return Err(error);
+                };
+                if cause.get("code").and_then(Value::as_i64)
+                    != Some(crate::elicitation::URL_ELICITATION_REQUIRED)
+                {
+                    return Err(error);
+                }
+                let Some(consent) = crate::elicitation::legacy_url_consent(client) else {
+                    return Err(error);
+                };
+                let Some(entries) = cause
+                    .get("data")
+                    .and_then(|data| data.get("elicitations"))
+                    .and_then(Value::as_array)
+                    .filter(|entries| !entries.is_empty())
+                else {
+                    return Err(error);
+                };
+                match crate::elicitation::answer_url_elicitation_required_with(
+                    &consent, cause, entries,
+                )
+                .await
+                {
+                    Some(answered) => {
+                        return answered.as_object().cloned().ok_or_else(|| {
+                            McpError::new(
+                                crate::errors::McpErrorKind::ToolExec,
+                                "the URL consent answer is not an object",
+                            )
+                        });
+                    }
+                    None => return Err(error),
+                }
+            }
+        }
     }
     call_modern_tool(client, params, output_schema, timeout, options).await
 }

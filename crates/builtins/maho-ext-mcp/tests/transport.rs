@@ -252,6 +252,7 @@ async fn native_stdio_connects_to_pinned_senpi_fixture() {
         output_guard: None,
         request_timeout: Duration::from_secs(3),
         resources: cached.resources,
+        resource_templates: vec![],
         connection: None,
         request_origin: None,
         ensure_fresh: None,

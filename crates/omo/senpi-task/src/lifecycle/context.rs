@@ -27,7 +27,7 @@ use super::residency::BatchAdmissionOptions;
 use super::settings::TaskSettings;
 use super::store_port::LifecycleStore;
 use crate::isolation::IsolationRuntime;
-use crate::state::TaskStatus;
+use crate::state::{TaskRecord, TaskStatus};
 
 const DEFAULT_ORPHAN_KILL_DELAY_MS: u64 = 5_000;
 const DEFAULT_HOST_CLOSE_TIMEOUT_MS: u64 = 10_000;
@@ -50,6 +50,9 @@ pub struct LifecycleDeps {
     pub config: TaskSettings,
     pub now: Option<NowFn>,
     pub signaller: Option<Arc<dyn ProcessSignaller>>,
+    /// What the OS says about the process now holding a pid, to tell a record's claimant from a
+    /// later process under a reused pid; unset reads the OS (or nothing, with an injected signaller).
+    pub owner_processes: Option<Arc<dyn crate::lifecycle::owner_process::OwnerProcessView>>,
     pub respawn: Option<RespawnPort>,
     pub reattach: Option<ReattachPort>,
     pub orphan_kill_delay_ms: Option<u64>,
@@ -93,6 +96,7 @@ impl LifecycleDeps {
             config,
             now: None,
             signaller: None,
+            owner_processes: None,
             respawn: None,
             reattach: None,
             orphan_kill_delay_ms: None,
@@ -136,6 +140,7 @@ pub struct LifecycleContext {
     pub config: TaskSettings,
     pub now: NowFn,
     pub signaller: Arc<dyn ProcessSignaller>,
+    pub owner_processes: Arc<dyn crate::lifecycle::owner_process::OwnerProcessView>,
     pub orphan_kill_delay_ms: u64,
     pub host_pid: i64,
     pub dequeue_pending: DequeuePendingFn,
@@ -216,6 +221,10 @@ pub fn resolve_context(deps: LifecycleDeps) -> LifecycleContext {
         now: deps.now.unwrap_or_else(|| {
             Arc::new(|| i64::try_from(crate::state::system_now_ms()).unwrap_or(i64::MAX))
         }),
+        owner_processes: crate::lifecycle::owner_process::owner_process_view_for(
+            deps.signaller.is_some(),
+            deps.owner_processes,
+        ),
         signaller: deps.signaller.unwrap_or_else(|| Arc::new(DefaultSignaller)),
         orphan_kill_delay_ms: deps
             .orphan_kill_delay_ms
@@ -256,6 +265,15 @@ pub fn resolve_context(deps: LifecycleDeps) -> LifecycleContext {
 }
 
 impl LifecycleContext {
+    /// Whether the process that claimed `record` can still be running under its `host_pid`.
+    pub fn claimant_alive(&self, record: &TaskRecord) -> bool {
+        crate::lifecycle::owner_process::record_owner_alive(
+            &|pid| self.signaller.is_alive(pid),
+            self.owner_processes.as_ref(),
+            record,
+        )
+    }
+
     pub fn now_iso(&self) -> String {
         crate::shared::iso_from_ms((self.now)())
     }

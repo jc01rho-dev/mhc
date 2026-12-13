@@ -7850,6 +7850,10 @@ impl AgentSession {
     pub fn wake_source_counts(&self) -> crate::session_activity::ActiveCounts {
         self.state().wake_sources.active_counts()
     }
+    /// Every live wake source with its count, kind and item labels (senpi `waitingOn`).
+    pub fn wake_source_details(&self) -> Vec<crate::session_activity::WakeSourceDetail> {
+        self.state().wake_sources.details()
+    }
     /// senpi `activeWakeSources`: the sources that currently publish live work.
     pub fn active_wake_sources(&self) -> Vec<String> {
         self.state()

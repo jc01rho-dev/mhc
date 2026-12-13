@@ -1781,3 +1781,675 @@ fn given_a_failed_run_that_owns_an_unattached_live_child_when_cancelled_then_the
     );
     assert_eq!(scheduler.snapshot().status, DagRunStatus::Failed);
 }
+
+/// omo#12134: a node whose child finishes and then resumes on its own is followed again: the node
+/// returns to running and folds the resumed run's outcome.
+#[test]
+fn given_a_completed_node_whose_child_resumes_on_its_own_then_the_node_follows_the_resumed_run() {
+    let (fixture, manager) = scripted(
+        definition(vec![node("a", &[]), node("b", &[])]),
+        FakeOptions {
+            manual: true,
+            ..Default::default()
+        },
+    );
+    let first = event_signal(&fixture.scheduler, |event| {
+        matches!(&event.payload, DagRunEventPayload::NodeTransitioned { node_id, to, .. }
+            if node_id == "a" && *to == DagNodeState::Completed)
+    });
+    let followed = event_signal(&fixture.scheduler, |event| {
+        matches!(&event.payload, DagRunEventPayload::NodeTransitioned {
+            node_id,
+            from,
+            to,
+            reason: DagNodeTransitionReason::Resumed,
+        } if node_id == "a" && *from == DagNodeState::Completed && *to == DagNodeState::Running)
+    });
+    let run = run_in_background(&fixture.scheduler);
+    manager.when_waiting("a");
+    manager.when_waiting("b");
+    manager.complete("a", TaskStatus::Completed);
+    recv_within(&first, "node a completes");
+    let task_id = attached_task_id(&fixture, "a").expect("attached task");
+
+    manager.reopen("a");
+    fixture
+        .scheduler
+        .options
+        .task_manager
+        .announce_self_resumed_for_test(&task_id);
+    recv_within(&followed, "node a follows the resumed run");
+    manager.complete("a", TaskStatus::Completed);
+    manager.complete("b", TaskStatus::Completed);
+
+    let record = recv_within(&run, "run settles").expect("run");
+    assert_eq!(record.status, DagRunStatus::Completed);
+    assert!(
+        record
+            .nodes
+            .iter()
+            .all(|node| node.state == DagNodeState::Completed),
+        "{:?}",
+        record.nodes
+    );
+}
+
+/// #10057: children that finish while later nodes are still being admitted are folded right away.
+#[test]
+fn given_a_child_that_finished_during_admission_when_the_batch_checks_then_its_node_folds_at_once()
+{
+    use crate::state::{TaskRecordInput, create_task_record};
+
+    let fixture = fixture(definition(vec![node("a", &[]), node("b", &["a"])]), 5);
+    let context = &fixture.scheduler;
+    context
+        .journal
+        .append(DagRunEventPayload::RunStarted { generation: 1 })
+        .expect("run started");
+    transition(
+        context,
+        &"a".to_string(),
+        DagNodeState::Running,
+        DagNodeTransitionReason::Started,
+    );
+    context
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap()
+        .insert("a".to_string(), "task-a".to_string());
+    let owner = owner(context, &"a".to_string());
+    let mut finished = create_task_record(
+        TaskRecordInput {
+            name: Some("a".into()),
+            parent_session_id: PARENT_SESSION_ID.into(),
+            root_session_id: ROOT_SESSION_ID.into(),
+            depth: 1,
+            category: Some("quick".into()),
+            execution_mode: "in-process".into(),
+            model: "fake-model".into(),
+            owner: Some(owner),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("record");
+    finished.status = TaskStatus::Completed;
+    finished.final_response = Some("done a".into());
+    context
+        .state
+        .settlement_tx
+        .send(SchedulerWake::Settled(
+            "a".to_string(),
+            "task-a".to_string(),
+            AttachedTaskSettlement::Record(Box::new(finished)),
+        ))
+        .expect("settlement queued");
+
+    assert!(fold_finished_children(context).expect("fold"));
+
+    let snapshot = context.journal.snapshot();
+    assert_eq!(
+        node_by_id(&snapshot, &"a".to_string()).expect("node").state,
+        DagNodeState::Completed
+    );
+    assert!(attached_is_empty(context));
+    assert!(is_runnable(&snapshot, &"b".to_string()));
+    assert!(!fold_finished_children(context).expect("nothing left to fold"));
+}
+
+/// #12134: a node scheduled for admission whose dependency stopped being completed meanwhile (its
+/// child resumed on its own) returns to pending instead of starting on the earlier result.
+#[test]
+fn given_a_scheduled_node_whose_dependency_was_taken_back_when_it_is_rechecked_then_it_waits_again()
+{
+    let fixture = fixture(definition(vec![node("a", &[]), node("b", &["a"])]), 5);
+    let context = &fixture.scheduler;
+    context
+        .journal
+        .append(DagRunEventPayload::RunStarted { generation: 1 })
+        .expect("run started");
+    transition(
+        context,
+        &"a".to_string(),
+        DagNodeState::Running,
+        DagNodeTransitionReason::Started,
+    );
+    transition(
+        context,
+        &"b".to_string(),
+        DagNodeState::Scheduled,
+        DagNodeTransitionReason::Scheduled,
+    );
+    let snapshot = context.journal.snapshot();
+
+    assert!(!still_admissible(context, &snapshot, &"b".to_string()));
+
+    let after = context.journal.snapshot();
+    assert_eq!(
+        node_by_id(&after, &"b".to_string()).expect("node").state,
+        DagNodeState::Pending
+    );
+
+    transition(
+        context,
+        &"a".to_string(),
+        DagNodeState::Completed,
+        DagNodeTransitionReason::Succeeded,
+    );
+    transition(
+        context,
+        &"b".to_string(),
+        DagNodeState::Scheduled,
+        DagNodeTransitionReason::Scheduled,
+    );
+    let ready = context.journal.snapshot();
+    assert!(still_admissible(context, &ready, &"b".to_string()));
+}
+
+/// A start that blocks until the test releases it; every other call goes to the scripted fake.
+struct GatedStartPort {
+    inner: Arc<FakeTaskManager>,
+    gated_node: &'static str,
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl TestTaskPort for GatedStartPort {
+    fn start_owned(
+        &self,
+        spec: &ManagerStartSpec,
+        owner: &DagTaskOwner,
+    ) -> Result<OwnedStartResult, String> {
+        if owner.node_id == self.gated_node {
+            self.entered.send(()).expect("test is listening");
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the test releases the gated start");
+        }
+        self.inner.start_owned(spec, owner)
+    }
+
+    fn wait_for(&self, task_id: &str) -> Result<crate::state::TaskRecord, String> {
+        self.inner.wait_for(task_id)
+    }
+
+    fn cancel_task(&self, task_id: &str) -> Result<(), String> {
+        self.inner.cancel_task(task_id)
+    }
+
+    fn residency_changed(&self, parent_session_id: &str, sender: mpsc::Sender<()>) {
+        self.inner.residency_changed(parent_session_id, sender);
+    }
+
+    fn get_task(&self, task_id: &str) -> Option<crate::state::TaskRecord> {
+        self.inner.get_task(task_id)
+    }
+}
+
+/// #10057: a child that finishes while a later start is still answering is folded before the next
+/// start, and the dependent it unblocks starts ahead of the rest of the batch.
+#[test]
+fn given_a_node_finishing_during_a_blocked_start_when_the_batch_continues_then_its_dependent_starts_before_the_remaining_nodes()
+ {
+    let fixture = fixture(
+        definition(vec![
+            node("a", &[]),
+            node("b", &["a"]),
+            node("c", &[]),
+            node("d", &[]),
+        ]),
+        16,
+    );
+    let manager = FakeTaskManager::new(FakeOptions {
+        manual: true,
+        ..Default::default()
+    });
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    fixture.scheduler.set_task_port(Arc::new(GatedStartPort {
+        inner: Arc::clone(&manager),
+        gated_node: "c",
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    }));
+    let run = run_in_background(&fixture.scheduler);
+
+    // a is running and c's start is blocked: the scheduler is between starts.
+    recv_within(&entered_rx, "the gated start");
+    manager.when_waiting("a");
+    manager.complete("a", TaskStatus::Completed);
+    // Its settlement is queued for the scheduler before the blocked start returns: wait for that
+    // wake on the channel itself, within a bound, and hand it back below.
+    let mut seen = Vec::new();
+    loop {
+        let wake = fixture
+            .scheduler
+            .state
+            .settlement_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a's settlement never queued");
+        let settled = matches!(wake, SchedulerWake::Settled(..));
+        seen.push(wake);
+        if settled {
+            break;
+        }
+    }
+    for wake in seen {
+        let _ = fixture.scheduler.state.settlement_tx.send(wake);
+    }
+    release_tx.send(()).expect("release the gated start");
+
+    manager.when_started("b");
+    manager.when_started("d");
+    assert_eq!(
+        manager.state.lock().unwrap().starts,
+        vec!["a", "c", "b", "d"],
+        "the dependent folded a, so it starts before d"
+    );
+    for finished in ["b", "c", "d"] {
+        manager.complete(finished, TaskStatus::Completed);
+    }
+    assert_eq!(
+        recv_within(&run, "run settles").unwrap().status,
+        DagRunStatus::Completed
+    );
+}
+
+/// #12134: a scheduler that takes over a running run follows a completed node whose child already
+/// resumed on its own before the takeover.
+#[test]
+fn given_a_takeover_of_a_run_whose_completed_node_child_already_resumed_then_the_node_is_followed()
+{
+    use crate::manager::manager_tests::fakes::base_spec;
+
+    let store = temp_store();
+    let mut record = record_for(&definition(vec![node("a", &[]), node("b", &["a"])]));
+    record.status = DagRunStatus::Running;
+    record.nodes[0].state = DagNodeState::Completed;
+    let harness = make_manager(HarnessOptions::default());
+    let manager = Arc::new(harness.manager);
+    let OwnedStartResult::Started { task, .. } =
+        manager.start_owned(&base_spec(), &owner_of(&record, &"a".to_string()))
+    else {
+        panic!("the owned child did not start");
+    };
+    record.nodes[0].task_id = Some(task.task_id.clone());
+    store
+        .write_checkpoint(&run_id(), &record)
+        .expect("write checkpoint");
+    // The child resumed on its own while no scheduler held the run.
+    manager
+        .store()
+        .mutate(&task.task_id, |fresh: &crate::state::TaskRecord| {
+            crate::state::TaskRecord {
+                resumed_run_epoch: Some(fresh.notification.run_epoch as f64),
+                ..fresh.clone()
+            }
+        })
+        .expect("mark the resumed run");
+    let scheduler = create_dag_scheduler(DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::clone(&manager),
+        initial_record: record,
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: None,
+        resume_credential: None,
+    })
+    .expect("scheduler");
+
+    follow_completed_node_tasks(&scheduler);
+
+    let snapshot = scheduler.snapshot();
+    assert_eq!(
+        node_by_id(&snapshot, &"a".to_string()).expect("node").state,
+        DagNodeState::Running
+    );
+    assert_eq!(
+        scheduler
+            .state
+            .attached_task_ids
+            .lock()
+            .unwrap()
+            .get("a")
+            .map(String::as_str),
+        Some(task.task_id.as_str())
+    );
+    harness
+        .in_process
+        .wait_handle(&task.task_id)
+        .complete("resumed result");
+}
+
+/// A takeover scheduler over a two-node run whose node `a` is completed and owns a started child
+/// that resumed on its own; `ended` shapes how that resumed run stands when the scheduler holds it.
+struct ResumedTakeover {
+    scheduler: Arc<DagSchedulerContext>,
+    store: Arc<DagFileStore>,
+    manager: Arc<TaskManager>,
+    task_id: String,
+    // The task state dir: task records are durable across a session-down, so the takeover keeps it
+    // alive (dropping it deletes every record the manager would read).
+    _project: crate::manager::manager_tests::fakes::Project,
+}
+
+fn resumed_takeover(
+    states: &[(usize, DagNodeState)],
+    ended: impl Fn(&crate::state::TaskRecord) -> crate::state::TaskRecord,
+) -> ResumedTakeover {
+    use crate::manager::manager_tests::fakes::base_spec;
+
+    let store = temp_store();
+    let mut record = record_for(&definition(vec![node("a", &[]), node("b", &["a"])]));
+    record.status = DagRunStatus::Running;
+    for (index, state) in states {
+        record.nodes[*index].state = *state;
+    }
+    let harness = make_manager(HarnessOptions::default());
+    let manager = Arc::new(harness.manager);
+    let OwnedStartResult::Started { task, .. } =
+        manager.start_owned(&base_spec(), &owner_of(&record, &"a".to_string()))
+    else {
+        panic!("the owned child did not start");
+    };
+    record.nodes[0].task_id = Some(task.task_id.clone());
+    store
+        .write_checkpoint(&run_id(), &record)
+        .expect("write checkpoint");
+    // The child runs to the shape `ended` names: settle its handle so the manager's own outcome
+    // thread writes the terminal record (a record mutated behind the manager's back is superseded
+    // by that thread), then mark the run self-resumed. The shape decides the outcome; for a
+    // completed run it only fixes the answer, which the handle carries.
+    let handle = harness.in_process.wait_handle(&task.task_id);
+    let processed = manager.processed_outcomes();
+    let probe = manager.get(&task.task_id).expect("the started task");
+    let epoch = probe.notification.run_epoch;
+    let shaped = ended(&crate::state::TaskRecord {
+        resumed_run_epoch: Some(epoch as f64),
+        ..probe.clone()
+    });
+    match shaped.status {
+        TaskStatus::Completed => {
+            handle.complete(shaped.final_response.as_deref().unwrap_or_default());
+        }
+        TaskStatus::Error => {
+            // The kind outweighs the default: a shape may name the typed infrastructure failure a
+            // retry would normally take, and a resumed run's failure must still carry it (so the
+            // not-retried assertion really exercises the retry path and not an untyped failure).
+            let kind = match shaped.failure_kind.as_deref() {
+                Some("host_unavailable" | "child-unresponsive") => {
+                    crate::runners::in_process::child_handle::RunnerFailureKind::ChildUnresponsive
+                }
+                _ => crate::runners::in_process::child_handle::RunnerFailureKind::ChildTurnFailed,
+            };
+            handle.fail(kind, shaped.error_message.as_deref().unwrap_or_default());
+        }
+        other => panic!("the resumed shape must end completed or error, got {other:?}"),
+    }
+    crate::manager::manager_tests::fakes::wait_until(
+        "the manager to settle the resumed run",
+        || {
+            manager.processed_outcomes() > processed
+                && manager
+                    .get(&task.task_id)
+                    .is_some_and(|record| record.status == shaped.status)
+        },
+    );
+    // The child resumed on its own: its record marks the run it is on as self-resumed. A shape may
+    // judge the run not self-resumed at all (its record's marker is `None`); that word stands.
+    manager
+        .store()
+        .mutate(&task.task_id, |fresh: &crate::state::TaskRecord| {
+            crate::state::TaskRecord {
+                resumed_run_epoch: shaped.resumed_run_epoch,
+                ..fresh.clone()
+            }
+        })
+        .expect("mark the resumed run");
+    let scheduler = create_dag_scheduler(DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::clone(&manager),
+        initial_record: record,
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: None,
+        resume_credential: None,
+    })
+    .expect("scheduler");
+    ResumedTakeover {
+        scheduler,
+        store,
+        manager,
+        task_id: task.task_id,
+        _project: harness.project,
+    }
+}
+
+fn node_state(scheduler: &DagSchedulerContext, id: &str) -> DagNodeState {
+    node_by_id(&scheduler.snapshot(), &id.to_string())
+        .expect("node")
+        .state
+}
+
+fn flagged_nodes(scheduler: &DagSchedulerContext) -> Vec<(String, Option<String>)> {
+    scheduler
+        .snapshot()
+        .diagnostics
+        .into_iter()
+        .filter_map(|diagnostic| match diagnostic {
+            crate::dag::types::DagDiagnostic::NodeFlag {
+                node_id,
+                invalidated_by,
+                ..
+            } => Some((node_id, invalidated_by)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// #12134: a resumed turn that already ended while the session was down is folded when the run is
+/// recovered, instead of the run continuing on the earlier result: a resumed run that failed
+/// re-opens the node.
+#[test]
+fn given_a_recovered_run_whose_completed_node_resumed_and_failed_then_the_node_is_reopened() {
+    let takeover = resumed_takeover(&[(0, DagNodeState::Completed)], |resumed| {
+        crate::state::TaskRecord {
+            status: TaskStatus::Error,
+            error_message: Some("the resumed turn failed".into()),
+            ..resumed.clone()
+        }
+    });
+
+    follow_completed_node_tasks(&takeover.scheduler);
+
+    assert_eq!(node_state(&takeover.scheduler, "a"), DagNodeState::Running);
+    assert_eq!(
+        takeover
+            .scheduler
+            .state
+            .attached_task_ids
+            .lock()
+            .unwrap()
+            .get("a")
+            .map(String::as_str),
+        Some(takeover.task_id.as_str())
+    );
+}
+
+/// #12134: a resumed run that completed with another outcome than the node holds is re-folded; the
+/// same outcome is left alone, nothing persisted at all counts as different.
+#[test]
+fn given_a_recovered_run_whose_completed_node_resumed_and_completed_then_only_a_different_outcome_reopens_it()
+ {
+    let completed = |resumed: &crate::state::TaskRecord| crate::state::TaskRecord {
+        status: TaskStatus::Completed,
+        final_response: Some("resumed result".into()),
+        ..resumed.clone()
+    };
+
+    let unpersisted = resumed_takeover(&[(0, DagNodeState::Completed)], completed);
+    follow_completed_node_tasks(&unpersisted.scheduler);
+    assert_eq!(
+        node_state(&unpersisted.scheduler, "a"),
+        DagNodeState::Running
+    );
+
+    let identical = resumed_takeover(&[(0, DagNodeState::Completed)], completed);
+    let held = identical
+        .manager
+        .get(&identical.task_id)
+        .expect("the resumed task");
+    persist_dag_node_result(DagNodeResultPersistInput {
+        store: &identical.store,
+        run_id: run_id(),
+        node_id: "a".to_string(),
+        record: &held,
+        now: None,
+    });
+    follow_completed_node_tasks(&identical.scheduler);
+    assert_eq!(
+        node_state(&identical.scheduler, "a"),
+        DagNodeState::Completed
+    );
+
+    let different = resumed_takeover(&[(0, DagNodeState::Completed)], completed);
+    let mut earlier = different
+        .manager
+        .get(&different.task_id)
+        .expect("the resumed task");
+    earlier.final_response = Some("the first run's result".into());
+    persist_dag_node_result(DagNodeResultPersistInput {
+        store: &different.store,
+        run_id: run_id(),
+        node_id: "a".to_string(),
+        record: &earlier,
+        now: None,
+    });
+    follow_completed_node_tasks(&different.scheduler);
+    assert_eq!(node_state(&different.scheduler, "a"), DagNodeState::Running);
+}
+
+/// #12134: a resumed run that is not the node's own, or that did not resume on its own, is not
+/// followed.
+#[test]
+fn given_a_recovered_run_whose_completed_node_task_ended_without_resuming_on_its_own_then_it_is_kept()
+ {
+    let takeover = resumed_takeover(&[(0, DagNodeState::Completed)], |resumed| {
+        crate::state::TaskRecord {
+            status: TaskStatus::Error,
+            resumed_run_epoch: None,
+            ..resumed.clone()
+        }
+    });
+
+    follow_completed_node_tasks(&takeover.scheduler);
+
+    assert_eq!(
+        node_state(&takeover.scheduler, "a"),
+        DagNodeState::Completed
+    );
+}
+
+/// #12134: a resumed failure flags every dependent that already consumed the earlier result -
+/// transitively - and leaves a dependent that has not run to the ordinary failed-dependency rule;
+/// being a continuation, the failure is not retried as a fresh infrastructure attempt.
+#[test]
+fn given_a_resumed_run_that_fails_when_it_is_folded_then_consumers_are_flagged_and_it_is_not_retried()
+ {
+    let takeover = resumed_takeover(
+        &[(0, DagNodeState::Completed), (1, DagNodeState::Completed)],
+        |resumed| crate::state::TaskRecord {
+            status: TaskStatus::Error,
+            failure_kind: Some("host_unavailable".into()),
+            error_message: Some("the resumed turn failed".into()),
+            ..resumed.clone()
+        },
+    );
+    let failed = takeover
+        .manager
+        .get(&takeover.task_id)
+        .expect("the resumed task");
+
+    fold_task_outcome(&takeover.scheduler, &"a".to_string(), failed).expect("fold");
+
+    assert_eq!(node_state(&takeover.scheduler, "a"), DagNodeState::Failed);
+    assert_eq!(
+        node_state(&takeover.scheduler, "b"),
+        DagNodeState::Completed
+    );
+    assert_eq!(
+        flagged_nodes(&takeover.scheduler),
+        vec![("b".to_string(), Some("a".to_string()))]
+    );
+}
+
+/// #12134: a node that starts after the flag was set carries the same mark, so the consumers it
+/// feeds in turn are flagged too, and no node is flagged twice.
+#[test]
+fn given_a_flagged_input_when_a_node_attaches_then_it_and_its_consumers_carry_the_mark_once() {
+    let store = temp_store();
+    let mut record = record_for(&definition(vec![
+        node("a", &[]),
+        node("b", &["a"]),
+        node("c", &["b"]),
+    ]));
+    record.status = DagRunStatus::Running;
+    record.nodes[1].state = DagNodeState::Completed;
+    record.nodes[2].state = DagNodeState::Running;
+    record
+        .diagnostics
+        .push(crate::dag::types::DagDiagnostic::NodeFlag {
+            node_id: "b".to_string(),
+            message: "flagged".to_string(),
+            at: AT.to_string(),
+            invalidated_by: Some("a".to_string()),
+        });
+    store
+        .write_checkpoint(&run_id(), &record)
+        .expect("write checkpoint");
+    let harness = make_manager(HarnessOptions::default());
+    let scheduler = create_dag_scheduler(DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::new(harness.manager),
+        initial_record: record,
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: None,
+        resume_credential: None,
+    })
+    .expect("scheduler");
+    scheduler
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap()
+        .insert("c".to_string(), "task-c".to_string());
+
+    reflag_invalidated_inputs(&scheduler, &"c".to_string());
+    reflag_invalidated_inputs(&scheduler, &"c".to_string());
+
+    assert_eq!(
+        flagged_nodes(&scheduler),
+        vec![
+            ("b".to_string(), Some("a".to_string())),
+            ("c".to_string(), Some("a".to_string())),
+        ]
+    );
+}

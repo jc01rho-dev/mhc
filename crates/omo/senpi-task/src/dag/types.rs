@@ -246,6 +246,14 @@ pub enum DagDiagnostic {
         node_id: DagNodeId,
         message: String,
         at: String,
+        /// The node whose resumed failure made this node's input stale: this node keeps its own
+        /// outcome and carries this mark (#12134).
+        #[serde(
+            rename = "invalidatedBy",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        invalidated_by: Option<DagNodeId>,
     },
     MissingSkill {
         #[serde(rename = "nodeId")]
@@ -366,9 +374,19 @@ impl TryFrom<u8> for SchemaVersion1 {
     }
 }
 
+/// The live children a settled run owes a stop; a repeated cancel is what clears it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DagOutstandingStop {
+    pub live_task_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DagRunSnapshot {
+    /// The children a settled run still owns that no node of it runs: the stop it owes (#11381).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outstanding_stop: Option<DagOutstandingStop>,
     pub schema_version: SchemaVersion1,
     pub run_id: DagRunId,
     pub run_key: String,
@@ -806,3 +824,57 @@ pub struct DagActivityEvent {
 #[cfg(test)]
 #[path = "types_tests.rs"]
 mod tests;
+
+/// The mark a held trigger leaves on its node, ahead of how often it was held and when.
+pub const HELD_TRIGGER_MARK: &str = "a trigger was held while the run is stopped";
+
+pub fn held_trigger_message(count: u64, first: &str, last: &str) -> String {
+    format!("{HELD_TRIGGER_MARK}: held {count} time(s), first {first}, last {last}")
+}
+
+/// How often and since when a held-trigger flag says its node was held.
+pub fn parse_held_trigger(message: &str) -> Option<(u64, String)> {
+    let rest = message
+        .strip_prefix(HELD_TRIGGER_MARK)?
+        .strip_prefix(": held ")?;
+    let (count, rest) = rest.split_once(" time(s), first ")?;
+    let (first, _last) = rest.split_once(", last ")?;
+    Some((count.parse().ok()?, first.to_string()))
+}
+
+/// Folds one held-trigger signal (a node flag carrying only the mark) into the node's single flag:
+/// the count grows and the last time moves, so repeated wakes never pile up diagnostics. Any other
+/// diagnostic is kept as it is.
+pub fn fold_held_trigger(
+    diagnostics: &mut Vec<DagDiagnostic>,
+    diagnostic: DagDiagnostic,
+) -> DagDiagnostic {
+    let DagDiagnostic::NodeFlag {
+        node_id,
+        message,
+        at,
+        ..
+    } = &diagnostic
+    else {
+        return diagnostic;
+    };
+    if message != HELD_TRIGGER_MARK {
+        return diagnostic;
+    }
+    let earlier = diagnostics.iter().position(|existing| {
+        matches!(existing, DagDiagnostic::NodeFlag { node_id: flagged, message, .. }
+            if flagged == node_id && message.starts_with(HELD_TRIGGER_MARK))
+    });
+    let (count, first) = match earlier.map(|index| diagnostics.remove(index)) {
+        Some(DagDiagnostic::NodeFlag { message, .. }) => {
+            parse_held_trigger(&message).unwrap_or((0, at.clone()))
+        }
+        _ => (0, at.clone()),
+    };
+    DagDiagnostic::NodeFlag {
+        node_id: node_id.clone(),
+        message: held_trigger_message(count + 1, &first, at),
+        at: at.clone(),
+        invalidated_by: None,
+    }
+}

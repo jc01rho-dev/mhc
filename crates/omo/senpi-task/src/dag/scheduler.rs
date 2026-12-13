@@ -114,6 +114,8 @@ pub type DagNodeSpawnPolicy =
 
 enum SchedulerWake {
     Settled(DagNodeId, String, AttachedTaskSettlement),
+    /// A finished node's child reopened itself with a turn it started on its own.
+    SelfResumed(DagNodeId, String),
     ResidencyReleased(u64),
     Wake,
 }
@@ -130,6 +132,10 @@ struct SchedulerState {
     pending_errors: Mutex<BTreeMap<DagNodeId, DagNodeError>>,
     pending_terminal_results: Mutex<BTreeMap<DagNodeId, TaskRecord>>,
     attached_task_ids: Mutex<BTreeMap<DagNodeId, String>>,
+    /// Watches for a node child that reopens itself, unsubscribed when the run ends.
+    self_resume_watches: Mutex<BTreeMap<DagNodeId, crate::manager::child_handle::Unsubscribe>>,
+    /// Attached nodes whose child resumed before the earlier run's settlement was folded.
+    self_resumed_nodes: Mutex<std::collections::BTreeSet<DagNodeId>>,
     cancellation_started: Mutex<bool>,
     cancellation_condvar: Condvar,
     cancellation_operation_done: Mutex<Option<Result<(), String>>>,
@@ -182,6 +188,8 @@ pub fn create_dag_scheduler(
         pending_errors: Mutex::new(BTreeMap::new()),
         pending_terminal_results: Mutex::new(BTreeMap::new()),
         attached_task_ids: Mutex::new(BTreeMap::new()),
+        self_resume_watches: Mutex::new(BTreeMap::new()),
+        self_resumed_nodes: Mutex::new(std::collections::BTreeSet::new()),
         cancellation_started: Mutex::new(false),
         cancellation_condvar: Condvar::new(),
         cancellation_operation_done: Mutex::new(None),
@@ -449,6 +457,13 @@ fn apply_dag_scheduler_event_with_results(
             record.diagnostics.clone(),
             event.at.clone(),
         ),
+        DagRunEventPayload::DiagnosticAdded { diagnostic } => {
+            let mut diagnostics = record.diagnostics.clone();
+            let diagnostic =
+                crate::dag::types::fold_held_trigger(&mut diagnostics, diagnostic.clone());
+            diagnostics.push(diagnostic);
+            with_nodes(record, record.nodes.clone(), diagnostics, event.at.clone())
+        }
         DagRunEventPayload::NodeRetried {
             node_id,
             exec_attempt,
@@ -832,9 +847,19 @@ impl DagSchedulerContext {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         for (node_id, task_id) in pre_attached {
+            reflag_invalidated_inputs(self, &node_id);
+            watch_self_resume(self, &node_id, &task_id);
             spawn_wait_for(self, node_id, task_id);
         }
-        run_frontier(self)
+        follow_completed_node_tasks(self);
+        let outcome = run_frontier(self);
+        dispose_self_resume_watches(self);
+        outcome
+    }
+
+    /// Whether this run's cancellation started and has not journaled yet.
+    pub fn is_cancelling(&self) -> bool {
+        cancellation_started(self)
     }
 
     pub fn suspend(&self) {
@@ -1150,13 +1175,27 @@ fn run_frontier(
             }
             return Ok(cancelled_snapshot(context));
         }
-        let snapshot = context.journal.snapshot();
+        let mut snapshot = context.journal.snapshot();
         if snapshot
             .nodes
             .iter()
             .all(|node| is_terminal_node_state(node.state))
         {
-            break;
+            // A child that reopened itself while the run was settling is followed, not left behind.
+            drain_self_resumes(context)?;
+            // A child can also reopen after this drain and before the run is recorded terminal: the
+            // fence still reads the run as running then and allows it, and its wake has no reader
+            // left. Its task record is the durable evidence, read as a takeover reads it.
+            follow_completed_node_tasks(context);
+            snapshot = context.journal.snapshot();
+            if snapshot
+                .nodes
+                .iter()
+                .all(|node| is_terminal_node_state(node.state))
+            {
+                break;
+            }
+            continue;
         }
         if attached_is_empty(context) && !context.infrastructure_retries.pending(None) {
             // A retry timer may fire while admission yields, after its frontier scan.
@@ -1330,8 +1369,14 @@ fn admit_frontier(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        let denied_set: std::collections::BTreeSet<_> = denied.iter().cloned().collect();
         let snapshot = context.journal.snapshot();
+        // A node parked on a residency denial that lost a completed dependency meanwhile (its child
+        // resumed on its own, #12134) waits for that dependency again instead of starting.
+        let denied: Vec<DagNodeId> = denied
+            .into_iter()
+            .filter(|node_id| still_admissible(context, &snapshot, node_id))
+            .collect();
+        let denied_set: std::collections::BTreeSet<_> = denied.iter().cloned().collect();
         let runnable: Vec<_> = snapshot
             .nodes
             .iter()
@@ -1365,26 +1410,79 @@ fn admit_frontier(
             .unwrap_or_else(PoisonError::into_inner) = true;
         let mut next_denied = Vec::new();
         let mut lease_denied = false;
-        // TS Promise.allSettled: every start of the pass settles before any result is folded, so
-        // attachments and failures land after the whole admission batch.
-        let awaiting: Vec<_> = denied.into_iter().chain(runnable).collect();
-        let results: Vec<_> = awaiting
-            .into_iter()
-            .map(|node_id| {
-                let (spec, policy_failure) = start_spec(context, &snapshot, &node_id);
-                let result = if let Some(message) = policy_failure {
-                    Err(message)
-                } else {
-                    start_owned(context, &spec, &owner_of(&snapshot, &node_id))
-                };
-                (node_id, result)
-            })
-            .collect();
-        if admission_stopped(context) && !cancellation_started(context) {
-            resolve_admission_idle(context);
-            return Ok(false);
-        }
-        for (node_id, result) in results {
+        // Each start is attached as soon as it answers, and children that finish meanwhile are folded
+        // between starts: a start can take minutes against a busy task host (#10057).
+        let mut queue: std::collections::VecDeque<DagNodeId> =
+            denied.into_iter().chain(runnable).collect();
+        let mut in_pass: std::collections::BTreeSet<DagNodeId> = queue.iter().cloned().collect();
+        let mut refreshed: Option<DagRunRecordV1> = None;
+        while let Some(node_id) = queue.pop_front() {
+            // A stopped or cancelled run starts nothing further; the nodes already started stay.
+            if admission_stopped(context) && !cancellation_started(context) {
+                resolve_admission_idle(context);
+                return Ok(false);
+            }
+            if cancellation_started(context) {
+                break;
+            }
+            if fold_finished_children(context)? {
+                // A fold can unblock dependents: they start before the rest of the batch.
+                let fresh = context.journal.snapshot();
+                let unblocked: Vec<DagNodeId> = fresh
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        !in_pass.contains(&node.id)
+                            && !context.infrastructure_retries.pending(Some(&node.id))
+                            && is_runnable(&fresh, &node.id)
+                    })
+                    .map(|node| node.id.clone())
+                    .collect();
+                for unblocked_id in &unblocked {
+                    if let Ok(node) = node_by_id(&fresh, unblocked_id) {
+                        transition_from(
+                            context,
+                            unblocked_id,
+                            node.state,
+                            DagNodeState::Scheduled,
+                            DagNodeTransitionReason::Scheduled,
+                        );
+                    }
+                    in_pass.insert(unblocked_id.clone());
+                }
+                emit_wave_admissions(&fresh, context, &unblocked, emitted)?;
+                refreshed = Some(context.journal.snapshot());
+                if !unblocked.is_empty() {
+                    // The node taken for this turn goes back behind them: a dependent a finished
+                    // child just unblocked starts before every node the batch has not started.
+                    queue.push_front(node_id);
+                    for unblocked_id in unblocked.into_iter().rev() {
+                        queue.push_front(unblocked_id);
+                    }
+                    continue;
+                }
+            }
+            let current = refreshed.as_ref().unwrap_or(&snapshot);
+            // A child that resumed on its own while this batch ran took a dependency back from
+            // completed: the node waits for it again instead of starting on the earlier result.
+            if !still_admissible(context, current, &node_id) {
+                continue;
+            }
+            let (spec, policy_failure) = start_spec(context, current, &node_id);
+            let result = if let Some(message) = policy_failure {
+                Err(message)
+            } else {
+                start_owned(context, &spec, &owner_of(current, &node_id))
+            };
+            // A stop that landed while this start was answering retires the run without cancelling
+            // the child it just started: the child is attached, and the run's next holder follows it.
+            if admission_stopped(context) && !cancellation_started(context) {
+                if let Ok(started @ OwnedStartResult::Started { .. }) = result {
+                    attach_or_fail(context, &node_id, started)?;
+                }
+                resolve_admission_idle(context);
+                return Ok(false);
+            }
             match result {
                 Err(message) => {
                     if !cancellation_started(context) {
@@ -1499,6 +1597,37 @@ fn admit_frontier(
             return Ok(false);
         }
     }
+}
+
+fn still_admissible(
+    context: &DagSchedulerContext,
+    snapshot: &DagRunRecordV1,
+    node_id: &DagNodeId,
+) -> bool {
+    let Ok(node) = node_by_id(snapshot, node_id) else {
+        return false;
+    };
+    let ready = node.depends_on.iter().all(|dependency_id| {
+        node_by_id(snapshot, dependency_id)
+            .is_ok_and(|dependency| dependency.state == DagNodeState::Completed)
+    });
+    if ready {
+        return true;
+    }
+    context
+        .residency_queued
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(node_id);
+    // The same shape recovery uses for a scheduled node it could not admit.
+    transition_from(
+        context,
+        node_id,
+        node.state,
+        DagNodeState::Pending,
+        DagNodeTransitionReason::Resumed,
+    );
+    false
 }
 
 // dag.wave.started is informational: one event per wave index touched by this admission pass,
@@ -1695,7 +1824,227 @@ fn attach_started(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(node_id.clone(), task.task_id.clone());
+    reflag_invalidated_inputs(context, node_id);
+    watch_self_resume(context, node_id, &task.task_id);
     spawn_wait_for(context, node_id.clone(), task.task_id.clone());
+    Ok(())
+}
+
+// omo#10487 / #12134: a child whose turn completed can reopen itself (its background job or monitor
+// wakes it). The node then follows the task: it goes back to running and folds the resumed run's
+// outcome through the normal settle loop, so a resumed run that fails turns the node failed.
+// Dependents admitted on the earlier completion keep their own outcome; dependents not yet admitted
+// wait for the node again (or are skipped if it fails).
+fn watch_self_resume(context: &DagSchedulerContext, node_id: &DagNodeId, task_id: &str) {
+    dispose_self_resume_watch(context, node_id);
+    let wake_tx = context.state.settlement_tx.clone();
+    let state = Arc::clone(&context.state);
+    let (watched_node, watched_task) = (node_id.clone(), task_id.to_string());
+    let unsubscribe = context.task_manager.subscribe_self_resumed(
+        task_id,
+        Arc::new(move || {
+            let _ = wake_tx.send(SchedulerWake::SelfResumed(
+                watched_node.clone(),
+                watched_task.clone(),
+            ));
+            state.wake.notify_all();
+        }),
+    );
+    context
+        .state
+        .self_resume_watches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(node_id.clone(), unsubscribe);
+}
+
+fn dispose_self_resume_watch(context: &DagSchedulerContext, node_id: &DagNodeId) {
+    let watch = context
+        .state
+        .self_resume_watches
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(node_id);
+    if let Some(unsubscribe) = watch {
+        unsubscribe();
+    }
+}
+
+fn dispose_self_resume_watches(context: &DagSchedulerContext) {
+    let watches = std::mem::take(
+        &mut *context
+            .state
+            .self_resume_watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for unsubscribe in watches.into_values() {
+        unsubscribe();
+    }
+}
+
+// A scheduler that takes over a running run (recovery, re-entry) only arms watches through
+// attachment, which completed nodes never pass again: watch each completed node's task, and follow
+// one whose child already resumed on its own before this scheduler held the run.
+fn follow_completed_node_tasks(context: &DagSchedulerContext) {
+    for node in context.journal.snapshot().nodes {
+        let (DagNodeState::Completed, Some(task_id)) = (node.state, node.task_id.as_ref()) else {
+            continue;
+        };
+        watch_self_resume(context, &node.id, task_id);
+        let run_id = context.journal.snapshot().run_id;
+        let stored = crate::dag::results::read_dag_node_result_contents(
+            crate::dag::results::DagNodeResultReadInput {
+                store: &context.options.store,
+                run_id: &run_id,
+                node_id: &node.id,
+            },
+        );
+        let follows = task_record(context, task_id).is_some_and(|task| {
+            let resumed_live = !task.status.is_terminal() && is_self_resumed_run(&task);
+            resumed_live || ended_unfolded_resumed_run(&task, &run_id, &node.id, stored.as_ref())
+        });
+        if follows && let Err(error) = follow_self_resume(context, &node.id, task_id) {
+            utils::logger::log(
+                "senpi-task could not follow a self-resumed node task",
+                Some(&serde_json::json!({
+                    "runId": run_id,
+                    "nodeId": node.id,
+                    "error": error.to_string(),
+                })),
+            );
+        }
+    }
+}
+
+// Durable evidence that a completed node never folded its task's latest run, read from facts that
+// already exist: the task record marks that run as self-resumed (resumed_run_epoch == run_epoch) and
+// it ended either not completed (a node that folded it would not read completed) or completed with an
+// outcome other than what the node holds. "What the node holds" is everything a completed fold derives
+// from the task record and persists (the response artifact and the run_stats sidecar), derived for the
+// resumed run by the same function the fold writes with. Any difference, a missing persisted result
+// included, re-folds; only a byte-identical outcome is left alone. A still-live resumed run is followed
+// by the watch instead.
+fn ended_unfolded_resumed_run(
+    task: &TaskRecord,
+    run_id: &str,
+    node_id: &str,
+    stored: Option<&crate::dag::results::DagNodeResultContents>,
+) -> bool {
+    let Some(owner) = task.owner.as_ref() else {
+        return false;
+    };
+    if owner.run_id != run_id || owner.node_id != node_id || !is_self_resumed_run(task) {
+        return false;
+    }
+    if matches!(
+        task.status,
+        TaskStatus::Pending | TaskStatus::Running | TaskStatus::Paused
+    ) {
+        return false;
+    }
+    if task.status != TaskStatus::Completed {
+        return true;
+    }
+    let resumed = crate::dag::results::dag_node_result_contents(run_id, node_id, task);
+    stored != Some(&resumed)
+}
+
+// Follows the self-resume wakes that arrived while the run was settling; every other wake is kept.
+fn drain_self_resumes(
+    context: &DagSchedulerContext,
+) -> Result<(), crate::dag::store::DagStoreError> {
+    let mut kept = Vec::new();
+    let mut resumed = Vec::new();
+    {
+        let receiver = context
+            .state
+            .settlement_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while let Ok(wake) = receiver.try_recv() {
+            match wake {
+                SchedulerWake::SelfResumed(node_id, task_id) => resumed.push((node_id, task_id)),
+                other => kept.push(other),
+            }
+        }
+    }
+    for wake in kept {
+        let _ = context.state.settlement_tx.send(wake);
+    }
+    for (node_id, task_id) in resumed {
+        follow_self_resume(context, &node_id, &task_id)?;
+    }
+    Ok(())
+}
+
+// Whether this scheduler re-opens a node to follow a turn its child started on its own. Whether that
+// turn may run at all is the one decision the task manager's fence also asks (`self_resume_verdict`:
+// the node's current claim, a run neither settled, being cancelled nor stopped by the user).
+fn follow_self_resume(
+    context: &DagSchedulerContext,
+    node_id: &DagNodeId,
+    task_id: &str,
+) -> Result<(), crate::dag::store::DagStoreError> {
+    let snapshot = context.journal.snapshot();
+    if admission_stopped(context)
+        || cancellation_started(context)
+        || snapshot.status != crate::dag::types::DagRunStatus::Running
+    {
+        return Ok(());
+    }
+    let Some(task) = task_record(context, task_id) else {
+        return Ok(());
+    };
+    let Some(owner) = task.owner.as_ref() else {
+        return Ok(());
+    };
+    if owner.run_id != snapshot.run_id || &owner.node_id != node_id {
+        return Ok(());
+    }
+    if crate::dag::self_resume::self_resume_verdict(&snapshot, owner, task_id, false)
+        != crate::manager::types::OwnerResumeVerdict::Allow
+    {
+        return Ok(());
+    }
+    let Ok(node) = node_by_id(&snapshot, node_id) else {
+        return Ok(());
+    };
+    if node.task_id.as_deref() != Some(task_id) {
+        return Ok(());
+    }
+    let attached = context
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(node_id);
+    if attached {
+        context
+            .state
+            .self_resumed_nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(node_id.clone());
+        return Ok(());
+    }
+    if node.state != DagNodeState::Completed {
+        return Ok(());
+    }
+    transition_from(
+        context,
+        node_id,
+        DagNodeState::Completed,
+        DagNodeState::Running,
+        DagNodeTransitionReason::Resumed,
+    );
+    context
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(node_id.clone(), task_id.to_string());
+    spawn_wait_for(context, node_id.clone(), task_id.to_string());
     Ok(())
 }
 
@@ -1801,35 +2150,15 @@ fn settle_one(
             .recv();
         match wake {
             Ok(SchedulerWake::Settled(node_id, task_id, settlement)) => {
-                // A settlement for a task no longer attached to the node (a duplicate or a stale
-                // attempt) is not this run's wake.
-                let current = context
-                    .state
-                    .attached_task_ids
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&node_id)
-                    .cloned();
-                if current.as_deref() != Some(task_id.as_str()) {
-                    continue;
-                }
                 if admission_stopped(context) || cancellation_started(context) {
                     return Ok(false);
                 }
-                context
-                    .state
-                    .attached_task_ids
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&node_id);
-                match settlement {
-                    AttachedTaskSettlement::Error(message) => {
-                        fail_node(context, &node_id, DagNodeErrorCode::TaskError, &message)?
-                    }
-                    AttachedTaskSettlement::Record(record) => {
-                        fold_task_outcome(context, &node_id, *record)?
-                    }
+                if fold_settlement(context, node_id, task_id, settlement)? {
+                    return Ok(true);
                 }
+            }
+            Ok(SchedulerWake::SelfResumed(node_id, task_id)) => {
+                follow_self_resume(context, &node_id, &task_id)?;
                 return Ok(true);
             }
             Ok(SchedulerWake::ResidencyReleased(generation)) => {
@@ -1841,6 +2170,90 @@ fn settle_one(
             Err(_) => return Ok(false),
         }
     }
+}
+
+// Folds a settled attached child into its node; false when the settlement is not this run's wake.
+fn fold_settlement(
+    context: &DagSchedulerContext,
+    node_id: DagNodeId,
+    task_id: String,
+    settlement: AttachedTaskSettlement,
+) -> Result<bool, crate::dag::store::DagStoreError> {
+    // A settlement for a task no longer attached to the node (a duplicate or a stale attempt) is not
+    // this run's wake.
+    let current = context
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&node_id)
+        .cloned();
+    if current.as_deref() != Some(task_id.as_str()) {
+        return Ok(false);
+    }
+    // The child resumed on its own before this settlement was folded: it belongs to the earlier run,
+    // and the node follows the resumed one instead.
+    let resumed = context
+        .state
+        .self_resumed_nodes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&node_id);
+    if resumed {
+        spawn_wait_for(context, node_id, task_id);
+        return Ok(false);
+    }
+    context
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&node_id);
+    match settlement {
+        AttachedTaskSettlement::Error(message) => {
+            fail_node(context, &node_id, DagNodeErrorCode::TaskError, &message)?
+        }
+        AttachedTaskSettlement::Record(record) => fold_task_outcome(context, &node_id, *record)?,
+    }
+    Ok(true)
+}
+
+// Children that finished while later nodes were still being admitted are folded right away, so their
+// dependents start with the next pass instead of after the whole admission batch (#10057). Every other
+// wake is kept for the settle loop.
+fn fold_finished_children(
+    context: &DagSchedulerContext,
+) -> Result<bool, crate::dag::store::DagStoreError> {
+    if admission_stopped(context) || cancellation_started(context) {
+        return Ok(false);
+    }
+    let mut pending = Vec::new();
+    {
+        let receiver = context
+            .state
+            .settlement_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while let Ok(wake) = receiver.try_recv() {
+            pending.push(wake);
+        }
+    }
+    let mut folded = false;
+    for wake in pending {
+        match wake {
+            SchedulerWake::Settled(node_id, task_id, settlement) => {
+                folded |= fold_settlement(context, node_id, task_id, settlement)?;
+            }
+            SchedulerWake::SelfResumed(node_id, task_id) => {
+                follow_self_resume(context, &node_id, &task_id)?;
+                folded = true;
+            }
+            other => {
+                let _ = context.state.settlement_tx.send(other);
+            }
+        }
+    }
+    Ok(folded)
 }
 
 fn admission_stopped(context: &DagSchedulerContext) -> bool {
@@ -1888,10 +2301,119 @@ fn fold_task_outcome(
         return Ok(());
     }
     let failure = task_failure(status, error_message.as_deref());
+    let self_resumed = is_self_resumed_run(&retry_candidate);
+    if self_resumed {
+        flag_consumed_dependents(context, node_id, node_id);
+    }
     fail_node(context, node_id, failure.0, &failure.1)?;
+    // A self-resumed run is a continuation of output other nodes already consumed, not a fresh
+    // attempt: its outcome stays visible, typed infrastructure failures included (#10487).
+    if self_resumed {
+        return Ok(());
+    }
     context
         .infrastructure_retries
         .retry(node_id, &retry_candidate)
+}
+
+/// Whether the task's latest run is one its child started on its own.
+fn is_self_resumed_run(task: &TaskRecord) -> bool {
+    task.resumed_run_epoch == Some(task.notification.run_epoch as f64)
+}
+
+/// The one rule for "a completed node's result is no longer good" (#12134): every dependent that
+/// already consumed it - transitively - keeps its own outcome and carries a node flag naming the node.
+/// A dependent that has not run is left to the ordinary failed-dependency rule.
+fn flag_consumed_dependents(
+    context: &DagSchedulerContext,
+    node_id: &DagNodeId,
+    invalidated_by: &DagNodeId,
+) {
+    let snapshot = context.journal.snapshot();
+    let flagged: std::collections::BTreeSet<DagNodeId> = snapshot
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| match diagnostic {
+            crate::dag::types::DagDiagnostic::NodeFlag {
+                node_id,
+                invalidated_by: Some(_),
+                ..
+            } => Some(node_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let attached: std::collections::BTreeSet<DagNodeId> = context
+        .state
+        .attached_task_ids
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect();
+    let mut invalidated = vec![node_id.clone()];
+    let mut index = 0;
+    while index < invalidated.len() {
+        let dependency_id = invalidated[index].clone();
+        index += 1;
+        for node in &snapshot.nodes {
+            if invalidated.contains(&node.id) || !node.depends_on.contains(&dependency_id) {
+                continue;
+            }
+            if matches!(
+                node.state,
+                DagNodeState::Pending | DagNodeState::Blocked | DagNodeState::Skipped
+            ) {
+                continue;
+            }
+            // Scheduled without an attached task: denied residency, never admitted, consumed nothing.
+            if node.state == DagNodeState::Scheduled && !attached.contains(&node.id) {
+                continue;
+            }
+            invalidated.push(node.id.clone());
+            if flagged.contains(&node.id) {
+                continue;
+            }
+            if let Err(error) = context.journal.append(DagRunEventPayload::DiagnosticAdded {
+                diagnostic: crate::dag::types::DagDiagnostic::NodeFlag {
+                    node_id: node.id.clone(),
+                    message: format!(
+                        "input from {invalidated_by} was invalidated by its resumed failure; this node retains its own outcome"
+                    ),
+                    at: crate::shared::iso_from_ms((context.now)()),
+                    invalidated_by: Some(invalidated_by.clone()),
+                },
+            }) {
+                utils::logger::log(
+                    "senpi-task could not record an invalidated-input flag",
+                    Some(&serde_json::json!({
+                        "runId": snapshot.run_id,
+                        "nodeId": node.id,
+                        "error": error.to_string(),
+                    })),
+                );
+            }
+        }
+    }
+}
+
+/// A node that starts after a resumed failure flagged its inputs carries the same mark, and so do
+/// the dependents that consume it in turn.
+fn reflag_invalidated_inputs(context: &DagSchedulerContext, node_id: &DagNodeId) {
+    let snapshot = context.journal.snapshot();
+    let Ok(node) = node_by_id(&snapshot, node_id) else {
+        return;
+    };
+    for diagnostic in &snapshot.diagnostics {
+        if let crate::dag::types::DagDiagnostic::NodeFlag {
+            node_id: flagged_id,
+            invalidated_by: Some(invalidated_by),
+            ..
+        } = diagnostic
+            && node.depends_on.contains(flagged_id)
+        {
+            flag_consumed_dependents(context, flagged_id, invalidated_by);
+        }
+    }
 }
 
 fn apply_dependent_skip_cascade(

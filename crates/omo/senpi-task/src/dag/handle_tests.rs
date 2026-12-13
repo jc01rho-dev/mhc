@@ -815,3 +815,35 @@ fn given_malformed_wait_params_when_waited_then_invalid_arguments_is_raised_and_
         Some(DagRunStatus::Running)
     );
 }
+
+/// #11381: the wait surface's snapshots show the stop a settled run owes, like the manager's.
+#[test]
+fn given_a_settled_run_that_owes_a_stop_when_attached_then_the_snapshot_shows_it() {
+    let harness = fixture(vec![build_node(NodeSpec {
+        state: DagNodeState::Completed,
+        task_id: Some("task-plan"),
+        ..node("plan")
+    })]);
+    let handle = harness
+        .surface
+        .attach(&run_id(), PARENT_SESSION_ID)
+        .expect("attach");
+    assert_eq!(handle.snapshot().expect("snapshot").outstanding_stop, None);
+
+    harness
+        .surface
+        .set_outstanding_stop_source(Arc::new(|_record: &DagRunRecordV1| {
+            Some(crate::dag::types::DagOutstandingStop {
+                live_task_ids: vec!["task-live".to_string()],
+            })
+        }));
+
+    assert_eq!(
+        handle
+            .snapshot()
+            .expect("snapshot")
+            .outstanding_stop
+            .map(|owed| owed.live_task_ids),
+        Some(vec!["task-live".to_string()])
+    );
+}

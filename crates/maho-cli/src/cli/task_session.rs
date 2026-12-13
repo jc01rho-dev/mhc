@@ -429,6 +429,18 @@ impl NativeChild {
         }
     }
 
+    /// The session when it is open; never reopens one just to read its lifecycle.
+    fn live_session(&self) -> Option<Arc<maho_core::agent_session::AgentSession>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.disposed {
+            return None;
+        }
+        state.session.clone()
+    }
+
     fn ensure_session(&self) -> Result<Arc<maho_core::agent_session::AgentSession>, HostError> {
         {
             let state = self
@@ -489,6 +501,31 @@ where
         .map_err(|message| HostError { message })
 }
 
+/// The child's own async work as its session's lifecycle reports it: each live background source with
+/// its count and item labels, and the child tasks it still owns. A team member's residency source is
+/// not work a turn left pending.
+fn pending_work_of(
+    details: &[maho_core::session_activity::WakeSourceDetail],
+) -> Option<senpi_task::runners::async_work_hold::PendingAsyncWork> {
+    use senpi_task::runners::async_work_hold::{
+        MEMBER_RESIDENCY_WAKE_SOURCE, PendingAsyncWork, PendingAsyncWorkSource,
+    };
+    let mut work = PendingAsyncWork::default();
+    for detail in details {
+        let count = detail.active_count.max(0.0).ceil() as u32;
+        if detail.children {
+            work.children += count;
+        } else if detail.source != MEMBER_RESIDENCY_WAKE_SOURCE && count > 0 {
+            work.sources.push(PendingAsyncWorkSource {
+                source: detail.source.clone(),
+                active_count: count,
+                labels: detail.labels.clone(),
+            });
+        }
+    }
+    (!work.sources.is_empty() || work.children > 0).then_some(work)
+}
+
 impl ChildSession for NativeChild {
     fn priority_pairing_registry(
         &self,
@@ -538,6 +575,13 @@ impl ChildSession for NativeChild {
                 ))
                 .map_err(|message| HostError { message }),
         )
+    }
+    fn pending_async_work(&self) -> Option<senpi_task::runners::async_work_hold::PendingAsyncWork> {
+        let session = self.live_session()?;
+        pending_work_of(&session.wake_source_details())
+    }
+    fn is_idle(&self) -> Option<bool> {
+        self.live_session().map(|session| session.is_idle())
     }
     fn session_id(&self) -> String {
         self.session_id.clone()
@@ -1475,5 +1519,48 @@ mod tests {
             "child"
         );
         assert!(!parent_cwd.join("child-only.txt").exists());
+    }
+}
+
+#[cfg(test)]
+mod pending_work_tests {
+    use super::pending_work_of;
+    use maho_core::session_activity::WakeSourceDetail;
+
+    fn detail(source: &str, count: f64, children: bool, labels: &[&str]) -> WakeSourceDetail {
+        WakeSourceDetail {
+            source: source.to_string(),
+            active_count: count,
+            children,
+            labels: labels.iter().map(|label| label.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn given_no_live_wake_source_when_read_then_nothing_is_pending() {
+        assert_eq!(pending_work_of(&[]), None);
+    }
+
+    #[test]
+    fn given_background_sources_and_child_tasks_when_read_then_each_keeps_its_count_and_labels() {
+        let work = pending_work_of(&[
+            detail("child", 2.0, true, &[]),
+            detail("terminal", 3.0, false, &["tail", "build"]),
+        ])
+        .expect("work is pending");
+
+        assert_eq!(work.children, 2);
+        assert_eq!(work.sources.len(), 1);
+        assert_eq!(work.sources[0].source, "terminal");
+        assert_eq!(work.sources[0].active_count, 3);
+        assert_eq!(work.sources[0].labels, vec!["tail", "build"]);
+    }
+
+    #[test]
+    fn given_only_a_team_members_residency_source_when_read_then_nothing_is_pending() {
+        assert_eq!(
+            pending_work_of(&[detail("senpi-task-member", 1.0, false, &[])]),
+            None
+        );
     }
 }

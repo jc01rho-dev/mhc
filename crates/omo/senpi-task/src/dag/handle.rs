@@ -109,7 +109,7 @@ impl DagRunHandle {
     pub fn snapshot(&self) -> Result<DagRunSnapshot, DagWaitError> {
         self.surface
             .owned_record(&self.run_id, &self.parent_session_id)
-            .map(project_snapshot)
+            .map(|record| self.surface.project(record))
     }
 
     pub fn done(&self) -> Result<DagRunResult, DagWaitError> {
@@ -196,9 +196,23 @@ struct Inner {
     cancel: Option<DagCancel>,
     read_output: DagReadOutput,
     waiters: Mutex<HashMap<DagRunId, WaiterSlot>>,
+    outstanding_stop: Mutex<Option<crate::dag::manager::DagOutstandingStopSource>>,
 }
 
 impl Inner {
+    /// The snapshot of `record`, with the stop its run owes when a source for it is installed.
+    fn project(&self, record: DagRunRecordV1) -> DagRunSnapshot {
+        let source = self
+            .outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let outstanding_stop = source.and_then(|source| source(&record));
+        let mut snapshot = project_snapshot(record);
+        snapshot.outstanding_stop = outstanding_stop;
+        snapshot
+    }
+
     fn owned_record(
         &self,
         run_id: &DagRunId,
@@ -435,7 +449,7 @@ impl Inner {
         DagRunResult {
             run_id: record.run_id.clone(),
             status: record.status,
-            snapshot: project_snapshot(record),
+            snapshot: self.project(record),
             nodes,
         }
     }
@@ -494,11 +508,25 @@ pub fn create_dag_wait_surface(options: DagWaitSurfaceOptions) -> DagWaitSurface
             cancel: options.cancel,
             read_output,
             waiters: Mutex::new(HashMap::new()),
+            outstanding_stop: Mutex::new(None),
         }),
     }
 }
 
 impl DagWaitSurface {
+    /// Installs the reader of the stop a settled run owes (its live children no node runs), so the
+    /// snapshots this surface hands out show it like the manager's do.
+    pub fn set_outstanding_stop_source(
+        &self,
+        source: crate::dag::manager::DagOutstandingStopSource,
+    ) {
+        *self
+            .inner
+            .outstanding_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    }
+
     pub fn wait(
         &self,
         run_id: &DagRunId,
@@ -594,6 +622,7 @@ fn project_snapshot(record: DagRunRecordV1) -> DagRunSnapshot {
         diagnostics: record.diagnostics,
         amend_history: record.amend_history,
         lease_holder_pid: record.lease_holder_pid,
+        outstanding_stop: None,
     }
 }
 
