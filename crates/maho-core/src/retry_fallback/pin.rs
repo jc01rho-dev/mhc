@@ -142,7 +142,8 @@ mod tests {
     }
 
     /// senpi#7989: under the default `turn` policy a refusal pins nothing either, so every turn starts on the
-    /// chosen model; a staying policy keeps the refusal pin it had.
+    /// chosen model; a staying policy keeps the refusal pin it had - and keeps it through a later switch
+    /// for an unrelated reason, a hard error on the fallback ringing on.
     #[test]
     fn a_refusal_pins_only_under_a_staying_policy() {
         let turn = pin_after_switch(
@@ -157,5 +158,11 @@ mod tests {
         assert!(!turn.pinned_by_refusal && !turn.pinned);
         let staying_pin = pin_after_switch(None, &switch("a/m1", FallbackReason::Refusal, None));
         assert!(staying_pin.pinned_by_refusal && staying_pin.pinned);
+        let after_hard_error = pin_after_switch(
+            Some(&staying_pin),
+            &switch("a/m2", FallbackReason::HardError, None),
+        );
+        assert!(after_hard_error.pinned_by_refusal && after_hard_error.pinned);
+        assert_eq!(after_hard_error.original_selector, "a/m1");
     }
 }
