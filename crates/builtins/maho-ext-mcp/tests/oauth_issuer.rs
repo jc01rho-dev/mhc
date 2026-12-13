@@ -1044,7 +1044,11 @@ async fn a_refusal_other_than_a_spent_grant_or_client_keeps_the_record() {
     assert_eq!(error.oauth_error.as_deref(), Some("invalid_target"));
     assert!(error.oauth_error_description.as_deref().is_some());
     assert_eq!(
-        fixture.store().read().unwrap().map(|record| record.access_token),
+        fixture
+            .store()
+            .read()
+            .unwrap()
+            .map(|record| record.access_token),
         before.map(|record| record.access_token)
     );
 }
