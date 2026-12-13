@@ -21231,22 +21231,24 @@ mod request_prefix_admission {
             session.agent.set_model(model);
             session
         };
-        // The large schema tool is declared but no longer active, as after setActiveToolsByName.
+        // The large schema tool stays declared (state.declaredTools, senpi#2095) but is no longer
+        // active, as after setActiveToolsByName: the session never populates declared_tools on its
+        // own, so spell the declared set the registration left behind here.
         let deactivate_large_tool = |session: &AgentSession| {
             let agent = session.agent();
-            let declared = agent
-                .state()
+            let state = agent.state();
+            let declared = state
                 .declared_tools
                 .clone()
-                .expect("declared tools");
+                .unwrap_or_else(|| state.tools().to_vec());
             assert!(
                 declared
                     .iter()
                     .any(|tool| tool.tool.name == "large_schema_tool"),
                 "the large schema tool stays declared"
             );
-            let retained: Vec<AgentTool> = agent
-                .state()
+            agent.set_declared_tools(Some(declared));
+            let retained: Vec<AgentTool> = state
                 .tools()
                 .iter()
                 .filter(|tool| tool.tool.name != "large_schema_tool")
