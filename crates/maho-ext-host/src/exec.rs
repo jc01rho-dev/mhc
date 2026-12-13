@@ -78,7 +78,16 @@ pub async fn exec_command(
         }
         tokio::select! {
             result = child.wait(), if status.is_none() => {
-                let waited = result.map(|status| status.code().unwrap_or(0)).unwrap_or(1);
+                let waited = match &result {
+                    Ok(waited_status) => status_code(waited_status),
+                    Err(_) => 1,
+                };
+                #[cfg(unix)]
+                if let Ok(waited_status) = &result {
+                    if status_is_signaled(waited_status) {
+                        killed = true;
+                    }
+                }
                 status = Some(waited);
                 exit_drain_deadline = Some(tokio::time::Instant::now() + IDLE_GRACE);
             }
@@ -124,7 +133,7 @@ pub async fn exec_command(
                         reaped
                             .ok()
                             .and_then(Result::ok)
-                            .map(|status| status.code().unwrap_or(0))
+                            .map(|reaped_status| status_code(&reaped_status))
                             .unwrap_or(1),
                     );
                 }
@@ -186,4 +195,17 @@ fn signal_group(group: Option<u32>, signal: nix::sys::signal::Signal) {
     {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-raw), signal);
     }
+}
+/// Whether a waited status reports death by signal rather than a plain exit code, so the
+/// termination path's kill is not mistaken for a normal exit when the child dies by signal.
+#[cfg(unix)]
+fn status_is_signaled(status: &std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().is_some()
+}
+/// The exit code `ExecResult.code` carries: the child's code when it exited normally, 1 when it
+/// died by signal or could not be waited (there is no code to report), matching the wait arms.
+#[cfg(unix)]
+fn status_code(status: &std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
 }

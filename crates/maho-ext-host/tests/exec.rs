@@ -114,20 +114,6 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
         ready.display(),
         marker.display()
     );
-    // Wait for the descendant's readiness before starting exec_command, whose timeout would
-    // otherwise SIGTERM the group before the trap is installed.
-    {
-        let ready_path = ready.clone();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async move {
-            loop {
-                if ready_path.exists() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await;
-    }
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         exec_command(
@@ -142,6 +128,18 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
     )
     .await
     .expect("the group kill must end the call even while a descendant holds the pipes");
+    // The descendant only exists once exec_command spawned it, so readiness can only be awaited
+    // after exec_command started. A timeout here fails the test instead of racing the kill.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if ready.exists() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("descendant readiness");
     let descendant = std::fs::read_to_string(&marker)
         .ok()
         .and_then(|text| text.trim().parse::<i32>().ok())

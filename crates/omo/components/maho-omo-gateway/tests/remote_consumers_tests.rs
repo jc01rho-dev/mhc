@@ -43,6 +43,7 @@ use maho_omo_gateway::thread::remote::remote_ops::{
 };
 use maho_omo_gateway::thread::store::{GatewayStoreOptions, create_gateway_store};
 use maho_omo_gateway::thread::types::{AdmissionLedger, GatewayEndpointKind, Provenance};
+use maho_omo_gateway::thread::worktree::thread_worktree::{GitResult, GitRun};
 use maho_omo_gateway::thread::worktree::worktree_rpc::{
     THREAD_WORKTREE_RPC, answer_worktree_request,
 };
@@ -54,6 +55,40 @@ const CALLER: &str = "dur-caller";
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A deterministic git stub for the far-worktree handler: it answers the five calls
+/// `create_thread_worktree` makes (toplevel, branch format, base commit, branch existence,
+/// add) without spawning git, so the reply cannot race the call timeout.
+fn stub_git(repo: &str, sha: &str) -> GitRun {
+    let repo = repo.to_owned();
+    let sha = sha.to_owned();
+    Box::new(move |args: &[&str], _cwd: &str| {
+        let ok = |stdout: &str| GitResult {
+            exit: Some(0),
+            timed_out: false,
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+        };
+        match args {
+            ["rev-parse", "--show-toplevel"] => ok(&repo),
+            ["check-ref-format", "--branch", _] => ok(""),
+            ["rev-parse", "--verify", "--quiet", _] => ok(&sha),
+            ["show-ref", "--verify", "--quiet", _] => GitResult {
+                exit: Some(1),
+                timed_out: false,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            ["worktree", "add", "-b", _, _, _] => ok(""),
+            _ => GitResult {
+                exit: Some(1),
+                timed_out: false,
+                stdout: String::new(),
+                stderr: format!("stub git: unexpected {args:?}"),
+            },
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -1559,7 +1594,11 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
                 if rpc_type == "extension_request"
                     && rpc.get("name").and_then(Value::as_str) == Some(THREAD_WORKTREE_RPC)
                 {
-                    let data = answer_worktree_request(&rpc["data"], &far_root_str, None);
+                    let data = answer_worktree_request(
+                        &rpc["data"],
+                        &far_root_str,
+                        Some(&stub_git(&repo_for_open, "abc123")),
+                    );
                     Some(Reply::Data(json!({
                         "state": "engine_applied",
                         "receipt": data,
