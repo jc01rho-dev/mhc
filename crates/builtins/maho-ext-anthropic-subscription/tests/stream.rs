@@ -34,12 +34,19 @@ async fn turn(frame: serde_json::Value, resident: bool) -> maho_ai::types::Assis
     turn_after(&[], frame, resident).await
 }
 
-/// One native turn whose fixture prints `prelude` after the replay and before `frame`.
-async fn turn_after(
+/// One native turn in flight: the fixture directory and the extension live as long as its stream.
+struct NativeTurn {
+    _directory: tempfile::TempDir,
+    extension: AnthropicSubscriptionExtension,
+    stream: maho_ai::types::AssistantMessageEventStream,
+}
+
+/// Starts one native turn whose fixture prints `prelude` after the replay and before `frame`.
+fn native_turn(
     prelude: &[serde_json::Value],
     mut frame: serde_json::Value,
     resident: bool,
-) -> maho_ai::types::AssistantMessage {
+) -> NativeTurn {
     let directory = tempfile::tempdir().expect("directory");
     let executable = directory.path().join("claude");
     frame["user_message_uuid"] = serde_json::Value::Null;
@@ -77,7 +84,6 @@ async fn turn_after(
         directory.path().join("agent"),
         BTreeMap::new(),
     );
-    let registry = extension.registry.clone();
     let options = resident.then(|| {
         let mut options = maho_ai::types::SimpleStreamOptions::default();
         options.stream.session_id = Some("resident".into());
@@ -96,7 +102,22 @@ async fn turn_after(
         },
         options,
     );
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), stream.result())
+    NativeTurn {
+        _directory: directory,
+        extension,
+        stream,
+    }
+}
+
+/// One native turn whose fixture prints `prelude` after the replay and before `frame`.
+async fn turn_after(
+    prelude: &[serde_json::Value],
+    frame: serde_json::Value,
+    resident: bool,
+) -> maho_ai::types::AssistantMessage {
+    let turn = native_turn(prelude, frame, resident);
+    let registry = turn.extension.registry.clone();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), turn.stream.result())
         .await
         .expect("bounded native turn")
         .expect("output");
@@ -993,4 +1014,292 @@ async fn turning_resume_mode_off_closes_the_resident_process() {
         .close_all()
         .await
         .expect("cleanup");
+}
+
+/// senpi a204138bf9 (`anthropic-subscription-output-limit-continuation.test.ts`): Claude Code's output-limit recovery
+/// streams a second Anthropic response inside one query when the first stops at its output cap, and a retried request
+/// restarts one the same way. Every response numbers its blocks from zero and reports its usage from zero, and a restart
+/// can arrive while the earlier block is still open. The real lane, behind the real text-tool-call recovery middleware,
+/// presents the responses as one assistant message with a sequential event protocol.
+mod output_limit_continuation {
+    use super::*;
+    use maho_ai::tool_call_middleware::recovery_stream_wrapper::{
+        InvokeRecoveryOptions, wrap_stream_with_invoke_recovery,
+    };
+    use maho_ai::types::AssistantMessageEvent as Event;
+    use maho_ext_anthropic_subscription::stream_events::RESPONSE_RESTART_DIAGNOSTIC;
+    use serde_json::{Value, json};
+
+    fn stream_event(event: Value) -> Value {
+        json!({"type":"stream_event","event":event,"parent_tool_use_id":null,"uuid":"evt","session_id":"s"})
+    }
+
+    fn message_start(id: &str, cache_read: u64) -> Value {
+        stream_event(
+            json!({"type":"message_start","message":{"id":id,"usage":{"input_tokens":2,"output_tokens":0,"cache_read_input_tokens":cache_read,"cache_creation_input_tokens":100}}}),
+        )
+    }
+
+    fn thinking_start(index: u64) -> Value {
+        stream_event(
+            json!({"type":"content_block_start","index":index,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        )
+    }
+
+    fn thinking_delta(index: u64, text: &str) -> Value {
+        stream_event(
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":text}}),
+        )
+    }
+
+    fn block_stop(index: u64) -> Value {
+        stream_event(json!({"type":"content_block_stop","index":index}))
+    }
+
+    fn thinking_block(index: u64, text: &str) -> Vec<Value> {
+        vec![
+            thinking_start(index),
+            thinking_delta(index, text),
+            stream_event(
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":format!("sig-{index}")}}),
+            ),
+            block_stop(index),
+        ]
+    }
+
+    fn text_block(index: u64, text: &str) -> Vec<Value> {
+        vec![
+            stream_event(
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":""}}),
+            ),
+            stream_event(
+                json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}),
+            ),
+            block_stop(index),
+        ]
+    }
+
+    fn message_end(stop_reason: &str, output_tokens: u64) -> Vec<Value> {
+        vec![
+            stream_event(
+                json!({"type":"message_delta","delta":{"stop_reason":stop_reason},"usage":{"output_tokens":output_tokens}}),
+            ),
+            stream_event(json!({"type":"message_stop"})),
+        ]
+    }
+
+    /// Claude Code's meta prompt before the continuation response.
+    fn nudge() -> Value {
+        json!({"type":"user","message":{"role":"user","content":"Output token limit hit. Resume directly — no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened."},"parent_tool_use_id":null,"uuid":"nudge-1","session_id":"s","isMeta":true})
+    }
+
+    /// The continuation response: one thinking block, then the visible answer.
+    fn continuation() -> Vec<Value> {
+        [
+            vec![message_start("msg-2", 515_000)],
+            thinking_block(0, "resumed reasoning"),
+            text_block(1, "Done."),
+            message_end("end_turn", 50),
+        ]
+        .concat()
+    }
+
+    fn result() -> Value {
+        json!({"type":"result","subtype":"success","result":"Done.","stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":64_050,"cache_read_input_tokens":1_003_121,"cache_creation_input_tokens":200}})
+    }
+
+    struct Scenario {
+        name: &'static str,
+        messages: Vec<Value>,
+        thinking: &'static [&'static str],
+        restarts: &'static [u64],
+    }
+
+    fn scenarios() -> Vec<Scenario> {
+        vec![
+            Scenario {
+                name: "a continuation after a response the cap stopped between blocks",
+                messages: [
+                    vec![message_start("msg-1", 488_121)],
+                    thinking_block(0, "long reasoning"),
+                    thinking_block(1, "more reasoning"),
+                    message_end("max_tokens", 64_000),
+                    vec![nudge()],
+                    continuation(),
+                ]
+                .concat(),
+                thinking: &["long reasoning", "more reasoning", "resumed reasoning"],
+                restarts: &[0],
+            },
+            Scenario {
+                name: "a continuation after a response the cap stopped inside a block",
+                messages: [
+                    vec![message_start("msg-1", 488_121)],
+                    thinking_block(0, "long reasoning"),
+                    vec![thinking_start(1), thinking_delta(1, "cut mid-")],
+                    message_end("max_tokens", 64_000),
+                    vec![nudge()],
+                    continuation(),
+                ]
+                .concat(),
+                thinking: &["long reasoning", "cut mid-", "resumed reasoning"],
+                restarts: &[1],
+            },
+            Scenario {
+                name: "a restarted response while its first block is still open",
+                messages: [
+                    vec![message_start("msg-1", 488_121)],
+                    thinking_block(0, "long reasoning"),
+                    message_end("max_tokens", 64_000),
+                    vec![
+                        nudge(),
+                        message_start("msg-2a", 515_000),
+                        thinking_start(0),
+                        thinking_delta(0, "lost attempt"),
+                    ],
+                    continuation(),
+                ]
+                .concat(),
+                thinking: &["long reasoning", "lost attempt", "resumed reasoning"],
+                restarts: &[0, 1],
+            },
+            Scenario {
+                name: "a block re-emitted at the same index without the open block's stop",
+                messages: [
+                    vec![
+                        message_start("msg-1", 488_121),
+                        thinking_start(0),
+                        thinking_delta(0, "first"),
+                        thinking_start(0),
+                        thinking_delta(0, "second"),
+                        block_stop(0),
+                    ],
+                    text_block(1, "Done."),
+                    message_end("end_turn", 50),
+                ]
+                .concat(),
+                thinking: &["first", "second"],
+                restarts: &[],
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_restarted_response_streams_one_sequential_assistant_message() {
+        let read = serde_json::from_value::<maho_ai::types::Tool>(json!({"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}))
+            .expect("tool");
+        for scenario in scenarios() {
+            let name = scenario.name;
+            let turn = native_turn(&scenario.messages, result(), false);
+            let wrapped = wrap_stream_with_invoke_recovery(
+                turn.stream.clone(),
+                vec![read.clone()],
+                InvokeRecoveryOptions::default(),
+            );
+            let events = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut events = Vec::new();
+                while let Ok(Some(event)) = wrapped.next().await {
+                    events.push(event);
+                }
+                events
+            })
+            .await
+            .expect("bounded native turn");
+            let errors: Vec<Option<String>> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Error { error, .. } => Some(error.error_message.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+            let message = wrapped.result().await.expect("message");
+            assert_eq!(message.stop_reason, StopReason::Stop, "{name}");
+            let thinking: Vec<&str> = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Thinking(block) => Some(block.thinking.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(thinking, scenario.thinking, "{name}");
+            let texts: Vec<&str> = message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text(block) => Some(block.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts, ["Done."], "{name}");
+            let thinking_starts: Vec<usize> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::ThinkingStart { content_index, .. } => Some(*content_index),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                thinking_starts,
+                (0..scenario.thinking.len()).collect::<Vec<_>>(),
+                "{name}"
+            );
+            let ends = events
+                .iter()
+                .filter(|event| matches!(event, Event::ThinkingEnd { .. } | Event::TextEnd { .. }))
+                .count();
+            assert_eq!(ends, scenario.thinking.len() + 1, "{name}");
+            // One diagnostic per later response: how many SDK-left-open blocks the provider had to end for it.
+            let output = turn.stream.result().await.expect("provider output");
+            let restarts: Vec<&serde_json::Map<String, Value>> = output
+                .diagnostics
+                .iter()
+                .flatten()
+                .filter(|diagnostic| diagnostic.kind == RESPONSE_RESTART_DIAGNOSTIC)
+                .filter_map(|diagnostic| diagnostic.details.as_ref())
+                .collect();
+            let closed: Vec<u64> = restarts
+                .iter()
+                .filter_map(|details| details.get("closedBlocks").and_then(Value::as_u64))
+                .collect();
+            assert_eq!(closed, scenario.restarts, "{name}");
+            if let Some(first) = restarts.first() {
+                assert_eq!(
+                    first.get("previousStopReason").and_then(Value::as_str),
+                    Some("length"),
+                    "{name}"
+                );
+            }
+            turn.extension
+                .registry
+                .lock()
+                .await
+                .close_all()
+                .await
+                .expect("cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_terminal_result_bills_the_query_while_the_latest_response_stays_the_request_context()
+     {
+        let scenario = scenarios().into_iter().next().expect("scenario");
+        let output = turn_after(&scenario.messages, result(), false).await;
+        let usage = &output.usage;
+        assert_eq!(
+            (
+                usage.input,
+                usage.output,
+                usage.cache_read,
+                usage.cache_write
+            ),
+            (4, 64_050, 1_003_121, 200)
+        );
+        assert_eq!(usage.total_tokens, 4 + 64_050 + 1_003_121 + 200);
+        let Some(Some(request)) = &usage.context_usage else {
+            panic!("request context usage");
+        };
+        assert_eq!((request.input, request.output), (2 + 515_000 + 100, 50));
+    }
 }

@@ -313,3 +313,119 @@ async fn a_successful_stop_is_not_reported_on_a_stale_context() {
         "stale ctx reports nothing"
     );
 }
+
+/// A UI with no actions/on_idle_escape capability — the host surface senpi#4050 guards against
+/// (`ctx.ui.onTerminalInput` missing). It implements only the required `ExtensionUi` methods;
+/// `on_idle_escape` falls back to the trait default (`Ok(None)`).
+struct NoIdleEscapeUi;
+impl maho_ext_api::ExtensionUi for NoIdleEscapeUi {
+    fn select<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn confirm<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn input<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
+    fn set_status(&self, _: &str, _: Option<&str>) {}
+    fn set_widget(
+        &self,
+        _: &str,
+        _: Option<maho_ext_api::WidgetContent>,
+        _: maho_ext_api::ExtensionWidgetOptions,
+    ) {
+    }
+    fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+    fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+    fn set_title(&self, _: &str) {}
+    fn paste_to_editor(&self, _: &str) {}
+    fn set_editor_text(&self, _: &str) {}
+    fn get_editor_text(&self) -> String {
+        String::new()
+    }
+    fn custom(
+        &self,
+        _: maho_ext_api::ComponentFactory,
+        _: maho_ext_api::CustomUiOptions,
+    ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::JsonValue> {
+        Box::pin(async { Err("UI unavailable".into()) })
+    }
+    fn theme(&self) -> maho_ext_api::Theme {
+        maho_ext_api::Theme::default()
+    }
+}
+
+// senpi#4050, issue-4050-goal-wait-input.test.ts: "starts a %s host without terminal-input
+// capability" for tui/rpc/print. The fork's idle-Escape registration is the guarded subscription:
+// a host without the capability yields no unsubscribe and no failure in every mode. Only the TUI
+// consults the capability; rpc and print register nothing before reaching it, which the contrast
+// with a capable host below pins down.
+#[test]
+fn starts_each_host_mode_without_idle_escape_capability() {
+    for mode in [
+        maho_ext_api::ExtensionMode::Tui,
+        maho_ext_api::ExtensionMode::Rpc,
+        maho_ext_api::ExtensionMode::Print,
+    ] {
+        let mut context = crate::test_context::context();
+        context.mode = mode;
+        context.ui = Arc::new(NoIdleEscapeUi);
+        // Precondition: this host really has no idle-Escape capability to subscribe to.
+        assert!(
+            context
+                .ui
+                .on_idle_escape(Arc::new(|| true))
+                .expect("host without the capability must not fail")
+                .is_none(),
+            "{mode:?} host offers no idle-Escape surface"
+        );
+        let monitor = Arc::new(Mutex::new(
+            crate::monitor_continuation::MonitorAwareGoalContinuation::default(),
+        ));
+        let unsubscribe = crate::wait_interrupt::register_goal_wait_interrupt(
+            context,
+            monitor,
+            Arc::new(|_| -> maho_ext_api::ExtensionFuture<'static, ()> {
+                Box::pin(async { Ok(()) })
+            }),
+        );
+        assert!(
+            unsubscribe.is_none(),
+            "{mode:?} host without the capability registers nothing and does not fail"
+        );
+        // Contrast: the same mode with a host that has the capability.
+        let mut capable = crate::test_context::context();
+        capable.mode = mode;
+        let registered = crate::wait_interrupt::register_goal_wait_interrupt(
+            capable,
+            Arc::new(Mutex::new(
+                crate::monitor_continuation::MonitorAwareGoalContinuation::default(),
+            )),
+            Arc::new(|_| -> maho_ext_api::ExtensionFuture<'static, ()> {
+                Box::pin(async { Ok(()) })
+            }),
+        );
+        assert_eq!(
+            registered.is_some(),
+            mode == maho_ext_api::ExtensionMode::Tui,
+            "{mode:?}: only the TUI subscribes when the capability is there"
+        );
+    }
+}
