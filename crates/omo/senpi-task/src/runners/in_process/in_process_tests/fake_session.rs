@@ -32,6 +32,7 @@ struct FakeState {
     pending_work: Option<PendingAsyncWork>,
     idle: Option<bool>,
     hold_timing: Option<HoldTiming>,
+    pending_polls: usize,
 }
 
 pub(super) type OnPrompt = Box<dyn Fn() + Send + Sync>;
@@ -84,6 +85,11 @@ impl FakeSession {
 
     pub(super) fn set_pending_work(&self, work: Option<PendingAsyncWork>) {
         self.lock().pending_work = work;
+    }
+
+    /// How often the hold asked the session for its pending work.
+    pub(super) fn pending_polls(&self) -> usize {
+        self.lock().pending_polls
     }
 
     pub(super) fn set_idle(&self, idle: Option<bool>) {
@@ -182,7 +188,9 @@ impl ChildSession for FakeSession {
     }
 
     fn pending_async_work(&self) -> Option<PendingAsyncWork> {
-        self.lock().pending_work.clone()
+        let mut state = self.lock();
+        state.pending_polls += 1;
+        state.pending_work.clone()
     }
 
     fn is_idle(&self) -> Option<bool> {

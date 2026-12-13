@@ -353,14 +353,15 @@ fn hold_once(
         if state.turn != turn || state.aborted || state.disposed {
             return Held::Gone;
         }
+        // Armed by the turn that ended (or by the woken turn that ended before this hold): events
+        // seen since then are kept, so a wake that raced this call is not lost.
         state.holding = true;
-        state.woken = false;
-        state.woken_done = false;
-        state.activity = 0;
-        state.observation = TurnObservation {
-            baseline,
-            ..TurnObservation::default()
-        };
+        if !state.woken {
+            state.observation = TurnObservation {
+                baseline,
+                ..TurnObservation::default()
+            };
+        }
     }
     let release = |tracked: &Tracked| tracked.lock().holding = false;
     let mut seen_activity = 0;
@@ -382,9 +383,11 @@ fn hold_once(
                 return Held::Gone;
             }
             if state.woken_done {
-                state.holding = false;
                 let woken = turn_outcome(session, &state.observation, completion);
                 state.observation = TurnObservation::default();
+                state.woken = false;
+                state.woken_done = false;
+                state.activity = 0;
                 return Held::Woken(woken);
             }
             if state.activity != seen_activity {
@@ -653,10 +656,21 @@ impl InProcessChildHandle {
                     Ok(()) => turn_outcome(session.as_ref(), &state.observation, completion),
                 };
                 state.observation = TurnObservation::default();
+                // From here a turn the work's completion starts is observed, whatever the session
+                // reports next: the hold is armed before the lock is given up.
+                if matches!(outcome, RunnerOutcome::Completed { .. }) {
+                    state.holding = true;
+                    state.woken = false;
+                    state.woken_done = false;
+                    state.activity = 0;
+                }
                 outcome
             };
             let outcome = if matches!(outcome, RunnerOutcome::Completed { .. }) {
-                hold_for_async_work(session.as_ref(), &tracked, turn, completion, outcome)
+                let held =
+                    hold_for_async_work(session.as_ref(), &tracked, turn, completion, outcome);
+                tracked.lock().holding = false;
+                held
             } else {
                 outcome
             };

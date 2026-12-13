@@ -103,8 +103,19 @@ pub fn dag_owner_resume_fence(
         let Some(owner) = task.owner.as_ref() else {
             return OwnerResumeVerdict::Allow;
         };
-        let Ok(Some(run)) = store.read_checkpoint::<DagRunRecordV1>(&owner.run_id) else {
-            return OwnerResumeVerdict::Allow;
+        let run = match store.read_checkpoint::<DagRunRecordV1>(&owner.run_id) {
+            Ok(Some(run)) => run,
+            // A run this store does not know is not judged.
+            Ok(None) => return OwnerResumeVerdict::Allow,
+            // A run that cannot be read may be stopped or settled: the turn is held, never allowed.
+            Err(error) => {
+                return OwnerResumeVerdict::Hold {
+                    reason: format!(
+                        "its DAG run \"{}\" could not be read: {error}",
+                        owner.run_id
+                    ),
+                };
+            }
         };
         let verdict = self_resume_verdict(&run, owner, &task.task_id, cancelling(&owner.run_id));
         if matches!(verdict, OwnerResumeVerdict::Hold { .. }) && run.status == DagRunStatus::Paused

@@ -506,7 +506,10 @@ fn start_held_child(
     fake.wait_prompt_calls(1);
     fake.emit(&assistant_end("still watching the build", "stop", None));
     fake.resolve_prompt();
-    crate::manager::manager_tests::fakes::wait_until("the turn to be held", || handle.holding());
+    // The hold read the pending work and confirmed it once: it is running its confirmations.
+    crate::manager::manager_tests::fakes::wait_until("the turn to be held", || {
+        handle.holding() && fake.pending_polls() >= 2
+    });
     handle
 }
 

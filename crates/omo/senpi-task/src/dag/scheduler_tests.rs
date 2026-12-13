@@ -1897,3 +1897,52 @@ fn given_a_child_that_finished_during_admission_when_the_batch_checks_then_its_n
     assert!(is_runnable(&snapshot, &"b".to_string()));
     assert!(!fold_finished_children(context).expect("nothing left to fold"));
 }
+
+/// #12134: a node scheduled for admission whose dependency stopped being completed meanwhile (its
+/// child resumed on its own) returns to pending instead of starting on the earlier result.
+#[test]
+fn given_a_scheduled_node_whose_dependency_was_taken_back_when_it_is_rechecked_then_it_waits_again()
+{
+    let fixture = fixture(definition(vec![node("a", &[]), node("b", &["a"])]), 5);
+    let context = &fixture.scheduler;
+    context
+        .journal
+        .append(DagRunEventPayload::RunStarted { generation: 1 })
+        .expect("run started");
+    transition(
+        context,
+        &"a".to_string(),
+        DagNodeState::Running,
+        DagNodeTransitionReason::Started,
+    );
+    transition(
+        context,
+        &"b".to_string(),
+        DagNodeState::Scheduled,
+        DagNodeTransitionReason::Scheduled,
+    );
+    let snapshot = context.journal.snapshot();
+
+    assert!(!still_admissible(context, &snapshot, &"b".to_string()));
+
+    let after = context.journal.snapshot();
+    assert_eq!(
+        node_by_id(&after, &"b".to_string()).expect("node").state,
+        DagNodeState::Pending
+    );
+
+    transition(
+        context,
+        &"a".to_string(),
+        DagNodeState::Completed,
+        DagNodeTransitionReason::Succeeded,
+    );
+    transition(
+        context,
+        &"b".to_string(),
+        DagNodeState::Scheduled,
+        DagNodeTransitionReason::Scheduled,
+    );
+    let ready = context.journal.snapshot();
+    assert!(still_admissible(context, &ready, &"b".to_string()));
+}

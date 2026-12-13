@@ -1410,6 +1410,14 @@ fn admit_frontier(
         let mut in_pass: std::collections::BTreeSet<DagNodeId> = queue.iter().cloned().collect();
         let mut refreshed: Option<DagRunRecordV1> = None;
         while let Some(node_id) = queue.pop_front() {
+            // A stopped or cancelled run starts nothing further; the nodes already started stay.
+            if admission_stopped(context) && !cancellation_started(context) {
+                resolve_admission_idle(context);
+                return Ok(false);
+            }
+            if cancellation_started(context) {
+                break;
+            }
             if fold_finished_children(context)? {
                 // A fold can unblock dependents: they start before the rest of the batch.
                 let fresh = context.journal.snapshot();
@@ -1442,6 +1450,11 @@ fn admit_frontier(
                 refreshed = Some(context.journal.snapshot());
             }
             let current = refreshed.as_ref().unwrap_or(&snapshot);
+            // A child that resumed on its own while this batch ran took a dependency back from
+            // completed: the node waits for it again instead of starting on the earlier result.
+            if !still_admissible(context, current, &node_id) {
+                continue;
+            }
             let (spec, policy_failure) = start_spec(context, current, &node_id);
             let result = if let Some(message) = policy_failure {
                 Err(message)
