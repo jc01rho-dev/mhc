@@ -438,6 +438,82 @@ fn get_session_context_settings(path: &[&Value]) -> ContextSettings {
     }
 }
 
+/// senpi policy-refusal-exchange.ts `refusedTurnIndexes` (senpi#7989): indexes of every message in a
+/// turn a provider policy refusal ended - from the input that started the turn to the next input,
+/// tool calls with their results. Replaying the refused input makes every later request refused
+/// again, on any model, so no request, compaction or summary may carry it. The refusal is recognized
+/// from the recorded message alone, so a session written before the refusal was marked recovers on
+/// load. Only user/assistant/toolResult roles are exchange messages.
+pub fn refused_turn_indexes(messages: &[Value]) -> std::collections::HashSet<usize> {
+    fn close_turn(
+        messages: &[Value],
+        turn_start: usize,
+        turn_refused: bool,
+        end: usize,
+        refused: &mut std::collections::HashSet<usize>,
+    ) {
+        if !turn_refused {
+            return;
+        }
+        for index in turn_start..end {
+            let role = messages
+                .get(index)
+                .and_then(|message| message.get("role"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(role, "user" | "assistant" | "toolResult") {
+                refused.insert(index);
+            }
+        }
+    }
+    let mut refused = std::collections::HashSet::new();
+    let mut turn_start = 0usize;
+    let mut turn_refused = false;
+    for (index, message) in messages.iter().enumerate() {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if role == "user" {
+            close_turn(messages, turn_start, turn_refused, index, &mut refused);
+            turn_start = index;
+            turn_refused = false;
+        } else if role == "assistant" && is_classifier_refusal_json(message) {
+            turn_refused = true;
+        }
+    }
+    close_turn(
+        messages,
+        turn_start,
+        turn_refused,
+        messages.len(),
+        &mut refused,
+    );
+    refused
+}
+
+/// The refusal a recorded assistant message carries, read from its provider fields only: typed
+/// `stopDetails`, the error text of a provider error, and the local-failure mark (senpi#7989).
+fn is_classifier_refusal_json(message: &Value) -> bool {
+    let stop_reason = message.get("stopReason").and_then(Value::as_str);
+    let typed = message
+        .get("stopDetails")
+        .and_then(|details| details.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind, "refusal" | "sensitive"));
+    if typed {
+        return matches!(stop_reason, Some("error" | "toolUse"));
+    }
+    stop_reason == Some("error")
+        && message.get("failureSource").and_then(Value::as_str) != Some("local")
+        && message
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                maho_ai::utils::stop_details::message_has_policy_refusal_wording(text)
+            })
+}
+
 pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
     match entry_type(entry) {
         "message" => {
@@ -639,6 +715,15 @@ fn build_session_context_from_path<'a>(
             crate::retained_message_projection::project_retained_messages(&retained_messages);
     }
     let mut repaired = retained_messages.into_iter();
+    // senpi policy-refusal-exchange.ts (senpi#7989): a policy-refused turn never reaches the model
+    // again, also in a session file an earlier engine wrote - replaying the refused input makes every
+    // later request refused again, on any model. The transcript keeps the messages.
+    let refused = refused_turn_indexes(
+        &projected
+            .iter()
+            .flat_map(|(_, messages)| messages.iter().cloned())
+            .collect::<Vec<_>>(),
+    );
     let (entry_ids, messages) = projected
         .into_iter()
         .flat_map(|(entry, messages)| {
@@ -662,6 +747,9 @@ fn build_session_context_from_path<'a>(
                 })
                 .collect::<Vec<_>>()
         })
+        .enumerate()
+        .filter(|(index, _)| !refused.contains(index))
+        .map(|(_, pair)| pair)
         .unzip();
     SessionContext {
         messages,
@@ -6768,5 +6856,107 @@ mod discard_header_only_file_tests {
         manager.append_message(json!({"role": "user", "content": "hi", "timestamp": 1}));
         assert!(!manager.discard_header_only_file());
         assert!(exists(&file));
+    }
+}
+
+#[cfg(test)]
+mod policy_refusal_exchange_tests {
+    use super::*;
+
+    fn user(text: &str) -> Value {
+        json!({"role": "user", "content": text, "timestamp": 0})
+    }
+
+    fn assistant(text: &str) -> Value {
+        serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+            text,
+            Default::default(),
+        ))
+        .expect("assistant")
+    }
+
+    fn refusal() -> Value {
+        serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::Error),
+                error_message: Some("The model refused to complete the request".to_owned()),
+                stop_details: Some(maho_ai::types::AssistantStopDetails::Refusal {
+                    explanation: None,
+                }),
+                ..Default::default()
+            },
+        ))
+        .expect("refusal")
+    }
+
+    /// senpi policy-refusal-exchange.ts: a refused turn is its input, everything after it up to the
+    /// next input, and the refusal itself. The turn before it is untouched.
+    #[test]
+    fn marks_the_input_tools_and_results_of_a_refused_turn_only() {
+        let messages = [
+            user("earlier task"),
+            assistant("earlier answer"),
+            user("flagged task"),
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": "t", "name": "read", "arguments": {}}], "timestamp": 2}),
+            json!({"role": "toolResult", "toolCallId": "t", "content": [], "timestamp": 3}),
+            refusal(),
+            user("later task"),
+            assistant("later answer"),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [2, 3, 4, 5]);
+    }
+
+    /// A refused last turn has no following input to close it: it ends the message list.
+    #[test]
+    fn a_refused_turn_at_the_end_is_still_marked() {
+        let messages = [
+            user("earlier"),
+            assistant("answer"),
+            user("flagged"),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [2, 3]);
+    }
+
+    /// A complete reply that merely mentions the classifier wording is ordinary content.
+    #[test]
+    fn a_reply_that_quotes_the_wording_marks_nothing() {
+        let messages = [
+            user("explain"),
+            assistant("The log said: Cyber safeguards flagged this message."),
+        ];
+        assert!(refused_turn_indexes(&messages).is_empty());
+    }
+
+    /// senpi#7989: a policy block delivered as error text, with no typed stop details, still marks
+    /// its turn - the recorded message alone is enough to recognize it on load.
+    #[test]
+    fn a_wording_only_refusal_without_typed_details_marks_its_turn() {
+        let messages = [
+            user("flagged task"),
+            json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Cyber safeguards flagged this message. (invalid_request)", "timestamp": 1}),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        assert_eq!(refused, [0, 1].into_iter().collect());
+    }
+
+    /// The same wording on a locally-marked failure is local code reporting, not a classifier's
+    /// verdict, so its turn stays.
+    #[test]
+    fn a_locally_marked_failure_with_the_wording_marks_nothing() {
+        let messages = [
+            user("task"),
+            json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Cyber safeguards flagged this message.", "failureSource": "local", "timestamp": 1}),
+        ];
+        assert!(refused_turn_indexes(&messages).is_empty());
     }
 }

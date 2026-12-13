@@ -1038,6 +1038,22 @@ pub enum ProviderDiagnosticCategory {
     Unknown,
 }
 
+impl ProviderDiagnosticCategory {
+    /// The serde wire value (`snake_case`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::RateLimit => "rate_limit",
+            Self::Quota => "quota",
+            Self::ContextLimit => "context_limit",
+            Self::InvalidRequest => "invalid_request",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::Network => "network",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderDiagnosticEvidence {
