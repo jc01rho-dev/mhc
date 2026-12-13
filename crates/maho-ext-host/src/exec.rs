@@ -78,7 +78,8 @@ pub async fn exec_command(
         }
         tokio::select! {
             result = child.wait(), if status.is_none() => {
-                status = Some(result.map(|status| status.code().unwrap_or(0)).unwrap_or(1));
+                let waited = result.map(|status| status.code().unwrap_or(0)).unwrap_or(1);
+                status = Some(waited);
                 exit_drain_deadline = Some(tokio::time::Instant::now() + IDLE_GRACE);
             }
             result = async { stdout.as_mut().expect("open stdout").read(&mut out_buffer).await }, if stdout.is_some() => {

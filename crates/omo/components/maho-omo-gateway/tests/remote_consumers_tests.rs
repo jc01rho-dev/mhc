@@ -31,6 +31,7 @@ use maho_omo_gateway::thread::errors::thread_tool_failure;
 use maho_omo_gateway::thread::host_view::{
     SessionCommandPort, ThreadHost, ThreadHostSession, ThreadHostView,
 };
+use maho_omo_gateway::thread::remote::agentd::link::DEFAULT_CALL_TIMEOUT;
 use maho_omo_gateway::thread::remote::agentd::{AgentdClient, AgentdPeer, AgentdPorts};
 use maho_omo_gateway::thread::remote::ports::{
     RemoteCommandOutcome, RemoteLocateOutcome, RemoteLookupOutcome, RemoteSessionRow,
@@ -1580,7 +1581,7 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
         let client = Arc::new(
             AgentdClient::with_peers("test-node", vec![make_peer("b", &daemon, dir.path())])
                 .with_peer_label("b", "studio")
-                .with_call_timeout(Duration::from_secs(10)),
+                .with_call_timeout(DEFAULT_CALL_TIMEOUT),
         );
         let component = build_component(dir.path(), client);
         let args = json!({

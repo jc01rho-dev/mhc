@@ -103,11 +103,31 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
     let held = tokio::net::unix::pipe::OpenOptions::new()
         .open_receiver(&hold)
         .expect("open the hold fifo for reading");
+    // The descendant signals readiness only after it has duplicated the FIFO write end and
+    // installed its TERM ignore, so the group's SIGTERM cannot arrive before either took effect.
+    // The outer double quotes keep the inner single quotes for the descendant shell; the TERM
+    // trap is written with double quotes so the empty action survives both shells.
+    let ready = scratch.path().join("descendant.ready");
     let script = format!(
-        "exec 3>{}; sh -c 'exec 4>&3; trap '' TERM; while :; do :; done' & echo $! > {}; wait",
+        "exec 3>{}; sh -c \"exec 4>&3 3>&-; trap \\\"\\\" TERM; echo ready > {}; while :; do :; done\" & echo $! > {}; wait",
         hold.display(),
+        ready.display(),
         marker.display()
     );
+    // Wait for the descendant's readiness before starting exec_command, whose timeout would
+    // otherwise SIGTERM the group before the trap is installed.
+    {
+        let ready_path = ready.clone();
+        let _ = tokio::time::timeout(Duration::from_secs(5), async move {
+            loop {
+                if ready_path.exists() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
     let result = tokio::time::timeout(
         Duration::from_secs(10),
         exec_command(
