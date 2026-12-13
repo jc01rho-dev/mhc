@@ -3038,6 +3038,18 @@ impl SessionManager {
             .reduce(reducer, &ManagerHistory(self))
     }
 
+    /// `reduce_history` for a fold the caller keys itself (senpi#7600): an extension-side `'static` reducer is
+    /// addressed by its own address, and its state lives in this session for as long as the history does.
+    pub(crate) fn reduce_history_keyed<S: Clone + Send + 'static>(
+        &self,
+        key: usize,
+        initial: fn() -> S,
+        add: fn(&mut S, &Value),
+    ) -> S {
+        self.history_reductions
+            .reduce_keyed(key, initial, add, &ManagerHistory(self))
+    }
+
     fn appended_since(&self, count: usize) -> Option<Vec<Value>> {
         if count < self.verbatim_from_count {
             return None;

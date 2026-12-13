@@ -272,18 +272,10 @@ pub fn register_session_hooks(
             Box::pin(async move {
                 let mut service = service.lock().await;
                 service.begin_session()?;
-                // PERF-DIVERGENCE(senpi mcp service): upstream copies every session entry and then
-                // keeps the marker candidates; this visits the entries one at a time and keeps only
-                // the candidates. Same candidates, same restored tools.
+                // senpi#7600: the session folds its history into the promotions it holds and keeps them across
+                // extension generations, so a reload folds only the entries appended since.
                 if service.needs_history_scan()? {
-                    let mut candidates = Vec::new();
-                    ctx.session_manager.for_each_entry(&mut |entry| {
-                        if crate::engine::marker_candidates::may_hold_activation_marker(&entry.data)
-                        {
-                            candidates.push(entry.data);
-                        }
-                    });
-                    service.maybe_rehydrate_from_history(&candidates)?;
+                    service.maybe_rehydrate_from_session_history(ctx.session_manager.as_ref())?;
                 }
                 Ok(maho_ext_api::EventResult::None)
             })

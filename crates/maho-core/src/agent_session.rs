@@ -1929,6 +1929,17 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
                 .with_session_manager(|manager| manager.current_context().messages)
         })
     }
+    fn reduce_history_memoized(
+        &self,
+        key: usize,
+        initial: fn() -> Value,
+        add: fn(&mut Value, &Value),
+    ) -> Value {
+        self.session.upgrade().map_or_else(initial, |inner| {
+            AgentSession { inner }
+                .with_session_manager(|manager| manager.reduce_history_keyed(key, initial, add))
+        })
+    }
     fn for_each_entry(&self, visit: &mut dyn FnMut(maho_ext_api::SessionEntry)) {
         if let Some(inner) = self.session.upgrade() {
             AgentSession { inner }.with_session_manager(|manager| {

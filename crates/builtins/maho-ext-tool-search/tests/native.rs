@@ -338,6 +338,27 @@ fn mcp_document() -> maho_ext_tool_search::engine::document::ToolSearchDocument 
         registration_id: "mcp:docs".into(),
     }
 }
+fn mcp_document_named(name: &str) -> maho_ext_tool_search::engine::document::ToolSearchDocument {
+    maho_ext_tool_search::engine::document::ToolSearchDocument {
+        name: name.into(),
+        label: name.into(),
+        aliases: vec![],
+        description: Some("documentation".into()),
+        search_text: None,
+        keywords: vec![],
+        source: maho_ext_tool_search::engine::document::ToolSearchSource::Mcp,
+        group: "docs".into(),
+        owner_label: "server".into(),
+        registration_id: format!("mcp:docs/{name}"),
+    }
+}
+fn mcp_docs_tool(name: &str) -> ToolInfo {
+    let mut tool = read_docs_tool();
+    tool.name = name.into();
+    tool.label = name.into();
+    tool.allow_lazy_activation = true;
+    tool
+}
 #[derive(Default)]
 struct TestSessionActions {
     active: std::sync::Mutex<Vec<String>>,
@@ -670,4 +691,176 @@ async fn session_shutdown_handler_retires_the_service_with_its_reason() {
             )
         );
     }
+}
+
+/// A session whose history is a live vector, standing in for the real manager's memoized fold (senpi#7600): the fold
+/// state survives one extension generation and the next, and `visits`/`materialized` count what a replay reads.
+struct FoldingSession {
+    entries: std::sync::Mutex<Vec<maho_ext_api::SessionEntry>>,
+    state: std::sync::Mutex<Option<serde_json::Value>>,
+    /// Entries the fold has already added, so a later fold only visits what was appended.
+    folded: std::sync::Mutex<usize>,
+    visits: std::sync::atomic::AtomicUsize,
+    /// Entries the fold handed to `add`, across every generation.
+    added: std::sync::atomic::AtomicUsize,
+    materialized: std::sync::atomic::AtomicUsize,
+}
+impl FoldingSession {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            entries: std::sync::Mutex::new(Vec::new()),
+            state: std::sync::Mutex::new(None),
+            folded: std::sync::Mutex::new(0),
+            visits: std::sync::atomic::AtomicUsize::new(0),
+            added: std::sync::atomic::AtomicUsize::new(0),
+            materialized: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+    fn append(&self, content: String) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = format!("entry-{}", entries.len());
+        entries.push(maho_ext_api::SessionEntry {
+            id: id.clone(),
+            parent_id: None,
+            timestamp: "0".into(),
+            kind: "message".into(),
+            data: serde_json::json!({"type":"message","id":id,"message":{"role":"user","content":content}}),
+        });
+    }
+}
+impl maho_ext_api::ToolSessionManager for FoldingSession {
+    fn session_id(&self) -> &str {
+        "folding-session"
+    }
+    fn session_file(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+impl maho_ext_api::SessionManager for FoldingSession {
+    fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.materialized
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.get_entries()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+    /// The real manager's memo: a fold the session keeps across extension generations, folding only the entries
+    /// appended since the last fold.
+    fn reduce_history_memoized(
+        &self,
+        _key: usize,
+        initial: fn() -> serde_json::Value,
+        add: fn(&mut serde_json::Value, &serde_json::Value),
+    ) -> serde_json::Value {
+        self.visits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut folded = self
+            .folded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = state.get_or_insert_with(initial);
+        for entry in &entries[*folded..] {
+            add(state, &entry.data);
+            self.added.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        *folded = entries.len();
+        state.clone()
+    }
+}
+
+/// One extension generation: a fresh service, its MCP feed, and the replay a session_start runs.
+async fn replay_in_a_new_generation(
+    catalog: &std::sync::Arc<Catalog>,
+    session: &FoldingSession,
+) -> Vec<String> {
+    let (runtime, service, _api) = mcp_service(catalog);
+    let restored = {
+        let mut service = service.lock().await;
+        service
+            .feed(
+                vec![
+                    mcp_document_named("mcp_docs_a"),
+                    mcp_document_named("mcp_docs_b"),
+                ],
+                std::sync::Arc::new(|_| Ok(())),
+            )
+            .expect("feed");
+        assert!(
+            service
+                .needs_history_scan()
+                .expect("a new generation replays"),
+            "every generation replays its history"
+        );
+        service
+            .maybe_rehydrate_from_session_history(session)
+            .expect("replay")
+    };
+    drop(runtime);
+    restored
+}
+
+/// senpi#7600: a session keeps the promotions it has seen, so a reload restores the ones from before it and only
+/// folds the entries appended since instead of reading the whole history again.
+#[tokio::test]
+async fn a_reload_restores_promotions_from_the_session_fold_without_rereading_the_history() {
+    use maho_ext_tool_search::engine::marker::{ToolActivationIdentity, emit_activation_marker};
+    let catalog = std::sync::Arc::new(Catalog::with(vec![read_docs_tool()]));
+    let session = FoldingSession::new();
+    let marker = |name: &str| {
+        emit_activation_marker(&[ToolActivationIdentity {
+            name: name.into(),
+            registration_id: format!("mcp:docs/{name}"),
+        }])
+        .expect("marker")
+    };
+    session.append(format!("{} mcp_docs_a", marker("mcp_docs_a")));
+    session.append("kept".into());
+
+    assert_eq!(
+        replay_in_a_new_generation(&catalog, &session).await,
+        vec!["mcp_docs_a".to_owned()]
+    );
+
+    // The reload appends one more promotion, then a new generation restores both without rereading the history.
+    session.append(format!("{} mcp_docs_b", marker("mcp_docs_b")));
+    let materialized_before = session
+        .materialized
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let mut restored = replay_in_a_new_generation(&catalog, &session).await;
+    restored.sort();
+    assert_eq!(
+        restored,
+        vec!["mcp_docs_a".to_owned(), "mcp_docs_b".to_owned()],
+        "both generations of promotions are restored"
+    );
+    assert_eq!(
+        session
+            .materialized
+            .load(std::sync::atomic::Ordering::SeqCst),
+        materialized_before,
+        "a replay folds the session's own state, never a fresh read of the whole history"
+    );
+    // Two entries on the first generation, one on the second: the reload folds only what was appended since.
+    assert_eq!(session.added.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

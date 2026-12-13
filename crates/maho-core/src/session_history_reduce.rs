@@ -63,7 +63,23 @@ impl HistoryReductions {
         reducer: &'static HistoryReducer<S>,
         source: &dyn HistorySource,
     ) -> S {
-        let key = std::ptr::from_ref(reducer) as usize;
+        self.reduce_keyed(
+            std::ptr::from_ref(reducer) as usize,
+            reducer.initial,
+            reducer.add,
+            source,
+        )
+    }
+
+    /// `reduce` for a fold the caller keys itself (senpi#7600): the extension-side fold is a `'static` object whose
+    /// address is its key, so its state is memoized exactly like a core reducer's.
+    pub fn reduce_keyed<S: Clone + Send + 'static>(
+        &self,
+        key: usize,
+        initial: fn() -> S,
+        add: fn(&mut S, &Value),
+        source: &dyn HistorySource,
+    ) -> S {
         let generation = source.generation();
         let count = source.count();
         // Taking the memo out first means a fold that panics leaves none behind: the next call starts over.
@@ -84,14 +100,14 @@ impl HistoryReductions {
             }
             if let Some(appended) = source.appended_since(previous.count) {
                 for entry in &appended {
-                    (reducer.add)(&mut state, entry);
+                    add(&mut state, entry);
                 }
                 self.store(key, generation, count, &state);
                 return state;
             }
         }
-        let mut state = (reducer.initial)();
-        source.visit_all(&mut |entry| (reducer.add)(&mut state, &entry));
+        let mut state = initial();
+        source.visit_all(&mut |entry| add(&mut state, &entry));
         self.store(key, generation, count, &state);
         state
     }

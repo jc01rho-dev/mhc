@@ -1490,6 +1490,22 @@ pub trait SessionManager: ToolSessionManager {
     ) -> JsonValue {
         self.get_entries().iter().fold(initial, &mut *reduce)
     }
+    /// Folds a keyed, memoized fold over the whole history (senpi#7600): the session keeps the state across
+    /// extension generations, so a later replay folds only the entries appended since. `key` addresses the fold's
+    /// state; a host that cannot memoize answers by folding `get_entries()` once.
+    fn reduce_history_memoized(
+        &self,
+        key: usize,
+        initial: fn() -> JsonValue,
+        add: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        self.get_entries()
+            .iter()
+            .fold(initial(), |mut state, entry| {
+                add(&mut state, &entry.data);
+                state
+            })
+    }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         None
     }

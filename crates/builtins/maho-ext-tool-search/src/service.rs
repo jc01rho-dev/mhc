@@ -5,7 +5,9 @@ use crate::{
             normalize_tool_name, tokenize_tool_text,
         },
         document::{ToolSearchDocument, ToolSearchSource},
-        marker::{RehydratableToolSearchDocument, derive_extension_registration_id, rehydrate},
+        marker::{
+            RehydratableToolSearchDocument, derive_extension_registration_id, rehydrate_markers,
+        },
     },
     tool::{HiddenToolHint, TOOL_SEARCH_TOOL_NAME},
 };
@@ -240,6 +242,56 @@ impl ToolSearchService {
     pub fn needs_history_scan(&mut self) -> Result<bool, ExtensionFailure> {
         self.refresh_extension_docs()?;
         Ok(self.history_scanned_generation != Some(self.registry_generation))
+    }
+    /// `maybe_rehydrate_from_session_history` (senpi#7600): the session folds its history into the promotions it
+    /// holds and keeps them across extension generations, so a later replay reads only the entries appended since.
+    /// A host without the memo folds the entries it has once.
+    pub fn maybe_rehydrate_from_session_history(
+        &mut self,
+        history: &dyn maho_ext_api::SessionManager,
+    ) -> Result<Vec<String>, ExtensionFailure> {
+        let catalog = self.get_catalog()?;
+        if catalog.is_empty() || self.history_scanned_generation == Some(self.registry_generation) {
+            return Ok(vec![]);
+        }
+        self.history_scanned_generation = Some(self.registry_generation);
+        let state = history.reduce_history_memoized(
+            crate::activation_history::activation_markers_key(),
+            crate::activation_history::activation_markers_initial,
+            crate::activation_history::activation_markers_add,
+        );
+        let markers = crate::activation_history::activation_markers_of(&state);
+        Ok(self.rehydrate_markers(&markers, &catalog)?)
+    }
+    fn rehydrate_markers(
+        &mut self,
+        markers: &[crate::engine::marker::ParsedActivationMarker],
+        catalog: &[ToolSearchDocument],
+    ) -> Result<Vec<String>, ExtensionFailure> {
+        let docs = self.rehydratable_docs(catalog);
+        let restored = rehydrate_markers(markers, &docs);
+        if !restored.is_empty() {
+            self.activate_names(&restored, catalog)?;
+        }
+        Ok(restored)
+    }
+    fn rehydratable_docs(
+        &self,
+        catalog: &[ToolSearchDocument],
+    ) -> BTreeMap<String, RehydratableToolSearchDocument> {
+        catalog
+            .iter()
+            .map(|doc| {
+                (
+                    doc.name.clone(),
+                    RehydratableToolSearchDocument {
+                        registration_id: doc.registration_id.clone(),
+                        source: doc.source,
+                        allow_lazy_activation: Some(true),
+                    },
+                )
+            })
+            .collect()
     }
     pub fn maybe_rehydrate_from_history(
         &mut self,

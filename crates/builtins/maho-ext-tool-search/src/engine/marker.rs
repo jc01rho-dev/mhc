@@ -137,8 +137,17 @@ pub fn rehydrate(
     messages: &[Value],
     docs: &BTreeMap<String, RehydratableToolSearchDocument>,
 ) -> Vec<String> {
+    rehydrate_markers(&parse_activation_markers(messages), docs)
+}
+
+/// `rehydrate` over already-parsed markers (upstream `restoreActivationMarkers`, senpi#7600): the session's fold holds
+/// the markers, so a replay restores from them without re-reading the history.
+pub fn rehydrate_markers(
+    markers: &[ParsedActivationMarker],
+    docs: &BTreeMap<String, RehydratableToolSearchDocument>,
+) -> Vec<String> {
     let mut restored = BTreeSet::new();
-    for marker in parse_activation_markers(messages) {
+    for marker in markers {
         match marker {
             ParsedActivationMarker::V2(activations) => {
                 for a in activations {
