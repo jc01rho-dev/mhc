@@ -24062,7 +24062,7 @@ impl AgentSession {
                 // The inputs stay queued, as before this refusal; the run still settles.
                 self.session_logger.warn(
                     "pending_input_hold_refusal_unrecorded",
-                    Some(&std::collections::BTreeMap::from([(
+                    Some(&serde_json::Map::from_iter([(
                         "error".to_owned(),
                         json!(error),
                     )])),

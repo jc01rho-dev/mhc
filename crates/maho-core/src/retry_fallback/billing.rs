@@ -5,7 +5,7 @@ pub fn is_billing_error_message(message: Option<&str>) -> bool {
     static PATTERN: OnceLock<Result<Regex, regex::Error>> = OnceLock::new();
     // senpi#4712: a pool refusal's account names are display-only, so they are never classified.
     let message = super::classification_text::fallback_classification_text(message);
-    message.is_some_and(|message| PATTERN.get_or_init(||Regex::new(r"(?i)credit[- ]balance|insufficient[_ -]quota|\bbilling\b|purchase credits|credits[-_ ]required|credits are required|usage_limit_reached|usage_not_included|usage limit has been reached")).as_ref().is_ok_and(|pattern|pattern.is_match(message)))
+    message.is_some_and(|message| PATTERN.get_or_init(||Regex::new(r"(?i)credit[- ]balance|insufficient[_ -]quota|\bbilling\b|purchase credits|credits[-_ ]required|credits are required|usage_limit_reached|usage_not_included|usage limit has been reached")).as_ref().is_ok_and(|pattern|pattern.is_match(&message)))
 }
 
 #[cfg(test)]
