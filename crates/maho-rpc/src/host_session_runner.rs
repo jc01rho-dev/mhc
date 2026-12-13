@@ -245,7 +245,9 @@ async fn ensure_for_open(
     .await;
     let ensured = match ensured {
         Ok(ensured) => ensured,
-        Err(error @ EnsureHostError::Stopping { .. }) => {
+        Err(
+            error @ (EnsureHostError::Stopping { .. } | EnsureHostError::EndpointOccupied { .. }),
+        ) => {
             let mut entries = vec![
                 ("reason", Value::from(error.reason())),
                 ("socket", socket.as_str().into()),

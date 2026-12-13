@@ -17,7 +17,8 @@ use sha2::{Digest, Sha256};
 use crate::pending_input_journal::{JournalSession, SessionPendingInputJournal};
 use crate::pending_input_projection::{PendingInputProjection, PendingInputState};
 use crate::pending_input_session_port::{
-    ClientMessageIdOf, SessionQueuedInputPortOptions, create_session_queued_input_port,
+    ClientMessageIdOf, SessionQueuedInputPort, SessionQueuedInputPortOptions,
+    create_session_queued_input_port,
 };
 use crate::pending_input_store::{
     PENDING_INPUT_TRANSITION, PendingInputChange, PendingInputError, PendingInputJournal,
@@ -179,10 +180,10 @@ pub struct SessionPendingInputs {
     store_opening: Mutex<Option<StoreOpening>>,
     /// The store once its open finished; the synchronous guard in `AgentSession` reads it.
     opened_store: Arc<Mutex<Option<Arc<PendingInputStore>>>>,
-    port: Mutex<Option<Arc<dyn QueuedInputPort>>>,
+    port: Mutex<Option<Arc<SessionQueuedInputPort>>>,
     attempts: Arc<AtomicU64>,
     /// Bumped synchronously by every clear, so a change can tell a clear it raced from a real divergence.
-    clears: AtomicU64,
+    clears: Arc<AtomicU64>,
 }
 
 type EnqueueSlot = Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>;
@@ -200,7 +201,7 @@ impl SessionPendingInputs {
             opened_store: Arc::new(Mutex::new(None)),
             port: Mutex::new(None),
             attempts: Arc::new(AtomicU64::new(0)),
-            clears: AtomicU64::new(0),
+            clears: Arc::new(AtomicU64::new(0)),
         });
         let journaled = inputs
             .options
@@ -587,6 +588,34 @@ impl SessionPendingInputs {
         })
     }
 
+    /// Whether a failed claim or release holds this exact message until the next claim: the native queue no
+    /// longer has it, so an edit or removal of a still-queued input applies to that copy instead (senpi#4045).
+    pub fn holds_retained(&self, message: &AgentMessage) -> bool {
+        self.port
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|port| port.holds_retained(message))
+    }
+
+    /// Edits the copy a failed claim or release holds, keeping its reservation (senpi#4045).
+    pub fn replace_retained(&self, message: &AgentMessage, next: &AgentMessage) -> bool {
+        self.port
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|port| port.replace_retained(message, next))
+    }
+
+    /// Removes the copy a failed claim or release holds, so the next claim sends nothing for it (senpi#4045).
+    pub fn remove_retained(&self, message: &AgentMessage) -> bool {
+        self.port
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|port| port.remove_retained(message))
+    }
+
     /// The agent's queue port. Before the store opens nothing identified is queued, so it drains natively.
     pub fn queued_input_port(self: &Arc<Self>) -> Arc<dyn QueuedInputPort> {
         Arc::new(SessionPort {
@@ -655,7 +684,7 @@ impl SessionPendingInputs {
         opening
     }
 
-    async fn open_port(&self) -> Result<Option<Arc<dyn QueuedInputPort>>, PendingInputError> {
+    async fn open_port(&self) -> Result<Option<Arc<SessionQueuedInputPort>>, PendingInputError> {
         let Some(opening) = self.opening() else {
             return Ok(None);
         };
@@ -667,6 +696,7 @@ impl SessionPendingInputs {
         if port.is_none() {
             let attempts = self.attempts.clone();
             let lifetime_id = self.lifetime_id.clone();
+            let clears = self.clears.clone();
             *port = Some(create_session_queued_input_port(
                 SessionQueuedInputPortOptions {
                     store,
@@ -679,6 +709,7 @@ impl SessionPendingInputs {
                         )
                     }),
                     client_message_id_of: self.options.client_message_id_of.clone(),
+                    clear_generation: Some(Arc::new(move || clears.load(Ordering::SeqCst))),
                 },
             ));
         }
