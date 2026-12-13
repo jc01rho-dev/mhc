@@ -325,14 +325,18 @@ impl QueuedInputPort for SessionQueuedInputPort {
                     let pending: Vec<AgentMessage> = {
                         let held = lock_retained(&retained);
                         held.iter()
-                            .find(|(held_queue, entry)| *held_queue == queue && entry.restorable())
+                            .find(|(held_queue, entry)| {
+                                *held_queue == queue && (entry.restorable)()
+                            })
                             .map(|(_, entry)| entry.messages.clone())
                             .unwrap_or_default()
                     };
                     let fenced: Vec<AgentMessage> = {
                         let held = lock_retained(&retained);
                         held.iter()
-                            .find(|(held_queue, entry)| *held_queue == queue && !entry.restorable())
+                            .find(|(held_queue, entry)| {
+                                *held_queue == queue && !(entry.restorable)()
+                            })
                             .map(|(_, entry)| entry.messages.clone())
                             .unwrap_or_default()
                     };
