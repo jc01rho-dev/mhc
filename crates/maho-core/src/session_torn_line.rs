@@ -31,24 +31,31 @@ pub(crate) fn is_whole_entry(value: &Value) -> bool {
     ) && has_timestamp
 }
 
-/// Cap on candidate `{` positions tried per line. Each attempt reparses a suffix, so an unbounded
-/// scan is quadratic on a line dense with nested `{`; a committed entry sits within the last few
-/// candidates because only nested objects of the fragment itself can follow it backwards.
-const MAX_TORN_PREFIX_CANDIDATES: usize = 64;
+/// Cap on candidates whose parse runs to the line end unclosed. Those are the costly attempts (each reads the
+/// rest of the line); a closed nested object fails at its trailing bytes and is cheap, and walking past those is
+/// how the start of a large entry is reached, so they are not counted. An unclosed structural candidate also means
+/// nothing further left can parse to the line end, so the cap never changes what is recovered.
+const MAX_UNCLOSED_CANDIDATES: usize = 64;
 
 /// The entry that follows an unparsable prefix on `line`, with the byte index it starts at, or `None`
 /// when the line holds none. Call it only for a line that failed to parse whole.
 pub(crate) fn entry_after_torn_prefix(line: &str) -> Option<(Value, usize)> {
     let mut search_from = line.len();
-    let mut tried = 0usize;
+    let mut unclosed = 0usize;
     while let Some(found) = line[..search_from].rfind('{') {
-        if found == 0 || tried >= MAX_TORN_PREFIX_CANDIDATES {
+        if found == 0 {
             return None;
         }
-        tried += 1;
-        if let Ok(value) = serde_json::from_str::<Value>(&line[found..]) {
+        match serde_json::from_str::<Value>(&line[found..]) {
             // Anything that starts further left would have to close after this value, past the line end.
-            return is_whole_entry(&value).then_some((value, found));
+            Ok(value) => return is_whole_entry(&value).then_some((value, found)),
+            Err(error) if error.classify() == serde_json::error::Category::Eof => {
+                unclosed += 1;
+                if unclosed >= MAX_UNCLOSED_CANDIDATES {
+                    return None;
+                }
+            }
+            Err(_) => {}
         }
         search_from = found;
     }
@@ -127,12 +134,23 @@ mod tests {
     }
 
     #[test]
-    fn bounds_the_candidate_scan_on_a_brace_dense_line() {
-        // 200 nested opens before the entry: the scan stops at the candidate cap instead of
-        // reparsing every suffix, and the entry beyond the cap is not recovered.
-        let entry = json!({"type": "custom", "id": "b", "parentId": "a", "timestamp": "t"});
-        let mut line = "{".repeat(200);
-        line.push_str(&serde_json::to_string(&entry).expect("serialize entry"));
+    fn recovers_an_entry_holding_more_objects_than_the_unclosed_cap() {
+        // A large entry (here 100 nested objects) is reached by walking past its own closed objects first.
+        let items: Vec<Value> = (0..100).map(|i| json!({"i": i})).collect();
+        let entry =
+            json!({"type": "custom", "id": "b", "parentId": "a", "timestamp": "t", "data": items});
+        let line = format!(
+            "{}{}",
+            "{\"type\":\"custom\",\"id\":\"torn\",\"data\":{\"kept\":fal",
+            serde_json::to_string(&entry).expect("serialize entry")
+        );
+        let (recovered, _) = entry_after_torn_prefix(&line).expect("large entry after torn prefix");
+        assert_eq!(recovered, entry);
+    }
+
+    #[test]
+    fn rejects_a_line_of_unclosed_objects() {
+        let line = "{\"a\":".repeat(20_000);
         assert_eq!(entry_after_torn_prefix(&line), None);
     }
 }
