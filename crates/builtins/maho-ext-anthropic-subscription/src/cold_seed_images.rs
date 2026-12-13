@@ -2,6 +2,183 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub const MAX_REPLAYED_HISTORY_IMAGES: usize = 8;
+/// Decoded bytes of history images one native-frame replay re-sends at most, well under the API request limit.
+pub const MAX_REPLAYED_HISTORY_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
+/// How many of `distinct` images (first-occurrence order) a frame replay cuts: none until the count reaches twice
+/// the target, then a multiple of the target, so the newest `MAX_REPLAYED_HISTORY_IMAGES` to `2x - 1` stay. The cut is a
+/// function of the append-only count alone, so appending history moves it once per `MAX_REPLAYED_HISTORY_IMAGES` new
+/// images, never per image, and every rebuild in between sends the same prefix bytes (senpi#1977).
+fn frame_cut_count(distinct: usize) -> usize {
+    if distinct < 2 * MAX_REPLAYED_HISTORY_IMAGES {
+        return 0;
+    }
+    MAX_REPLAYED_HISTORY_IMAGES
+        * ((distinct - MAX_REPLAYED_HISTORY_IMAGES) / MAX_REPLAYED_HISTORY_IMAGES)
+}
+
+/// Images that start before the byte cut: when the kept images exceed the byte cap, whole half-cap chunks of the
+/// cumulative byte range are cut, oldest first. Chunk edges are fixed points of the append-only sequence, so the cut
+/// moves once per half cap of new image bytes, not on every image.
+fn frame_byte_cut(sizes: &[usize]) -> usize {
+    let total: usize = sizes.iter().sum();
+    if total <= MAX_REPLAYED_HISTORY_IMAGE_BYTES {
+        return 0;
+    }
+    let chunk = MAX_REPLAYED_HISTORY_IMAGE_BYTES / 2;
+    let cut_bytes = (total - MAX_REPLAYED_HISTORY_IMAGE_BYTES).div_ceil(chunk) * chunk;
+    let mut start = 0;
+    let mut cut = 0;
+    for size in sizes {
+        if start >= cut_bytes {
+            break;
+        }
+        start += size;
+        cut += 1;
+    }
+    cut
+}
+
+/// The image policy of a native-frame cold seed (senpi#1977). Images stay where they were returned, inside their own
+/// turn, so no history label is needed and none is answered-dropped. Every decision depends only on earlier history:
+/// the first copy of identical bytes is sent and later copies become the `duplicate` note; past twice the image
+/// target the oldest images (tool images before the user's own) become the `capped` note in steps of the target; a
+/// byte cap cuts the oldest in half-cap steps; undecodable data becomes the `unreadable` note. The final user
+/// message is not history and is never passed here. Returns the replacement content for each history index that
+/// holds an image.
+pub fn frame_history_images(
+    messages: &[Value],
+    custom: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<usize, Value> {
+    let mut occurrences = Vec::new();
+    for (mi, message) in messages.iter().enumerate() {
+        let origin = match message["role"].as_str() {
+            Some("user") => Origin::User,
+            Some("toolResult") => Origin::Tool {
+                name: sdk_name(message["toolName"].as_str().unwrap_or("tool"), custom),
+                id: message["toolCallId"].as_str().unwrap_or("").into(),
+            },
+            _ => continue,
+        };
+        let Some(content) = message["content"].as_array() else {
+            continue;
+        };
+        for (ei, block) in content.iter().enumerate() {
+            if block["type"] != "image"
+                || !block["mimeType"]
+                    .as_str()
+                    .is_some_and(crate::content_blocks::is_sdk_image_media_type)
+            {
+                continue;
+            }
+            let decoded = block["data"].as_str().and_then(canonical_base64);
+            occurrences.push(Image {
+                message: mi,
+                entry: ei,
+                answered: false,
+                origin: origin.clone(),
+                block: block.clone(),
+                hash: decoded.as_ref().map(|v| v.0.clone()),
+                data: decoded.map(|v| v.1),
+            });
+        }
+    }
+    if occurrences.is_empty() {
+        return std::collections::BTreeMap::new();
+    }
+    let mut first_by_hash: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut distinct: Vec<usize> = Vec::new();
+    for (index, occurrence) in occurrences.iter().enumerate() {
+        if let Some(hash) = &occurrence.hash
+            && !first_by_hash.contains_key(hash)
+        {
+            first_by_hash.insert(hash.clone(), index);
+            distinct.push(index);
+        }
+    }
+    let mut cut: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let cut_count = frame_cut_count(distinct.len());
+    let mut oldest_first: Vec<usize> = distinct
+        .iter()
+        .copied()
+        .filter(|index| matches!(occurrences[*index].origin, Origin::Tool { .. }))
+        .collect();
+    oldest_first.extend(
+        distinct
+            .iter()
+            .copied()
+            .filter(|index| matches!(occurrences[*index].origin, Origin::User)),
+    );
+    for index in oldest_first.into_iter().take(cut_count) {
+        cut.insert(index);
+    }
+    let kept: Vec<usize> = distinct
+        .iter()
+        .copied()
+        .filter(|index| !cut.contains(index))
+        .collect();
+    let sizes: Vec<usize> = kept
+        .iter()
+        .map(|index| {
+            // `data` is the canonical padded base64 from `canonical_base64`: every 4 characters carry 3
+            // bytes, less one byte per `=` (upstream `Buffer.byteLength(compactBase64, "base64")`).
+            occurrences[*index].data.as_deref().map_or(0, |data| {
+                data.len() / 4 * 3 - data.bytes().filter(|byte| *byte == b'=').count()
+            })
+        })
+        .collect();
+    for index in kept.into_iter().take(frame_byte_cut(&sizes)) {
+        cut.insert(index);
+    }
+    let mut replacements: std::collections::BTreeMap<
+        usize,
+        std::collections::BTreeMap<usize, Vec<Value>>,
+    > = std::collections::BTreeMap::new();
+    for (index, occurrence) in occurrences.iter().enumerate() {
+        let replacement = match &occurrence.hash {
+            None => vec![text_block(format!(
+                "{}: omitted because its image data is missing or unreadable]",
+                occurrence.origin.subject()
+            ))],
+            Some(hash) if first_by_hash.get(hash) != Some(&index) => {
+                let first = &occurrences[first_by_hash[hash]];
+                vec![text_block(duplicate_text(
+                    &occurrence.origin,
+                    &first.origin,
+                ))]
+            }
+            Some(_) if cut.contains(&index) => {
+                vec![text_block(capped_text(&occurrence.origin))]
+            }
+            Some(_) => vec![canonical_block(
+                occurrence.block.clone(),
+                occurrence.data.clone(),
+            )],
+        };
+        replacements
+            .entry(occurrence.message)
+            .or_default()
+            .insert(occurrence.entry, replacement);
+    }
+    replacements
+        .into_iter()
+        .map(|(mi, entries)| {
+            let content = messages[mi]["content"].as_array().expect("image content");
+            let rewritten: Vec<Value> = content
+                .iter()
+                .enumerate()
+                .flat_map(|(ei, value)| {
+                    entries
+                        .get(&ei)
+                        .cloned()
+                        .unwrap_or_else(|| vec![value.clone()])
+                })
+                .collect();
+            (mi, json!(rewritten))
+        })
+        .collect()
+}
 
 #[derive(Clone)]
 enum Origin {
@@ -481,5 +658,129 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.contains("omitted from this replay"))
         }));
+    }
+    #[test]
+    fn frame_history_deduplicates_and_keeps_images_in_place() {
+        let custom = std::collections::BTreeMap::new();
+        let data = "aGVsbG8=";
+        let messages = vec![
+            json!({"role":"user","content":[{"type":"image","data":data,"mimeType":"image/png"}]}),
+            json!({"role":"toolResult","toolName":"read","toolCallId":"call-1","content":[{"type":"image","data":"aGVsbG8td29ybGQ=","mimeType":"image/png"}]}),
+            json!({"role":"toolResult","toolName":"read","toolCallId":"call-2","content":[{"type":"image","data":data,"mimeType":"image/png"}]}),
+        ];
+        let rewritten = frame_history_images(&messages, &custom);
+        let user = rewritten.get(&0).expect("user image rewritten");
+        assert_eq!(user.as_array().expect("content")[0]["type"], "image");
+        let tool = rewritten.get(&1).expect("tool image rewritten");
+        assert_eq!(
+            tool.as_array().expect("content")[0]["type"],
+            "image",
+            "a tool image stays in its own turn for frames (no answered drop)"
+        );
+        let duplicate = rewritten.get(&2).expect("duplicate rewritten");
+        let text = duplicate.as_array().expect("content")[0]["text"]
+            .as_str()
+            .expect("note");
+        assert!(
+            text.contains("identical to an image already shown above"),
+            "{text}"
+        );
+    }
+    /// Upstream `Buffer.alloc(bytes, seed).toString("base64")`: `seed` repeated to `bytes` bytes, so each
+    /// index gets distinct bytes. Hand-written base64 would decode index digits away, so encode them here.
+    fn seeded_base64(seed: &str, bytes: usize) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let raw: Vec<u8> = seed.bytes().cycle().take(bytes).collect();
+        let mut data = String::with_capacity(bytes.div_ceil(3) * 4);
+        for chunk in raw.chunks(3) {
+            let n = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            data.push(TABLE[((n >> 18) & 63) as usize] as char);
+            data.push(TABLE[((n >> 12) & 63) as usize] as char);
+            data.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            data.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        data
+    }
+
+    /// Upstream `toolImage(index, seed, bytes)`.
+    fn frame_tool_image(index: usize, seed: &str, bytes: usize) -> Value {
+        json!({"role":"toolResult","toolName":"read","toolCallId":format!("call-{index}"),"content":[{"type":"image","data":seeded_base64(seed, bytes),"mimeType":"image/png"}]})
+    }
+
+    /// Upstream `nativeIndexes`: the history indexes whose (rewritten or original) content still carries an
+    /// image; every image-bearing index is in the rewritten map, kept ones as image blocks.
+    fn native_frame_indexes(messages: &[Value]) -> Vec<usize> {
+        let rewritten = frame_history_images(messages, &std::collections::BTreeMap::new());
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(index, message)| {
+                rewritten
+                    .get(index)
+                    .unwrap_or(&message["content"])
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|entry| entry["type"] == "image"))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[test]
+    fn frame_history_caps_image_bytes_cutting_the_oldest_in_half_cap_steps() {
+        // Upstream: four 6 MiB images exceed the 20 MiB decoded cap; one half-cap step cuts the oldest two.
+        let size = 6 * 1024 * 1024;
+        assert!(4 * size > MAX_REPLAYED_HISTORY_IMAGE_BYTES);
+        let messages: Vec<Value> = (0..4)
+            .map(|index| frame_tool_image(index, &format!("big-{index}"), size))
+            .collect();
+        assert_eq!(native_frame_indexes(&messages), vec![2, 3]);
+        let rewritten = frame_history_images(&messages, &std::collections::BTreeMap::new());
+        assert_eq!(
+            rewritten[&0].as_array().expect("content")[0]["type"],
+            "text",
+            "the oldest image becomes the capped note"
+        );
+    }
+
+    #[test]
+    fn frame_history_cuts_oldest_tool_images_in_target_steps() {
+        let native_indexes = |count: usize| -> Vec<usize> {
+            let messages: Vec<Value> = (0..count)
+                .map(|index| frame_tool_image(index, &format!("img-{index}"), 16))
+                .collect();
+            native_frame_indexes(&messages)
+        };
+        assert_eq!(
+            native_indexes(15),
+            (0..15).collect::<Vec<_>>(),
+            "nothing is cut below twice the target"
+        );
+        assert_eq!(native_indexes(16), (8..16).collect::<Vec<_>>());
+        // Appending keeps every earlier decision until the next step.
+        assert_eq!(native_indexes(23), (8..23).collect::<Vec<_>>());
+        assert_eq!(native_indexes(24), (16..24).collect::<Vec<_>>());
+    }
+    #[test]
+    fn frame_history_marks_unreadable_data_without_decoding_it() {
+        let custom = std::collections::BTreeMap::new();
+        let messages = vec![
+            json!({"role":"user","content":[{"type":"image","data":"!!! not base64 !!!","mimeType":"image/png"}]}),
+        ];
+        let rewritten = frame_history_images(&messages, &custom);
+        let text = rewritten[&0].as_array().expect("content")[0]["text"]
+            .as_str()
+            .expect("note");
+        assert!(text.contains("missing or unreadable"), "{text}");
     }
 }
