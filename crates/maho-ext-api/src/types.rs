@@ -7560,12 +7560,7 @@ pub struct ModelBudget {
     pub required_tokens: u64,
     pub shortfall_tokens: u64,
     pub safety_margin_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub kept_first_message_tokens: u64,
-}
-
-fn is_zero_u64(value: &u64) -> bool {
-    *value == 0
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolHookName {
