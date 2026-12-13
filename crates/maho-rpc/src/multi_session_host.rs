@@ -221,6 +221,10 @@ pub struct HostCore {
     request_settled: tokio::sync::Notify,
     /// The writer's MCP presenter state (senpi `SessionEventWriter` presenter half); enabled only by enforcement.
     pub presenters: std::sync::Arc<crate::session_event_writer::SessionMcpPresenters>,
+    /// Weak self-reference published once the core is wrapped in its `Arc` (see `attach_self`): the bare-`&self`
+    /// wake routes (`wake_for_command`, `wake_by_durable_id`) upgrade it to call the `Arc<Self>` open seam.
+    /// A core never so published cannot wake a dormant session.
+    weak_self: std::sync::OnceLock<std::sync::Weak<Self>>,
     /// Each session's unanswered prompt preflights (senpi `bindings.get(id).pendingPrompts` and
     /// `abandonPreflights`, senpi#8057, senpi#8061): a drain keeps a session whose prompt has not started
     /// its turn, and abandons that prompt once the handoff grace passed.
@@ -444,6 +448,7 @@ impl HostCore {
             active_requests: Default::default(),
             request_settled: tokio::sync::Notify::new(),
             presenters,
+            weak_self: std::sync::OnceLock::new(),
             preflights: Default::default(),
             presenter_bootstrap: std::sync::Mutex::new(None),
             presenter_control: std::sync::Mutex::new(None),
@@ -466,6 +471,13 @@ impl HostCore {
                 crate::session_dormant::DormantHandles::default(),
             ),
         }
+    }
+    /// Publishes the weak self-reference `reopen_parked_under_handle` upgrades: every place that wraps a core
+    /// in its `Arc` calls this once (`Arc::new(core).attach_self()`), so the bare-`&self` wake routes can reach
+    /// the `Arc<Self>` open seam. Returns the same `Arc` for chaining.
+    pub fn attach_self(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        let _ = self.weak_self.set(std::sync::Arc::downgrade(self));
+        std::sync::Arc::clone(self)
     }
     fn parks(self: &std::sync::Arc<Self>) -> &crate::host_park_ledger::HostParkLedger<String> {
         self.parks.get_or_init(|| {
@@ -752,7 +764,19 @@ impl HostCore {
         wire["attended"] = false.into();
         let command = serde_json::from_value::<crate::rpc_types::RpcCommand>(wire)
             .map_err(|error| refused(format!("open_failed: {error}"), None))?;
-        self.open_session_inner(
+        // `open_session_inner` is an `Arc<Self>` method. A caller that already holds the `Arc` goes through
+        // `reopen_parked`/`handle`; from a bare `&self` the only safe route is the weak self-reference the
+        // core publishes at construction (`weak_self`), upgraded here. A core built without it cannot wake.
+        let core = match self.weak_self.get().and_then(std::sync::Weak::upgrade) {
+            Some(core) => core,
+            None => {
+                return Err(refused(
+                    "open_failed: host core is not owned by an Arc".to_owned(),
+                    None,
+                ));
+            }
+        };
+        core.open_session_inner(
             None,
             &command.body,
             entry.context_overlay.as_ref(),
@@ -6080,7 +6104,7 @@ impl HostCore {
             }
             return Err(unknown());
         };
-        let Some((true, durable, _)) = live else {
+        let (true, durable, _) = live else {
             return Err(unknown());
         };
         if !crate::session_attachment_commands::identity_matches(

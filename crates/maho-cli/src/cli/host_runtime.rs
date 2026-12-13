@@ -1244,7 +1244,8 @@ pub fn create_host_core(
             writer,
         )
         .with_tool_runtime(tool_runtime),
-    ))
+    )
+    .attach_self()
 }
 
 /// senpi main.ts:1112-1154 with \`resolveSessionRuntime(parsed) === "worker"\`: the host passes its
