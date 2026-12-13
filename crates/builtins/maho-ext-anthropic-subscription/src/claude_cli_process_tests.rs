@@ -1,6 +1,11 @@
 use super::*;
 use maho_ai::utils::abort::AbortController;
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 use tempfile::TempDir;
 use tokio::time::timeout;
 
@@ -22,13 +27,13 @@ impl Fixture {
     /// The config dir as passed: the product pins it verbatim in the spawn environment, and the
     /// child shell resolves its own working directory, so on macOS (temp under the /var symlink)
     /// the recorded environment and the recorded $PWD spell the same dir differently.
-    fn resolved_dir(&self, path: &PathBuf) -> String {
+    fn resolved_dir(&self, path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
 
     /// The working directory as the child shell reports it: resolved from the spawn cwd.
-    fn resolved_pwd(&self, path: &PathBuf) -> String {
-        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+    fn resolved_pwd(&self, path: &Path) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         resolved.to_string_lossy().into_owned()
     }
 
