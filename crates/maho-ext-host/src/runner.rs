@@ -712,6 +712,28 @@ impl ExtensionContextActions for ContextSessionManager {
         self.active();
         self.actions.shutdown();
     }
+    /// senpi `ctx.reportToolResult()` (senpi#7232): the `tool_result` dispatch is the runner's own, so a tool can
+    /// send the work it already did through the same handlers a real call's result passes.
+    fn report_tool_result(
+        &self,
+        caller_id: &str,
+        ordinal: u32,
+        report: maho_ext_api::ReportedToolResult,
+    ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::ReportedToolResultOutcome> {
+        let caller_id = caller_id.to_owned();
+        let runner = self.provider_runner.clone();
+        Box::pin(async move {
+            self.runtime
+                .assert_active()
+                .map_err(|error| maho_ext_api::ExtensionFailure::new(error.message))?;
+            let mut runner = runner.ok_or_else(|| {
+                maho_ext_api::ExtensionFailure::new(
+                    "This host cannot report a tool result from an extension",
+                )
+            })?;
+            Ok(report_tool_result_with(&mut runner, &caller_id, ordinal, report).await)
+        })
+    }
     fn get_context_usage(&self) -> Option<ContextUsage> {
         self.active();
         self.actions.get_context_usage()
@@ -3461,6 +3483,73 @@ struct ShutdownHandlerOptions<'a> {
     timeout_ms: u64,
     ends_at_quit_deadline: bool,
     warning_listener: Option<&'a WarningListener>,
+}
+
+/// One reported `tool_result` (senpi#7232): the id is `<calling id>/reported-<n>`, which never collides with the
+/// `<calling id>/<n>` ids of calls made through `execute_tool`. A handler that fails or overruns is listed as a
+/// failure and the remaining handlers still run, so the reporting tool is never rejected for one of them.
+pub async fn report_tool_result_with(
+    runner: &mut ExtensionRunner,
+    caller_id: &str,
+    ordinal: u32,
+    report: maho_ext_api::ReportedToolResult,
+) -> maho_ext_api::ReportedToolResultOutcome {
+    let tool_call_id = format!("{caller_id}/reported-{ordinal}");
+    let mut outcome = maho_ext_api::ReportedToolResultOutcome {
+        tool_call_id: tool_call_id.clone(),
+        ..Default::default()
+    };
+    let event = maho_ext_api::ToolResultEvent {
+        tool_call_id,
+        tool_name: report.tool_name,
+        input: report.input,
+        content: report.content,
+        details: report.details,
+        is_error: report.is_error,
+        usage: None,
+    };
+    for (path, handler) in
+        runner.tool_handlers(maho_ext_api::EventKind::ToolResult, &event.tool_name)
+    {
+        let Ok(context) = runner.create_context_for_extension(Some(&path)) else {
+            outcome
+                .failures
+                .push(maho_ext_api::ReportedToolResultFailure {
+                    extension_path: path,
+                    error: "the extension's context is no longer bound".into(),
+                });
+            continue;
+        };
+        let mut current = maho_ext_api::ExtensionEvent::ToolResult(event.clone());
+        match handler(&mut current, &context).await {
+            Ok(maho_ext_api::EventResult::ToolResult(next)) => {
+                let merged = outcome.result.get_or_insert_with(Default::default);
+                if next.content.is_some() {
+                    merged.content = next.content;
+                }
+                if next.details.is_some() {
+                    merged.details = next.details;
+                }
+                if next.is_error.is_some() {
+                    merged.is_error = next.is_error;
+                }
+                if next.usage.is_some() {
+                    merged.usage = next.usage;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => outcome
+                .failures
+                .push(maho_ext_api::ReportedToolResultFailure {
+                    extension_path: path,
+                    error: error.message,
+                }),
+        }
+        if runner.runtime.assert_active().is_err() {
+            break;
+        }
+    }
+    outcome
 }
 
 async fn run_shutdown_handler(
