@@ -8,6 +8,34 @@ use serde_json::{Map, Value, json};
 
 const MAX_CHILD_REPORTS: usize = 32;
 
+/// Background sources a lifecycle record or snapshot names; `backgroundOmitted` counts the rest (senpi#5612).
+/// A record re-serializes this list, so an unbounded one grew each record with the run's queued deliveries and
+/// the transcript with their square.
+pub const MAX_BACKGROUND_WAITS: usize = 32;
+
+/// Names at most [`MAX_BACKGROUND_WAITS`] background sources in a `waitingOn` object and counts the cut ones in
+/// `backgroundOmitted`, which a count that fits no longer carries (senpi `session-lifecycle.ts` waits builder).
+/// Open custody is keyed by a random record id, so the builders' order is not stable between refreshes: a list that
+/// needs the cut is ordered by source (then by its JSON) first, so every refresh names the same 32 and a record does
+/// not churn when nothing changed. A list that fits keeps the order it was built in.
+pub fn cap_background_waits(waits: &mut Value) {
+    let Some(object) = waits.as_object_mut() else {
+        return;
+    };
+    object.remove("backgroundOmitted");
+    let Some(background) = object.get_mut("background").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let omitted = background.len().saturating_sub(MAX_BACKGROUND_WAITS);
+    if omitted > 0 {
+        background.sort_by_cached_key(|wait| {
+            (wait["source"].as_str().map(str::to_owned), wait.to_string())
+        });
+        background.truncate(MAX_BACKGROUND_WAITS);
+        object.insert("backgroundOmitted".into(), json!(omitted));
+    }
+}
+
 fn valid_since(value: &Value) -> Option<&str> {
     value
         .as_str()
@@ -45,6 +73,12 @@ pub fn read_waits(v: &Value) -> Option<Value> {
         .flatten()
         .filter_map(|source| read_source(source, true))
         .collect();
+    let background_omitted = background.len().saturating_sub(MAX_BACKGROUND_WAITS) as u64
+        + v.get("backgroundOmitted")
+            .and_then(Value::as_f64)
+            .filter(|n| n.fract() == 0.0 && *n > 0.0 && *n <= MAX_SAFE_INTEGER)
+            .map_or(0, |n| n as u64);
+    let background: Vec<Value> = background.into_iter().take(MAX_BACKGROUND_WAITS).collect();
     let human: Vec<Value> = v["human"]
         .as_array()
         .into_iter()
@@ -91,6 +125,9 @@ pub fn read_waits(v: &Value) -> Option<Value> {
             .map_or(0, |n| n as u64);
     reports.truncate(MAX_CHILD_REPORTS);
     let mut waits = json!({"children": children, "background": background, "human": human});
+    if background_omitted > 0 {
+        waits["backgroundOmitted"] = json!(background_omitted);
+    }
     if !child_sources.is_empty() {
         waits["childSources"] = json!(child_sources);
     }
@@ -198,6 +235,56 @@ mod tests {
         r.as_object_mut().expect("object").remove("terminal");
         assert!(c.report(&r, |_| Ok(())).expect("append"));
         assert_eq!(c.active_count(), 1);
+    }
+
+    fn background_sources(count: usize) -> Value {
+        Value::Array(
+            (0..count)
+                .map(|n| json!({"source": format!("followUp-{n}"), "activeCount": 1}))
+                .collect(),
+        )
+    }
+
+    /// senpi test/suite/regressions/5612-lifecycle-record-bounded-background.test.ts: a waits object names at most 32
+    /// background sources and counts the rest, so a record does not grow with the run's queued deliveries.
+    #[test]
+    fn background_waits_name_at_most_32_sources_and_count_the_rest() {
+        let mut waits = json!({"children": 0, "background": background_sources(200), "human": []});
+        cap_background_waits(&mut waits);
+        let named = waits["background"].as_array().expect("background");
+        assert_eq!(named.len(), MAX_BACKGROUND_WAITS);
+        assert_eq!(waits["backgroundOmitted"], 168);
+        // The cut names the same sources whatever order the builder listed them in.
+        let mut shuffled = background_sources(200);
+        shuffled.as_array_mut().expect("array").reverse();
+        let mut reversed = json!({"children": 0, "background": shuffled, "human": []});
+        cap_background_waits(&mut reversed);
+        assert_eq!(reversed["background"], waits["background"]);
+
+        // A count that fits carries no omitted count, even when the previous snapshot had one.
+        waits["background"] = background_sources(MAX_BACKGROUND_WAITS);
+        cap_background_waits(&mut waits);
+        assert_eq!(waits["background"].as_array().map(Vec::len), Some(32));
+        assert!(waits.get("backgroundOmitted").is_none());
+    }
+
+    #[test]
+    fn a_record_written_before_the_cap_restores_bounded() {
+        let restored = read_waits(&json!({
+            "children": 0,
+            "background": background_sources(40),
+            "backgroundOmitted": 5,
+            "human": []
+        }))
+        .expect("waits");
+        assert_eq!(restored["background"].as_array().map(Vec::len), Some(32));
+        assert_eq!(restored["backgroundOmitted"], 13);
+
+        let small =
+            read_waits(&json!({"children": 0, "background": background_sources(3), "human": []}))
+                .expect("waits");
+        assert_eq!(small["background"].as_array().map(Vec::len), Some(3));
+        assert!(small.get("backgroundOmitted").is_none());
     }
 
     /// senpi test/suite/regressions/4106-child-waits.test.ts: child reports keep label and since; waits carry
