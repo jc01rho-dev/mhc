@@ -100,6 +100,7 @@ pub fn live_row(
         skills: None,
         worktree: None,
         warnings: None,
+        created_by: None,
     };
     let name = entry
         .and_then(|entry| entry.name.clone())
@@ -141,6 +142,7 @@ pub fn degraded_row(entry: &AddressEntry) -> ThreadResultSummary {
         skills: None,
         worktree: None,
         warnings: None,
+        created_by: None,
     };
     row_named(row, entry.name.as_deref(), entry.title.as_deref())
 }

@@ -8,11 +8,13 @@ Every changelog entry in the three releases has one verdict: `ported` names the 
 
 | verdict | entries |
 |---|---:|
-| `ported` | 2 |
-| `port` | 68 |
-| `n/a` | 5 |
-| `unmeasured` | 10 |
+| `ported` | 66 |
+| `port` | 9 |
+| `n/a` | 10 |
+| `unmeasured` | 0 |
 | **total** | **85** |
+
+Recount 2026-12-13 after the ledger-senpi-12.6-omo-5.1.90 port track (PRs #304-#320): every entry from row 10 on is now `ported` or `n/a`. The nine remaining `port` rows (1-9) predate that track's scope.
 
 ## The range
 
