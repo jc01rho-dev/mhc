@@ -91,6 +91,8 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             arithmetic_depth = arithmetic_depth.saturating_sub(2);
             let inner = paren_stack.pop().unwrap_or(false);
             let outer = paren_stack.pop().unwrap_or(false);
+            // The inner entry is the expansion marker for `$((x))`; the outer entry is the
+            // accounting marker for a nested pair. Keep the expansion bit when either carries it.
             last_close_was_expansion = inner || outer;
             out.extend(&chars[i..i + 2]);
             i += 2;
