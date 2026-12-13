@@ -186,7 +186,7 @@ async fn auto_displayed_value_is_capped_at_8192_bytes_with_a_total_bytes_marker(
 
 #[tokio::test]
 async fn un_awaited_helper_promise_in_a_log_names_the_helper_once() {
-    let (dir, kernel) = kernel_with_sample().await;
+    let (_dir, kernel) = kernel_with_sample().await;
     let run = cell(
         &kernel,
         "log",
@@ -207,7 +207,7 @@ async fn un_awaited_helper_promise_in_a_log_names_the_helper_once() {
 
 #[tokio::test]
 async fn display_of_a_promise_and_a_returned_promise_object_get_guidance_instead_of_data() {
-    let (dir, kernel) = kernel_with_sample().await;
+    let (_dir, kernel) = kernel_with_sample().await;
     let displayed = cell(&kernel, "display", "display(read(\"sample.txt\"));").await;
     assert_eq!(displayed.result["ok"], true, "{}", displayed.result);
     assert_eq!(
@@ -236,7 +236,7 @@ async fn display_of_a_promise_and_a_returned_promise_object_get_guidance_instead
 
 #[tokio::test]
 async fn cell_end_reports_one_bounded_notice_and_an_awaited_cell_stays_quiet() {
-    let (dir, kernel) = kernel_with_sample().await;
+    let (_dir, kernel) = kernel_with_sample().await;
     let run = cell(
         &kernel,
         "cell-end",
