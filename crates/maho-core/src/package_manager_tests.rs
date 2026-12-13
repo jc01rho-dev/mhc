@@ -257,6 +257,46 @@ async fn a_trusted_project_loads_every_project_skill_and_reports_no_untrusted_on
 }
 
 #[tokio::test]
+async fn each_selected_skill_root_is_reported_once_however_many_skills_it_holds() {
+    // senpi#4215: one provenance per selected root, not one per skill, so a consumer walking skill_roots never
+    // re-walks a root it already walked.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut settings = settings(false);
+    let skills_root = dir.path().join("agent/skills");
+    for name in ["alpha", "beta", "gamma"] {
+        skill_file(&skills_root, name, "", &[]);
+    }
+    let mut values = Settings::new();
+    values.insert("skills".into(), json!(["skills"]));
+    settings
+        .set(SettingsScope::Global, &values)
+        .expect("settings");
+    let manager = manager(&dir, &mut settings, Arc::new(FakeRunner::default()));
+    // When
+    let paths = manager.resolve(None).await.expect("resolve");
+    // Then
+    let selected = skills_root.to_string_lossy().into_owned();
+    assert_eq!(
+        paths
+            .skills
+            .iter()
+            .filter(|resource| resource.path.starts_with(&selected))
+            .count(),
+        3
+    );
+    assert_eq!(
+        paths
+            .skill_roots
+            .iter()
+            .filter(|root| root.selected_root == selected)
+            .count(),
+        1,
+        "{:?}",
+        paths.skill_roots
+    );
+}
+
+#[tokio::test]
 async fn builtin_rows_when_global_overrides_ignore_plain_entries_and_prioritize_exclusions() {
     // Given
     let dir = tempfile::tempdir().expect("tempdir");

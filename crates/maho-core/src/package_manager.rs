@@ -2417,11 +2417,22 @@ fn finalize_paths(mut paths: ResolvedPaths) -> ResolvedPaths {
         let mut seen = std::collections::HashSet::new();
         target.retain(|resource| seen.insert(crate::paths::canonicalize_path(&resource.path)));
     }
+    // Every enabled skill under one root carries the same provenance; emit each (kind, selectedRoot, projectRoot)
+    // once, in first-seen order, so no consumer re-walks a root per skill (senpi#4215).
+    let mut seen_skill_roots = std::collections::HashSet::new();
     paths.skill_roots = paths
         .skills
         .iter()
         .filter(|r| r.enabled)
-        .filter_map(|r| r.metadata.skill_provenance.clone())
+        .filter_map(|r| r.metadata.skill_provenance.as_ref())
+        .filter(|provenance| {
+            seen_skill_roots.insert((
+                provenance.kind,
+                provenance.selected_root.clone(),
+                provenance.project_root.clone(),
+            ))
+        })
+        .cloned()
         .collect();
     paths
 }
