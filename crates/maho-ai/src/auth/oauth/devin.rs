@@ -265,9 +265,24 @@ mod tests {
     impl Clone for Drive {
         fn clone(&self) -> Self {
             Self {
-                authorize_url: self.authorize_url.clone(),
-                callback_status: self.callback_status.clone(),
-                forged_statuses: self.forged_statuses.clone(),
+                authorize_url: Mutex::new(
+                    self.authorize_url
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                ),
+                callback_status: Mutex::new(
+                    self.callback_status
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                ),
+                forged_statuses: Mutex::new(
+                    self.forged_statuses
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                ),
                 forged: Mutex::new(
                     self.forged
                         .lock()
@@ -282,6 +297,17 @@ mod tests {
                 ),
             }
         }
+    }
+
+    async fn wait_for_statuses(slot: &Mutex<Vec<u16>>) -> Vec<u16> {
+        for _ in 0..2000 {
+            let statuses = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if statuses.len() == 3 {
+                return statuses;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("forged statuses never arrived");
     }
 
     impl Drive {
@@ -413,7 +439,7 @@ mod tests {
             signal.clone(),
             Arc::new(DriveInteraction {
                 signal,
-                drive: (**drive).clone(),
+                drive: drive.clone(),
                 state_override: state_override.map(str::to_string),
             }),
         );
@@ -602,7 +628,7 @@ mod tests {
             serde_json::from_str(transport.requests()[0].body.as_deref().unwrap()).unwrap();
         assert_eq!(body["code"], "authorization-code");
         assert!(
-            wait_for(&drive.forged_statuses).await == vec![400, 400, 400],
+            wait_for_statuses(&drive.forged_statuses).await == vec![400, 400, 400],
             "forged callbacks are refused with 400"
         );
         assert_eq!(wait_for(&drive.callback_status).await, 200);
