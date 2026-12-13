@@ -244,7 +244,7 @@ pub fn monitor_state_payload(snapshot: &[MonitorSnapshotEntry]) -> Value {
     json!({"activeCount":snapshot.len(),"monitors":monitors})
 }
 
-fn monitor_wake_state(snapshot: &[MonitorSnapshotEntry]) -> Value {
+fn replay_monitor_wake_state(snapshot: &[MonitorSnapshotEntry]) -> Value {
     json!({"source":"terminal-monitors","activeCount":snapshot.len(),"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()})
 }
 
@@ -275,7 +275,7 @@ pub fn replay_terminal_state(
         ),
         (
             crate::shared::WAKE_SOURCE_STATE_EVENT.to_owned(),
-            monitor_wake_state(monitors),
+            replay_monitor_wake_state(monitors),
         ),
         (
             crate::shared::WAKE_SOURCE_STATE_EVENT.to_owned(),
