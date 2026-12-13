@@ -374,7 +374,9 @@ impl maho_ext_api::ExtensionUi for NoIdleEscapeUi {
 
 // senpi#4050, issue-4050-goal-wait-input.test.ts: "starts a %s host without terminal-input
 // capability" for tui/rpc/print. The fork's idle-Escape registration is the guarded subscription:
-// a host without the capability yields no unsubscribe and no failure in every mode.
+// a host without the capability yields no unsubscribe and no failure in every mode. Only the TUI
+// consults the capability; rpc and print register nothing before reaching it, which the contrast
+// with a capable host below pins down.
 #[test]
 fn starts_each_host_mode_without_idle_escape_capability() {
     for mode in [
@@ -407,6 +409,23 @@ fn starts_each_host_mode_without_idle_escape_capability() {
         assert!(
             unsubscribe.is_none(),
             "{mode:?} host without the capability registers nothing and does not fail"
+        );
+        // Contrast: the same mode with a host that has the capability.
+        let mut capable = crate::test_context::context();
+        capable.mode = mode;
+        let registered = crate::wait_interrupt::register_goal_wait_interrupt(
+            capable,
+            Arc::new(Mutex::new(
+                crate::monitor_continuation::MonitorAwareGoalContinuation::default(),
+            )),
+            Arc::new(|_| -> maho_ext_api::ExtensionFuture<'static, ()> {
+                Box::pin(async { Ok(()) })
+            }),
+        );
+        assert_eq!(
+            registered.is_some(),
+            mode == maho_ext_api::ExtensionMode::Tui,
+            "{mode:?}: only the TUI subscribes when the capability is there"
         );
     }
 }

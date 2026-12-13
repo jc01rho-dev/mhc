@@ -46,6 +46,17 @@ pub struct GoalContinuationInput<'a> {
     /// budget (senpi#4085). Only the ProviderRecovery and SessionStart verdict paths honor it.
     pub limit_wait: bool,
 }
+impl GoalContinuationInput<'_> {
+    /// A limit-wait re-check spends neither budget (senpi#4085); only the provider-recovery and
+    /// session-start paths can be one, for the verdict and the recorded delivery alike.
+    pub fn is_limit_wait(&self) -> bool {
+        self.limit_wait
+            && matches!(
+                self.path,
+                GoalContinuationPath::ProviderRecovery | GoalContinuationPath::SessionStart
+            )
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenyReason {
     NotEligible,
@@ -199,12 +210,7 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     if is_idle_reply_loop(input) {
         return Deny(DenyReason::Idle);
     }
-    // A limit-wait re-check spends neither budget (senpi#4085); only the provider-recovery and
-    // session-start paths can be one.
-    let limit_wait = matches!(
-        input.path,
-        GoalContinuationPath::ProviderRecovery | GoalContinuationPath::SessionStart
-    ) && input.limit_wait;
+    let limit_wait = input.is_limit_wait();
     // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer.
     if !limit_wait
         && input.path != GoalContinuationPath::MonitorDelayed

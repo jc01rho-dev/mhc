@@ -1171,6 +1171,15 @@ fn convert_tool_result(
     )
 }
 
+/// Params, historical effort levels and assistant sources (each keyed by param index), and the
+/// `transformed_messages` index each assistant param came from.
+type ConvertedMessages = (
+    Vec<Value>,
+    BTreeMap<usize, String>,
+    BTreeMap<usize, AssistantMessage>,
+    BTreeMap<usize, usize>,
+);
+
 // The upstream signature takes its adapter parameters positionally; retain the same shape.
 #[allow(clippy::too_many_arguments)]
 fn convert_messages(
@@ -1182,17 +1191,16 @@ fn convert_messages(
     managed_provider: Option<&str>,
     native_tool_changes: bool,
     stable_prefix_checkpoint_limit: usize,
-) -> (
-    Vec<Value>,
-    BTreeMap<usize, String>,
-    BTreeMap<usize, AssistantMessage>,
-) {
+) -> ConvertedMessages {
     let mut stable_prefix_checkpoints = 0;
     let mut params: Vec<Value> = Vec::new();
     let mut pending_system_messages = Vec::new();
     let mut assistant_levels: BTreeMap<usize, String> = BTreeMap::new();
     // The transformed assistant message each assistant param was converted from, keyed by param index.
     let mut assistant_sources: BTreeMap<usize, AssistantMessage> = BTreeMap::new();
+    // The index in `transformed_messages` each assistant param came from, keyed by param index: the two differ
+    // once consecutive tool results merge into one user param or an empty assistant is skipped.
+    let mut assistant_transformed_indices: BTreeMap<usize, usize> = BTreeMap::new();
     let mut loaded_tool_names: HashSet<String> = HashSet::new();
     let discarded_fallback_tool_call_ids =
         collect_discarded_fallback_tool_call_ids(transformed_messages, model);
@@ -1381,6 +1389,7 @@ fn convert_messages(
                 }
                 params.push(json!({ "role": "assistant", "content": blocks }));
                 assistant_sources.insert(message_index, (**assistant).clone());
+                assistant_transformed_indices.insert(message_index, index);
                 if let Some(managed_provider) = managed_provider
                     && assistant.api == "anthropic-messages"
                     && assistant.provider == managed_provider
@@ -1457,7 +1466,12 @@ fn convert_messages(
         let last_index = params.len() - 1;
         if params[last_index].get("role").and_then(Value::as_str) == Some("system") {
             mark_system_message_cache_checkpoint(&mut params[last_index], cache_control);
-            return (params, assistant_levels, assistant_sources);
+            return (
+                params,
+                assistant_levels,
+                assistant_sources,
+                assistant_transformed_indices,
+            );
         }
         let retain_preceding_checkpoint =
             stable_prefix_checkpoints == 0 && is_tool_loop_continuation(&params);
@@ -1474,7 +1488,12 @@ fn convert_messages(
         }
     }
 
-    (params, assistant_levels, assistant_sources)
+    (
+        params,
+        assistant_levels,
+        assistant_sources,
+        assistant_transformed_indices,
+    )
 }
 
 pub struct AnthropicMessageParamsOptions {
@@ -1516,24 +1535,26 @@ pub fn to_anthropic_message_params(
         .iter()
         .map(|(message, _)| message.clone())
         .collect();
-    let (messages, _assistant_levels, assistant_sources) = convert_messages(
-        &transformed_messages,
-        model,
-        None,
-        options
-            .unsigned_thinking_replay
-            .as_deref()
-            .unwrap_or("text"),
-        &HashSet::new(),
-        None,
-        false,
-        0,
-    );
+    let (messages, _assistant_levels, assistant_sources, assistant_transformed_indices) =
+        convert_messages(
+            &transformed_messages,
+            model,
+            None,
+            options
+                .unsigned_thinking_replay
+                .as_deref()
+                .unwrap_or("text"),
+            &HashSet::new(),
+            None,
+            false,
+            0,
+        );
     let assistant_source_indices: BTreeMap<usize, Option<usize>> = assistant_sources
         .keys()
         .map(|param_index| {
-            let source_index = transformed_with_sources
-                .get(*param_index)
+            let source_index = assistant_transformed_indices
+                .get(param_index)
+                .and_then(|transformed_index| transformed_with_sources.get(*transformed_index))
                 .and_then(|(_, source)| *source);
             (*param_index, source_index)
         })
@@ -1925,21 +1946,22 @@ fn build_params(
     if native_tool_changes {
         beta_features.push("mid-conversation-tool-changes-2026-07-01".into());
     }
-    let (converted_messages, assistant_levels, _assistant_sources) = convert_messages(
-        &transformed_messages,
-        model,
-        cache_control.as_ref(),
-        unsigned_thinking_replay,
-        &deferred_tool_names,
-        model
-            .compat
-            .as_ref()
-            .and_then(|compat| compat.anthropic_messages().supports_mid_convo_effort)
-            .filter(|supported| *supported)
-            .map(|_| model.provider.as_str()),
-        native_tool_changes,
-        stable_prefix_checkpoint_limit,
-    );
+    let (converted_messages, assistant_levels, _assistant_sources, _assistant_transformed_indices) =
+        convert_messages(
+            &transformed_messages,
+            model,
+            cache_control.as_ref(),
+            unsigned_thinking_replay,
+            &deferred_tool_names,
+            model
+                .compat
+                .as_ref()
+                .and_then(|compat| compat.anthropic_messages().supports_mid_convo_effort)
+                .filter(|supported| *supported)
+                .map(|_| model.provider.as_str()),
+            native_tool_changes,
+            stable_prefix_checkpoint_limit,
+        );
     let mut messages = if model
         .compat
         .as_ref()

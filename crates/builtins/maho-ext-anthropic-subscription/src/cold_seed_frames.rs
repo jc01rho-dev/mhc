@@ -164,7 +164,9 @@ pub fn build_cold_seed_frames(
         &history_messages,
         options.custom_tool_name_to_sdk,
     );
-    let mut seed_history: Vec<Message> = messages[..history_length].to_vec();
+    // Upstream hands `buildSeedTranscript` every message, the history's images rewritten; it alone leaves the final
+    // user out, so a history that itself ends on a user message (consecutive user turns) keeps that turn.
+    let mut seed_history: Vec<Message> = messages.to_vec();
     for (index, content) in &rewritten {
         // `content` is the replacement block array for that history index; swap it into the
         // serialized message, keeping the message's own fields (timestamps, tool ids).
@@ -263,4 +265,82 @@ fn contains_word_number(haystack: &str, needle: &str) -> bool {
     haystack
         .split(|character: char| !character.is_ascii_alphanumeric())
         .any(|word| word == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history_transcript::SeedMessage;
+
+    fn user(at: i64, text: &str) -> Message {
+        Message::User(maho_ai::types::UserMessage {
+            content: maho_ai::types::UserContent::Text(text.into()),
+            timestamp: at,
+            client_message_id: None,
+        })
+    }
+
+    #[test]
+    fn a_history_ending_on_a_user_turn_keeps_it_and_prompts_with_the_final_user() {
+        let mut model = maho_ai::models_generated::MODELS["anthropic"]
+            .values()
+            .next()
+            .expect("model")
+            .clone();
+        model.api = "anthropic-messages".into();
+        model.provider = "anthropic".into();
+        let mut answer = maho_ai::providers::faux::faux_assistant_message(
+            "first answer",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                timestamp: Some(2_000),
+                ..Default::default()
+            },
+        );
+        answer.api = "anthropic-messages".into();
+        answer.provider = "anthropic".into();
+        answer.model = "claude-test".into();
+        // Consecutive user turns: `second` is history, `prompt` is the querying frame.
+        let messages = vec![
+            user(1_000, "first"),
+            Message::Assistant(std::sync::Arc::new(answer)),
+            user(3_000, "second"),
+            user(4_000, "prompt"),
+        ];
+        let custom = BTreeMap::new();
+        let frames = build_cold_seed_frames(
+            &messages,
+            &ColdSeedFramesOptions {
+                sdk_session_id: "sdk-frames".into(),
+                cwd: Path::new("/work/project"),
+                model: &model,
+                custom_tool_name_to_sdk: &custom,
+                tool_watch_note: None,
+                cache_ttl: None,
+            },
+        );
+        let seeded_users: Vec<String> = frames
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.message {
+                SeedMessage::User { content } => Some(content.to_string()),
+                SeedMessage::Assistant(_) => None,
+            })
+            .collect();
+        assert_eq!(seeded_users.len(), 2, "{seeded_users:?}");
+        assert!(seeded_users[0].contains("first"), "{seeded_users:?}");
+        assert!(
+            seeded_users[1].contains("second"),
+            "the history's own last user turn is seeded: {seeded_users:?}"
+        );
+        assert!(
+            !seeded_users
+                .iter()
+                .any(|content| content.contains("prompt")),
+            "the final user is the prompt, not seeded"
+        );
+        assert_eq!(
+            frames.prompt,
+            vec![json!({"type": "text", "text": "prompt"})]
+        );
+    }
 }

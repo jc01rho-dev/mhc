@@ -121,10 +121,10 @@ pub fn frame_history_images(
     let sizes: Vec<usize> = kept
         .iter()
         .map(|index| {
-            // `data` is the canonical base64 from `canonical_base64`: its decoded length is the
-            // encoded length less padding, not the `len * 3 / 4` estimate a raw string needs.
+            // `data` is the canonical padded base64 from `canonical_base64`: every 4 characters carry 3
+            // bytes, less one byte per `=` (upstream `Buffer.byteLength(compactBase64, "base64")`).
             occurrences[*index].data.as_deref().map_or(0, |data| {
-                data.len() - data.bytes().filter(|byte| *byte == b'=').count()
+                data.len() / 4 * 3 - data.bytes().filter(|byte| *byte == b'=').count()
             })
         })
         .collect();
@@ -242,7 +242,7 @@ fn canonical_base64(data: &str) -> Option<(String, String)> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            bytes.push(((accumulator >> bits) & 0xff) as u8);
+            bytes.push((accumulator >> bits) as u8);
         }
     }
     let digest = format!("{:x}", Sha256::digest(&bytes));
@@ -686,54 +686,80 @@ mod tests {
             "{text}"
         );
     }
+    /// Upstream `Buffer.alloc(bytes, seed).toString("base64")`: `seed` repeated to `bytes` bytes, so each
+    /// index gets distinct bytes. Hand-written base64 would decode index digits away, so encode them here.
+    fn seeded_base64(seed: &str, bytes: usize) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let raw: Vec<u8> = seed.bytes().cycle().take(bytes).collect();
+        let mut data = String::with_capacity(bytes.div_ceil(3) * 4);
+        for chunk in raw.chunks(3) {
+            let n = (u32::from(chunk[0]) << 16)
+                | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | u32::from(*chunk.get(2).unwrap_or(&0));
+            data.push(TABLE[((n >> 18) & 63) as usize] as char);
+            data.push(TABLE[((n >> 12) & 63) as usize] as char);
+            data.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            data.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        data
+    }
+
+    /// Upstream `toolImage(index, seed, bytes)`.
+    fn frame_tool_image(index: usize, seed: &str, bytes: usize) -> Value {
+        json!({"role":"toolResult","toolName":"read","toolCallId":format!("call-{index}"),"content":[{"type":"image","data":seeded_base64(seed, bytes),"mimeType":"image/png"}]})
+    }
+
+    /// Upstream `nativeIndexes`: the history indexes whose (rewritten or original) content still carries an
+    /// image; every image-bearing index is in the rewritten map, kept ones as image blocks.
+    fn native_frame_indexes(messages: &[Value]) -> Vec<usize> {
+        let rewritten = frame_history_images(messages, &std::collections::BTreeMap::new());
+        messages
+            .iter()
+            .enumerate()
+            .filter(|(index, message)| {
+                rewritten
+                    .get(index)
+                    .unwrap_or(&message["content"])
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|entry| entry["type"] == "image"))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    #[test]
+    fn frame_history_caps_image_bytes_cutting_the_oldest_in_half_cap_steps() {
+        // Upstream: four 6 MiB images exceed the 20 MiB decoded cap; one half-cap step cuts the oldest two.
+        let size = 6 * 1024 * 1024;
+        assert!(4 * size > MAX_REPLAYED_HISTORY_IMAGE_BYTES);
+        let messages: Vec<Value> = (0..4)
+            .map(|index| frame_tool_image(index, &format!("big-{index}"), size))
+            .collect();
+        assert_eq!(native_frame_indexes(&messages), vec![2, 3]);
+        let rewritten = frame_history_images(&messages, &std::collections::BTreeMap::new());
+        assert_eq!(
+            rewritten[&0].as_array().expect("content")[0]["type"],
+            "text",
+            "the oldest image becomes the capped note"
+        );
+    }
+
     #[test]
     fn frame_history_cuts_oldest_tool_images_in_target_steps() {
-        let custom = std::collections::BTreeMap::new();
-        // Upstream builds each image as `Buffer.alloc(16, `img-${index}`)`: distinct bytes per index.
-        // A hand-written base64 tail here would decode the index digits away (length %4 == 2/3 drops them),
-        // so encode the seed the same way `canonical_base64` does:
-        let make = |index: usize| {
-            let seed = format!("img-{index}");
-            let bytes: Vec<u8> = seed.bytes().cycle().take(16).collect();
-            const TABLE: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut data = String::new();
-            for chunk in bytes.chunks(3) {
-                let n = (u32::from(chunk[0]) << 16)
-                    | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
-                    | u32::from(*chunk.get(2).unwrap_or(&0));
-                data.push(TABLE[((n >> 18) & 63) as usize] as char);
-                data.push(TABLE[((n >> 12) & 63) as usize] as char);
-                data.push(if chunk.len() > 1 {
-                    TABLE[((n >> 6) & 63) as usize] as char
-                } else {
-                    '='
-                });
-                data.push(if chunk.len() > 2 {
-                    TABLE[(n & 63) as usize] as char
-                } else {
-                    '='
-                });
-            }
-            json!({"role":"toolResult","toolName":"read","toolCallId":format!("call-{index}"),"content":[{"type":"image","data":data,"mimeType":"image/png"}]})
-        };
-        // Upstream `nativeIndexes`: the history indexes whose (rewritten or original) content still
-        // carries an image; every image-bearing index is in the rewritten map, kept ones as image blocks.
         let native_indexes = |count: usize| -> Vec<usize> {
-            let messages: Vec<Value> = (0..count).map(make).collect();
-            let rewritten = frame_history_images(&messages, &custom);
-            messages
-                .iter()
-                .enumerate()
-                .filter(|(index, message)| {
-                    rewritten
-                        .get(index)
-                        .unwrap_or(&message["content"])
-                        .as_array()
-                        .is_some_and(|content| content.iter().any(|entry| entry["type"] == "image"))
-                })
-                .map(|(index, _)| index)
-                .collect()
+            let messages: Vec<Value> = (0..count)
+                .map(|index| frame_tool_image(index, &format!("img-{index}"), 16))
+                .collect();
+            native_frame_indexes(&messages)
         };
         assert_eq!(
             native_indexes(15),

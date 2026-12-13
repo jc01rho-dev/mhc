@@ -88,7 +88,7 @@ pub async fn admit_and_record_goal_continuation(
             // senpi#4085: a limit-wait wake spends no continuation budget at all (neither the streak
             // nor the unattended/no-progress counters); every other wake counts the streak and,
             // unless it is a monitor-delayed wait, the unattended counters too.
-            let counts = if input.limit_wait {
+            let counts = if input.is_limit_wait() {
                 crate::store::ContinuationDeliveryCounts {
                     count_unattended: false,
                     count_streak: false,
@@ -515,6 +515,28 @@ mod tests {
         .unwrap();
         assert_eq!(recorded.id, goal.id);
         assert!(*capture.seen.lock().unwrap());
+    }
+    #[tokio::test]
+    async fn a_limit_wait_flag_off_the_recovery_paths_still_counts_the_delivery() {
+        // The verdict honors `limit_wait` only on the provider-recovery and session-start paths, so
+        // a monitor-delayed wake carrying it was admitted under the cap and must spend the streak.
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let mut input = admission(&goal);
+        input.path = crate::continuation::GoalContinuationPath::MonitorDelayed;
+        input.limit_wait = true;
+        let recorded = admit_and_record_goal_continuation(&reference, &input, 1)
+            .await
+            .unwrap()
+            .goal
+            .unwrap();
+        assert_eq!(recorded.consecutive_continuations, Some(1));
     }
     #[tokio::test]
     async fn admitted_delivery_records_before_transport_and_exempts_monitor_waits() {

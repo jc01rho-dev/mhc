@@ -480,9 +480,14 @@ impl PendingInputStore {
                 cause: Box::new(error),
             });
         }
-        // The journal recovered: `rebuild` already cleared the armed callbacks from state (so they run
-        // exactly once, here from the snapshot), and a failed replay never reaches that clear, so its
-        // callbacks stay armed for the next recovery attempt.
+        // The journal recovered: the armed callbacks leave the state here, under the same gate, and run
+        // exactly once from the snapshot; a failed replay returned above, so its callbacks stay armed for
+        // the next recovery attempt.
+        {
+            let mut state = self.state();
+            state.recovery_effects = None;
+            state.recovery_finishes.clear();
+        }
         let callbacks = (snapshot_effects, snapshot_finishes);
         let mut failures: Vec<String> = Vec::new();
         if let Some(effects) = callbacks.0 {
@@ -608,10 +613,6 @@ impl PendingInputStore {
             if recover {
                 state.unavailable = None;
                 state.unsent_consumption.clear();
-                // `recover` runs the armed callbacks itself after this replay succeeds; clear them here so
-                // they run exactly once. A failed replay never reaches this branch, so its callbacks stay armed.
-                state.recovery_effects = None;
-                state.recovery_finishes.clear();
             }
         }
         if recover && let Some(record) = &checkpoint {

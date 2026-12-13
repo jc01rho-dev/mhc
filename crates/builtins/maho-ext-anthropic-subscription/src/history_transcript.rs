@@ -398,23 +398,19 @@ pub fn claude_project_dir_name(cwd: &Path) -> String {
         path = std::env::current_dir().unwrap_or_default().join(cwd);
     }
     let path_string = path.to_string_lossy();
+    // The CLI replaces and counts UTF-16 code units (`/[^a-zA-Z0-9]/g` without the `u` flag), so a character
+    // outside the BMP becomes two dashes; the result is ASCII, one byte per code unit.
     let sanitized: String = path_string
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character
-            } else {
-                '-'
-            }
+        .encode_utf16()
+        .map(|unit| match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte),
+            _ => '-',
         })
         .collect();
-    if sanitized.chars().count() <= MAX_PROJECT_DIR_NAME_LENGTH {
+    if sanitized.len() <= MAX_PROJECT_DIR_NAME_LENGTH {
         return sanitized;
     }
-    let first_two_hundred: String = sanitized
-        .chars()
-        .take(MAX_PROJECT_DIR_NAME_LENGTH)
-        .collect();
+    let first_two_hundred = &sanitized[..MAX_PROJECT_DIR_NAME_LENGTH];
     format!(
         "{first_two_hundred}-{}",
         base36(java_string_hash(&path_string).unsigned_abs())
@@ -589,6 +585,99 @@ mod tests {
     }
 
     #[test]
+    fn parallel_tool_results_and_a_dropped_error_keep_assistant_uuids_on_their_counts() {
+        let model = model();
+        let mut errored = maho_ai::providers::faux::faux_assistant_message(
+            "boom",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::Error),
+                error_message: Some("overloaded".into()),
+                timestamp: Some(1_500),
+                ..Default::default()
+            },
+        );
+        errored.api = "anthropic-messages".into();
+        errored.provider = "anthropic".into();
+        errored.model = "claude-test".into();
+        let mut calls = maho_ai::providers::faux::faux_assistant_message(
+            maho_ai::providers::faux::FauxContent::Blocks(vec![
+                maho_ai::providers::faux::faux_tool_call(
+                    "read",
+                    serde_json::Map::new(),
+                    Some("call_a"),
+                ),
+                maho_ai::providers::faux::faux_tool_call(
+                    "read",
+                    serde_json::Map::new(),
+                    Some("call_b"),
+                ),
+            ]),
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::ToolUse),
+                response_id: Some("msg_2000".into()),
+                timestamp: Some(2_000),
+                ..Default::default()
+            },
+        );
+        calls.api = "anthropic-messages".into();
+        calls.provider = "anthropic".into();
+        calls.model = "claude-tools".into();
+        let result = |id: &str, at: i64| {
+            Message::ToolResult(maho_ai::types::ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: "read".into(),
+                content: vec![maho_ai::types::ContentBlock::text(format!("{id} output"))],
+                details: None,
+                usage: None,
+                nested_calls: None,
+                added_tool_names: None,
+                is_error: false,
+                timestamp: at,
+            })
+        };
+        // Context indexes: 0 user, 1 errored assistant (dropped by the replay rules), 2 parallel tool calls,
+        // 3-4 their results (merged into one user param), 5 answer, 6 the final prompt (not seeded).
+        let messages = vec![
+            user(1_000, "question"),
+            Message::Assistant(std::sync::Arc::new(errored)),
+            Message::Assistant(std::sync::Arc::new(calls)),
+            result("call_a", 2_100),
+            result("call_b", 2_200),
+            assistant(3_000, "answer"),
+            user(4_000, "next"),
+        ];
+        let options = SeedTranscriptOptions {
+            session_id: "sdk-parallel",
+            cwd: "/work/project",
+            model: &model,
+            custom_tool_name_to_sdk: None,
+            cache_ttl: None,
+        };
+        let seed = build_seed_transcript(&messages, &options);
+        let roles: Vec<&str> = seed.entries.iter().map(|entry| entry.entry_type).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+        // Each seeded assistant uuid sits on the count of context messages up to and including it, even
+        // though the param index of the answer (3) differs from its transformed index (4).
+        assert_eq!(
+            seed.assistant_uuid_by_index,
+            BTreeMap::from([
+                (3, seed.entries[1].uuid.clone()),
+                (6, seed.entries[3].uuid.clone()),
+            ])
+        );
+        let SeedMessage::Assistant(tools) = &seed.entries[1].message else {
+            panic!("tool-call assistant entry");
+        };
+        assert_eq!(tools.model, "claude-tools");
+        assert_eq!(tools.stop_reason, "tool_use");
+        let SeedMessage::Assistant(answer) = &seed.entries[3].message else {
+            panic!("answer entry");
+        };
+        assert_eq!(answer.model, "claude-test");
+        assert_eq!(seed.entries[3].timestamp, iso_timestamp(3_000));
+    }
+
+    #[test]
     fn tail_breakpoint_lands_on_the_last_text_block() {
         let model = model();
         let messages = vec![user(1_000, "question"), assistant(2_000, "answer")];
@@ -608,6 +697,19 @@ mod tests {
             }
             SeedMessage::User { .. } => panic!("the history ends on the assistant"),
         }
+    }
+
+    #[test]
+    fn project_dir_name_counts_utf16_code_units_like_the_cli() {
+        // A character outside the BMP is two UTF-16 code units, so two dashes (a missing path keeps its own name).
+        assert_eq!(
+            claude_project_dir_name(Path::new("/missing-\u{1F600}-dir")),
+            "-missing----dir"
+        );
+        assert_eq!(
+            claude_project_dir_name(Path::new("/missing-\u{e9}-dir")),
+            "-missing---dir"
+        );
     }
 
     #[test]

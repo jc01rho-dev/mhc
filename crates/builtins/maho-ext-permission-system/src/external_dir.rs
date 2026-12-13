@@ -306,14 +306,23 @@ fn starts_local_path(chars: &[char]) -> bool {
 /// pattern over the whole text (upstream `withoutNetworkUrls`, senpi#3404 review of #5533): a
 /// quoted URL runs to its closing quote (its query may hold `&`, `;` or `=`), an unquoted one to
 /// whitespace or an unquoted shell metacharacter. Either ends at a comma that starts a local path,
-/// so a brace or comma alternative next to the URL is still extracted as a local operand.
+/// so a brace or comma alternative next to the URL is still extracted as a local operand. A
+/// backslash escapes the next character exactly as `extract_command_paths` reads it, so an escaped
+/// quote (`it\'s`) never opens a quote that would let a URL run past an unquoted metacharacter.
 fn without_network_urls(command: &str) -> String {
     let chars: Vec<char> = command.chars().collect();
     let mut out = String::with_capacity(command.len());
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     let mut index = 0;
     while index < chars.len() {
         let ch = chars[index];
+        if escaped || ch == '\\' {
+            escaped = !escaped;
+            out.push(ch);
+            index += 1;
+            continue;
+        }
         let at_scheme_start = index == 0 || !is_scheme_char(chars[index - 1]);
         if at_scheme_start && is_network_url_at(&chars, index) {
             let mut end = index;
@@ -472,6 +481,23 @@ mod tests {
         }
         assert!(extract_command_paths("curl HTTPS://host.example/a").is_empty());
         assert!(extract_command_paths("curl s3://bucket/key").is_empty());
+    }
+
+    #[test]
+    fn an_escaped_quote_does_not_hide_the_text_after_a_url() {
+        // An escaped quote opens nothing in the shell, so the URL ends at the unquoted `;` and the
+        // command after it stays visible to the path scan instead of being blanked with the URL.
+        for command in [
+            "echo it\\'s https://x;cat</outside/secret",
+            "echo \\\"x https://x;cat</outside/secret",
+        ] {
+            let visible = without_network_urls(command);
+            assert!(
+                visible.ends_with(";cat</outside/secret"),
+                "{command} blanked past the URL: {visible:?}"
+            );
+            assert!(!visible.contains("https://"), "{visible:?}");
+        }
     }
 
     #[test]
