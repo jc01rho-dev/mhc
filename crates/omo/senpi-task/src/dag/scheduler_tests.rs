@@ -1946,3 +1946,196 @@ fn given_a_scheduled_node_whose_dependency_was_taken_back_when_it_is_rechecked_t
     let ready = context.journal.snapshot();
     assert!(still_admissible(context, &ready, &"b".to_string()));
 }
+
+/// A start that blocks until the test releases it; every other call goes to the scripted fake.
+struct GatedStartPort {
+    inner: Arc<FakeTaskManager>,
+    gated_node: &'static str,
+    entered: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl TestTaskPort for GatedStartPort {
+    fn start_owned(
+        &self,
+        spec: &ManagerStartSpec,
+        owner: &DagTaskOwner,
+    ) -> Result<OwnedStartResult, String> {
+        if owner.node_id == self.gated_node {
+            self.entered.send(()).expect("test is listening");
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the test releases the gated start");
+        }
+        self.inner.start_owned(spec, owner)
+    }
+
+    fn wait_for(&self, task_id: &str) -> Result<crate::state::TaskRecord, String> {
+        self.inner.wait_for(task_id)
+    }
+
+    fn cancel_task(&self, task_id: &str) -> Result<(), String> {
+        self.inner.cancel_task(task_id)
+    }
+
+    fn residency_changed(&self, parent_session_id: &str, sender: mpsc::Sender<()>) {
+        self.inner.residency_changed(parent_session_id, sender);
+    }
+
+    fn get_task(&self, task_id: &str) -> Option<crate::state::TaskRecord> {
+        self.inner.get_task(task_id)
+    }
+}
+
+/// #10057: a child that finishes while a later start is still answering is folded before the next
+/// start, and the dependent it unblocks starts ahead of the rest of the batch.
+#[test]
+fn given_a_node_finishing_during_a_blocked_start_when_the_batch_continues_then_its_dependent_starts_before_the_remaining_nodes()
+ {
+    let fixture = fixture(
+        definition(vec![
+            node("a", &[]),
+            node("b", &["a"]),
+            node("c", &[]),
+            node("d", &[]),
+        ]),
+        16,
+    );
+    let manager = FakeTaskManager::new(FakeOptions {
+        manual: true,
+        ..Default::default()
+    });
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    fixture.scheduler.set_task_port(Arc::new(GatedStartPort {
+        inner: Arc::clone(&manager),
+        gated_node: "c",
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    }));
+    let run = run_in_background(&fixture.scheduler);
+
+    // a is running and c's start is blocked: the scheduler is between starts.
+    recv_within(&entered_rx, "the gated start");
+    manager.when_waiting("a");
+    manager.complete("a", TaskStatus::Completed);
+    // Its settlement is queued for the scheduler before the blocked start returns.
+    let queued = std::time::Instant::now();
+    let mut seen = Vec::new();
+    loop {
+        let received = fixture
+            .scheduler
+            .state
+            .settlement_rx
+            .lock()
+            .unwrap()
+            .try_recv();
+        match received {
+            Ok(wake) => {
+                let settled = matches!(wake, SchedulerWake::Settled(..));
+                seen.push(wake);
+                if settled {
+                    break;
+                }
+            }
+            Err(_) => {
+                assert!(
+                    queued.elapsed() < Duration::from_secs(5),
+                    "a's settlement never queued"
+                );
+                std::thread::yield_now();
+            }
+        }
+    }
+    for wake in seen {
+        let _ = fixture.scheduler.state.settlement_tx.send(wake);
+    }
+    release_tx.send(()).expect("release the gated start");
+
+    manager.when_started("b");
+    manager.when_started("d");
+    assert_eq!(
+        manager.state.lock().unwrap().starts,
+        vec!["a", "c", "b", "d"],
+        "the dependent folded a, so it starts before d"
+    );
+    for finished in ["b", "c", "d"] {
+        manager.complete(finished, TaskStatus::Completed);
+    }
+    assert_eq!(
+        recv_within(&run, "run settles").unwrap().status,
+        DagRunStatus::Completed
+    );
+}
+
+/// #12134: a scheduler that takes over a running run follows a completed node whose child already
+/// resumed on its own before the takeover.
+#[test]
+fn given_a_takeover_of_a_run_whose_completed_node_child_already_resumed_then_the_node_is_followed()
+{
+    use crate::manager::manager_tests::fakes::base_spec;
+
+    let store = temp_store();
+    let mut record = record_for(&definition(vec![node("a", &[]), node("b", &["a"])]));
+    record.status = DagRunStatus::Running;
+    record.nodes[0].state = DagNodeState::Completed;
+    let harness = make_manager(HarnessOptions::default());
+    let manager = Arc::new(harness.manager);
+    let OwnedStartResult::Started { task, .. } =
+        manager.start_owned(&base_spec(), &owner_of(&record, &"a".to_string()))
+    else {
+        panic!("the owned child did not start");
+    };
+    record.nodes[0].task_id = Some(task.task_id.clone());
+    store
+        .write_checkpoint(&run_id(), &record)
+        .expect("write checkpoint");
+    // The child resumed on its own while no scheduler held the run.
+    manager
+        .store()
+        .mutate(&task.task_id, |fresh: &crate::state::TaskRecord| {
+            crate::state::TaskRecord {
+                resumed_run_epoch: Some(fresh.notification.run_epoch as f64),
+                ..fresh.clone()
+            }
+        })
+        .expect("mark the resumed run");
+    let scheduler = create_dag_scheduler(DagSchedulerOptions {
+        store: Arc::clone(&store),
+        task_manager: Arc::clone(&manager),
+        initial_record: record,
+        execution_mode: None,
+        ancestry: None,
+        node_spawn_policy: None,
+        subscriber_ring: None,
+        pre_attached_tasks: None,
+        schedule_retry: None,
+        now: None,
+        resume_credential: None,
+    })
+    .expect("scheduler");
+
+    follow_completed_node_tasks(&scheduler);
+
+    let snapshot = scheduler.snapshot();
+    assert_eq!(
+        node_by_id(&snapshot, &"a".to_string()).expect("node").state,
+        DagNodeState::Running
+    );
+    assert_eq!(
+        scheduler
+            .state
+            .attached_task_ids
+            .lock()
+            .unwrap()
+            .get("a")
+            .map(String::as_str),
+        Some(task.task_id.as_str())
+    );
+    harness
+        .in_process
+        .wait_handle(&task.task_id)
+        .complete("resumed result");
+}

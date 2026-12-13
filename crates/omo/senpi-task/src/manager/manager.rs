@@ -5023,16 +5023,15 @@ impl Inner {
                     crate::manager::types::OwnerResumeVerdict::Hold { reason } => {
                         // The turn is stopped and the child stays as finished and revivable as it was.
                         refuse_self_resumed_turn(&inner, &resumed_id, &reason, "hold");
-                        let aborting = Arc::clone(&handle);
-                        std::thread::spawn(move || {
-                            if let Err(error) = aborting.abort() {
-                                log(
-                                    "senpi-task self-resumed hold abort failed",
-                                    aborting.task_id(),
-                                    &error,
-                                );
-                            }
-                        });
+                        // Stopped before the turn can do anything: the abort runs here, on the thread
+                        // that announced the turn, so no repeated publish leaves a pile of threads.
+                        if let Err(error) = handle.abort() {
+                            log(
+                                "senpi-task self-resumed hold abort failed",
+                                &resumed_id,
+                                &error,
+                            );
+                        }
                         return;
                     }
                     crate::manager::types::OwnerResumeVerdict::Retire { reason } => {

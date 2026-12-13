@@ -21,6 +21,8 @@ use std::{
 
 struct Child {
     id: String,
+    self_resumed: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
+    aborts: std::sync::atomic::AtomicUsize,
     listeners: Arc<Mutex<BTreeMap<u64, ManagedChildListener>>>,
     done: Mutex<Option<RunnerOutcome>>,
     signal: Condvar,
@@ -47,6 +49,13 @@ impl Child {
         *self.done.lock().expect("done") = Some(RunnerOutcome::completed("node completed"));
         self.signal.notify_all();
     }
+    /// The finished child starts a turn on its own (a background job woke it).
+    fn start_turn_on_its_own(&self) {
+        let listeners = self.self_resumed.lock().expect("self resumed").clone();
+        for listener in listeners {
+            listener();
+        }
+    }
 }
 impl ManagedChildHandle for Child {
     fn task_id(&self) -> &str {
@@ -64,7 +73,16 @@ impl ManagedChildHandle for Child {
     fn follow_up(&self, _: &str) -> Result<(), HostError> {
         Ok(())
     }
+    fn on_self_resumed(&self, listener: Arc<dyn Fn() + Send + Sync>) -> Option<Unsubscribe> {
+        self.self_resumed
+            .lock()
+            .expect("self resumed")
+            .push(listener);
+        Some(Box::new(|| {}))
+    }
     fn abort(&self) -> Result<(), HostError> {
+        self.aborts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *self.done.lock().expect("done") = Some(RunnerOutcome::Cancelled);
         self.signal.notify_all();
         Ok(())
@@ -136,6 +154,8 @@ impl ManagedRunner for Runner {
     fn start(&self, spec: &ManagedStartSpec) -> ManagedRunnerResult {
         let child = Arc::new(Child {
             id: spec.task_id.clone(),
+            self_resumed: Mutex::new(Vec::new()),
+            aborts: std::sync::atomic::AtomicUsize::new(0),
             listeners: Arc::default(),
             done: Mutex::new(None),
             signal: Condvar::new(),
@@ -833,4 +853,134 @@ async fn registered_turn_waits_for_the_dag_snapshot_and_resume_restates_it() {
     drop(dag);
     drop(component);
     root.close().expect("cleanup");
+}
+
+/// The engine installs the DAG owner's fence on the task manager: a finished node's child that starts
+/// a turn on its own after its run ended is held (the turn is aborted, the child stays finished).
+#[tokio::test]
+async fn registered_engine_holds_a_turn_a_settled_runs_child_starts_on_its_own() {
+    let root = tempfile::tempdir().expect("root");
+    let (created, children) = mpsc::channel();
+    let runner = Arc::new(Runner(created));
+    let engine = compose_task_engine(ComposeTaskEngineDeps {
+        cwd: root.path().into(),
+        config: json!({}),
+        runners: ManagedRunners {
+            in_process: runner.clone(),
+            process: runner,
+        },
+        actions: Arc::new(Actions),
+        coordinator: None,
+        resolve_registry: support::fake_resolve_registry(),
+        host_transport: None,
+    });
+    let mut api = support::api();
+    let component = TaskComponent::register_with_dag_timers(
+        &mut api,
+        engine,
+        Default::default(),
+        senpi_task::team::liveness_ownership::TeamMemberOwnershipDeps {
+            state_dir: senpi_task::store::StateDirConfig {
+                project_dir: root.path().into(),
+                task_state_dir: None,
+            },
+            team_bounds: senpi_task::team::runtime_config::TeamTaskBounds {
+                max_members: 4,
+                max_parallel_members: 2,
+                max_wall_clock_minutes: 10,
+            },
+            load_runtime_state: None,
+        },
+        false,
+        (
+            Arc::new(Timers::default()),
+            Arc::new(Timers::default()),
+            Arc::new(Timers::default()),
+        ),
+    )
+    .expect("register")
+    .expect("component");
+    let dag = component
+        .dag_engine()
+        .expect("component owns the dag engine");
+    let mut ctx = support::context();
+    ctx.cwd = root.path().into();
+    dispatch(&api, EventKind::SessionStart, &mut start_event(), &ctx).await;
+    settle_start(&component, &dag).await;
+    let definition = senpi_task::dag::graph::DagDefinition {
+        key: "fenced".into(),
+        name: "fenced".into(),
+        nodes: vec![senpi_task::dag::graph::DagNodeInput {
+            id: "one".into(),
+            prompt: "work".into(),
+            target: senpi_task::dag::types::DagNodeTarget::SubagentType {
+                subagent_type: "explore".into(),
+                model: Some("faux/native".into()),
+            },
+            label: None,
+            depends_on: None,
+            task_summary: None,
+            description: None,
+            load_skills: None,
+        }],
+    };
+    let run = dag
+        .manager
+        .start(senpi_task::dag::manager::DagStartParams {
+            definition,
+            parent_session_id: "session".into(),
+            root_session_id: "session".into(),
+            parent_model: None,
+        })
+        .expect("start")
+        .snapshot
+        .run_id;
+    dispatch(&api, EventKind::SessionStart, &mut start_event(), &ctx).await;
+    settle_start(&component, &dag).await;
+    let scheduler = dag.scheduler(&run, "session").expect("scheduler");
+    let running = scheduler.clone();
+    let worker = std::thread::spawn(move || running.run());
+    let cleanup = Cleanup {
+        component: component.clone(),
+        scheduler: scheduler.clone(),
+        run: run.clone(),
+        worker: Some(worker),
+    };
+    let child = children
+        .recv_timeout(Duration::from_secs(10))
+        .expect("child");
+
+    child.complete();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let settled = dag
+                .manager
+                .record(&run, "session")
+                .expect("record")
+                .status
+                .is_terminal();
+            let finished = component
+                .engine
+                .manager
+                .get(&child.id)
+                .is_some_and(|task| task.status.is_terminal());
+            if settled && finished {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the run and its child settled");
+
+    child.start_turn_on_its_own();
+
+    assert_eq!(
+        child.aborts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the turn of a settled run's child is held"
+    );
+    let task = component.engine.manager.get(&child.id).expect("task");
+    assert_eq!(task.status, senpi_task::state::TaskStatus::Completed);
+    drop(cleanup);
 }
