@@ -86,6 +86,8 @@ pub const RPC_ERROR_HOST_DRAINING: &str = "host_draining";
 /// nothing was released. `errorData.expected` repeats the caller's id; after an interrupt, `taken_from` says the input
 /// in `dropped` came out of that session, which the handle no longer names (senpi#6484).
 pub const RPC_ERROR_SESSION_MISMATCH: &str = "session_mismatch";
+/// A host-level command's handler failed unexpectedly; `errorData.detail` carries the cause (senpi#6545).
+pub const RPC_ERROR_INTERNAL: &str = "internal_error";
 /// Wire contract v1.1 identity-fenced attachment refusals (senpi `rpc-error-types.ts`).
 pub const RPC_ERROR_SESSION_IDENTITY_MISMATCH: &str = "session_identity_mismatch";
 pub const RPC_ERROR_SESSION_BUSY_LIFECYCLE: &str = "session_busy_lifecycle";
