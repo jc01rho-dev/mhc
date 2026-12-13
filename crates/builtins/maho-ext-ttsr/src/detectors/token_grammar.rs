@@ -104,7 +104,17 @@ pub fn is_sgml_control_token_name(raw_name: &str) -> bool {
 }
 impl CandidateParser {
     pub fn feed(&mut self, value: &[u16], offset: usize) -> Vec<CandidateOutcome> {
-        match self.mode {
+        // senpi#4621: `#advance` reads `｜DSML｜` after `<` or `</` before anything else, so a DSML tag opens from
+        // both. The mode is read once, so the check cannot depend on a comparison the enum does not offer.
+        let mode = self.mode;
+        if matches!(mode, ParserMode::AngleOpen | ParserMode::SgmlFirst)
+            && value == [DSML_MARKER[0]]
+        {
+            self.name_length = 1;
+            self.append(value, ParserMode::DsmlPrefix);
+            return vec![];
+        }
+        match mode {
             ParserMode::Ground => {
                 if value == [60] {
                     self.begin(ParserMode::AngleOpen, value, offset);
@@ -120,12 +130,7 @@ impl CandidateParser {
                 }
             }
             ParserMode::AngleOpen => {
-                // senpi#4621: `<｜DSML｜...` opens a DSML tag.
-                if value == [DSML_MARKER[0]] {
-                    self.name_length = 1;
-                    self.append(value, ParserMode::DsmlPrefix);
-                    vec![]
-                } else if value == [124] {
+                if value == [124] {
                     self.append(value, ParserMode::CtrlFirst);
                     vec![]
                 } else if value == [47] {
@@ -159,12 +164,7 @@ impl CandidateParser {
                 }
             }
             ParserMode::CtrlFirst | ParserMode::SgmlFirst => {
-                // senpi#4621: `</｜DSML｜...` is the closing DSML form.
-                if self.mode == ParserMode::SgmlFirst && value == [DSML_MARKER[0]] {
-                    self.name_length = 1;
-                    self.append(value, ParserMode::DsmlPrefix);
-                    vec![]
-                } else if letter(value) {
+                if letter(value) {
                     self.name_length = 1;
                     let mode = match self.mode {
                         ParserMode::CtrlFirst => ParserMode::CtrlName,
@@ -321,13 +321,15 @@ mod tests {
     #[test]
     fn a_dsml_tag_is_its_own_family() {
         let invoke = parse("<\u{ff5f}DSML\u{ff5f}invoke name=\"read\">");
+        // The marker alone is the token - senpi slices from past `<｜` to the end of the buffer, so the name is the
+        // rest of the marker. The tag name and its attributes follow as ordinary text.
         assert!(
-            matches!(&invoke[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="" && token.text.starts_with("<\u{ff5f}DSML\u{ff5f}")),
+            matches!(&invoke[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="DSML\u{ff5f}" && token.text=="<\u{ff5f}DSML\u{ff5f}"),
             "{invoke:?}"
         );
         let close = parse("</\u{ff5f}DSML\u{ff5f}invoke>");
         assert!(
-            matches!(&close[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="/",),
+            matches!(&close[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="DSML\u{ff5f}" && token.text=="</\u{ff5f}DSML\u{ff5f}"),
             "{close:?}"
         );
         // A broken marker is ground text, never a token.
