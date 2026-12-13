@@ -167,7 +167,8 @@ pub struct HostCoreOptions {
 pub struct HostCore {
     pub registry: tokio::sync::Mutex<crate::session_registry::RpcSessionRegistry>,
     pub default_writer: std::sync::Arc<crate::session_event_writer::SessionWriterActor>,
-    pub attachments: std::sync::Mutex<crate::session_command_router::ConnectionAttachments>,
+    pub attachments:
+        std::sync::Arc<std::sync::Mutex<crate::session_command_router::ConnectionAttachments>>,
     /// Per-connection delivery: attachment sets, capabilities, late-joiner snapshots.
     pub fanout: std::sync::Arc<std::sync::Mutex<crate::session_event_fanout::SessionEventFanout>>,
     /// Loop time the stall watchdog recorded; socket sinks extend their drain deadline by it.
@@ -5109,18 +5110,21 @@ impl HostCore {
                     .or_else(|| self.public_socket.get().cloned()),
             )
             .await
-            .with_answerers(std::sync::Arc::clone(&self.answerers), {
-                let attachments = self.attachments.clone();
-                let session_id = session_id.to_owned();
-                std::sync::Arc::new(move |connection: Option<&str>| {
-                    connection.is_none_or(|connection| {
-                        attachments
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .owns(Some(connection), &session_id)
-                    })
-                }) as std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>
-            }),
+            .with_answerers(
+                std::sync::Arc::clone(&self.answerers),
+                std::sync::Arc::new({
+                    let core = std::sync::Arc::clone(self);
+                    let session_id = session_id.to_owned();
+                    move |connection: Option<&str>| {
+                        connection.is_none_or(|connection| {
+                            core.attachments
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .owns(Some(connection), &session_id)
+                        })
+                    }
+                }),
+            ),
         );
         // senpi session-binding.ts: `writeStructured` only when `structuredLaneEnabled()`.
         if crate::structured_session_records::structured_lane_enabled()
@@ -5847,6 +5851,7 @@ impl HostCore {
         expected_host_instance: &serde_json::Value,
         takeover: &serde_json::Value,
         holder: &serde_json::Value,
+        telemetry: &Option<serde_json::Value>,
     ) -> Result<serde_json::Value, (&'static str, serde_json::Value)> {
         let mut reply = self
             .attach_session(
@@ -5856,6 +5861,7 @@ impl HostCore {
                 expected_host_instance,
                 takeover,
                 holder,
+                telemetry,
             )
             .await?;
         if let Some(object) = reply.as_object_mut() {
@@ -5881,7 +5887,8 @@ impl HostCore {
             self.connection_attached_to(connection, session_id),
         );
         self.sync_answerer_presence(session_id);
-        let mut fields = serde_json::json!({ "answerer": answerer }).into_object();
+        let mut fields = serde_json::Map::new();
+        fields.insert("answerer".into(), answerer.into());
         if let Some(unavailable) = self.answerers.unavailable(session_id) {
             fields.insert("answererUnavailable".into(), unavailable.as_str().into());
         }

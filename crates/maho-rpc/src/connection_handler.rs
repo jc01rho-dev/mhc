@@ -2050,6 +2050,22 @@ impl RpcExtensionUi {
         >,
         capabilities: Vec<String>,
     ) -> Self {
+        let answerer_presence = std::sync::Arc::new(
+            crate::answerer_presence::AnswererPresence::new(std::sync::Arc::new({
+                let pending = pending.clone();
+                let questions = questions.clone();
+                move || {
+                    pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all();
+                    questions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .cancel_all(0);
+                }
+            })),
+        );
         Self {
             out,
             pending,
@@ -2058,7 +2074,7 @@ impl RpcExtensionUi {
             client_width: std::sync::atomic::AtomicUsize::new(80),
             live_renderers: Default::default(),
             retained_renderer_factories: Default::default(),
-            answerer_presence: Default::default(),
+            answerer_presence,
         }
     }
     /// Live select/confirm/input/editor request frames in insertion order.
@@ -2259,10 +2275,6 @@ impl RpcExtensionUi {
 impl maho_ext_api::ExtensionUi for RpcExtensionUi {
     fn answerer(&self) -> Option<&'static str> {
         self.answerer_presence.answerer()
-    }
-    /// senpi#7572: whether one of the run's designated answerers is attached.
-    pub fn set_answerer_presence(&self, present: bool) {
-        self.answerer_presence.set(present);
     }
     fn question<'a>(
         &'a self,
@@ -2649,31 +2661,12 @@ impl RpcConnectionHandler {
         let extension_events = capabilities
             .iter()
             .any(|capability| capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY);
-        let answerer_presence = std::sync::Arc::new(
-            crate::answerer_presence::AnswererPresence::new(std::sync::Arc::new({
-                let pending = pending.clone();
-                let questions = questions.clone();
-                move || {
-                    pending
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .cancel_all();
-                    questions
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .cancel_all(0);
-                }
-            })),
-        );
-        let ui = std::sync::Arc::new(
-            RpcExtensionUi::new(
-                out.clone(),
-                pending.clone(),
-                questions.clone(),
-                capabilities,
-            )
-            .with_answerer_presence(answerer_presence.clone()),
-        );
+        let ui = std::sync::Arc::new(RpcExtensionUi::new(
+            out.clone(),
+            pending.clone(),
+            questions.clone(),
+            capabilities,
+        ));
         let shutdown_requested: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
         let account_out = out.clone();
         let provider_account_unsubscribe = maho_core::subscribe_provider_account_events(

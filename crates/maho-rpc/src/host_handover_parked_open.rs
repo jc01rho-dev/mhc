@@ -273,6 +273,8 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
     put(
         "persona",
         entry.persona.as_ref().map(|persona| json!(persona)),
+    );
+    put(
         "designatedAnswerer",
         entry
             .designated_answerer
