@@ -20446,7 +20446,7 @@ async fn guarded_notice_only_resume_reports_final_admission_refusal_not_a_starte
             Box::pin(async move {
                 entered.notify_one();
                 hold.notified().await;
-                Ok(maho_ext_api::EventResult::None)
+                Ok::<_, maho_ext_api::ExtensionFailure>(maho_ext_api::EventResult::None)
             })
         })],
     );
@@ -20491,7 +20491,7 @@ async fn guarded_notice_only_resume_reports_final_admission_refusal_not_a_starte
         }),
         "no session-resumed message"
     );
-    // The refusal is persisted under the effectId: a retry replays it, not a started turn.
+    // Only a resume that went ahead is persisted under its effectId: a retry is refused again, not a started turn.
     let retry = session
         .begin_resume(&json!({
             "unlessStopped": true,
@@ -20502,6 +20502,60 @@ async fn guarded_notice_only_resume_reports_final_admission_refusal_not_a_starte
         .expect("retry answer");
     assert_eq!(retry["resumed"], json!(false), "{retry}");
     assert_eq!(retry["turnStarted"], json!(false), "{retry}");
+    session.dispose().await;
+}
+
+/// senpi#7104 (review of #347): a guarded resume that only has held input starts that input's own turn, so the
+/// answer reports `turnStarted` together with the inputs it handed over, never `deliveredHeldInputs` without a turn.
+#[tokio::test]
+async fn guarded_held_input_only_resume_reports_the_turn_it_started() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("continued", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut model_rt = session.model_runtime().clone();
+    model_rt.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            ..Default::default()
+        })
+        .await;
+    session.hold_automatic_turns();
+    session
+        .hold_input(json!({"inputId": "held-1", "revision": 0, "text": "continue the plan"}))
+        .expect("held input");
+    assert_eq!(session.paused_notice_count(), 0);
+    assert_eq!(session.paused_held_input_count(), 1);
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        session.begin_resume(&json!({"unlessStopped": true, "expectedSeq": session.pause_seq()})),
+    )
+    .await
+    .expect("bounded resume")
+    .expect("resume answer");
+    assert_eq!(answer["resumed"], json!(true), "{answer}");
+    assert_eq!(answer["turnStarted"], json!(true), "{answer}");
+    assert_eq!(answer["deliveredHeldInputs"], json!(1), "{answer}");
+    assert_eq!(answer["deliveredNotices"], json!(0), "{answer}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
     session.dispose().await;
 }
 
