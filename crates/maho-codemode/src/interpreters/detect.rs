@@ -95,7 +95,9 @@ impl InterpreterDetector {
     }
 
     /// What is known without spawning anything: the command resolves on PATH, with the version a
-    /// previous probe of this exact executable cached (empty until one ran).
+    /// previous probe of this exact executable cached (empty until one ran). Like upstream's `peek`,
+    /// it never consults an injected probe (that answers [`Self::detect`] only), and the session cwd
+    /// does not enter: the kernel command is the bare `bun`, which the resolver finds on PATH alone.
     pub fn peek(&self, language: EvalLanguage) -> InterpreterDetection {
         if let Some(detected) = &self.detected {
             return detected.clone();

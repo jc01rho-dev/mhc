@@ -240,7 +240,9 @@ impl CodemodeSessionManager {
         self.bridge.current()
     }
 
-    /// Starts the bridge HTTP server on first use and returns its `(port, token)`.
+    /// Starts the bridge HTTP server on first use and returns its `(port, token)`. The JS kernel does
+    /// not call it (its host calls use the kernel's own pipe); it is for embedders and non-JS kernels,
+    /// so a JS-only session never opens the socket.
     pub async fn ensure_bridge_endpoint(&self) -> Result<(u16, String), String> {
         if self.disposed.load(Ordering::SeqCst) {
             return Err("codemode session manager is disposed".into());

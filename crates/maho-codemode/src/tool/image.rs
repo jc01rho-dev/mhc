@@ -192,9 +192,14 @@ impl EvalOutputCollector {
             for source in std::mem::take(&mut self.display_images) {
                 // senpi#8092 resizeEvalImage: a truncated or corrupted image is dropped before it is
                 // resized or retained, so it never reaches the provider or the session history.
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(&source.data)
-                    .map_err(|error| error.to_string())?;
+                let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&source.data)
+                else {
+                    self.drop_display_image(
+                        "the image data is not valid base64 (truncated or corrupted?)",
+                    )
+                    .await?;
+                    continue;
+                };
                 if super::image_integrity::validate_encoded_image_bytes(&decoded, &source.mime_type)
                     .is_some()
                 {

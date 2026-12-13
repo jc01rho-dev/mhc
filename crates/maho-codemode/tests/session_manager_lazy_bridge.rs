@@ -65,6 +65,33 @@ async fn opens_zero_listening_bridge_sockets_during_a_js_only_session() {
     bounded(manager.dispose()).await.expect("dispose");
 }
 
+/// The JS kernel's connection carries a placeholder port and token; what it really reads from it is
+/// the local roots and the artifacts dir, and host helpers travel over the kernel's own pipe. This runs
+/// the helpers that need those, with the bridge never started.
+#[tokio::test]
+async fn js_helpers_work_over_the_kernel_pipe_with_the_bridge_never_started() {
+    let root = tempfile::tempdir().expect("root");
+    let manager = session(root.path(), "l11-helpers").await;
+    let kernel = bounded(manager.get_javascript_kernel())
+        .await
+        .expect("js kernel");
+    let result = bounded(kernel.run_eval(EvalKernelRunInput {
+        cell_id: "helpers".into(),
+        code: "await write('bridge-free.txt', 'written-by-cell'); const text = await read('bridge-free.txt'); const shell = await Bun.$`echo shell-ok`.text(); if (!text.includes('written-by-cell') || !shell.includes('shell-ok')) throw new Error('helper result mismatch'); 'done'"
+            .into(),
+        ..Default::default()
+    }))
+    .await
+    .expect("cell");
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("bridge-free.txt")).expect("written file"),
+        "written-by-cell"
+    );
+    assert_eq!(manager.bridge_endpoint(), None);
+    bounded(manager.dispose()).await.expect("dispose");
+}
+
 #[tokio::test]
 async fn starts_the_bridge_server_lazily_once_when_its_endpoint_is_requested() {
     let root = tempfile::tempdir().expect("root");
