@@ -311,6 +311,7 @@ mod tests {
                 ("host_socket".to_owned(), "/old.sock".to_owned()),
             ])),
             attended: None,
+            designated_answerer: None,
             prompt_surface: Some("app".into()),
             browser_engine: Some("builtin".into()),
             retry_fallback: None,

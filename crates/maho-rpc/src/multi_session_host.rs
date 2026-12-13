@@ -983,7 +983,7 @@ impl HostCore {
     /// Unregisters a connection's sink, its capabilities and its render widths.
     pub fn unregister_connection(&self, connection: &str) {
         // senpi#7572: the connection is nobody's answerer any more; a reconnect presents the key.
-        self.answerers.forget_connection(connection);
+        let sessions = self.answerers.forget_connection(connection);
         self.presenters.unregister_connection(connection);
         self.fanout
             .lock()
@@ -1005,6 +1005,9 @@ impl HostCore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .release(connection);
+        for session_id in sessions {
+            self.sync_answerer_presence(&session_id);
+        }
     }
     /// Advertises `generation_handoff` only once a SIGUSR1 handler is actually installed (senpi
     /// `runSocketHost`): the capability IS the proof a handler exists, and a host without it is
@@ -5922,13 +5925,38 @@ impl HostCore {
                 .map(|id| Some(id.as_str()))
                 .chain(std::iter::once(None)),
         );
-        if let Some(binding) = self
-            .bindings
-            .try_lock()
-            .ok()
-            .and_then(|bindings| bindings.get(session_id).cloned())
-        {
-            binding.set_answerer_presence(present);
+        match self.bindings.try_lock() {
+            Ok(bindings) => {
+                if let Some(binding) = bindings.get(session_id) {
+                    binding.set_answerer_presence(present);
+                }
+            }
+            Err(_) => {
+                let bindings = std::sync::Arc::clone(&self.bindings);
+                let fanout = std::sync::Arc::clone(&self.fanout);
+                let answerers = std::sync::Arc::clone(&self.answerers);
+                let session_id = session_id.to_owned();
+                tokio::spawn(async move {
+                    let bindings = bindings.lock().await;
+                    if let Some(binding) = bindings.get(&session_id) {
+                        if answerers.tracks(&session_id) {
+                            let attached = fanout
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .targets
+                                .attached_connections(&session_id);
+                            let present = answerers.answerer_attached(
+                                &session_id,
+                                attached
+                                    .iter()
+                                    .map(|id| Some(id.as_str()))
+                                    .chain(std::iter::once(None)),
+                            );
+                            binding.set_answerer_presence(present);
+                        }
+                    }
+                });
+            }
         }
         if let Some(workers) = &self.workers {
             if let Some(worker) = workers.worker(session_id) {
