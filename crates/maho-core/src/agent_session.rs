@@ -786,8 +786,11 @@ struct AgentSessionState {
     /// these as well as below the queued records, and a gap shift moves them with the queue.
     reserved_queued_input_orders: BTreeSet<u64>,
     /// While a peer's guarded resume delivers held input (senpi#7104): asked again where that turn is finally
-    /// admitted, so a Stop or pause that landed during the release refuses it and the input stays held.
-    held_input_resume_guard: Option<ResumeGuard>,
+    /// admitted, so a Stop or pause that landed during the release refuses it and the input stays held. The
+    /// token names the delivery that armed it: an unguarded delivery never touches the slot, and a delivery
+    /// clears the slot only while its own token is still installed.
+    held_input_resume_guard: Option<(u64, ResumeGuard)>,
+    next_held_guard_token: u64,
     /// senpi `_nextQueuedId`.
     next_queued_id: u64,
     /// senpi `_queuedMessages`: the message queued for each `queuedId`, so removal and edits hit the native queue.
@@ -4589,6 +4592,25 @@ type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 /// pause or held command refuses it.
 type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Clears a held-input resume guard on drop, but only while the slot still holds this delivery's token: a
+/// newer guarded delivery that replaced it is never cleared by an older one's exit (senpi#7104).
+struct HeldInputGuardClear {
+    session: AgentSession,
+    token: u64,
+}
+impl Drop for HeldInputGuardClear {
+    fn drop(&mut self) {
+        let mut state = self.session.state();
+        if state
+            .held_input_resume_guard
+            .as_ref()
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            state.held_input_resume_guard = None;
+        }
+    }
+}
+
 /// The room made below the queued orders when input that goes ahead would need an order under 0.
 const QUEUED_ORDER_GAP: u64 = 1 << 20;
 
@@ -4890,6 +4912,7 @@ impl AgentSession {
             next_queued_input_order: 0,
             reserved_queued_input_orders: BTreeSet::new(),
             held_input_resume_guard: None,
+            next_held_guard_token: 0,
             next_queued_id: 0,
             queued_messages: Vec::new(),
             delivered_queued_ids: std::collections::VecDeque::new(),
@@ -6949,8 +6972,23 @@ impl AgentSession {
         if guard.as_ref().is_some_and(|guard| !guard()) {
             return Ok(());
         }
-        self.state().held_input_resume_guard = guard;
-        let sent = Box::pin(self.send_custom_message_content(
+        // An unguarded delivery leaves an in-flight guarded resume's slot untouched, so its final admission
+        // still asks the guard. A guarded one installs under its token and clears only its own slot, through
+        // a Drop guard, so a future cancelled mid-await cannot strand a stale guard (or its session clone)
+        // in the slot for later unguarded turns to be refused by.
+        let _armed = guard.map(|guard| {
+            let token = {
+                let mut state = self.state();
+                state.next_held_guard_token += 1;
+                state.next_held_guard_token
+            };
+            self.state().held_input_resume_guard = Some((token, guard));
+            HeldInputGuardClear {
+                session: self.clone(),
+                token,
+            }
+        });
+        Box::pin(self.send_custom_message_content(
             crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE.into(),
             maho_agent::harness::messages::CustomMessageContent::Text(
                 crate::manual_continue::MANUAL_CONTINUE_DIRECTIVE.into(),
@@ -6962,9 +7000,7 @@ impl AgentSession {
                 deliver_as: None,
             },
         ))
-        .await;
-        self.state().held_input_resume_guard = None;
-        sent
+        .await
     }
 
     pub fn hold_input(&self, input: Value) -> Result<Value, String> {
@@ -21895,7 +21931,11 @@ impl AgentSession {
         }
         // A peer's guarded resume asks its guard again at this final admission (senpi#7104); the held input stays held.
         if message.custom_type == crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE {
-            let guard = self.state().held_input_resume_guard.clone();
+            let guard = self
+                .state()
+                .held_input_resume_guard
+                .as_ref()
+                .map(|(_, guard)| guard.clone());
             if guard.is_some_and(|guard| !guard()) {
                 return Ok(false);
             }

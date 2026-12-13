@@ -1319,7 +1319,7 @@ mod tests {
     /// refused with `ColdSeedLimitError` instead of being dispatched, and a failed cold attempt stops the turn.
     #[test]
     fn a_turn_may_use_one_cold_seat_and_the_next_cold_seat_is_refused() {
-        crate::cold_seat_budget::forget_cold_seat(None);
+        crate::cold_seat_budget::forget_cold_seat(Some("session-1"));
         let mut accounts = three_accounts(&["warm", "cold1", "cold2"]);
         accounts[0].blocked_until = Some(1_000_000.0);
         accounts[0].block_reason = Some("rate_limit".into());
@@ -1365,7 +1365,7 @@ mod tests {
             stop.downcast_ref::<crate::cold_seat_budget::ColdSeedLimitError>()
                 .is_some()
         );
-        crate::cold_seat_budget::forget_cold_seat(None);
+        crate::cold_seat_budget::forget_cold_seat(Some("session-1"));
     }
     /// A retry-after hint past the cap lasts the 48h limit (senpi#3462): the blocked account comes back
     /// exactly at the cap, and `cold_due_back` reports the next turn unblocked from then on.
@@ -1420,7 +1420,7 @@ mod tests {
     fn the_cold_seat_refusal_reports_when_a_seat_is_due_back() {
         let store = maho_ai::auth::credential_store::InMemoryCredentialStore::new();
         let refusal = |accounts: &[AccountSlot]| {
-            crate::cold_seat_budget::forget_cold_seat(None);
+            crate::cold_seat_budget::forget_cold_seat(Some("session-due"));
             let mut turn = FailoverTurn::new(
                 accounts,
                 FailoverTurnOptions {
@@ -1446,7 +1446,7 @@ mod tests {
             let error = turn
                 .admit_cold_seat(&cold2, 1_000.0)
                 .expect_err("second cold seat");
-            crate::cold_seat_budget::forget_cold_seat(None);
+            crate::cold_seat_budget::forget_cold_seat(Some("session-due"));
             error
                 .downcast::<crate::cold_seat_budget::ColdSeedLimitError>()
                 .expect("cold seat limit error")

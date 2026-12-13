@@ -169,7 +169,7 @@ mod tests {
     /// oh-my-openagent#10304: a turn may pay one cold seat; its own retries share the record.
     #[test]
     fn a_turn_remembers_its_one_cold_seat_within_the_ttl() {
-        forget_cold_seat(None);
+        forget_cold_seat(Some("s"));
         assert_eq!(spent_cold_seat(Some("s"), Some("t1"), 1_000.), None);
         record_cold_seat(Some("s"), Some("t1"), "cold", 1_000.);
         assert_eq!(
@@ -183,6 +183,5 @@ mod tests {
         );
         forget_cold_seat(Some("s"));
         assert_eq!(spent_cold_seat(Some("s"), Some("t1"), 2_000.), None);
-        forget_cold_seat(None);
     }
 }

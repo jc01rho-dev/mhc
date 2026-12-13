@@ -247,29 +247,32 @@ async fn pass(inner: &Arc<Inner>, session: &Arc<LiveSession>) {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             // A job that failed inside the pass is retried later; the user hears why it was not delivered once, not on
             // every retry (senpi#4130). The error text can differ per attempt (a temp file name), so the job id is the key.
-            let mut failing = std::collections::HashSet::new();
-            for event in &result.events {
-                if event["event"] == "error"
-                    && let Some(id) = event["id"].as_str()
-                {
-                    failing.insert(id.to_owned());
-                    let already = session
-                        .warned
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .contains(id);
-                    if !already {
-                        (session.notify)(&format!(
-                            "Scheduled prompt {id} could not be delivered: {}",
-                            event["error"].as_str().unwrap_or("")
-                        ));
-                    }
-                }
-            }
-            *session
+            // Only a job this pass actually delivered leaves the warned set: a job this pass never attempted (not due,
+            // or skipped) keeps its warning, so its next failure is not announced again.
+            let mut warned = session
                 .warned
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = failing;
+                .unwrap_or_else(PoisonError::into_inner);
+            for event in &result.events {
+                let Some(id) = event["id"].as_str() else {
+                    continue;
+                };
+                match event["event"].as_str() {
+                    Some("error") => {
+                        if warned.insert(id.to_owned()) {
+                            // The set just gained this id, so it had no warning yet: announce once.
+                            (session.notify)(&format!(
+                                "Scheduled prompt {id} could not be delivered: {}",
+                                event["error"].as_str().unwrap_or("")
+                            ));
+                        }
+                    }
+                    Some("fired") if event["outcome"] == "delivered" => {
+                        warned.remove(id);
+                    }
+                    _ => {}
+                }
+            }
             result.next_due_at
         }
         Err(error) => {
