@@ -4629,6 +4629,20 @@ type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 /// pause or held command refuses it.
 type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// What one release actually did (senpi#7104): the caller reports only these, so a refusal recorded after an
+/// admission cannot rewrite an admitted turn as not started, and notices are counted as delivered, not captured.
+struct ResumeOutcome {
+    admitted: bool,
+    delivered_notices: usize,
+    delivered_inputs: usize,
+}
+
+impl ResumeOutcome {
+    fn held_inputs_delivered(&self) -> bool {
+        self.delivered_inputs > 0
+    }
+}
+
 /// Clears a held-input resume guard on drop, but only while the slot still holds this delivery's token: a
 /// newer guarded delivery that replaced it is never cleared by an older one's exit (senpi#7104).
 struct HeldInputGuardClear {
@@ -7267,52 +7281,26 @@ impl AgentSession {
         if report_human_input {
             self.human_input_admitted(HumanInputKind::Resume);
         }
-        let notices = self.paused_notice_count();
-        // The guarded receipt is also persisted under effectId. A notice waiting to be sent is not
-        // admission: a guarded notice-only resume reports `turnStarted` only once its turn was
-        // finally admitted, and a final refusal reports after the release settles (senpi#7104).
-        let (first_admission_tx, first_admission_rx) = if guard.is_some() {
-            let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
         let guarded = guard.is_some();
-        let delivered_inputs = self
-            .resume_session_guarded(guard, first_admission_tx)
-            .await?;
-        if let Some(reason) = *lock(&refusal) {
-            // A refusal after the release began: the hold was kept (`abandon_release`), a notice
-            // callback may still have reported the settled wake, but no turn was admitted.
-            let mut answer = idle.clone();
-            answer["reason"] = reason.into();
-            answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
-            return Ok(answer);
-        }
-        let notice_admitted = match first_admission_rx {
-            Some(rx) => {
-                // The sender fires inside the release, before its settlement is awaited, so by the
-                // time `resume_session_guarded` returns the outcome is already decided: a refused
-                // admission records its reason in `refusal`, an admitted one has fired. Await the
-                // channel head-on (it falls closed when the sender drops) instead of racing timers.
-                rx.await.unwrap_or(false)
+        let outcome = self.resume_session_guarded(guard).await?;
+        if !outcome.admitted && !outcome.held_inputs_delivered() {
+            // Nothing was admitted, so the refusal wins; the receipt is not persisted, since a persisted
+            // answer would replay as a resume that happened.
+            if let Some(reason) = *lock(&refusal) {
+                let mut answer = idle.clone();
+                answer["reason"] = reason.into();
+                answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+                return Ok(answer);
             }
-            None => notices > 0,
-        };
-        // Held input goes out as its own turn after the wakes: a resume that handed it to delivery started that
-        // turn, so `turnStarted` and `deliveredHeldInputs` always agree (senpi#7104, review of #347).
-        let turn_started = notice_admitted || delivered_inputs > 0;
-        if guarded && !turn_started && lock(&refusal).is_none() {
-            // The release settled without admitting and without recording a refusal reason: ask the
-            // guard once more so the answer names why instead of claiming a started turn.
-            if let Some(reason) = self.guarded_resume_refusal(request, seq) {
+            if guarded && let Some(reason) = self.guarded_resume_refusal(request, seq) {
                 let mut answer = idle.clone();
                 answer["reason"] = reason.into();
                 answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
                 return Ok(answer);
             }
         }
-        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":turn_started,"deliveredNotices":if notice_admitted { notices } else { 0 },"deliveredHeldInputs":delivered_inputs});
+        let turn_started = outcome.admitted || outcome.held_inputs_delivered();
+        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":turn_started,"deliveredNotices":outcome.delivered_notices,"deliveredHeldInputs":outcome.delivered_inputs});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
                 manager.append_custom(
@@ -7382,32 +7370,25 @@ impl AgentSession {
         // it reports the human input itself. `begin_resume` reports once for its own request and calls
         // `resume_session_guarded` directly, so the report is never doubled.
         self.human_input_admitted(HumanInputKind::Resume);
-        self.resume_session_guarded(None, None).await.map(|_| ())
+        self.resume_session_guarded(None).await.map(|_| ())
     }
 
     /// `resume_session` for a peer's guarded resume (senpi#7104): `guard` is asked again where the released wake is
-    /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing.
-    /// `first_admission` fires once, when the first released wake was admitted and its run settled, so the caller
-    /// reports a notice-only resume only after admission (senpi#7104, a9999c8678). Returns how many held inputs it
-    /// handed to delivery: 0 when the guard refused or none were held.
+    /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing. Returns what
+    /// the release actually did: whether any wake reached final admission, how many notices it delivered, and
+    /// how many held inputs it handed over afterwards.
     async fn resume_session_guarded(
         &self,
         guard: Option<ResumeGuard>,
-        first_admission: Option<tokio::sync::oneshot::Sender<bool>>,
-    ) -> Result<usize, String> {
+    ) -> Result<ResumeOutcome, String> {
         let mut hold =
             crate::engine_turn_hold::SharedEngineTurnHold(Arc::clone(&self.engine_turn_hold));
         let sender = self.clone();
         let announcer = self.clone();
         let admitted = guard.clone();
         let refused = guard.clone();
-        let fired = Arc::new(std::sync::Mutex::new(false));
+        let delivered_notices_cell = Arc::new(std::sync::Mutex::new(0usize));
         let guard_refused = move || refused.as_ref().is_some_and(|guard| !guard());
-        // Shared so the send closure (moved into `resume`) and the drop below can both reach it:
-        // the first wake takes the sender out; dropping the cell drops whatever remains and closes
-        // the caller's admission wait instead of leaving it hanging.
-        let first_admission = Arc::new(std::sync::Mutex::new(first_admission));
-        let admission_cell = Arc::clone(&first_admission);
         let resume_result = self
             .engine_turn_release
             .resume(
@@ -7415,24 +7396,16 @@ impl AgentSession {
                 move |message, source, notice_ids| {
                     let session = sender.clone();
                     let guard = admitted.clone();
-                    let fired = Arc::clone(&fired);
-                    let first_admission = Arc::clone(&admission_cell);
+                    let cell = Arc::clone(&delivered_notices_cell);
+                    let count = notice_ids.len();
                     async move {
                         let delivered = session
                             .send_released_wake(message, source, notice_ids, guard)
                             .await;
                         if let Ok(true) = delivered
-                            && let Ok(mut done) = fired.lock()
-                            && !*done
+                            && let Ok(mut total) = cell.lock()
                         {
-                            *done = true;
-                            let tx = first_admission
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .take();
-                            if let Some(tx) = tx {
-                                let _ = tx.send(true);
-                            }
+                            *total += count;
                         }
                         delivered
                     }
@@ -7443,18 +7416,25 @@ impl AgentSession {
                     .map(|_| &guard_refused as &(dyn Fn() -> bool + Send + Sync)),
             )
             .await;
-        // No first wake was ever sent (not held, already releasing, or a generation change before
-        // the first send): drop the sender so the caller's admission wait falls closed instead of
-        // hanging inside `begin_resume`.
-        drop(first_admission);
         resume_result.map_err(|error| error.to_string())?;
+        let delivered_notices = *delivered_notices_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard_refused() {
-            return Ok(0);
+            return Ok(ResumeOutcome {
+                admitted: delivered_notices > 0,
+                delivered_notices,
+                delivered_inputs: 0,
+            });
         }
         self.dispatch_hold_changed("resumed").await;
         let delivered_inputs = self.deliver_held_inputs_guarded(guard).await?;
         self.refresh_lifecycle();
-        Ok(delivered_inputs)
+        Ok(ResumeOutcome {
+            admitted: delivered_notices > 0,
+            delivered_notices,
+            delivered_inputs,
+        })
     }
 
     /// One held wake delivered as a turn. `Ok(true)` once the run settled; `Ok(false)` when it was not
