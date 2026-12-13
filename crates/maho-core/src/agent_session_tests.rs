@@ -21365,6 +21365,7 @@ mod request_prefix_admission {
             "the usage already includes the prefix: {tokens}"
         );
     }
+}
 // ---------------------------------------------------------------------------
 }
 
@@ -21395,6 +21396,14 @@ fn held_by_history(session: &AgentSession) -> bool {
 fn ledger_session(
     responses: Vec<maho_ai::providers::faux::FauxResponseStep>,
 ) -> (AgentSession, maho_ai::providers::faux::FauxProviderHandle) {
+    attach_faux(&test_session_with_stream_function(false), responses)
+}
+
+/// Routes `session` through a fresh faux provider (the upstream harness's `setResponses` over the session's model).
+fn attach_faux(
+    session: &AgentSession,
+    responses: Vec<maho_ai::providers::faux::FauxResponseStep>,
+) -> (AgentSession, maho_ai::providers::faux::FauxProviderHandle) {
     use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
     let provider = faux_provider(RegisterFauxProviderOptions {
         tokens_per_second: Some(0.0),
@@ -21403,7 +21412,7 @@ fn ledger_session(
     .expect("valid faux provider");
     provider.set_responses(responses);
     let streams = faux_streams(provider.core.clone());
-    let session = test_session_with_stream_function(false);
+    let session = session.clone();
     route_agent_stream_to_model_runtime(&session);
     let mut runtime = session.model_runtime().clone();
     runtime.register_native_provider(provider.provider.clone());
@@ -21607,6 +21616,32 @@ fn notice_entries(session: &AgentSession) -> Vec<serde_json::Value> {
     })
 }
 
+/// A notice's public fields: its details without the custody ticket the session stamps on it.
+fn notice_fields(session: &AgentSession) -> Vec<serde_json::Value> {
+    notice_entries(session)
+        .into_iter()
+        .map(|mut details| {
+            if let Some(object) = details.as_object_mut() {
+                object.remove("ticketId");
+            }
+            details
+        })
+        .collect()
+}
+
+/// The last custody state recorded for `ticket`, if the session wrote one.
+fn custody_state(session: &AgentSession, ticket: &str) -> Option<String> {
+    session.with_session_manager(|manager| {
+        manager
+            .entries_of_types(&["custom"])
+            .into_iter()
+            .filter(|entry| entry["customType"] == "work-custody")
+            .filter(|entry| entry["data"]["ticketId"].as_str() == Some(ticket))
+            .filter_map(|entry| entry["data"]["state"].as_str().map(str::to_owned))
+            .last()
+    })
+}
+
 fn count_agent_starts(
     session: &AgentSession,
 ) -> (
@@ -21664,7 +21699,7 @@ async fn a_notice_is_written_on_an_idle_session_without_a_turn_and_read_by_the_n
         .expect("written");
     assert_eq!(starts.load(Ordering::SeqCst), 0);
     assert_eq!(
-        notice_entries(&session),
+        notice_fields(&session),
         vec![
             serde_json::json!({"delivery_id": "n-1", "deliverAs": "notice", "source": "session_control"})
         ]
@@ -21673,6 +21708,13 @@ async fn a_notice_is_written_on_an_idle_session_without_a_turn_and_read_by_the_n
         session.external_admission().list(),
         serde_json::json!({"pending": [], "emitted": ["n-1"]})
     );
+    // The written notice closed its custody, so no restart writes it a second time.
+    let ticket = notice_entries(&session)[0]["ticketId"]
+        .as_str()
+        .expect("the write stamps its ticket")
+        .to_owned();
+    assert_eq!(custody_state(&session, &ticket).as_deref(), Some("passive"));
+    assert!(session.with_work_obligations(|registry| registry.active().is_empty()));
     assert_eq!(
         session
             .admit_external_message(&notice_record(), &serde_json::json!({}))
@@ -21786,6 +21828,11 @@ async fn a_notice_joins_a_busy_run_at_its_next_tool_boundary_without_a_new_turn(
         session.external_admission().list(),
         serde_json::json!({"pending": [], "emitted": ["n-1"]})
     );
+    let ticket = notice_entries(&session)[0]["ticketId"]
+        .as_str()
+        .expect("the boundary write stamps its ticket")
+        .to_owned();
+    assert_eq!(custody_state(&session, &ticket).as_deref(), Some("passive"));
     session.dispose().await;
 }
 
@@ -21837,7 +21884,7 @@ async fn a_notice_is_written_without_a_turn_when_its_run_ends_without_a_tool_bou
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert_eq!(provider.get_pending_response_count(), 1);
     assert_eq!(
-        notice_entries(&session),
+        notice_fields(&session),
         vec![
             serde_json::json!({"delivery_id": "n-1", "deliverAs": "notice", "source": "session_control"})
         ]
@@ -21865,7 +21912,146 @@ async fn a_notice_is_taken_by_a_session_a_persons_stop_holds_starting_nothing() 
     assert_eq!(starts.load(Ordering::SeqCst), 0);
     assert!(session.paused());
     assert_eq!(notice_entries(&session).len(), 1);
+    // It starts nothing and releases nothing: its custody is closed by the write, not by a run.
+    let ticket = notice_entries(&session)[0]["ticketId"]
+        .as_str()
+        .expect("ticket")
+        .to_owned();
+    assert_eq!(custody_state(&session, &ticket).as_deref(), Some("passive"));
     session.dispose().await;
+}
+
+/// The restart half (upstream "is written after a restart from its custody, still without a turn"): the notice's
+/// write is still owed - it was admitted while a run streamed, as the upstream test forces by mocking
+/// `sendCustomMessage` - so the crash leaves only its custody record in the file. A reopened session writes it
+/// again, still without a turn, and closes its custody exactly once.
+#[tokio::test]
+async fn a_notice_is_written_after_a_restart_from_its_custody() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let tool_started = started.clone();
+    let tool_release = release.clone();
+    let mut wait = test_tool("wait");
+    wait.execute = Arc::new(move |_, _, _, _| {
+        let started = tool_started.clone();
+        let release = tool_release.clone();
+        Box::pin(async move {
+            started.notify_one();
+            release.notified().await;
+            AgentToolResult::text("released")
+        })
+    });
+    let original = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        Some(crate::session_manager::NewSessionOptions {
+            id: Some("notice-custody".into()),
+            ..Default::default()
+        }),
+        None,
+    ));
+    let (session, provider) = attach_faux(&original, vec![]);
+    session.register_tool_definition(test_definition("wait"), empty_source_info(), wait);
+    let mut tool_message = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    tool_message.content = vec![maho_ai::types::ContentBlock::ToolCall(
+        maho_ai::types::ToolCall {
+            id: "wait-1".into(),
+            name: "wait".into(),
+            arguments: serde_json::Map::new(),
+            ..Default::default()
+        },
+    )];
+    tool_message.stop_reason = StopReason::ToolUse;
+    provider.set_responses(vec![
+        tool_message.into(),
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    let run_session = session.clone();
+    let run =
+        tokio::spawn(async move { run_session.prompt("start", PromptOptions::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("tool started");
+    // The run holds the write back: the notice is parked, its custody retained and its entry not yet written.
+    let admitted = session
+        .admit_external_message(&notice_record(), &serde_json::json!({}))
+        .expect("admit");
+    assert_eq!(admitted["kind"], "queued");
+    assert!(
+        notice_entries(&session).is_empty(),
+        "no entry while the run streams"
+    );
+    let entries = session.with_session_manager(|manager| {
+        let mut entries = manager.header().into_iter().collect::<Vec<_>>();
+        entries.extend(
+            manager
+                .entries()
+                .into_iter()
+                .filter(|entry| entry["type"] != "custom_message"),
+        );
+        entries
+    });
+    let custody = entries
+        .iter()
+        .find(|entry| entry["customType"] == "work-custody")
+        .cloned()
+        .expect("admission retained the notice's custody");
+    assert_eq!(custody["data"]["state"], "queued");
+    assert_eq!(
+        custody["data"]["payload"]["message"]["details"]["deliverAs"], "notice",
+        "custody keeps the lane, so a restart writes it as a notice"
+    );
+    let ticket = custody["data"]["ticketId"]
+        .as_str()
+        .expect("ticket")
+        .to_owned();
+    assert_eq!(
+        custody["data"]["sessionId"].as_str(),
+        Some("notice-custody"),
+        "a custody record names its session, so only its own restart replays it"
+    );
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("bounded run")
+        .expect("run joins")
+        .expect("prompt");
+    session.dispose().await;
+    let restored = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        Some(crate::session_manager::NewSessionOptions {
+            id: Some("notice-custody".into()),
+            ..Default::default()
+        }),
+        Some(entries),
+    ));
+    let (starts, _subscription) = count_agent_starts(&restored);
+    let mut binding = restored.bind_session_lifecycle();
+    binding.restore().await.expect("restore");
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "a notice starts no run");
+    assert_eq!(
+        notice_entries(&restored),
+        vec![serde_json::json!({
+            "delivery_id": "n-1",
+            "deliverAs": "notice",
+            "source": "session_control",
+            "ticketId": ticket,
+        })],
+        "the restart writes the notice once, from custody"
+    );
+    assert!(
+        restored.with_work_obligations(|registry| registry.active().is_empty()),
+        "the replayed notice's custody is closed"
+    );
+    assert_eq!(
+        custody_state(&restored, &ticket).as_deref(),
+        Some("passive"),
+        "the replay closed its custody, which keeps a later restart from writing it again"
+    );
+    // A fresh binding re-reads the reopened file: the closed record is no longer queued.
+    let mut second = restored.bind_session_lifecycle();
+    second.restore().await.expect("second restore");
+    assert_eq!(notice_entries(&restored).len(), 1, "settled exactly once");
+    restored.dispose().await;
 }
 
 // ---------------------------------------------------------------------------

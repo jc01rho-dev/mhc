@@ -10,8 +10,7 @@ use crate::rpc_types::{
     RPC_ERROR_INVALID_ARGUMENT, RPC_ERROR_RETIRE_SESSION_UNSUPPORTED, RPC_ERROR_SESSION_AMBIGUOUS,
     RPC_ERROR_SESSION_LIVE, RPC_ERROR_SESSION_NOT_FOUND,
 };
-use maho_core::session_retirement::{RetirementFault, describe_retirement_failure};
-use maho_core::session_retirement::{RetirementReason, read_session_retirement, record_retirement};
+use maho_core::session_retirement::{RetirementFault, RetirementLock, RetirementReason};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
@@ -105,15 +104,29 @@ pub async fn retire_session(agent_dir: Option<&Path>, hosted: &[Value], command:
             "An engine of this host holds the session; close it with retire: true.",
         );
     }
-    let previous = match read_session_retirement(agent_dir, durable_session_id) {
-        Ok(previous) => previous,
+    // The identity's own lock holds the read and the record together, so the answer's `alreadyRetired` is the record
+    // this call read, and a marker another process wrote after it is not overwritten (senpi `recordRetirement`).
+    let lock = match RetirementLock::acquire(agent_dir.to_path_buf(), durable_session_id.to_owned())
+        .await
+    {
+        Ok(lock) => lock,
         Err(fault) => return retirement_fault_refusal(command, &fault),
     };
-    let retirement =
-        match record_retirement(agent_dir, durable_session_id, RetirementReason::Requested).await {
-            Ok(retirement) => retirement,
-            Err(fault) => return retirement_fault_refusal(command, &fault),
-        };
+    let previous = match lock.read() {
+        Ok(previous) => previous,
+        Err(fault) => {
+            let _released = lock.release();
+            return retirement_fault_refusal(command, &fault);
+        }
+    };
+    let retirement = match lock.record(RetirementReason::Requested) {
+        Ok(retirement) => retirement,
+        Err(fault) => {
+            let _released = lock.release();
+            return retirement_fault_refusal(command, &fault);
+        }
+    };
+    let _released = lock.release();
     // An open admitted before the mark holds the identity until it is resident; it is live now, not file-only.
     if hosted
         .iter()
@@ -130,18 +143,18 @@ pub async fn retire_session(agent_dir: Option<&Path>, hosted: &[Value], command:
 }
 
 fn retirement_fault_refusal(command: &Value, fault: &RetirementFault) -> Value {
-    let described = describe_retirement_failure(fault);
     let mut response = envelope(command);
     response.insert("success".into(), false.into());
-    response.insert("error".into(), fault.code.into());
-    response.insert("errorCode".into(), fault.code.into());
-    response.insert("errorData".into(), described.error_data);
+    response.insert("error".into(), fault.code().into());
+    response.insert("errorCode".into(), fault.code().into());
+    response.insert("errorData".into(), fault.detail());
     Value::Object(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_core::session_retirement::read_session_retirement;
 
     const ID: &str = "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9e5";
     const OTHER_ID: &str = "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9d7";

@@ -6333,24 +6333,56 @@ impl AgentSession {
             &held_by,
             accept,
             |message, lane| {
-                let custom = serde_json::from_value(message)
-                    .map_err(|e| format!("invalid external message: {e}"))?;
+                let mut message = message;
                 // A notice never starts or joins a turn (senpi#7964): it is written into the transcript without a run.
                 let notice = lane == "notice";
-                self.send_custom_message_content_inner(
-                    custom,
-                    maho_ext_api::SendMessageOptions {
-                        trigger_turn: lane == "start",
-                        deliver_as: Some(if notice {
-                            maho_ext_api::DeliverAs::Notice
-                        } else if lane == "steer" {
-                            maho_ext_api::DeliverAs::Steer
-                        } else {
-                            maho_ext_api::DeliverAs::FollowUp
-                        }),
-                    },
-                )
-                .map_err(|e| e.message)
+                // senpi `port.note`: custody is retained before the write, and the entry is written only once the
+                // ticket is on the message, so a crash in between replays it as a notice after a restart and closes
+                // its custody exactly once (senpi#7964). Detached like upstream's fire-and-forget `note`: the busy
+                // case parks it in the running run's pending custom messages, which the turn-end tool boundary writes.
+                if notice {
+                    let ticket = self
+                        .retain_external_delivery(&message)
+                        .map_err(|error| format!("Could not retain delivery: {error}"))?;
+                    let mut details = message["details"]
+                        .as_object()
+                        .cloned()
+                        .ok_or("notice delivery details are not an object")?;
+                    details.insert("ticketId".to_owned(), Value::String(ticket));
+                    message["details"] = Value::Object(details);
+                }
+                let custom = serde_json::from_value(message)
+                    .map_err(|e| format!("invalid external message: {e}"))?;
+                let result = self
+                    .send_custom_message_content_inner(
+                        custom,
+                        maho_ext_api::SendMessageOptions {
+                            trigger_turn: lane == "start",
+                            deliver_as: Some(if notice {
+                                maho_ext_api::DeliverAs::Notice
+                            } else if lane == "steer" {
+                                maho_ext_api::DeliverAs::Steer
+                            } else {
+                                maho_ext_api::DeliverAs::FollowUp
+                            }),
+                        },
+                    )
+                    .map_err(|e| e.message);
+                // senpi `port.note` is fire-and-forget: a failed write is logged, not answered to the sender, since
+                // custody already owns the delivery and a restart still writes it (senpi#7964).
+                if notice {
+                    if let Err(error) = &result {
+                        self.session_logger.warn(
+                            "external_notice_write_failed",
+                            Some(&serde_json::Map::from_iter([(
+                                "error".to_owned(),
+                                Value::String(error.clone()),
+                            )])),
+                        );
+                    }
+                    return Ok(());
+                }
+                result
             },
         );
         // While a blocking question waits, a delivery admitted into the run is offered to input handlers with
@@ -25458,10 +25490,11 @@ impl crate::work_obligations::CustodyStore for SessionCustodyStore {
     ) -> Result<(), String> {
         let inner = self.0.upgrade().ok_or("Session disposed")?;
         let mut manager = lock(&inner.session_manager);
-        manager.append_custom(
-            "work-custody",
-            Some(serde_json::to_value(record).map_err(|e| e.to_string())?),
-        );
+        let mut data = serde_json::to_value(record).map_err(|e| e.to_string())?;
+        // senpi `appendCustody`: every custody record names its owning session, so a reopened session replays only
+        // its own deliveries (senpi#7964).
+        data["sessionId"] = json!(manager.session_id());
+        manager.append_custom("work-custody", Some(data));
         manager.take_write_error().map_or(Ok(()), Err)
     }
     fn changed(&mut self) {
@@ -25632,6 +25665,32 @@ impl AgentSession {
                 }),
             );
         }
+    }
+
+    /// senpi `port.retain` (senpi#7964): retains an external delivery's durable custody before anything is written,
+    /// so a crash in between replays it after a restart. The notice lane is the one that needs it: it has no run to
+    /// carry its write, so without custody a crash would lose it.
+    fn retain_external_delivery(&self, message: &Value) -> Result<String, String> {
+        let custom_type = message["customType"].as_str().unwrap_or_default();
+        let delivery_id = message["details"]["delivery_id"]
+            .as_str()
+            .ok_or("missing delivery id")?;
+        let key = format!(
+            "{}{custom_type}:{delivery_id}",
+            maho_ext_api::ENGINE_DELIVERY_KEY_PREFIX
+        );
+        Ok(self.with_work_obligations(|registry| {
+            registry
+                .admit_external(
+                    &key,
+                    crate::work_custody_record::CustodyPayload {
+                        message: message.clone(),
+                        deliver_as: None,
+                        item_ids: None,
+                    },
+                )
+                .ok_or("custody could not be persisted")
+        })?)
     }
 
     /// Ticket admission precedes every write. Delivery is acknowledged only by the transcript receipt.

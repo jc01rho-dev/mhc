@@ -294,7 +294,16 @@ impl ExternalAdmission {
             l.pending.insert(id.into(), "notice".into());
             let epoch = l.epoch;
             drop(l);
-            deliver(message, "notice")?;
+            // senpi's `retain` removes the pending lane when custody refuses: a delivery left pending would be
+            // answered `already_admitted` forever with nothing to write it (senpi#7964).
+            if let Err(error) = deliver(message, "notice") {
+                self.ledger
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .shift_remove(id);
+                return Err(error);
+            }
             return Ok(result("queued", epoch));
         }
         let (kind, lane, pending_lane, held) = if !busy && input["whenIdle"] != "queue" {
@@ -545,7 +554,6 @@ pub fn ledger_lane_for_kind(kind: &str) -> &'static str {
     }
 }
 
-
 /// A notice delivery (senpi#7964): written into the transcript without a turn, never run as a turn's input. The
 /// message may come back from durable custody on disk, so only its own details decide.
 pub fn is_notice_delivery(message: &serde_json::Value) -> bool {
@@ -579,6 +587,35 @@ mod tests {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+    /// senpi#7964: a notice whose custody refused is not left pending, so the sender's retry is admitted again
+    /// instead of being answered `already_admitted` with nothing left to write it.
+    #[test]
+    fn a_refused_notice_retention_leaves_no_pending_lane() {
+        let admission = ExternalAdmission::default();
+        let input = json!({"delivery_id":"n-1","text":"hi","deliverAs":"notice"});
+        assert_eq!(
+            admission
+                .admit(&input, &json!({}), false, |_, _| Err(
+                    "Could not retain delivery: write refused".into()
+                ))
+                .expect_err("refused"),
+            "Could not retain delivery: write refused"
+        );
+        assert_eq!(
+            admission.list(),
+            json!({"pending": [], "emitted": []}),
+            "no pending lane survives the refusal"
+        );
+        assert_eq!(
+            admission
+                .admit(&input, &json!({}), false, |_, lane| {
+                    assert_eq!(lane, "notice");
+                    Ok(())
+                })
+                .expect("retry")["kind"],
+            "queued"
+        );
+    }
     #[test]
     fn input_holds_fence_delivery_and_epoch_conflicts_do_not_enqueue() {
         let admission = ExternalAdmission::default();

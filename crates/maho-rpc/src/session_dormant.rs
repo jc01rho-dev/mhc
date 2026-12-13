@@ -15,9 +15,7 @@ use crate::host_handover_parked::{
     HandoverParkedEntry, clear_parked_session_if_unchanged, read_handover_parked_sessions,
 };
 use crate::session_path_key::canonical_session_path;
-use maho_core::session_retirement::{
-    RetirementFault, describe_retirement_failure, read_session_retirement,
-};
+use maho_core::session_retirement::{RetirementFault, read_session_retirement};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,7 +45,8 @@ enum ParkFault {
 }
 
 /// The durable id a park's session file names (the park's own when the file names none), when that session is
-/// retired (senpi `retiredPark`).
+/// retired (senpi `retiredPark`). A park whose file cannot be read is a fault of its own, never a silent "no id":
+/// the listing leaves that park out, logged, and never wakes it unproven (senpi#8102).
 fn retired_park(agent_dir: &Path, park: &HandoverParkedEntry) -> Result<Option<String>, ParkFault> {
     let from_file =
         match maho_core::foreign_session_holders::session_id_from_file(&park.session_path) {
@@ -97,7 +96,7 @@ pub async fn listable_parks(
                     return Err(*fault);
                 }
                 Err(ParkFault::Retirement(fault)) => {
-                    kept_closed(&park, &describe_retirement_failure(&fault).host_log);
+                    kept_closed(&park, &format!("{} {}", fault.code(), fault.detail()));
                     continue;
                 }
                 Err(ParkFault::Unreadable(why)) => {
@@ -323,7 +322,6 @@ pub fn dormant_rows(
 mod tests {
     use super::*;
     use crate::host_handover_parked::record_handover_parked_session;
-    use maho_core::session_retirement::{RetirementReason, record_retirement};
     use serde_json::json;
 
     const ID: &str = "0197f6e4-4cf9-7f44-a2d8-f8f7f49e8094";
@@ -383,6 +381,17 @@ mod tests {
             .expect("park recorded");
     }
 
+    /// Retires the scene's session the way `close_session { retire: true }` does: from its transcript's header.
+    async fn retire(scene: &Scene) {
+        maho_core::session_retirement::retire_session(
+            &scene.agent,
+            Some(&scene.session),
+            maho_core::session_retirement::RetirementReason::Requested,
+        )
+        .await
+        .expect("retired");
+    }
+
     async fn parks(daemon: &Path) -> Vec<HandoverParkedEntry> {
         read_handover_parked_sessions(daemon).await
     }
@@ -392,9 +401,7 @@ mod tests {
     async fn a_retired_park_is_cleared_and_never_listed() {
         let scene = scene();
         record(&scene.daemon, &park(&scene.session, Some(ID))).await;
-        record_retirement(&scene.agent, ID, RetirementReason::Requested)
-            .await
-            .expect("retired");
+        retire(&scene).await;
 
         let listed = listable_parks(
             Some(&scene.daemon),
@@ -488,7 +495,9 @@ mod tests {
     async fn a_damaged_retirement_marker_refuses_the_listing_typed() {
         let scene = scene();
         record(&scene.daemon, &park(&scene.session, Some(ID))).await;
-        let store = scene.agent.join("retired-sessions");
+        let store = scene
+            .agent
+            .join(maho_core::session_retirement::RETIRED_SESSIONS_DIR);
         std::fs::create_dir_all(&store).expect("store");
         std::fs::write(store.join(format!("{ID}.json")), "{").expect("marker");
 
@@ -500,10 +509,7 @@ mod tests {
         )
         .await
         .expect_err("the listing answers the fault");
-        assert_eq!(
-            fault.code,
-            maho_core::session_retirement::RETIREMENT_MARKER_UNAVAILABLE
-        );
+        assert_eq!(fault.code(), "retirement_marker_unavailable");
         assert_eq!(
             listable_parks(
                 Some(&scene.daemon),

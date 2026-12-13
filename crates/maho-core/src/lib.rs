@@ -80,7 +80,6 @@ pub mod retry_fallback;
 pub mod schedule;
 pub mod session_manager;
 pub mod session_resident_store;
-pub mod session_retirement;
 pub mod session_title_generator;
 pub mod settings_manager;
 pub mod skill_discovery;

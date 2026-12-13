@@ -148,8 +148,9 @@ pub fn multi_session_host_capabilities(
         "expected_host_instance",
         ATTACH_SESSION_CAPABILITY,
         // `close_session { retire: true }` records retirement; `open_session { reopenRetired: true }` reopens one
-        // (senpi#7577).
-        "session_retirement",
+        // (senpi#7577). `retire_session` retires a file-only session by its durable id (oh-my-openagent#15268).
+        SESSION_RETIREMENT_CAPABILITY,
+        RETIRE_SESSION_CAPABILITY,
         // `session_replaced` names the replaced session too (senpi#6505).
         "session_replaced_origin",
         RELEASE_ATTACHMENT_CAPABILITY,
@@ -164,8 +165,6 @@ pub fn multi_session_host_capabilities(
         // Every multi-session host keeps the agent directory whose session files this looks in, and forks from.
         FIND_SESSION_CAPABILITY,
         OPEN_SESSION_FORK_CAPABILITY,
-        SESSION_RETIREMENT_CAPABILITY,
-        RETIRE_SESSION_CAPABILITY,
         crate::rpc_types::STEER_WHEN_IDLE_CAPABILITY,
         "continue_from_leaf",
         ABORT_KEEP_QUEUED_CAPABILITY,

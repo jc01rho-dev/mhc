@@ -2673,19 +2673,6 @@ impl HostCore {
                     row["memory"] = memory;
                     row["generation"] = generation.into();
                     row["hostInstanceId"] = instance_id.into();
-                    // senpi `answerListSessions`: a row of a session retired since it was parked reports the retirement,
-                    // so a client sees why its reopen would be refused.
-                    if let Some(durable_id) = row
-                        .get("durableSessionId")
-                        .and_then(serde_json::Value::as_str)
-                        && let Ok(Some(retirement)) =
-                            maho_core::session_retirement::read_session_retirement(
-                                &agent_dir, durable_id,
-                            )
-                        && let Ok(retirement) = serde_json::to_value(retirement)
-                    {
-                        row["retirement"] = retirement;
-                    }
                 }
                 let mut data = serde_json::json!({"sessions":sessions});
                 if let Some(handover) = *self
@@ -11881,6 +11868,17 @@ mod dormant_tests {
         crate::host_handover_parked::read_handover_parked_sessions(&scene.daemon).await
     }
 
+    /// Retires the scene's session as `close_session { retire: true }` does: from its transcript's header.
+    async fn retire(scene: &Scene) {
+        maho_core::session_retirement::retire_session(
+            &scene.agent,
+            Some(&scene.session),
+            maho_core::session_retirement::RetirementReason::Requested,
+        )
+        .await
+        .expect("retired");
+    }
+
     async fn send(scene: &mut Scene, command: &serde_json::Value) -> serde_json::Value {
         scene
             .core
@@ -11949,13 +11947,7 @@ mod dormant_tests {
     async fn a_listed_stale_park_of_a_retired_session_is_cleared() {
         let mut scene = scene();
         record_park(&scene, &scene.session.clone()).await;
-        maho_core::session_retirement::record_retirement(
-            &scene.agent,
-            ID,
-            maho_core::session_retirement::RetirementReason::Requested,
-        )
-        .await
-        .expect("retired");
+        retire(&scene).await;
         assert!(listed(&list(&mut scene).await, ID).is_empty());
         assert!(
             parks(&scene).await.is_empty(),
@@ -12003,7 +11995,9 @@ mod dormant_tests {
         let mut scene = scene();
         record_park(&scene, &scene.session.clone()).await;
         let handle = dormant_handle(&mut scene).await;
-        let store = scene.agent.join("retired-sessions");
+        let store = scene
+            .agent
+            .join(maho_core::session_retirement::RETIRED_SESSIONS_DIR);
         std::fs::create_dir_all(&store).expect("store");
         std::fs::write(store.join(format!("{ID}.json")), "{").expect("marker");
 
@@ -12041,13 +12035,7 @@ mod dormant_tests {
         let mut scene = scene();
         record_park(&scene, &scene.session.clone()).await;
         let handle = dormant_handle(&mut scene).await;
-        maho_core::session_retirement::record_retirement(
-            &scene.agent,
-            ID,
-            maho_core::session_retirement::RetirementReason::Requested,
-        )
-        .await
-        .expect("retired");
+        retire(&scene).await;
 
         let unload = send(
             &mut scene,
