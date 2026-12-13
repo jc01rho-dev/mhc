@@ -241,7 +241,7 @@ fn load_skills_from_dir_internal(
             crate::skill_access::SkillAccessError::Blocked(blocked) => {
                 return LoadSkillsResult {
                     skills,
-                    diagnostics: vec![*(**blocked).diagnostic.clone()],
+                    diagnostics: vec![blocked.diagnostic.clone()],
                 };
             }
             crate::skill_access::SkillAccessError::Load(load) => {
@@ -452,7 +452,7 @@ pub fn load_skill_from_file_internal(
             ) {
                 Ok(content) => content,
                 Err(crate::skill_access::SkillAccessError::Blocked(blocked)) => {
-                    return (None, vec![*blocked.diagnostic.clone()]);
+                    return (None, vec![blocked.diagnostic.clone()]);
                 }
                 Err(crate::skill_access::SkillAccessError::Load(load)) => {
                     return (
