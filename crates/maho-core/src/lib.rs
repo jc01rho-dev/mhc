@@ -59,6 +59,7 @@ pub mod model_reference_origins;
 pub mod model_registry;
 pub mod model_resolver;
 pub mod model_runtime;
+pub mod model_switch_marker;
 pub mod models_json_migration;
 pub mod nearest_parent_config;
 pub mod output_guard;
