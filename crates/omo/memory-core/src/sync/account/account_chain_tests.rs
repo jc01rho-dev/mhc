@@ -155,3 +155,79 @@ async fn an_unreadable_row_remains_a_pending_sequence_gap() {
         ChainPosition::Pending(HeldReason::Unreadable)
     ));
 }
+
+#[tokio::test]
+async fn the_own_appended_batch_is_taken_without_reading_it_back() {
+    use super::tests::Service;
+    use crate::sync::crypto::{
+        build::sign_record,
+        entry::{BatchEntry, SyncAuthor, SyncRecordFields},
+        links::next_link,
+        signatures::sha256_b64,
+    };
+    use crate::sync::engine::{
+        adapters::http_transport::{HttpClient, HttpRequest, HttpResponse, StreamResponse},
+        ports::PortFuture,
+    };
+    use crate::sync::keyring_port::DeviceKeyring;
+    struct Counting(Rc<Service>, Rc<Cell<usize>>);
+    impl HttpClient for Counting {
+        fn send(&self, request: HttpRequest) -> PortFuture<'_, HttpResponse> {
+            self.1.set(self.1.get() + 1);
+            self.0.send(request)
+        }
+        fn open_stream(&self, request: HttpRequest) -> PortFuture<'_, StreamResponse> {
+            self.0.open_stream(request)
+        }
+    }
+    let dir = tempfile::tempdir().expect("temp");
+    let keyring = Rc::new(device(1));
+    let server = Server::new(keyring.as_ref(), dir.path());
+    let service = service(server.rows.lock().expect("rows").clone(), None);
+    let reads = Rc::new(Cell::new(0));
+    let mut chain = open_account_chain(
+        ACCOUNT.into(),
+        ChainAnchor::Bootstrap(creator_anchor(ACCOUNT.into(), keyring.as_ref())),
+        keyring.clone(),
+        create_account_http(options(Rc::new(Counting(service, reads.clone())))),
+        RejectionCounter::default(),
+    )
+    .await
+    .expect("chain");
+    let head = chain.state().head().expect("genesis head").clone();
+    let keys = keyring.public_keys();
+    let digest = sha256_b64(b"own batch");
+    let fields = SyncRecordFields {
+        account: ACCOUNT.into(),
+        base_seq: head.seq,
+        digest: digest.clone(),
+        epoch: 1,
+        link: next_link(&head.link, &digest).expect("link"),
+        keyring_link: None,
+    };
+    // Signed exactly as the sealer signs the batch it appended.
+    let record_sig = sign_record(keyring.as_ref(), &fields).expect("sign");
+    let own = BatchEntry {
+        seq: head.seq + 1,
+        fields: fields.clone(),
+        author: SyncAuthor::Device {
+            id: keyring.principal().id,
+            sealing_public_key: keys.sealing,
+            signing_public_key: keys.signing,
+        },
+        record_sig,
+    };
+    let before = reads.get();
+    chain.accept_own(own.clone()).await;
+    assert_eq!(reads.get(), before, "no chain read for the own batch");
+    assert_eq!(chain.state().head().map(|h| h.seq), Some(head.seq + 1));
+    assert_eq!(chain.link_at(head.seq + 1), Some(fields.link.as_str()));
+    // A batch that does not extend the verified head is left to the served read.
+    chain
+        .accept_own(BatchEntry {
+            seq: head.seq + 3,
+            ..own
+        })
+        .await;
+    assert_eq!(chain.state().head().map(|h| h.seq), Some(head.seq + 1));
+}
