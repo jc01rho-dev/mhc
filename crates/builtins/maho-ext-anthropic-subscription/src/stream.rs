@@ -384,6 +384,7 @@ pub fn stream_anthropic_subscription(
                 },
             };
             let model_json = serde_json::to_value(&model)?; let context_json = serde_json::to_value(&context)?;
+            if let Some(overflow) = crate::cold_seed_budget::fixed_overhead_overflow(context_window, context_json["systemPrompt"].as_str(), context_json.get("tools").filter(|tools| !tools.is_null()), crate::cold_seed_budget::cold_seed_calibration(options.as_ref().and_then(|options| options.stream.session_id.as_deref()))) { return Err(overflow.into()); }
             let resolved = crate::tools::resolve_tools(context_json["tools"].as_array().map(Vec::as_slice));
             mapper.custom_tool_name_to_pi = resolved.to_pi.clone();
             let tool_note = options.as_ref().and_then(|options| options.stream.session_id.as_deref()).and_then(|session| {
@@ -423,12 +424,12 @@ pub fn stream_anthropic_subscription(
                 // senpi checks `compact_boundary` in the loop both lanes share; the resident turn delivers through a
                 // callback, so the boundary is recorded here and the turn is stopped once the registry returns it.
                 let mut native_compaction = false;
-                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, verify_initialization }, |message| {
+                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, seed_model: Some(&model), cold_seed_replay: Some(crate::settings::resolve_cold_seed_replay(&deps.settings)), verify_initialization }, |message| {
                     crate::auth_attempt::record_limit_windows(&message, &account);
                     if native_compaction { return; }
                     if senpi_owns_compaction && message["type"] == "system" && message["subtype"] == "compact_boundary" { native_compaction = true; return; }
                     if !started { events.push(Event::Start { partial: mapper.output.clone() }); started = true; }
-                    if message["type"] == "stream_event" { saw_stream = true; visible |= matches!(message["event"]["type"].as_str(), Some("content_block_start" | "content_block_delta" | "content_block_stop")); if let Some(event) = mapper.apply_stream_event(&message["event"]) { events.push(event); } }
+                    if message["type"] == "stream_event" { saw_stream = true; visible |= matches!(message["event"]["type"].as_str(), Some("content_block_start" | "content_block_delta" | "content_block_stop")); for event in mapper.apply_stream_event(&message["event"]) { events.push(event); } }
                     else if message["type"] == "assistant" { mapper.note_response_id(message["message"]["id"].as_str()); if !saw_stream && message["message"]["usage"].is_object() { crate::stream_protocol::update_usage(&model, &mut mapper.output, &message["message"]["usage"], crate::stream_protocol::UsageScope::RequestStart); } }
                     else if message["type"] == "result" {
                         crate::stream_protocol::update_usage(&model, &mut mapper.output, &message["usage"], crate::stream_protocol::UsageScope::Query);
@@ -512,7 +513,7 @@ pub fn stream_anthropic_subscription(
                 if message["type"] == "stream_event" {
                     saw_stream = true;
                     visible |= matches!(message["event"]["type"].as_str(), Some("content_block_start" | "content_block_delta" | "content_block_stop"));
-                    if let Some(event) = mapper.apply_stream_event(&message["event"]) { events.push(event); }
+                    for event in mapper.apply_stream_event(&message["event"]) { events.push(event); }
                 } else if message["type"] == "assistant" {
                     mapper.note_response_id(message["message"]["id"].as_str());
                     if !saw_stream && message["message"]["usage"].is_object() { crate::stream_protocol::update_usage(&model, &mut mapper.output, &message["message"]["usage"], crate::stream_protocol::UsageScope::RequestStart); }

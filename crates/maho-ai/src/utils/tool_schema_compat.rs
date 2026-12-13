@@ -371,6 +371,10 @@ pub fn resolve_root_object_schema(schema: &Map<String, Value>) -> Map<String, Va
     merge_root_object_union(schema).unwrap_or_else(|| schema.clone())
 }
 
+/// Tool arguments are always a JSON object, so a root branch that cannot be one (`false`,
+/// `{ type: "null" }`, a scalar type) never matches a call: it is dropped so the object branches
+/// still merge, and a combiner left with no branch is removed. A `true` branch accepts anything,
+/// so it becomes the empty object schema.
 pub fn normalize_tool_parameters_for_object_root(
     schema: &Map<String, Value>,
 ) -> Map<String, Value> {
@@ -387,10 +391,8 @@ pub fn normalize_tool_parameters_for_object_root(
     for combiner in COMBINER_KEYS {
         let mut drop_combiner = false;
         if let Some(Value::Array(branches)) = normalized.get_mut(combiner) {
-            let kept = root_combiner_branches(std::mem::take(branches), combiner);
-            if kept.is_empty() && combiner != "allOf" {
-                drop_combiner = true;
-            }
+            let kept = root_combiner_branches(std::mem::take(branches));
+            drop_combiner = kept.is_empty();
             *branches = kept
                 .into_iter()
                 .map(|branch| match branch {
@@ -429,16 +431,19 @@ fn rejects_every_object(branch: &Value) -> bool {
     }
 }
 
-fn root_combiner_branches(branches: Vec<Value>, combiner: &str) -> Vec<Value> {
-    let mut kept = Vec::new();
-    for branch in branches {
-        if branch == Value::Bool(true) {
-            kept.push(Value::Object(Map::new()));
-        } else if combiner == "allOf" || !rejects_every_object(&branch) {
-            kept.push(branch);
-        }
-    }
-    kept
+fn root_combiner_branches(branches: Vec<Value>) -> Vec<Value> {
+    branches
+        .into_iter()
+        .filter_map(|branch| {
+            if branch == Value::Bool(true) {
+                Some(Value::Object(Map::new()))
+            } else if rejects_every_object(&branch) {
+                None
+            } else {
+                Some(branch)
+            }
+        })
+        .collect()
 }
 
 fn strip_moonshot_annotations(node: Value) -> Value {
@@ -614,10 +619,19 @@ mod tests {
             let pruned = normalize_tool_parameters_for_object_root(&obj(json!({
                 "type": "object",
                 "properties": {"code": {"type": "string"}},
-                "anyOf": [{"required": ["code"]}, impossible]
+                "anyOf": [{"required": ["code"]}, impossible.clone()]
             })));
             assert!(!pruned.contains_key("anyOf"));
             assert_eq!(pruned["required"], json!(["code"]));
+            // allOf is an intersection: the impossible branch is dropped too, so the root
+            // combiner can still be merged away instead of reaching the wire.
+            let intersected = normalize_tool_parameters_for_object_root(&obj(json!({
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "allOf": [{"required": ["code"]}, impossible]
+            })));
+            assert!(!intersected.contains_key("allOf"));
+            assert_eq!(intersected["required"], json!(["code"]));
         }
     }
 
@@ -677,6 +691,45 @@ mod tests {
         assert!(!pruned.contains_key("anyOf"));
         if let Some(Value::Array(branches)) = pruned.get("anyOf") {
             assert!(!branches.is_empty());
+        }
+    }
+
+    // Tool arguments are always a JSON object, so a root branch that cannot be one (nullable
+    // roots, boolean schemas, scalar types) never matches a call; dropping it lets the object
+    // branches merge.
+    #[test]
+    fn object_root_drops_non_object_branches() {
+        for combiner in COMBINER_KEYS {
+            let schema = obj(json!({
+                combiner: [
+                    {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+                    {"type": "null"},
+                    true,
+                ]
+            }));
+            let normalized = normalize_tool_parameters_for_object_root(&schema);
+            assert!(!normalized.contains_key(combiner), "{combiner}");
+            let expected = if combiner == "allOf" {
+                json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]})
+            } else {
+                json!({"type": "object", "properties": {"path": {"type": "string"}},
+                    "description": "REQUIRED for option 1: path."})
+            };
+            assert_eq!(Value::Object(normalized), expected, "{combiner}");
+        }
+    }
+
+    #[test]
+    fn object_root_removes_an_empty_or_all_scalar_union() {
+        for branches in [json!([]), json!([{"type": "string"}, {"type": "null"}])] {
+            let normalized = normalize_tool_parameters_for_object_root(&obj(json!({
+                "properties": {"path": {"type": "string"}},
+                "anyOf": branches,
+            })));
+            assert_eq!(
+                Value::Object(normalized),
+                json!({"type": "object", "properties": {"path": {"type": "string"}}})
+            );
         }
     }
 
