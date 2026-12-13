@@ -1,4 +1,16 @@
 use serde_json::Value;
+/// senpi `refusedExtensionUiResponse`: the refusal of one `extension_ui_response`, under that frame's own `id`.
+pub fn refused_extension_ui_response(id: &str, error: &str) -> Value {
+    let mut reply = serde_json::json!({
+        "type":"response","command":"extension_ui_response","id":id,"success":false,"error":error,
+    });
+    match error {
+        "question_already_resolved" => reply["disposition"] = "already_answered".into(),
+        "unknown_extension_ui_request" => reply["disposition"] = "unknown".into(),
+        _ => {}
+    }
+    reply
+}
 pub fn answered_ui_request_id(frame: &Value) -> Option<&str> {
     frame["uiRequestId"]
         .as_str()
