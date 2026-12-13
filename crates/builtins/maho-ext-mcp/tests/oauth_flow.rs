@@ -69,7 +69,11 @@ async fn real_idp_authorization_persists_tokens_and_rejects_replayed_state() {
         .store
         .update(|record| {
             record.map(|mut record| {
-                record.expires_at = Some(chrono::Utc::now().timestamp_millis() as f64 + 60000.0);
+                // A one-hour token with 10 s left: inside the refresh leeway (a tenth of the lifetime, at most a
+                // minute), so the next use refreshes it (senpi#7859).
+                let now = chrono::Utc::now().timestamp_millis() as f64;
+                record.expires_at = Some(now + 10_000.0);
+                record.obtained_at = Some(now - 3_590_000.0);
                 record
             })
         })
