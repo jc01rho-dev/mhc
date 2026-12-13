@@ -31,6 +31,8 @@ libc.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
+# The handoff block parser shared with the interactive fold (senpi#4077) matches labels by regex.
+regex.workspace = true
 thiserror.workspace = true
 futures.workspace = true
 getrandom = "=0.3.4"

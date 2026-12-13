@@ -30,6 +30,7 @@ fn request(permission: &str, patterns: &[&str]) -> Request {
 }
 fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
+        preset: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action,

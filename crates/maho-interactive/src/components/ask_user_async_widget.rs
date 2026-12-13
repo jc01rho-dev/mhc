@@ -5,7 +5,7 @@ use maho_tui::terminal_text::sanitize_terminal_label;
 use maho_tui::tui::{
     Component, TuiMouseButton, TuiMouseEvent, TuiMouseEventResult, TuiMouseEventType,
 };
-use maho_tui::utils::{truncate_to_width, visible_width};
+use maho_tui::utils::{truncate_to_width, visible_width, wrap_text_with_ansi};
 
 use crate::theme::{Theme, ThemeColor};
 
@@ -344,6 +344,27 @@ fn push_action(
     lines.push(line);
 }
 
+/// senpi#4331: a row that wraps keeps every row of the question readable and clickable instead of cutting it
+/// off with an ellipsis. Each wrapped row is its own hit row, so a click anywhere on the question expands it.
+fn push_wrapped_action(
+    hits: &mut Vec<WidgetHit>,
+    lines: &mut Vec<String>,
+    width: usize,
+    text: &str,
+    action: WidgetAction,
+) {
+    for row in wrap_text_with_ansi(text, width.max(1)) {
+        let row = truncate_to_width(&row, width, "", false);
+        hits.push(WidgetHit {
+            action,
+            row: lines.len(),
+            start_column: 0,
+            end_column: visible_width(&row),
+        });
+        lines.push(row);
+    }
+}
+
 impl Component for AskUserAsyncWidget {
     fn render(&mut self, width: usize) -> Vec<String> {
         let mut hits: Vec<WidgetHit> = Vec::new();
@@ -381,7 +402,7 @@ impl Component for AskUserAsyncWidget {
                 options: shown.options.clone(),
                 multi_select: shown.multi_select,
             };
-            push_action(
+            push_wrapped_action(
                 &mut hits,
                 &mut lines,
                 width,
@@ -517,6 +538,113 @@ impl Component for AskUserAsyncWidget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::ColorMode;
+
+    fn request(question: &str, options: usize) -> QuestionRequest {
+        QuestionRequest {
+            request_id: "req-4331".into(),
+            wait_for_answer: false,
+            timeout_ms: 0,
+            questions: vec![super::super::ask_user_question_state::Question {
+                id: "db".into(),
+                header: "Database".into(),
+                question: question.into(),
+                options: (1..=options)
+                    .map(
+                        |index| super::super::ask_user_question_state::QuestionOption {
+                            label: format!("Engine number {index}"),
+                            description: None,
+                        },
+                    )
+                    .collect(),
+                multi_select: false,
+            }],
+        }
+    }
+
+    fn widget(request: QuestionRequest) -> AskUserAsyncWidget {
+        AskUserAsyncWidget::new(AskUserAsyncWidgetOptions {
+            request,
+            draft: QuestionDraft::default(),
+            timeout_ms: 0,
+            now_ms: 0,
+            get_deadline_at_ms: None,
+            pending_count: 1,
+            theme: Theme::builtin("dark", ColorMode::Truecolor).expect("builtin dark theme"),
+            env: std::collections::HashMap::new(),
+            on_expire: Box::new(|| {}),
+            mouse_capture_active: false,
+            on_option_click: None,
+            on_own_answer_click: None,
+            on_expand_click: None,
+            on_next_question: None,
+        })
+    }
+
+    fn plain(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| maho_tui::utils::strip_terminal_sequences(line))
+            .collect()
+    }
+
+    /// senpi#4331: a long question is wrapped in full, never cut off with an ellipsis, and every wrapped row
+    /// fits the widget width.
+    #[test]
+    fn long_question_wraps_instead_of_truncating() {
+        const WIDTH: usize = 40;
+        let question = "Which of the many equally plausible database engines should this service standardize on? ".repeat(3);
+        let mut widget = widget(request(&question, 2));
+
+        let lines = plain(&widget.render(WIDTH));
+
+        assert!(
+            lines.len() > 4,
+            "the question must take more than one row: {lines:#?}"
+        );
+        for line in &lines {
+            assert!(
+                visible_width(line) <= WIDTH,
+                "row over {WIDTH} columns: {line:?}"
+            );
+            assert!(
+                !line.trim_end().ends_with('…'),
+                "row was truncated: {line:?}"
+            );
+        }
+        let buttons = lines
+            .iter()
+            .position(|line| line.contains("[ Engine number 1 ]"))
+            .expect("option buttons");
+        let asked = lines[1..buttons].join(" ");
+        assert_eq!(asked.matches("standardize on?").count(), 3, "{asked}");
+    }
+
+    /// The same for CJK text, whose glyphs are two columns wide.
+    #[test]
+    fn long_cjk_question_wraps_whole() {
+        const WIDTH: usize = 28;
+        let question = format!(
+            "첫줄시작 {}마지막줄",
+            "이 서비스는 어떤 데이터베이스 엔진을 표준으로 ".repeat(3)
+        );
+        let mut widget = widget(request(&question, 2));
+
+        let lines = plain(&widget.render(WIDTH));
+
+        for line in &lines {
+            assert!(
+                visible_width(line) <= WIDTH,
+                "row over {WIDTH} columns: {line:?}"
+            );
+            assert!(
+                !line.trim_end().ends_with('…'),
+                "row was truncated: {line:?}"
+            );
+        }
+        let squeezed = lines.join("").split_whitespace().collect::<String>();
+        assert!(squeezed.contains(&question.split_whitespace().collect::<String>()));
+    }
 
     #[test]
     fn selection_bypass_hints_match_terminal_and_platform() {

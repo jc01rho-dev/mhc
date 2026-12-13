@@ -11,11 +11,13 @@ use maho_ext_api::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
+    ffi::OsString,
     future::Future,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::task::JoinHandle;
 
@@ -63,30 +65,98 @@ pub fn has_user_reporter(paths: &[String]) -> bool {
             })
     })
 }
+struct CachedRecord {
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    owners: Vec<String>,
+}
+
+type TaskDirectoryCache = HashMap<PathBuf, HashMap<OsString, CachedRecord>>;
+
+/// One task directory's records, shared by every reader in the process (senpi#8168): a record is parsed
+/// again only when its size or mtime changed, so a poll over an idle directory parses nothing.
+fn task_directories() -> &'static Mutex<TaskDirectoryCache> {
+    static DIRECTORIES: OnceLock<Mutex<TaskDirectoryCache>> = OnceLock::new();
+    DIRECTORIES.get_or_init(Default::default)
+}
+
+fn active_owners(record: &Value) -> Vec<String> {
+    if !matches!(
+        record.get("status").and_then(Value::as_str),
+        Some("running" | "pending")
+    ) {
+        return Vec::new();
+    }
+    let mut owners: Vec<String> = Vec::new();
+    for key in ["root_session_id", "parent_session_id"] {
+        if let Some(owner) = record.get(key).and_then(Value::as_str)
+            && !owners.iter().any(|known| known == owner)
+        {
+            owners.push(owner.to_owned());
+        }
+    }
+    owners
+}
+
 pub fn count_running_child_tasks(cwd: &Path, session: &str) -> u64 {
-    let Ok(entries) = std::fs::read_dir(cwd.join(".omo/senpi-task/tasks")) else {
+    let directory = cwd.join(".omo/senpi-task/tasks");
+    let mut directories = task_directories()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        directories.remove(&directory);
         return 0;
     };
-    entries
+    let files: Vec<(OsString, PathBuf)> = entries
         .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-        .filter(|entry| {
-            let Ok(bytes) = std::fs::read(entry.path()) else {
-                return false;
+        .map(|entry| (entry.file_name(), entry.path()))
+        .filter(|(_, path)| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    let records = directories.entry(directory).or_default();
+    records.retain(|name, _| files.iter().any(|(file, _)| file == name));
+    let mut count: u64 = 0;
+    for (name, path) in files {
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            records.remove(&name);
+            continue;
+        };
+        // A FIFO or device behind a `*.json` name would block `read` forever, with the directory table locked.
+        if !metadata.is_file() {
+            records.remove(&name);
+            continue;
+        }
+        let modified = metadata.modified().ok();
+        let size = metadata.len();
+        let unchanged = records
+            .get(&name)
+            .is_some_and(|cached| cached.modified == modified && cached.size == size);
+        if !unchanged {
+            // Task records are an external, concurrently-written boundary: an unreadable record is not
+            // cached, so the next poll retries it.
+            let parsed = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let Some(record) = parsed else {
+                records.remove(&name);
+                continue;
             };
-            let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
-                return false;
-            };
-            matches!(
-                record.get("status").and_then(Value::as_str),
-                Some("running" | "pending")
-            ) && ["root_session_id", "parent_session_id"]
-                .iter()
-                .any(|key| record.get(key).and_then(Value::as_str) == Some(session))
-        })
-        .count()
-        .try_into()
-        .expect("task count fits u64")
+            records.insert(
+                name.clone(),
+                CachedRecord {
+                    modified,
+                    size,
+                    owners: active_owners(&record),
+                },
+            );
+        }
+        if records
+            .get(&name)
+            .is_some_and(|cached| cached.owners.iter().any(|owner| owner == session))
+        {
+            count += 1;
+        }
+    }
+    count
 }
 struct ReporterState {
     deps: HerdrDependencies,

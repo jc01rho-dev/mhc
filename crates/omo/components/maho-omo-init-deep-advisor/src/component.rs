@@ -209,6 +209,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
             maho_ext_api::ExtensionHandlerOptions {
                 preview_safe: true,
                 mutates_messages: None,
+                tools: None,
             },
         );
         // Drop the session's attempt marker on shutdown so the set does not

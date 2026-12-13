@@ -20,18 +20,34 @@ pub struct ArmedTimer {
     pub drain_fire: bool,
 }
 #[derive(Default)]
+/// What a tool-effect fingerprint proved: `progress` for the no-progress guard (a first sighting only
+/// seeds it), `new_effect` for the idle-reply streak (a first real action is new).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolEffectRecord {
+    pub progress: bool,
+    pub new_effect: bool,
+}
+
+#[derive(Default)]
 pub struct MonitorAwareGoalContinuation {
     goal: Option<crate::types::Goal>,
     pub scheduled_cache: Option<crate::cache_warm::GoalCacheWarmScheduleData>,
     cache_warm_iteration: f64,
     pub wake_sources: BTreeMap<String, f64>,
     pub armed_timer: Option<ArmedTimer>,
+    /// The independent deadline retry, armable beside the primary wait so losing its callback cannot lose the
+    /// deadline (senpi#4050). Armed one second after the primary wait's due time.
+    pub deadline_timer: Option<ArmedTimer>,
     pub held_timer: Option<HeldTimer>,
     direct_input_holds: BTreeSet<String>,
     pub ended_turn_was_user_initiated: bool,
     pub ask_user_deadline_at_ms: Option<f64>,
     pub recent_normalized_output_hashes: Vec<String>,
     pub toolless_continuation_streak: u64,
+    /// Unattended replies in a row that made no progress (#5160).
+    pub idle_reply_streak: u64,
+    /// The next turn answers an admitted monitor-delayed continuation (a backstop or drain fire).
+    pub awaiting_monitor_wake_reply: bool,
     recent_tool_effects: Vec<String>,
     /// Progress facts of the last clean agent_end (`afterAgentEnd`): a new tool effect, and a
     /// human-input monitor delivery. Todo progress needs the continuation signature, so the
@@ -192,7 +208,7 @@ impl MonitorAwareGoalContinuation {
             let usage = crate::turn_usage::collect_assistant_usage(&event.messages);
             let cache = crate::cache_warm::estimate_cache_warm_metrics(
                 context.model.as_ref(),
-                &std::env::vars().collect(),
+                &maho_ext_api::process_env::vars(),
                 Some((usage.cache_read as f64, usage.cache_write as f64)),
             );
             return self.rearm_monitor_backstop(
@@ -226,6 +242,8 @@ impl MonitorAwareGoalContinuation {
         crate::continuation::GoalContinuationPath,
         PendingGoalRecovery,
     )> {
+        // senpi#4050: an armed wait whose callback was declined while the session was busy stays recorded, so
+        // the reconcile that follows settlement re-arms its timers and delivers it as soon as the run is idle.
         let system = self.pending_system_recovery.take();
         let provider = self.pending_provider_recovery.take();
         if let Some(pending) = system
@@ -247,6 +265,7 @@ impl MonitorAwareGoalContinuation {
             crate::provider_retry::provider_retry_delay_ms(attempt, retry_at, now as i64) as f64;
         if delay_ms > 0.0 {
             self.armed_timer = None;
+            self.deadline_timer = None;
             self.held_timer = None;
             self.scheduled_cache = None;
             self.provider_retry_delay_ms = Some(delay_ms);
@@ -266,6 +285,26 @@ impl MonitorAwareGoalContinuation {
             pending,
         ))
     }
+    /// Consumes the wait for whichever arm fired: the primary timer, or the independent deadline retry when the
+    /// primary callback was lost (senpi#4050). Whichever arm delivers clears both, so the wait is delivered once.
+    pub fn take_current_continuation(
+        &mut self,
+        expected: ArmedTimer,
+        now: f64,
+        idle: bool,
+        pending_messages: bool,
+    ) -> Option<DueGoalContinuation> {
+        if self.armed_timer != Some(expected) && self.deadline_timer != Some(expected) {
+            return None;
+        }
+        // This callback can race the end of a turn. Do not consume its only recovery state on a decline: the
+        // independent deadline retries once, and the reconcile after settlement retries as soon as the run is
+        // idle (senpi#4050).
+        if !idle || pending_messages {
+            return None;
+        }
+        self.take_due_continuation(now, idle, pending_messages)
+    }
     pub fn take_due_continuation(
         &mut self,
         now: f64,
@@ -277,9 +316,16 @@ impl MonitorAwareGoalContinuation {
             return None;
         }
         self.armed_timer = None;
+        // The wait is taken: neither arm may deliver it again (senpi#4050).
+        self.deadline_timer = None;
         let schedule = self.scheduled_cache.take();
         let goal = self.goal.as_ref()?;
         if goal.status != crate::types::GoalStatus::Active || !idle || pending_messages {
+            return None;
+        }
+        // A wake source armed during the grace owns the resumption; park on it instead of re-prompting (#5160).
+        if timer.kind == GoalWaitKind::UserGrace && self.has_active_wake_sources() {
+            self.arm_timer(GoalWaitKind::Monitor, 1_000., 1_000., true, now);
             return None;
         }
         if timer.kind == GoalWaitKind::Monitor
@@ -309,9 +355,20 @@ impl MonitorAwareGoalContinuation {
         if goal.map(|goal| goal.id.as_str()) != self.goal.as_ref().map(|goal| goal.id.as_str()) {
             self.reset_continuation_state();
         }
+        // Only a resume (`/goal resume`, an accepted message) clears a stop, so the resumed goal starts a fresh
+        // idle count (senpi#5160).
+        if self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.continuation_stopped_at.is_some())
+            && goal.is_some_and(|goal| goal.continuation_stopped_at.is_none())
+        {
+            self.idle_reply_streak = 0;
+        }
         self.goal = goal.cloned();
         if !goal.is_some_and(|goal| goal.status == crate::types::GoalStatus::Active) {
             self.armed_timer = None;
+            self.deadline_timer = None;
             self.held_timer = None;
             self.scheduled_cache = None;
             self.pending_system_recovery = None;
@@ -374,8 +431,21 @@ impl MonitorAwareGoalContinuation {
         self.arm_timer(GoalWaitKind::Monitor, remaining, delay, false, now);
         Some(schedule)
     }
+    /// The deadline retry is armed independently: losing the primary callback must not lose the wait (senpi#4050).
+    pub fn deadline_continuation(&self) -> Option<GoalWaitKind> {
+        self.deadline_timer.map(|timer| timer.kind)
+    }
     pub fn scheduled_continuation(&self) -> Option<GoalWaitKind> {
         self.armed_timer.map(|timer| timer.kind)
+    }
+    /// Marks that the next turn answers an admitted monitor-delayed continuation (senpi#5160).
+    pub fn note_monitor_wake_admitted(&mut self) {
+        self.awaiting_monitor_wake_reply = true;
+    }
+    /// A wake-source drain resets the idle count and clears the waiting-for-a-wake flag (senpi#5160).
+    pub fn note_wake_drain(&mut self) {
+        self.idle_reply_streak = 0;
+        self.awaiting_monitor_wake_reply = false;
     }
     pub fn has_staged_recovery(&self) -> bool {
         self.pending_system_recovery.is_some() || self.pending_provider_recovery.is_some()
@@ -395,6 +465,8 @@ impl MonitorAwareGoalContinuation {
             return;
         }
         if let Some(timer) = self.armed_timer.take() {
+            // The held wait is re-armed with both arms once the input is decided (senpi#4050).
+            self.deadline_timer = None;
             self.held_timer = Some(HeldTimer {
                 kind: timer.kind,
                 remaining_ms: (timer.due_at_ms - now).max(0.0),
@@ -438,6 +510,7 @@ impl MonitorAwareGoalContinuation {
                 drain_fire,
             });
             self.armed_timer = None;
+            self.deadline_timer = None;
         } else {
             self.armed_timer = Some(ArmedTimer {
                 kind,
@@ -445,10 +518,18 @@ impl MonitorAwareGoalContinuation {
                 total_ms,
                 drain_fire,
             });
+            // Independently armed deadline retry: losing the primary callback must not lose the wait.
+            self.deadline_timer = Some(ArmedTimer {
+                kind,
+                due_at_ms: now + remaining_ms + 1_000.,
+                total_ms,
+                drain_fire,
+            });
         }
     }
     pub fn note_user_prompt(&mut self) {
         self.armed_timer = None;
+        self.deadline_timer = None;
         self.held_timer = None;
         self.scheduled_cache = None;
         self.ended_turn_was_user_initiated = true;
@@ -540,9 +621,11 @@ impl MonitorAwareGoalContinuation {
             self.toolless_continuation_streak += 1;
         }
     }
-    /// senpi `cancelWait`: retire the armed/held wait and its schedule without touching recovery staging.
+    /// senpi `cancelWait`: retire the armed/held wait and its schedule without touching recovery staging. The
+    /// independent deadline retry goes with it, so a cancelled wait can never be delivered by the second arm (senpi#4050).
     pub fn cancel_wait(&mut self) {
         self.armed_timer = None;
+        self.deadline_timer = None;
         self.held_timer = None;
         self.scheduled_cache = None;
     }
@@ -557,22 +640,61 @@ impl MonitorAwareGoalContinuation {
         self.recent_tool_effects.clear();
         self.last_turn_progress = (false, false);
         self.toolless_continuation_streak = 0;
+        self.idle_reply_streak = 0;
+        self.awaiting_monitor_wake_reply = false;
         self.toolless_streak_goal_id = None;
     }
     /// `#recordToolEffect`: a tool turn is progress only when its calls and outcomes differ from
     /// every recent tool turn. With no history (first turn, or after a reload or input reset) there
     /// is nothing to prove change against, so it only seeds.
-    pub fn record_tool_effect(&mut self, messages: &[maho_agent::types::AgentMessage]) -> bool {
+    pub fn record_tool_effect(
+        &mut self,
+        messages: &[maho_agent::types::AgentMessage],
+    ) -> ToolEffectRecord {
         let Some(fingerprint) = crate::continuation::tool_effect_fingerprint(messages) else {
-            return false;
+            return ToolEffectRecord {
+                progress: false,
+                new_effect: false,
+            };
         };
-        let repeated =
-            self.recent_tool_effects.is_empty() || self.recent_tool_effects.contains(&fingerprint);
+        let seen = self.recent_tool_effects.contains(&fingerprint);
+        let seeding = self.recent_tool_effects.is_empty();
         self.recent_tool_effects.push(fingerprint);
         if self.recent_tool_effects.len() > crate::continuation::GOAL_TOOL_EFFECT_WINDOW {
             self.recent_tool_effects.remove(0);
         }
-        !repeated
+        ToolEffectRecord {
+            progress: !seen && !seeding,
+            new_effect: !seen,
+        }
+    }
+    /// Counts unattended replies that made no progress (#5160): a tool-less reply adds one; a new tool effect
+    /// (the first one included), human input or todo progress resets; a tool turn repeating a recent effect or
+    /// a truncated reply holds the count. Monitor-wake replies are paced by their backstop, not counted.
+    pub fn record_idle_reply(
+        &mut self,
+        messages: &[maho_agent::types::AgentMessage],
+        turn_used_tools: bool,
+        progressed: bool,
+        answered_monitor_wake: bool,
+    ) {
+        if self.ended_turn_was_user_initiated || progressed {
+            self.idle_reply_streak = 0;
+            return;
+        }
+        if answered_monitor_wake || turn_used_tools {
+            return;
+        }
+        if crate::last_assistant_message::last_assistant_message(messages)
+            .is_some_and(|message| message.stop_reason == maho_ai::types::StopReason::Length)
+        {
+            return;
+        }
+        self.idle_reply_streak += 1;
+    }
+    /// Unattended replies in a row that made no progress, the count the idle guard reads (#5160).
+    pub fn idle_reply_streak(&self) -> u64 {
+        self.idle_reply_streak
     }
     pub fn ask_user_wait_ms(&self, now: f64, idle_timeout_ms: f64) -> Option<f64> {
         if self.wake_sources.get("ask-user").copied().unwrap_or(0.0) <= 0.0 {
@@ -976,6 +1098,38 @@ mod tests {
         assert!(monitor.armed_timer.is_none());
     }
     #[test]
+    fn deadline_arm_recovers_a_lost_primary_without_double_delivery() {
+        let goal:crate::types::Goal=serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&goal));
+        monitor.set_wake_source_count("task", 1.0, &[], 0.0, 1000.0);
+        monitor.arm_timer(GoalWaitKind::Monitor, 1000.0, 1000.0, false, 0.0);
+        let deadline = monitor.deadline_timer.unwrap();
+        assert_eq!(deadline.due_at_ms, 2000.0);
+        // A busy session declines the wake without consuming the wait's only recovery state.
+        assert!(
+            monitor
+                .take_current_continuation(deadline, 2000.0, false, false)
+                .is_none()
+        );
+        assert!(monitor.armed_timer.is_some() && monitor.deadline_timer.is_some());
+        // The independent deadline arm delivers the wait its lost primary never got to.
+        let due = monitor
+            .take_current_continuation(deadline, 2000.0, true, false)
+            .unwrap();
+        assert_eq!(
+            due.path,
+            crate::continuation::GoalContinuationPath::MonitorDelayed
+        );
+        assert!(monitor.armed_timer.is_none() && monitor.deadline_timer.is_none());
+        // The already-taken wait can never be delivered a second time.
+        assert!(
+            monitor
+                .take_current_continuation(deadline, 2000.0, true, false)
+                .is_none()
+        );
+    }
+    #[test]
     fn overlapping_rejected_inputs_preserve_original_deadline() {
         let mut monitor = MonitorAwareGoalContinuation::default();
         monitor.arm_timer(GoalWaitKind::Monitor, 1000.0, 1000.0, false, 0.0);
@@ -1180,10 +1334,16 @@ mod tests {
             )]
         };
         let mut monitor = MonitorAwareGoalContinuation::default();
-        assert!(!monitor.record_tool_effect(&turn("a")));
-        assert!(monitor.record_tool_effect(&turn("b")));
-        assert!(!monitor.record_tool_effect(&turn("a")));
+        assert_eq!(
+            monitor.record_tool_effect(&turn("a")),
+            ToolEffectRecord {
+                progress: false,
+                new_effect: true
+            }
+        );
+        assert!(monitor.record_tool_effect(&turn("b")).progress);
+        assert!(!monitor.record_tool_effect(&turn("a")).progress);
         monitor.reset_continuation_state();
-        assert!(!monitor.record_tool_effect(&turn("c")));
+        assert!(!monitor.record_tool_effect(&turn("c")).progress);
     }
 }

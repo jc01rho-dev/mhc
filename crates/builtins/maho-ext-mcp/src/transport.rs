@@ -133,6 +133,10 @@ pub struct McpTransportConnection {
     pub form_readiness: Option<crate::elicitation::McpFormReadiness>,
     /// Upstream `elicitationEnabled`: false withholds the elicitation capability entirely.
     pub elicitation_enabled: bool,
+    /// The server's `protocol` setting.
+    pub protocol: crate::config_schema::ProtocolSetting,
+    /// The owner's remembered era (D-36); a transport without an owner starts from nothing.
+    pub era: Option<Arc<crate::modern::era_memory::McpEraMemory>>,
     server_requests: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown: tokio::sync::Mutex<bool>,
 }
@@ -158,6 +162,8 @@ pub fn create_mcp_transport(
         elicitation_ui: None,
         form_readiness: None,
         elicitation_enabled: true,
+        protocol: config.protocol.unwrap_or_default(),
+        era: None,
         server_requests: Mutex::new(None),
         shutdown: tokio::sync::Mutex::new(false),
     })
@@ -227,6 +233,7 @@ impl McpTransportConnection {
                         ui: self.elicitation_ui.clone(),
                         readiness: self.form_readiness.clone(),
                         elicitation_enabled: self.elicitation_enabled,
+                        era: Some(self.era_selection()),
                     },
                     &self.server_name,
                     self.connect_timeout,
@@ -258,13 +265,36 @@ impl McpTransportConnection {
     pub fn get_root_pid(&self) -> Option<u32> {
         self.client.get().and_then(|client| client.root_pid)
     }
+    fn era_selection(&self) -> crate::modern::era_memory::McpEraSelection {
+        crate::modern::era_memory::McpEraSelection {
+            protocol: self.protocol,
+            memory: self.era.clone().unwrap_or_default(),
+        }
+    }
 }
 pub async fn connect_mcp_transport(
     connection: &McpTransportConnection,
 ) -> Result<Arc<McpClient>, McpError> {
     let connect = async {
         let client = connection.materialize().await?;
-        client.initialize(connection.connect_timeout).await?;
+        let initialized = client.initialize(connection.connect_timeout).await;
+        // A legacy era is remembered once `initialize` succeeds and dropped when a modern-only server refuses it.
+        if let Some(memory) = connection
+            .era
+            .as_deref()
+            .filter(|_| connection.protocol == crate::config_schema::ProtocolSetting::Auto)
+            .filter(|_| client.modern_route().is_none())
+        {
+            crate::modern::era_memory::track_legacy_initialize(
+                memory,
+                initialized
+                    .as_ref()
+                    .err()
+                    .and_then(|error| error.cause.as_deref()),
+                initialized.is_ok(),
+            );
+        }
+        initialized?;
         crate::modern::dispatch::log_negotiated_version(
             &client,
             &connection.logger,

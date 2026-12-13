@@ -17,6 +17,7 @@ pub mod request_shape;
 pub mod settings;
 pub mod transient_network;
 pub mod unusable;
+pub mod upstream;
 pub mod usage_limit;
 pub mod validate;
 

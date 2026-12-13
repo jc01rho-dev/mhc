@@ -188,7 +188,8 @@ impl ModernParameterHeaders {
                     .and_then(|value| value.as_object())
                     .and_then(|value| value.get(key));
             }
-            let Some(value) = value else {
+            // 2026-07-28: an absent or null value omits the header; the request is still sent.
+            let Some(value) = value.filter(|value| !value.is_null()) else {
                 continue;
             };
             let text = match (parameter.kind, value) {

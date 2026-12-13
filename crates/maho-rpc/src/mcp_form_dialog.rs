@@ -257,8 +257,8 @@ impl McpFormDialog {
                 let Some(content) = content else {
                     return McpPresenterReply::Error("invalid_form_response");
                 };
-                if !crate::mcp_form_schema::valid_mcp_form_content(&schema, content)
-                    || content.to_string().len() > 1024 * 1024
+                if !crate::mcp_form_schema::mcp_form_content_within_limits(content)
+                    || !crate::mcp_form_schema::valid_mcp_form_content(&schema, content)
                 {
                     return McpPresenterReply::Error("invalid_form_response");
                 }

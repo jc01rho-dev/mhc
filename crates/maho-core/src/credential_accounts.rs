@@ -66,6 +66,8 @@ pub struct CredentialAccountSummary {
     /// Epoch ms when the block lifts (the re-probe time for `AuthError`); absent for `Disabled`.
     pub blocked_until: Option<u64>,
     pub pinned: bool,
+    /// Epoch ms of the account's last request the pool saw succeed; absent when none is recorded (senpi#4092).
+    pub last_success_at: Option<u64>,
     /// Usage limits binding one model (family) while the account serves the rest (senpi#2555).
     pub blocked_models: Vec<CredentialAccountBlockedModel>,
     /// A slot of the other kind than the stored credential: kept, never used, cannot be pinned (senpi#3486).
@@ -447,6 +449,7 @@ pub async fn summarize_credential_accounts(
                 blocked_reason: block.blocked_reason,
                 blocked_until: block.blocked_until,
                 pinned: pinned.as_deref() == Some(name.as_str()),
+                last_success_at: applicable.and_then(|state| state.last_success_at),
                 blocked_models: blocked_models(registration, now),
                 unused: !usable.contains(&name),
                 route,
@@ -479,6 +482,7 @@ pub async fn summarize_credential_accounts(
             blocked_reason: block.blocked_reason,
             blocked_until: block.blocked_until,
             pinned: pinned.as_deref() == Some(slot.name.as_str()),
+            last_success_at: applicable.and_then(|state| state.last_success_at),
             blocked_models: Vec::new(),
             unused: false,
             route: None,
@@ -565,49 +569,40 @@ pub(crate) async fn reset_credential_account_guarded(
     } else {
         "stored"
     };
+    // auth.json first: when that write fails nothing has changed, so the reset fails without a change notice and
+    // without a rollback another reset could race (senpi#4884). The sidecar clear follows; while it is pending the
+    // account still lists as blocked, as before the reset.
+    if storage.get(provider).is_some() {
+        storage
+            .modify_credential(provider, |current| async move {
+                let Some(mut credential) = current else {
+                    return Ok(None);
+                };
+                if let Some(object) = credential.as_object_mut() {
+                    if let Some(slots) = object.get_mut("accounts").and_then(Value::as_array_mut) {
+                        for slot in slots
+                            .iter_mut()
+                            .filter(|slot| slot.get("name").and_then(Value::as_str) == Some(name))
+                        {
+                            if let Some(slot) = slot.as_object_mut() {
+                                slot.shift_remove("blockReason");
+                                slot.shift_remove("blockedUntil");
+                                slot.shift_remove("modelBlocks");
+                            }
+                        }
+                    }
+                    if let Some(state) = object.get_mut("slotState").and_then(Value::as_object_mut)
+                    {
+                        state.shift_remove(name);
+                    }
+                }
+                Ok(Some(credential))
+            })
+            .await?;
+    }
     repository
         .mutate_slot_state(provider, lane, name, |_| None)
         .await?;
-    let written: Result<(), String> = async {
-        if storage.get(provider).is_some() {
-            storage
-                .modify_credential(provider, |current| async move {
-                    let Some(mut credential) = current else {
-                        return Ok(None);
-                    };
-                    if let Some(object) = credential.as_object_mut() {
-                        if let Some(slots) =
-                            object.get_mut("accounts").and_then(Value::as_array_mut)
-                        {
-                            for slot in slots.iter_mut().filter(|slot| {
-                                slot.get("name").and_then(Value::as_str) == Some(name)
-                            }) {
-                                if let Some(slot) = slot.as_object_mut() {
-                                    slot.shift_remove("blockReason");
-                                    slot.shift_remove("blockedUntil");
-                                    slot.shift_remove("modelBlocks");
-                                }
-                            }
-                        }
-                        if let Some(state) =
-                            object.get_mut("slotState").and_then(Value::as_object_mut)
-                        {
-                            state.shift_remove(name);
-                        }
-                    }
-                    Ok(Some(credential))
-                })
-                .await?;
-        }
-        Ok(())
-    }
-    .await;
-    if written.is_err() {
-        // The sidecar change is committed from here on: announce it even when the auth.json write fails
-        // (senpi#4884). A success is announced by the caller.
-        crate::provider_account_events::emit_provider_accounts_changed(provider);
-    }
-    written?;
     Ok(provider.to_owned())
 }
 
@@ -1416,25 +1411,25 @@ mod tests {
         assert_eq!(store.get("fixture"), Some(value));
     }
 
-    /// senpi#4884: the sidecar write commits first; a failing auth.json write must not leave that change unannounced.
+    // senpi 3285-credential-account-reset.test.ts (#4884): a failed reset must leave no cleared-but-unannounced state.
+    // auth.json is written first, so a failure there changes nothing: the sidecar block stays.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_failing_auth_write_still_announces_the_cleared_sidecar() {
+    async fn a_failed_auth_json_write_leaves_the_sidecar_block() {
         use std::os::unix::fs::PermissionsExt;
+        let auth_dir = tempfile::tempdir().expect("auth dir");
         let tmp = tempfile::tempdir().expect("tempdir");
-        let auth_dir = tmp.path().join("auth");
-        std::fs::create_dir_all(&auth_dir).expect("auth dir");
-        let store = AuthStorage::create(&auth_dir.join("auth.json").to_string_lossy());
+        let store = storage(&auth_dir);
         let repo = repository(&tmp);
         store
             .set(
-                "fixture-4884",
+                "fixture",
                 Some(json!({"type":"api_key","key":"base","accounts":[
                     {"name":"work","key":"work-key","blockReason":"rate_limit","blockedUntil":99}
                 ]})),
             )
             .expect("seed");
-        repo.mutate_slot_state("fixture-4884", "stored", "work", |_| {
+        repo.mutate_slot_state("fixture", "stored", "work", |_| {
             Some(CredentialSlotState {
                 state_version: 0,
                 blocked_until: Some(NOW_FAR_FUTURE),
@@ -1447,46 +1442,39 @@ mod tests {
         })
         .await
         .expect("sidecar");
-        std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o555))
-            .expect("read-only");
-        if std::fs::File::create(auth_dir.join("probe")).is_ok() {
-            // Permissions do not bind this process (root): the write cannot be made to fail, so the
-            // failure path cannot be exercised here. Skip explicitly instead of passing vacuously.
-            std::fs::remove_file(auth_dir.join("probe")).ok();
-            eprintln!("SKIP: credential reset write-failure path needs a non-root process");
+        std::fs::set_permissions(auth_dir.path(), std::fs::Permissions::from_mode(0o500))
+            .expect("read-only auth dir");
+        // A process that can still write there (root) cannot construct the failed write.
+        let writable = std::fs::write(auth_dir.path().join("probe"), "").is_ok();
+        let result = if writable {
+            None
+        } else {
+            Some(
+                reset_credential_account_guarded(
+                    &store,
+                    "fixture",
+                    "work",
+                    &env_none(),
+                    &repo,
+                    0,
+                    &|| Ok(()),
+                )
+                .await,
+            )
+        };
+        std::fs::set_permissions(auth_dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("writable auth dir");
+        let Some(result) = result else {
             return;
-        }
-        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = events.clone();
-        let unsubscribe = crate::provider_account_events::subscribe_provider_account_events(
-            std::sync::Arc::new(move |event| sink.lock().expect("events").push(event)),
-        );
-        let outcome = reset_credential_account_guarded(
-            &store,
-            "fixture-4884",
-            "work",
-            &env_none(),
-            &repo,
-            0,
-            &|| Ok(()),
-        )
-        .await;
-        unsubscribe();
-        std::fs::set_permissions(&auth_dir, std::fs::Permissions::from_mode(0o755))
-            .expect("restore");
-        assert!(outcome.is_err());
+        };
+        assert!(result.is_err(), "the auth.json write must fail");
         assert!(
-            !repo
-                .list_slots("fixture-4884", "stored")
+            repo.list_slots("fixture", "stored")
                 .await
                 .expect("sidecar")
-                .contains_key("work")
+                .contains_key("work"),
+            "the sidecar block stays when auth.json could not be written"
         );
-        assert!(events.lock().expect("events").contains(
-            &crate::provider_account_events::ProviderAccountEvent::AccountsChanged {
-                provider: "fixture-4884".to_owned()
-            }
-        ));
     }
 
     #[tokio::test]
@@ -1581,6 +1569,71 @@ mod tests {
         assert!(accounts[1].blocked);
         let stored = store.get("openai").expect("credential");
         assert!(stored["accounts"][1].get("blockedUntil").is_none());
+    }
+
+    // senpi credential-accounts.test.ts (#4092): an account reports its last success and the listing names the
+    // soonest unblock.
+    #[tokio::test]
+    async fn an_account_reports_its_last_success_and_the_listing_names_the_soonest_unblock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut store = storage(&tmp);
+        let repo = repository(&tmp);
+        seed_pool(&mut store, "openai");
+        let last_success_at = 1_700_000_000_000_u64;
+        for (name, key, block_reason, blocked_until) in [
+            (
+                "default",
+                "key-default",
+                BlockReason::AuthError,
+                NOW_FAR_FUTURE + 60_000,
+            ),
+            ("work", "key-work", BlockReason::RateLimit, NOW_FAR_FUTURE),
+        ] {
+            let revision = repo
+                .stored_credential_revision(
+                    "openai",
+                    name,
+                    &CredentialMaterial {
+                        key: Some(key.to_owned()),
+                        ..CredentialMaterial::default()
+                    },
+                )
+                .await
+                .expect("revision");
+            repo.mutate_slot_state("openai", "stored", name, |_| {
+                Some(CredentialSlotState {
+                    state_version: 0,
+                    blocked_until: Some(blocked_until),
+                    block_reason: Some(block_reason),
+                    failure_count: Some(1),
+                    last_success_at: (name == "default").then_some(last_success_at),
+                    credential_revision: Some(revision),
+                    lease: None,
+                })
+            })
+            .await
+            .expect("mutate");
+        }
+
+        let listing = crate::credential_account_order::list_credential_accounts(
+            &store,
+            "openai",
+            &env_none(),
+            &repo,
+            1_000,
+        )
+        .await
+        .expect("listing");
+
+        assert_eq!(
+            listing
+                .accounts
+                .iter()
+                .map(|account| (account.name.as_str(), account.last_success_at))
+                .collect::<Vec<_>>(),
+            [("default", Some(last_success_at)), ("work", None)]
+        );
+        assert_eq!(listing.soonest_unblock_at, Some(NOW_FAR_FUTURE));
     }
 
     #[tokio::test]

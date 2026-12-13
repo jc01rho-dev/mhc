@@ -1623,7 +1623,7 @@ impl McpService {
                         .config
                         .as_ref()
                         .and_then(|config| config.request_timeout_ms)
-                        .unwrap_or(30000.0)
+                        .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
                         / 1000.0,
                 );
                 if let Ok(templates) = crate::catalog::collect_client_pages(

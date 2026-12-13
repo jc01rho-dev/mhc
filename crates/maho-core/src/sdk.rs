@@ -43,6 +43,8 @@ pub struct CreateAgentSessionOptions {
     pub auto_title_sessions: Option<bool>,
     pub system_prompt: Option<String>,
     pub append_system_prompt: Vec<String>,
+    /// senpi `appendSystemPromptText`: literal instructions appended after `append_system_prompt`, never read as a file.
+    pub append_system_prompt_text: Option<String>,
     pub extension_factories: Vec<maho_ext_host::loader::NativeAsyncExtensionFactory>,
     pub loaded_extensions: Option<maho_ext_host::loader::LoadExtensionsResult>,
     pub hook_resources: Vec<crate::package_manager::ResolvedResource>,
@@ -761,6 +763,9 @@ pub async fn create_agent_session(
         }
     }
     session.set_system_prompt_sources(options.system_prompt, options.append_system_prompt);
+    if options.append_system_prompt_text.is_some() {
+        session.set_append_system_prompt_text(options.append_system_prompt_text);
+    }
     if let Err(error) = session.admit_sdk_model(resumed) {
         session.dispose().await;
         return Err(error);

@@ -93,7 +93,12 @@ fn warn(entry: &McpServiceRegistrationEntry, message: &str) {
 }
 
 fn request_timeout(server: &McpServerConfig) -> Duration {
-    Duration::from_secs_f64(server.request_timeout_ms.unwrap_or(30000.0) / 1000.0)
+    Duration::from_secs_f64(
+        server
+            .request_timeout_ms
+            .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
+            / 1000.0,
+    )
 }
 
 fn catalog_entry(

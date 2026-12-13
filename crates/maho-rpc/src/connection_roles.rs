@@ -4,14 +4,14 @@
 use crate::custom_capability::INTERACTIVE_USER_CAPABILITY;
 use std::collections::HashMap;
 
-pub const CONNECTION_ROLE_CAPABILITIES: [&str; 2] = [
+pub const CONNECTION_ROLE_CAPABILITIES: [&str; 3] = [
     INTERACTIVE_USER_CAPABILITY,
     crate::custom_capability::TASK_PARENT_CAPABILITY,
+    crate::custom_capability::PERSON_INPUTS_CAPABILITY,
 ];
 /// The one connection of a single-session `--mode rpc` process.
 pub const SOLE_CONNECTION: &str = "sole-connection";
-pub const CONNECTION_ROLE_FIXED: &str =
-    "connection_role_fixed: interactive_user and task_parent cannot change after they are declared";
+pub const CONNECTION_ROLE_FIXED: &str = "connection_role_fixed: interactive_user, task_parent and person_inputs cannot change after they are declared";
 
 pub fn role_connection(connection_id: Option<&str>) -> &str {
     connection_id.unwrap_or(SOLE_CONNECTION)
@@ -75,6 +75,19 @@ mod tests {
         assert!(!roles.declare("a", &[]));
         assert!(roles.declare("b", &[]));
         assert!(!roles.has(Some("b"), INTERACTIVE_USER_CAPABILITY));
+    }
+    /// senpi#7850 rpc-person-input-origin.test.ts "fixes person_inputs at its first declaration, either way".
+    #[test]
+    fn person_inputs_is_fixed_at_its_first_declaration_either_way() {
+        let person = crate::custom_capability::PERSON_INPUTS_CAPABILITY;
+        let mut roles = ConnectionRoles::default();
+        assert!(roles.declare("link", &[person.into()]));
+        assert!(roles.has(Some("link"), person));
+        assert!(roles.declare("link", &[person.into()]));
+        assert!(!roles.declare("link", &[]));
+        assert!(roles.declare("plain", &[]));
+        assert!(!roles.declare("plain", &[person.into()]));
+        assert!(!roles.has(Some("plain"), person));
     }
     #[test]
     fn stdio_client_is_the_sole_connection_and_adopt_never_overrides() {

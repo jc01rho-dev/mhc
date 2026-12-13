@@ -28,6 +28,8 @@ pub struct AgentAbortProvenance {
     agent_end_boundary_open: bool,
     late_user_join: bool,
     late_user_join_delivered: bool,
+    /// `source` came from a user abort that joined the agent_end boundary: it belongs to that run alone (senpi#5870).
+    source_joined_boundary: bool,
 }
 
 impl AgentAbortProvenance {
@@ -55,6 +57,7 @@ impl AgentAbortProvenance {
 
     pub fn begin(&mut self, source: AbortSource) -> bool {
         self.source = Some(source);
+        self.source_joined_boundary = false;
         self.settling_agent_end_event = None;
         self.agent_end_boundary_open = false;
         self.late_user_join = false;
@@ -67,6 +70,7 @@ impl AgentAbortProvenance {
             && (self.agent_end_event.is_some() || self.agent_end_boundary_open)
         {
             self.source = Some(AbortSource::User);
+            self.source_joined_boundary = true;
             if !self.late_user_join_delivered {
                 self.late_user_join = true;
             }
@@ -168,9 +172,14 @@ impl AgentAbortProvenance {
         late_user_join
     }
 
+    /// Ends the boundary; a late user abort that joined it ends with it, so the next run starts without a source.
     pub fn close_agent_end_boundary(&mut self) {
         self.agent_end_boundary_open = false;
         self.settling_agent_end_event = None;
+        if self.source_joined_boundary {
+            self.source = None;
+        }
+        self.source_joined_boundary = false;
     }
 
     /// Atomically take a pending late User join AND close the agent-end boundary (including the
@@ -215,6 +224,9 @@ mod tests {
             Some((true, Some(AbortSource::User)))
         );
         assert_eq!(provenance.current_source(), Some(AbortSource::User));
+        // senpi#5870: the late join's source ends with its boundary, so the next run starts without one.
+        provenance.close_agent_end_boundary();
+        assert_eq!(provenance.current_source(), None);
     }
 
     #[test]

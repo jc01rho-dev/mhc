@@ -473,6 +473,145 @@ async fn sequential_nested_call_can_reenter_without_waiting_on_its_own_queue() {
 }
 
 #[tokio::test]
+async fn nested_call_records_its_stage_times_and_an_empty_slowest_handler_list() {
+    // Given
+    let session = test_session();
+    let mut leaf = test_tool("leaf");
+    leaf.execute = Arc::new(|_, _, _, _| Box::pin(async { AgentToolResult::text("leaf") }));
+    session.register_tool_definition(test_definition("leaf"), empty_source_info(), leaf);
+    let weak = session.weak_accessor();
+    let mut root = test_tool("root");
+    root.execute = Arc::new(move |_, _, _, _| {
+        let session = weak().expect("live session");
+        Box::pin(async move {
+            session
+                .execute_tool("leaf", serde_json::json!({}), Default::default())
+                .await
+                .expect("leaf");
+            AgentToolResult::text("root")
+        })
+    });
+    session.register_tool_definition(test_definition("root"), empty_source_info(), root);
+    session.set_active_tools_by_name(vec!["root".into(), "leaf".into()]);
+    // When
+    let result = session
+        .execute_tool("root", serde_json::json!({}), Default::default())
+        .await
+        .expect("root");
+    // Then
+    let nested = result.nested_calls.expect("nested record");
+    let call = &nested.calls[0];
+    let total = call.duration_ms.expect("duration");
+    let stages = [call.preflight_ms, call.execute_ms, call.after_ms];
+    assert!(stages.iter().all(Option::is_some));
+    assert_eq!(stages.iter().flatten().sum::<u64>(), total);
+    assert_eq!(call.slowest_handlers, Some(Vec::new()));
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_task_carrying_the_parent_invocation_records_its_tool_calls_on_the_parent() {
+    // Given
+    let session = test_session();
+    let mut leaf = test_tool("leaf");
+    leaf.execute = Arc::new(|_, _, _, _| Box::pin(async { AgentToolResult::text("leaf") }));
+    session.register_tool_definition(test_definition("leaf"), empty_source_info(), leaf);
+    let weak = session.weak_accessor();
+    let mut root = test_tool("root");
+    root.execute = Arc::new(move |_, _, _, _| {
+        let session = weak().expect("live session");
+        Box::pin(async move {
+            let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+            let parent =
+                maho_ext_api::current_parent_invocation().expect("the running tool's invocation");
+            let spawned = tokio::spawn(maho_ext_api::with_parent_invocation(parent, async move {
+                maho_ext_api::ExtensionSessionActions::execute_tool(
+                    &actions,
+                    "leaf",
+                    serde_json::json!({}),
+                    Default::default(),
+                )
+                .await
+                .is_ok()
+            }))
+            .await
+            .expect("spawned call");
+            assert!(spawned);
+            AgentToolResult::text("root")
+        })
+    });
+    session.register_tool_definition(test_definition("root"), empty_source_info(), root);
+    session.set_active_tools_by_name(vec!["root".into(), "leaf".into()]);
+    // When
+    let result = session
+        .execute_tool("root", serde_json::json!({}), Default::default())
+        .await
+        .expect("root");
+    // Then
+    let nested = result
+        .nested_calls
+        .expect("the spawned call is on the parent");
+    assert_eq!(nested.calls.len(), 1);
+    assert_eq!(nested.calls[0].name, "leaf");
+    assert!(nested.calls[0].id.ends_with("/1"));
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_carried_call_inside_a_sequential_nested_call_does_not_wait_on_its_own_queue() {
+    // Given
+    let session = test_session();
+    session
+        .agent
+        .set_tool_execution(maho_agent::types::ToolExecutionMode::Sequential);
+    let mut leaf = test_tool("leaf");
+    leaf.execute = Arc::new(|_, _, _, _| Box::pin(async { AgentToolResult::text("leaf") }));
+    session.register_tool_definition(test_definition("leaf"), empty_source_info(), leaf);
+    for (name, child) in [("middle", "leaf"), ("root", "middle")] {
+        let weak = session.weak_accessor();
+        let mut tool = test_tool(name);
+        tool.execute = Arc::new(move |_, _, _, _| {
+            let session = weak().expect("live session");
+            Box::pin(async move {
+                let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+                let parent = maho_ext_api::current_parent_invocation()
+                    .expect("the running tool's invocation");
+                let called =
+                    tokio::spawn(maho_ext_api::with_parent_invocation(parent, async move {
+                        maho_ext_api::ExtensionSessionActions::execute_tool(
+                            &actions,
+                            child,
+                            serde_json::json!({}),
+                            Default::default(),
+                        )
+                        .await
+                        .is_ok()
+                    }))
+                    .await
+                    .expect("spawned call");
+                assert!(called);
+                AgentToolResult::text(name)
+            })
+        });
+        session.register_tool_definition(test_definition(name), empty_source_info(), tool);
+    }
+    session.set_active_tools_by_name(vec!["root".into(), "middle".into(), "leaf".into()]);
+    // When
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.execute_tool("root", serde_json::json!({}), Default::default()),
+    )
+    .await
+    .expect("the carried calls finish")
+    .expect("root");
+    // Then
+    let nested = result.nested_calls.expect("nested record");
+    assert_eq!(nested.calls.len(), 2);
+    assert_eq!(nested.calls[1].id, format!("{}/1", nested.calls[0].id));
+    session.dispose().await;
+}
+
+#[tokio::test]
 async fn nested_execute_tool_records_real_calls_and_persists_parent_result() {
     // Given
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
@@ -1051,6 +1190,246 @@ async fn prompt_admission_receipt_precedes_provider_completion() {
     assert_eq!(admitted, [PromptDisposition::Started]);
 }
 
+type SeenInput = (
+    maho_ext_api::InputSource,
+    Option<maho_ext_api::StreamingBehavior>,
+    String,
+);
+
+/// Installs an `input` handler that takes session-control text (`handled`) or lets it through, and returns what it
+/// saw plus a channel that receives once per `input_disposition` event.
+async fn answer_session_control_inputs(
+    session: &AgentSession,
+    handled: bool,
+) -> (
+    Arc<Mutex<Vec<SeenInput>>>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let (settled, settled_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:session-control-offer>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Input,
+        vec![Arc::new(move |event, _| {
+            let recorded = recorded.clone();
+            Box::pin(async move {
+                let mut result = maho_ext_api::InputEventResult::Continue;
+                if let maho_ext_api::ExtensionEvent::Input(input) = event
+                    && input.source == maho_ext_api::InputSource::SessionControl
+                {
+                    lock(&recorded).push((
+                        input.source,
+                        input.streaming_behavior,
+                        input.text.clone(),
+                    ));
+                    if handled {
+                        result = maho_ext_api::InputEventResult::Handled;
+                    }
+                }
+                Ok(maho_ext_api::EventResult::Input(result))
+            })
+        })],
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::InputDisposition,
+        vec![Arc::new(move |event, _| {
+            // Only the offer's own outcome: the prompt that opened the run reports `Started` first.
+            if matches!(
+                event,
+                maho_ext_api::ExtensionEvent::InputDisposition {
+                    disposition: maho_ext_api::InputDisposition::Queued,
+                    ..
+                }
+            ) {
+                let _ = settled.send(());
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(session),
+        ))
+        .await;
+    (seen, settled_rx)
+}
+
+/// How many session-control deliveries still wait for the turn to end, wherever admission stored them.
+fn waiting_deliveries(session: &AgentSession) -> Vec<String> {
+    let mut waiting: Vec<String> = session
+        .state()
+        .pending_custom_messages
+        .iter()
+        .filter_map(custom_delivery_id)
+        .collect();
+    for queue in [
+        maho_agent::types::PendingQueue::Steering,
+        maho_agent::types::PendingQueue::FollowUp,
+    ] {
+        waiting.extend(
+            session
+                .agent
+                .queued_messages(queue)
+                .iter()
+                .filter_map(queued_delivery_id),
+        );
+    }
+    waiting
+}
+
+fn pending_provider_session() -> AgentSession {
+    let session = retry_session(Vec::new(), 0);
+    session.agent.set_stream_function(Arc::new(|_, _, _| {
+        maho_ai::utils::event_stream::create_assistant_message_event_stream()
+    }));
+    session
+}
+
+#[tokio::test]
+async fn a_delivery_admitted_while_a_question_waits_is_taken_as_its_answer() {
+    use std::{future::Future, task::Poll};
+    let session = pending_provider_session();
+    let (seen, _dispositions) = answer_session_control_inputs(&session, true).await;
+    let mut prompt = Box::pin(session.prompt(
+        "input",
+        PromptOptions {
+            session_title_prompt: Some(SessionTitlePrompt::Disabled),
+            ..Default::default()
+        },
+    ));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(prompt.as_mut().poll(cx).is_pending())).await;
+    assert!(
+        pending && session.is_streaming(),
+        "a run waits on its provider"
+    );
+    let retire_reader =
+        maho_ext_api::register_blocking_question_reader(&session.session_id(), Arc::new(|| true));
+    let (emitted, mut emitted_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session
+        .external_admission
+        .on_emitted(Arc::new(move |id: &str| {
+            let _ = emitted.send(id.to_owned());
+        }));
+    let mut input = json!({"delivery_id":"ctl-1","text":"answer it","deliverAs":"steer"});
+    input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+    let admitted = session
+        .admit_external_message(&input, &json!({}))
+        .expect("admit");
+    assert_eq!(admitted["kind"], "steered");
+    assert_eq!(waiting_deliveries(&session), ["ctl-1"]);
+    // Custody opens a ticket for the delivery and stamps it on the stored message, as the queue path does.
+    let ticket = session
+        .with_work_obligations(|registry| {
+            let token = registry.open(
+                "delivery:ctl-1",
+                crate::work_custody_record::ObligationKind::Background,
+                None,
+            );
+            token.ticket(registry)
+        })
+        .expect("ticket");
+    {
+        let mut state = session.state();
+        let stored = state
+            .pending_custom_messages
+            .first_mut()
+            .expect("the delivery waits among the pending custom messages");
+        stored.details.as_mut().expect("delivery details")["ticketId"] = json!(ticket);
+    }
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(5), emitted_rx.recv())
+        .await
+        .expect("the handled delivery settles");
+    assert_eq!(settled.as_deref(), Some("ctl-1"));
+    assert_eq!(
+        *lock(&seen),
+        vec![(
+            maho_ext_api::InputSource::SessionControl,
+            Some(maho_ext_api::StreamingBehavior::Steer),
+            "answer it".to_owned()
+        )]
+    );
+    assert!(
+        waiting_deliveries(&session).is_empty(),
+        "an answer is not also a steer"
+    );
+    assert!(!session.external_admission.holds_queued("ctl-1"));
+    assert!(matches!(
+        session.with_work_obligations(|registry| registry.admission(&ticket)),
+        crate::work_obligations::TicketAdmission::Closed
+    ));
+    drop(prompt);
+    retire_reader();
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn an_unhandled_delivery_returns_to_the_place_it_left() {
+    use std::{future::Future, task::Poll};
+    let session = pending_provider_session();
+    let (seen, mut dispositions) = answer_session_control_inputs(&session, false).await;
+    let mut prompt = Box::pin(session.prompt(
+        "input",
+        PromptOptions {
+            session_title_prompt: Some(SessionTitlePrompt::Disabled),
+            ..Default::default()
+        },
+    ));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(prompt.as_mut().poll(cx).is_pending())).await;
+    assert!(
+        pending && session.is_streaming(),
+        "a run waits on its provider"
+    );
+    // Only the first delivery is admitted while a question waits, so only it is offered; the second must keep
+    // its place behind it.
+    let question_waits = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reading = question_waits.clone();
+    let retire_reader = maho_ext_api::register_blocking_question_reader(
+        &session.session_id(),
+        Arc::new(move || reading.load(Ordering::SeqCst)),
+    );
+    for (id, text) in [("ctl-2", "first"), ("ctl-3", "second")] {
+        let mut input = json!({"delivery_id":id,"text":text,"deliverAs":"steer"});
+        input["expected_turn_id"] = json!(session.external_admission.turn_epoch());
+        let admitted = session
+            .admit_external_message(&input, &json!({}))
+            .expect("admit");
+        assert_eq!(admitted["kind"], "steered");
+        question_waits.store(false, Ordering::SeqCst);
+    }
+    assert_eq!(waiting_deliveries(&session), ["ctl-2", "ctl-3"]);
+    tokio::time::timeout(std::time::Duration::from_secs(5), dispositions.recv())
+        .await
+        .expect("the unhandled delivery is reported queued");
+    assert_eq!(
+        *lock(&seen),
+        vec![(
+            maho_ext_api::InputSource::SessionControl,
+            Some(maho_ext_api::StreamingBehavior::Steer),
+            "first".to_owned()
+        )]
+    );
+    assert_eq!(
+        waiting_deliveries(&session),
+        ["ctl-2", "ctl-3"],
+        "the offered delivery is back in front of the one admitted after it"
+    );
+    assert!(session.external_admission.holds_queued("ctl-2"));
+    assert!(session.external_admission.holds_queued("ctl-3"));
+    drop(prompt);
+    retire_reader();
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn queued_prompt_admission_receipt_settles_once_without_provider_completion() {
     let session = retry_session(Vec::new(), 0);
@@ -1168,6 +1547,7 @@ async fn rejected_and_cancelled_prompt_never_publish_success_admission() {
             test_extension_context(&session),
         ))
         .await;
+    clear_request_prefix(&session);
     let observed = receipts.clone();
     let rejected = session
         .prompt(
@@ -2685,6 +3065,67 @@ async fn claimed_held_input_does_not_ride_two_turns() {
     assert_eq!(session.held_inputs().len(), 1);
 }
 
+/// senpi#7104: a peer's guarded resume asks its guard again where the turn carrying held input is finally admitted.
+/// A guard that refuses there leaves the input held and unclaimed; without the guard the same turn delivers it.
+#[tokio::test]
+async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
+    let session = retry_session(
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+        ],
+        0,
+    );
+    session
+        .hold_input(json!({"inputId":"held-a","revision":0,"text":"first"}))
+        .expect("hold");
+    let manual_continue = || maho_agent::harness::messages::CustomMessage {
+        role: "custom".to_owned(),
+        custom_type: crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE.to_owned(),
+        content: maho_agent::harness::messages::CustomMessageContent::Text(
+            crate::manual_continue::MANUAL_CONTINUE_DIRECTIVE.to_owned(),
+        ),
+        display: false,
+        details: None,
+        timestamp: 0,
+    };
+    let refusing: ResumeGuard = Arc::new(|| false);
+    {
+        let mut state = session.state();
+        state.next_held_guard_token += 1;
+        let token = state.next_held_guard_token;
+        state.held_input_resume_guard = Some((token, refusing));
+    }
+    let generation = session.user_abort_generation.load(Ordering::SeqCst);
+    let delivered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("a refused admission is not an error");
+    assert!(
+        !delivered,
+        "the guard refuses the turn at its final admission"
+    );
+    assert_eq!(session.held_inputs().len(), 1);
+    assert!(lock(&session.delivered_held_inputs).is_empty());
+    // The same turn with no guard in the way is admitted and carries the held input.
+    session.state().held_input_resume_guard = None;
+    let delivered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.trigger_custom_message_turn_with(manual_continue(), None, generation, None),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("turn");
+    assert!(delivered, "without the guard the same turn is admitted");
+    // Settling the run drains the claim list and consumes what the turn carried: the held input is gone, unlike when
+    // the guard refused it.
+    assert!(lock(&session.delivered_held_inputs).is_empty());
+    assert!(session.held_inputs().is_empty());
+    session.dispose().await;
+}
 #[tokio::test]
 async fn concurrent_held_preparations_reserve_each_input_once() {
     let session = test_session();
@@ -2831,6 +3272,13 @@ async fn run_resume_cutoff_cannot_release_a_newer_stop_or_another_parent() {
 
 fn test_session() -> AgentSession {
     test_session_with_stream_function(true)
+}
+
+/// Empties what the next request carries ahead of the transcript (system prompt and tool schemas), for a fixture
+/// whose tiny context window measures something else: senpi#3159 counts that prefix when no usage measured it.
+fn clear_request_prefix(session: &AgentSession) {
+    session.agent.set_system_prompt(String::new());
+    session.agent.set_tools(Vec::new());
 }
 
 /// A session whose catalog resolves `agreements` (the extension-style command a typo'd `/agreement`
@@ -5089,6 +5537,64 @@ fn reserving_queued_input_order_is_monotonic() {
     assert_eq!(session.reserve_queued_input_order(), 2);
 }
 
+/// The public unguarded `resume_session` is an explicit person's Resume and reports the human input exactly once
+/// (interactive Resume and extension actions never pass through `begin_resume`).
+#[tokio::test]
+async fn resume_session_reports_one_human_input() {
+    let session = test_session();
+    let reported = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reported.clone();
+    let _unsubscribe = session.on_human_input_admitted(std::sync::Arc::new(move |event| {
+        if event.kind == HumanInputKind::Resume {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let _ = session.resume_session().await;
+    assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// An ahead order sorts below the smallest outstanding reservation, not just below the queue: the counter
+/// alone cannot tell it from the newest reservation it would otherwise collide with.
+#[test]
+fn an_ahead_order_sorts_below_the_smallest_outstanding_reservation() {
+    let session = test_session();
+    session.record_queued_input("queued", StreamingBehavior::FollowUp, Some(9), None, None);
+    assert_eq!(session.reserve_queued_input_order(), 10);
+    assert_eq!(session.reserve_queued_input_order(), 11);
+    let ahead = session.order_ahead_of_queued();
+    assert_eq!(ahead, 8, "below the queued floor, never a reserved order");
+    // Claiming a reservation moves it into the queue, where the floor still reads it: the floor stays the
+    // queued 9 (the claimed 10 sits above it), so the next ahead order is still 8.
+    session.record_queued_input("claimed", StreamingBehavior::FollowUp, Some(10), None, None);
+    assert_eq!(session.order_ahead_of_queued(), 8);
+}
+
+/// At the 0 floor the gap shift moves outstanding reservations with the queue and the counter, so a
+/// reservation issued before the shift keeps sorting after the ahead order it must follow.
+#[test]
+fn a_gap_shift_moves_outstanding_reservations_with_the_queue() {
+    let session = test_session();
+    session.record_queued_input("floor", StreamingBehavior::Steer, Some(0), None, None);
+    let reserved = session.reserve_queued_input_order();
+    assert_eq!(reserved, 1);
+    let ahead = session.order_ahead_of_queued();
+    assert_eq!(ahead, QUEUED_ORDER_GAP - 1);
+    let shifted: Vec<u64> = session
+        .get_queued_input_order()
+        .iter()
+        .map(|input| input.enqueue_order)
+        .collect();
+    assert_eq!(shifted, vec![QUEUED_ORDER_GAP]);
+    assert!(
+        ahead < reserved + QUEUED_ORDER_GAP,
+        "the ahead order still sorts before the shifted reservation"
+    );
+    assert_eq!(
+        session.reserve_queued_input_order(),
+        reserved + QUEUED_ORDER_GAP + 1
+    );
+}
+
 /// The carrier an external admission queues for `delivery_id`, built the way `delivery_message` shapes it.
 fn queued_delivery_carrier(delivery_id: &str) -> maho_agent::harness::messages::CustomMessage {
     let message = crate::external_admission::delivery_message(
@@ -5820,6 +6326,118 @@ async fn aborting_idle_compaction_emits_session_abort() {
             .count(),
         1
     );
+}
+
+/// senpi#7861 rpc-abort-keep-queued.test.ts: `abort { keepQueued }` ends a hung run exactly as a plain abort, and
+/// the follow_up queued behind it starts the next turn by itself; without it the follow_up waits and no turn starts.
+#[tokio::test]
+async fn abort_keep_queued_runs_the_follow_up_queued_behind_the_aborted_run() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    for keep in [true, false] {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let started = Arc::new(Mutex::new(Some(started)));
+        let (release, released) = tokio::sync::watch::channel(false);
+        // The first request hangs until the test releases it after the abort; every later one answers at once.
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            scheduler_hook: Some(Arc::new(move || {
+                let started = started.clone();
+                let mut released = released.clone();
+                Box::pin(async move {
+                    let first = lock(&started).take();
+                    if let Some(started) = first {
+                        started.send(()).expect("observer");
+                        released
+                            .wait_for(|released| *released)
+                            .await
+                            .expect("release");
+                    }
+                })
+            })),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        provider.set_responses(vec![
+            maho_ai::providers::faux::faux_assistant_message("never answered", Default::default())
+                .into(),
+            maho_ai::providers::faux::faux_assistant_message(
+                "kept input answered",
+                Default::default(),
+            )
+            .into(),
+        ]);
+        let session = test_session_with_stream_function(false);
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        let mut runtime = session.model_runtime().clone();
+        runtime.register_native_provider(provider.provider.clone());
+        runtime
+            .register_provider(
+                "faux",
+                crate::provider_composer::ProviderConfigInput {
+                    config: crate::model_config_schema::ModelsJsonProvider {
+                        api_key: Some("faux-test".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("auth");
+        route_agent_stream_to_model_runtime(&session);
+        let (idle_tx, mut idle) = tokio::sync::mpsc::unbounded_channel();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::AgentIdle) {
+                let _sent = idle_tx.send(());
+            }
+        }));
+        let drive = async {
+            entered
+                .await
+                .expect("the first request reached the provider");
+            session
+                .follow_up("run me next", None, QueuedInputOptions::default())
+                .await
+                .expect("queued behind the run");
+            tokio::join!(
+                async {
+                    if keep {
+                        session.abort_keep_queued().await;
+                    } else {
+                        session.abort().await;
+                    }
+                },
+                async {
+                    tokio::task::yield_now().await;
+                    release.send_replace(true);
+                }
+            );
+        };
+        let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(session.prompt("hang", Default::default()), drive)
+        })
+        .await
+        .expect("the abort ends the hung run");
+        if keep {
+            let bound = std::time::Duration::from_secs(30);
+            while provider.get_call_log().len() < 2 || session.is_streaming() {
+                tokio::time::timeout(bound, idle.recv())
+                    .await
+                    .expect("the kept input's turn settles")
+                    .expect("idle channel");
+            }
+            assert_eq!(provider.get_call_log().len(), 2);
+            assert_eq!(session.pending_message_count(), 0);
+            let transcript =
+                serde_json::to_string(&session.with_session_manager(|manager| manager.entries()))
+                    .expect("entries");
+            assert!(transcript.contains("run me next"));
+            assert!(transcript.contains("kept input answered"));
+        } else {
+            assert_eq!(provider.get_call_log().len(), 1);
+            assert_eq!(session.pending_message_count(), 1);
+        }
+        session.dispose().await;
+    }
 }
 
 #[test]
@@ -12743,6 +13361,7 @@ async fn continuation_uses_post_compaction_usage_by_persistence_order() {
                 test_extension_context(&session),
             ))
             .await;
+        clear_request_prefix(&session);
         assert_eq!(
             session
                 .revalidate_scheduled_continuation_admission()
@@ -12903,6 +13522,7 @@ async fn continuation_admission_only_hard_failure_blocks() {
                 test_extension_context(&session),
             ))
             .await;
+        clear_request_prefix(&session);
         let result = session.revalidate_scheduled_continuation_admission().await;
         assert_eq!(result.is_err(), hard_limit && reject && !cooldown);
         assert_eq!(session.compaction_state().generation(), 1);
@@ -18625,6 +19245,126 @@ async fn local_bash_records_native_custom_context_and_history() {
     assert_eq!(entry["message"]["excludeFromContext"], true);
 }
 
+/// senpi#3354: with nothing to summarize natively, a registered compaction owner's result serves manual /compact.
+#[tokio::test]
+async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty() {
+    let session = test_session();
+    // Upstream prompts once before compacting: the branch the owner is handed is not empty.
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"hi","timestamp":0}))
+    });
+    // Upstream's harness model has a real context window; the stub agent's has none, so any applied summary would
+    // overflow it. Give the compacted context room the way the other compaction tests here do.
+    let mut model = session.model();
+    model.context_window = 128_000;
+    session.agent.set_model(model);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"reserveTokens":0,"reserveScalingEnabled":false}),
+        )]))
+    });
+    let served = Arc::new(Mutex::new(false));
+    let flag = served.clone();
+    let before_called = Arc::new(Mutex::new(false));
+    let before_flag = before_called.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:owner-compact>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    // An owner-served compaction is precomputed: session_before_compact never runs for it (upstream asserts 0 calls).
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |_, _| {
+            *lock(&before_flag) = true;
+            Box::pin(async move { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionCompactRequested,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionCompactRequested(request) = event else {
+                panic!("compact requested");
+            };
+            assert_eq!(request.reason, "manual");
+            assert_eq!(request.native_outcome, "too-small");
+            // As upstream does: the owner keeps from the branch's first entry, so the id is on the current branch.
+            let first_kept = request
+                .branch_entries
+                .first()
+                .expect("branch entries")
+                .id
+                .clone();
+            *lock(&flag) = true;
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(maho_ext_api::CompactionResult {
+                            summary: "owner summary".into(),
+                            first_kept_entry_id: first_kept,
+                            tokens_before: 0,
+                            details: None,
+                        }),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let result = session.compact(None).await;
+    assert!(*lock(&served), "the owner must be asked");
+    assert!(
+        !*lock(&before_called),
+        "session_before_compact does not run for an owner-served compaction"
+    );
+    assert_eq!(result.expect("served").summary, "owner summary");
+}
+/// senpi#3890: a local failure's OS text can read like a provider's resource-exhausted wording, but the typed
+/// mark gates every model-side classifier: no retry prediction, no overflow compaction.
+#[tokio::test]
+async fn a_local_failure_is_never_a_retry_or_an_overflow() {
+    let session = test_session();
+    let mut local: maho_ai::types::AssistantMessage = serde_json::from_value(serde_json::json!({
+        "role": "assistant",
+        "content": [],
+        "api": "openai-completions",
+        "provider": "cursor",
+        "model": "cursor-auto",
+        "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},
+        "stopReason": "error",
+        "errorMessage": "resource_exhausted: 0 tokens available in this conversation",
+        "failureSource": "local",
+        "timestamp": 0
+    }))
+    .expect("local failure fixture");
+    assert!(
+        !session.will_retry(Some(&local)).await,
+        "a local failure never retries"
+    );
+    assert!(
+        !session.retry_can_admit_provider(&local).await,
+        "the retry handler is not admitted"
+    );
+    assert!(
+        !session.is_overflow_for_compaction(&local, true, true),
+        "a local failure is never an overflow"
+    );
+    local.failure_source = None;
+    assert!(
+        session.is_overflow_for_compaction(&local, true, true)
+            || session.retry_can_admit_provider(&local).await,
+        "without the mark the same wording is a provider failure"
+    );
+}
 #[tokio::test]
 async fn a_queued_prompt_keeps_its_client_message_id() {
     // The hub attributes a lane's events from the clientMessageId echoed on the user message_start, so the id has to
@@ -18637,6 +19377,7 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.2".to_string()),
+        false,
     );
     let queued = session.state().queued_messages.clone();
     assert_eq!(queued.len(), 1, "the prompt is queued");
@@ -18652,6 +19393,90 @@ async fn a_queued_prompt_keeps_its_client_message_id() {
     );
 }
 
+/// senpi#3785: an answer the agent asked for queues ahead of the input already waiting, in the text mirror, the
+/// native queue and the enqueue order.
+#[test]
+fn an_input_queued_ahead_goes_before_the_input_already_waiting() {
+    let session = test_session();
+    for text in ["first", "second"] {
+        session.queue_expanded_input(
+            text.to_string(),
+            None,
+            StreamingBehavior::FollowUp,
+            None,
+            Some(InputSource::Extension),
+            None,
+            false,
+        );
+    }
+    session.queue_expanded_input(
+        "answer".to_string(),
+        None,
+        StreamingBehavior::FollowUp,
+        None,
+        Some(InputSource::Extension),
+        None,
+        true,
+    );
+    assert_eq!(
+        session.get_follow_up_messages(),
+        ["answer", "first", "second"]
+    );
+    let ordered = session.get_queued_input_order();
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|input| input.text.as_str())
+            .collect::<Vec<_>>(),
+        ["answer", "first", "second"]
+    );
+    let native: Vec<String> = session
+        .agent
+        .peek_queued_messages(true)
+        .iter()
+        .map(user_message_text)
+        .collect();
+    assert_eq!(native, ["answer", "first", "second"]);
+}
+
+/// Several inputs that go ahead each get their own order, even once the lowest queued order is 0: an unsigned order
+/// cannot go below it, so the queued orders move up and the relative order of everything queued is kept.
+#[test]
+fn consecutive_ahead_inputs_keep_distinct_sortable_orders() {
+    let session = test_session();
+    for (text, ahead) in [
+        ("first", false),
+        ("second", false),
+        ("ahead-1", true),
+        ("ahead-2", true),
+        ("ahead-3", true),
+    ] {
+        session.queue_expanded_input(
+            text.to_string(),
+            None,
+            StreamingBehavior::FollowUp,
+            None,
+            Some(InputSource::Extension),
+            None,
+            ahead,
+        );
+    }
+    let ordered = session.get_queued_input_order();
+    // Each later ahead input goes in front of the earlier ones, so the queue reads newest-ahead first.
+    assert_eq!(
+        ordered
+            .iter()
+            .map(|input| input.text.as_str())
+            .collect::<Vec<_>>(),
+        ["ahead-3", "ahead-2", "ahead-1", "first", "second"]
+    );
+    let mut orders: Vec<u64> = ordered.iter().map(|input| input.enqueue_order).collect();
+    let sorted = orders.clone();
+    orders.sort_unstable();
+    orders.dedup();
+    assert_eq!(orders, sorted, "no two queued inputs share an order");
+    assert_eq!(orders.len(), 5);
+}
 #[test]
 fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
     // The message knows only its text, so two queued inputs with the same text cannot be told apart: attributing
@@ -18665,6 +19490,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
             None,
             Some(InputSource::Interactive),
             Some(id.to_string()),
+            false,
         );
     }
     assert_eq!(
@@ -18679,6 +19505,7 @@ fn a_queued_text_two_inputs_share_keeps_no_client_message_id() {
         None,
         Some(InputSource::Interactive),
         Some("sl:C1:1.4".to_string()),
+        false,
     );
     assert_eq!(
         queued_input_client_message_id(&session.state(), "only").as_deref(),
@@ -19264,6 +20091,7 @@ async fn prompt_size_prefix_request_does_not_hold_extension_runner_lock_across_a
         vec![maho_ext_api::ExtensionHandlerOptions {
             preview_safe: true,
             mutates_messages: None,
+            tools: None,
         }],
     );
     extension.handlers.insert(
@@ -19702,4 +20530,748 @@ async fn no_handle_ctx_abort_retains_single_pending_and_delivers_once() {
         lock(&session.pending_user_abort_finish).is_none(),
         "pending consumed exactly once"
     );
+}
+
+// senpi#6524 / omo#13243: every fallback switch and its revert is written where the model reads it.
+// Port of packages/coding-agent/test/suite/model-fallback-switch-marker.test.ts.
+mod model_switch_marker {
+    use super::*;
+    use maho_ai::providers::faux::{FauxCore, FauxModelDefinition, FauxResponseStep};
+
+    const PRIMARY: &str = "faux/faux-1";
+    const FALLBACK: &str = "faux/faux-2";
+
+    type RecordedCalls = Arc<Mutex<Vec<(String, maho_ai::types::Context)>>>;
+
+    fn overloaded() -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some("overloaded_error".to_owned()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn answered(text: &str) -> maho_ai::types::AssistantMessage {
+        maho_ai::providers::faux::faux_assistant_message(text, Default::default())
+    }
+
+    /// A session over a faux provider carrying `faux-1` (primary) and `faux-2` (chain target), with
+    /// `retry` settings seeded and every request recorded. `now` drives the fallback clock.
+    /// The retry settings this module needs: one chain from the primary to the fallback.
+    fn retry_settings(extra: serde_json::Value) -> serde_json::Value {
+        let mut settings = json!({
+            "enabled": true, "baseDelayMs": 1, "maxRetries": 0, "modelFallback": true,
+            "fallbackChains": {"faux/faux-1": ["faux/faux-2"]},
+        });
+        if let (Some(settings), Some(extra)) = (settings.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                settings.insert(key.clone(), value.clone());
+            }
+        }
+        settings
+    }
+
+    fn fallback_session(
+        retry: serde_json::Value,
+        now: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+        flag_values: BTreeMap<String, FlagValue>,
+    ) -> (AgentSession, RecordedCalls, Arc<FauxCore>) {
+        use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            models: Some(
+                ["faux-1", "faux-2"]
+                    .map(|id| FauxModelDefinition {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+            ),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let calls: RecordedCalls = Arc::default();
+        let recorded = calls.clone();
+        let streams = faux_streams(provider.core.clone());
+        let runtime = ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+            providers: Some(vec![provider.provider.clone()]),
+            ..Default::default()
+        })
+        .expect("valid model runtime");
+        runtime
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored auth");
+        // Seeded before the session applies its flags, as senpi's harness does: a later `set` clears the
+        // `retry` override a `--no-model-fallback` flag puts there.
+        let mut settings_manager = SettingsManager::from_storage(
+            Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        );
+        settings_manager
+            .set(
+                crate::settings_manager::SettingsScope::Global,
+                &serde_json::from_value(json!({"retry": retry})).expect("settings"),
+            )
+            .expect("save settings");
+        settings_manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            json!({"keepRecentTokens": 1, "reserveTokens": 0}),
+        )]));
+        // The SDK hands its agent a conversion that keeps a custom message as a user turn (sdk.rs `convert_to_llm`,
+        // as senpi's harness does); the agent-core default drops it, so no marker would reach a request.
+        let agent = stub_agent();
+        agent.set_convert_to_llm(Arc::new(|messages: Vec<AgentMessage>| {
+            Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+        }));
+        let session = AgentSession::new(AgentSessionConfig {
+            agent,
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager,
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: now,
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values,
+            custom_tools: Vec::new(),
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                lock(&recorded).push((model.id.clone(), context.clone()));
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        let core = provider.core.clone();
+        (session, calls, core)
+    }
+
+    /// The `model_switch` markers the live transcript carries, as `(content, details)`.
+    fn context_markers(session: &AgentSession) -> Vec<(String, serde_json::Value)> {
+        session
+            .messages()
+            .into_iter()
+            .filter_map(|message| session_message_to_value(&message).ok())
+            .filter(|message| {
+                message.get("role").and_then(serde_json::Value::as_str) == Some("custom")
+                    && message
+                        .get("customType")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(crate::model_switch_marker::MODEL_SWITCH_MARKER_TYPE)
+            })
+            .map(|message| {
+                (
+                    message
+                        .get("content")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    message.get("details").cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    /// The `custom_message` entries the session file holds, which is what a transcript reader counts.
+    fn transcript_markers(session: &AgentSession) -> Vec<serde_json::Value> {
+        session
+            .with_session_manager(|manager| manager.entries())
+            .into_iter()
+            .filter(|entry| {
+                entry.get("type").and_then(serde_json::Value::as_str) == Some("custom_message")
+                    && entry.get("customType").and_then(serde_json::Value::as_str)
+                        == Some(crate::model_switch_marker::MODEL_SWITCH_MARKER_TYPE)
+            })
+            .filter_map(|entry| entry.get("details").cloned())
+            .collect()
+    }
+
+    fn request_models(calls: &[(String, maho_ai::types::Context)]) -> Vec<String> {
+        calls.iter().map(|(model, _)| model.clone()).collect()
+    }
+
+    fn carried(calls: &[(String, maho_ai::types::Context)], needle: &str) -> bool {
+        calls.iter().any(|(_, context)| {
+            serde_json::to_string(&context.messages).is_ok_and(|messages| messages.contains(needle))
+        })
+    }
+
+    async fn prompt(session: &AgentSession, text: &str) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt(text, Default::default()),
+        )
+        .await
+        .expect("bounded prompt")
+        .expect("prompt");
+    }
+
+    #[tokio::test]
+    async fn a_fallback_switch_writes_one_marker_before_the_fallback_model_answers() {
+        let (session, calls, core) =
+            fallback_session(retry_settings(json!({})), None, BTreeMap::new());
+        core.set_responses(vec![
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("recovered")),
+        ]);
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let observed = applied.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if let AgentSessionEvent::RetryFallbackApplied { from, to, .. } = event {
+                lock(&observed).push((from.clone(), to.clone()));
+            }
+        }));
+        prompt(&session, "fall back when the first model is overloaded").await;
+
+        assert_eq!(
+            *lock(&applied),
+            vec![(PRIMARY.to_owned(), FALLBACK.to_owned())]
+        );
+        let markers = context_markers(&session);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(
+            markers[0].1,
+            json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"})
+        );
+        assert!(markers[0].0.contains(&format!("{PRIMARY} failed")));
+        assert!(markers[0].0.contains(&format!("written by {FALLBACK}")));
+        assert_eq!(transcript_markers(&session), vec![markers[0].1.clone()]);
+        let calls = lock(&calls);
+        assert_eq!(
+            request_models(&calls).last().map(String::as_str),
+            Some("faux-2")
+        );
+        assert!(carried(
+            &calls,
+            &format!("moved this session to {FALLBACK}")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_fallback_revert_writes_a_marker_and_leaves_the_session_on_the_primary() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let clock = now.clone();
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({"fallbackRevertPolicy": "cooldown-expiry"})),
+            Some(Arc::new(move || *lock(&clock))),
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("fallback answer")),
+            FauxResponseStep::from(answered("primary")),
+        ]);
+        prompt(&session, "first").await;
+        // Past the overloaded cooldown, so the next turn's admission reverts to the primary.
+        *lock(&now) = 10.0 * 60_000.0;
+        prompt(&session, "second").await;
+
+        assert_eq!(session.model().id, "faux-1");
+        let expected = vec![
+            json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"}),
+            json!({"from": FALLBACK, "to": PRIMARY, "reason": "fallback-revert"}),
+        ];
+        assert_eq!(
+            context_markers(&session)
+                .into_iter()
+                .map(|(_, details)| details)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(transcript_markers(&session), expected);
+        let calls = lock(&calls);
+        assert_eq!(
+            request_models(&calls).last().map(String::as_str),
+            Some("faux-1")
+        );
+        assert!(carried(&calls, &format!("back on {PRIMARY}")));
+    }
+
+    // senpi also covers `SENPI_NO_FALLBACK`; the fork reads `NO_FALLBACK` from the process
+    // environment, which a test cannot set without `unsafe` (`std::env::set_var`, edition 2024).
+    #[tokio::test]
+    async fn the_no_model_fallback_flag_neither_falls_back_nor_writes_a_marker() {
+        let (session, calls, core) = fallback_session(
+            retry_settings(json!({})),
+            None,
+            BTreeMap::from([("no-model-fallback".to_owned(), FlagValue::Boolean(true))]),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(overloaded()),
+            FauxResponseStep::from(answered("never reached")),
+        ]);
+        // The turn ends on the overloaded error; whether `prompt` reports it is not under test.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("stay on the pinned model", Default::default()),
+        )
+        .await
+        .expect("bounded prompt");
+
+        assert_eq!(session.model().id, "faux-1");
+        assert_eq!(request_models(&lock(&calls)), vec!["faux-1"]);
+        assert!(context_markers(&session).is_empty());
+        assert!(transcript_markers(&session).is_empty());
+    }
+
+    /// A switch can land while the session is idle (a revert after compaction does this): the note waits
+    /// for the next request boundary instead of being written where no model reads it yet.
+    #[tokio::test]
+    async fn a_note_queued_while_idle_is_written_before_the_next_turns_request() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("woken")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+        // The note is not in the transcript yet: it waits for the next request boundary.
+        assert!(transcript_markers(&session).is_empty());
+        assert!(context_markers(&session).is_empty());
+
+        prompt(&session, "second turn").await;
+
+        let calls = lock(&calls);
+        assert!(carried(
+            &calls,
+            &format!("moved this session to {FALLBACK}")
+        ));
+        assert_eq!(
+            transcript_markers(&session),
+            vec![json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"})]
+        );
+    }
+
+    /// senpi drives the retry controller's own switch callback here; the fork's controller sits behind
+    /// an async lock, so the note is queued through the same record seam that callback uses.
+    #[tokio::test]
+    async fn a_note_queued_while_idle_is_written_before_a_turn_an_extension_message_starts() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("woken")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+        assert!(transcript_markers(&session).is_empty());
+
+        maho_ext_api::ExtensionActions::send_message(
+            &SessionExtensionActions(Arc::downgrade(&session.inner)),
+            maho_ext_api::CustomMessage {
+                custom_type: "extension_wake".to_owned(),
+                content: vec![maho_tools::definition::ToolContent::text("wake up")],
+                display: false,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+        .expect("custom trigger");
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+            .await
+            .expect("settled extension turn");
+
+        let calls = lock(&calls);
+        assert_eq!(calls.len(), 2);
+        assert!(carried(
+            &calls[1..],
+            &format!("moved this session to {FALLBACK}")
+        ));
+        assert_eq!(
+            transcript_markers(&session),
+            vec![json!({"from": PRIMARY, "to": FALLBACK, "reason": "fallback"})]
+        );
+    }
+
+    /// senpi builds a new AgentSession for a new session, so a switch noted in the old one never reaches it;
+    /// the fork keeps one AgentSession and drops the note at the replacement.
+    #[tokio::test]
+    async fn a_pending_note_does_not_carry_into_a_new_session() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("fresh")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+
+        assert!(session.new_session(None).await.expect("new session"));
+        prompt(&session, "first turn of the new session").await;
+
+        assert!(!carried(&lock(&calls), "moved this session to"));
+        assert!(transcript_markers(&session).is_empty());
+    }
+
+    /// A model the person picks replaces the retry engine's pick, so the note it left would name the wrong
+    /// model.
+    #[tokio::test]
+    async fn an_explicit_model_change_drops_a_pending_note() {
+        let (session, calls, core) = fallback_session(
+            json!({"enabled": true, "baseDelayMs": 1, "maxRetries": 0}),
+            None,
+            BTreeMap::new(),
+        );
+        core.set_responses(vec![
+            FauxResponseStep::from(answered("first")),
+            FauxResponseStep::from(answered("picked")),
+        ]);
+        prompt(&session, "first turn").await;
+        session.record_model_switch_marker(crate::model_switch_marker::ModelSwitchMarkerDetails {
+            from: Some(PRIMARY.to_owned()),
+            to: FALLBACK.to_owned(),
+            reason: crate::model_switch_marker::ModelSwitchReason::Fallback,
+        });
+
+        let picked = session
+            .model_runtime()
+            .get_model("faux", "faux-2")
+            .expect("faux-2");
+        session.set_model(picked).await.expect("set model");
+        prompt(&session, "second turn").await;
+
+        let calls = lock(&calls);
+        assert_eq!(
+            request_models(&calls).last().map(String::as_str),
+            Some("faux-2")
+        );
+        assert!(!carried(&calls, "moved this session to"));
+        assert!(transcript_markers(&session).is_empty());
+    }
+}
+
+// senpi#3159: without trusted provider usage, admission projected only the transcript. The request
+// also carries the system prompt and tool schemas, so a tiny transcript under a large prefix
+// overflowed the window at the provider instead of being held locally. Trusted usage already
+// measured that prefix. Port of test/suite/regressions/3159-projection-request-prefix.test.ts.
+mod request_prefix_admission {
+    use super::*;
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider, faux_streams,
+    };
+
+    /// A registered tool whose description alone is about 12k estimated tokens (4 chars per token).
+    fn large_schema_tool() -> AgentTool {
+        let mut tool = test_tool("large_schema_tool");
+        tool.tool.description = "d".repeat(48_000);
+        tool
+    }
+
+    /// A session over a 10k-window `faux-1` carrying one large schema tool, with compaction settings
+    /// that admit nothing extra; the returned counter counts provider requests.
+    fn prefix_session() -> (AgentSession, Arc<Mutex<u64>>) {
+        let provider = faux_provider(RegisterFauxProviderOptions {
+            tokens_per_second: Some(0.0),
+            models: Some(vec![FauxModelDefinition {
+                id: "faux-1".to_owned(),
+                context_window: Some(10_000),
+                max_tokens: Some(1_000),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        })
+        .expect("valid faux provider");
+        let streams = faux_streams(provider.core.clone());
+        let calls = Arc::new(Mutex::new(0u64));
+        let counted = calls.clone();
+        let session = AgentSession::new(AgentSessionConfig {
+            agent: stub_agent(),
+            session_manager: SessionManager::in_memory("/tmp", None, None),
+            settings_manager: SettingsManager::from_storage(
+                Box::new(crate::settings_manager::InMemorySettingsStorage::default()),
+                false,
+            ),
+            cwd: "/tmp".to_owned(),
+            agent_dir: Some("/tmp/maho-agent".to_owned()),
+            fallback_now: None,
+            retry_random: None,
+            scoped_models: Vec::new(),
+            favorite_models: Vec::new(),
+            flag_values: BTreeMap::new(),
+            custom_tools: Vec::new(),
+            model_runtime: Some(
+                ModelRuntime::create_sync(crate::model_runtime::CreateModelRuntimeOptions {
+                    providers: Some(vec![provider.provider.clone()]),
+                    ..Default::default()
+                })
+                .expect("valid model runtime"),
+            ),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: None,
+        })
+        .expect("session");
+        session
+            .model_runtime()
+            .credentials
+            .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+            .expect("stored auth");
+        session
+            .agent
+            .set_model(provider.get_model(Some("faux-1")).expect("model"));
+        session
+            .agent
+            .set_stream_function(Arc::new(move |model, context, options| {
+                *lock(&counted) += 1;
+                streams.stream_simple(model, context, options.map(|options| options.simple))
+            }));
+        session.with_settings_manager_mut(|manager| {
+            manager.apply_overrides(&Map::from_iter([(
+                "compaction".to_owned(),
+                json!({"enabled": true, "keepRecentTokens": 1, "reserveTokens": 1_000,
+                    "reserveScalingEnabled": false}),
+            )]))
+        });
+        session.register_tool_definition(
+            test_definition("large_schema_tool"),
+            empty_source_info(),
+            large_schema_tool(),
+        );
+        session.set_active_tools_by_name(vec!["large_schema_tool".to_owned()]);
+        (session, calls)
+    }
+
+    fn seed_answer(session: &AgentSession, usage: u64) -> String {
+        let mut response = maho_ai::providers::faux::faux_assistant_message(
+            "earlier response",
+            Default::default(),
+        );
+        response.provider = "faux".to_owned();
+        response.model = "faux-1".to_owned();
+        response.usage.input = usage;
+        response.usage.total_tokens = usage;
+        let entry = session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"user","content":"earlier prompt","timestamp":0}));
+            manager.append_message(serde_json::to_value(response).expect("assistant"))
+        });
+        session.rebuild_session_context().expect("context");
+        entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[test]
+    fn the_request_prefix_measures_the_system_prompt_and_tool_schemas() {
+        let (session, _calls) = prefix_session();
+        let prefix = session.request_prefix();
+        assert!(!prefix.tools.is_empty());
+        let tokens = prefix.estimate_tokens();
+        assert!(
+            tokens > 10_000,
+            "the schema alone (~12k tokens) must overflow a 10k window, got {tokens}"
+        );
+    }
+
+    #[test]
+    fn an_empty_transcript_without_usage_counts_the_prefix() {
+        let (session, _calls) = prefix_session();
+        let tokens = session
+            .estimate_pre_prompt_context_tokens()
+            .expect("admission estimate");
+        assert!(
+            tokens > 10_000,
+            "a new session's admission estimate ({tokens}) must count the request prefix"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_sessions_prompt_is_held_locally_when_the_tool_schemas_alone_overflow() {
+        let (session, calls) = prefix_session();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.prompt("hi", Default::default()),
+        )
+        .await
+        .expect("bounded prompt");
+        assert!(
+            result.is_err(),
+            "a prompt whose request prefix overflows must be held locally"
+        );
+        assert_eq!(
+            *lock(&calls),
+            0,
+            "the request must never reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn trusted_usage_already_measures_the_prefix_and_is_not_counted_twice() {
+        let (session, _calls) = prefix_session();
+        seed_answer(&session, 2_000);
+        let messages = session.context_message_values().expect("context");
+        let last_usage = crate::compaction::estimate_context_tokens(&messages).last_usage_index;
+        assert!(
+            session.prefix_included_in_usage(&messages, last_usage),
+            "the newest assistant usage postdates every compaction and context edit"
+        );
+        let tokens = session
+            .estimate_pre_prompt_context_tokens()
+            .expect("admission estimate");
+        assert!(
+            tokens < 2_500,
+            "trusted usage must not have the ~12k prefix added again (got {tokens})"
+        );
+    }
+
+    #[test]
+    fn an_invalidated_usage_is_reprojected_with_the_prefix() {
+        let (session, _calls) = prefix_session();
+        let assistant_id = seed_answer(&session, 2_000);
+        session.with_session_manager_mut(|manager| {
+            manager.append_entry_raw(json!({
+                "type": "context_edit",
+                "id": "edit-1",
+                "parentId": assistant_id,
+                "targetId": assistant_id,
+                "timestamp": "2026-11-19T00:00:01.000Z",
+                "replacement": {"content": [{"type": "text", "text": "edited response"}]}
+            }))
+        });
+        session.rebuild_session_context().expect("context");
+        let messages = session.context_message_values().expect("context");
+        let last_usage = crate::compaction::estimate_context_tokens(&messages).last_usage_index;
+        assert!(
+            !session.prefix_included_in_usage(&messages, last_usage),
+            "a context edit after the usage invalidates it"
+        );
+        let tokens = session
+            .estimate_pre_prompt_context_tokens()
+            .expect("admission estimate");
+        assert!(
+            tokens > 10_000,
+            "an invalidated usage must be reprojected with the request prefix (got {tokens})"
+        );
+    }
+
+    // senpi's "compacts before the prompt when a context edit invalidated usage" case asserts a
+    // `pre_prompt` compaction_start through its harness's compaction extension; the admission figure it
+    // depends on is an_invalidated_usage_is_reprojected_with_the_prefix.
+
+    /// senpi `_revalidateScheduledContinuationAdmission` measures through `_estimatePrePromptContextTokens`: a
+    /// continuation no usage measured counts the request prefix, so the ~12k schema forces a compaction attempt
+    /// on a transcript whose own text is a few tokens.
+    #[tokio::test]
+    async fn a_scheduled_continuation_without_usage_counts_the_request_prefix() {
+        let (session, _calls) = prefix_session();
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({"role":"user","content":"queued task","timestamp":0}))
+        });
+        session.rebuild_session_context().expect("context");
+        let compactions = Arc::new(Mutex::new(0u32));
+        let observed = compactions.clone();
+        let _subscription = session.subscribe(Arc::new(move |event| {
+            if matches!(event, AgentSessionEvent::CompactionStart { .. }) {
+                *lock(&observed) += 1;
+            }
+        }));
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.revalidate_scheduled_continuation_admission(),
+        )
+        .await
+        .expect("bounded admission");
+        assert!(
+            *lock(&compactions) > 0,
+            "the request prefix must count toward the continuation's admission"
+        );
+    }
+
+    // senpi `_enforceFinalProviderAdmission` and the recheck before a retry continuation: a figure no usage
+    // measured counts the request prefix, and usage that already measured it never gains it a second time.
+    #[test]
+    fn the_final_admission_counts_the_prefix_without_usage() {
+        let (session, _calls) = prefix_session();
+        let messages = session.context_message_values().expect("context");
+        let (tokens, _) = session.final_admission_measure(&messages);
+        assert!(
+            tokens > 10_000,
+            "no usage measured the context, so the prefix counts: {tokens}"
+        );
+    }
+
+    #[test]
+    fn the_final_admission_does_not_add_the_prefix_to_trusted_usage() {
+        let (session, _calls) = prefix_session();
+        seed_answer(&session, 2_000);
+        let messages = session.context_message_values().expect("context");
+        let (tokens, _) = session.final_admission_measure(&messages);
+        assert!(
+            tokens < 10_000,
+            "the usage already includes the prefix: {tokens}"
+        );
+    }
+
+    #[test]
+    fn the_pre_retry_recheck_counts_the_prefix_without_usage() {
+        let (session, _calls) = prefix_session();
+        let tokens = session.pre_retry_context_tokens();
+        assert!(
+            tokens > 10_000,
+            "no usage measured the context, so the prefix counts: {tokens}"
+        );
+    }
+
+    #[test]
+    fn the_pre_retry_recheck_does_not_add_the_prefix_to_trusted_usage() {
+        let (session, _calls) = prefix_session();
+        seed_answer(&session, 2_000);
+        let tokens = session.pre_retry_context_tokens();
+        assert!(
+            tokens < 10_000,
+            "the usage already includes the prefix: {tokens}"
+        );
+    }
 }

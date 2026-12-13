@@ -107,12 +107,12 @@ pub fn sync_routing_state(
         .is_none_or(|state| state.success_counts.len() != config.providers.len())
         || *key != next
     {
-        // Engine cooldowns outlive a provider-list change, so a blocked engine stays skipped.
+        // The shared admission outlives a provider-list change, so a blocked engine stays skipped.
         let previous = state.take();
         *state = Some(match previous {
             Some(previous) => super::search::create_search_routing_state_with(
                 config.providers.len(),
-                previous.cooldowns,
+                previous.admission,
                 previous.clock,
             ),
             None => create_search_routing_state(config.providers.len()),
@@ -120,6 +120,52 @@ pub fn sync_routing_state(
         *key = next;
     }
 }
+/// senpi#4178: when every free route is blocked or rate-limited, the error text names the keyed-provider and
+/// self-hosted alternatives and exactly the config files the loader reads.
+fn with_free_chain_guidance(
+    text: String,
+    details: &super::types::SearchDetails,
+    context: Option<&dyn maho_tools::definition::ToolContext>,
+) -> String {
+    let blocked: Vec<&super::types::SearchAttempt> = details
+        .attempts
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|attempt| attempt.blocked.is_some() || attempt.skipped)
+        .collect();
+    if blocked.is_empty() || details.error.is_none() {
+        return text;
+    }
+    let cwd = context
+        .map_or_else(std::env::current_dir, |context| {
+            Ok(context.cwd().to_path_buf())
+        })
+        .unwrap_or_default();
+    let home = maho_core::config::home_dir_path();
+    let paths = super::config::websearch_config_paths(&cwd, &home);
+    let labels = blocked
+        .iter()
+        .map(|attempt| {
+            super::route_attempts::attempt_route_label(
+                attempt.provider.as_str(),
+                None,
+                attempt.entry_id.as_deref(),
+                attempt.model.as_deref(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{text}\n\nFree search routes are blocked or rate-limited right now ({labels}). Configure a keyed provider (exa, brave, kagi, ...) or a self-hosted SearXNG in websearch.json: {}.",
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 pub fn format_search_progress_text(
     query: &str,
     provider_labels: &[String],
@@ -320,10 +366,17 @@ pub fn create_web_search_tool_with_registry(
                     Some(&listener),
                 )
                 .await?;
-                Ok(ToolResult {
-                    content: vec![ToolContent::text(super::search::format_search_text(
+                let text = if details.error.is_some() {
+                    with_free_chain_guidance(
+                        super::search::format_search_text(&details),
                         &details,
-                    ))],
+                        call.context,
+                    )
+                } else {
+                    super::search::format_search_text(&details)
+                };
+                Ok(ToolResult {
+                    content: vec![ToolContent::text(text)],
                     details: Some(search_details_value(&details)),
                     structured_content: None,
                     is_error: Some(details.error.is_some()),
@@ -649,27 +702,27 @@ mod tests {
         assert_eq!(state.unwrap().success_counts, [0]);
     }
     #[test]
-    fn cooldowns_survive_a_provider_list_change() {
+    fn admission_is_carried_over_a_provider_list_change() {
         let mut config = config();
         let mut key = String::new();
         let mut state = None;
         sync_routing_state(&config, &mut key, &mut state);
-        let cooldown = super::super::search::EngineCooldown {
-            failures: 1,
-            until: f64::MAX,
-            reason: super::super::types::SearchBlockReason::Challenge,
-        };
-        state
-            .as_mut()
-            .unwrap()
-            .cooldowns
-            .insert("duckduckgo-html".into(), cooldown);
+        let admission = state.as_ref().unwrap().admission.clone();
+        admission.record(
+            "duckduckgo-html",
+            super::super::keyless_admission::KeylessOutcome::Blocked {
+                reason: super::super::types::SearchBlockReason::Challenge,
+                retry_after_seconds: None,
+            },
+            0.,
+        );
         config.providers.push(config.providers[0].clone());
         config.providers[1].config.id = Some("mojeek".into());
         sync_routing_state(&config, &mut key, &mut state);
         let state = state.unwrap();
         assert_eq!(state.success_counts, [0, 0]);
-        assert_eq!(state.cooldowns.get("duckduckgo-html"), Some(&cooldown));
+        assert!(std::sync::Arc::ptr_eq(&state.admission, &admission));
+        assert!(state.admission.cooldown("duckduckgo-html", 0.).is_some());
     }
     #[test]
     fn query_schema_and_default_limit() {

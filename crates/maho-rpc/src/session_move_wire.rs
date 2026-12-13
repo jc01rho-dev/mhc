@@ -5,6 +5,8 @@ use serde_json::Value;
 pub const MOVE_SESSION_CAPABILITY: &str = "move_session";
 pub const MOVE_SESSION_REVOKE_CAPABILITY: &str = "move_session_revoke";
 pub const MOVE_SESSION_COPY_CAPABILITY: &str = "move_session_copy";
+/// The host honours `release_session.expectSessionId` (senpi#6484); an engine without it ignores the field.
+pub const RELEASE_SESSION_EXPECT_ID_CAPABILITY: &str = "release_session_expect_id";
 pub const MOVE_SESSION_EXPORT_INLINE_CAPABILITY: &str = "move_session_export_inline";
 pub const MOVE_SESSION_IMPORT_FILES_CAPABILITY: &str = "move_session_import_files";
 pub const MOVE_SESSION_IMPORT_SESSION_DIR_CAPABILITY: &str = "move_session_import_session_dir";

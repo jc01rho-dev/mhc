@@ -13,14 +13,73 @@ pub struct RpcIdentityError {
     pub code: &'static str,
     pub location: String,
     pub detail: String,
+    /// Set on `host_overloaded` (senpi#7055): when a new connection may succeed.
+    pub retry_after_ms: Option<u64>,
 }
 fn error(code: &'static str, location: &str, detail: impl Into<String>) -> RpcIdentityError {
     RpcIdentityError {
         code,
         location: location.into(),
         detail: detail.into(),
+        retry_after_ms: None,
     }
 }
+/// A supervisor refuses a public challenge its engine has not answered within the budget (senpi#7055), with
+/// `errorData.retry_after_ms`, instead of letting the client's own handshake deadline expire in silence.
+pub const RPC_HOST_OVERLOADED: &str = "host_overloaded";
+
+/// A pre-admission refusal: the filter's `auth_required`/`auth_failed`, or the supervisor's
+/// `host_overloaded` (senpi `authRefusal`).
+pub fn auth_refusal(
+    request: Option<&serde_json::Map<String, Value>>,
+    code: &str,
+    retry_after_ms: Option<u64>,
+) -> Value {
+    let mut response = serde_json::Map::new();
+    if let Some(id) = request.and_then(|request| request.get("id")) {
+        response.insert("id".into(), id.clone());
+    }
+    response.insert("type".into(), "response".into());
+    response.insert(
+        "command".into(),
+        request
+            .and_then(|request| request.get("command"))
+            .cloned()
+            .unwrap_or_else(|| "parse".into()),
+    );
+    response.insert("success".into(), false.into());
+    response.insert("error".into(), code.into());
+    response.insert("errorCode".into(), code.into());
+    if let Some(retry_after_ms) = retry_after_ms {
+        response.insert(
+            "errorData".into(),
+            serde_json::json!({"retry_after_ms": retry_after_ms}),
+        );
+    }
+    Value::Object(response)
+}
+
+/// The `host_overloaded` refusal (senpi#7055): the supervisor's challenge budget ran out, with the retry-after
+/// named in `errorData.retry_after_ms`.
+pub fn host_overloaded_error(endpoint: &str, retry_after_ms: Option<u64>) -> RpcIdentityError {
+    RpcIdentityError {
+        code: RPC_HOST_OVERLOADED,
+        location: endpoint.into(),
+        detail: format!(
+            "the host did not answer the challenge within its budget; retry after {} ms",
+            retry_after_ms.unwrap_or(0)
+        ),
+        retry_after_ms,
+    }
+}
+
+/// The `retry_after_ms` a refusal names (senpi `retryAfter(errorData)`): finite and non-negative, or absent.
+pub fn retry_after_ms(error_data: &Value) -> Option<u64> {
+    let value = error_data.get("retry_after_ms")?;
+    let number = value.as_u64()?;
+    Some(number)
+}
+
 pub fn auth_required_error(endpoint: &str) -> RpcIdentityError {
     error(
         "auth_required",

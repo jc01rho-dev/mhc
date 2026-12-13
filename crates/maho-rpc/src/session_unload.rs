@@ -27,10 +27,11 @@
 //! registry lock, so a close that won in between answers `session_closing`. ADAPTATION: the router's registry sits
 //! behind an async lock, so the lookup awaits.
 use crate::client_admissions::ClientAdmissions;
-use crate::effect_commands::{EffectCommandContext, begin_effect, effect_answer};
+use crate::effect_commands::{EffectCommandContext, begin_effect, effect_answer, recorded_effect};
 use crate::effect_ledger::{EffectBegin, EffectLedger, EffectPatch};
 use crate::effect_record::{
-    EffectActor, EffectCommandKind, EffectDeliveries, EffectOutcome, EffectOutcomeKind, EffectState,
+    EffectActor, EffectCommandKind, EffectDeliveries, EffectOutcome, EffectOutcomeKind,
+    EffectState, EffectStatus,
 };
 use crate::effect_session::EffectSession;
 use crate::session_graceful_close::{
@@ -82,8 +83,12 @@ pub trait SessionUnloadPort: ReleaseSettlePort {
     fn other_requests(&self, session_id: &str) -> usize;
     /// Attachments held by connections other than the caller's.
     fn other_attachments(&self, session_id: &str) -> u64;
-    /// Open worker sessions on this host whose context names `durable_session_id` as parent or root.
-    async fn open_child_sessions(&self, durable_session_id: &str) -> usize;
+    /// The ids of the session rows registered on this host, in any lifecycle state, whose context names
+    /// `durable_session_id` as parent or root (senpi#7480): every such row, whether or not it names a session id.
+    async fn open_child_sessions(&self, durable_session_id: &str) -> Vec<String>;
+    /// How many such rows there are, counting rows with no session id too (the `children_live` refusal's count,
+    /// senpi#7480 review LOW 7).
+    async fn open_child_session_count(&self, durable_session_id: &str) -> usize;
     /// The park teardown, sealed `session_parked { reason: "unloaded" }`. `false` when another close owns it.
     async fn tear_down(&self, session_id: &str, session_path: &str) -> bool;
 }
@@ -139,17 +144,31 @@ pub async fn unload_session(port: &dyn SessionUnloadPort, command: &Value) -> Va
         Ok(first) => first,
         Err(refusal) => return answer(command, refused(&refusal)),
     };
+    // Before the effect ledger: a dry run records nothing, so its effect id stays free for the real call. An id the
+    // ledger already holds is answered as the real call would be: the replay, or the conflict for another payload.
+    if command["dryRun"] == true {
+        let recorded = match command["effectId"].as_str() {
+            None => None,
+            Some(effect_id) => {
+                let Some(effects) = first.session.effect_session() else {
+                    return answer(command, refused(&no_effect_ledger()));
+                };
+                match recorded_effect(&effects, EffectCommandKind::Unload, command, effect_id).await
+                {
+                    Err(error) => return failure(command, &error.to_string()),
+                    Ok(Err(response)) => return response,
+                    Ok(Ok(recorded)) => recorded,
+                }
+            }
+        };
+        return match recorded {
+            Some(replay) => answer(command, replayed(&replay, session_id)),
+            None => dry_run_answer(command, &blockers(port, command, &first).await),
+        };
+    }
     if let Some(effect_id) = command["effectId"].as_str() {
         let Some(effects) = first.session.effect_session() else {
-            return answer(
-                command,
-                refused(&Refusal {
-                    reason: "unsupported",
-                    detail: "this session keeps no effect ledger".into(),
-                    action: None,
-                    ..Default::default()
-                }),
-            );
+            return answer(command, refused(&no_effect_ledger()));
         };
         let ctx = EffectCommandContext {
             session: effects,
@@ -160,34 +179,7 @@ pub async fn unload_session(port: &dyn SessionUnloadPort, command: &Value) -> Va
             Err(error) => return failure(command, &error.to_string()),
             Ok(Err(response)) => return response,
             Ok(Ok(EffectBegin::Replay(replay))) => {
-                let mut data = Map::new();
-                let outcome = if replay.state == EffectState::Failed {
-                    "refused"
-                } else {
-                    "unloaded"
-                };
-                data.insert("outcome".into(), outcome.into());
-                // A replayed refusal answers the same reason, detail and action as the first one.
-                if let Some(outcome) = &replay.outcome
-                    && let Some(reason) = &outcome.reason
-                {
-                    data.insert("reason".into(), json!(reason));
-                    if let Some(detail) = &outcome.detail {
-                        data.insert("detail".into(), json!(detail));
-                    }
-                    if let Some(action) = &outcome.action {
-                        data.insert("action".into(), json!(action));
-                    }
-                }
-                // Either answer names the deliveries the first one found unwritten or handed back.
-                if let Some(pending) = &replay.pending {
-                    data.insert("pending".into(), json!(pending));
-                }
-                if let Some(dropped) = &replay.dropped {
-                    data.insert("dropped".into(), json!(dropped));
-                }
-                extend(&mut data, effect_answer(&replay, Some(session_id), true));
-                return answer(command, data);
+                return answer(command, replayed(&replay, session_id));
             }
             Ok(Ok(EffectBegin::Record(_))) => {}
         }
@@ -226,6 +218,124 @@ pub async fn unload_session(port: &dyn SessionUnloadPort, command: &Value) -> Va
         abort_and_settle(port, session_id, &session).await
     };
     claim_and_unload(port, command, handed_back, None).await
+}
+
+fn no_effect_ledger() -> Refusal {
+    Refusal {
+        reason: "unsupported",
+        detail: "this session keeps no effect ledger".into(),
+        action: None,
+        ..Default::default()
+    }
+}
+
+/// A recorded unload answered again: a replayed refusal carries the same reason, detail and action as the first one,
+/// and either answer names the deliveries the first one found unwritten or handed back.
+fn replayed(replay: &EffectStatus, session_id: &str) -> Map<String, Value> {
+    let mut data = Map::new();
+    let outcome = if replay.state == EffectState::Failed {
+        "refused"
+    } else {
+        "unloaded"
+    };
+    data.insert("outcome".into(), outcome.into());
+    if let Some(outcome) = &replay.outcome
+        && let Some(reason) = &outcome.reason
+    {
+        data.insert("reason".into(), json!(reason));
+        if let Some(detail) = &outcome.detail {
+            data.insert("detail".into(), json!(detail));
+        }
+        if let Some(action) = &outcome.action {
+            data.insert("action".into(), json!(action));
+        }
+    }
+    if let Some(pending) = &replay.pending {
+        data.insert("pending".into(), json!(pending));
+    }
+    if let Some(dropped) = &replay.dropped {
+        data.insert("dropped".into(), json!(dropped));
+    }
+    if let Some(detached) = &replay.detached {
+        data.insert("detached".into(), json!(detached));
+    }
+    extend(&mut data, effect_answer(replay, Some(session_id), true));
+    data
+}
+
+/// A standing reason an unload cannot proceed now, as a dry run lists it.
+fn blocker(refusal: &Refusal) -> Value {
+    let mut wire = json!({ "reason": refusal.reason, "detail": refusal.detail });
+    if let Some(action) = refusal.action {
+        wire["action"] = action.into();
+    }
+    wire
+}
+
+/// What the real call would do now, from the same blockers and the same decisions, in the same order: `deliveries:
+/// "refuse"` with a running turn refuses on the unread deliveries first; a graceful close waits for the interruptible
+/// blockers and interrupts nothing; otherwise an interruptible blocker is interrupted with `interrupt` (a run parked
+/// on an unanswered dialog needs none) and the first standing one refuses. A standing blocker refuses before the
+/// interrupt step, so a refused answer names nothing in `interruptible`: the real call leaves that work running.
+/// Nothing is interrupted or recorded.
+fn dry_run_answer(command: &Value, blocked: &[Refusal]) -> Value {
+    let graceful = command["graceful"] == true;
+    if !graceful
+        && command["deliveries"] == "refuse"
+        && blocked
+            .iter()
+            .any(|refusal| refusal.reason == "turn_active")
+        && let Some(unread) = blocked
+            .iter()
+            .find(|refusal| !refusal.deliveries.is_empty())
+    {
+        let mut data = refused(&Refusal {
+            action: Some(ACTION_WORK_PENDING_REFUSED_DELIVERIES),
+            ..unread.clone()
+        });
+        data.insert(
+            "blockers".into(),
+            json!(blocked.iter().map(blocker).collect::<Vec<_>>()),
+        );
+        data.insert("interruptible".into(), json!([]));
+        return answer(command, data);
+    }
+    let stops = |refusal: &Refusal| {
+        interruptible(refusal) && !graceful && (command["interrupt"] == true || refusal.parked)
+    };
+    let waits_for = |refusal: &Refusal| interruptible(refusal) && graceful;
+    let standing: Vec<&Refusal> = blocked
+        .iter()
+        .filter(|refusal| !stops(refusal) && !waits_for(refusal))
+        .collect();
+    let mut data = match standing.first() {
+        None => {
+            let mut ready = Map::new();
+            ready.insert("outcome".into(), "ready".into());
+            ready
+        }
+        Some(first) => refused(first),
+    };
+    data.insert(
+        "blockers".into(),
+        json!(
+            standing
+                .iter()
+                .map(|refusal| blocker(refusal))
+                .collect::<Vec<_>>()
+        ),
+    );
+    let interrupted: Vec<Value> = if standing.is_empty() {
+        blocked
+            .iter()
+            .filter(|refusal| stops(refusal))
+            .map(blocker)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    data.insert("interruptible".into(), json!(interrupted));
+    answer(command, data)
 }
 
 /// `graceful` (oh-my-openagent#14313): the turn and the work an interrupt would stop end on their own, bounded by
@@ -313,6 +423,7 @@ async fn claim_and_unload(
     if let Some(first) = still_blocked.first() {
         return fail(command, &ready, first, &handed_back).await;
     }
+    let wants_detached = command["children"] == "detach";
     if command["clearQueue"] == true {
         if let Some(effects) = ready.session.effect_session() {
             ClientAdmissions::clear_queued_for(&effects.effect_route());
@@ -351,10 +462,43 @@ async fn claim_and_unload(
         insert_dropped(&mut data, &handed_back);
         return answer(command, data);
     }
+    // Read only once this unload owns the close, so the answer names exactly the children it left running and
+    // none that opened and closed during the teardown (senpi#7480 review LOW 6). Only an unload that asked to
+    // detach names them: every other caller's answer keeps today's keys.
+    let detached = if wants_detached {
+        Some(port.open_child_sessions(&ready.durable_session_id).await)
+    } else {
+        None
+    };
+    // The children left running are recorded on the effect only by an unload that asked to detach: every other
+    // unload keeps its one `Done` transition.
+    let effect = match (
+        &effect,
+        command["effectId"].as_str(),
+        ready.session.effect_session(),
+        &detached,
+    ) {
+        (Some(_), Some(effect_id), Some(effects), Some(_)) => EffectLedger::for_session(&effects)
+            .await
+            .transition(
+                effect_id,
+                EffectState::Done,
+                EffectPatch {
+                    detached: detached.clone(),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .or(effect.clone()),
+        _ => effect,
+    };
     let mut data = Map::new();
     data.insert("outcome".into(), "unloaded".into());
     data.insert("sessionPath".into(), json!(ready.session_path));
     insert_dropped(&mut data, &handed_back);
+    if let Some(detached) = &detached {
+        data.insert("detached".into(), json!(detached));
+    }
     if let Some(closed) = &closed {
         data.insert(
             "graceful".into(),
@@ -456,7 +600,9 @@ async fn blockers(port: &dyn SessionUnloadPort, command: &Value, loaded: &Loaded
             ..Default::default()
         });
     }
-    let child_sessions = port.open_child_sessions(&loaded.durable_session_id).await;
+    let child_sessions = port
+        .open_child_session_count(&loaded.durable_session_id)
+        .await;
     if command["children"] != "detach" && (!child_sources.is_empty() || child_sessions > 0) {
         let what = if child_sessions > 0 {
             format!("{child_sessions} child session(s) open on this host")
@@ -603,7 +749,10 @@ fn extend(data: &mut Map<String, Value>, value: Value) {
     }
 }
 
-fn answer(command: &Value, data: Map<String, Value>) -> Value {
+fn answer(command: &Value, mut data: Map<String, Value>) -> Value {
+    if command["dryRun"] == true {
+        data.insert("dry_run".into(), true.into());
+    }
     let mut response = Map::new();
     if let Some(id) = command.get("id").filter(|id| !id.is_null()) {
         response.insert("id".into(), id.clone());
@@ -758,6 +907,7 @@ mod tests {
         path: Option<String>,
         other_attachments: u64,
         children: usize,
+        children_after_teardown: Option<usize>,
         torn_down: AtomicUsize,
         tear_down_wins: bool,
     }
@@ -770,6 +920,7 @@ mod tests {
             path: Some("/s.jsonl".into()),
             other_attachments: 0,
             children: 0,
+            children_after_teardown: None,
             torn_down: AtomicUsize::new(0),
             tear_down_wins: true,
         }
@@ -811,9 +962,22 @@ mod tests {
         fn other_attachments(&self, _: &str) -> u64 {
             self.other_attachments
         }
-        async fn open_child_sessions(&self, durable: &str) -> usize {
+        async fn open_child_sessions(&self, durable: &str) -> Vec<String> {
             assert_eq!(durable, "durable");
-            self.children
+            let count = if self.torn_down.load(Ordering::SeqCst) > 0 {
+                self.children_after_teardown.unwrap_or(self.children)
+            } else {
+                self.children
+            };
+            (0..count).map(|n| format!("rpc-child-{n}")).collect()
+        }
+        async fn open_child_session_count(&self, durable: &str) -> usize {
+            assert_eq!(durable, "durable");
+            if self.torn_down.load(Ordering::SeqCst) > 0 {
+                self.children_after_teardown.unwrap_or(self.children)
+            } else {
+                self.children
+            }
         }
         async fn tear_down(&self, _: &str, path: &str) -> bool {
             assert_eq!(path, "/s.jsonl");
@@ -903,6 +1067,64 @@ mod tests {
         assert_eq!(refused["data"]["detail"], "child tasks still working");
     }
 
+    // senpi#7480: a detaching unload names the children it left running (`[]` when none); any other unload adds no key.
+    #[tokio::test]
+    async fn a_detaching_unload_names_its_children_and_only_a_detaching_one() {
+        let mut port = port();
+        port.children = 2;
+        let detached = unload_session(&port, &unload(json!({"children":"detach"}))).await;
+        assert_eq!(detached["data"]["outcome"], "unloaded");
+        assert_eq!(
+            detached["data"]["detached"],
+            json!(["rpc-child-0", "rpc-child-1"])
+        );
+        port.children = 0;
+        let none = unload_session(&port, &unload(json!({"children":"detach"}))).await;
+        assert_eq!(none["data"]["outcome"], "unloaded");
+        assert_eq!(none["data"]["detached"], json!([]));
+        let plain = unload_session(&port, &unload(json!({}))).await;
+        assert_eq!(plain["data"]["outcome"], "unloaded");
+        assert!(plain["data"].get("detached").is_none());
+    }
+
+    // senpi#7480: the receipt names the same children, and a same-id retry replays them; a plain unload's has none.
+    #[tokio::test]
+    async fn a_detaching_unload_receipt_names_its_children_and_replays_them() {
+        let mut port = port();
+        port.children = 1;
+        *port.live.effects.lock().unwrap() = Some(Arc::new(FakeSession::new("unload-detach")));
+        let command = unload(json!({"effectId":"u-detach","children":"detach"}));
+        let first = unload_session(&port, &command).await;
+        assert_eq!(first["data"]["outcome"], "unloaded");
+        assert_eq!(first["data"]["detached"], json!(["rpc-child-0"]));
+        assert_eq!(first["data"]["effect"]["detached"], json!(["rpc-child-0"]));
+        let replay = unload_session(&port, &command).await;
+        assert_eq!(replay["data"]["outcome"], "unloaded");
+        assert_eq!(replay["data"]["replayed"], true);
+        assert_eq!(replay["data"]["detached"], json!(["rpc-child-0"]));
+        port.children = 0;
+        let plain = unload_session(&port, &unload(json!({"effectId":"u-plain"}))).await;
+        assert!(plain["data"].get("detached").is_none());
+        assert!(plain["data"]["effect"].get("detached").is_none());
+        let replay = unload_session(&port, &unload(json!({"effectId":"u-plain"}))).await;
+        assert_eq!(replay["data"]["replayed"], true);
+        assert!(replay["data"].get("detached").is_none());
+        EffectLedger::forget("unload-detach");
+        ClientAdmissions::forget("unload-detach");
+    }
+
+    // Review LOW 6: a child that opened and closed during the teardown is not named; the answer names the
+    // children still running once this unload owns the close.
+    #[tokio::test]
+    async fn a_detaching_unload_names_the_children_still_running_after_its_teardown() {
+        let mut port = port();
+        port.children = 2;
+        port.children_after_teardown = Some(1);
+        let answer = unload_session(&port, &unload(json!({"children":"detach"}))).await;
+        assert_eq!(answer["data"]["outcome"], "unloaded");
+        assert_eq!(answer["data"]["detached"], json!(["rpc-child-0"]));
+    }
+
     #[tokio::test]
     async fn other_clients_are_refused_unless_forced() {
         let mut port = port();
@@ -984,6 +1206,157 @@ mod tests {
         assert_eq!(replay["data"]["replayed"], true);
         EffectLedger::forget("unload-refused");
         ClientAdmissions::forget("unload-refused");
+    }
+
+    // senpi#6443: a dry run answers what the real call would do now, and does nothing.
+    #[tokio::test]
+    async fn a_dry_run_of_a_quiet_session_is_ready_and_unloads_nothing() {
+        let port = port();
+        let answer = unload_session(&port, &unload(json!({"dryRun":true}))).await;
+        assert_eq!(
+            answer["data"],
+            json!({"outcome":"ready","dry_run":true,"blockers":[],"interruptible":[]})
+        );
+        assert_eq!(port.torn_down.load(Ordering::SeqCst), 0);
+        assert!(port.live.entries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_names_a_running_turn_as_a_blocker_or_as_interruptible_and_stops_nothing() {
+        let port = port();
+        port.live.activity.lock().unwrap().is_streaming = true;
+        let refused = unload_session(&port, &unload(json!({"dryRun":true}))).await;
+        assert_eq!(refused["data"]["outcome"], "refused");
+        assert_eq!(refused["data"]["reason"], "turn_active");
+        assert_eq!(refused["data"]["dry_run"], true);
+        assert_eq!(refused["data"]["blockers"][0]["reason"], "turn_active");
+        assert_eq!(refused["data"]["blockers"][0]["action"], ACTION_TURN_ACTIVE);
+        assert_eq!(refused["data"]["interruptible"], json!([]));
+        let interrupting =
+            unload_session(&port, &unload(json!({"dryRun":true,"interrupt":true}))).await;
+        assert_eq!(interrupting["data"]["outcome"], "ready");
+        assert_eq!(interrupting["data"]["blockers"], json!([]));
+        assert_eq!(
+            interrupting["data"]["interruptible"][0]["reason"],
+            "turn_active"
+        );
+        assert_eq!(port.live.aborts.load(Ordering::SeqCst), 0);
+        assert!(port.live.activity.lock().unwrap().is_streaming);
+        assert_eq!(port.torn_down.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_lists_every_standing_blocker_and_force_clears_the_ones_it_overrides() {
+        let mut port = port();
+        port.other_attachments = 1;
+        port.children = 2;
+        let refused = unload_session(&port, &unload(json!({"dryRun":true}))).await;
+        assert_eq!(refused["data"]["outcome"], "refused");
+        let reasons: Vec<&str> = refused["data"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|blocker| blocker["reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(reasons, ["children_live", "attached"]);
+        assert_eq!(refused["data"]["reason"], "children_live");
+        let forced = unload_session(
+            &port,
+            &unload(json!({"dryRun":true,"force":true,"children":"detach"})),
+        )
+        .await;
+        assert_eq!(forced["data"]["outcome"], "ready");
+        assert_eq!(forced["data"]["blockers"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_refused_dry_run_names_nothing_interruptible_because_the_real_call_leaves_the_turn_running()
+     {
+        let mut port = port();
+        port.other_attachments = 1;
+        port.live.activity.lock().unwrap().is_streaming = true;
+        let answer = unload_session(&port, &unload(json!({"dryRun":true,"interrupt":true}))).await;
+        assert_eq!(answer["data"]["outcome"], "refused");
+        assert_eq!(answer["data"]["reason"], "attached");
+        assert_eq!(answer["data"]["interruptible"], json!([]));
+        let real = unload_session(&port, &unload(json!({"interrupt":true}))).await;
+        assert_eq!(real["data"]["reason"], "attached");
+        assert_eq!(port.live.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_graceful_dry_run_waits_for_the_turn_and_interrupts_nothing() {
+        let port = port();
+        port.live.activity.lock().unwrap().is_streaming = true;
+        let answer = unload_session(&port, &unload(json!({"dryRun":true,"graceful":true}))).await;
+        assert_eq!(answer["data"]["outcome"], "ready");
+        assert_eq!(answer["data"]["blockers"], json!([]));
+        assert_eq!(answer["data"]["interruptible"], json!([]));
+        assert_eq!(port.live.aborts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_refusing_deliveries_names_them_and_hands_nothing_back() {
+        let port = port();
+        busy_with_unwritten_deliveries(&port, &["device:d/second"]);
+        let answer = unload_session(
+            &port,
+            &unload(json!({"dryRun":true,"interrupt":true,"deliveries":"refuse"})),
+        )
+        .await;
+        assert_eq!(answer["data"]["outcome"], "refused");
+        assert_eq!(answer["data"]["reason"], "work_pending");
+        assert_eq!(
+            answer["data"]["action"],
+            ACTION_WORK_PENDING_REFUSED_DELIVERIES
+        );
+        assert_eq!(
+            answer["data"]["pending"],
+            json!({"deliveries":["device:d/second"]})
+        );
+        assert_eq!(answer["data"]["interruptible"], json!([]));
+        assert_eq!(port.live.aborts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *port.live.pending.lock().unwrap(),
+            vec!["device:d/second".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_leaves_its_effect_id_free_for_the_real_call_then_replays_it() {
+        let port = port();
+        *port.live.effects.lock().unwrap() = Some(Arc::new(FakeSession::new("unload-dry")));
+        let dry = unload_session(&port, &unload(json!({"dryRun":true,"effectId":"u9"}))).await;
+        assert_eq!(dry["data"]["outcome"], "ready");
+        assert!(dry["data"].get("effectId").is_none());
+        let real = unload_session(&port, &unload(json!({"effectId":"u9"}))).await;
+        assert_eq!(real["data"]["outcome"], "unloaded");
+        assert_eq!(real["data"]["state"], "done");
+        assert!(real["data"].get("replayed").is_none());
+        let again = unload_session(&port, &unload(json!({"dryRun":true,"effectId":"u9"}))).await;
+        assert_eq!(again["data"]["outcome"], "unloaded");
+        assert_eq!(again["data"]["replayed"], true);
+        assert_eq!(again["data"]["dry_run"], true);
+        assert_eq!(port.torn_down.load(Ordering::SeqCst), 1);
+        EffectLedger::forget("unload-dry");
+        ClientAdmissions::forget("unload-dry");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_of_another_payload_under_a_recorded_effect_id_is_the_conflict() {
+        let port = port();
+        *port.live.effects.lock().unwrap() =
+            Some(Arc::new(FakeSession::new("unload-dry-conflict")));
+        unload_session(&port, &unload(json!({"effectId":"u10"}))).await;
+        let conflict = unload_session(
+            &port,
+            &unload(json!({"dryRun":true,"effectId":"u10","force":true})),
+        )
+        .await;
+        assert_eq!(conflict["success"], false);
+        assert_eq!(conflict["errorCode"], "effect_id_conflict");
+        EffectLedger::forget("unload-dry-conflict");
+        ClientAdmissions::forget("unload-dry-conflict");
     }
 
     fn busy_with_unwritten_deliveries(port: &Port, deliveries: &[&str]) {

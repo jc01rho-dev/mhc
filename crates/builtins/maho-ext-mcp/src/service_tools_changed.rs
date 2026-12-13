@@ -134,8 +134,12 @@ pub async fn refresh_mcp_tools_on_list_changed(
         }
         entry.lock().await.cached_catalog = Some(refreshed);
     }
-    let timeout =
-        std::time::Duration::from_secs_f64(server.request_timeout_ms.unwrap_or(30000.0) / 1000.0);
+    let timeout = std::time::Duration::from_secs_f64(
+        server
+            .request_timeout_ms
+            .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
+            / 1000.0,
+    );
     let catalog =
         crate::catalog::collect_tool_catalog(&name, connection.client()?, timeout).await?;
     if !owns_catalog() {

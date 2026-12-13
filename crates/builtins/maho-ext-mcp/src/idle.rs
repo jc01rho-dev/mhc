@@ -86,14 +86,12 @@ impl McpConnectionLifecycle {
                             .run_call(async {
                                 match connection.state() {
                                     ServerConnectionState::Connected => {
-                                        connection
-                                            .client()?
-                                            .request(
-                                                "ping",
-                                                serde_json::json!({}),
-                                                Duration::from_secs(2),
-                                            )
-                                            .await?;
+                                        // `ping` for legacy, `server/discover` for 2026-07-28.
+                                        crate::health::probe_mcp_liveness(
+                                            &connection,
+                                            Duration::from_secs(2),
+                                        )
+                                        .await?;
                                     }
                                     ServerConnectionState::Idle
                                     | ServerConnectionState::Connecting => {

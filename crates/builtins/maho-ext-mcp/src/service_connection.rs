@@ -136,7 +136,10 @@ fn create_session_connection(
                     agent_dir.into(),
                     config_hash.into(),
                     std::time::Duration::from_secs_f64(
-                        config.request_timeout_ms.unwrap_or(30000.0) / 1000.0,
+                        config
+                            .request_timeout_ms
+                            .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
+                            / 1000.0,
                     ),
                     std::time::Duration::from_secs_f64(
                         config.idle_timeout_min.unwrap_or(10.0) * 60.0,

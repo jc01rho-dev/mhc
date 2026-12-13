@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 fn client() -> ModernClientInfo {
     ModernClientInfo {
         name: "senpi".into(),
+        title: None,
         version: "test".into(),
     }
 }

@@ -216,7 +216,8 @@ pub fn read_claude_cli_access_token(account_dir: &std::path::Path, now: f64) -> 
 }
 
 /// Checked, then read: the open refuses a final link where the platform can, and the opened handle must be the very
-/// file that was checked.
+/// file that was checked. O_NONBLOCK keeps a FIFO swapped in from blocking the open, so the handle check refuses it
+/// (senpi#5768).
 fn read_unlinked(file: &std::path::Path, checked: &std::fs::Metadata) -> Option<String> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
@@ -224,7 +225,8 @@ fn read_unlinked(file: &std::path::Path, checked: &std::fs::Metadata) -> Option<
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+        options
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
     }
     let mut handle = options.open(file).ok()?;
     let opened = handle.metadata().ok()?;
@@ -363,5 +365,35 @@ mod tests {
         std::fs::rename(&file, &elsewhere).expect("move");
         std::os::unix::fs::symlink(&elsewhere, &file).expect("link");
         assert_eq!(read_claude_cli_access_token(&account_dir, 10.0), None);
+    }
+
+    /// senpi 5768-claude-cli-credential-fifo.test.ts: a FIFO swapped in between the check and the open is refused
+    /// by the post-open check instead of blocking the open.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_swapped_in_for_the_checked_credential_file_is_refused_not_blocked_on() {
+        let temp = tempfile::tempdir().expect("temp");
+        let file = temp.path().join(".credentials.json");
+        std::fs::write(
+            &file,
+            r#"{"claudeAiOauth":{"accessToken":"synthetic","expiresAt":100}}"#,
+        )
+        .expect("credentials");
+        let checked = std::fs::symlink_metadata(&file).expect("checked");
+        std::fs::remove_file(&file).expect("remove");
+        nix::unistd::mkfifo(
+            &file,
+            nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+        )
+        .expect("fifo");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            done.send(read_unlinked(&file, &checked))
+                .expect("the test is still waiting");
+        });
+        let read = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the read must not block on a FIFO");
+        assert_eq!(read, None);
     }
 }

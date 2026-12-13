@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_PROGRESS_TOKEN: AtomicU64 = AtomicU64::new(0);
+/// A tool call that reports progress keeps running up to this many request timeouts (upstream
+/// `MCP_TOOL_CALL_TOTAL_TIMEOUT_FACTOR`).
+pub const MCP_TOOL_CALL_TOTAL_TIMEOUT_FACTOR: u32 = 10;
 
 /// What one `callMcpTool` produced: the raw result and the entry it was sent to, or the resolver's refusal.
 pub enum McpCallOutcome {
@@ -94,7 +97,23 @@ pub async fn call_mcp_tool_for(
                 if !ready.is_current() {
                     continue;
                 }
-                let result = send(&ready.entry, &args, call_id, signal, on_update).await?;
+                // While the call is on the wire no liveness probe is sent; its answer counts as one. The request goes
+                // to `ready.entry`, so its own runtime tracks it.
+                let result = match &ready.entry.runtime {
+                    Some(runtime) => {
+                        runtime
+                            .health
+                            .track_mcp_request(send(
+                                &ready.entry,
+                                &args,
+                                call_id,
+                                signal,
+                                on_update,
+                            ))
+                            .await?
+                    }
+                    None => send(&ready.entry, &args, call_id, signal, on_update).await?,
+                };
                 return Ok(McpCallOutcome::Called {
                     entry: Box::new(ready.entry),
                     result,
@@ -103,7 +122,7 @@ pub async fn call_mcp_tool_for(
         };
         match entry.runtime.as_ref() {
             Some(runtime) => {
-                crate::health::with_mcp_retriable_failed_send_retry(&runtime.connection, attempt)
+                crate::health::with_mcp_connection_failed_send_retry(&runtime.connection, attempt)
                     .await
             }
             None => attempt().await,
@@ -181,8 +200,11 @@ async fn call_offered(
             }
         };
         if let Some(runtime) = &entry.runtime {
-            crate::health::with_mcp_retriable_failed_send_retry(&runtime.connection, || {
-                send(entry, args, call_id, signal, on_update)
+            // While the call is on the wire no liveness probe is sent; its answer counts as one.
+            crate::health::with_mcp_connection_failed_send_retry(&runtime.connection, || {
+                runtime
+                    .health
+                    .track_mcp_request(send(entry, args, call_id, signal, on_update))
             })
             .await
         } else {
@@ -221,11 +243,20 @@ async fn send(
     let mut notifications = client.notifications.subscribe();
     let mut notifications_open = true;
     let call_params = json!({"name":entry.tool,"arguments":args,"_meta":{"progressToken":token}});
+    // Progress proves the tool is working: each report restarts the request timeout, and the total cap still ends
+    // a call that never answers (upstream `resetTimeoutOnProgress` + `maxTotalTimeout`). The modern engine applies
+    // both per attempt; a legacy call is watched here.
+    let modern = crate::modern::request::is_modern_mcp_client(&client);
+    let idle_timeout = entry.request_timeout;
+    let total_timeout = entry.request_timeout * MCP_TOOL_CALL_TOTAL_TIMEOUT_FACTOR;
+    let deadline = crate::wrap::McpLinkedSignal::new(vec![signal.clone()]);
     // `mcpRequestOptions(current.requestOrigin?.(), {signal})`: a fresh binding-issued origin per attempt.
     let mut options = crate::request_origin::mcp_request_options(
         entry.request_origin.as_ref().and_then(|origin| origin()),
-        Some(signal.clone()),
+        Some(deadline.signal.clone()),
     );
+    options.max_total_timeout = Some(total_timeout);
+    options.reset_timeout_on_progress = true;
     // call.ts `onprogress`: the modern engine reports attempt progress and synthesized task status here.
     let (progress_sender, mut engine_progress) = tokio::sync::mpsc::unbounded_channel::<Value>();
     options.on_progress = Some(std::sync::Arc::new(move |progress: Value| {
@@ -255,7 +286,7 @@ async fn send(
     };
     // tool-client.ts: a modern call validates structured output against the declared output schema.
     let request = async {
-        if crate::modern::request::is_modern_mcp_client(&client) {
+        if modern {
             crate::tool_client::call_mcp_tool_request(
                 &client,
                 call_params,
@@ -267,14 +298,22 @@ async fn send(
             .map(Value::Object)
         } else {
             client
-                .request_with_options("tools/call", call_params, entry.request_timeout, &options)
+                .request_with_options("tools/call", call_params, total_timeout, &options)
                 .await
         }
     };
     tokio::pin!(request);
+    let idle = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle);
+    let mut timed_out = false;
     let result = loop {
         tokio::select! {
             biased;
+            () = &mut idle, if !modern && !timed_out => {
+                // Cancel the silent call (the transport tells the server), then report it as a timeout.
+                timed_out = true;
+                deadline.signal.abort();
+            }
             notification = notifications.recv(), if notifications_open => {
                 let value = match notification {
                     Ok(value) => value,
@@ -288,11 +327,28 @@ async fn send(
                 if value.get("method").and_then(Value::as_str) == Some("notifications/progress")
                     && progress.get("progressToken") == Some(&json!(token))
                 {
+                    idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                     report(progress)?;
                 }
             }
-            Some(progress) = engine_progress.recv() => report(&progress)?,
+            Some(progress) = engine_progress.recv() => {
+                idle.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                report(&progress)?;
+            }
             result = &mut request => {
+                if timed_out && !signal.is_aborted() {
+                    let mut error = McpError::new(
+                        crate::errors::McpErrorKind::Timeout,
+                        format!(
+                            "MCP tool {} timed out after {} ms without progress",
+                            entry.tool,
+                            idle_timeout.as_millis()
+                        ),
+                    );
+                    error.phase = Some("request".into());
+                    error.server_name = Some(entry.server.clone());
+                    return Err(error);
+                }
                 // Progress the engine reported before settling is delivered before the result.
                 while let Ok(progress) = engine_progress.try_recv() {
                     report(&progress)?;
@@ -320,10 +376,15 @@ pub fn format_progress(label: &str, progress: &Value) -> String {
         .get("message")
         .and_then(Value::as_str)
         .map_or_else(String::new, |message| format!(" {message}"));
-    format!(
-        "{label} progress {}{total}{message}",
-        progress.get("progress").unwrap_or(&Value::Null)
-    )
-    .trim()
-    .to_owned()
+    let counter = progress.get("progress").unwrap_or(&Value::Null);
+    // A status-only update (an MCP task's status line, senpi#4376) carries no counter worth showing.
+    let status_only = counter.as_f64() == Some(0.0)
+        && progress.get("total").is_none()
+        && progress.get("message").is_some();
+    let counter = if status_only {
+        String::new()
+    } else {
+        format!(" progress {counter}{total}")
+    };
+    format!("{label}{counter}{message}").trim().to_owned()
 }

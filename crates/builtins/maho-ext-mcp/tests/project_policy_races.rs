@@ -1,5 +1,9 @@
 use maho_ext_api::*;
 use std::{collections::BTreeMap, sync::Arc};
+/// A UI whose grant prompt is observed, not assumed: the grant prompt is the one titled
+/// `Project MCP server … wants: …` with `Allow`/`Deny` choices. The first such prompt (during attach) is denied
+/// at once; a later one is reported on `entered` and held until its signal aborts. Any other select is answered
+/// `None` without being counted as a grant prompt.
 struct BlockingUi {
     entered: tokio::sync::mpsc::UnboundedSender<AbortSignal>,
     calls: std::sync::atomic::AtomicUsize,
@@ -7,12 +11,20 @@ struct BlockingUi {
 impl ExtensionUi for BlockingUi {
     fn select<'a>(
         &'a self,
-        _: &'a str,
-        _: &'a [String],
+        title: &'a str,
+        choices: &'a [String],
         options: ExtensionUiDialogOptions,
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async move {
-            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            let is_grant_prompt = title.starts_with("Project MCP server")
+                && title.contains("wants:")
+                && choices.iter().any(|choice| choice == "Allow")
+                && choices.iter().any(|choice| choice == "Deny");
+            if !is_grant_prompt {
+                return None;
+            }
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.calls.load(std::sync::atomic::Ordering::SeqCst) == 1 {
                 return None;
             }
             let signal = options.signal.expect("reauthorization passes signal");
@@ -98,6 +110,19 @@ async fn real_service_reauthorization_disable_cancels_prompt_and_prevents_spawn(
         .await
         .connection
         .clone();
+    // Attach may have left a connect in flight; joining it would make this connect a no-op and the
+    // reauthorization prompt below would never fire. Wait until that attempt has settled (the state leaves
+    // `Connecting`), so the connect below is a fresh one that prompts again.
+    let mut states = connection.on_state_change();
+    while matches!(
+        connection.state(),
+        maho_ext_mcp::connection::ServerConnectionState::Connecting
+    ) {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), states.recv()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
     let pending = tokio::spawn({
         let connection = connection.clone();
         async move { connection.connect().await }

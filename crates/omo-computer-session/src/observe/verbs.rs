@@ -3,8 +3,7 @@
 
 use omo_computer_core::ax::NodeRead;
 use omo_computer_core::backend::Refusal;
-use omo_computer_core::error::EngineCode;
-use omo_computer_core::error::Reason;
+use omo_computer_core::error::{EngineCode, Reason};
 use omo_computer_core::listing::Rect;
 use omo_computer_core::observation::Observation;
 use omo_computer_core::params::{AxRefParams, DrillParams, ObserveParams, ReportMode};
@@ -63,8 +62,12 @@ impl Session {
             return Err(NO_CAPTURE.into());
         }
         let request = Request::read(params);
+        self.admit_window_read(&request.target)?;
+        let settled = self.settle_before_read(&request.target, request.settle, None);
         let reader = self.backend.ax_reader().ok_or(NO_READER)?;
-        observe(&mut self.refs, reader, &request)
+        let mut packet = observe(&mut self.refs, reader, &request)?;
+        packet.settle = settled.as_ref().map(crate::settle::Settled::wire);
+        Ok(packet)
     }
 
     /// # Errors

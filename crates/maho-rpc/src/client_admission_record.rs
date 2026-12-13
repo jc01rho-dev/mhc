@@ -34,6 +34,9 @@ pub enum PreparedInputSource {
     Interactive,
     Rpc,
     Extension,
+    /// A delivery another sender admitted while a blocking question waited (senpi#3786).
+    #[serde(rename = "session_control")]
+    SessionControl,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +287,14 @@ mod tests {
                 .get("source")
                 .is_none()
         );
+    }
+    #[test]
+    fn a_session_control_source_round_trips_under_the_admission_schema_name() {
+        let value =
+            json!({"text":"t","mode":"steer","enqueueOrder":3.0,"source":"session_control"});
+        let input: PreparedInput = serde_json::from_value(value.clone()).expect("record");
+        assert_eq!(input.source, Some(PreparedInputSource::SessionControl));
+        assert_eq!(serde_json::to_value(&input).expect("serialize"), value);
     }
     #[test]
     fn recorded_source_round_trips_and_unknown_source_is_rejected() {

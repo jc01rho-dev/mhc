@@ -76,12 +76,18 @@ fn main() {
         },
         Err(error) => Err(format!("failed to start the entry thread: {error}")),
     };
-    if let Err(error) = result {
-        // `eprintln!` panics when stderr is gone (a hung-up terminal), turning exit 1 into a 101
-        // panic; report best-effort instead.
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "{error}");
-        std::process::exit(1);
+    // senpi#2955: `run()` hands back the code of an early branch instead of exiting inside it, so a caller that
+    // owns the process (an embedder, or a test whose `exit` returns) regains control before the process ends.
+    match result {
+        Ok(0) => {}
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            // `eprintln!` panics when stderr is gone (a hung-up terminal), turning exit 1 into a 101
+            // panic; report best-effort instead.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{error}");
+            std::process::exit(1);
+        }
     }
 }
 #[cfg(feature = "omo")]
@@ -179,7 +185,11 @@ fn ensure_managed_tool(
         }
     }))
 }
-fn run() -> Result<(), String> {
+/// The process's work, on the entry thread. `Ok(code)` means "the process should exit with `code`": every early
+/// branch - help, version, export, list-tips, list-models, host, schedule, a metadata command - returns its code
+/// here instead of calling `std::process::exit`, so an embedding owner regains control and only `main()` ends the
+/// process (senpi#2955). `Err(message)` is a startup failure that prints one line and exits 1.
+fn run() -> Result<i32, String> {
     use std::path::PathBuf;
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // senpi main.ts `main()`: `resetTimings()` opens the startup phase timeline (`PI_TIMING=1`).
@@ -210,7 +220,7 @@ fn run() -> Result<(), String> {
         &maho_core::config::home_dir(),
     ) {
         output(&record)?;
-        std::process::exit(code);
+        return Ok(code);
     }
     // senpi cli.ts `dispatchSessionOfPidCommand`: a metadata command answered right after the agent
     // directory one, before settings, migrations, extensions or hosts.
@@ -220,7 +230,7 @@ fn run() -> Result<(), String> {
         &maho_core::config::home_dir(),
     ) {
         output(&record)?;
-        std::process::exit(code);
+        return Ok(code);
     }
     maho_process_env::apply(
         &startup_env,
@@ -230,7 +240,7 @@ fn run() -> Result<(), String> {
     // missing instead of printing the root help.
     #[cfg(not(feature = "omo"))]
     if let Some(code) = omo_entry_unavailable(&argv) {
-        std::process::exit(code);
+        return Ok(code);
     }
     #[cfg(not(feature = "omo"))]
     if let Some(result) = run_memory_entry(&argv) {
@@ -239,10 +249,7 @@ fn run() -> Result<(), String> {
     #[cfg(not(feature = "omo"))]
     if argv.first().map(String::as_str) == Some("gateway") {
         let code = maho_cli::cli::session_gateway::run_gateway_command(&argv[1..]);
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Ok(());
+        return Ok(code);
     }
     #[cfg(not(feature = "omo"))]
     if let Some(result) = run_mit_home_entry(&argv) {
@@ -250,17 +257,14 @@ fn run() -> Result<(), String> {
     }
     #[cfg(not(feature = "omo"))]
     if argv.first().map(String::as_str) == Some("usage") {
-        return maho_cli::cli::usage_stats::run_usage_command(&argv[1..]).map(|code| {
-            if code != 0 {
-                std::process::exit(code);
-            }
-        });
+        return maho_cli::cli::usage_stats::run_usage_command(&argv[1..]);
     }
     if let Some(text) = root_metadata_output(
         &argv,
         maho_cli::cli::grok_neo_gate::is_grok_neo_enabled(&startup_env),
     )? {
-        return output(&text);
+        output(&text)?;
+        return Ok(0);
     }
     let internal_role =
         std::env::var_os(maho_cli::internal_process::INTERNAL_PROCESS_ENV).is_some();
@@ -289,7 +293,8 @@ fn run() -> Result<(), String> {
         if let Some(error) = maho_cli::internal_process::unsupported_internal_role_error(role) {
             return Err(error);
         }
-        return run_rpc_session_worker_entry();
+        run_rpc_session_worker_entry()?;
+        return Ok(0);
     }
     // senpi main.ts:930: the internal supervisor route is answered before anything else runs. The
     // sentinel scan is a deliberate superset of the strict argv shape: argv that merely mentions the
@@ -305,11 +310,12 @@ fn run() -> Result<(), String> {
         if runtime.block_on(maho_rpc::supervisor_route::dispatch_internal_supervisor(
             &argv,
         )) {
-            return Ok(());
+            return Ok(0);
         }
     }
     if maho_cli::cli::auth_command::is_auth_command_help(&argv) {
-        return output(maho_cli::cli::auth_command::auth_command_help());
+        output(maho_cli::cli::auth_command::auth_command_help())?;
+        return Ok(0);
     }
     if argv.first().is_some_and(|arg| arg == "import-omo") {
         let home = std::env::var_os("HOME")
@@ -331,7 +337,7 @@ fn run() -> Result<(), String> {
                     println!(
                         "Usage: mhc import-omo [--from <directory>] [--force]\nUse --force to overwrite existing destination entries."
                     );
-                    return Ok(());
+                    return Ok(0);
                 }
                 _ => return Err(format!("Unknown import option: {arg}")),
             }
@@ -347,17 +353,18 @@ fn run() -> Result<(), String> {
             println!(
                 "mhc already reads ~/.omo/agent directly; nothing to import. Use --from <dir> to import from another directory."
             );
-            return Ok(());
+            return Ok(0);
         }
         let copied =
             maho_cli::import_omo::import_omo(&from, &to, force).map_err(|e| e.to_string())?;
         println!("Imported {} entries into {}", copied.len(), to.display());
-        return Ok(());
+        return Ok(0);
     }
     #[cfg(feature = "omo")]
     if argv.first().is_some_and(|arg| arg == "senpi-install") {
         if argv[1..].iter().any(|arg| arg == "--help" || arg == "-h") {
-            return output(SENPI_INSTALL_USAGE);
+            output(SENPI_INSTALL_USAGE)?;
+            return Ok(0);
         }
         let action = argv
             .get(1)
@@ -387,17 +394,19 @@ fn run() -> Result<(), String> {
         };
         match result {
             Ok(result) => {
-                return output(&format!(
+                output(&format!(
                     "{}\n",
                     serde_json::to_string(&result).map_err(|error| error.to_string())?
-                ));
+                ))?;
+                return Ok(0);
             }
             Err(error) => {
-                return output(&format!(
+                output(&format!(
                     "{}\n",
                     serde_json::to_string(&serde_json::json!({"ok":false,"error":error}))
                         .map_err(|error| error.to_string())?
-                ));
+                ))?;
+                return Ok(0);
             }
         }
     }
@@ -411,10 +420,7 @@ fn run() -> Result<(), String> {
         let code = runtime.block_on(maho_cli::cli::models_command::run_models_discover_command(
             &argv[2..],
         ));
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Ok(());
+        return Ok(code);
     }
     // senpi main.ts `runAuthCommand`: a parse failure or unknown option exits 1; a validation error
     // exits 2 for `auth check` (its "invalid" status code) and 1 for the credential printers.
@@ -422,7 +428,7 @@ fn run() -> Result<(), String> {
         Ok(command) => command,
         Err(message) => {
             eprintln!("Error: {message}");
-            std::process::exit(1);
+            return Ok(1);
         }
     };
     if let Some(command) = command {
@@ -444,13 +450,13 @@ fn run() -> Result<(), String> {
                 &mut std::io::stdout(),
                 &mut std::io::stderr(),
             );
-            std::process::exit(code);
+            return Ok(code);
         }
         let parsed = match maho_cli::cli::args::parse_args(&command.args, grok) {
             Ok(parsed) => parsed,
             Err(message) => {
                 eprintln!("Error: {message}");
-                std::process::exit(validation_exit);
+                return Ok(validation_exit);
             }
         };
         if let Some(option) = parsed
@@ -467,7 +473,7 @@ fn run() -> Result<(), String> {
                 maho_core::config::app_command(),
                 get_auth_command_usage(command.kind)
             );
-            std::process::exit(1);
+            return Ok(1);
         }
         if !parsed.diagnostics.is_empty() {
             eprintln!(
@@ -479,13 +485,13 @@ fn run() -> Result<(), String> {
                     .collect::<Vec<_>>()
                     .join("\n")
             );
-            std::process::exit(validation_exit);
+            return Ok(validation_exit);
         }
         if let Err(message) =
             maho_cli::cli::auth_command::validate_auth_command_args(&parsed, command.kind)
         {
             eprintln!("Error: {message}");
-            std::process::exit(validation_exit);
+            return Ok(validation_exit);
         }
         let agent = PathBuf::from(maho_core::config::get_agent_dir());
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -498,9 +504,10 @@ fn run() -> Result<(), String> {
                 let model_runtime = maho_core::model_runtime::ModelRuntime::create(maho_core::model_runtime::CreateModelRuntimeOptions { models_path: Some(agent.join("models.json")), auth_path: Some(agent.join("auth.json")), agent_dir: Some(agent.clone()), allow_model_network: Some(false), ..Default::default() }).await.map_err(|error| error.to_string())?;
                 let credential = match maho_cli::cli::credential_print::resolve_credential_for_print(&parsed, &model_runtime, command.kind, command.min_expiry_ms).await {
                     Ok(credential) => credential,
-                    Err(message) => { eprintln!("Error: {message}"); std::process::exit(1); }
+                    Err(message) => { eprintln!("Error: {message}"); return Ok(1); }
                 };
-                return output(&format!("{credential}\n"));
+                output(&format!("{credential}\n"))?;
+                return Ok(0);
             }
             let requested = maho_cli::cli::auth_check::requested_provider(&parsed);
             let auth_path = agent.join("auth.json");
@@ -552,8 +559,7 @@ fn run() -> Result<(), String> {
             } else if let Some(credential) = credential { credential } else { serde_json::to_value(&result.status).map_err(|error| error.to_string())?.as_str().unwrap_or("invalid").to_owned() };
             output(&format!("{rendered}\n"))?;
             let code = match result.status { maho_cli::cli::auth_check::AuthCheckStatus::Ready => 0, maho_cli::cli::auth_check::AuthCheckStatus::NotReady => 1, maho_cli::cli::auth_check::AuthCheckStatus::Invalid => 2 };
-            if code != 0 { std::process::exit(code); }
-            Ok(())
+            Ok(code)
         });
     }
     // senpi main.ts:944-945: the bootstrap (project-untrusted) global `httpProxy` before package
@@ -575,20 +581,21 @@ fn run() -> Result<(), String> {
             PackageCommand, package_command_name, package_command_usage,
         };
         if command.help {
-            return output(&maho_cli::package_manager_cli::package_command_help(
+            output(&maho_cli::package_manager_cli::package_command_help(
                 command.command,
-            ));
+            ))?;
+            return Ok(0);
         }
         // senpi package-manager-cli.ts `handlePackageCommand`: each argument error names its problem on
         // one line and a usage hint on the next, then exits 1.
-        fn usage_error(message: String, hint: String) -> ! {
+        let usage = package_command_usage(command.command);
+        let usage_error = |message: String, hint: String| -> i32 {
             eprintln!("{message}");
             eprintln!("{hint}");
-            std::process::exit(1)
-        }
-        let usage = package_command_usage(command.command);
+            1
+        };
         if let Some(option) = command.invalid_option {
-            usage_error(
+            return Ok(usage_error(
                 format!(
                     "Unknown option {option} for \"{}\".",
                     package_command_name(command.command)
@@ -597,40 +604,41 @@ fn run() -> Result<(), String> {
                     "Use \"{} --help\" or \"{usage}\".",
                     maho_core::config::app_command()
                 ),
-            );
+            ));
         }
         if let Some(option) = command.missing_option_value {
-            usage_error(
+            return Ok(usage_error(
                 format!("Missing value for {option}."),
                 format!("Usage: {usage}"),
-            );
+            ));
         }
         if let Some(argument) = command.invalid_argument {
-            usage_error(
+            return Ok(usage_error(
                 format!("Unexpected argument {argument}."),
                 format!("Usage: {usage}"),
-            );
+            ));
         }
         if let Some(conflict) = command.conflicting_options {
-            usage_error(conflict, format!("Usage: {usage}"));
+            return Ok(usage_error(conflict, format!("Usage: {usage}")));
         }
         if matches!(
             command.command,
             PackageCommand::Install | PackageCommand::Remove
         ) && command.source.as_deref().is_none_or(str::is_empty)
         {
-            usage_error(
+            return Ok(usage_error(
                 format!("Missing {} source.", package_command_name(command.command)),
                 format!("Usage: {usage}"),
-            );
+            ));
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| error.to_string())?;
-        return runtime
+        runtime
             .block_on(maho_cli::package_manager_cli::run_package_command(command))
-            .map_err(|error| error.to_string());
+            .map_err(|error| error.to_string())?;
+        return Ok(0);
     }
     if maho_cli::cli::deferred_commands::is_schedule_command_argv(&argv) {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -638,18 +646,12 @@ fn run() -> Result<(), String> {
             .build()
             .map_err(|error| error.to_string())?;
         let code = runtime.block_on(schedule_command::run_schedule_command(&argv[1..]))?;
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Ok(());
+        return Ok(code);
     }
     match argv.first().map(String::as_str) {
         Some("doctor") => {
             let code = maho_cli::cli::doctor::run_doctor(&argv[1..])?;
-            if code != 0 {
-                std::process::exit(code);
-            }
-            return Ok(());
+            return Ok(code);
         }
         Some("host") => {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -658,22 +660,21 @@ fn run() -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             let code =
                 runtime.block_on(maho_cli::cli::host_command::run_host_command(&argv[1..]))?;
-            if code != 0 {
-                std::process::exit(code);
-            }
-            return Ok(());
+            return Ok(code);
         }
         Some("config") => {
             let options = maho_cli::package_manager_cli::parse_config_command(&argv)?
                 .ok_or("Missing config command")?;
             if options.help {
-                return output(maho_cli::package_manager_cli::config_command_help());
+                output(maho_cli::package_manager_cli::config_command_help())?;
+                return Ok(0);
             }
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|error| error.to_string())?;
-            return runtime.block_on(maho_cli::package_manager_cli::run_config_command(options));
+            runtime.block_on(maho_cli::package_manager_cli::run_config_command(options))?;
+            return Ok(0);
         }
         _ => {}
     }
@@ -688,7 +689,7 @@ fn run() -> Result<(), String> {
         if parsed.verbose {
             print!("{}", maho_cli::native_update::signature::build_info());
         }
-        return Ok(());
+        return Ok(0);
     }
     for diagnostic in &parsed.diagnostics {
         eprintln!(
@@ -723,6 +724,7 @@ fn run() -> Result<(), String> {
             parsed.tui_mode.as_deref(),
             parsed.use_theme.as_deref(),
         )
+        .map(|()| 0)
         .map_err(|error| format!("Error: {error}"));
     }
     if let Some(input) = parsed.export.as_deref() {
@@ -744,10 +746,13 @@ fn run() -> Result<(), String> {
             None,
             colors,
         ) {
-            Ok(path) => return output(&format!("Exported to: {path}\n")),
+            Ok(path) => {
+                output(&format!("Exported to: {path}\n"))?;
+                return Ok(0);
+            }
             Err(error) => {
                 eprintln!("\x1b[31mError: {error}\x1b[39m");
-                std::process::exit(1);
+                return Ok(1);
             }
         }
     }
@@ -780,7 +785,8 @@ fn run() -> Result<(), String> {
             help_fast_path,
         };
         if let Some(flags) = help_fast_path::cached_help_flags(&argv, grok, &cwd, &agent, version) {
-            return output(&help_text(grok, &extension_flags_text(&flags)));
+            output(&help_text(grok, &extension_flags_text(&flags)))?;
+            return Ok(0);
         }
         // senpi #6560: 캐시 없는 help는 확장을 로딩하므로, 리소스 로딩이 agent dir 아래에 쓰기 전에
         // 0700으로 만든다. 만들 수 없으면 경고만 남기고 help는 계속 답한다(진단은 디렉터리 없이도 읽을 수 있다).
@@ -845,7 +851,8 @@ fn run() -> Result<(), String> {
             );
             maho_core::timings::print_timings();
         }
-        return output(&help_text(grok, &extension_flags_text(&resolved.flags)));
+        output(&help_text(grok, &extension_flags_text(&resolved.flags)))?;
+        return Ok(0);
     }
     if parsed.list_tips {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
@@ -857,11 +864,12 @@ fn run() -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
         report_startup_settings_diagnostics(&cwd)?;
-        return output(&format!(
+        output(&format!(
             "{}\n",
             serde_json::to_string_pretty(&maho_cli::cli::list_tips::collect_tips())
                 .map_err(|e| e.to_string())?
-        ));
+        ))?;
+        return Ok(0);
     }
     if let Some(search) = parsed.list_models.as_deref() {
         let agent = PathBuf::from(maho_core::config::get_agent_dir());
@@ -1025,10 +1033,11 @@ fn run() -> Result<(), String> {
         if let Some(error) = runtime.get_error() {
             eprintln!("Warning: errors loading models.json:\n{error}");
         }
-        return output(&format!(
+        output(&format!(
             "{}\n",
             maho_cli::cli::list_models::list_models(&runtime, Some(search))
-        ));
+        ))?;
+        return Ok(0);
     }
     // MIT profile: first-run setup prompts before the first interactive session on a terminal.
     #[cfg(not(feature = "omo"))]
@@ -1048,7 +1057,7 @@ fn run() -> Result<(), String> {
             "post-session blocking work overran {POST_SESSION_BLOCKING_GRACE:?}; exited without it"
         ));
     }
-    result
+    result.map(|()| 0)
 }
 /// senpi main.ts:1032-1034: the startup-cwd settings diagnostics precede the help, list-tips and
 /// list-models answers.
@@ -1088,7 +1097,7 @@ fn register_ultrawork_keywords() {
 /// memory MCP stdio server, and the memory supervisor / child-bootstrap roles. `None` means argv
 /// names none of them.
 #[cfg(feature = "omo")]
-fn run_omo_entry(argv: &[String]) -> Option<Result<(), String>> {
+fn run_omo_entry(argv: &[String]) -> Option<Result<i32, String>> {
     if let Some(verb) = argv.first().map(String::as_str)
         && matches!(verb, "remote" | "account" | "login" | "whoami" | "logout")
     {
@@ -1098,15 +1107,11 @@ fn run_omo_entry(argv: &[String]) -> Option<Result<(), String>> {
         return Some(run_sync_entry(&argv[1..]));
     }
     if argv.first().is_some_and(|arg| arg == "ulw-loop") {
-        let code = ulw_loop_core::cli::main_cli(argv);
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Some(Ok(()));
+        return Some(Ok(ulw_loop_core::cli::main_cli(argv)));
     }
     let memory_role = argv.first().map(String::as_str);
     if memory_role == Some(maho_omo_memory::mcp_memory_server::MEMORY_MCP_ENTRY_FLAG) {
-        return Some(maho_omo_memory::mcp_memory_server::run_memory_mcp_stdio_entry());
+        return Some(maho_omo_memory::mcp_memory_server::run_memory_mcp_stdio_entry().map(|()| 0));
     }
     if memory_role == Some("--memory-supervisor")
         || memory_role == Some("--child-bootstrap")
@@ -1123,12 +1128,14 @@ fn run_omo_entry(argv: &[String]) -> Option<Result<(), String>> {
             } else {
                 argv
             };
-            runtime.block_on(maho_omo_memory::worker::memory_run_supervisor::run_entry(
-                args,
-                &executable,
-                &[],
-                memory_terminal_gate,
-            ))
+            runtime
+                .block_on(maho_omo_memory::worker::memory_run_supervisor::run_entry(
+                    args,
+                    &executable,
+                    &[],
+                    memory_terminal_gate,
+                ))
+                .map(|()| 0)
         })());
     }
     None
@@ -1137,7 +1144,7 @@ fn run_omo_entry(argv: &[String]) -> Option<Result<(), String>> {
 /// `mhc remote ...` and `mhc login|whoami|logout` (omo `remote-cli.ts`, `account-cli.ts`): the device
 /// service's local API. The local-only remote verbs mark the process before anything runs (omo#13440).
 #[cfg(feature = "omo")]
-fn run_remote_entry(verb: &str, args: &[String]) -> Result<(), String> {
+fn run_remote_entry(verb: &str, args: &[String]) -> Result<i32, String> {
     if verb == "remote"
         && args
             .first()
@@ -1162,10 +1169,7 @@ fn run_remote_entry(verb: &str, args: &[String]) -> Result<(), String> {
             maho_omo_remote::run_account_command(&context, verb, args).await
         }
     });
-    if code != 0 {
-        std::process::exit(code);
-    }
-    Ok(())
+    Ok(code)
 }
 
 /// The MIT profile (no `omo` feature) links none of the omo entries; asking for one prints why and
@@ -1191,7 +1195,7 @@ fn omo_entry_unavailable(argv: &[String]) -> Option<i32> {
 /// `mhc sync ...` (omo `sync-cli.ts`, `sync-status-cli.ts`): a read-only report of this device's
 /// memory sync over the same sources `mhc remote` and `mhc login` read (omo#14437).
 #[cfg(feature = "omo")]
-fn run_sync_entry(args: &[String]) -> Result<(), String> {
+fn run_sync_entry(args: &[String]) -> Result<i32, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1200,17 +1204,13 @@ fn run_sync_entry(args: &[String]) -> Result<(), String> {
         std::path::PathBuf::from(maho_core::config::get_agent_dir()),
         option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     );
-    let code = runtime.block_on(maho_omo_remote::run_sync(&context, args));
-    if code != 0 {
-        std::process::exit(code);
-    }
-    Ok(())
+    Ok(runtime.block_on(maho_omo_remote::run_sync(&context, args)))
 }
 
 /// MIT profile entries for the agent home (`mhc home`), first-run setup (`mhc setup`) and project
 /// context files (`mhc init-deep`). `None` means argv names none of them.
 #[cfg(not(feature = "omo"))]
-fn run_mit_home_entry(argv: &[String]) -> Option<Result<(), String>> {
+fn run_mit_home_entry(argv: &[String]) -> Option<Result<i32, String>> {
     let (entry, rest) = argv.split_first()?;
     let code = match entry.as_str() {
         "home" => Ok(maho_cli::cli::user_home::run_home_command(rest)),
@@ -1218,29 +1218,21 @@ fn run_mit_home_entry(argv: &[String]) -> Option<Result<(), String>> {
         "init-deep" => maho_cli::cli::project_context::run_init_deep_command(rest),
         _ => return None,
     };
-    Some(code.map(|code| {
-        if code != 0 {
-            std::process::exit(code);
-        }
-    }))
+    Some(code)
 }
 /// MIT profile memory entries (`maho-memory`): `mhc memory ...` and the memory MCP stdio server
 /// (`--memory-mcp`, or the legacy `--omo-memory-mcp` name). `None` means argv names neither.
 #[cfg(not(feature = "omo"))]
-fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
+fn run_memory_entry(argv: &[String]) -> Option<Result<i32, String>> {
     use maho_cli::cli::long_term_memory as memory;
     let first = argv.first().map(String::as_str)?;
     if memory::MCP_ENTRY_FLAGS.contains(&first) {
-        return Some(memory::run_mcp(&argv[1..]));
+        return Some(memory::run_mcp(&argv[1..]).map(|()| 0));
     }
     if first != "memory" {
         return None;
     }
-    Some(memory::run_memory_command(&argv[1..]).map(|code| {
-        if code != 0 {
-            std::process::exit(code);
-        }
-    }))
+    Some(memory::run_memory_command(&argv[1..]))
 }
 #[cfg(feature = "omo")]
 fn memory_terminal_gate(

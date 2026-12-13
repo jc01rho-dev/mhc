@@ -3,6 +3,10 @@ use crate::types::{Goal, GoalStatus};
 pub const GOAL_CONTINUATION_CAP: u64 = 8;
 pub const GOAL_STALL_TOOLLESS_THRESHOLD: u64 = 3;
 pub const GOAL_REPETITION_HASH_STREAK: usize = 3;
+/// Unattended replies in a row that change nothing, whatever their wording, before the goal stops (#5160).
+/// Measured tool-less stretches that later recovered into tool use were p99 7 (omo#10280), so 8 sits just above
+/// them and still leaves the stall check (at 3) several answers.
+pub const GOAL_IDLE_REPLY_STREAK: u64 = 8;
 pub const GOAL_LENGTH_RECOVERY_LIMIT: u64 = 1;
 /// Consecutive automatic continuations without progress before the goal blocks (omo#10280).
 /// Progress is a new tool effect, a changed todo state, or new human input (direct, or a
@@ -32,6 +36,8 @@ pub struct GoalContinuationInput<'a> {
     pub consecutive_length_recoveries: u64,
     pub recent_normalized_output_hashes: &'a [String],
     pub toolless_continuation_streak: u64,
+    /// Unattended replies in a row that made no progress (#5160); see `is_idle_reply_loop`.
+    pub idle_reply_streak: u64,
     pub continuation_pending: bool,
     pub last_turn_stuck_on_context_overflow: bool,
 }
@@ -42,6 +48,7 @@ pub enum DenyReason {
     Cap,
     Stale,
     Repetition,
+    Idle,
     LengthExhausted,
     NoProgress,
     ContextOverflow,
@@ -184,6 +191,9 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     {
         return Deny(DenyReason::Repetition);
     }
+    if is_idle_reply_loop(input) {
+        return Deny(DenyReason::Idle);
+    }
     // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer.
     if input.path != GoalContinuationPath::MonitorDelayed
         && input
@@ -218,6 +228,31 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
         stall_notice: input.toolless_continuation_streak >= GOAL_STALL_TOOLLESS_THRESHOLD,
     }
 }
+/// Reworded "still waiting" replies hash differently, so the exact-hash streak never forms; a run of replies
+/// that make no progress is the same loop. Progress is the no-progress guard's definition (a new tool effect,
+/// a todo change, human input), so a re-check that repeats an earlier effect does not break the run. Only
+/// unattended paths: monitor-delayed waits are paced by their backstop timer (senpi#5160).
+fn is_idle_reply_loop(input: &GoalContinuationInput<'_>) -> bool {
+    if !matches!(
+        input.path,
+        GoalContinuationPath::Immediate | GoalContinuationPath::UserGrace
+    ) {
+        return false;
+    }
+    input.idle_reply_streak >= GOAL_IDLE_REPLY_STREAK
+}
+
+/// Whether a message is a monitor notification (any source).
+pub fn is_monitor_notification(message: &maho_agent::types::AgentMessage) -> bool {
+    let maho_agent::types::AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        custom,
+    )) = message
+    else {
+        return false;
+    };
+    custom.custom_type == MONITOR_NOTIFICATION_CUSTOM_TYPE
+}
+
 pub fn normalize_assistant_text(text: &str) -> String {
     text.to_lowercase()
         .split(crate::validation::js_whitespace)
@@ -268,7 +303,8 @@ fn todo_state_of_signature(signature: &str) -> &str {
 /// above the guard's 60, so rotating through a fixed set of calls earns at most one progress turn
 /// per distinct call.
 pub const GOAL_TOOL_EFFECT_WINDOW: usize = 256;
-// Tools whose arguments are the change itself; masking their numbers would merge distinct edits.
+// The tool kind decides, not the shape of the arguments: for these tools the arguments are the
+// change itself, so masking their numbers would merge distinct edits into one fingerprint.
 const MUTATING_TOOL_NAMES: [&str; 4] = ["edit", "write", "apply_patch", "todo"];
 fn static_regex(
     cell: &'static std::sync::OnceLock<regex::Regex>,
@@ -279,15 +315,49 @@ fn static_regex(
         Err(error) => panic!("invalid static tool-effect expression: {error}"),
     })
 }
-/// Run-to-run noise in a result: ISO timestamps, clock times, durations, pids, long numbers and
-/// long hex ids. Small counters ("12/200 modules") stay visible. `\b` and digits are ASCII as in
-/// the JavaScript source.
+/// Candidate run-to-run noise in a result: ISO timestamps, clock times, durations with the unit
+/// attached, pids, numbers of ten or more digits, and hex ids that mix digits with a-f letters.
+/// Small counters ("12/200 modules"), file positions ("parser.ts:12:30") and spaced counts
+/// ("3 m remaining") stay visible because [`mask_volatile_result_noise`] checks the context the
+/// regex crate cannot express. `\b` and digits are ASCII as in the JavaScript source.
 fn volatile_result_token() -> &'static regex::Regex {
     static CELL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static_regex(
         &CELL,
-        r"(?i)[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?Z?|(?-u:\b)[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?(?-u:\b)|(?-u:\b)[0-9]+(?:\.[0-9]+)?\s?(?:ns|µs|us|ms|s|m|h)(?-u:\b)|(?-u:\b)pid[ =:]?[0-9]+|(?-u:\b)[0-9]{6,}(?-u:\b)|(?-u:\b)[0-9a-f]{8,}(?-u:\b)",
+        r"(?i)([0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?Z?)|([0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?(?:\.[0-9]+)?)|(?-u:\b)[0-9]+(?:\.[0-9]+)?(?:ns|µs|us|ms|s|m|h)(?-u:\b)|(?-u:\b)pid[ =:]?[0-9]+|(?-u:\b)[0-9]{10,}(?-u:\b)|((?-u:\b)[0-9a-f]{8,}(?-u:\b))",
     )
+}
+/// Masks the noise [`volatile_result_token`] finds. Two of the alternatives need a guard the regex
+/// crate has no look-around for: a clock time is noise only when it stands alone, and a hex id
+/// only when it mixes digits with a-f letters.
+fn mask_volatile_result_noise(text: &str) -> String {
+    volatile_result_token()
+        .replace_all(text, |captures: &regex::Captures<'_>| {
+            let Some(token) = captures.get(0) else {
+                return "#".to_owned();
+            };
+            if captures.get(2).is_some() && !stands_alone(text, &token) {
+                return token.as_str().to_owned();
+            }
+            if captures.get(3).is_some() && !mixes_digits_and_hex_letters(token.as_str()) {
+                return token.as_str().to_owned();
+            }
+            "#".to_owned()
+        })
+        .into_owned()
+}
+/// A clock time stands alone when no word character, `:` or `.` precedes it and no word character
+/// or `:` follows it, so `parser.ts:12:30` keeps its line and column while `at 12:30` is masked.
+fn stands_alone(text: &str, token: &regex::Match<'_>) -> bool {
+    let before = text[..token.start()].chars().next_back();
+    let after = text[token.end()..].chars().next();
+    !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '.')
+        && !after.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+}
+/// The candidate token is `[0-9a-f]{8,}`, so any byte that is not a digit is a letter.
+fn mixes_digits_and_hex_letters(token: &str) -> bool {
+    token.bytes().any(|byte| byte.is_ascii_digit())
+        && token.bytes().any(|byte| !byte.is_ascii_digit())
 }
 /// Any number or long hex id in a non-mutating call's arguments.
 fn volatile_argument_token() -> &'static regex::Regex {
@@ -337,7 +407,7 @@ pub fn tool_effect_fingerprint(messages: &[maho_agent::types::AgentMessage]) -> 
                 "result:{}:{}:{}",
                 result.tool_name,
                 if result.is_error { "error" } else { "ok" },
-                volatile_result_token().replace_all(&text, "#")
+                mask_volatile_result_noise(&text)
             ));
         }
     }
@@ -381,10 +451,33 @@ mod tests {
             current_signature: None,
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
+            idle_reply_streak: 0,
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
         }
+    }
+    /// The streak the delivery owner reads from the monitor is the one the idle-reply guard judges: eight replies in
+    /// a row that made no progress end the run, and the count handed to the evaluation is the monitor's, not zero.
+    #[test]
+    fn the_monitors_idle_reply_streak_reaches_the_idle_guard() {
+        let goal = goal();
+        let mut monitor = crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+        for _ in 0..GOAL_IDLE_REPLY_STREAK {
+            monitor.record_idle_reply(&[], false, false, false);
+        }
+        assert_eq!(monitor.idle_reply_streak(), GOAL_IDLE_REPLY_STREAK);
+        let mut input = input(&goal);
+        input.idle_reply_streak = monitor.idle_reply_streak();
+        assert_eq!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::Idle)
+        );
+        input.idle_reply_streak = 0;
+        assert_ne!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::Idle)
+        );
     }
     #[test]
     fn persisted_cap_applies_to_every_path() {
@@ -885,6 +978,85 @@ mod tests {
         assert_eq!(
             tool_effect_fingerprint(&sleep(1)),
             tool_effect_fingerprint(&sleep(7))
+        );
+    }
+    #[test]
+    fn narrowed_mask_keeps_positions_spaced_counts_and_small_numbers_visible() {
+        let position = |line: u32| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("parser.ts:{line}:30 failed"),
+                false,
+            )
+        };
+        assert_ne!(
+            tool_effect_fingerprint(&position(12)),
+            tool_effect_fingerprint(&position(13))
+        );
+        let spaced = |left: u32| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("{left} m remaining"),
+                false,
+            )
+        };
+        assert_ne!(
+            tool_effect_fingerprint(&spaced(3)),
+            tool_effect_fingerprint(&spaced(4))
+        );
+        let attached = |ms: u32| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("done in {ms}ms"),
+                false,
+            )
+        };
+        assert_eq!(
+            tool_effect_fingerprint(&attached(250)),
+            tool_effect_fingerprint(&attached(251))
+        );
+        let counter = |rows: u32| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("{rows} rows written"),
+                false,
+            )
+        };
+        assert_ne!(
+            tool_effect_fingerprint(&counter(1234567)),
+            tool_effect_fingerprint(&counter(1234568))
+        );
+        let epoch = |at: u64| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("at {at}"),
+                false,
+            )
+        };
+        assert_eq!(
+            tool_effect_fingerprint(&epoch(1_700_000_000)),
+            tool_effect_fingerprint(&epoch(1_700_000_001))
+        );
+        let word = |word: &str| {
+            tool_turn(
+                "bash",
+                serde_json::json!({"command": "bun test"}),
+                &format!("branch {word}"),
+                false,
+            )
+        };
+        assert_ne!(
+            tool_effect_fingerprint(&word("deadbeef")),
+            tool_effect_fingerprint(&word("cafebabe"))
+        );
+        assert_eq!(
+            tool_effect_fingerprint(&word("abc12345")),
+            tool_effect_fingerprint(&word("def67890"))
         );
     }
 }

@@ -25,13 +25,11 @@ pub fn collect_auth_diagnostics(
     context: &str,
     persist_seen: bool,
 ) -> Vec<String> {
+    // Notices first: recording them as seen can fail, and that failure is an auth error to drain here
+    // (senpi#3499).
+    let notices = storage.take_pending_notices(persist_seen);
     let mut messages = storage.drain_errors();
-    messages.extend(
-        storage
-            .take_pending_notices(persist_seen)
-            .into_iter()
-            .map(|notice| notice.message),
-    );
+    messages.extend(notices.into_iter().map(|notice| notice.message));
     messages
         .into_iter()
         .map(|message| format!("({context}, auth storage) {message}"))
@@ -44,6 +42,11 @@ pub fn interactive_auth_notices(
     storage: &maho_core::auth_storage::AuthStorage,
 ) -> (Vec<String>, Vec<String>) {
     let pending = storage.take_pending_notices(false);
+    // Nothing to paint: drop stale seen ids now, since marking only runs after a notice is painted
+    // (senpi#3499).
+    if pending.is_empty() {
+        storage.mark_notices_seen(&[]);
+    }
     let mut messages = storage.drain_errors();
     messages.extend(pending.iter().map(|notice| notice.message.clone()));
     (

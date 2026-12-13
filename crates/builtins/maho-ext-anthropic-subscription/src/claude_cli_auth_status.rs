@@ -9,6 +9,8 @@ use serde_json::Value;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClaudeCliProfile {
     pub email: Option<String>,
+    /// Identifies the account's organization for the senpi#3928 duplicate check.
+    pub org_id: Option<String>,
     pub org_name: Option<String>,
     pub subscription_type: Option<String>,
 }
@@ -64,6 +66,7 @@ pub fn parse_claude_cli_auth_status(stdout: &str, exit_code: Option<i32>) -> Cla
     }
     ClaudeCliAuthStatus::SignedIn(ClaudeCliProfile {
         email: string_field(&parsed, "email"),
+        org_id: string_field(&parsed, "orgId"),
         org_name: string_field(&parsed, "orgName"),
         subscription_type: string_field(&parsed, "subscriptionType"),
     })
@@ -106,6 +109,7 @@ mod tests {
             parse_claude_cli_auth_status(signed_in, Some(0)),
             ClaudeCliAuthStatus::SignedIn(ClaudeCliProfile {
                 email: Some("a@example.com".into()),
+                org_id: None,
                 org_name: None,
                 subscription_type: Some("max".into()),
             })

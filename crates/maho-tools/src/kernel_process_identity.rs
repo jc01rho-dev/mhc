@@ -29,6 +29,51 @@ pub struct KernelProcessIdentity {
 /// The Linux USER_HZ every supported kernel exports to userspace.
 const LINUX_CLOCK_TICKS_PER_SECOND: u64 = 100;
 
+/// The bound on one POSIX `ps` identity read (senpi#7823). Unbounded, a `ps` that never returns held whatever
+/// awaited it - an engine start, a key publication - forever; a read that runs out is an unidentified pid.
+pub const POSIX_IDENTITY_READ_TIMEOUT_MS: u64 = 5_000;
+
+/// Runs `program args` with its stdout captured, and gives up - killing it - once `timeout` passed without it
+/// exiting. `None` when it could not start, ran out of time or exited unsuccessfully.
+#[cfg(unix)]
+pub fn run_bounded_stdout(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // The pipe reaches EOF when the child exits (or closes it): that is the event this read waits for.
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let read = stdout.read_to_string(&mut text).map(|_| text);
+        let _sent = sender.send(read);
+    });
+    match receiver.recv_timeout(timeout) {
+        Ok(Ok(text)) => {
+            let status = child.wait().ok()?;
+            status.success().then_some(text)
+        }
+        _ => {
+            let _killed = child.kill();
+            let _waited = child.wait();
+            None
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn read_kernel_process_identity(pid: u32) -> Option<KernelProcessIdentity> {
     read_linux_identity(Path::new("/proc"), pid)
@@ -39,19 +84,13 @@ pub fn read_kernel_process_identity(pid: u32) -> Option<KernelProcessIdentity> {
     if pid == 0 {
         return None;
     }
-    let output = std::process::Command::new("ps")
-        .args(["-o", "ppid=,stat=,lstart=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .env("TZ", "UTC")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    parse_ps_identity(&String::from_utf8_lossy(&output.stdout))
+    let stdout = run_bounded_stdout(
+        "ps",
+        &["-o", "ppid=,stat=,lstart=", "-p", &pid.to_string()],
+        &[("LC_ALL", "C"), ("LANG", "C"), ("TZ", "UTC")],
+        std::time::Duration::from_millis(POSIX_IDENTITY_READ_TIMEOUT_MS),
+    )?;
+    parse_ps_identity(&stdout)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -252,6 +291,30 @@ mod tests {
         ] {
             assert_eq!(parse_ps_identity(line), None, "{line:?}");
         }
+    }
+
+    /// senpi#7823 process-identity.test.ts "a POSIX ps that never answers ends as an unknown identity at the
+    /// default bound": the bound is the behaviour, so a child that never exits is cut at it and reads as nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_that_never_answers_ends_unidentified_at_its_bound() {
+        let hung = run_bounded_stdout(
+            "sh",
+            &["-c", "exec sleep 3600"],
+            &[],
+            std::time::Duration::from_millis(200),
+        );
+        assert_eq!(hung, None);
+        let bound = std::time::Duration::from_millis(POSIX_IDENTITY_READ_TIMEOUT_MS);
+        assert_eq!(
+            run_bounded_stdout("sh", &["-c", "echo answered"], &[], bound).as_deref(),
+            Some("answered\n")
+        );
+        assert_eq!(
+            run_bounded_stdout("sh", &["-c", "exit 1"], &[], bound),
+            None
+        );
+        assert_eq!(POSIX_IDENTITY_READ_TIMEOUT_MS, 5_000);
     }
 
     #[cfg(target_os = "linux")]

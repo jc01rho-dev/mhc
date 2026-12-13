@@ -49,6 +49,7 @@ fn text(path: &Path) -> String {
 }
 fn rule(pattern: &str, action: Action) -> Rule {
     Rule {
+        preset: false,
         permission: "external_directory".into(),
         pattern: pattern.into(),
         action,
@@ -65,6 +66,7 @@ fn decide(service: &PermissionService, request: &PermissionRequest) -> Action {
     let options = DecisionOptions {
         rule_aliases: request.rule_aliases.clone(),
         original_paths: request.original_paths.clone(),
+        ..Default::default()
     };
     let mut action = Action::Allow;
     for pattern in &request.patterns {

@@ -188,7 +188,7 @@ fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_logger()
         "method": "notifications/message",
         "params": {"level": "warning", "data": "PRIVATE_SERVER_LOG_CANARY", "logger": "PRIVATE_LOGGER_CANARY"},
     });
-    let safe = sanitize_modern_message(&message).unwrap().unwrap();
+    let safe = sanitize_modern_message(&message, false).unwrap().unwrap();
     assert_eq!(
         safe,
         json!({
@@ -200,8 +200,9 @@ fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_logger()
     assert!(!safe.to_string().contains("CANARY"));
 }
 
-/// modern/transport.test.ts "delivers JSON-RPC errors as messages rather than transport errors": the error keeps
-/// its id and code, loses `data`, and no remote text survives.
+/// modern/transport.test.ts "delivers JSON-RPC errors as messages rather than transport errors (%s)" (MCP
+/// conformance D-26): the error keeps its id and code and never the server's `data`; only an open operation keeps
+/// the server's message, a private one (it sent an input answer) keeps no server text.
 #[test]
 fn delivers_json_rpc_errors_as_messages_rather_than_transport_errors() {
     let error = json!({
@@ -209,12 +210,34 @@ fn delivers_json_rpc_errors_as_messages_rather_than_transport_errors() {
         "id": 1,
         "error": {"code": -32022, "message": "REMOTE_ERROR_CANARY", "data": {"supported": ["PRIVATE_DATA_CANARY"]}},
     });
-    let safe = sanitize_modern_message(&error).unwrap().unwrap();
-    assert_eq!(safe["jsonrpc"], "2.0");
-    assert_eq!(safe["id"], 1);
-    assert_eq!(safe["error"]["code"], -32022);
-    assert!(safe["error"].get("data").is_none());
-    assert!(!safe.to_string().contains("CANARY"));
+    for private in [false, true] {
+        let safe = sanitize_modern_message(&error, private).unwrap().unwrap();
+        assert_eq!(safe["jsonrpc"], "2.0");
+        assert_eq!(safe["id"], 1);
+        assert_eq!(safe["error"]["code"], -32022);
+        assert!(!safe.to_string().contains("PRIVATE_DATA_CANARY"));
+        if private {
+            assert!(!safe.to_string().contains("CANARY"));
+        } else {
+            assert_eq!(safe["error"]["message"], "REMOTE_ERROR_CANARY");
+        }
+    }
+}
+
+/// modern/diagnostics.ts `boundServerText`: control characters become one space, the text is cut to the limit,
+/// and blank text is none.
+#[test]
+fn server_text_is_printable_and_bounded() {
+    use maho_ext_mcp::modern::diagnostics::bound_server_text;
+    assert_eq!(
+        bound_server_text("bad\u{0}\u{1}input\n", 500).as_deref(),
+        Some("bad input")
+    );
+    assert_eq!(bound_server_text(" \u{7} ", 500), None);
+    assert_eq!(
+        bound_server_text(&"x".repeat(600), 500).map(|text| text.len()),
+        Some(500)
+    );
 }
 
 /// modern/transport.test.ts "consumes chunked SSE with multiline data and delivers the final response": a progress
@@ -224,12 +247,12 @@ fn consumes_chunked_sse_progress_and_final_response_unchanged() {
     let notification =
         json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}});
     assert_eq!(
-        sanitize_modern_message(&notification).unwrap(),
+        sanitize_modern_message(&notification, false).unwrap(),
         Some(notification.clone())
     );
     let reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"resultType": "complete", "text": "\u{D55C}\u{AE00}"}});
     assert_eq!(
-        sanitize_modern_message(&reply).unwrap(),
+        sanitize_modern_message(&reply, false).unwrap(),
         Some(reply.clone())
     );
 }
@@ -239,7 +262,7 @@ fn consumes_chunked_sse_progress_and_final_response_unchanged() {
 #[test]
 fn malformed_progress_notifications_are_dropped() {
     let progress = json!({"jsonrpc": "2.0", "method": "notifications/progress"});
-    assert_eq!(sanitize_modern_message(&progress).unwrap(), None);
+    assert_eq!(sanitize_modern_message(&progress, false).unwrap(), None);
 }
 
 /// modern-mrtr-transport.test.ts "stdio cancels only the live round once and drops completed or cancelled replies
@@ -252,7 +275,7 @@ fn delivered_progress_keeps_only_token_and_progress() {
         "params": {"progressToken": 2, "progress": 1},
     });
     assert_eq!(
-        sanitize_modern_message(&progress).unwrap(),
+        sanitize_modern_message(&progress, false).unwrap(),
         Some(progress.clone())
     );
 }

@@ -27,7 +27,9 @@ pub fn js_runtime_label(node_version: &str, bun_version: Option<&str>) -> String
 }
 
 /// Identity of the bun/node binary the native JS kernel spawns, probed with `--version` on PATH.
-/// Native counterpart of `jsRuntimeInfo()` reading `process.versions` in the host process.
+/// Native counterpart of `jsRuntimeInfo()` reading `process.versions` in the host process. The
+/// probe is shared with the interpreter detector's host-process `(path, mtime)` cache (senpi#8110),
+/// so a later registration in this process spawns nothing for an unchanged binary.
 pub fn probe_js_runtime_info(
     environment: &std::collections::HashMap<String, String>,
 ) -> EvalRuntimeInfo {
@@ -39,6 +41,10 @@ pub fn probe_js_runtime_info(
             &cwd,
             cfg!(windows),
         )?;
+        let cache = &crate::interpreters::probe_cache::DEFAULT_INTERPRETER_PROBE_CACHE;
+        if let Some(version) = cache.peek(&path, &[]).filter(|version| !version.is_empty()) {
+            return Some((version, path.to_string_lossy().into_owned()));
+        }
         let output = std::process::Command::new(&path)
             .arg("--version")
             .output()
@@ -48,7 +54,11 @@ pub fn probe_js_runtime_info(
             .trim()
             .trim_start_matches('v')
             .to_owned();
-        (!version.is_empty()).then(|| (version, path.to_string_lossy().into_owned()))
+        if version.is_empty() {
+            return None;
+        }
+        cache.record(&path, &[], version.clone());
+        Some((version, path.to_string_lossy().into_owned()))
     };
     match probe("bun") {
         Some((version, path)) => js_runtime_info("", Some(&version), &path),

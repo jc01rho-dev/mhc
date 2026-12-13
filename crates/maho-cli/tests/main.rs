@@ -24,6 +24,8 @@ pub mod clipboard_image;
 pub mod codemode_services;
 #[path = "config.rs"]
 pub mod config;
+#[path = "credential_notice_keyed_ids.rs"]
+pub mod credential_notice_keyed_ids;
 #[path = "credentials.rs"]
 pub mod credentials;
 #[cfg(feature = "omo")]
@@ -96,6 +98,8 @@ pub mod kill_guard_command;
 pub mod lane38_process_boundary_probe;
 #[path = "list_models.rs"]
 pub mod list_models;
+#[path = "main_early_exit.rs"]
+pub mod main_early_exit;
 #[path = "management_http.rs"]
 pub mod management_http;
 #[path = "mcp_local_presenter.rs"]

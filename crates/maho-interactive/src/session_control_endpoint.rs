@@ -282,7 +282,13 @@ async fn open_endpoint(
     let closed_server = server.clone();
     cleanups.push(Box::pin(async move { closed_server.close().await }));
     header_durable.await.map_err(|error| error.to_string())??;
-    let entry = register_tui_endpoint(agent_dir, &socket, &instance_id).await?;
+    let held = maho_rpc::host_tui_session_record::TuiEndpointSession {
+        id: session.session_id(),
+        path: session.session_file(),
+        name: session.session_name(),
+        cwd: Some(session.cwd()),
+    };
+    let entry = register_tui_endpoint(agent_dir, &socket, &instance_id, Some(&held)).await?;
     let unregistered = entry.clone();
     cleanups.push(Box::pin(async move {
         unregister_tui_endpoint(&unregistered).await;
@@ -322,7 +328,8 @@ async fn open_endpoint(
         armed.await;
         armed_endpoint.wake("inbox");
     });
-    // Other terminals' dead records are nothing a sender reads: reaped after activation, off the path.
+    // Other terminals' dead records can still name a session its next run needs, so the sweep keeps those; the ones
+    // that name nothing are reaped here, off the path (senpi#2680).
     let gc_dir = agent_dir.clone();
     tokio::spawn(async move {
         tokio::task::yield_now().await;
@@ -330,6 +337,7 @@ async fn open_endpoint(
             std::path::Path::new(&gc_dir),
             &maho_rpc::host_gc::HostGcOptions {
                 kinds: Some(vec![maho_rpc::host_endpoints::EndpointKind::Tui]),
+                keep_dead_naming_sessions: true,
                 ..Default::default()
             },
         )

@@ -13,8 +13,14 @@ async fn native_permission_factory_enforces_provider_tool_admission() {
         std::fs::create_dir(&agent_dir).expect("agent directory");
         std::fs::write(
             agent_dir.join("settings.json"),
-            serde_json::json!({"permission":{"read":if allowed { "allow" } else { "ask" }}})
-                .to_string(),
+            // senpi decide-target `userChosen` includes the default layer (nobody picked a preset), so a
+            // settings ask under the default full-access preset collapses to allow; the admission is checked
+            // under a `workspace` preset, which keeps asks.
+            serde_json::json!({
+                "permissionPreset": "workspace",
+                "permission": {"read": if allowed { "allow" } else { "ask" }},
+            })
+            .to_string(),
         )
         .expect("permission rules");
         let path = directory

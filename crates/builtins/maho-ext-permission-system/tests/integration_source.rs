@@ -60,6 +60,7 @@ async fn parsed_tools_persist_always_approval_across_service_reconstruction()
                     .always
                     .iter()
                     .map(|pattern| Rule {
+                        preset: false,
                         permission: permission.into(),
                         pattern: pattern.clone(),
                         action: Action::Allow

@@ -245,7 +245,10 @@ impl CurrentLookup {
         let client = entry.connection.client().ok()?;
         let modern = catalog.modern || crate::modern::request::is_modern_mcp_client(&client);
         let timeout = std::time::Duration::from_secs_f64(
-            server_config.request_timeout_ms.unwrap_or(30000.0) / 1000.0,
+            server_config
+                .request_timeout_ms
+                .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
+                / 1000.0,
         );
         let tools = catalog
             .tools

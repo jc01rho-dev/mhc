@@ -36,6 +36,7 @@ fn transport(url: url::Url) -> ModernHttpTransport {
         BTreeMap::new(),
         ModernClientInfo {
             name: "test".into(),
+            title: None,
             version: "1".into(),
         },
         json!({}),

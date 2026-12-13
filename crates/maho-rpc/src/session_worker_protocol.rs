@@ -244,6 +244,11 @@ pub enum HostToSessionWorker {
         request: u64,
         engine: String,
     },
+    /// The callers' half of the worker session's telemetry decision (senpi#7446), as the host recomputes it.
+    TelemetryCallers {
+        request: u64,
+        verdict: maho_core::telemetry_consent::TelemetryCallersVerdict,
+    },
     /// Sent even when the record already names it: only the worker sees its live session (senpi#2842).
     PermissionPreset {
         request: u64,
@@ -470,6 +475,11 @@ pub fn profile_to_wire(
     if let Some(auto_title) = profile.runtime.auto_title {
         value["autoTitle"] = auto_title.into();
     }
+    if let Some(consent) = profile.telemetry_consent
+        && let Ok(consent) = serde_json::to_value(consent)
+    {
+        value["telemetryConsent"] = consent;
+    }
     if let Some(path) = &profile.session_path {
         value["sessionPath"] = path.clone().into();
     }
@@ -501,6 +511,12 @@ pub fn profile_to_wire(
     }
     if let Some(env) = &profile.session_env {
         value["sessionEnv"] = serde_json::json!(env);
+    }
+    if let Some(persona) = &profile.persona {
+        value["persona"] = serde_json::json!(persona);
+    }
+    if profile.memory_only {
+        value["persistence"] = "none".into();
     }
     if let Some(endpoint) = &profile.holder_endpoint {
         let mut holder = serde_json::Map::new();
@@ -544,13 +560,20 @@ pub fn profile_from_wire(
         }
         None => None,
     };
+    let telemetry_consent = value.get("telemetryConsent").and_then(|consent| {
+        serde_json::from_value::<maho_core::telemetry_consent::TelemetryConsent>(consent.clone())
+            .ok()
+    });
     Ok(crate::session_registry::RpcSessionLaunchProfile {
+        telemetry_consent,
         runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
             cwd,
             permission_preset: text("permissionPreset"),
             creation_model,
             initial_thinking_level: text("initialThinkingLevel"),
             auto_title: value.get("autoTitle").and_then(serde_json::Value::as_bool),
+            telemetry_consent,
+            telemetry_callers: None,
             prompt_size_inventory: None,
         },
         session_path: text("sessionPath"),
@@ -596,6 +619,8 @@ pub fn profile_from_wire(
             .get("spawnedBy")
             .and_then(|ancestry| serde_json::from_value(ancestry.clone()).ok()),
         session_start_reason: None,
+        persona: crate::session_persona::parse_session_persona(value.get("persona")),
+        memory_only: value.get("persistence").and_then(serde_json::Value::as_str) == Some("none"),
         speculative: false,
     })
 }
@@ -850,6 +875,8 @@ mod tests {
                 creation_model: Some(("faux".into(), "m".into())),
                 initial_thinking_level: Some("high".into()),
                 auto_title: Some(false),
+                telemetry_consent: None,
+                telemetry_callers: None,
                 prompt_size_inventory: None,
             },
             session_path: Some("/w/s.jsonl".into()),
@@ -877,7 +904,14 @@ mod tests {
                 task_id: "t".into(),
             }),
             session_start_reason: None,
+            persona: Some(crate::session_persona::SessionPersona {
+                append_system_prompt: Some("be brief".into()),
+                tools: Some(vec![]),
+                exclude_tools: Some(vec!["write".into()]),
+            }),
+            memory_only: true,
             speculative: false,
+            telemetry_consent: None,
         };
         assert_eq!(
             profile_from_wire(&profile_to_wire(&profile)).unwrap(),

@@ -3,11 +3,12 @@
 
 use super::context_support::{TestSession, context_with_ui};
 use maho_ext_api::{
-    ExtensionUi, ExtensionUiDialogOptions, JsonValue, NotificationType, Theme, UiFuture,
+    ExtensionUi, ExtensionUiDialogOptions, JsonValue, NotificationType, PermissionPromptPreview,
+    PermissionPromptTargetKind, Theme, UiFuture,
 };
 use maho_ext_permission_system::{
     parsers::{PermissionRequest, create_builtin_parser_registry},
-    prompt::show_permission_prompt,
+    prompt::{show_permission_prompt, show_permission_prompt_with_pending, structured_request},
     types::{Reply, Request, RequestTool, WiderAlways},
 };
 use serde_json::json;
@@ -132,6 +133,89 @@ async fn permission_dialog_binds_the_call_it_approves() {
     assert_eq!(dialogs.len(), 1);
     assert_eq!(dialogs[0].tool_call_id.as_deref(), Some("call-1"));
     assert_eq!(dialogs[0].parent_tool_call_id.as_deref(), Some("eval-1"));
+}
+
+#[tokio::test]
+async fn permission_dialog_carries_the_request_as_fields_on_the_choice_and_the_feedback_prompt() {
+    let ui = Arc::new(RecordingUi::new(Some("Deny with feedback")));
+    show_permission_prompt_with_pending(&ui_context(ui.clone()), &request(), 3).await;
+    let dialogs = ui.dialogs();
+    assert_eq!(dialogs.len(), 2);
+    for dialog in &dialogs {
+        let fields = dialog
+            .permission_request
+            .as_ref()
+            .expect("permission request");
+        assert_eq!(fields.permission, "bash");
+        assert_eq!(fields.patterns, vec!["git commit"]);
+        assert_eq!(fields.always, vec!["git *"]);
+        assert_eq!(fields.target.kind, PermissionPromptTargetKind::Command);
+        assert_eq!(fields.target.values, vec!["git commit -m test"]);
+        assert_eq!(
+            fields.preview,
+            Some(PermissionPromptPreview {
+                language: "bash".into(),
+                text: "git commit -m test".into(),
+            })
+        );
+        assert_eq!(fields.pending_reject_count, 3);
+    }
+}
+
+#[test]
+fn the_fields_name_what_each_kind_of_call_acts_on() {
+    let ask = |permission: &str, patterns: &[&str], metadata: serde_json::Value| {
+        Request::new(
+            "permission-1".into(),
+            "session-1".into(),
+            permission.into(),
+            patterns
+                .iter()
+                .map(|pattern| (*pattern).to_owned())
+                .collect(),
+            Vec::new(),
+            metadata.as_object().cloned().expect("object"),
+        )
+    };
+    let bash = structured_request(
+        &ask(
+            "bash",
+            &["ls"],
+            json!({"command": "ls", "description": "list files"}),
+        ),
+        0,
+    );
+    assert_eq!(bash.description.as_deref(), Some("list files"));
+    let edit = structured_request(&ask("edit", &["a.rs"], json!({"filepath": "a.rs"})), 0);
+    assert_eq!(edit.target.kind, PermissionPromptTargetKind::File);
+    assert_eq!(edit.target.values, vec!["a.rs"]);
+    assert_eq!(edit.description, None);
+    assert_eq!(edit.preview, None);
+    let unnamed = structured_request(&ask("read", &["*"], json!({})), 0);
+    assert_eq!(unnamed.target.kind, PermissionPromptTargetKind::Path);
+    assert!(unnamed.target.values.is_empty());
+    let eval = structured_request(
+        &ask("eval", &["*"], json!({"code": "1 + 1", "language": "js"})),
+        0,
+    );
+    assert_eq!(eval.target.kind, PermissionPromptTargetKind::Tool);
+    assert_eq!(eval.target.values, vec!["eval"]);
+    assert_eq!(
+        eval.preview,
+        Some(PermissionPromptPreview {
+            language: "js".into(),
+            text: "1 + 1".into(),
+        })
+    );
+    let mut outside = ask("external_directory", &["/tmp/outside.txt"], json!({}));
+    outside.original_paths = Some(vec!["~/alias.txt".into()]);
+    let outside = structured_request(&outside, 0);
+    assert_eq!(outside.target.kind, PermissionPromptTargetKind::Directory);
+    assert_eq!(outside.target.values, vec!["/tmp/outside.txt"]);
+    assert_eq!(
+        outside.requested_paths,
+        Some(vec!["~/alias.txt".to_owned()])
+    );
 }
 
 #[tokio::test]

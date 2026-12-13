@@ -38,6 +38,10 @@ struct Options {
     legacy: bool,
     sse: bool,
     headers: Option<BTreeMap<String, String>>,
+    /// A `tools/call` without this (lowercase) header is answered with HeaderMismatch (-32020).
+    required_header: Option<&'static str>,
+    /// A `tools/call` is answered with this JSON-RPC error object.
+    call_error: Option<Value>,
 }
 
 /// fixtures/header-http-server.ts `openHeaderFixture`.
@@ -102,11 +106,13 @@ async fn open_header_fixture(tools: Vec<Value>, options: Options) -> Fixture {
     let tools = Arc::new(Mutex::new(tools));
     let (seen, listed, legacy, sse) =
         (requests.clone(), tools.clone(), options.legacy, options.sse);
+    let (required_header, call_error) = (options.required_header, options.call_error.clone());
     let app = Router::new().route(
         "/mcp",
         post(move |headers: HeaderMap, Json(message): Json<Value>| {
-            let (seen, listed) = (seen.clone(), listed.clone());
+            let (seen, listed, call_error) = (seen.clone(), listed.clone(), call_error.clone());
             async move {
+                let missing_required = required_header.is_some_and(|name| !headers.contains_key(name));
                 let headers = headers
                     .iter()
                     .filter_map(|(name, value)| {
@@ -121,6 +127,14 @@ async fn open_header_fixture(tools: Vec<Value>, options: Options) -> Fixture {
                 if method == "server/discover" && legacy {
                     let body = json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32601,"message":"Unknown"}});
                     return (StatusCode::BAD_REQUEST, [(CONTENT_TYPE, "application/json")], body.to_string()).into_response();
+                }
+                if method == "tools/call" && missing_required {
+                    let body = json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32020,"message":"Header mismatch"}});
+                    return (StatusCode::BAD_REQUEST, [(CONTENT_TYPE, "application/json")], body.to_string()).into_response();
+                }
+                if let Some(error) = call_error.filter(|_| method == "tools/call") {
+                    let body = json!({"jsonrpc":"2.0","id":message["id"],"error":error});
+                    return (StatusCode::OK, [(CONTENT_TYPE, "application/json")], body.to_string()).into_response();
                 }
                 if method == "notifications/initialized" {
                     return StatusCode::ACCEPTED.into_response();
@@ -558,10 +572,134 @@ async fn rejects_a_present_argument_that_is_not_a_valid_boolean_string_false() {
     rejects_invalid_argument("boolean", json!("false")).await;
 }
 
-/// 4192-parameter-headers.test.ts: "rejects a present argument that is not a valid %s" (["string", null])
+/// 4192-parameter-headers.test.ts: "omits the header for a null annotated argument and sends the call" (MCP
+/// conformance D-27: for a null value the client omits the header and still sends the request).
 #[tokio::test]
-async fn rejects_a_present_argument_that_is_not_a_valid_string_null() {
-    rejects_invalid_argument("string", Value::Null).await;
+async fn omits_the_header_for_a_null_annotated_argument_and_sends_the_call() {
+    let fixture = open_header_fixture(
+        vec![json!({
+            "name": "echo",
+            "inputSchema": {"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}},
+        })],
+        Options::default(),
+    )
+    .await;
+    fixture.list_tools().await;
+    fixture
+        .call_tool("echo", Some(json!({"region": null})))
+        .await
+        .expect("callTool");
+    let wire = fixture.last();
+    assert_eq!(wire.message["method"], "tools/call");
+    assert_eq!(header(&wire, "mcp-param-region"), None);
+    fixture.close().await;
+}
+
+fn annotated_echo() -> Value {
+    json!({
+        "name": "echo",
+        "inputSchema": {"type": "object", "properties": {"region": {"type": "string", "x-mcp-header": "Region"}}},
+    })
+}
+
+/// modern-header-mismatch-retry.test.ts "re-lists tools once and resends after a HeaderMismatch" (MCP conformance
+/// D-28): after a server adds an x-mcp-header annotation, a -32020 answer makes the client list tools again and
+/// resend once with the header.
+#[tokio::test]
+async fn re_lists_tools_once_and_resends_after_a_header_mismatch() {
+    let fixture = open_header_fixture(
+        vec![json!({"name": "echo", "inputSchema": {"type": "object"}})],
+        Options {
+            required_header: Some("mcp-param-region"),
+            ..Default::default()
+        },
+    )
+    .await;
+    fixture.list_tools().await;
+    fixture.tools.lock().unwrap()[0] = annotated_echo();
+    let before = fixture.requests().len();
+    fixture
+        .call_tool("echo", Some(json!({"region": "eu"})))
+        .await
+        .expect("callTool");
+    let wire: Vec<Wire> = fixture.requests().split_off(before);
+    let methods: Vec<&str> = wire
+        .iter()
+        .map(|wire| wire.message["method"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(methods, ["tools/call", "tools/list", "tools/call"]);
+    assert_eq!(header(&wire[2], "mcp-param-region"), Some("eu"));
+    assert_ne!(wire[0].message["id"], wire[2].message["id"]);
+    fixture.close().await;
+}
+
+/// modern-header-mismatch-retry.test.ts "stops after one re-list when the server keeps answering HeaderMismatch"
+/// (D-28): the retry is bounded to one re-list and one resend; the second -32020 is the server error.
+#[tokio::test]
+async fn stops_after_one_re_list_when_the_server_keeps_answering_header_mismatch() {
+    let fixture = open_header_fixture(
+        vec![json!({"name": "echo", "inputSchema": {"type": "object"}})],
+        Options {
+            required_header: Some("mcp-param-region"),
+            ..Default::default()
+        },
+    )
+    .await;
+    fixture.list_tools().await;
+    let before = fixture.requests().len();
+    let error = fixture
+        .call_tool("echo", Some(json!({"region": "eu"})))
+        .await
+        .expect_err("the second HeaderMismatch fails the call");
+    let mrtr = maho_ext_mcp::modern::errors::as_mcp_mrtr_error(&error).expect("an MRTR failure");
+    assert_eq!(
+        mrtr.code,
+        maho_ext_mcp::modern::errors::McpMrtrErrorCode::ServerError
+    );
+    assert_eq!(mrtr.remote_code, Some(-32020));
+    let methods: Vec<String> = fixture
+        .requests()
+        .split_off(before)
+        .iter()
+        .map(|wire| {
+            wire.message["method"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(methods, ["tools/call", "tools/list", "tools/call"]);
+    fixture.close().await;
+}
+
+/// modern-error-surface.test.ts "surfaces a modern server's JSON-RPC error message for an open operation" (MCP
+/// conformance D-26): the server's code and message reach the caller; its error.data never does.
+#[tokio::test]
+async fn surfaces_a_modern_servers_json_rpc_error_message_for_an_open_operation() {
+    let fixture = open_header_fixture(
+        vec![json!({"name": "nope", "inputSchema": {"type": "object"}})],
+        Options {
+            call_error: Some(
+                json!({"code": -32602, "message": "Unknown tool: nope", "data": {"secret": "DATA_MARKER"}}),
+            ),
+            ..Default::default()
+        },
+    )
+    .await;
+    fixture.list_tools().await;
+    let error = fixture
+        .call_tool("nope", None)
+        .await
+        .expect_err("the server error fails the call");
+    let mrtr = maho_ext_mcp::modern::errors::as_mcp_mrtr_error(&error).expect("an MRTR failure");
+    assert_eq!(
+        mrtr.code,
+        maho_ext_mcp::modern::errors::McpMrtrErrorCode::ServerError
+    );
+    assert_eq!(mrtr.remote_code, Some(-32602));
+    assert_eq!(mrtr.remote_message.as_deref(), Some("Unknown tool: nope"));
+    assert!(!format!("{error:?}").contains("DATA_MARKER"));
+    fixture.close().await;
 }
 
 /// 4192-parameter-headers.test.ts: "leaves legacy HTTP catalogs and parameter-header behavior unchanged"
@@ -585,4 +723,54 @@ async fn leaves_legacy_http_catalogs_and_parameter_header_behavior_unchanged() {
         .expect("callTool");
     assert_eq!(header(&fixture.last(), "mcp-param-text"), None);
     fixture.close().await;
+}
+
+// client-identity.test.ts (D-37): initialize and every modern request carry the application's name, title and
+// version, never `senpi-mcp-client` `0.0.0`.
+fn assert_application_identity(client_info: &Value) {
+    assert_eq!(
+        client_info["version"],
+        maho_core::engine_build_identity::ENGINE_VERSION
+    );
+    assert_eq!(client_info["name"], maho_core::config::app_name());
+    assert_eq!(client_info["title"], maho_core::config::app_title());
+    assert_ne!(client_info["name"], "senpi-mcp-client");
+}
+
+#[tokio::test]
+async fn legacy_initialize_and_modern_requests_report_the_application_identity() {
+    let legacy = open_header_fixture(
+        vec![json!({"name": "echo", "inputSchema": {"type": "object"}})],
+        Options {
+            legacy: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let initialize = legacy
+        .requests()
+        .into_iter()
+        .find(|wire| wire.message["method"] == "initialize")
+        .expect("initialize on the wire");
+    assert_application_identity(&initialize.message["params"]["clientInfo"]);
+    legacy.close().await;
+
+    let modern = open_header_fixture(
+        vec![json!({"name": "echo", "inputSchema": {"type": "object"}})],
+        Options::default(),
+    )
+    .await;
+    modern.list_tools().await;
+    modern.call_tool("echo", None).await.expect("callTool");
+    for method in ["server/discover", "tools/call"] {
+        let wire = modern
+            .requests()
+            .into_iter()
+            .find(|wire| wire.message["method"] == method)
+            .expect("request on the wire");
+        assert_application_identity(
+            &wire.message["params"]["_meta"]["io.modelcontextprotocol/clientInfo"],
+        );
+    }
+    modern.close().await;
 }
