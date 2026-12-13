@@ -361,6 +361,9 @@ impl HttpClient for InlineService {
                         }
                     ),
                 )
+            } else if path.starts_with("/v1/sync/batches?") {
+                // The pull's batch page: nothing past the cursor.
+                (200, r#"{"entries":[]}"#.to_string())
             } else if path == "/v1/sync/batches" {
                 let body: Value =
                     serde_json::from_slice(request.body.as_deref().unwrap_or_default())
