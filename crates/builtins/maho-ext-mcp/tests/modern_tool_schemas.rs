@@ -328,3 +328,27 @@ async fn sends_exactly_the_model_arguments_after_validation_and_exposure() {
     assert_eq!(fixture.peer.requests.lock().unwrap().len(), 1);
     fixture.peer.close().await;
 }
+
+/// senpi#7229: an invalid schema no longer hides its siblings at catalog build time. The entry is offered, and the
+/// schema compiles on first use, so one bad tool cannot remove a whole server's tools from the catalogue.
+#[test]
+fn an_invalid_schema_keeps_its_siblings_in_the_catalogue() {
+    use maho_ext_mcp::modern::tool_schema::{
+        compile_modern_schema, has_supported_modern_tool_schemas,
+    };
+    let tools = vec![
+        json!({"name":"good","inputSchema":{"type":"object","properties":{"a":{"type":"string"}}}}),
+        // A tuple `items` is only legal under a draft that declares it; 2020-12 replaced it with `prefixItems`.
+        json!({"name":"bad","inputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"array","items":[{"type":"number"}]}}),
+    ];
+    // A catalog read keeps both: nothing is compiled while the catalogue is built.
+    let cache = maho_ext_mcp::catalog_cache::normalize_cache_file(&json!({
+        "version": 1,
+        "servers": {"s": {"configHash": "h", "fetchedAt": 1, "modern": true, "tools": tools}},
+    }));
+    assert_eq!(cache.servers["s"].tools.len(), 2);
+    // The good schema compiles; the bad one fails with its own code, and is refused on first use.
+    assert!(has_supported_modern_tool_schemas(&tools[0]));
+    assert!(!has_supported_modern_tool_schemas(&tools[1]));
+    assert!(compile_modern_schema(&tools[1]["inputSchema"]).is_err());
+}

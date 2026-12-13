@@ -45,6 +45,19 @@ pub enum McpServiceError {
     #[error(transparent)]
     Extension(#[from] maho_ext_api::ExtensionFailure),
 }
+impl McpServiceError {
+    /// The cause chain of a failure the caller may classify (senpi#7498): a reconnect that needed sign-in surfaces
+    /// as the auth failure inside it, whichever wrapper it arrived in.
+    pub fn mcp_failure_cause(&self) -> Option<&crate::errors::McpError> {
+        match self {
+            Self::Connection(error) => Some(error),
+            Self::SessionConnection(
+                crate::service_connection::SessionConnectionError::Connection(error),
+            ) => Some(error),
+            _ => None,
+        }
+    }
+}
 /// Native equivalent of upstream's MCP-owned `nativeToolSearch` gate. The resolved
 /// `settings.nativeToolSearch` lives behind the service's async mutex, but the shared
 /// tool-search adapter asks for it synchronously (`isMcpNativeToolSearchEnabled`), so
@@ -89,6 +102,8 @@ pub struct McpRegistrationInputs {
     pub tool_search:
         Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 }
+/// How many credential re-keys a manual reconnect follows before it gives up and names the way back (senpi#7648).
+const MAX_RECONNECT_REKEY_HOPS: usize = 3;
 pub struct McpService {
     pub registry: Arc<HostMcpRegistry>,
     pub config: Option<ResolvedMcpConfig>,
@@ -1372,18 +1387,52 @@ impl McpService {
         Ok(())
     }
     pub async fn reconnect_server(&self, name: &str) -> Result<(), McpServiceError> {
-        let connection = self.connections.get(name).ok_or_else(|| {
-            crate::errors::McpError::new(
-                crate::errors::McpErrorKind::Connect,
-                format!("Unknown MCP server: {name}"),
-            )
-        })?;
-        if let Some(shared) = &connection.shared {
-            shared.renew().await?;
-        } else if let Some(reconnect) = &connection.reconnect {
-            reconnect.reconnect_now().await?;
+        // senpi#7650/#7655/#7663: a credentials re-key retires the connection a manual reconnect acts on, and a
+        // reconnect on a retired connection answers quietly. Every connection takes the same path: act on the current
+        // one, and when a re-key lands during the attempt, follow the connection that is current and act again, a
+        // bounded number of times. Past the bound the reconnect says so instead of acting on a moving target.
+        let mut connection = self.current_connection(name)?;
+        for hop in 1..=MAX_RECONNECT_REKEY_HOPS {
+            if !connection.credentials_current() {
+                self.resync_current_config().await?;
+                connection = self.current_connection(name)?;
+            }
+            let result = if let Some(shared) = &connection.shared {
+                shared.renew().await
+            } else if let Some(reconnect) = &connection.reconnect {
+                reconnect.reconnect_now().await
+            } else {
+                Ok(())
+            };
+            let next = self.current_connection(name)?;
+            if (next.credentials_current)() && Arc::ptr_eq(&next.entry, &connection.entry) {
+                return result.map_err(Into::into);
+            }
+            if hop == MAX_RECONNECT_REKEY_HOPS {
+                return Err(crate::errors::McpError::new(
+                    crate::errors::McpErrorKind::Connect,
+                    format!("MCP server {name} kept re-keying its credentials during the reconnect ({hop} times in a row); run /mcp reconnect {name} again."),
+                )
+                .into());
+            }
+            // A re-key landed during the attempt and retired the connection it acted on: its outcome describes a dead
+            // transport, so the next hop acts on the live one.
+            self.resync_current_config().await?;
+            connection = self.current_connection(name)?;
         }
         Ok(())
+    }
+    /// The connection `name` maps to now (upstream `#entryForName`).
+    fn current_connection(&self, name: &str) -> Result<McpSessionConnection, McpServiceError> {
+        self.connections.get(name).cloned().ok_or_else(|| {
+            crate::errors::McpError::new(
+                crate::errors::McpErrorKind::Connect,
+                format!(
+                    "MCP server {name} is no longer configured; there is nothing to reconnect."
+                ),
+            )
+            .into()
+        })
     }
     /// Upstream `getAuthTarget`: what `/mcp auth*` needs for a configured server.
     pub fn auth_target(&self, name: &str) -> Option<McpAuthTarget> {

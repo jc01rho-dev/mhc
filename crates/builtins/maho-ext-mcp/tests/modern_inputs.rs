@@ -241,8 +241,8 @@ fn loopback_elicitation_urls_are_allowed() {
     }
 }
 
-/// modern-mrtr.test.ts "modern diagnostic messages are suppressed before consent reaches the logger": the
-/// server's `notifications/message` is replaced before admission, so no canary survives.
+/// modern-mrtr.test.ts "modern diagnostic messages are suppressed before consent reaches the logger": a private
+/// operation (it sent an input answer) replaces the server's `notifications/message`, so no canary survives.
 #[test]
 fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_logger() {
     let message = json!({
@@ -250,7 +250,7 @@ fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_logger()
         "method": "notifications/message",
         "params": {"level": "warning", "data": "PRIVATE_SERVER_LOG_CANARY", "logger": "PRIVATE_LOGGER_CANARY"},
     });
-    let safe = sanitize_modern_message(&message, false).unwrap().unwrap();
+    let safe = sanitize_modern_message(&message, true).unwrap().unwrap();
     assert_eq!(
         safe,
         json!({
@@ -260,6 +260,49 @@ fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_logger()
         })
     );
     assert!(!safe.to_string().contains("CANARY"));
+}
+
+/// senpi#7883 (`progress-logging.test.ts`): an open operation keeps the server's log message, its protocol level and
+/// its logger name; anything else becomes `info`, and a structured payload is serialized as text.
+#[test]
+fn open_operations_keep_the_server_log_level_and_text() {
+    let message = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {"level": "warning", "data": "tool finished", "logger": "server.tools"},
+    });
+    assert_eq!(
+        sanitize_modern_message(&message, false).unwrap().unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {"level": "warning", "logger": "server.tools", "data": "tool finished"},
+        })
+    );
+    let unknown_level = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {"level": "verbose", "data": {"attempt": 3}},
+    });
+    assert_eq!(
+        sanitize_modern_message(&unknown_level, false)
+            .unwrap()
+            .unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {"level": "info", "data": "{\"attempt\":3}"},
+        })
+    );
+    // Bounded: a hostile payload cannot reach the log unbounded.
+    let huge = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {"level": "error", "data": "x".repeat(5000)},
+    });
+    let safe = sanitize_modern_message(&huge, false).unwrap().unwrap();
+    let text = safe["params"]["data"].as_str().unwrap();
+    assert!(text.chars().count() <= 2000, "{}", text.chars().count());
 }
 
 /// modern/transport.test.ts "delivers JSON-RPC errors as messages rather than transport errors (%s)" (MCP

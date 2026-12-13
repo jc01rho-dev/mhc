@@ -550,3 +550,96 @@ async fn wire_status_reports_the_failed_connection_last_error() {
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }
+
+/// senpi#7271: disposal waits for a startup continuation still in flight within the disposal deadline; it is never
+/// reported as settled, and the wait is abandoned, not skipped, when the deadline passes.
+#[tokio::test]
+async fn disposal_waits_for_a_pending_startup_continuation() {
+    let deferred = maho_ext_mcp::startup_race::McpDeferredAttach::default();
+    let settled = Arc::new(tokio::sync::Notify::new());
+    let signal = settled.clone();
+    deferred.track(async move {
+        signal.notified().await;
+    });
+    assert_eq!(
+        deferred.settled(std::time::Duration::from_millis(50)).await,
+        maho_ext_mcp::startup_race::McpStartupRaceResult::Timeout,
+        "a pending continuation is not settled"
+    );
+    settled.notify_one();
+    assert_eq!(
+        deferred.settled(std::time::Duration::from_secs(5)).await,
+        maho_ext_mcp::startup_race::McpStartupRaceResult::Settled
+    );
+}
+
+/// senpi#7650/#7655/#7663: reconnecting an OAuth server whose saved sign-in is gone reports needs_auth with the way
+/// back, never a retired connection's state or a generic failure.
+#[tokio::test]
+async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let declaration = maho_ext_api::RegisteredMcpServerDeclaration {
+        name: "oauth-gone".into(),
+        config: maho_ext_api::McpServerDeclaration {
+            transport: Some(maho_ext_api::McpTransport::Http),
+            url: Some("http://127.0.0.1:9/mcp".into()),
+            oauth: Some(maho_ext_api::McpOAuth {
+                client_id: Some("fixture-client".into()),
+                callback_port: None,
+                scopes: None,
+                client_metadata_url: None,
+                flow: None,
+            }),
+            lifecycle: Some(maho_ext_api::McpLifecycle::Lazy),
+            ..Default::default()
+        },
+        extension_path: "fixture-extension".into(),
+        registration_cwd: cwd.path().into(),
+    };
+    service
+        .attach_session(
+            cwd.path(),
+            root.path(),
+            &BTreeMap::new(),
+            true,
+            std::slice::from_ref(&declaration),
+        )
+        .await
+        .unwrap();
+    let result = service.reconnect_server("oauth-gone").await;
+    let Err(error) = result else {
+        panic!("a server with no saved sign-in cannot reconnect");
+    };
+    assert!(
+        error
+            .mcp_failure_cause()
+            .is_some_and(maho_ext_mcp::needs_auth::is_mcp_needs_auth_error),
+        "{error}"
+    );
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+/// senpi#7498: a reconnect for a server that is no longer configured says so instead of resolving quietly.
+#[tokio::test]
+async fn reconnect_of_a_removed_server_names_the_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    service
+        .attach_session(cwd.path(), root.path(), &BTreeMap::new(), true, &[])
+        .await
+        .unwrap();
+    let error = service
+        .reconnect_server("absent")
+        .await
+        .err()
+        .expect("unknown server");
+    assert!(error.to_string().contains("Unknown MCP server"), "{error}");
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}

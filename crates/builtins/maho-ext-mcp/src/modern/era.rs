@@ -23,6 +23,8 @@ pub struct ProbeOptions {
     pub client_info: ModernClientInfo,
     pub client_capabilities: Value,
     pub supported_versions: Vec<String>,
+    /// The configured log level for modern requests when the server declares `logging` (senpi#7883).
+    pub log_level: Option<String>,
 }
 /// A validated `server/discover` result.
 pub type DiscoveryResult = Map<String, Value>;

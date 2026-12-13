@@ -30,6 +30,8 @@ pub struct NegotiationInputs<'a> {
     /// The server's `protocol` setting and its owner's remembered era (D-36); `None` probes as `auto` and remembers
     /// nothing.
     pub era: Option<McpEraSelection>,
+    /// The configured log level, carried on requests to a server that declares `logging` (senpi#7883).
+    pub log_level: Option<String>,
 }
 
 /// Longest a silently probed child gets to answer `initialize` before it is restarted without a probe (D-35).
@@ -133,7 +135,7 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<Arc<McpClient>, McpError>>,
 {
-    let options = mcp_probe_options();
+    let options = mcp_probe_options_with_level(inputs.log_level.clone());
     let era = inputs.era.as_ref();
     let mode = era.map_or(McpEraMode::Auto, select_era_mode);
     let remembers = era.and_then(McpEraSelection::remembering);
@@ -184,6 +186,7 @@ where
                     mcp_client_info(),
                     json!({}),
                     version.clone(),
+                    inputs.log_level.clone(),
                     inputs.auth.clone(),
                     Arc::new(move |message: &str| {
                         let _ = warn_logger
@@ -192,7 +195,13 @@ where
                             .log("warning", message, None, None);
                     }),
                 )?;
-                client.speak_modern(&discovery, &version, Some(transport))?;
+                // A server that declares `logging` is asked, per request, for its messages at the configured level.
+                client.speak_modern_with_log_level(
+                    &discovery,
+                    &version,
+                    Some(transport),
+                    inputs.log_level.clone(),
+                )?;
                 if let Some(memory) = remembers {
                     memory.remember(McpEra::Modern(version.clone()));
                 }
