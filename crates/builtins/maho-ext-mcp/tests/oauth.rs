@@ -101,7 +101,7 @@ fn proof_key_support_must_be_explicit() {
 }
 #[test]
 fn authorization_denied_names_the_server_reason() {
-    let Err(OAuthRequestError::Flow(error)) =
+    let OAuthRequestError::Flow(error) =
         authorization_denied("srv", "access_denied", Some("the user refused"))
     else {
         panic!("expected a flow error");
