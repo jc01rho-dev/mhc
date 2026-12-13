@@ -758,7 +758,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         opened.sort();
-        let mut expected = vec![damaged.clone(), healthy];
+        let mut expected = vec![damaged.clone(), healthy.clone()];
         expected.sort();
         assert_eq!(
             opened, expected,
