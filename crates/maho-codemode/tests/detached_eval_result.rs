@@ -20,6 +20,18 @@ fn live_duration_replaces_only_first_cell_and_preserves_source() {
 }
 
 #[test]
+fn an_empty_queue_keeps_a_detached_cell_detached_without_a_queue_marker() {
+    // A queued cell with no predecessor ahead of it (the queue snapshot can be empty while the
+    // cell still waits for its kernel) is detached, not "queued behind" nobody.
+    let mut result = AgentToolResult::text("output");
+    result.details =
+        json!({"durationMs":2,"toolCalls":[],"cells":[{"durationMs":2,"queuedBehind":[]}]});
+    let next = result_for_detached_state(&result, EvalDetachedCellState::Detached, 20.0, Some(&[]));
+    assert_eq!(next.details["cells"][0]["status"], "detached");
+    assert!(next.details["cells"][0].get("queuedBehind").is_none());
+}
+
+#[test]
 fn terminal_duration_survives_and_stale_queue_is_removed() {
     let mut result = AgentToolResult::text("output");
     result.details = json!({"durationMs":7,"cells":[{"durationMs":6,"queuedBehind":["A"]}]});
