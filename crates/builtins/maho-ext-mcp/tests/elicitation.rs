@@ -7,12 +7,12 @@ use std::{
     time::Duration,
 };
 
-type Answer = fn(&str) -> Option<String>;
+type Answer<'a> = Box<dyn Fn(&str) -> Option<String> + Send + Sync + 'a>;
 /// Port of upstream `scriptedUi`: input answers "42" for count fields else "Ada"; select answers "Yes" for
 /// the confirmed field else "beta". Records whether confirm was ever used (it must not be).
-struct ScriptedUi {
-    input: Answer,
-    select: Answer,
+struct ScriptedUi<'a> {
+    input: Answer<'a>,
+    select: Answer<'a>,
     hanging: bool,
     confirmed: Mutex<bool>,
 }
@@ -30,7 +30,7 @@ fn default_select(title: &str) -> Option<String> {
         "beta".into()
     })
 }
-fn scripted(input: Answer, select: Answer) -> Arc<ScriptedUi> {
+fn scripted<'a>(input: Answer<'a>, select: Answer<'a>) -> Arc<ScriptedUi<'a>> {
     Arc::new(ScriptedUi {
         input,
         select,
@@ -38,7 +38,7 @@ fn scripted(input: Answer, select: Answer) -> Arc<ScriptedUi> {
         confirmed: Mutex::new(false),
     })
 }
-fn ui(input: Answer, select: Answer) -> Arc<dyn ExtensionUi> {
+fn ui<'a>(input: Answer<'a>, select: Answer<'a>) -> Arc<dyn ExtensionUi> {
     scripted(input, select)
 }
 /// The shared collector walks fixed steps around every field (Continue, a field action, Submit) and offers enum
@@ -68,7 +68,7 @@ fn walk(choices: &[String], answer: Option<String>) -> Option<String> {
     };
     Some(flag)
 }
-impl ExtensionUi for ScriptedUi {
+impl ExtensionUi for ScriptedUi<'_> {
     fn select<'a>(
         &'a self,
         title: &'a str,
@@ -158,7 +158,7 @@ fn capability_declares_form_and_url_for_host_uis() {
 }
 #[tokio::test]
 async fn cancels_an_automated_task_parents_dialog_without_fabricating_boolean_values() {
-    let probe = scripted(default_input, |_| None);
+    let probe = scripted(Box::new(default_input), |_| None);
     let ui: Arc<dyn ExtensionUi> = probe.clone();
     assert_eq!(run(&ui, &bool_schema()).await.unwrap(), cancel());
     assert!(!*probe.confirmed.lock().unwrap());
@@ -168,7 +168,7 @@ async fn accepts_an_explicit_human_boolean_answer() {
     // The shared collector asks Continue first, then the boolean as true/false choices, then Submit.
     use std::cell::Cell;
     thread_local!(static STEP: Cell<usize> = const { Cell::new(0) });
-    let ui = ui(default_input, |title| {
+    let ui = ui(Box::new(default_input), |title| {
         STEP.with(|step| {
             let n = step.get();
             step.set(n + 1);
@@ -190,7 +190,7 @@ async fn accepts_an_explicit_human_boolean_answer() {
 async fn the_shared_form_names_the_server_and_offers_decline() {
     use std::cell::RefCell;
     thread_local!(static TITLES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) });
-    let ui = ui(default_input, |title| {
+    let ui = ui(Box::new(default_input), |title| {
         TITLES.with(|titles| titles.borrow_mut().push(title.to_owned()));
         Some("Decline".into())
     });
@@ -213,13 +213,13 @@ async fn cancels_a_dismissed_dialog_even_without_required_fields() {
 }
 #[tokio::test]
 async fn cancels_a_dismissed_enum_dialog_without_returning_earlier_field_values() {
-    let response=run_elicitation_form(&ui(default_input,|_|None),"fx","Ask",&json!({"type":"object","properties":{"name":{"type":"string"},"mode":{"type":"string","enum":["alpha","beta"]}}}),Duration::from_secs(5)).await;
+    let response=run_elicitation_form(&ui(Box::new(default_input),|_|None),"fx","Ask",&json!({"type":"object","properties":{"name":{"type":"string"},"mode":{"type":"string","enum":["alpha","beta"]}}}),Duration::from_secs(5)).await;
     assert_eq!(response.unwrap(), cancel());
 }
 #[tokio::test]
 async fn accepts_a_humans_explicit_submission_of_a_form_with_no_field_values() {
     let response = run(
-        &ui(default_input, |_| Some("Submit".into())),
+        &ui(Box::new(default_input), |_| Some("Submit".into())),
         &json!({"type":"object","properties":{}}),
     )
     .await
@@ -234,7 +234,7 @@ async fn accepts_a_humans_explicit_submission_of_a_form_with_no_field_values() {
 }
 #[tokio::test]
 async fn accepts_with_typed_values_from_scripted_ui_answers() {
-    let response = run(&ui(default_input, default_select), &schema())
+    let response = run(&ui(Box::new(default_input), default_select), &schema())
         .await
         .unwrap();
     assert_eq!(response.action, ElicitationAction::Accept);
@@ -266,7 +266,7 @@ async fn numeric_answers_accept_javascript_radix_forms() {
 async fn cancels_when_a_required_dialog_is_dismissed_and_when_a_number_is_not_retried() {
     assert_eq!(
         run_elicitation_form(
-            &ui(|_| None, default_select),
+            &ui(|_| None, Box::new(default_select)),
             "fx",
             "Ask",
             &schema(),
@@ -302,7 +302,7 @@ async fn cancels_when_a_required_dialog_is_dismissed_and_when_a_number_is_not_re
 #[tokio::test]
 async fn an_empty_required_string_is_submitted_as_given_not_turned_into_a_refusal() {
     let response = run_elicitation_form(
-        &ui(|_| Some(String::new()), default_select),
+        &ui(|_| Some(String::new()), Box::new(default_select)),
         "fx",
         "Ask",
         &json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
@@ -365,7 +365,7 @@ async fn stdio_server_request_with_colliding_client_id_reaches_native_form() {
         )),
     )
     .unwrap();
-    transport.elicitation_ui = Some(ui(default_input, default_select));
+    transport.elicitation_ui = Some(ui(Box::new(default_input), default_select));
     let client = connect_mcp_transport(&transport).await.unwrap();
     assert_eq!(client.server_info.read().await["name"], "accept:Ada");
     shutdown_mcp_transport(&transport).await.unwrap();
@@ -382,7 +382,7 @@ async fn url_mode_opens_the_url_only_after_open() {
         Ok(())
     });
     let at_choice = opened.clone();
-    let ui = ui(default_input, move |title| {
+    let ui = ui(Box::new(default_input), move |title| {
         assert!(title.contains("MCP server: fx"), "{title}");
         assert!(title.contains("example.test"), "{title}");
         // The browser opens only after the choice, never while the dialog is waiting for it.
@@ -416,7 +416,7 @@ async fn url_mode_decline_never_opens_the_url() {
         recorded.lock().unwrap().push(url.as_str().to_owned());
         Ok(())
     });
-    let ui = ui(default_input, |_| Some("Decline".into()));
+    let ui = ui(Box::new(default_input), |_| Some("Decline".into()));
     let response = handle_mcp_elicitation_with_browser(
         &ui,
         &json!({"mode":"url","message":"Sign in","url":"https://idp.example.test/authorize"}),
@@ -435,7 +435,7 @@ async fn url_mode_decline_never_opens_the_url() {
 async fn a_failed_browser_launch_cancels_instead_of_accepting() {
     let open: maho_ext_mcp::auth::challenge_login::BrowserOpener =
         Arc::new(|_| Err("no browser".into()));
-    let ui = ui(default_input, |_| Some("Open".into()));
+    let ui = ui(Box::new(default_input), |_| Some("Open".into()));
     let response = handle_mcp_elicitation_with_browser(
         &ui,
         &json!({"mode":"url","message":"Sign in","url":"https://idp.example.test/authorize"}),
@@ -451,7 +451,9 @@ async fn a_failed_browser_launch_cancels_instead_of_accepting() {
 
 #[tokio::test]
 async fn an_unsafe_elicitation_url_is_rejected_before_any_dialog() {
-    let ui = ui(default_input, |_| panic!("no dialog may be shown"));
+    let ui = ui(Box::new(default_input), |_| {
+        panic!("no dialog may be shown")
+    });
     let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(|_| Ok(()));
     for url in [
         "http://example.com/x",
@@ -485,7 +487,7 @@ async fn loopback_elicitation_urls_reach_the_consent_dialog() {
             recorded.lock().unwrap().push(url.as_str().to_owned());
             Ok(())
         });
-        let ui = ui(default_input, |_| Some("Open".into()));
+        let ui = ui(Box::new(default_input), |_| Some("Open".into()));
         let response = handle_mcp_elicitation_with_browser(
             &ui,
             &json!({"mode":"url","message":"Sign in","url":url}),
@@ -509,7 +511,7 @@ async fn a_url_elicitation_required_error_asks_each_url_for_consent() {
         recorded.lock().unwrap().push(url.as_str().to_owned());
         Ok(())
     });
-    let ui = ui(default_input, |_| Some("Open".into()));
+    let ui = ui(Box::new(default_input), |_| Some("Open".into()));
     let error = json!({
         "code": -32042,
         "data": {"elicitations": [{"mode": "url", "message": "Sign in", "url": "https://idp.example.test/authorize"}]},
@@ -555,7 +557,7 @@ async fn a_late_decline_says_an_earlier_step_completed() {
     });
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
-    let ui = ui(default_input, move |_| {
+    let ui = ui(Box::new(default_input), move |_| {
         if seen.fetch_add(1, Ordering::SeqCst) == 0 {
             Some("Open".into())
         } else {
@@ -589,18 +591,24 @@ impl ExtensionUi for HangingSelectUi {
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { std::future::pending().await })
     }
-    fn confirm<'a>(&'a self, _: &'a str, _: ExtensionUiDialogOptions) -> UiFuture<'a, bool> {
+    fn confirm<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, bool> {
         Box::pin(async { true })
     }
     fn input<'a>(
         &'a self,
         _: &'a str,
+        _: Option<&'a str>,
         _: ExtensionUiDialogOptions,
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
     fn notify(&self, _: &str, _: NotificationType) {}
-    fn set_status(&self, _: &str, _: Option<NotificationType>, _: ExtensionWidgetOptions) {}
+    fn set_status(&self, _: &str, _: Option<&str>) {}
     fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
     fn set_header(&self, _: Option<ComponentFactory>) {}
     fn set_footer(&self, _: Option<ComponentFactory>) {}
@@ -671,13 +679,18 @@ fn a_form_accept_without_content_is_rejected_on_the_wire() {
 // key can still be presented (no stale callback wedges the pipeline).
 #[tokio::test(start_paused = true)]
 async fn a_timed_out_consent_releases_its_presented_binding() {
-    let ui: Arc<dyn ExtensionUi> = Arc::new(HangingSelectUi);
+    let hanging_ui: Arc<dyn ExtensionUi> = Arc::new(HangingSelectUi);
     let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(|_| Ok(()));
     let error = error_entries(&["https://idp.example.test/authorize"]);
-    let answer =
-        answer_url_elicitation_required(Some(&ui), &error, "fx", &open, Duration::from_millis(50))
-            .await
-            .expect("the timeout cancels the consent");
+    let answer = answer_url_elicitation_required(
+        Some(&hanging_ui),
+        &error,
+        "fx",
+        &open,
+        Duration::from_millis(50),
+    )
+    .await
+    .expect("the timeout cancels the consent");
     assert!(
         answer["content"][0]["text"]
             .as_str()
@@ -685,7 +698,7 @@ async fn a_timed_out_consent_releases_its_presented_binding() {
             .contains("did not continue")
     );
     // A fresh consent through the same UI still reaches its dialog and answers.
-    let responsive = ui(default_input, |_| Some("Decline".into()));
+    let responsive = ui(Box::new(default_input), |_| Some("Decline".into()));
     let second = answer_url_elicitation_required(
         Some(&responsive),
         &error,
@@ -734,7 +747,7 @@ async fn a_legacy_tool_error_32042_is_answered_through_the_real_dispatch() {
     // instead of opening a browser, and answers by running the real collector over a scripted UI.
     let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = opened.clone();
-    let consent_ui = ui(default_input, |_| Some("Open".into()));
+    let consent_ui = ui(Box::new(default_input), |_| Some("Open".into()));
     register_legacy_url_consent(
         &client,
         Arc::new(move |message, url: url::Url| {
