@@ -197,6 +197,7 @@ struct FakeSurface {
     waited: Mutex<Vec<String>>,
     creations: Mutex<Vec<(String, String)>>,
     created_metadata: Mutex<Vec<(String, Value, Option<String>)>>,
+    metadata_failure: Mutex<Option<String>>,
 }
 
 impl CreateSurface for FakeSurface {
@@ -273,6 +274,9 @@ impl CreateSurface for FakeSurface {
         value: &Value,
         updated_by: Option<&str>,
     ) -> Result<(), String> {
+        if let Some(failure) = self.metadata_failure.lock().expect("failure").clone() {
+            return Err(failure);
+        }
         self.created_metadata
             .lock()
             .expect("created metadata")
@@ -336,6 +340,7 @@ fn fixture() -> Fixture {
         waited: Mutex::new(Vec::new()),
         creations: Mutex::new(Vec::new()),
         created_metadata: Mutex::new(Vec::new()),
+        metadata_failure: Mutex::new(None),
     };
     Fixture {
         workspace,
@@ -403,6 +408,103 @@ fn a_named_create_opens_one_session_in_the_callers_folder_and_answers_the_thread
     assert_eq!(
         *fixture.surface.creations.lock().expect("creations"),
         vec![(CALLER.to_owned(), id)]
+    );
+    assert_eq!(created["created_by"], json!({ "thread": CALLER }));
+    assert!(
+        fixture
+            .surface
+            .created_metadata
+            .lock()
+            .expect("created metadata")
+            .is_empty(),
+        "no metadata was given, so none is stored"
+    );
+}
+
+#[test]
+fn metadata_rides_the_create_and_is_stored_by_the_opener_and_a_larger_one_opens_nothing() {
+    let fixture = fixture();
+    let created = run(
+        &fixture,
+        json!({ "name": "builder", "metadata": { "role": "reviewer" } }),
+    );
+    assert_eq!(created["kind"], "ok", "{created}");
+    assert_eq!(created["created_by"], json!({ "thread": CALLER }));
+    assert_eq!(
+        *fixture
+            .surface
+            .created_metadata
+            .lock()
+            .expect("created metadata"),
+        vec![(
+            derived_id(),
+            json!({ "role": "reviewer" }),
+            Some(CALLER.to_owned())
+        )]
+    );
+
+    let fixture = self::fixture();
+    let too_large = run(
+        &fixture,
+        json!({ "name": "builder", "metadata": "x".repeat(4096) }),
+    );
+    assert_eq!(failure_code(&too_large), "metadata_too_large");
+    assert_eq!(too_large["error"]["details"]["bytes"], 4098);
+    assert_eq!(too_large["error"]["details"]["limit"], 4096);
+    assert!(opens(&fixture).is_empty());
+    assert!(
+        fixture
+            .surface
+            .created_metadata
+            .lock()
+            .expect("created metadata")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_create_no_session_made_answers_created_by_null_and_records_no_opener() {
+    let mut fixture = fixture();
+    fixture.surface.caller_id = "unknown".to_owned();
+    let created = run(&fixture, json!({ "name": "builder", "metadata": [1] }));
+    assert_eq!(created["kind"], "ok", "{created}");
+    assert_eq!(created["created_by"], Value::Null);
+    assert!(
+        fixture
+            .surface
+            .creations
+            .lock()
+            .expect("creations")
+            .is_empty()
+    );
+    let stored = fixture
+        .surface
+        .created_metadata
+        .lock()
+        .expect("created metadata")
+        .clone();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].1, json!([1]));
+    assert_eq!(stored[0].2, None);
+}
+
+#[test]
+fn metadata_this_device_does_not_store_is_a_warning_on_the_created_thread() {
+    let fixture = fixture();
+    *fixture.surface.metadata_failure.lock().expect("failure") = Some("store busy".to_owned());
+    let created = run(
+        &fixture,
+        json!({ "name": "builder", "metadata": { "a": 1 } }),
+    );
+    assert_eq!(created["kind"], "ok", "{created}");
+    assert_eq!(created["thread"], derived_id());
+    assert_eq!(created["created_by"], json!({ "thread": CALLER }));
+    let warnings = created["warnings"].as_array().expect("warnings");
+    assert_eq!(warnings.len(), 1, "{created}");
+    assert_eq!(warnings[0]["details"]["reason"], "metadata_not_stored");
+    assert_eq!(
+        *fixture.surface.creations.lock().expect("creations"),
+        vec![(CALLER.to_owned(), derived_id())]
     );
 }
 
