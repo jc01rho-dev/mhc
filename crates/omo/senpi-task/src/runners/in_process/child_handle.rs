@@ -332,7 +332,12 @@ fn hold_for_async_work(
 ) -> RunnerOutcome {
     let mut outcome = completed;
     loop {
-        let Some(work) = session.pending_async_work() else {
+        // The work the answer was given against: what the session reports now, else what it
+        // reported when the turn ended.
+        let Some(work) = session.pending_async_work().or_else(|| {
+            let state = tracked.lock();
+            state.answer_window.then(|| state.latched.clone()).flatten()
+        }) else {
             return outcome;
         };
         match hold_once(session, tracked, turn, completion, work) {
