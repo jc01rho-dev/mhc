@@ -168,6 +168,24 @@ fn is_image_bytes(bytes: &[u8]) -> bool {
 pub async fn inline_local_images(
     html: &str,
 ) -> Result<(String, Vec<String>), HtmlRenderImagesError> {
+    inline_local_images_with(html, MAX_IMAGE_BYTES).await
+}
+
+/// Reads at most `max_bytes + 1` bytes from `file`, the size check and the read sharing one open file: an image
+/// that grows after the size check cannot make the read unbounded (senpi#2840).
+async fn read_through_file(file: &mut tokio::fs::File, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).await?;
+    Ok(bytes)
+}
+
+/// [`inline_local_images`] with the cap handed in, so a test can serve an image through a counting
+/// descriptor and see where the read stops (senpi#2840).
+async fn inline_local_images_with(
+    html: &str,
+    max_image_bytes: u64,
+) -> Result<(String, Vec<String>), HtmlRenderImagesError> {
     let references = find_local_images(html);
     let mut unique = Vec::<String>::new();
     for reference in &references {
@@ -175,37 +193,26 @@ pub async fn inline_local_images(
             unique.push(reference.path.clone());
         }
     }
-    let mut files = Vec::new();
-    for path in unique {
-        let size = match tokio::fs::metadata(file_path_for(&path)).await {
-            Ok(info) if info.is_file() => Some(info.len()),
-            _ => None,
-        };
-        files.push((path, size));
-    }
-    if let Some((path, Some(size))) = files
-        .iter()
-        .find(|(_, size)| size.is_some_and(|size| size > MAX_IMAGE_BYTES))
-    {
-        return Err(HtmlRenderImagesError::ImageTooLarge {
-            path: path.clone(),
-            size_bytes: *size,
-        });
-    }
     let mut images = HashMap::<String, Vec<u8>>::new();
     let mut read_bytes = 0u64;
-    for (path, _) in files.iter().filter(|(_, size)| size.is_some()) {
-        let Ok(bytes) = tokio::fs::read(file_path_for(path)).await else {
+    for path in &unique {
+        let Ok(mut file) = tokio::fs::File::open(file_path_for(path)).await else {
             continue;
         };
-        if !is_image_bytes(&bytes) {
+        if !file.metadata().await.is_ok_and(|info| info.is_file()) {
             continue;
         }
-        if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        let Ok(bytes) = read_through_file(&mut file, max_image_bytes).await else {
+            continue;
+        };
+        if bytes.len() as u64 > max_image_bytes {
             return Err(HtmlRenderImagesError::ImageTooLarge {
                 path: path.clone(),
                 size_bytes: bytes.len() as u64,
             });
+        }
+        if !is_image_bytes(&bytes) {
+            continue;
         }
         read_bytes += (bytes.len() as u64).div_ceil(3) * 4;
         if read_bytes > MAX_PAGE_BYTES {
@@ -232,10 +239,9 @@ pub async fn inline_local_images(
             size_bytes: inlined.len() as u64,
         });
     }
-    let missing = files
+    let missing = unique
         .into_iter()
-        .filter(|(path, _)| !images.contains_key(path))
-        .map(|(path, _)| path)
+        .filter(|path| !images.contains_key(path))
         .collect();
     Ok((inlined, missing))
 }
@@ -245,6 +251,30 @@ mod tests {
     use super::*;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    // senpi#2840: the size check and the image read are one step on one open file, so an image that is already
+    // past the cap when it is opened is refused after at most cap + 1 bytes, never read whole first.
+    #[tokio::test]
+    async fn an_image_past_the_cap_is_refused_after_cap_plus_one_byte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let grew = dir.path().join("grew.png");
+        let cap = 1024u64;
+        let mut bytes = PNG.to_vec();
+        bytes.extend(std::iter::repeat_n(1u8, cap as usize));
+        std::fs::write(&grew, &bytes).expect("grew");
+
+        let error = inline_local_images_with(&format!(r#"<img src="{}">"#, grew.display()), cap)
+            .await
+            .expect_err("over the cap");
+
+        assert_eq!(
+            error,
+            HtmlRenderImagesError::ImageTooLarge {
+                path: grew.display().to_string(),
+                size_bytes: cap + 1,
+            }
+        );
+    }
 
     #[tokio::test]
     async fn absolute_png_is_inlined_and_a_renamed_secret_is_refused() {
