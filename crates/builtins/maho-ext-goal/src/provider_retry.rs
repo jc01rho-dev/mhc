@@ -79,6 +79,46 @@ pub fn is_limit_refusal(messages: &[AgentMessage]) -> bool {
         && diagnostic.http_status == Some(429))
 }
 
+/// The floor a limit refusal keeps under its wait (senpi#4085): the goal re-checks a usage hold no faster
+/// than the provider-retry ladder, doubling from one base step per attempt.
+pub fn limit_wait_floor_ms(attempt: u32) -> i64 {
+    PROVIDER_RETRY_CAP_MS
+        .min(PROVIDER_RETRY_BASE_MS.saturating_mul(1_i64 << (attempt.max(1) - 1).min(40)))
+}
+
+/// A stable per-session offset in [0, `PROVIDER_RETRY_BASE_MS`): FNV-1a over the session id, so sessions that
+/// failed together do not wake together after a restart.
+fn restart_retry_spread_ms(session_id: &str) -> i64 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in session_id.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    i64::from(hash) % PROVIDER_RETRY_BASE_MS
+}
+
+/// The wait a restart re-arms for a run that ended on a provider error (senpi#7449): the backoff the failed run
+/// had earned, measured from the failed answer, so the remainder is honoured rather than restarted. A backoff that
+/// already ran out waits the wake margin, so the wake never runs during start, and every wait gains a
+/// per-session offset.
+pub fn restart_provider_retry_delay_ms(
+    messages: &[AgentMessage],
+    attempts: u32,
+    session_id: &str,
+    now: i64,
+) -> i64 {
+    let failed_at = crate::last_assistant_message::last_assistant_message(messages)
+        .map_or(now, |message| message.timestamp);
+    let backoff =
+        provider_retry_delay_ms(attempts, provider_retry_at(messages, failed_at), failed_at);
+    let since_failure = if is_limit_refusal(messages) {
+        backoff.max(limit_wait_floor_ms(attempts))
+    } else {
+        backoff
+    };
+    (failed_at + since_failure - now).max(WAKE_MARGIN_MS) + restart_retry_spread_ms(session_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,5 +140,82 @@ mod tests {
     #[test]
     fn no_messages_means_no_retry_time() {
         assert_eq!(provider_retry_at(&[], 0), None);
+    }
+
+    fn refusal(
+        category: ProviderDiagnosticCategory,
+        message: &str,
+        timestamp: i64,
+    ) -> AgentMessage {
+        let mut message = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::Error),
+                error_message: Some(message.to_owned()),
+                ..Default::default()
+            },
+        );
+        message.timestamp = timestamp;
+        message.provider_diagnostic = Some(maho_ai::types::ProviderDiagnostic {
+            category,
+            http_status: None,
+            code: None,
+            evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredStatus,
+            resets_at: None,
+            account_pool: None,
+        });
+        AgentMessage::Llm(maho_ai::types::Message::Assistant(std::sync::Arc::new(
+            message,
+        )))
+    }
+
+    /// senpi#7449: a restart re-arms the backoff the failed run had earned, measured from the failed answer,
+    /// so the remainder is honoured instead of restarted - and a limit refusal keeps its floor.
+    #[test]
+    fn a_restart_rearms_the_earned_backoff_from_the_failed_answer() {
+        let failure = refusal(
+            ProviderDiagnosticCategory::RateLimit,
+            "429 rate limit exceeded",
+            1_000_000,
+        );
+        // Attempt 2 earns one base step from the failed answer: 15s - 5s elapsed, plus the spread.
+        let delay = restart_provider_retry_delay_ms(&[failure.clone()], 2, "s", 1_005_000);
+        assert!(
+            (delay - (10_000 + restart_retry_spread_ms("s"))).abs() <= 1,
+            "{delay}"
+        );
+        // A backoff that already ran out waits the wake margin instead of firing during start.
+        let delay = restart_provider_retry_delay_ms(&[failure.clone()], 2, "s", 2_000_000);
+        assert!(
+            (delay - (WAKE_MARGIN_MS + restart_retry_spread_ms("s"))).abs() <= 1,
+            "{delay}"
+        );
+        // The spread is stable per session and inside one base step, so sessions do not wake together.
+        assert_eq!(restart_retry_spread_ms("s"), restart_retry_spread_ms("s"));
+        for id in ["a", "session-0021", "éàü"] {
+            let spread = restart_retry_spread_ms(id);
+            assert!(
+                (0..PROVIDER_RETRY_BASE_MS).contains(&spread),
+                "{id}: {spread}"
+            );
+        }
+        assert_ne!(
+            restart_retry_spread_ms("session-a"),
+            restart_retry_spread_ms("session-b")
+        );
+        // A usage hold keeps its floor even when its own backoff says zero.
+        assert_eq!(limit_wait_floor_ms(1), PROVIDER_RETRY_BASE_MS);
+        assert_eq!(limit_wait_floor_ms(2), 2 * PROVIDER_RETRY_BASE_MS);
+        assert_eq!(limit_wait_floor_ms(99), PROVIDER_RETRY_CAP_MS);
+        let quota = refusal(
+            ProviderDiagnosticCategory::Quota,
+            "quota exhausted",
+            1_000_000,
+        );
+        let delay = restart_provider_retry_delay_ms(&[quota], 1, "s", 1_000_000);
+        assert!(
+            (delay - (PROVIDER_RETRY_BASE_MS + restart_retry_spread_ms("s"))).abs() <= 1,
+            "{delay}"
+        );
     }
 }

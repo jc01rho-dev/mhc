@@ -159,3 +159,41 @@ fn served_wakes_before_refused_wakes_are_counted() {
     assert_eq!(trailing.counted, crate::continuation::GOAL_CONTINUATION_CAP);
     assert!(trailing.waiting_out_limit);
 }
+
+#[test]
+fn a_run_that_ended_on_a_provider_error_is_read_with_its_attempts() {
+    // senpi#7449: a restart reads the newest run's failure so it can wait that run's backoff out.
+    let mut entries = vec![user_entry()];
+    entries.extend(wakes(3, &[Answer::RateLimit]));
+    let trailing = read_trailing_provider_failure(&entries).expect("three failed runs");
+    assert_eq!(trailing.attempts, 3);
+    assert_eq!(trailing.failure.stop_reason, StopReason::Error);
+}
+
+/// A run that produced an answer has not failed, so nothing is re-armed.
+#[test]
+fn a_run_that_was_served_arms_no_retry() {
+    let mut entries = vec![user_entry()];
+    entries.extend(wakes(1, &[Answer::RateLimit]));
+    entries.extend(wakes(1, &[Answer::Served]));
+    assert_eq!(read_trailing_provider_failure(&entries), None);
+}
+
+/// The run ends at the last real user message: a failure older than a served turn is not re-armed.
+#[test]
+fn an_older_failure_behind_a_served_turn_arms_no_retry() {
+    let mut entries = wakes(1, &[Answer::RateLimit]);
+    entries.push(user_entry());
+    entries.extend(wakes(1, &[Answer::Served]));
+    assert_eq!(read_trailing_provider_failure(&entries), None);
+    // And a branch whose newest run failed but whose run before it was served counts only the newest.
+    let mut entries = wakes(1, &[Answer::Served]);
+    entries.extend(wakes(2, &[Answer::RateLimit]));
+    assert_eq!(
+        read_trailing_provider_failure(&entries)
+            .expect("two failed runs")
+            .attempts,
+        2
+    );
+    assert_eq!(read_trailing_provider_failure(&[]), None);
+}

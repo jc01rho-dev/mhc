@@ -562,6 +562,33 @@ impl MonitorAwareGoalContinuation {
     }
     /// `afterAgentEnd`: a turn that did not end in a provider failure resets the backoff, so a
     /// later outage starts over at an immediate first retry.
+    /// senpi `resumeProviderRetryAfterRestart` (senpi#7449): a restart reopened a goal whose newest run ended on a
+    /// provider error, so re-arm that run's retry wait instead of asking the provider again during start.
+    pub fn resume_provider_retry_after_restart(
+        &mut self,
+        goal: crate::types::Goal,
+        failure: &crate::session_start_continuation::TrailingProviderFailure,
+        session_id: &str,
+        now: f64,
+    ) {
+        self.armed_timer = None;
+        self.deadline_timer = None;
+        self.held_timer = None;
+        self.goal = Some(goal);
+        self.provider_retry_attempts = failure.attempts;
+        let messages = [maho_agent::types::AgentMessage::Llm(
+            maho_ai::types::Message::Assistant(std::sync::Arc::new(failure.failure.clone())),
+        )];
+        let delay_ms = crate::provider_retry::restart_provider_retry_delay_ms(
+            &messages,
+            failure.attempts,
+            session_id,
+            now as i64,
+        ) as f64;
+        self.provider_retry_delay_ms = Some(delay_ms);
+        self.arm_timer(GoalWaitKind::ProviderRetry, delay_ms, delay_ms, false, now);
+    }
+
     pub fn reset_provider_retry_backoff(&mut self) {
         self.provider_retry_attempts = 0;
         self.provider_retry_delay_ms = None;

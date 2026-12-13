@@ -95,6 +95,33 @@ impl GoalDelivery {
     ) -> Result<(), ExtensionFailure> {
         self.queue_limit_wait(ctx, goal, path, false).await
     }
+    /// senpi `resumeProviderRetryAfterRestart` (senpi#7449): a restart reopened a goal whose newest run ended on a
+    /// provider error, so the goal waits out that run's retry backoff instead of asking the provider again during
+    /// start. Answers whether it re-armed one.
+    async fn resume_provider_retry_after_restart(
+        &self,
+        ctx: &ExtensionContext,
+        goal: &Goal,
+    ) -> Result<bool, ExtensionFailure> {
+        let branch = ctx.session_manager.get_branch();
+        let Some(failure) =
+            crate::session_start_continuation::read_trailing_provider_failure(&branch)
+        else {
+            return Ok(false);
+        };
+        self.runtime
+            .monitor
+            .lock()
+            .map_err(failure)?
+            .resume_provider_retry_after_restart(
+                goal.clone(),
+                &failure,
+                ctx.session_manager.session_id(),
+                (self.now)(),
+            );
+        Ok(true)
+    }
+
     /// `queueGoalContinuationForCurrentSession` (senpi#4085): a limit-wait wake — the session opened
     /// in the middle of a limit wait, or a held wake released onto a branch still waiting one out —
     /// re-checks the limit and spends no continuation budget.
@@ -582,6 +609,9 @@ impl GoalDelivery {
                             if trailing.counted >= GOAL_CONTINUATION_CAP {
                                 self.runtime.arm_suppressed_load_resume().await;
                                 ctx.ui.notify(&format!("Goal auto-continuation suppressed for this resumed session ({} historical continuations). Send a message to resume.", trailing.counted), maho_ext_api::NotificationType::Info);
+                            } else if self.resume_provider_retry_after_restart(ctx, &goal).await? {
+                                // senpi#7449: the newest run ended on a provider error, so the goal waits out the
+                                // backoff the failed run had earned instead of asking the provider again at once.
                             } else {
                                 self.queue_limit_wait(
                                     ctx,
