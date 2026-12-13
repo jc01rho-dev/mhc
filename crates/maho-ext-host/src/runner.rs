@@ -3376,7 +3376,9 @@ impl ExtensionRunner {
     async fn emit_tool_result_inner(
         &mut self,
         event: ToolResultEvent,
-        mut on_handler_failure: Option<&mut dyn FnMut(maho_ext_api::ReportedToolResultFailure)>,
+        on_handler_failure: Option<
+            &std::sync::Arc<std::sync::Mutex<Vec<maho_ext_api::ReportedToolResultFailure>>>,
+        >,
     ) -> Result<Option<ToolResultEventResult>, ExtensionFailure> {
         self.runtime.assert_active()?;
         let tool_name = event.tool_name.clone();
@@ -3405,11 +3407,13 @@ impl ExtensionRunner {
                 tool_hook_wait::ToolHookWaitOutcome::Settled(result) => result,
                 tool_hook_wait::ToolHookWaitOutcome::Aborted => {
                     self.end_hook(hook, ToolHookStatus::Failed, Some("interrupted".into()));
-                    if let Some(sink) = on_handler_failure.as_mut() {
-                        sink(maho_ext_api::ReportedToolResultFailure {
-                            extension_path: path.clone(),
-                            error: "interrupted".into(),
-                        });
+                    if let Some(sink) = &on_handler_failure {
+                        sink.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(maho_ext_api::ReportedToolResultFailure {
+                                extension_path: path.clone(),
+                                error: "interrupted".into(),
+                            });
                     }
                     self.runtime.assert_active()?;
                     continue;
@@ -3426,11 +3430,13 @@ impl ExtensionRunner {
                         error: message.clone(),
                         stack: None,
                     });
-                    if let Some(sink) = on_handler_failure.as_mut() {
-                        sink(maho_ext_api::ReportedToolResultFailure {
-                            extension_path: path.clone(),
-                            error: message,
-                        });
+                    if let Some(sink) = &on_handler_failure {
+                        sink.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(maho_ext_api::ReportedToolResultFailure {
+                                extension_path: path.clone(),
+                                error: message.clone(),
+                            });
                     }
                     continue;
                 }
@@ -3468,11 +3474,13 @@ impl ExtensionRunner {
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    if let Some(sink) = on_handler_failure.as_mut() {
-                        sink(maho_ext_api::ReportedToolResultFailure {
-                            extension_path: path.clone(),
-                            error: error.message.clone(),
-                        });
+                    if let Some(sink) = &on_handler_failure {
+                        sink.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(maho_ext_api::ReportedToolResultFailure {
+                                extension_path: path.clone(),
+                                error: error.message.clone(),
+                            });
                     }
                     self.report(&path, EventKind::ToolResult, error);
                 }
