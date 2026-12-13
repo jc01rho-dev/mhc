@@ -133,8 +133,13 @@ pub fn classify_token_endpoint_failure(error: &Value) -> TokenEndpointFailure {
 }
 
 /// The machine-readable RFC 6749 section 5.2 `error` of a failed token request.
+/// The RFC 6749 section 5.2 `error` of a failure: the token endpoint answers `{"error": …}` over the wire, while an
+/// already-classified `OAuthFlowError` carries its own `errorCode` (senpi#7859).
 pub fn oauth_error_code(error: &Value) -> Option<&str> {
-    error.get("errorCode").and_then(Value::as_str)
+    error
+        .get("errorCode")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("error").and_then(Value::as_str))
 }
 
 pub fn is_transient_token_error(error: &Value) -> bool {

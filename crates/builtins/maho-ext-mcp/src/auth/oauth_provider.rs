@@ -363,7 +363,15 @@ impl McpOAuthProvider {
             if staged && replaced {
                 next.pending_client_info = Some(info);
             } else {
-                next.client_info = Some(info);
+                // A client the signed-in grant already names keeps the document it was registered with; the
+                // caller-supplied value may carry less (a bare `client_id`), and refreshing with it would drop
+                // the registration's other fields (senpi#6339).
+                let installed = if replaced || next.client_info.is_none() {
+                    info
+                } else {
+                    next.client_info.take().unwrap_or(info)
+                };
+                next.client_info = Some(installed);
             }
             Some(next)
         })?;
