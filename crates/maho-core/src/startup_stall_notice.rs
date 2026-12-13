@@ -124,10 +124,21 @@ impl StartupStallNotice {
             }
         });
         let timer = inner.clock.schedule(callback, inner.deadline);
-        *inner
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timer);
+        // `ready()` may have taken the previous timer while this one was being scheduled.
+        let disarmed = {
+            let mut pending = inner
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.stopped.load(Ordering::SeqCst) {
+                None
+            } else {
+                pending.replace(timer)
+            }
+        };
+        if let Some(stale) = disarmed {
+            stale.cancel();
+        }
     }
 
     fn fire(inner: &Arc<Inner>) {
@@ -218,66 +229,73 @@ mod tests {
     use super::*;
 
     /// A clock the test advances by hand, so every line is asserted at an exact instant.
-    #[derive(Default)]
     struct ManualClock {
-        current: Mutex<Option<Instant>>,
-        pending: Mutex<Vec<(Instant, Arc<dyn Fn() + Send + Sync>)>>,
+        current: Mutex<Instant>,
+        pending: Mutex<Vec<(u64, Instant, Arc<dyn Fn() + Send + Sync>)>>,
+        next_id: Mutex<u64>,
     }
 
     impl ManualClock {
         fn start(start: Instant) -> Self {
             Self {
-                current: Mutex::new(Some(start)),
+                current: Mutex::new(start),
                 pending: Mutex::new(Vec::new()),
+                next_id: Mutex::new(0),
             }
         }
 
         fn advance(&self, delta: Duration) {
-            let target = self.now() + delta;
+            let target = *self.current.lock().expect("clock") + delta;
             loop {
                 let due = {
                     let mut pending = self.pending.lock().expect("pending");
                     let next = pending
                         .iter()
                         .enumerate()
-                        .filter(|(_, (at, _))| *at <= target)
-                        .min_by_key(|(_, (at, _))| *at)
+                        .filter(|(_, (_, at, _))| *at <= target)
+                        .min_by_key(|(_, (_, at, _))| *at)
                         .map(|(index, _)| index);
                     next.map(|index| pending.remove(index))
                 };
-                let Some((at, callback)) = due else { break };
-                *self.current.lock().expect("clock") = Some(at);
+                let Some((_, at, callback)) = due else { break };
+                *self.current.lock().expect("clock") = at;
                 callback();
             }
-            *self.current.lock().expect("clock") = Some(target);
+            *self.current.lock().expect("clock") = target;
+        }
+
+        fn cancel(&self, id: u64) {
+            self.pending
+                .lock()
+                .expect("pending")
+                .retain(|(entry, _, _)| *entry != id);
         }
     }
 
     impl StartupStallClock for Arc<ManualClock> {
         fn now(&self) -> Instant {
-            self.as_ref()
-                .current
-                .lock()
-                .expect("clock")
-                .expect("clock started")
+            *self.as_ref().current.lock().expect("clock")
         }
 
         fn schedule(&self, callback: Arc<dyn Fn() + Send + Sync>, after: Duration) -> StallTimer {
             let at = self.now() + after;
-            let clock = self.clone();
-            let slot = Arc::as_ptr(&clock) as usize;
+            let id = {
+                let mut next = self.as_ref().next_id.lock().expect("id");
+                *next += 1;
+                *next
+            };
             self.as_ref()
                 .pending
                 .lock()
                 .expect("pending")
-                .push((at, callback));
-            StallTimer::new(move || {
-                // Only this clock's own un-fired entries can be dropped; an entry already popped by
-                // `advance` is gone, and `ready()` also blocks its write.
-                let _ = slot;
-                let _ = &clock;
-            })
+                .push((id, at, callback));
+            let clock = self.clone();
+            StallTimer::new(move || clock.cancel(id))
         }
+    }
+
+    fn manual_clock(start: Instant) -> Arc<ManualClock> {
+        Arc::new(ManualClock::start(start))
     }
 
     fn arm(
@@ -326,7 +344,7 @@ mod tests {
     #[test]
     fn the_first_line_names_the_last_completed_phase_at_the_deadline() {
         let start = Instant::now();
-        let clock = Arc::new(ManualClock::start(start));
+        let clock = manual_clock(start);
         let (_notice, lines) = arm(
             &clock,
             Some(TimedPhase {
@@ -349,7 +367,7 @@ mod tests {
     #[test]
     fn the_notice_repeats_every_interval_with_the_phase_reached_by_then() {
         let start = Instant::now();
-        let clock = Arc::new(ManualClock::start(start));
+        let clock = manual_clock(start);
         let phase = Arc::new(Mutex::new(Some(TimedPhase {
             label: "runMigrations".to_owned(),
             at: start + Duration::from_millis(500),
@@ -394,12 +412,13 @@ mod tests {
     /// senpi test: nothing is written once startup is ready, before or after a notice.
     #[test]
     fn a_ready_startup_stops_the_notice() {
-        let early = Arc::new(ManualClock::start(Instant::now()));
+        let start = Instant::now();
+        let early = manual_clock(start);
         let (quiet, quiet_lines) = arm(
             &early,
             Some(TimedPhase {
                 label: "parseArgs".to_owned(),
-                at: early.now(),
+                at: start,
             }),
         );
         early.advance(Duration::from_millis(3_000));
@@ -407,12 +426,12 @@ mod tests {
         early.advance(Duration::from_millis(60_000));
         assert!(quiet_lines.lock().expect("lines").is_empty());
 
-        let late = Arc::new(ManualClock::start(Instant::now()));
+        let late = manual_clock(start);
         let (once, once_lines) = arm(
             &late,
             Some(TimedPhase {
                 label: "parseArgs".to_owned(),
-                at: late.now(),
+                at: start,
             }),
         );
         late.advance(Duration::from_millis(10_000));
