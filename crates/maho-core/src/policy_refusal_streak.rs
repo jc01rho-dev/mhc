@@ -23,7 +23,7 @@ pub struct RefusedTurn {
 }
 
 /// `{ model, refusals, since }`: the history the model's provider refuses.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BlockedByHistory {
     pub model: String,
     pub refusals: usize,

@@ -139,20 +139,12 @@ pub struct DormantHandles {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Bound {
     handle: String,
-    /// An open is loading the session under this handle; a second open of the path takes another.
-    opening: bool,
 }
 
 impl DormantHandles {
     fn bind(&mut self, key: PathBuf, handle: String) {
         self.by_handle.insert(handle.clone(), key.clone());
-        self.by_path.insert(
-            key,
-            Bound {
-                handle,
-                opening: false,
-            },
-        );
+        self.by_path.insert(key, Bound { handle });
     }
 
     /// The handle `session_path` is listed under, when the listing bound one; a wake an open under it keeps. Public
@@ -182,29 +174,6 @@ impl DormantHandles {
     /// The session path a listed handle names, while that binding stands.
     pub fn path_of(&self, handle: &str) -> Option<&Path> {
         self.by_handle.get(handle).map(PathBuf::as_path)
-    }
-
-    /// The handle an open of `session_path` takes: the listed one, or one bound now so a listing during the open
-    /// names it. `None` when another open of the path holds the binding (that open keeps its own handle).
-    pub fn open_handle(
-        &mut self,
-        session_path: &str,
-        reserve: impl FnOnce() -> Option<String>,
-    ) -> Option<String> {
-        let key = path_key(session_path);
-        if let Some(bound) = self.by_path.get_mut(&key) {
-            if bound.opening {
-                return None;
-            }
-            bound.opening = true;
-            return Some(bound.handle.clone());
-        }
-        let handle = reserve()?;
-        self.bind(key.clone(), handle.clone());
-        if let Some(bound) = self.by_path.get_mut(&key) {
-            bound.opening = true;
-        }
-        Some(handle)
     }
 
     /// The open of `session_path` ended, loaded or refused: the binding goes and the handle is never handed out
@@ -446,15 +415,6 @@ mod tests {
         assert_eq!(
             handles.handle_for(&scene.session, || Some("rpc-10".into())),
             Some("rpc-9".to_owned())
-        );
-        assert_eq!(
-            handles.open_handle(&scene.session, || Some("rpc-11".into())),
-            Some("rpc-9".to_owned())
-        );
-        assert_eq!(
-            handles.open_handle(&scene.session, || Some("rpc-12".into())),
-            None,
-            "a second open of a path already opening takes its own handle"
         );
         handles.release_path(&scene.session);
         assert_eq!(

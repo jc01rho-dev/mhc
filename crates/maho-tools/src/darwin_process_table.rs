@@ -286,32 +286,49 @@ mod kernel {
         short_info(&buffer).filter(|row| row.pid == raw)
     }
 
+    thread_local! {
+        /// The one `KERN_PROCARGS2` read buffer of this thread, allocated and zeroed once at `kern.argmax` and reused
+        /// for every pid of a table read, instead of a fresh megabyte per process.
+        static ARGS_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// One pid's `KERN_PROCARGS2` buffer, truncated to what the kernel reported.
     fn proc_args(pid: i32) -> Option<Vec<u8>> {
         let mut mib = [CTL_KERN, KERN_PROCARGS2, pid];
-        let mut buffer = vec![0_u8; arg_max()];
-        let mut length = buffer.len();
-        // SAFETY: `mib` names `KERN_PROCARGS2` for `pid`, `buffer` is a writable array of `length` bytes, and no new
-        // value is supplied (`newp` is null, `newlen` is 0).
-        let status = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                3,
-                buffer.as_mut_ptr().cast(),
-                &mut length,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if status != 0 || length == 0 || length > buffer.len() {
-            return None;
-        }
-        buffer.truncate(length);
-        Some(buffer)
+        ARGS_SCRATCH.with(|scratch| {
+            let mut buffer = scratch.borrow_mut();
+            let capacity = arg_max();
+            if buffer.len() != capacity {
+                buffer.resize(capacity, 0);
+            }
+            let mut length = buffer.len();
+            // SAFETY: `mib` names `KERN_PROCARGS2` for `pid`, `buffer` is a writable array of `length` bytes, and no
+            // new value is supplied (`newp` is null, `newlen` is 0).
+            let status = unsafe {
+                libc::sysctl(
+                    mib.as_mut_ptr(),
+                    3,
+                    buffer.as_mut_ptr().cast(),
+                    &mut length,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if status != 0 || length == 0 || length > buffer.len() {
+                return None;
+            }
+            Some(buffer[..length].to_vec())
+        })
+    }
+
+    /// `kern.argmax`, read once per process.
+    fn arg_max() -> usize {
+        static ARG_MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *ARG_MAX.get_or_init(read_arg_max)
     }
 
     /// `kern.argmax`, the largest argv+environment buffer macOS keeps; `DEFAULT_ARGMAX` when it cannot be read.
-    fn arg_max() -> usize {
+    fn read_arg_max() -> usize {
         let mut mib = [CTL_KERN, KERN_ARGMAX];
         let mut value: i32 = 0;
         let mut length = std::mem::size_of::<i32>();

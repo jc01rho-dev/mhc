@@ -28,8 +28,9 @@ pub struct HandoffDrain {
     /// counts from here (senpi `RouterContext.drainStartedAt`, senpi#8061).
     drain_started_at: Option<f64>,
     /// How long a drain waits on a prompt still in preflight before it fails that prompt and parks the
-    /// session (senpi `RouterContext.handoffGraceMs`).
-    grace_ms: f64,
+    /// session (senpi `RouterContext.handoffGraceMs`). Unset until a drain resolves it: a drain begun without one
+    /// never abandons a preflight.
+    grace_ms: Option<f64>,
 }
 impl HandoffDrain {
     pub fn begin(&mut self) {
@@ -56,15 +57,20 @@ impl HandoffDrain {
     /// Reopens admission that a [`Self::close`] shut for a drain that was refused after all.
     pub fn reopen(&mut self) {
         self.draining = false;
+        // A later drain counts its grace from its own start, not from the one this refused drain began.
+        self.drain_started_at = None;
     }
     /// The grace this drain waits on a prompt in preflight (senpi `handoffGraceMs`).
     pub fn set_grace_ms(&mut self, grace_ms: f64) {
-        self.grace_ms = grace_ms;
+        self.grace_ms = Some(grace_ms);
     }
     /// Whether the drain has waited the whole handoff grace on an unsettled preflight, so it is abandoned
     /// instead of pinning this generation (senpi `abandonOverduePreflights`, senpi#8061).
     pub fn preflight_overdue(&self, now: f64) -> bool {
-        self.draining && now - self.drain_started_at.unwrap_or(now) >= self.grace_ms
+        self.draining
+            && self
+                .grace_ms
+                .is_some_and(|grace| now - self.drain_started_at.unwrap_or(now) >= grace)
     }
     /// Park what has settled, and exit once the host holds nothing. A busy accepted open
     /// (`active_open`) blocks the pass, exactly as senpi's `activeRequests.has(undefined)` guard
@@ -130,6 +136,26 @@ mod drain_tests {
             "the first start is the base"
         );
         assert!(drain.preflight_overdue(3_000.));
+    }
+    /// A drain that never resolved a grace abandons nothing, and a refused drain's reopening forgets its start so the
+    /// next drain counts its own grace from its own start.
+    #[test]
+    fn an_unset_grace_abandons_nothing_and_a_reopened_drain_forgets_its_start() {
+        let mut drain = HandoffDrain::default();
+        drain.begin_at(1_000.);
+        assert!(
+            !drain.preflight_overdue(1_000_000.),
+            "no grace, no deadline"
+        );
+        drain.set_grace_ms(10.);
+        assert!(drain.preflight_overdue(1_010.));
+        drain.reopen();
+        drain.begin_at(5_000.);
+        assert!(
+            !drain.preflight_overdue(5_009.),
+            "counted from the new start"
+        );
+        assert!(drain.preflight_overdue(5_010.));
     }
 }
 #[derive(Default)]

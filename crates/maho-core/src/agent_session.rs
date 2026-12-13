@@ -431,6 +431,11 @@ pub struct PromptOptions {
     /// outlived the handoff grace. Unlike `signal` it never aborts the session, so a turn that already started and
     /// other work on the same session are untouched.
     pub preflight_abort: Option<maho_ai::utils::abort::AbortSignal>,
+    /// Claims the right to start this prompt's turn (senpi#8061): the last step before the turn starts asks it, once.
+    /// `false` means the preflight was abandoned first, so the prompt fails as abandoned and no turn starts; `true`
+    /// means the start won, and an abandonment arriving afterwards finds nothing to cut short. The caller that
+    /// abandons and the session that starts therefore never both act on one prompt.
+    pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub prompt_admitted: Option<Arc<dyn Fn(PromptDisposition) + Send + Sync>>,
     pub session_title_prompt: Option<SessionTitlePrompt>,
     /// Internal: the caller already reported this input to `on_human_input_admitted`.
@@ -7222,8 +7227,19 @@ impl AgentSession {
     }
 
     /// Set while the session's history, not its newest input, is what the model's provider refuses (senpi#8003).
+    ///
+    /// The streak lives in memory while the hold is persisted, so after a restart the restored hold's own data
+    /// (`{ model, refusals, since }`) is what the state reports until the next refusal or answer rebuilds the streak.
     pub fn blocked_by_history(&self) -> Option<crate::policy_refusal_streak::BlockedByHistory> {
-        lock(&self.policy_refusals).blocked()
+        if let Some(blocked) = lock(&self.policy_refusals).blocked() {
+            return Some(blocked);
+        }
+        lock(&self.engine_turn_hold)
+            .holds()
+            .iter()
+            .find(|record| record.kind == crate::engine_turn_hold::HoldKind::BlockedByHistory)
+            .and_then(|record| record.data.clone())
+            .and_then(|data| serde_json::from_value(data).ok())
     }
 
     /// Records a turn a policy refusal ended. Once the history is the likely cause, automatic turns are held so the
@@ -8774,6 +8790,8 @@ impl AgentSession {
                 .as_ref()
                 .is_some_and(|signal| signal.aborted())
         };
+        let preflight_claim = options.preflight_claim.clone();
+        let preflight_claimed = move || preflight_claim.as_ref().is_none_or(|claim| claim());
         let prep_cancelled_result = |signal: &Option<maho_ai::utils::abort::AbortSignal>| {
             if preflight_abandoned() {
                 Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned())
@@ -9206,8 +9224,9 @@ impl AgentSession {
                 .splice(0..0, consumed);
             return prep_cancelled_result(&options.signal);
         }
-        // senpi#8061: the last await before the turn starts, so a cancelled prompt never writes the transcript.
-        if preflight_abandoned() {
+        // senpi#8061: the last await before the turn starts, so a cancelled prompt never writes the transcript. The
+        // claim decides atomically between this start and a drain's abandonment: whichever flips it first wins.
+        if preflight_abandoned() || !preflight_claimed() {
             self.state()
                 .pending_next_turn_messages
                 .splice(0..0, consumed);

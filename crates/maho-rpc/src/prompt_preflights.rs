@@ -140,6 +140,16 @@ impl PreflightTicket {
         self.preflights.untrack(self.id);
     }
 
+    /// Claims the turn start of this preflight: `true` when the start won (a drain's abandonment finds it settled and
+    /// does nothing), `false` when the abandonment already won. Exactly one of the start and the abandonment acts.
+    pub fn try_settle(&self) -> bool {
+        if self.settled.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.preflights.untrack(self.id);
+        true
+    }
+
     /// Whether a drain abandoned this preflight: its client was already answered with
     /// [`crate::rpc_types::RPC_ERROR_HANDOFF_PREFLIGHT_EXPIRED`], so nothing of it may answer again.
     pub fn abandoned(&self) -> bool {
@@ -249,6 +259,30 @@ mod tests {
         ticket.settle();
         preflights.abandon_all();
         assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+    }
+
+    /// The start and the abandonment of one preflight race for a single claim: the winner acts, the loser does not.
+    #[test]
+    fn a_start_claim_and_an_abandonment_have_exactly_one_winner() {
+        let preflights = Arc::new(PromptPreflights::default());
+        let abandoned = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&abandoned);
+        let started_first = preflights.track(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(started_first.try_settle(), "the start claimed first");
+        preflights.abandon_all();
+        assert_eq!(abandoned.load(Ordering::SeqCst), 0, "nothing left to cut");
+        assert!(!started_first.abandoned());
+
+        let counter = Arc::clone(&abandoned);
+        let abandoned_first = preflights.track(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        preflights.abandon_all();
+        assert_eq!(abandoned.load(Ordering::SeqCst), 1);
+        assert!(!abandoned_first.try_settle(), "the abandonment won");
+        assert!(abandoned_first.abandoned());
     }
 
     /// The client's answer names the failure code a superseded generation uses, never a bare prose error.

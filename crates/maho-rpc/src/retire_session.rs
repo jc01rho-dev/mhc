@@ -97,7 +97,12 @@ pub async fn retire_session(agent_dir: Option<&Path>, hosted: &[Value], command:
         Ok(found) => found,
         Err((code, detail)) => return refusal(command, code, &detail),
     };
-    if found.2 {
+    // Checked BEFORE the marker is written: a hosted row names the identity by its durable id even when its file path
+    // differs from the one found, and a live session must never be retired while the caller is told it was refused.
+    let hosted_by_id = hosted
+        .iter()
+        .any(|row| row.get("durableSessionId").and_then(Value::as_str) == Some(durable_session_id));
+    if found.2 || hosted_by_id {
         return refusal(
             command,
             RPC_ERROR_SESSION_LIVE,
@@ -127,17 +132,6 @@ pub async fn retire_session(agent_dir: Option<&Path>, hosted: &[Value], command:
         }
     };
     let _released = lock.release();
-    // An open admitted before the mark holds the identity until it is resident; it is live now, not file-only.
-    if hosted
-        .iter()
-        .any(|row| row.get("durableSessionId").and_then(Value::as_str) == Some(durable_session_id))
-    {
-        return refusal(
-            command,
-            RPC_ERROR_SESSION_LIVE,
-            "An engine of this host holds the session; close it with retire: true.",
-        );
-    }
     let retirement = serde_json::to_value(retirement).unwrap_or(Value::Null);
     retired_answer(command, retirement, previous.is_some())
 }

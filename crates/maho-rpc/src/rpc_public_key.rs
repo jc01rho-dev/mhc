@@ -232,7 +232,9 @@ const ENDPOINT_ANSWER_TIMEOUT_MS: u64 = 1_000;
 
 /// Whether something accepts a connection on `endpoint` within [`ENDPOINT_ANSWER_TIMEOUT_MS`]; nothing is sent.
 /// The connect runs on its own thread so a socket that stalls never holds the gc pass; dropping the handle detaches
-/// a probe that outlives the bound.
+/// a probe that outlives the bound. A std `UnixStream` has no connect timeout, so a probe whose listener never
+/// accepts stays blocked until the process ends: at most one such thread per examined record, in a pass that is a
+/// short-lived `host gc` command or the host's own startup sweep (this whole module is `cfg(unix)`).
 fn endpoint_answers(endpoint: &str) -> bool {
     let endpoint = endpoint.to_owned();
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);

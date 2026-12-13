@@ -712,14 +712,24 @@ mod tests {
     /// process-identity.test.ts "16191-process-running-no-spawn": a live pid answers running and an exited one does
     /// not, from the kernel state alone; the darwin rule that decides it is the pure `SZOMB` comparison and the
     /// pinned `pbi_status` offset.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn process_running_reads_the_kernel_state_without_a_ps_child() {
         assert!(process_is_running(std::process::id()));
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id();
+        // Waits for the exit WITHOUT reaping, so the pid stays this child's zombie: nothing can reuse it, and the
+        // kernel state read is the only thing that can tell the exited process from a running one.
+        rustix::process::waitid(
+            rustix::process::WaitId::Pid(rustix::process::Pid::from_child(&child)),
+            rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        assert!(
+            !process_is_running(pid),
+            "an exited, unreaped child is a zombie, not running"
+        );
         child.wait().unwrap();
-        assert!(!process_is_running(pid), "a reaped pid is not running");
     }
 
     #[test]

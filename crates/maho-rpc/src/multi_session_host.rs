@@ -221,10 +221,6 @@ pub struct HostCore {
     request_settled: tokio::sync::Notify,
     /// The writer's MCP presenter state (senpi `SessionEventWriter` presenter half); enabled only by enforcement.
     pub presenters: std::sync::Arc<crate::session_event_writer::SessionMcpPresenters>,
-    /// Weak self-reference published once the core is wrapped in its `Arc` (see `attach_self`): the bare-`&self`
-    /// wake routes (`wake_for_command`, `wake_by_durable_id`) upgrade it to call the `Arc<Self>` open seam.
-    /// A core never so published cannot wake a dormant session.
-    weak_self: std::sync::OnceLock<std::sync::Weak<Self>>,
     /// Each session's unanswered prompt preflights (senpi `bindings.get(id).pendingPrompts` and
     /// `abandonPreflights`, senpi#8057, senpi#8061): a drain keeps a session whose prompt has not started
     /// its turn, and abandons that prompt once the handoff grace passed.
@@ -448,7 +444,6 @@ impl HostCore {
             active_requests: Default::default(),
             request_settled: tokio::sync::Notify::new(),
             presenters,
-            weak_self: std::sync::OnceLock::new(),
             preflights: Default::default(),
             presenter_bootstrap: std::sync::Mutex::new(None),
             presenter_control: std::sync::Mutex::new(None),
@@ -471,13 +466,6 @@ impl HostCore {
                 crate::session_dormant::DormantHandles::default(),
             ),
         }
-    }
-    /// Publishes the weak self-reference `reopen_parked_under_handle` upgrades: every place that wraps a core
-    /// in its `Arc` calls this once (`Arc::new(core).attach_self()`), so the bare-`&self` wake routes can reach
-    /// the `Arc<Self>` open seam. Returns the same `Arc` for chaining.
-    pub fn attach_self(self: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
-        let _ = self.weak_self.set(std::sync::Arc::downgrade(self));
-        std::sync::Arc::clone(self)
     }
     fn parks(self: &std::sync::Arc<Self>) -> &crate::host_park_ledger::HostParkLedger<String> {
         self.parks.get_or_init(|| {
@@ -753,7 +741,7 @@ impl HostCore {
     /// [`Self::reopen_parked`] under a handle this generation already listed the session with (senpi
     /// `openUnderDormantHandle`): a wake of a listed dormant row keeps the handle the client listed.
     pub async fn reopen_parked_under_handle(
-        &self,
+        self: &std::sync::Arc<Self>,
         entry: crate::host_handover_parked::HandoverParkedEntry,
         reserved_handle: Option<String>,
     ) -> Result<(), crate::host_handover_reopen::ReopenError> {
@@ -764,19 +752,7 @@ impl HostCore {
         wire["attended"] = false.into();
         let command = serde_json::from_value::<crate::rpc_types::RpcCommand>(wire)
             .map_err(|error| refused(format!("open_failed: {error}"), None))?;
-        // `open_session_inner` is an `Arc<Self>` method. A caller that already holds the `Arc` goes through
-        // `reopen_parked`/`handle`; from a bare `&self` the only safe route is the weak self-reference the
-        // core publishes at construction (`weak_self`), upgraded here. A core built without it cannot wake.
-        let core = match self.weak_self.get().and_then(std::sync::Weak::upgrade) {
-            Some(core) => core,
-            None => {
-                return Err(refused(
-                    "open_failed: host core is not owned by an Arc".to_owned(),
-                    None,
-                ));
-            }
-        };
-        core.open_session_inner(
+        self.open_session_inner(
             None,
             &command.body,
             entry.context_overlay.as_ref(),
@@ -790,7 +766,7 @@ impl HostCore {
     /// Returns the refusal that answered the command when the wake failed, `None` when there is nothing to wake (a
     /// read, a handle nothing listed, a concurrency the caller keeps) or the session is loaded now.
     async fn wake_for_command(
-        &self,
+        self: &std::sync::Arc<Self>,
         command: &crate::rpc_types::RpcCommand,
     ) -> Option<serde_json::Value> {
         if self.workers.is_some() || self.is_draining() {
@@ -2629,10 +2605,12 @@ impl HostCore {
                 );
             }
             crate::rpc_types::RpcCommandBody::ListSessions { include_workers } => {
-                // senpi `answerListSessions`: the parks are read FIRST and the loaded rows after, with no await
-                // between those rows and the dormant ones, so a session whose open registers while the parks are read
-                // (the restore's, a client's wake) is listed once, by its loaded row (senpi#7615). A park whose
-                // retirement marker cannot be read refuses the listing typed (senpi#8094).
+                // senpi `answerListSessions`: the parks are read FIRST and the loaded rows after, and the dormant rows
+                // are merged against those loaded rows (a park whose path a loaded row already names is not listed
+                // again), so a session whose open registers while the parks are read (the restore's, a client's wake)
+                // is listed once: by its loaded row when it registered before the rows were read, by its park
+                // otherwise (senpi#7615). A park whose retirement marker cannot be read refuses the listing typed
+                // (senpi#8094).
                 let agent_dir = self.options.agent_dir.clone();
                 let parks = match crate::session_dormant::listable_parks(
                     self.handover_parked_dir
@@ -3874,14 +3852,7 @@ impl HostCore {
             }
             _ => None,
         };
-        // senpi `open`: the bound handle served exactly this one open (senpi `openUnderDormantHandle`'s finally): a
-        // listing after it ends reserves a new one for a session still parked.
-        if let Some(path) = profile.session_path.as_deref() {
-            self.dormant_handles
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release_path(path);
-        }
+        let opened_path = profile.session_path.clone();
         let mut opened = self
             .open_admitted(
                 connection,
@@ -3892,6 +3863,14 @@ impl HostCore {
                 reserved_handle,
             )
             .await;
+        // senpi `open`: the bound handle served exactly this one open (senpi `openUnderDormantHandle`'s finally),
+        // released once the open ended - a listing during the open still names the handle it was listed under.
+        if let Some(path) = opened_path.as_deref() {
+            self.dormant_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_path(path);
+        }
         // senpi `open`: the marker is consumed only at the successful reply; a failed open rolls it back.
         if opened.is_ok()
             && let Some(admission) = retirement.as_mut()
@@ -5931,7 +5910,10 @@ impl HostCore {
     /// senpi `wakeByDurableId`: the handle of the parked session `durable_session_id` names once it is loaded here,
     /// under its listed dormant handle when it has one; `None` when no parked session names it, or the wake was
     /// refused.
-    async fn wake_by_durable_id(&self, durable_session_id: &str) -> Option<String> {
+    async fn wake_by_durable_id(
+        self: &std::sync::Arc<Self>,
+        durable_session_id: &str,
+    ) -> Option<String> {
         if self.workers.is_some() || self.is_draining() {
             return None;
         }
@@ -11862,7 +11844,6 @@ mod dormant_tests {
         let daemon = base.join("daemon");
         std::fs::create_dir_all(&daemon).expect("daemon");
         let (core, _gate, _calls, _disposed) = super::handoff_tests::gated_core(&agent);
-        core.attach_self();
         core.set_handover_parked_dir(daemon.clone());
         let client = super::handoff_tests::peer(&core, "c");
         Scene {
@@ -12107,10 +12088,9 @@ mod dormant_tests {
         assert!(scene.agent.join("sessions").is_dir());
     }
 
-    // senpi#7615: a listing while the restore opens the parked session names it exactly once. The restore's open is
-    // held by a gated runtime, so the open registers while the listing reads the parks deterministically: the
-    // listing reads the parks first, the open registers, and the loaded rows are read after, with no await between
-    // them and the dormant rows.
+    // senpi#7615: a listing while the restore opens the parked session names it exactly once. This pins the property
+    // (once, by either its loaded row or its park), which holds on both sides of the race; the order of the open's
+    // registration against the listing's reads is not forced here.
     #[tokio::test]
     async fn a_listing_during_a_restore_open_names_the_session_once() {
         let mut scene = scene();
@@ -12155,5 +12135,22 @@ mod dormant_tests {
         );
         let reopened = reopening.await.expect("the restore task");
         assert!(reopened.is_ok(), "the restore open answered: {reopened:?}");
+    }
+
+    // senpi#7609: a command naming a listed dormant handle wakes the parked session under that same handle.
+    #[tokio::test]
+    async fn a_command_on_a_listed_dormant_handle_wakes_the_session_under_that_handle() {
+        let mut scene = scene();
+        record_park(&scene, &scene.session.clone()).await;
+        let handle = dormant_handle(&mut scene).await;
+        let unload = send(
+            &mut scene,
+            &serde_json::json!({"id":"u","type":"unload_session","sessionId":handle}),
+        )
+        .await;
+        assert_ne!(
+            unload["data"]["detail"], "unknown_session",
+            "the wake loaded the session, so the handle is known: {unload}"
+        );
     }
 }

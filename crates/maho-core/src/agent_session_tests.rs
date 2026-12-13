@@ -22036,7 +22036,7 @@ async fn a_notice_is_written_after_a_restart_from_its_custody() {
             id: Some("notice-custody".into()),
             ..Default::default()
         }),
-        Some(entries),
+        Some(entries.clone()),
     ));
     let (starts, _subscription) = count_agent_starts(&restored);
     let mut binding = restored.bind_session_lifecycle();
@@ -22066,6 +22066,27 @@ async fn a_notice_is_written_after_a_restart_from_its_custody() {
     second.restore().await.expect("second restore");
     assert_eq!(notice_entries(&restored).len(), 1, "settled exactly once");
     restored.dispose().await;
+
+    // Another session's restart over the same records replays none of them: a custody record names its session. The
+    // header names the session a manager restores, so it is rewritten to the stranger's id.
+    let mut stranger_entries = entries;
+    for entry in &mut stranger_entries {
+        if entry["type"] == "session" {
+            entry["id"] = serde_json::json!("someone-else");
+        }
+    }
+    let stranger = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        None,
+        Some(stranger_entries),
+    ));
+    let mut stranger_binding = stranger.bind_session_lifecycle();
+    stranger_binding.restore().await.expect("restore");
+    assert!(
+        notice_entries(&stranger).is_empty(),
+        "a record naming another session is not replayed"
+    );
+    stranger.dispose().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -22238,6 +22259,83 @@ fn hung_before_agent_start(
         })],
     );
     extension
+}
+
+/// senpi#8061: the turn start claims its preflight atomically. A claim lost to an abandonment starts nothing and
+/// reports nothing as admitted; a claim won starts the turn exactly once.
+/// senpi#8003: the refusal streak is memory, the hold is persisted: a restored hold still reports its history.
+#[tokio::test]
+async fn a_restored_blocked_by_history_hold_reports_its_data_without_a_streak() {
+    let (session, _provider) = ledger_session(vec![]);
+    assert_eq!(session.blocked_by_history(), None);
+    lock(&session.engine_turn_hold).add_hold(
+        crate::engine_turn_hold::HoldKind::BlockedByHistory,
+        Some(crate::policy_refusal_streak::BLOCKED_BY_HISTORY_HOLD_KEY),
+        Some(serde_json::json!({
+            "model": "faux/faux-1",
+            "refusals": 2,
+            "since": "2026-12-13T00:00:00.000Z",
+        })),
+    );
+    assert_eq!(
+        session.blocked_by_history(),
+        Some(crate::policy_refusal_streak::BlockedByHistory {
+            model: "faux/faux-1".to_owned(),
+            refusals: 2,
+            since: "2026-12-13T00:00:00.000Z".to_owned(),
+        })
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_lost_preflight_claim_never_starts_the_turn_and_a_won_one_starts_it_once() {
+    let lost_answer = maho_ai::providers::faux::faux_assistant_message("never", Default::default());
+    let (session, provider) = ledger_session(vec![lost_answer.into()]);
+    let (starts, _subscription) = count_agent_starts(&session);
+    let dispositions = Arc::new(Mutex::new(Vec::new()));
+    let observed = dispositions.clone();
+    let claims = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = claims.clone();
+    let lost = session
+        .prompt(
+            "raced",
+            PromptOptions {
+                preflight_claim: Some(Arc::new(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    false
+                })),
+                prompt_admitted: Some(Arc::new(move |disposition| {
+                    lock(&observed).push(disposition)
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(lost, Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned()));
+    assert_eq!(claims.load(Ordering::SeqCst), 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(lock(&dispositions).is_empty());
+    assert_eq!(provider.get_pending_response_count(), 1);
+
+    let won_claims = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let won_counted = won_claims.clone();
+    let won = session
+        .prompt(
+            "won",
+            PromptOptions {
+                preflight_claim: Some(Arc::new(move || {
+                    won_counted.fetch_add(1, Ordering::SeqCst);
+                    true
+                })),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(won, Ok(PromptDisposition::Started));
+    assert_eq!(won_claims.load(Ordering::SeqCst), 1);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    session.dispose().await;
 }
 
 #[tokio::test]

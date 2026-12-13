@@ -1229,6 +1229,13 @@ async fn run_prompt_command(
                 if preflights.is_some() {
                     options.preflight_abort = Some(cancel.signal());
                 }
+                // The turn start claims the ticket atomically: a drain that abandoned first wins (the prompt then fails
+                // as abandoned), otherwise the abandonment finds the ticket settled and cuts nothing short.
+                if let Some(ticket) = &ticket {
+                    let claiming = std::sync::Arc::clone(ticket);
+                    options.preflight_claim =
+                        Some(std::sync::Arc::new(move || claiming.try_settle()));
+                }
                 if let Some(sink) = sink {
                     let admitted = admitted.clone();
                     let id = command.id.clone();
@@ -1273,7 +1280,7 @@ async fn run_prompt_command(
         }
         // senpi client-input-handler.ts: an abandoned preflight was already answered with its failure; the prompt's
         // own future unwinds without a second answer (senpi `if (cancel.signal.aborted) return`).
-        if cancel.signal().aborted() {
+        if cancel.signal().aborted() || ticket.as_ref().is_some_and(|ticket| ticket.abandoned()) {
             return None;
         }
         // senpi client-input-handler: a refusal carries its own error code and data so a client can

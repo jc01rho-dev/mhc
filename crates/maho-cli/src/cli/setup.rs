@@ -282,4 +282,17 @@ mod tests {
             Some("http://existing:1")
         );
     }
+
+    /// senpi#8030: the startup environment keeps the launcher's PATH entries first, whatever the platform adds after
+    /// them, and a launcher with no PATH gets no invented one off a non-darwin host.
+    #[test]
+    fn the_startup_environment_keeps_the_launchers_path_entries_first() {
+        let next = startup_process_env(&[], &env(&[("PATH", "/launcher/bin:/usr/bin")]));
+        let path = next.get("PATH").expect("the inherited PATH survives");
+        assert!(path.starts_with("/launcher/bin:/usr/bin"), "{path}");
+        let without = startup_process_env(&[], &HashMap::new());
+        if !cfg!(target_os = "macos") {
+            assert!(!without.contains_key("PATH"));
+        }
+    }
 }

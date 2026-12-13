@@ -1244,8 +1244,7 @@ pub fn create_host_core(
             writer,
         )
         .with_tool_runtime(tool_runtime),
-    )
-    .attach_self())
+    ))
 }
 
 /// senpi main.ts:1112-1154 with \`resolveSessionRuntime(parsed) === "worker"\`: the host passes its
@@ -1304,7 +1303,6 @@ pub fn create_worker_host_core(
         .with_worker_registry(workers)
         .with_tool_runtime(tool_runtime),
     )
-    .attach_self()
 }
 
 /// One isolated session worker: this binary re-entered under the internal rpc-session-worker role
