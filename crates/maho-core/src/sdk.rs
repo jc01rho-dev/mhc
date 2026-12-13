@@ -392,9 +392,48 @@ pub async fn create_agent_session(
     let configured_thinking = model_thinking;
     let explicit_thinking =
         options.thinking_level.is_some() || options.thinking_selection.is_some();
+    // senpi#3839: a resumed session restores the selected model's own level, never the level the branch last ran at
+    // for another model. Entries written before thinking entries carried a model keep their projection for the saved
+    // model only.
+    let session_thinking = (!explicit_thinking && !context.messages.is_empty())
+        .then(|| {
+            let model = model.as_ref()?;
+            let entries = manager.current_branch_of_types(&["thinking_level_change"]);
+            let key =
+                crate::session_thinking_memory::model_thinking_key(&model.provider, &model.id);
+            if let Some(remembered) =
+                crate::session_thinking_memory::derive_session_model_thinking_levels(&entries)
+                    .remove(&key)
+            {
+                let level = ModelThinkingLevel::parse(&remembered)?;
+                let selection = entries
+                    .iter()
+                    .rev()
+                    .find(|entry| {
+                        entry["provider"] == model.provider.as_str()
+                            && entry["modelId"] == model.id.as_str()
+                            && entry["thinkingLevel"] == remembered.as_str()
+                    })
+                    .and_then(|entry| entry.get("thinkingSelection").cloned());
+                return Some((level, selection));
+            }
+            let saved_model = context
+                .model
+                .as_ref()
+                .is_some_and(|(provider, id)| *provider == model.provider && *id == model.id);
+            let untagged = entries
+                .iter()
+                .all(|entry| entry.get("provider").is_none() && entry.get("modelId").is_none());
+            if saved_model && has_thinking_entry && untagged {
+                let level = ModelThinkingLevel::parse(&context.thinking_level)?;
+                return Some((level, context.thinking_selection.clone()));
+            }
+            None
+        })
+        .flatten();
     let mut thinking_level_source = if explicit_thinking {
         "explicit"
-    } else if has_thinking_entry {
+    } else if session_thinking.is_some() {
         "session"
     } else if model_thinking.is_some() {
         "global"
@@ -416,11 +455,7 @@ pub async fn create_agent_session(
                 .as_ref()
                 .map(|selection| selection.level)
         })
-        .or_else(|| {
-            has_thinking_entry
-                .then(|| ModelThinkingLevel::parse(&context.thinking_level))
-                .flatten()
-        })
+        .or_else(|| session_thinking.as_ref().map(|(level, _)| *level))
         .or(configured_thinking)
         .or_else(|| model.as_ref().and_then(|m| m.default_thinking_level))
         .or_else(|| {
@@ -453,13 +488,13 @@ pub async fn create_agent_session(
             })
         })
         .or_else(|| {
-            has_thinking_entry
-                .then(|| context.thinking_selection.clone())
-                .flatten()
+            session_thinking
+                .as_ref()
+                .and_then(|(_, selection)| selection.clone())
                 .and_then(|value| serde_json::from_value(value).ok())
         });
     if thinking_selection.is_none()
-        && !has_thinking_entry
+        && session_thinking.is_none()
         && (configured_thinking.is_some() || settings.get_string("defaultThinkingLevel").is_some())
     {
         thinking_selection = Some(ThinkingSelection {
