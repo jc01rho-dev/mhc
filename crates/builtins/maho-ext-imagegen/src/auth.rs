@@ -18,6 +18,15 @@ pub trait ImageGenAuthRegistry: Send + Sync {
     }
     fn get_provider_auth(&self, provider: &str) -> AuthFuture<'_>;
     fn get_api_key_and_headers<'a>(&'a self, model: &'a Model) -> AuthFuture<'a>;
+    /// senpi `getApiKeyAndHeaders(model, { sessionId })` (senpi#3924): the key of the account the
+    /// calling session's turns use. The default resolves as for a session-less caller.
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        _session_id: &'a str,
+    ) -> AuthFuture<'a> {
+        self.get_api_key_and_headers(model)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageGenAuthResolution {
@@ -49,7 +58,13 @@ pub async fn resolve_context_image_gen_auth(
             registry: ctx.model_registry.clone(),
         }) as std::sync::Arc<dyn ImageGenAuthRegistry>
     };
-    Ok(resolve_image_gen_auth(registry.as_ref(), &std::env::vars().collect()).await)
+    // senpi#3924 (index.ts): a gateway's key belongs to the account the calling session uses.
+    Ok(resolve_image_gen_auth_for_session(
+        registry.as_ref(),
+        &std::env::vars().collect(),
+        Some(ctx.session_manager.session_id()),
+    )
+    .await)
 }
 /// Builds the ordered candidate stream for the context registry (or the test override).
 pub fn context_image_gen_candidates(
@@ -65,7 +80,24 @@ pub fn context_image_gen_candidates(
             registry: ctx.model_registry.clone(),
         }) as std::sync::Arc<dyn ImageGenAuthRegistry>
     };
-    Ok(image_gen_candidates(registry, std::env::vars().collect()))
+    // senpi#3924 (tool.ts): a gateway's key belongs to the account the calling session uses.
+    Ok(image_gen_candidates(
+        registry,
+        std::env::vars().collect(),
+        Some(ctx.session_manager.session_id().to_owned()),
+    ))
+}
+fn context_credentials(
+    auth: Result<maho_ext_api::ResolvedRequestAuth, maho_ext_api::ExtensionFailure>,
+) -> Result<Option<Credentials>, String> {
+    auth.map(|auth| {
+        Some(Credentials {
+            api_key: auth.auth.api_key,
+            headers: auth.auth.headers.unwrap_or_default(),
+            base_url: auth.auth.base_url,
+        })
+    })
+    .map_err(|error| error.message)
 }
 struct ContextAuthRegistry {
     stored_api_key: bool,
@@ -103,18 +135,21 @@ impl ImageGenAuthRegistry for ContextAuthRegistry {
         })
     }
     fn get_api_key_and_headers<'a>(&'a self, model: &'a Model) -> AuthFuture<'a> {
+        Box::pin(
+            async move { context_credentials(self.registry.get_api_key_and_headers(model).await) },
+        )
+    }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        session_id: &'a str,
+    ) -> AuthFuture<'a> {
         Box::pin(async move {
-            self.registry
-                .get_api_key_and_headers(model)
-                .await
-                .map(|auth| {
-                    Some(Credentials {
-                        api_key: auth.auth.api_key,
-                        headers: auth.auth.headers.unwrap_or_default(),
-                        base_url: auth.auth.base_url,
-                    })
-                })
-                .map_err(|error| error.message)
+            context_credentials(
+                self.registry
+                    .get_api_key_and_headers_for_session(model, session_id)
+                    .await,
+            )
         })
     }
 }
@@ -171,10 +206,14 @@ pub struct ImageGenCandidates<'a> {
     groups: BTreeMap<String, Model>,
     pinned: Option<String>,
     queue: std::collections::VecDeque<String>,
+    /// senpi `ResolveImageGenAuthDeps.sessionId`: the calling session, so a gateway's key belongs
+    /// to the account that session uses; `None` resolves session-less.
+    session_id: Option<String>,
 }
 pub fn image_gen_candidates<'a>(
     registry: std::sync::Arc<dyn ImageGenAuthRegistry + 'a>,
     env: BTreeMap<String, String>,
+    session_id: Option<String>,
 ) -> ImageGenCandidates<'a> {
     ImageGenCandidates {
         registry,
@@ -183,16 +222,25 @@ pub fn image_gen_candidates<'a>(
         groups: BTreeMap::new(),
         pinned: None,
         queue: Default::default(),
+        session_id,
     }
 }
 async fn resolve_gateway(
     provider: &str,
     model: &Model,
     registry: &dyn ImageGenAuthRegistry,
+    session_id: Option<&str>,
 ) -> Option<ImageGenResolved> {
     let base_url = non_empty(Some(&model.base_url))?.to_owned();
-    let (api_key, headers) =
-        credential_parts(registry.get_api_key_and_headers(model).await.ok().flatten())?;
+    let resolved = match session_id {
+        Some(session_id) => {
+            registry
+                .get_api_key_and_headers_for_session(model, session_id)
+                .await
+        }
+        None => registry.get_api_key_and_headers(model).await,
+    };
+    let (api_key, headers) = credential_parts(resolved.ok().flatten())?;
     Some(ImageGenResolved {
         kind: "gateway",
         api_key,
@@ -208,8 +256,11 @@ impl ImageGenCandidates<'_> {
             match self.stage {
                 Stage::Done => return None,
                 Stage::Start => {
-                    let openai =
-                        crate::openai_auth::resolve_configured_openai(self.registry.as_ref()).await;
+                    let openai = crate::openai_auth::resolve_configured_openai(
+                        self.registry.as_ref(),
+                        self.session_id.as_deref(),
+                    )
+                    .await;
                     if let Some(openai) = openai
                         .as_ref()
                         .filter(|openai| openai.tier == crate::openai_auth::OpenAiTier::Store)
@@ -242,8 +293,13 @@ impl ImageGenCandidates<'_> {
                             .map(str::to_owned);
                     if let Some(pinned) = &self.pinned
                         && let Some(model) = self.groups.get(pinned)
-                        && let Some(resolved) =
-                            resolve_gateway(pinned, model, self.registry.as_ref()).await
+                        && let Some(resolved) = resolve_gateway(
+                            pinned,
+                            model,
+                            self.registry.as_ref(),
+                            self.session_id.as_deref(),
+                        )
+                        .await
                     {
                         self.stage = Stage::Done;
                         return Some(ImageGenCandidate {
@@ -280,8 +336,13 @@ impl ImageGenCandidates<'_> {
                     let Some(model) = self.groups.get(&provider) else {
                         continue;
                     };
-                    if let Some(resolved) =
-                        resolve_gateway(&provider, model, self.registry.as_ref()).await
+                    if let Some(resolved) = resolve_gateway(
+                        &provider,
+                        model,
+                        self.registry.as_ref(),
+                        self.session_id.as_deref(),
+                    )
+                    .await
                     {
                         return Some(ImageGenCandidate {
                             resolved,
@@ -316,6 +377,15 @@ pub async fn resolve_image_gen_auth(
     registry: &dyn ImageGenAuthRegistry,
     env: &BTreeMap<String, String>,
 ) -> ImageGenAuthResolution {
+    resolve_image_gen_auth_for_session(registry, env, None).await
+}
+/// senpi `resolveImageGenAuth({ env, sessionId, modelRegistry })`: [`resolve_image_gen_auth`] for
+/// the calling session, so a gateway's key belongs to the account that session uses.
+pub async fn resolve_image_gen_auth_for_session(
+    registry: &dyn ImageGenAuthRegistry,
+    env: &BTreeMap<String, String>,
+    session_id: Option<&str>,
+) -> ImageGenAuthResolution {
     let first = ImageGenCandidates {
         registry: std::sync::Arc::new(BorrowedRegistry(registry)),
         env: env.clone(),
@@ -323,6 +393,7 @@ pub async fn resolve_image_gen_auth(
         groups: BTreeMap::new(),
         pinned: None,
         queue: Default::default(),
+        session_id: session_id.map(str::to_owned),
     }
     .next()
     .await;
@@ -349,5 +420,13 @@ impl ImageGenAuthRegistry for BorrowedRegistry<'_> {
     }
     fn get_api_key_and_headers<'a>(&'a self, model: &'a Model) -> AuthFuture<'a> {
         self.0.get_api_key_and_headers(model)
+    }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        session_id: &'a str,
+    ) -> AuthFuture<'a> {
+        self.0
+            .get_api_key_and_headers_for_session(model, session_id)
     }
 }

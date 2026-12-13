@@ -281,13 +281,15 @@ pub async fn run_extension_compaction_for_context(
             error.message
         ))
     };
+    // senpi#3924: summarization authenticates as the account this session's turns use.
+    let session_id = context.session_manager.session_id();
     let mut selected = context
         .get_compaction_model()
         .map_err(auth_failure)?
         .unwrap_or_else(|| snapshot.model.clone());
     let mut auth = context
         .model_registry
-        .get_api_key_and_headers(&selected)
+        .get_api_key_and_headers_for_session(&selected, session_id)
         .await;
     if aborted() {
         return Ok(None);
@@ -307,7 +309,7 @@ pub async fn run_extension_compaction_for_context(
         selected = snapshot.model.clone();
         auth = context
             .model_registry
-            .get_api_key_and_headers(&selected)
+            .get_api_key_and_headers_for_session(&selected, session_id)
             .await;
         if aborted() {
             return Ok(None);

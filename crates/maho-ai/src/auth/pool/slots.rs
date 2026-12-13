@@ -88,6 +88,9 @@ pub struct PooledCredential {
     pub accounts: Option<Vec<CredentialSlot>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<String>,
+    /// The user's account order (senpi#3591), applied after the pin; absent means no stated order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<String>>,
     /// Provider-specific credential fields (`enterpriseUrl`, `availableModelIds`, `accountId`,
     /// `scope`, ...). senpi spreads the credential object, so every such field survives a pool
     /// write; this keeps them on the native struct.
@@ -211,6 +214,12 @@ impl PooledCredential {
                     cred.extra
                         .insert("pinned".into(), serde_json::Value::String(pinned.clone()));
                 }
+                if let Some(order) = &self.order {
+                    cred.extra.insert(
+                        "order".into(),
+                        serde_json::to_value(order).unwrap_or_default(),
+                    );
+                }
                 Credential::ApiKey(cred)
             }
             PooledCredentialType::OAuth => {
@@ -232,6 +241,10 @@ impl PooledCredential {
                 if let Some(pinned) = &self.pinned {
                     cred =
                         cred.with_extra("pinned", serde_json::to_value(pinned).unwrap_or_default());
+                }
+                if let Some(order) = &self.order {
+                    cred =
+                        cred.with_extra("order", serde_json::to_value(order).unwrap_or_default());
                 }
                 Credential::OAuth(cred)
             }
@@ -515,6 +528,42 @@ pub fn list_slots(credential: Option<&PooledCredential>) -> Vec<CredentialSlot> 
     slot_from_flat_credential(credential).into_iter().collect()
 }
 
+fn signed_out_material(
+    signed_out: bool,
+    access: Option<&str>,
+    refresh: Option<&str>,
+    key: Option<&str>,
+) -> bool {
+    signed_out
+        || (access.is_none_or(str::is_empty) && refresh.is_none_or(str::is_empty) && key.is_none())
+}
+
+/// An OAuth registration a sign-out left behind: the flat fields and every pooled account are
+/// signed out or hold no material, so no request can resolve against it. It is kept for re-login,
+/// never counted as configured (senpi#6884).
+pub fn is_signed_out_registration(credential: Option<&PooledCredential>) -> bool {
+    credential.is_some_and(|credential| {
+        credential.credential_type == PooledCredentialType::OAuth
+            && signed_out_material(
+                signed_out(credential),
+                credential.access.as_deref(),
+                credential.refresh.as_deref(),
+                credential.key.as_deref(),
+            )
+            && stored_slots(credential).iter().all(|slot| {
+                signed_out_material(
+                    slot.extra
+                        .get("signedOut")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true),
+                    slot.access.as_deref(),
+                    slot.refresh.as_deref(),
+                    slot.key.as_deref(),
+                )
+            })
+    })
+}
+
 pub fn find_slot(credential: Option<&PooledCredential>, name: &str) -> Option<CredentialSlot> {
     list_slots(credential)
         .into_iter()
@@ -653,6 +702,12 @@ pub fn remove_slot(credential: Option<PooledCredential>, name: &str) -> Option<P
     };
     if next.pinned.as_deref() == Some(name) {
         next.pinned = None;
+    }
+    if let Some(order) = next.order.as_mut() {
+        order.retain(|entry| entry != name);
+        if order.is_empty() {
+            next.order = None;
+        }
     }
     Some(next)
 }
@@ -1427,6 +1482,49 @@ mod tests {
             expires: Some(1.0),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_signed_out_registration_is_not_a_credential_until_an_account_is_signed_in() {
+        // Given: a pool whose flat fields and every account were signed out.
+        let mut signed_out = oauth_pool("", "", vec![slot("work", "", ""), slot("home", "", "")]);
+        signed_out.extra.insert("signedOut".into(), true.into());
+        if let Some(accounts) = signed_out.accounts.as_mut() {
+            for account in accounts {
+                account.extra.insert("signedOut".into(), true.into());
+            }
+        }
+        // Then: it is a signed-out registration, as is a flat credential with no material at all.
+        assert!(is_signed_out_registration(Some(&signed_out)));
+        assert!(is_signed_out_registration(Some(&oauth_pool(
+            "",
+            "",
+            vec![]
+        ))));
+        // And: one signed-in account keeps the pool a real credential.
+        let mut pooled = signed_out.clone();
+        if let Some(account) = pooled
+            .accounts
+            .as_mut()
+            .and_then(|accounts| accounts.first_mut())
+        {
+            account.access = Some("access".into());
+            account.extra.remove("signedOut");
+        }
+        assert!(!is_signed_out_registration(Some(&pooled)));
+        assert!(!is_signed_out_registration(Some(&oauth_pool(
+            "a",
+            "r",
+            vec![]
+        ))));
+        // An api key is never a signed-out OAuth registration, and neither is an absent credential.
+        let api_key = PooledCredential {
+            credential_type: PooledCredentialType::ApiKey,
+            key: Some("k".into()),
+            ..Default::default()
+        };
+        assert!(!is_signed_out_registration(Some(&api_key)));
+        assert!(!is_signed_out_registration(None));
     }
 
     #[test]
