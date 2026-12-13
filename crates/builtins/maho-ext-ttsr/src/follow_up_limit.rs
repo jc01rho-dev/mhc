@@ -33,6 +33,13 @@ pub fn rule_already_corrected(entries: &[Value], rule: &str) -> bool {
         {
             return false;
         }
+        // senpi#4621: a manual continue is the user asking for a fresh turn, so it re-arms the budget just like
+        // any other user-directed input - a repeat stops the current run, never every later one.
+        if entry.get("type").and_then(Value::as_str) == Some("custom_message")
+            && entry.get("customType").and_then(Value::as_str) == Some("manual-continue")
+        {
+            return false;
+        }
         if entry.get("type").and_then(Value::as_str) == Some("message")
             && entry.pointer("/message/role").and_then(Value::as_str) == Some("toolResult")
         {
@@ -76,6 +83,30 @@ mod tests {
         let entries = [nudge(json!(["repetitive-turns"])), user()];
         assert!(!rule_already_corrected(&entries, "repetitive-turns"));
         assert!(!rule_already_corrected(&[], "repetitive-turns"));
+    }
+
+    /// senpi#4621: a manual continue re-arms the budget, so a repeat stops the current run but never every
+    /// later user-directed turn.
+    #[test]
+    fn a_manual_continue_rearms_the_correction_budget() {
+        let manual_continue = json!({
+            "type": "custom_message",
+            "customType": "manual-continue",
+            "content": "Continue."
+        });
+        let entries = [
+            user(),
+            nudge(json!(["repetitive-turns"])),
+            manual_continue.clone(),
+        ];
+        assert!(!rule_already_corrected(&entries, "repetitive-turns"));
+        // And a nudge after the continue spends the new budget again.
+        let entries = [
+            manual_continue,
+            nudge(json!(["repetitive-turns"])),
+            json!({"type": "message", "message": {"role": "assistant"}}),
+        ];
+        assert!(rule_already_corrected(&entries, "repetitive-turns"));
     }
 
     #[test]

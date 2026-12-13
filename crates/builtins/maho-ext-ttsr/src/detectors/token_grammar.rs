@@ -3,6 +3,8 @@ pub enum TokenFamily {
     Ctrl,
     Sgml,
     Bracket,
+    /// senpi#4621 (#7313-class row 260): DeepSeek DSML leakage tags (`｜DSML｜invoke`), a fullwidth vertical bar.
+    Dsml,
 }
 impl TokenFamily {
     pub const fn as_str(self) -> &'static str {
@@ -10,6 +12,7 @@ impl TokenFamily {
             Self::Ctrl => "ctrl",
             Self::Sgml => "sgml",
             Self::Bracket => "bracket",
+            Self::Dsml => "dsml",
         }
     }
 }
@@ -36,11 +39,23 @@ enum ParserMode {
     CtrlFirst,
     CtrlName,
     CtrlClose,
+    /// senpi#4621: reading the fullwidth `｜DSML｜` marker after `<` or `</`.
+    DsmlPrefix,
     SgmlFirst,
     SgmlName,
     BracketFirst,
     BracketName,
 }
+
+/// senpi `DSML_MARKER`: the fullwidth vertical bar wrapping the DSML tag family.
+const DSML_MARKER: [u16; 6] = [
+    0xff5f,
+    b'D' as u16,
+    b'S' as u16,
+    b'M' as u16,
+    b'L' as u16,
+    0xff5f,
+];
 #[derive(Default)]
 pub struct CandidateParser {
     mode: ParserMode,
@@ -105,7 +120,12 @@ impl CandidateParser {
                 }
             }
             ParserMode::AngleOpen => {
-                if value == [124] {
+                // senpi#4621: `<｜DSML｜...` opens a DSML tag.
+                if value == [DSML_MARKER[0]] {
+                    self.name_length = 1;
+                    self.append(value, ParserMode::DsmlPrefix);
+                    vec![]
+                } else if value == [124] {
                     self.append(value, ParserMode::CtrlFirst);
                     vec![]
                 } else if value == [47] {
@@ -119,8 +139,32 @@ impl CandidateParser {
                     self.reject_with(value, offset)
                 }
             }
+            ParserMode::DsmlPrefix => {
+                if value == [DSML_MARKER[self.name_length]] {
+                    self.name_length += 1;
+                    // The marker ends before the tag name and attributes, not at the closing bracket.
+                    if self.name_length == DSML_MARKER.len() {
+                        let name_start = if self.buffer.starts_with(&[60, 47]) {
+                            3
+                        } else {
+                            2
+                        };
+                        vec![self.emit(TokenFamily::Dsml, name_start, 0, value, offset)]
+                    } else {
+                        self.buffer.extend_from_slice(value);
+                        vec![]
+                    }
+                } else {
+                    self.reject_with(value, offset)
+                }
+            }
             ParserMode::CtrlFirst | ParserMode::SgmlFirst => {
-                if letter(value) {
+                // senpi#4621: `</｜DSML｜...` is the closing DSML form.
+                if self.mode == ParserMode::SgmlFirst && value == [DSML_MARKER[0]] {
+                    self.name_length = 1;
+                    self.append(value, ParserMode::DsmlPrefix);
+                    vec![]
+                } else if letter(value) {
                     self.name_length = 1;
                     let mode = match self.mode {
                         ParserMode::CtrlFirst => ParserMode::CtrlName,
@@ -271,6 +315,28 @@ mod tests {
         let result = parse("<|im_start|>");
         assert!(
             matches!(&result[0],CandidateOutcome::Token { token } if token.name=="im_start" && token.token_id=="ctrl:im_start" && token.start_offset==0 && token.end_offset==12)
+        );
+    }
+    /// senpi#4621: a DeepSeek DSML tag parses as its own family, open or closed, and ends at the marker.
+    #[test]
+    fn a_dsml_tag_is_its_own_family() {
+        let invoke = parse("<\u{ff5f}DSML\u{ff5f}invoke name=\"read\">");
+        assert!(
+            matches!(&invoke[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="" && token.text.starts_with("<\u{ff5f}DSML\u{ff5f}")),
+            "{invoke:?}"
+        );
+        let close = parse("</\u{ff5f}DSML\u{ff5f}invoke>");
+        assert!(
+            matches!(&close[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="/",),
+            "{close:?}"
+        );
+        // A broken marker is ground text, never a token.
+        let broken = parse("<\u{ff5f}DSX>ordinary markup");
+        assert!(
+            broken
+                .iter()
+                .all(|o| !matches!(o, CandidateOutcome::Token { .. })),
+            "{broken:?}"
         );
     }
     #[test]
