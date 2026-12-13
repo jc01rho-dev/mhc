@@ -114,6 +114,7 @@ fn failure(errors: Vec<DagCompileError>, at: &str) -> DagCompileResult {
                 node_id: node_id.clone(),
                 message: error.message.clone(),
                 at: at.to_string(),
+                invalidated_by: None,
             },
             _ => DagDiagnostic::RunFlag {
                 message: error.message.clone(),

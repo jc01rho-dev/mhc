@@ -331,6 +331,7 @@ fn given_duplicate_node_ids_when_compiled_then_rejected_naming_the_duplicate_id_
         node_id,
         message,
         at,
+        ..
     } = &result.diagnostics[0]
     else {
         panic!("expected node_flag, got {:?}", result.diagnostics[0]);

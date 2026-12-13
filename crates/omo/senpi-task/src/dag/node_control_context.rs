@@ -33,6 +33,7 @@ pub fn record_held_trigger(
             node_id: node_id.clone(),
             message: HELD_TRIGGER_MARK.to_string(),
             at: crate::shared::iso_from_ms(now()),
+            invalidated_by: None,
         },
     })?;
     Ok(())
