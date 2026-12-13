@@ -7409,7 +7409,10 @@ impl AgentSession {
         let refused = guard.clone();
         let fired = Arc::new(std::sync::Mutex::new(false));
         let guard_refused = move || refused.as_ref().is_some_and(|guard| !guard());
-        let mut first_admission = first_admission;
+        // Shared so the send closure (moved into `resume`) and the drop below can both reach it:
+        // the first wake takes the sender out; dropping the cell drops whatever remains and closes
+        // the caller's admission wait instead of leaving it hanging.
+        let first_admission = Arc::new(std::sync::Mutex::new(first_admission));
         let resume_result = self
             .engine_turn_release
             .resume(
@@ -7418,7 +7421,7 @@ impl AgentSession {
                     let session = sender.clone();
                     let guard = admitted.clone();
                     let fired = Arc::clone(&fired);
-                    let tx = first_admission.take();
+                    let first_admission = Arc::clone(&first_admission);
                     async move {
                         let delivered = session
                             .send_released_wake(message, source, notice_ids, guard)
@@ -7428,6 +7431,10 @@ impl AgentSession {
                             && !*done
                         {
                             *done = true;
+                            let tx = first_admission
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take();
                             if let Some(tx) = tx {
                                 let _ = tx.send(true);
                             }
