@@ -1200,7 +1200,7 @@ async fn accepted_remote_answer_survives_unrelated_publish_but_not_request_repla
                         options: vec![],
                     }],
                 },
-                options: Default::default(),
+                options: Box::default(),
                 reply,
             });
             received
