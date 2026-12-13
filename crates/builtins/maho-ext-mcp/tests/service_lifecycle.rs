@@ -786,7 +786,7 @@ async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
         registry.clone(),
         1,
     )));
-    let declaration = declaration("fx", root.path(), &["--tools=1"]);
+    let declaration = declaration("fx", root.path(), &["--tools", "1"]);
     tokio::time::pause();
     handle
         .lock()
@@ -834,7 +834,7 @@ async fn await_connected_rejects_on_a_terminal_state() {
         registry.clone(),
         1,
     )));
-    let declaration = declaration("fx", root.path(), &["--tools=1"]);
+    let declaration = declaration("fx", root.path(), &["--tools", "1"]);
     handle
         .lock()
         .await

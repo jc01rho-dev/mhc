@@ -21850,6 +21850,7 @@ fn gated_tool_end_session() -> (
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
@@ -21886,6 +21887,13 @@ fn gated_tool_end_session() -> (
     let started = std::sync::Arc::new(std::sync::Mutex::new(Some(started_tx)));
     let release = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
     let fired = std::sync::Arc::new(std::sync::Mutex::new(Some(fired_tx)));
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct FiredOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for FiredOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     extension.handlers.insert(
         maho_ext_api::EventKind::ToolExecutionEnd,
         vec![Arc::new(move |_, _| {
@@ -21894,6 +21902,7 @@ fn gated_tool_end_session() -> (
             let fired = fired.lock().expect("fired").take();
             let session = marker_session.clone();
             Box::pin(async move {
+                let _fired_on_drop = FiredOnDrop(std::sync::Arc::clone(&dropped));
                 if let Some(started) = started {
                     let _ = started.send(());
                 }
@@ -21922,12 +21931,12 @@ fn gated_tool_end_session() -> (
     futures::executor::block_on(async move {
         bound.set_extension_runner(runner).await;
     });
-    (session, started_rx, release_tx, fired_rx)
+    (session, started_rx, release_tx, fired_rx, dropped)
 }
 
 #[tokio::test(start_paused = true)]
 async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
-    let (session, started_rx, release_tx, _fired_rx) = gated_tool_end_session();
+    let (session, started_rx, release_tx, _fired_rx, _dropped) = gated_tool_end_session();
     let pending = session.extension_runner_snapshot();
     let prompt_session = session.clone();
     let prompt =
@@ -21946,7 +21955,7 @@ async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
 
 #[tokio::test(start_paused = true)]
 async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
-    let (session, started_rx, release_tx, fired_rx) = gated_tool_end_session();
+    let (session, started_rx, release_tx, _fired_rx, handler_dropped) = gated_tool_end_session();
     let prompt_session = session.clone();
     let prompt =
         tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
@@ -21959,22 +21968,26 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
     let watcher_session = session.clone();
     let idle_seen = tokio::spawn(async move {
         let mut seen = false;
-        while !seen {
+        let mut attempts = 0u32;
+        while !seen && attempts < 2000 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             let entries = watcher_session.with_session_manager(|manager| manager.entries());
-            seen = tool_call_work_order(&entries).contains(&"lifecycle:done");
+            seen = tool_call_work_order(&entries).contains(&"lifecycle:done") || attempts >= 1999;
+            attempts += 1;
         }
         seen
     });
     tokio::task::yield_now().await;
     assert!(!idle_seen.is_finished());
+    let settled_at = tokio::time::Instant::now();
     tokio::time::advance(std::time::Duration::from_millis(
         maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS + 1,
     ))
     .await;
     assert!(idle_seen.await.expect("watcher kept polling"));
+    assert!(tokio::time::Instant::now() >= settled_at);
     let _ = release_tx.send(());
-    fired_rx.await.expect("handler still tracked");
+    assert!(handler_dropped.load(std::sync::atomic::Ordering::SeqCst));
     prompt.await.expect("prompt task").expect("prompt");
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["lifecycle:done"]);

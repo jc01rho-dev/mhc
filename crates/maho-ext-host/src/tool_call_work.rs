@@ -81,7 +81,13 @@ impl ToolCallWork {
         loop {
             let notified = self.inner.changed.notified();
             tokio::pin!(notified);
-            let _ = notified.as_mut().enable();
+            if notified.as_mut().enable() {
+                // A notify already fired before this waiter was armed; re-check without sleeping.
+                if self.pending() == 0 {
+                    return;
+                }
+                continue;
+            }
             if self.pending() == 0 {
                 return;
             }
