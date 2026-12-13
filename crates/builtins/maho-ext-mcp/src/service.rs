@@ -1386,7 +1386,7 @@ impl McpService {
         }
         Ok(())
     }
-    pub async fn reconnect_server(&self, name: &str) -> Result<(), McpServiceError> {
+    pub async fn reconnect_server(&mut self, name: &str) -> Result<(), McpServiceError> {
         // senpi#7650/#7655/#7663: a credentials re-key retires the connection a manual reconnect acts on, and a
         // reconnect on a retired connection answers quietly. Every connection takes the same path: act on the current
         // one, and when a re-key lands during the attempt, follow the connection that is current and act again, a

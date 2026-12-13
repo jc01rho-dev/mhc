@@ -9,7 +9,7 @@ use super::{
 use crate::{
     errors::{McpError, McpErrorKind},
     log::McpLogger,
-    transport_sdk::{McpClient, McpTransportSpec, mcp_client_info, mcp_probe_options},
+    transport_sdk::{McpClient, McpTransportSpec, mcp_client_info, mcp_probe_options_with_level},
 };
 use serde_json::json;
 use std::{
