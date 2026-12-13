@@ -461,6 +461,29 @@ fn given_a_turn_ending_while_the_childs_work_runs_when_its_wake_turn_answers_the
     handle.dispose().expect("dispose");
 }
 
+/// #10487 (review): a wake turn that adds no assistant text must not answer with the progress note:
+/// its observation starts clean with the note as its baseline.
+#[test]
+fn given_a_held_turn_when_its_wake_turn_ends_without_new_text_then_the_progress_note_is_not_the_result()
+ {
+    let (handle, client) = quick_harness("st_00000001");
+    *client.state.lock().expect("state") = json!({ "isStreaming": true, "lifecycle": { "state": "busy", "waitingOn": { "background": building_monitor(), "children": 0 } } });
+    client.emit(lifecycle_record(building_monitor()));
+    client.emit(answer("still watching the build"));
+    client.emit(agent_end());
+
+    client.emit(json!({ "type": "agent_start" }));
+    client.emit(lifecycle_record(json!([])));
+    client.emit(agent_end());
+
+    let outcome = handle.wait_for_outcome();
+    let RunnerOutcome::Error { failure, .. } = outcome else {
+        panic!("expected the wake turn's own failure, got {outcome:?}");
+    };
+    assert_eq!(failure.kind, RunnerFailureKind::ChildTurnFailed);
+    handle.dispose().expect("dispose");
+}
+
 /// #10487: work that ends without waking the child ends the task as `async_work_pending`, never with
 /// the progress note.
 #[test]

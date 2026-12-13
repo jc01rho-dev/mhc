@@ -2021,32 +2021,22 @@ fn given_a_node_finishing_during_a_blocked_start_when_the_batch_continues_then_i
     recv_within(&entered_rx, "the gated start");
     manager.when_waiting("a");
     manager.complete("a", TaskStatus::Completed);
-    // Its settlement is queued for the scheduler before the blocked start returns.
-    let queued = std::time::Instant::now();
+    // Its settlement is queued for the scheduler before the blocked start returns: wait for that
+    // wake on the channel itself, within a bound, and hand it back below.
     let mut seen = Vec::new();
     loop {
-        let received = fixture
+        let wake = fixture
             .scheduler
             .state
             .settlement_rx
             .lock()
             .unwrap()
-            .try_recv();
-        match received {
-            Ok(wake) => {
-                let settled = matches!(wake, SchedulerWake::Settled(..));
-                seen.push(wake);
-                if settled {
-                    break;
-                }
-            }
-            Err(_) => {
-                assert!(
-                    queued.elapsed() < Duration::from_secs(5),
-                    "a's settlement never queued"
-                );
-                std::thread::yield_now();
-            }
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a's settlement never queued");
+        let settled = matches!(wake, SchedulerWake::Settled(..));
+        seen.push(wake);
+        if settled {
+            break;
         }
     }
     for wake in seen {

@@ -54,9 +54,9 @@ impl TurnAsyncWork {
                 self.answer_window = false;
                 self.latched = None;
             }
-            Some("agent_end")
-                if record.get("willRetry").and_then(Value::as_bool) == Some(false) =>
-            {
+            // Upstream `endsTurn`: an agent_end the engine will retry does not end the turn; one that
+            // carries no `willRetry` does.
+            Some("agent_end") if record.get("willRetry").and_then(Value::as_bool) != Some(true) => {
                 self.answer_window = true;
                 self.latched = self.pending();
             }

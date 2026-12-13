@@ -856,6 +856,51 @@ fn paused_respawn_has_no_continuation_prompt_and_reattach_keeps_epoch() {
     assert_eq!(fresh.run_start_epoch, 7);
 }
 
+/// Restoring a paused child takes it over: the deferral another engine stamped while it could not
+/// take the child (suspension reason, deferred-revival reason, recovery deadline) goes with the
+/// claim, so it no longer reads as "resuming" forever. Only those three fields are cleared.
+#[test]
+fn given_a_paused_record_another_engine_deferred_when_it_is_restored_then_the_claim_clears_the_deferral()
+ {
+    let handle = RpcFake::new(CleanupStage::None, false);
+    let mut setup = Setup::new();
+    setup.rpc = Some(CapturingRpcRunner::new(Arc::clone(&handle)));
+    setup.host_pid = Some(HOST_PID);
+    let mut record = respawn_record();
+    record.host_pid = None;
+    record.status = TaskStatus::Paused;
+    record.residency_state = ResidencyState::PersistedOnly;
+    record.notification.run_epoch = 7;
+    record.run_start_epoch = 7;
+    record.suspension_reason = Some(crate::state::SuspensionReason::DaemonUnavailable);
+    record.revival_deferred_reason = Some("foreign_live_owner".to_string());
+    record.recovery_deadline_at = Some(1_700_000_000_000.0);
+    seed(&setup.project, &record);
+    let session = write_session(
+        &setup.project,
+        &[r#"{"type":"message","id":"a1","message":{"role":"assistant","content":[{"type":"text","text":"paused"}],"stopReason":"stop"}}"#.to_string()],
+    );
+    let (manager, project) = setup.build();
+
+    // The claim is committed before the child is respawned and paused on its run, so the record is
+    // the evidence whatever the later steps answer (this record names no run to pause on).
+    let restored = manager.restore_paused_child(&record.task_id, &session);
+
+    assert_eq!(restored, Err("paused owner unavailable".to_string()));
+    let fresh = project
+        .store()
+        .load(&record.task_id)
+        .expect("load")
+        .expect("record");
+    assert_eq!(fresh.host_pid, Some(HOST_PID));
+    assert_eq!(fresh.residency_state, ResidencyState::Resident);
+    assert_eq!(fresh.suspension_reason, None);
+    assert_eq!(fresh.revival_deferred_reason, None);
+    assert_eq!(fresh.recovery_deadline_at, None);
+    assert_eq!(fresh.status, TaskStatus::Paused);
+    assert_eq!(fresh.notification.run_epoch, 7);
+}
+
 #[test]
 fn stop_during_trusted_respawn_rebuild_refuses_launch() {
     let setup = Setup::new();

@@ -274,6 +274,8 @@ struct Inner {
     held_callback: Option<crate::manager::start_admission::HeldCallback>,
     dag_send_gate: Mutex<Option<crate::manager::types::DagSendGate>>,
     owner_resume_fence: Mutex<Option<crate::manager::types::OwnerResumeFence>>,
+    /// Children whose held self-resumed turn is being aborted: one abort thread each at a time.
+    hold_aborts: Mutex<std::collections::BTreeSet<String>>,
     self_resumed_listeners: Mutex<SelfResumedListeners>,
     host_transport: Option<Arc<dyn crate::lifecycle::HostTransport>>,
     on_child_liveness: Option<crate::manager::types::ChildLivenessCallback>,
@@ -621,6 +623,7 @@ impl TaskManager {
                 held_callback: options.on_held_admission,
                 dag_send_gate: Mutex::new(None),
                 owner_resume_fence: Mutex::new(None),
+                hold_aborts: Mutex::new(std::collections::BTreeSet::new()),
                 self_resumed_listeners: Mutex::new(SelfResumedListeners::default()),
                 host_transport: options.host_transport,
                 on_child_liveness: options.on_child_liveness,
@@ -5056,14 +5059,33 @@ impl Inner {
                     crate::manager::types::OwnerResumeVerdict::Hold { reason } => {
                         // The turn is stopped and the child stays as finished and revivable as it was.
                         refuse_self_resumed_turn(&inner, &resumed_id, &reason, "hold");
-                        // Stopped before the turn can do anything: the abort runs here, on the thread
-                        // that announced the turn, so no repeated publish leaves a pile of threads.
-                        if let Err(error) = handle.abort() {
-                            log(
-                                "senpi-task self-resumed hold abort failed",
-                                &resumed_id,
-                                &error,
-                            );
+                        // The abort is a command the child answers on the very thread that announced
+                        // this turn (an RPC child's reader thread): waiting for the answer here would
+                        // block the one thread that can deliver it. It runs on its own thread, one per
+                        // child at a time, so a repeated publish leaves no pile of threads.
+                        if lock(&inner.hold_aborts).insert(resumed_id.clone()) {
+                            let abort_inner = Arc::clone(&inner);
+                            let abort_handle = Arc::clone(&handle);
+                            let abort_id = resumed_id.clone();
+                            let spawned = std::thread::Builder::new()
+                                .name("dag-self-resume-hold-abort".into())
+                                .spawn(move || {
+                                    if let Err(error) = abort_handle.abort() {
+                                        log(
+                                            "senpi-task self-resumed hold abort failed",
+                                            &abort_id,
+                                            &error,
+                                        );
+                                    }
+                                    lock(&abort_inner.hold_aborts).remove(&abort_id);
+                                });
+                            if let Err(error) = spawned {
+                                lock(&inner.hold_aborts).remove(&resumed_id);
+                                utils::logger::log(
+                                    "senpi-task could not start the self-resumed hold abort",
+                                    Some(&json!({ "error": error.to_string() })),
+                                );
+                            }
                         }
                         return;
                     }

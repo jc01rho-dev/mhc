@@ -124,12 +124,21 @@ impl HandleShared {
             .activity((self.clock)());
         let mut state = self.lock();
         state.tracker.observe(event);
+        let mut wake_started = false;
         if let Some(held) = state.held.as_mut() {
             // The child is doing something: the hold's no-progress bound restarts.
             held.hold.activity();
             if event["type"] == "agent_start" {
+                wake_started = !held.woken;
                 held.woken = true;
             }
+        }
+        if wake_started {
+            // The work's wake turn starts with a clean observation whose baseline is the progress
+            // note (upstream `resetObservation`): a wake that adds no text must not answer with it.
+            state.turn_baseline = state.final_text.clone();
+            state.terminal_assistant_message = None;
+            state.terminal_wire_message = None;
         }
         if event["type"] == "agent_start" && state.turn_outcome.is_some() && state.exit.is_none() {
             state.turn_generation += 1;

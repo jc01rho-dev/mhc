@@ -1183,6 +1183,10 @@ fn run_frontier(
         {
             // A child that reopened itself while the run was settling is followed, not left behind.
             drain_self_resumes(context)?;
+            // A child can also reopen after this drain and before the run is recorded terminal: the
+            // fence still reads the run as running then and allows it, and its wake has no reader
+            // left. Its task record is the durable evidence, read as a takeover reads it.
+            follow_completed_node_tasks(context);
             snapshot = context.journal.snapshot();
             if snapshot
                 .nodes
@@ -1900,8 +1904,15 @@ fn follow_completed_node_tasks(context: &DagSchedulerContext) {
             let resumed_live = !task.status.is_terminal() && is_self_resumed_run(&task);
             resumed_live || ended_unfolded_resumed_run(&task, &run_id, &node.id, stored.as_ref())
         });
-        if follows {
-            let _ = follow_self_resume(context, &node.id, task_id);
+        if follows && let Err(error) = follow_self_resume(context, &node.id, task_id) {
+            utils::logger::log(
+                "senpi-task could not follow a self-resumed node task",
+                Some(&serde_json::json!({
+                    "runId": run_id,
+                    "nodeId": node.id,
+                    "error": error.to_string(),
+                })),
+            );
         }
     }
 }
@@ -2362,7 +2373,7 @@ fn flag_consumed_dependents(
             if flagged.contains(&node.id) {
                 continue;
             }
-            let _ = context.journal.append(DagRunEventPayload::DiagnosticAdded {
+            if let Err(error) = context.journal.append(DagRunEventPayload::DiagnosticAdded {
                 diagnostic: crate::dag::types::DagDiagnostic::NodeFlag {
                     node_id: node.id.clone(),
                     message: format!(
@@ -2371,7 +2382,16 @@ fn flag_consumed_dependents(
                     at: crate::shared::iso_from_ms((context.now)()),
                     invalidated_by: Some(invalidated_by.clone()),
                 },
-            });
+            }) {
+                utils::logger::log(
+                    "senpi-task could not record an invalidated-input flag",
+                    Some(&serde_json::json!({
+                        "runId": snapshot.run_id,
+                        "nodeId": node.id,
+                        "error": error.to_string(),
+                    })),
+                );
+            }
         }
     }
 }

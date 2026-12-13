@@ -86,6 +86,32 @@ fn given_work_that_drained_before_the_end_or_appeared_after_it_then_only_the_lat
     assert_eq!(appeared_after.answer_work(), Some(monitor_work()));
 }
 
+/// An agent_end the engine sends without `willRetry` ends the turn like in-process `endsTurn`: the
+/// window opens, so work that drains before the answer is settled is still evidence.
+#[test]
+fn given_an_agent_end_without_will_retry_when_the_work_drains_then_the_answer_still_names_it() {
+    let mut tracker = TurnAsyncWork::default();
+    tracker.observe(&lifecycle(monitor()));
+    tracker.observe(&json!({ "type": "agent_end" }));
+
+    tracker.observe(&lifecycle(json!([])));
+
+    assert_eq!(tracker.pending(), None);
+    assert_eq!(tracker.answer_work(), Some(monitor_work()));
+}
+
+/// An agent_end the engine will retry does not end the turn: no window opens.
+#[test]
+fn given_an_agent_end_that_will_retry_then_no_answer_window_opens() {
+    let mut tracker = TurnAsyncWork::default();
+    tracker.observe(&lifecycle(monitor()));
+    tracker.observe(&json!({ "type": "agent_end", "willRetry": true }));
+
+    tracker.observe(&lifecycle(json!([])));
+
+    assert_eq!(tracker.answer_work(), None);
+}
+
 #[test]
 fn given_a_get_state_answer_then_its_lifecycle_is_taken_and_its_idleness_read() {
     let mut tracker = TurnAsyncWork::default();
