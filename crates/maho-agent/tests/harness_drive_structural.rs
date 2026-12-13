@@ -19,7 +19,7 @@ fn compaction_preparation_round_trips_the_pinned_first_user_message() {
         messages_to_summarize: vec![],
         turn_prefix_messages: vec![],
         retained_tail: vec![],
-        first_user_message: Some(brief.clone()),
+        first_user_message: Some(Box::new(brief.clone())),
         is_split_turn: false,
         tokens_before: 1,
         previous_summary: None,
@@ -34,7 +34,7 @@ fn compaction_preparation_round_trips_the_pinned_first_user_message() {
         "user"
     );
     let restored = compaction_preparation(&durable).expect("restored");
-    assert_eq!(restored.first_user_message, Some(brief));
+    assert_eq!(restored.first_user_message, Some(Box::new(brief)));
 }
 
 #[test]

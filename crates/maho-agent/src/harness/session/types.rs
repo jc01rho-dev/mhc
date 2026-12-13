@@ -43,9 +43,10 @@ pub enum EntryKind {
         summary: String,
         retained_tail: Vec<AgentMessage>,
         /// The session's first user message, when it lies before the retained tail; projected verbatim
-        /// (senpi#8307).
+        /// (senpi#8307). Boxed: held inline, an `AgentMessage` makes this variant, and every enum that holds an
+        /// entry, far larger than its siblings (`clippy::large_enum_variant`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        first_user_message: Option<AgentMessage>,
+        first_user_message: Option<Box<AgentMessage>>,
         tokens_before: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<JsonValue>,
@@ -923,7 +924,7 @@ pub enum DurableStructuralPreparation {
         turn_prefix_messages: Vec<AgentMessage>,
         retained_tail: Vec<AgentMessage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        first_user_message: Option<AgentMessage>,
+        first_user_message: Option<Box<AgentMessage>>,
         is_split_turn: bool,
         tokens_before: i64,
         #[serde(default, skip_serializing_if = "Option::is_none")]

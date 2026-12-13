@@ -478,7 +478,10 @@ fn prepare_compaction_pins_the_first_user_message_that_lies_before_the_retained_
         .expect("prepare")
         .expect("applicable");
 
-    assert_eq!(preparation.first_user_message, Some(brief.clone()));
+    assert_eq!(
+        preparation.first_user_message,
+        Some(Box::new(brief.clone()))
+    );
     assert!(!preparation.retained_tail.contains(&brief));
 }
 
@@ -511,7 +514,10 @@ fn a_brief_that_alone_fills_the_kept_window_is_pinned_and_the_window_moves_past_
         .expect("prepare")
         .expect("applicable");
 
-    assert_eq!(preparation.first_user_message, Some(brief.clone()));
+    assert_eq!(
+        preparation.first_user_message,
+        Some(Box::new(brief.clone()))
+    );
     assert!(preparation.messages_to_summarize.contains(&brief));
     assert!(!preparation.retained_tail.contains(&brief));
 }
@@ -551,7 +557,7 @@ fn a_later_compaction_carries_the_pinned_brief_forward() {
         kind: EntryKind::Compaction {
             summary: "summary".to_owned(),
             retained_tail: Vec::new(),
-            first_user_message: Some(brief.clone()),
+            first_user_message: Some(Box::new(brief.clone())),
             tokens_before: 10,
             details: None,
             usage: None,
@@ -587,7 +593,7 @@ fn a_later_compaction_carries_the_pinned_brief_forward() {
         .expect("prepare")
         .expect("applicable");
 
-    assert_eq!(preparation.first_user_message, Some(brief));
+    assert_eq!(preparation.first_user_message, Some(Box::new(brief)));
 }
 
 fn agent(value: serde_json::Value) -> AgentMessage {

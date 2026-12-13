@@ -947,7 +947,8 @@ pub struct CompactionPreparation {
     pub turn_prefix_messages: Vec<AgentMessage>,
     pub retained_tail: Vec<AgentMessage>,
     /// The session's first user message, pinned on the entry when it lies before the retained tail (senpi#8307).
-    pub first_user_message: Option<AgentMessage>,
+    /// Boxed like the entry's own copy, so the enums that hold a preparation stay small.
+    pub first_user_message: Option<Box<AgentMessage>>,
     pub is_split_turn: bool,
     pub tokens_before: i64,
     pub previous_summary: Option<String>,
@@ -1048,8 +1049,9 @@ pub fn prepare_compaction(
             settings.keep_recent_tokens,
         );
     }
-    let first_user_message =
-        brief.filter(|_| brief_index.is_none_or(|index| index < cut_point.first_kept_entry_index));
+    let first_user_message = brief
+        .filter(|_| brief_index.is_none_or(|index| index < cut_point.first_kept_entry_index))
+        .map(Box::new);
     let history_end = if cut_point.is_split_turn {
         cut_point.turn_start_index.max(0) as usize
     } else {

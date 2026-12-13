@@ -13,7 +13,7 @@ pub fn find_session_brief(path_entries: &[Entry]) -> Option<AgentMessage> {
             ..
         } = &entry.kind
         {
-            return Some(brief.clone());
+            return Some((**brief).clone());
         }
     }
     path_entries.iter().find_map(|entry| match &entry.kind {

@@ -68,7 +68,7 @@ fn a_compaction_entry_projects_its_pinned_first_user_message_before_the_summary(
         kind: EntryKind::Compaction {
             summary: "summary".to_owned(),
             retained_tail: vec![user_message("tail", 3)],
-            first_user_message: Some(user_message("brief", 2)),
+            first_user_message: Some(Box::new(user_message("brief", 2))),
             tokens_before: 10,
             details: None,
             usage: None,

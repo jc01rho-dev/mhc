@@ -61,7 +61,8 @@ pub fn session_entry_to_context_messages(entry: &Entry) -> Vec<AgentMessage> {
             tokens_before,
             ..
         } => {
-            let mut messages: Vec<AgentMessage> = first_user_message.iter().cloned().collect();
+            let mut messages: Vec<AgentMessage> =
+                first_user_message.as_deref().cloned().into_iter().collect();
             messages.push(AgentMessage::Custom(CustomAgentMessage::CompactionSummary(
                 create_compaction_summary_message(summary.clone(), *tokens_before, entry.timestamp),
             )));
