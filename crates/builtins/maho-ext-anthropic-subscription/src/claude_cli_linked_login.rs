@@ -41,6 +41,7 @@ struct OwnerLogin {
 
 /// The owner's account dir: each spelling to look the Keychain item up under, the owner's own first; its real
 /// path (senpi `OwnerAccountDir`).
+#[derive(Clone)]
 struct OwnerAccountDir {
     spellings: Vec<PathBuf>,
     resolved: PathBuf,
@@ -178,6 +179,7 @@ fn refresh_timeout_message(store: LoginStore, timeout: Duration) -> String {
 
 /// What the owner-run renewal spawns (senpi `LinkedOwnerRun`): the claude CLI on the owner's config dir spelling,
 /// with the attempt's environment and cwd.
+#[derive(Clone)]
 pub struct LinkedOwnerRun {
     pub executable: std::path::PathBuf,
     pub model: Option<String>,
@@ -270,21 +272,24 @@ pub async fn linked_owner_access_token(
     let recorded_failure = std::sync::Arc::clone(&refresh_failure);
     if matches!(login.read, ClaudeCliLoginRead::Stale) && is_account_dir(&engine.resolved) {
         let stale_login = login.clone();
-        let engine_ref = &engine;
-        let boundary_ref = boundary;
+        // The two closures hand boxed futures to the lock-held refresh, which require `'static`: they own what they use.
+        let owned_engine = std::sync::Arc::new(engine.clone());
+        let owned_boundary = boundary.clone();
+        let owned_run = std::sync::Arc::new(run.clone());
+        let refresh_config_dir = stale_login.config_dir.clone();
         let read = move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ClaudeCliLoginRead> + Send>> {
-            let engine = engine_ref;
-            let boundary = boundary_ref;
-            Box::pin(async move { read_owner_login(engine, boundary).await.read })
+            let engine = std::sync::Arc::clone(&owned_engine);
+            let boundary = owned_boundary.clone();
+            Box::pin(async move { read_owner_login(&engine, &boundary).await.read })
         };
-        let run_ref = run;
         let refresh = move |signal: maho_ai::utils::abort::AbortSignal| -> std::pin::Pin<
             Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
         > {
-            let config_dir = stale_login.config_dir.clone();
+            let config_dir = refresh_config_dir.clone();
+            let run = std::sync::Arc::clone(&owned_run);
             let recorded_failure = std::sync::Arc::clone(&recorded_failure);
             Box::pin(async move {
-                match run_owner_refresh(&config_dir, run_ref, signal.clone()).await {
+                match run_owner_refresh(&config_dir, &run, signal.clone()).await {
                     Ok(()) => Ok(()),
                     Err(error) => {
                         if error.downcast_ref::<crate::claude_cli_token_source::ClaudeCliTokenSourceLeak>().is_some()
