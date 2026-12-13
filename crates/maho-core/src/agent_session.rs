@@ -23139,7 +23139,8 @@ impl AgentSession {
             };
             if expected_revision.is_some_and(|expected| expected != record.revision) {
                 // An input that already left the native queue answers already_delivered, as without a revision;
-                // replacing the message with itself is a read-only probe of that queue.
+                // replacing the message with itself is a read-only probe of that queue. A copy a failed claim
+                // holds outside the native queue (senpi#4045) still counts as queued for this probe.
                 let queued = message.as_ref().is_some_and(|message| {
                     deferred_index.is_some()
                         || self.agent.change_queued_message(
@@ -23148,6 +23149,10 @@ impl AgentSession {
                             occurrence,
                             Some(message.clone()),
                         )
+                        || self
+                            .pending_inputs
+                            .get()
+                            .is_some_and(|pending| pending.holds_retained(message))
                 });
                 return if queued {
                     QueuedInputChange::Conflict
@@ -23168,7 +23173,9 @@ impl AgentSession {
                     .is_some_and(|pending| pending.has_admitted(client_message_id))
             {
                 // The same message can also be waiting as a post-compaction deferred copy: a custody check that saw
-                // only the native queues split a copy that is still queued there.
+                // only the native queues split a copy that is still queued there. A copy a failed claim holds
+                // outside the native queue (senpi#4045) is still queued too, so fall through to the probe below,
+                // whose retained fallback applies the edit or removal to that copy.
                 let queued = message.as_ref().is_some_and(|message| {
                     deferred_index.is_some()
                         || self.agent.peek_queued_messages(true).contains(message)
@@ -23177,13 +23184,39 @@ impl AgentSession {
                             .iter()
                             .chain(state.post_compaction_deferred_follow_up_messages.iter())
                             .any(|queued| queued == message)
+                        || self
+                            .pending_inputs
+                            .get()
+                            .is_some_and(|pending| pending.holds_retained(message))
                 });
-                return if queued {
-                    QueuedInputChange::Conflict
-                } else {
-                    QueuedInputChange::AlreadyDelivered
-                };
+                if !queued {
+                    return QueuedInputChange::AlreadyDelivered;
+                }
+                if deferred_index.is_some()
+                    || message.as_ref().is_some_and(|message| {
+                        self.agent.peek_queued_messages(true).contains(message)
+                            || state
+                                .post_compaction_deferred_steering_messages
+                                .iter()
+                                .chain(state.post_compaction_deferred_follow_up_messages.iter())
+                                .any(|queued| queued == message)
+                    })
+                {
+                    return QueuedInputChange::Conflict;
+                }
             }
+            // A failed claim or release holds its drained copy outside the native queue until the next claim
+            // (senpi#4045): when the native queue no longer has the message, the edit or removal applies to
+            // that held copy instead, keeping its reservation.
+            let holds_retained = |message: &AgentMessage, next: Option<&AgentMessage>| {
+                let Some(pending) = self.pending_inputs.get() else {
+                    return false;
+                };
+                match next {
+                    Some(next) => pending.replace_retained(message, next),
+                    None => pending.remove_retained(message),
+                }
+            };
             let still_queued = message.as_ref().is_some_and(|message| {
                 deferred_index.is_some()
                     || self.agent.change_queued_message(
@@ -23192,6 +23225,7 @@ impl AgentSession {
                         occurrence,
                         next_message.clone(),
                     )
+                    || holds_retained(message, next_message.as_ref())
             });
             if !still_queued {
                 return QueuedInputChange::AlreadyDelivered;

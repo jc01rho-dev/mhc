@@ -44,6 +44,8 @@ async fn registry_reuses_process_for_delta_and_resumes_on_prompt_drift() {
                     signal: None,
                     credential_digest: None,
                     context_window: 0,
+                    seed_model: None,
+                    cold_seed_replay: None,
                     verify_initialization: false,
                 },
                 |message| delivered.push(message),
@@ -152,6 +154,8 @@ async fn persisted_binding_reattaches_only_with_verified_transcript() {
                     signal: None,
                     credential_digest: None,
                     context_window: 0,
+                    seed_model: None,
+                    cold_seed_replay: None,
                     verify_initialization: false,
                 },
                 |_| {},
@@ -219,6 +223,8 @@ async fn interrupt_receipt_controls_keep_or_close_without_taint() {
                     signal: Some(&signal),
                     credential_digest: None,
                     context_window: 0,
+                    seed_model: None,
+                    cold_seed_replay: None,
                     verify_initialization: false,
                 },
                 |message| {
@@ -309,6 +315,8 @@ async fn incomplete_interrupt_completion_expires_grace_and_closes_child() {
                     signal: Some(&signal),
                     credential_digest: None,
                     context_window: 0,
+                    seed_model: None,
+                    cold_seed_replay: None,
                     verify_initialization: false,
                 },
                 |message| {
@@ -371,6 +379,8 @@ async fn abort_from_stream_callback_wins_over_already_queued_result() {
                 signal: Some(&signal),
                 credential_digest: None,
                 context_window: 0,
+                seed_model: None,
+                cold_seed_replay: None,
                 verify_initialization: false,
             },
             |message| {
@@ -389,6 +399,251 @@ async fn abort_from_stream_callback_wins_over_already_queued_result() {
     .expect("completion");
     assert!(result.aborted);
     assert!(registry.entries["session"].evictable());
+    registry.close_all().await.expect("cleanup");
+}
+
+fn files_under(directory: &std::path::Path) -> usize {
+    std::fs::read_dir(directory).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() { files_under(&path) } else { 1 }
+            })
+            .sum()
+    })
+}
+
+/// A Claude Code stand-in whose first process rejects the seeded turns (optionally after visible output) and
+/// whose later processes answer; every process start appends to `starts`.
+fn frames_rejection_script(directory: &std::path::Path, visible_first: bool) -> std::path::PathBuf {
+    let executable = directory.join("claude");
+    let starts = directory.join("starts");
+    std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys,os\nstarts={}\nfirst=not os.path.exists(starts)\nopen(starts,'a').write('x')\nvisible_first={}\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{}}}}}}),flush=True)\n  continue\n print(json.dumps({{'type':'user','isReplay':True,'uuid':f['uuid']}}),flush=True)\n if first and not visible_first:\n  print(json.dumps({{'type':'stream_event','event':{{'type':'message_start'}}}}),flush=True)\n else:\n  print(json.dumps({{'type':'stream_event','event':{{'type':'content_block_start','index':0,'content_block':{{'type':'text','text':''}}}}}}),flush=True)\n if first:\n  print(json.dumps({{'type':'result','subtype':'success','is_error':True,'api_error_status':400,'result':'API Error: 400 invalid_request_error: messages.1.content.0: unexpected tool_use_id','user_message_uuid':f['uuid']}}),flush=True)\n else:\n  print(json.dumps({{'type':'result','subtype':'success','user_message_uuid':f['uuid'],'result':'flat answer'}}),flush=True)\n", serde_json::to_string(starts.to_str().expect("path")).expect("literal"), if visible_first { "True" } else { "False" })).expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    executable
+}
+
+async fn frames_rejection_turn(
+    visible_first: bool,
+) -> (
+    tempfile::TempDir,
+    SessionRegistry,
+    Vec<serde_json::Value>,
+    anyhow::Result<maho_ext_anthropic_subscription::session_registry_pump::TurnResult>,
+) {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = frames_rejection_script(directory.path(), visible_first);
+    let config = directory.path().join("claude-config");
+    let environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        config.to_str().expect("path").to_owned(),
+    )]);
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    let context = json!({"messages":[
+        {"role":"user","content":"first","timestamp":1},
+        {"role":"user","content":"second","timestamp":2}
+    ]});
+    let seed_model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    let mut delivered = Vec::new();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+                seed_model: Some(&seed_model),
+                cold_seed_replay: None,
+            },
+            |message| delivered.push(message),
+        ),
+    )
+    .await
+    .expect("bounded turn");
+    (directory, registry, delivered, result)
+}
+
+#[tokio::test]
+async fn a_frames_seed_rejected_before_visible_output_reruns_flat_once() {
+    let (directory, mut registry, delivered, result) = frames_rejection_turn(false).await;
+    result.expect("the flat re-run answers");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("starts")).expect("starts"),
+        "xx",
+        "the rejected frames process, then one flat process"
+    );
+    assert_eq!(
+        delivered
+            .iter()
+            .filter(|message| message["type"] == "result")
+            .map(|message| message["result"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("flat answer")]
+    );
+    assert_eq!(
+        registry.last_decisions["session"].replay_mode.as_deref(),
+        Some("flat"),
+        "the turn's one observation is the flat re-run's"
+    );
+    assert_eq!(
+        files_under(&directory.path().join("claude-config")),
+        0,
+        "the rejected seed's transcript is deleted"
+    );
+    registry.close_all().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_frames_seed_rejected_after_visible_output_is_not_rerun() {
+    let (directory, mut registry, delivered, result) = frames_rejection_turn(true).await;
+    assert!(result.is_err(), "the rejection ends the turn");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("starts")).expect("starts"),
+        "x",
+        "no flat re-run after visible output"
+    );
+    assert!(
+        delivered
+            .iter()
+            .any(|message| message["type"] == "stream_event"
+                && message["event"]["type"] == "content_block_start"),
+        "the visible output reached the turn before the rejection: {delivered:?}"
+    );
+    registry.close_all().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cold_turn_resumes_the_native_frame_seed_it_wrote() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    let argv = directory.path().join("argv");
+    std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys\nopen({},'a').write(json.dumps(sys.argv[1:])+'\\n')\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{}}}}}}),flush=True)\n  continue\n print(json.dumps({{'type':'user','isReplay':True,'uuid':f['uuid']}}),flush=True)\n print(json.dumps({{'type':'stream_event','event':{{'type':'content_block_start','index':0,'content_block':{{'type':'text','text':''}}}}}}),flush=True)\n print(json.dumps({{'type':'result','subtype':'success','user_message_uuid':f['uuid'],'result':'seeded answer'}}),flush=True)\n", serde_json::to_string(argv.to_str().expect("path")).expect("literal"))).expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let config = directory.path().join("claude-config");
+    let environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        config.to_str().expect("path").to_owned(),
+    )]);
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    let mut answer = maho_ai::providers::faux::faux_assistant_message(
+        "first answer",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            timestamp: Some(2),
+            ..Default::default()
+        },
+    );
+    answer.api = "anthropic-messages".into();
+    answer.provider = "anthropic".into();
+    answer.model = "claude-test".into();
+    let context = json!({"messages":[
+        {"role":"user","content":"first","timestamp":1},
+        serde_json::to_value(maho_ai::types::Message::Assistant(std::sync::Arc::new(answer)))
+            .expect("assistant"),
+        {"role":"user","content":"next","timestamp":3}
+    ]});
+    let seed_model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    let mut delivered = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+                seed_model: Some(&seed_model),
+                cold_seed_replay: None,
+            },
+            |message| delivered.push(message),
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("seeded turn");
+    // One process, resumed at the end of the transcript the seed wrote: no resume point, no fork.
+    let launches: Vec<Vec<String>> = std::fs::read_to_string(&argv)
+        .expect("argv")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("argv line"))
+        .collect();
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    let resumed = launches[0]
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--resume="))
+        .expect("resumes the seed");
+    assert!(
+        !launches[0]
+            .iter()
+            .any(|arg| arg.starts_with("--resume-session-at")
+                || arg == "--fork-session"
+                || arg.starts_with("--session-id")),
+        "{launches:?}"
+    );
+    let transcript = maho_ext_anthropic_subscription::history_transcript::claude_transcript_path(
+        Some(config.as_path()),
+        directory.path(),
+        resumed,
+    );
+    let written = std::fs::read_to_string(&transcript).expect("the seed transcript is written");
+    // The seeded assistant uuid is injected under its sent count. Sent count only counts user and tool-result
+    // messages (upstream `isTransmittedMessage`); the assistant itself is not sent, so this history's whole
+    // preceding sent message is the one user turn: key 1, matching the live turn's `hashes.len()` key.
+    let uuid = registry.entries["session"]
+        .assistant_uuid_by_index
+        .get(&1)
+        .expect("the seeded assistant uuid")
+        .clone();
+    assert!(written.contains(&uuid), "{written}");
+    assert_eq!(
+        registry.last_decisions["session"].replay_mode.as_deref(),
+        Some("frames")
+    );
+    assert!(
+        delivered
+            .iter()
+            .any(|message| message["result"] == "seeded answer"),
+        "{delivered:?}"
+    );
     registry.close_all().await.expect("cleanup");
 }
 
@@ -434,6 +689,8 @@ async fn a_refreshed_credential_reattaches_instead_of_reusing_the_old_process() 
                     signal: None,
                     credential_digest: Some(digest),
                     context_window: 0,
+                    seed_model: None,
+                    cold_seed_replay: None,
                     verify_initialization: false,
                 },
                 |message| delivered.push(message),
@@ -489,7 +746,11 @@ async fn a_cold_seed_over_the_window_is_refused_before_dispatch() {
                 transcript_available: true,
                 signal: None,
                 credential_digest: None,
+                // No seed model, so no native-frame seed: the flat replay this window check
+                // measures is the one dispatched, refused before dispatch as before.
                 context_window: 100,
+                seed_model: None,
+                cold_seed_replay: None,
             },
             |_| {},
         ),
@@ -508,6 +769,82 @@ async fn a_cold_seed_over_the_window_is_refused_before_dispatch() {
             > 100
     );
     assert_eq!(registry.last_decisions["cold"].kind, "failed");
+}
+
+#[tokio::test]
+async fn a_native_frame_seed_over_the_window_is_refused_before_dispatch() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    let log = directory.path().join("prompts");
+    std::fs::write(&executable, format!("#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({{'type':'control_response','response':{{'subtype':'success','request_id':f['request_id'],'response':{{}}}}}}),flush=True)\n else:\n  open({},'a').write('sent\\n')\n", serde_json::to_string(log.to_str().expect("path")).expect("literal"))).expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let config = directory.path().join("claude-config");
+    let environment = BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        config.to_str().expect("path").to_owned(),
+    )]);
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    // The history is long and the final prompt short: only the seeded history makes this re-send overflow.
+    let context = json!({"messages":[
+        {"role":"user","content":"x".repeat(4_000),"timestamp":1},
+        {"role":"user","content":"next","timestamp":2}
+    ]});
+    let seed_model = maho_ai::models_generated::MODELS["anthropic"]
+        .values()
+        .next()
+        .expect("model")
+        .clone();
+    // The turn takes the native-frame seed, not the flat replay the other window test measures.
+    let messages: Vec<maho_ai::types::Message> =
+        serde_json::from_value(context["messages"].clone()).expect("typed history");
+    assert!(maho_ext_anthropic_subscription::cold_seed_frames::frames_apply(&messages));
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        registry.turn(
+            ResidentInput {
+                session: "cold",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 100,
+                seed_model: Some(&seed_model),
+                cold_seed_replay: None,
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect_err("over budget");
+    assert!(error.downcast_ref::<maho_ext_anthropic_subscription::cold_seed_budget::ColdSeedOverflowError>().is_some());
+    assert!(!log.exists(), "nothing was dispatched");
+    assert!(registry.entries.is_empty());
+    assert!(
+        registry.dispatch_shapes["cold"]
+            .estimated_tokens
+            .expect("estimate")
+            > 100,
+        "the budget counts the seeded history, not only the final prompt"
+    );
+    assert_eq!(
+        files_under(&config),
+        0,
+        "the refused seed leaves no transcript behind"
+    );
 }
 
 #[tokio::test]
@@ -546,6 +883,8 @@ async fn a_turn_that_fails_before_dispatch_drops_the_previous_dispatch_shape() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                seed_model: None,
+                cold_seed_replay: None,
                 verify_initialization: false,
             },
             |_| {},
@@ -581,6 +920,8 @@ async fn a_successful_turn_carries_its_cache_bill_on_the_continuity_observation(
                 executable: &executable,
                 environment: &environment,
                 auth_lane: "ambient",
+                seed_model: None,
+                cold_seed_replay: None,
                 verify_initialization: false,
                 custom: &custom,
                 tool_note: None,
@@ -639,6 +980,8 @@ async fn each_completed_turn_emits_its_own_staged_decision_with_its_own_cache_bi
                     executable: &executable,
                     environment: &environment,
                     auth_lane: "ambient",
+                    seed_model: None,
+                    cold_seed_replay: None,
                     verify_initialization: false,
                     custom: &custom,
                     tool_note: None,
@@ -732,6 +1075,8 @@ async fn a_restored_binding_for_another_model_is_observed_as_an_expected_rebuild
                 executable: &executable,
                 environment: &environment,
                 auth_lane: "ambient",
+                seed_model: None,
+                cold_seed_replay: None,
                 verify_initialization: false,
                 custom: &custom,
                 tool_note: None,
@@ -785,6 +1130,8 @@ async fn a_failed_attempt_is_observed_as_failed_not_flatten() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                seed_model: None,
+                cold_seed_replay: None,
                 verify_initialization: false,
             },
             |_| {},
@@ -874,6 +1221,8 @@ async fn a_rejected_fork_point_recovers_at_an_earlier_verified_boundary() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                seed_model: None,
+                cold_seed_replay: None,
                 verify_initialization: false,
             },
             |_| {},
@@ -921,6 +1270,8 @@ async fn a_settled_turn_trims_idle_residents_beyond_the_cap() {
                     executable: &executable,
                     environment: &environment,
                     auth_lane: "ambient",
+                    seed_model: None,
+                    cold_seed_replay: None,
                     verify_initialization: false,
                     custom: &custom,
                     tool_note: None,
@@ -971,6 +1322,8 @@ async fn a_settled_childs_idle_resident_is_released_now() {
                 executable: &executable,
                 environment: &environment,
                 auth_lane: "ambient",
+                seed_model: None,
+                cold_seed_replay: None,
                 verify_initialization: false,
                 custom: &custom,
                 tool_note: None,

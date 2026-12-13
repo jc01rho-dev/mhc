@@ -46,6 +46,11 @@ pub struct ResidentInput<'a> {
     pub credential_digest: Option<&'a str>,
     /// The model's window; a cold-seed re-send that cannot fit it is refused before dispatch. 0 disables the check.
     pub context_window: u64,
+    /// The model the seeded session runs on; a native-frame seed (senpi#1977) needs it for same-model thinking
+    /// replay. `None` keeps the flat replay.
+    pub seed_model: Option<&'a maho_ai::types::Model>,
+    /// How a cold seed re-sends the history (`frames` or `flat`); `None` defaults to frames (senpi#1977).
+    pub cold_seed_replay: Option<&'a str>,
     /// Whether the CLI's initialized account is leak-checked (senpi `verifyInitialization`): absent on a linked
     /// slot, whose token this engine chose from the owner's own login.
     pub verify_initialization: bool,
@@ -135,7 +140,7 @@ impl SessionRegistry {
     pub async fn turn(
         &mut self,
         input: ResidentInput<'_>,
-        deliver: impl FnMut(Value),
+        mut deliver: impl FnMut(Value),
     ) -> anyhow::Result<crate::session_registry_pump::TurnResult> {
         // senpi resets the dispatch shape per stream call: a turn that fails before dispatch has none.
         self.dispatch_shapes.remove(input.session);
@@ -244,6 +249,119 @@ impl SessionRegistry {
             } => (*from, Some(Some(at_uuid.as_str())), sdk_session_id.clone()),
             _ => (0, None, maho_ai::utils::uuid::uuidv7(None)?),
         };
+        // senpi#1977: a cold turn replays the history as native frames of a resumed transcript when frames
+        // apply. The seed chooses the entry's sdk id and resume shape before the process spawns (upstream
+        // creates the entry with the seed's id), so the child resumes the seeded transcript instead of
+        // starting a fresh line under a swapped-in id the query options never carried.
+        let cold = matches!(
+            decision,
+            Decision::Bootstrap { .. } | Decision::Flatten { .. }
+        );
+        let mut frames_seed: Option<crate::cold_seed_frames::ColdSeedFrames> = None;
+        let mut frames_transcript_path: Option<std::path::PathBuf> = None;
+        let mut built_frames = None;
+        if cold
+            && input.cold_seed_replay != Some("flat")
+            && let Some(seed_model) = input.seed_model
+            && let Some(cwd) = input.options["cwd"].as_str()
+            && let Some(config_dir) = crate::cold_seed_frames::seed_config_dir(input.environment)
+            && let Ok(context_messages) = serde_json::from_value::<Vec<maho_ai::types::Message>>(
+                input.context["messages"].clone(),
+            )
+            && crate::cold_seed_frames::frames_apply(&context_messages)
+        {
+            let frames = crate::cold_seed_frames::build_cold_seed_frames(
+                &context_messages,
+                &crate::cold_seed_frames::ColdSeedFramesOptions {
+                    // `now` is a u64 millisecond count, so the no-argument form cannot be out of range.
+                    sdk_session_id: maho_ai::utils::uuid::uuidv7(None)
+                        .expect("current-time uuidv7"),
+                    cwd: Path::new(cwd),
+                    model: seed_model,
+                    custom_tool_name_to_sdk: input.custom,
+                    tool_watch_note: input.tool_note,
+                    cache_ttl: crate::prompt_cache_ttl::pinned_prompt_cache_ttl(input.environment),
+                },
+            );
+            built_frames = Some((frames, config_dir, cwd));
+        }
+        // Upstream budgets the re-send before anything is written or spawned: a frames seed by its seeded text plus
+        // prompt (`framesSeed.estimateBlocks`), a flat replay by its blocks.
+        let mut flat_blocks: Option<Vec<Value>> = None;
+        let estimated_tokens = if cold {
+            let budgeted: &[Value] = match &built_frames {
+                Some((frames, ..)) => &frames.estimate_blocks,
+                None => flat_blocks.insert(flat_prompt_blocks(&input)),
+            };
+            Some(crate::cold_seed_budget::estimate_cold_seed_tokens(
+                input.context["systemPrompt"].as_str(),
+                input.context.get("tools").filter(|tools| !tools.is_null()),
+                budgeted,
+            ))
+        } else {
+            None
+        };
+        if let Some(overflow) = estimated_tokens.and_then(|estimated| {
+            crate::cold_seed_budget::cold_seed_overflow(
+                input.context_window,
+                estimated,
+                crate::cold_seed_budget::cold_seed_calibration(Some(input.session)),
+            )
+        }) {
+            // Never dispatch a re-send that cannot fit: the SDK cannot compact a single exchange, so the overflow
+            // must reach senpi's own compaction instead. Nothing was spawned or written yet.
+            self.dispatch_shapes.insert(
+                input.session.into(),
+                DispatchShape {
+                    cold_seed: cold,
+                    estimated_tokens,
+                },
+            );
+            self.close(input.session).await?;
+            self.last_decisions.insert(
+                input.session.into(),
+                crate::session_observability::Observation {
+                    kind: "failed".into(),
+                    reason: crate::session_continuity::sanitize_reason(&overflow.to_string()),
+                    delta_messages: hashes.len(),
+                    payload_bytes: None,
+                    collapsed_directives: None,
+                    session_id: Some(input.session.into()),
+                    settings_source: None,
+                    seat: Some(seat.clone()),
+                    seat_changed,
+                    diverged_path: None,
+                    replay_mode: None,
+                    ..Default::default()
+                },
+            );
+            return Err(overflow.into());
+        }
+        if let Some((frames, config_dir, cwd)) = built_frames {
+            match crate::history_transcript::write_seed_transcript(
+                Some(config_dir.as_path()),
+                Path::new(cwd),
+                &frames.entries,
+            ) {
+                Ok(path) => {
+                    frames_transcript_path = Some(path);
+                    frames_seed = Some(frames);
+                }
+                Err(error) => {
+                    maho_ext_api::diagnostic(&format!(
+                        "Anthropic Subscription could not write the native-frame seed transcript, replaying flat: {error}"
+                    ));
+                }
+            }
+        }
+        let sdk_id = match &frames_seed {
+            Some(frames) => frames.sdk_session_id.clone(),
+            None => sdk_id,
+        };
+        // A frames seed resumes the transcript it just wrote (at its end), not a checkpoint lineage: it takes the
+        // plain create below with `resume_at: Some(None)` and never the checkpoint-recovery reattach.
+        let frames_resume = frames_seed.is_some();
+        let resume = if frames_resume { None } else { resume };
         if !matches!(decision, Decision::Delta { .. }) {
             self.close(input.session).await?;
             self.evict_expired(input.now).await;
@@ -280,7 +398,7 @@ impl SessionRegistry {
                         environment: input.environment,
                         generation,
                         now: input.now,
-                        resume_at: None,
+                        resume_at: frames_resume.then_some(None),
                         verify_initialization: input.verify_initialization,
                     })
                     .await
@@ -407,9 +525,14 @@ impl SessionRegistry {
                             seat: Some(seat.clone()),
                             seat_changed,
                             diverged_path: None,
+                            replay_mode: None,
                             ..Default::default()
                         },
                     );
+                    // The seed never served a turn and no binding names it, so it does not outlive the failure.
+                    if let Some(path) = frames_transcript_path.take() {
+                        let _ = std::fs::remove_file(path);
+                    }
                     return Err(error);
                 }
             };
@@ -429,27 +552,23 @@ impl SessionRegistry {
         if let Some(entry) = self.entries.get_mut(input.session) {
             entry.credential_digest = input.credential_digest.map(str::to_owned);
         }
-        let cold = matches!(
-            decision,
-            Decision::Bootstrap { .. } | Decision::Flatten { .. }
-        );
-        let blocks = if cold {
-            let blocks = crate::prompt_bridge::build_prompt_blocks(
-                input.context["messages"].as_array().expect("messages"),
-                input.custom,
-                input.tool_note,
-            );
-            crate::prompt_directive_dedupe::dedupe_registered_directive_blocks(&blocks).blocks
+        // The seeded lineage is resumable at every replayed assistant, so a later divergence can fork instead
+        // of re-seeding; the entry was created resuming the seed, so its pump already carries the seed's id.
+        if let Some(frames) = &frames_seed
+            && let Some(entry) = self.entries.get_mut(input.session)
+        {
+            entry.assistant_uuid_by_index = frames.assistant_uuid_by_sent_count.clone();
+        }
+        let blocks = if let Some(frames) = &frames_seed {
+            frames.prompt.clone()
+        } else if cold {
+            // A frames seed whose transcript could not be written replays flat; its blocks were not built yet.
+            flat_blocks
+                .take()
+                .unwrap_or_else(|| flat_prompt_blocks(&input))
         } else {
             crate::session_sync::build_delta_prompt_blocks(&messages[from..], input.custom)
         };
-        let estimated_tokens = cold.then(|| {
-            crate::cold_seed_budget::estimate_cold_seed_tokens(
-                input.context["systemPrompt"].as_str(),
-                input.context.get("tools").filter(|tools| !tools.is_null()),
-                &blocks,
-            )
-        });
         self.dispatch_shapes.insert(
             input.session.into(),
             DispatchShape {
@@ -457,34 +576,9 @@ impl SessionRegistry {
                 estimated_tokens,
             },
         );
-        if let Some(overflow) = estimated_tokens.and_then(|estimated| {
-            crate::cold_seed_budget::cold_seed_overflow(
-                input.context_window,
-                estimated,
-                crate::cold_seed_budget::cold_seed_calibration(Some(input.session)),
-            )
-        }) {
-            // Never dispatch a re-send that cannot fit: the SDK cannot compact a single exchange, so the overflow
-            // must reach senpi's own compaction instead.
-            self.close(input.session).await?;
-            self.last_decisions.insert(
-                input.session.into(),
-                crate::session_observability::Observation {
-                    kind: "failed".into(),
-                    reason: crate::session_continuity::sanitize_reason(&overflow.to_string()),
-                    delta_messages: hashes.len(),
-                    payload_bytes: None,
-                    collapsed_directives: None,
-                    session_id: Some(input.session.into()),
-                    settings_source: None,
-                    seat: Some(seat.clone()),
-                    seat_changed,
-                    diverged_path: None,
-                    ..Default::default()
-                },
-            );
-            return Err(overflow.into());
-        }
+        let frames_attempt = frames_seed.is_some();
+        let mut visible = false;
+        let mut withheld_rejection: Option<String> = None;
         let entry = self.entries.get_mut(input.session).expect("admitted entry");
         let result = crate::session_turn_attempt::run(
             entry,
@@ -493,9 +587,80 @@ impl SessionRegistry {
             &hashes,
             (input.now, input.signal),
             &mut self.bindings,
-            deliver,
+            |message: Value| {
+                // senpi#1977 `withFlatFallbackOnce`: before anything visible, the failure that rejects a frames seed
+                // ends the attempt without reaching the turn, and nothing after it does either.
+                if withheld_rejection.is_some() {
+                    return;
+                }
+                if frames_attempt
+                    && !visible
+                    && let Some(failure) = crate::long_context_retry::sdk_failure(&message)
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .filter(|failure| {
+                            crate::cold_seed_frames::is_frames_seed_rejection(failure)
+                        })
+                {
+                    withheld_rejection = Some(failure.to_owned());
+                    return;
+                }
+                visible |= crate::long_context_retry::visible_sdk_message(&message);
+                deliver(message);
+            },
         )
         .await;
+        // senpi#1977: a frames seed rejected before anything visible is re-run once flat: the resident process is
+        // closed, the binding forgotten, the transcript deleted, and the turn dispatched flat. The rejected attempt
+        // records no observation of its own; the flat re-run's is the turn's. No second fallback.
+        let frames_rejection = if frames_attempt && !visible {
+            withheld_rejection.or_else(|| {
+                result
+                    .as_ref()
+                    .err()
+                    .map(ToString::to_string)
+                    .filter(|error| crate::cold_seed_frames::is_frames_seed_rejection(error))
+            })
+        } else {
+            None
+        };
+        if let Some(rejection) = frames_rejection {
+            maho_ext_api::diagnostic(&format!(
+                "claude_sdk_oauth_frames_seed_rejected {rejection}"
+            ));
+            if let Some(mut entry) = self.entries.remove(input.session) {
+                let _ = entry.close().await;
+            }
+            self.bindings.forget(input.session);
+            if let Some(path) = frames_transcript_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+            // Boxed: an async fn that calls itself needs the recursive future behind a pointer.
+            return Box::pin(self.turn(
+                ResidentInput {
+                    session: input.session,
+                    account: input.account,
+                    model: input.model,
+                    context: input.context,
+                    options: input.options,
+                    executable: input.executable,
+                    environment: input.environment,
+                    auth_lane: input.auth_lane,
+                    custom: input.custom,
+                    tool_note: input.tool_note,
+                    now: input.now,
+                    transcript_available: input.transcript_available,
+                    signal: input.signal,
+                    credential_digest: input.credential_digest,
+                    context_window: input.context_window,
+                    seed_model: input.seed_model,
+                    cold_seed_replay: Some("flat"),
+                    verify_initialization: input.verify_initialization,
+                },
+                deliver,
+            ))
+            .await;
+        }
         let (kind, reason, delta) = match &decision {
             Decision::Delta { from } => ("delta", "prefix_matched", hashes.len() - from),
             Decision::Reattach { from, reason, .. } | Decision::Fork { from, reason, .. } => {
@@ -526,14 +691,27 @@ impl SessionRegistry {
                 |error| crate::session_continuity::sanitize_reason(&error.to_string()),
             ),
             delta_messages: delta,
-            payload_bytes: cold
-                .then(|| crate::prompt_directive_dedupe::serialized_payload_bytes(&blocks)),
+            payload_bytes: cold.then(|| {
+                frames_seed.as_ref().map_or_else(
+                    || crate::prompt_directive_dedupe::serialized_payload_bytes(&blocks),
+                    |frames| frames.payload_bytes,
+                )
+            }),
             collapsed_directives: None,
             session_id: Some(input.session.into()),
             settings_source: None,
             seat: Some(seat.clone()),
             seat_changed,
             diverged_path,
+            replay_mode: cold
+                .then(|| {
+                    if frames_seed.is_some() {
+                        "frames"
+                    } else {
+                        "flat"
+                    }
+                })
+                .map(str::to_owned),
             expected_rebuild,
             ..Default::default()
         };
@@ -609,6 +787,15 @@ impl SessionRegistry {
         }
         result
     }
+}
+/// The flat replay of a cold turn: the whole history as prompt blocks, registered directives deduplicated.
+fn flat_prompt_blocks(input: &ResidentInput<'_>) -> Vec<Value> {
+    let blocks = crate::prompt_bridge::build_prompt_blocks(
+        input.context["messages"].as_array().expect("messages"),
+        input.custom,
+        input.tool_note,
+    );
+    crate::prompt_directive_dedupe::dedupe_registered_directive_blocks(&blocks).blocks
 }
 impl Drop for SessionRegistry {
     fn drop(&mut self) {
