@@ -55,7 +55,7 @@ fn accepted_shim_banner_prefixes() -> &'static Vec<String> {
 pub fn has_generated_shim_banner(content: &str) -> bool {
     accepted_shim_banner_prefixes()
         .iter()
-        .any(|prefix| content.starts_with(prefix))
+        .any(|prefix| content.starts_with(prefix.as_str()))
 }
 
 /// Whether the file is one this product's seed step wrote (senpi#7625). The seed writes exactly one re-export, so
@@ -73,8 +73,8 @@ pub fn is_generated_shim(content: &str) -> bool {
 /// older seed may carry a banner with a trailing blank line, and its re-export is still the seed's own.
 fn seeded_shim_specifier(content: &str) -> Option<String> {
     let banner = accepted_shim_banner_prefixes()
-        .into_iter()
-        .find(|prefix| content.starts_with(prefix))?;
+        .iter()
+        .find(|prefix| content.starts_with(prefix.as_str()))?;
     let mut body = &content[banner.len()..];
     // Tolerate the banner's own trailing blank lines (a multi-line historical banner, or a seed that
     // wrote an extra newline): without this, such a shim would look like a user extension.
