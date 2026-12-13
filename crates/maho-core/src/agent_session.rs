@@ -7278,15 +7278,47 @@ impl AgentSession {
         }
         let notices = self.paused_notice_count();
         let inputs = self.paused_held_input_count();
-        self.resume_session_guarded(guard).await?;
+        // The guarded receipt is also persisted under effectId. A notice waiting to be sent is not
+        // admission: a guarded notice-only resume reports `turnStarted` only once its turn was
+        // finally admitted, and a final refusal reports after the release settles (senpi#7104).
+        let (first_admission_tx, first_admission_rx) = if guard.is_some() {
+            let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let guarded = guard.is_some();
+        self.resume_session_guarded(guard, first_admission_tx)
+            .await?;
         if let Some(reason) = *lock(&refusal) {
-            // A refusal after the release began: the hold was kept (`abandon_release`), nothing was delivered.
-            let mut answer = idle;
+            // A refusal after the release began: the hold was kept (`abandon_release`), a notice
+            // callback may still have reported the settled wake, but no turn was admitted.
+            let mut answer = idle.clone();
             answer["reason"] = reason.into();
             answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
             return Ok(answer);
         }
-        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":notices>0||inputs>0,"deliveredNotices":notices,"deliveredHeldInputs":inputs});
+        let turn_started = match first_admission_rx {
+            Some(rx) => {
+                // The sender fires inside the release, before its settlement is awaited, so by the
+                // time `resume_session_guarded` returns the outcome is already decided: a refused
+                // admission records its reason in `refusal`, an admitted one has fired. Await the
+                // channel head-on (it falls closed when the sender drops) instead of racing timers.
+                rx.await.unwrap_or(false)
+            }
+            None => notices > 0 || inputs > 0,
+        };
+        if guarded && !turn_started && *lock(&refusal) == None {
+            // The release settled without admitting and without recording a refusal reason: ask the
+            // guard once more so the answer names why instead of claiming a started turn.
+            if let Some(reason) = self.guarded_resume_refusal(&request, seq) {
+                let mut answer = idle.clone();
+                answer["reason"] = reason.into();
+                answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+                return Ok(answer);
+            }
+        }
+        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":turn_started,"deliveredNotices":if turn_started { notices } else { 0 },"deliveredHeldInputs":inputs});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
                 manager.append_custom(
@@ -7356,29 +7388,51 @@ impl AgentSession {
         // it reports the human input itself. `begin_resume` reports once for its own request and calls
         // `resume_session_guarded` directly, so the report is never doubled.
         self.human_input_admitted(HumanInputKind::Resume);
-        self.resume_session_guarded(None).await
+        self.resume_session_guarded(None, None).await
     }
 
     /// `resume_session` for a peer's guarded resume (senpi#7104): `guard` is asked again where the released wake is
     /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing.
-    async fn resume_session_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
+    /// `first_admission` is the release's own channel: it fires once, with whether the first released wake
+    /// reached final admission, so the caller can report a notice-only resume only after admission
+    /// (senpi#7104, a9999c8678). It is consumed by the first wake's send future.
+    async fn resume_session_guarded(
+        &self,
+        guard: Option<ResumeGuard>,
+        first_admission: Option<tokio::sync::oneshot::Sender<bool>>,
+    ) -> Result<(), String> {
         let mut hold =
             crate::engine_turn_hold::SharedEngineTurnHold(Arc::clone(&self.engine_turn_hold));
         let sender = self.clone();
         let announcer = self.clone();
         let admitted = guard.clone();
         let refused = guard.clone();
+        let fired = Arc::new(std::sync::Mutex::new(false));
         let guard_refused = move || refused.as_ref().is_some_and(|guard| !guard());
-        self.engine_turn_release
+        let mut first_admission = first_admission;
+        let resume_result = self
+            .engine_turn_release
             .resume(
                 &mut hold,
                 move |message, source, notice_ids| {
                     let session = sender.clone();
                     let guard = admitted.clone();
+                    let fired = Arc::clone(&fired);
+                    let tx = first_admission.take();
                     async move {
-                        session
+                        let delivered = session
                             .send_released_wake(message, source, notice_ids, guard)
-                            .await
+                            .await;
+                        if let Ok(true) = delivered
+                            && let Ok(mut done) = fired.lock()
+                            && !*done
+                        {
+                            *done = true;
+                            if let Some(tx) = tx {
+                                let _ = tx.send(true);
+                            }
+                        }
+                        delivered
                     }
                 },
                 move |sources| async move { announcer.emit_held_wakes_released(sources).await },
@@ -7386,8 +7440,12 @@ impl AgentSession {
                     .as_ref()
                     .map(|_| &guard_refused as &(dyn Fn() -> bool + Send + Sync)),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
+        // No first wake was ever sent (not held, already releasing, or a generation change before
+        // the first send): drop the sender so the caller's admission wait falls closed instead of
+        // hanging inside `begin_resume`.
+        drop(first_admission);
+        resume_result.map_err(|error| error.to_string())?;
         if guard_refused() {
             return Ok(());
         }

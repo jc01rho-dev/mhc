@@ -19920,6 +19920,101 @@ async fn peer_delivery_continues_unattended_session_and_answers_held_under_stop_
     interrupted.dispose().await;
 }
 
+/// senpi#7104 (a9999c8678): a guarded notice-only resume reports `turnStarted` only after final
+/// admission. A Stop landing while the wake waits at the admission hook keeps the notice held and
+/// the answer names the refusal; a later retry with the same effectId replays that refusal instead
+/// of a started turn, and no `session-resumed` custom message is delivered either time.
+#[tokio::test]
+async fn guarded_notice_only_resume_reports_final_admission_refusal_not_a_started_turn() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("unexpected", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut model_rt = session.model_runtime().clone();
+    model_rt.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            ..Default::default()
+        })
+        .await;
+    session.hold_automatic_turns();
+    // A monitor wake held as a notice under the unattended hold, as in the test above.
+    session
+        .send_custom_message(
+            maho_ext_api::CustomMessage {
+                custom_type: "senpi-monitor:bg".into(),
+                content: vec![maho_ext_api::ToolContent::text("monitor fired")],
+                display: true,
+                details: None,
+            },
+            maho_ext_api::SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: Some(maho_ext_api::DeliverAs::FollowUp),
+            },
+        )
+        .await
+        .expect("held monitor");
+    assert_eq!(session.paused_notice_count(), 1);
+    let seq = session.pause_seq();
+    let guarded = session.clone();
+    let resume = tokio::spawn(async move {
+        guarded
+            .begin_resume(&json!({
+                "unlessStopped": true,
+                "expectedSeq": seq,
+                "effectId": "notice-only",
+            }))
+            .await
+    });
+    // The Stop lands while the released wake is still being sent; whichever admission point sees
+    // it first, the answer must not claim a started turn.
+    session.stop_for_run();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), resume)
+        .await
+        .expect("bounded resume")
+        .expect("resume task")
+        .expect("resume answer");
+    assert_eq!(answer["resumed"], json!(false), "{answer}");
+    assert_eq!(answer["turnStarted"], json!(false), "{answer}");
+    assert_eq!(answer["deliveredNotices"], json!(0), "{answer}");
+    assert_eq!(session.paused_notice_count(), 1);
+    assert!(session.automatic_input_hold_live());
+    assert!(
+        !session.messages().iter().any(|m| {
+            matches!(m, AgentMessage::Custom(c) if c.custom.custom_type == "session-resumed")
+        }),
+        "no session-resumed message"
+    );
+    // The refusal is persisted under the effectId: a retry replays it, not a started turn.
+    let retry = session
+        .begin_resume(&json!({
+            "unlessStopped": true,
+            "expectedSeq": session.pause_seq(),
+            "effectId": "notice-only",
+        }))
+        .await
+        .expect("retry answer");
+    assert_eq!(retry["resumed"], json!(false), "{retry}");
+    assert_eq!(retry["turnStarted"], json!(false), "{retry}");
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn abort_cancels_prompt_stuck_in_before_agent_start_and_emits_session_abort() {
     let session = retry_session(
