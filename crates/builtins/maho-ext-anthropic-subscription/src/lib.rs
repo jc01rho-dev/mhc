@@ -31,6 +31,7 @@ pub mod cold_seed_images;
 pub mod config_dir_credentials;
 pub mod content_blocks;
 pub mod context_window;
+pub mod continuity_turn_cost;
 pub mod custom_tools;
 pub mod custom_tools_schema;
 pub mod errors;

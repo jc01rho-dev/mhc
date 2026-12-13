@@ -18,7 +18,8 @@ use super::port::{
 use super::provisional_exit::{reconcile_provisional_exit, settle_provisional_exit_loss};
 use super::reconcile_crashed_resident::{lost_reason, reconcile_lost_event};
 use super::reconcile_reclamation::{
-    begin_local_reclamation, holds_claim, rollback_or_deferred, suspend_revived,
+    begin_local_reclamation, holds_claim, rollback_or_deferred, settle_paused_orphan,
+    suspend_revived,
 };
 use super::reconcile_revival::reconcile_scoped_revival;
 use super::residency::{
@@ -342,6 +343,13 @@ fn reconcile_legacy_exclusive(
     }
     if is_terminal(record.status) {
         return reconcile_legacy_terminal(context, &record);
+    }
+    // A child its own run paused is parked for that run, never disposed or marked lost by this
+    // startup sweep (#12080). The sweep of other sessions' children claims a paused orphan exactly
+    // as the scoped sweep does, so it gets the same disposition.
+    if record.status == TaskStatus::Paused && observed.residency_state == ResidencyState::Resident {
+        let resolver = |task_id: &str| newest_session_path(context, task_id);
+        return settle_paused_orphan(context, &record, &resolver);
     }
     if record.provisional_exit.is_some() {
         return settle_provisional_exit_loss(context, &record);
