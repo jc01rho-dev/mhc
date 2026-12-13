@@ -156,6 +156,21 @@ pub fn delivery_args_hash(
     expected_turn_id: Option<i64>,
     collapse_key: Option<&str>,
 ) -> String {
+    delivery_args_hash_with_notice(target, text, mode, expected_turn_id, collapse_key, None)
+}
+
+/// `delivery_args_hash` for a sub-session notice send (#15221 row 25): the walk reuses one idempotency key
+/// (`subsession-notice:<delivery_id>`) for every opener above the sender, so `target` is in the hash. A receipt
+/// already written without the notice field hashes differently after this change; the affected key can then be
+/// reused only by the walk itself, and a conflict there is still answered as `idempotency_conflict`.
+pub fn delivery_args_hash_with_notice(
+    target: &str,
+    text: &str,
+    mode: GatewayDeliveryMode,
+    expected_turn_id: Option<i64>,
+    collapse_key: Option<&str>,
+    notice: Option<&str>,
+) -> String {
     let mut fields = serde_json::Map::new();
     fields.insert("target".into(), Value::String(target.to_owned()));
     fields.insert("text".into(), Value::String(text.to_owned()));
@@ -171,6 +186,9 @@ pub fn delivery_args_hash(
             "collapse_key".into(),
             Value::String(collapse_key.to_owned()),
         );
+    }
+    if let Some(notice) = notice {
+        fields.insert("notice".into(), Value::String(notice.to_owned()));
     }
     hash_args(&Value::Object(fields))
 }
@@ -275,12 +293,13 @@ impl GatewayEngine {
             expected_turn_id: request.expected_turn_id,
             receipt: ReceiptRef {
                 idempotency_key: idempotency_key.clone(),
-                args_hash: delivery_args_hash(
+                args_hash: delivery_args_hash_with_notice(
                     &target.durable_id,
                     &request.text,
                     mode,
                     request.expected_turn_id,
                     request.collapse_key.as_deref(),
+                    request.notice.as_deref(),
                 ),
             },
             endpoint_kind: endpoint.as_ref().map(|endpoint| endpoint.kind),
