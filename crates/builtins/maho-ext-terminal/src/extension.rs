@@ -1196,13 +1196,14 @@ impl Extension for TerminalExtension {
             // the session's manifest is not flushed for a restore: the stop is for good.
             let stop_monitors = monitors.clone();
             let stop_manager = manager.clone();
-            let stop_dir = terminal_dir.clone();
             api.on(
                 EventKind::SessionStop,
-                Arc::new(move |_event, _ctx| {
+                Arc::new(move |_event, ctx| {
                     let stop_monitors = stop_monitors.clone();
                     let stop_manager = stop_manager.clone();
-                    let stop_dir = stop_dir.clone();
+                    // The terminal state directory is a per-session path, so it is resolved here from the stop's
+                    // own context rather than captured: the `SessionStart` handler's copy is scoped to that closure.
+                    let stop_dir = terminal_state_dir(ctx).map(|(_, dir)| dir);
                     Box::pin(async move {
                         let mut stopped: Vec<String> = Vec::new();
                         let (monitor_ids, file_count, rpc_count) = {
