@@ -1926,7 +1926,6 @@ impl HostCore {
         );
     }
     async fn handle_line(
-    async fn handle_line(
         self: &std::sync::Arc<Self>,
         connection: Option<&str>,
         line: &str,
@@ -6760,7 +6759,6 @@ fn write_presenter_reply(
 /// blocking UI requests go to their requester only; content goes to the connections attached to
 /// the session and is remembered for late joiners; lifecycle records follow their visibility
 /// rule. With no registered connection the record takes the shared stdio lane.
-
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
