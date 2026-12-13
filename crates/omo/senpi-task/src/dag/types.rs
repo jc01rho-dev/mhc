@@ -248,7 +248,11 @@ pub enum DagDiagnostic {
         at: String,
         /// The node whose resumed failure made this node's input stale: this node keeps its own
         /// outcome and carries this mark (#12134).
-        #[serde(rename = "invalidatedBy", default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            rename = "invalidatedBy",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
         invalidated_by: Option<DagNodeId>,
     },
     MissingSkill {
