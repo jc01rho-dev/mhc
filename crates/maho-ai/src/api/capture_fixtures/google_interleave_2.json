@@ -217,7 +217,7 @@
  },
  {
   "type": "text_delta",
-  "contentIndex": 3,
+  "contentIndex": 0,
   "delta": " more",
   "partial": {
    "role": "assistant",
@@ -290,7 +290,7 @@
  },
  {
   "type": "text_end",
-  "contentIndex": 3,
+  "contentIndex": 0,
   "content": "answer more",
   "partial": {
    "role": "assistant",

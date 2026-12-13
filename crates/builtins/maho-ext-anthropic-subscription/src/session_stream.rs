@@ -139,6 +139,16 @@ impl SessionRegistry {
     ) -> anyhow::Result<crate::session_registry_pump::TurnResult> {
         // senpi resets the dispatch shape per stream call: a turn that fails before dispatch has none.
         self.dispatch_shapes.remove(input.session);
+        // The system prompt and tool schemas alone exceed the window: no history compaction helps, so refuse before any
+        // process or transcript state is touched (senpi#8071).
+        if let Some(overflow) = crate::cold_seed_budget::fixed_overhead_overflow(
+            input.context_window,
+            input.context["systemPrompt"].as_str(),
+            input.context.get("tools").filter(|tools| !tools.is_null()),
+            crate::cold_seed_budget::cold_seed_calibration(Some(input.session)),
+        ) {
+            return Err(overflow.into());
+        }
         if let Some(reaper) = self.reapers.remove(input.session) {
             reaper.abort();
             let _ = reaper.await;
