@@ -641,6 +641,16 @@ struct RemoteCompactionCheckpoint {
     details: OpenAiRemoteCompactionDetails,
 }
 
+/// senpi `sessionBriefMatcher`: matches the context message that carries the session's first user
+/// message (its brief) - the newest compaction's pinned copy, or the brief's own message entry. It
+/// is located through the session projection (senpi#8307's follow-up), so a message the projection
+/// drops (a `context_edit` exclusion, a policy-refused turn) is never matched back in.
+fn session_brief_matcher(branch_entries: &[Value]) -> Option<String> {
+    let located = maho_core::session_brief::find_session_brief_in_entries(branch_entries)?;
+    let holder_id = located.holder.get("id")?.as_str()?.to_owned();
+    Some(holder_id)
+}
+
 fn latest_remote_compaction(entries: &[Value]) -> Option<RemoteCompactionCheckpoint> {
     let (index, entry) = entries
         .iter()
@@ -685,7 +695,9 @@ fn checkpoint_context_entries(
 
 /// The replay boundary [`mark_openai_remote_replay_boundary`] stamped onto the checkpoint-owned
 /// messages: the remote compaction entry, then one entry per sealed Responses input item, in
-/// order: the ordinal of the message it came from and the item itself.
+/// order: the ordinal of the message it came from and the item itself. `pinned_brief_item` is the
+/// sealed item of the session's first user message, which leads the replayed checkpoint beside the
+/// replacement input instead of inside it (senpi#8307).
 ///
 /// senpi's sealed items carry their boundary as non-enumerable request-local metadata into the
 /// final payload, and a mismatched integrity fingerprint drops it. A typed `AgentMessage` and the
@@ -697,6 +709,9 @@ pub struct OpenAiRemoteReplayBoundary {
     pub compaction_entry_id: String,
     pub expected_ordinals: Vec<usize>,
     pub expected_items: Vec<Value>,
+    /// The session's brief (senpi#8307), kept as an explicit message in front of the replayed
+    /// checkpoint: `pinned_brief: true` on its sealed boundary. `None` when no brief was pinned.
+    pub pinned_brief_item: Option<Value>,
 }
 
 /// senpi `markOpenAiRemoteReplayBoundary`: mark the exact checkpoint-owned messages before later
@@ -750,14 +765,49 @@ pub fn mark_openai_remote_replay_boundary(
     {
         return (messages, None);
     }
+    // The brief leaves the replaced region and leads it, after the checkpoint's system state (senpi#8307).
+    // Its sealed item therefore carries `pinnedBrief: true` and no ordinal.
+    let brief_index = session_brief_matcher(branch_entries).and_then(|holder_id| {
+        (0..checkpoint_ids.len()).find(|&index| {
+            entry_ids.get(index).and_then(Option::as_deref) == Some(holder_id.as_str())
+                && messages[index].get("role").and_then(Value::as_str) == Some("user")
+        })
+    });
+    let ordered_messages: Vec<Value> = if let Some(brief) = brief_index {
+        let mut ordered: Vec<Value> = Vec::with_capacity(messages.len());
+        let mut brief_message = None;
+        for (index, message) in messages.iter().enumerate() {
+            if index == brief {
+                brief_message = Some(message.clone());
+            } else if index < checkpoint_ids.len() || brief_message.is_some() {
+                ordered.push(message.clone());
+            }
+        }
+        if let Some(brief_message) = brief_message {
+            let first_non_system = ordered
+                .iter()
+                .position(|message| message.get("role").and_then(Value::as_str) != Some("system"))
+                .unwrap_or(ordered.len());
+            ordered.insert(first_non_system, brief_message);
+        }
+        ordered
+    } else {
+        messages.clone()
+    };
     let mark = |expected_ordinals: &[usize],
                 integrity: &std::collections::BTreeMap<usize, String>|
      -> Vec<Value> {
-        messages.iter().enumerate().map(|(index, message)| {
+        ordered_messages.iter().enumerate().map(|(index, message)| {
             let mut marked = message.clone();
             if index < checkpoint_ids.len() && let Some(object) = marked.as_object_mut() {
-                let mut boundary = json!({"scope":OPENAI_REMOTE_REPLAY_BOUNDARY_SCOPE,"compactionEntryId":remote.entry_id,"ordinal":index,"expectedOrdinals":expected_ordinals});
-                if let Some(integrity) = integrity.get(&index) { boundary["integrity"] = json!(integrity); }
+                let ordinal = index;
+                let expected: Vec<usize> = expected_ordinals.to_vec();
+                let mut boundary = json!({"scope":OPENAI_REMOTE_REPLAY_BOUNDARY_SCOPE,"compactionEntryId":remote.entry_id,"ordinal":ordinal,"expectedOrdinals":expected});
+                if brief_index.is_some() && index == brief_index.unwrap() {
+                    boundary["pinnedBrief"] = json!(true);
+                    boundary["ordinal"] = json!(-1);
+                }
+                if let Some(sealed) = integrity.get(&ordinal) { boundary["integrity"] = json!(sealed); }
                 object.insert(CONTEXT_PROVENANCE_FIELD.into(), boundary);
             }
             marked
@@ -797,6 +847,7 @@ pub fn mark_openai_remote_replay_boundary(
     );
     let mut expected_ordinals = Vec::new();
     let mut expected_items = Vec::new();
+    let mut pinned_brief_item: Option<Value> = None;
     let mut integrity = std::collections::BTreeMap::new();
     for (item, boundary) in items.into_iter().zip(item_provenance) {
         let Some(boundary) = boundary else {
@@ -809,18 +860,23 @@ pub fn mark_openai_remote_replay_boundary(
         {
             continue;
         }
+        let pinned_brief = boundary.get("pinnedBrief").and_then(Value::as_bool) == Some(true);
         let (Some(ordinal), Some(Value::String(sealed))) = (
             boundary
                 .get("ordinal")
-                .and_then(Value::as_u64)
+                .and_then(Value::as_i64)
                 .and_then(|ordinal| usize::try_from(ordinal).ok()),
             boundary.get("integrity"),
         ) else {
             continue;
         };
         integrity.insert(ordinal, sealed.clone());
-        expected_ordinals.push(ordinal);
-        expected_items.push(item);
+        if pinned_brief {
+            pinned_brief_item = Some(item);
+        } else {
+            expected_ordinals.push(ordinal);
+            expected_items.push(item);
+        }
     }
     if expected_ordinals.is_empty() {
         return (messages, None);
@@ -832,6 +888,7 @@ pub fn mark_openai_remote_replay_boundary(
             compaction_entry_id: remote.entry_id,
             expected_ordinals,
             expected_items,
+            pinned_brief_item,
         }),
     )
 }
@@ -858,7 +915,9 @@ fn leading_prompt_message_count(input: &[Value]) -> usize {
 /// only when the latest remote checkpoint matches the model identity and the current request
 /// origin, and the payload carries exactly the items [`mark_openai_remote_replay_boundary`] sealed
 /// for that checkpoint, at the position right after the leading prompt messages. Anything else
-/// emits a `remote_fallback` event and leaves the payload untouched (`None`).
+/// emits a `remote_fallback` event and leaves the payload untouched (`None`). The brief, when
+/// pinned, leads the replacement as an explicit message and any provider-retained copy of it inside
+/// the replacement input is dropped, so it stands exactly once (senpi#8307).
 ///
 /// `boundary` is the side-channel form of senpi's per-item provenance (see
 /// [`OpenAiRemoteReplayBoundary`]): a sealed item is proven when the payload item equals it.
@@ -894,7 +953,16 @@ pub fn rewrite_openai_payload_with_remote_compaction(
         fallback(REMOTE_REPLAY_ORIGIN_MISMATCH_REASON);
         return None;
     }
-    let checkpoint_start = leading_prompt_message_count(payload_input);
+    let prompt_end = leading_prompt_message_count(payload_input);
+    let mut checkpoint_start = prompt_end;
+    let pinned_brief = boundary
+        .filter(|boundary| boundary.compaction_entry_id == remote.entry_id)
+        .and_then(|boundary| boundary.pinned_brief_item.as_ref());
+    if let Some(brief) = pinned_brief {
+        while payload_input.get(checkpoint_start) == Some(brief) {
+            checkpoint_start += 1;
+        }
+    }
     let Some(expected) = boundary
         .filter(|boundary| boundary.compaction_entry_id == remote.entry_id)
         .map(|boundary| boundary.expected_items.as_slice())
@@ -917,16 +985,33 @@ pub fn rewrite_openai_payload_with_remote_compaction(
         fallback(UNPROVEN_REMOTE_REPLAY_BOUNDARY_REASON);
         return None;
     };
-    let input: Vec<Value> = payload_input[..checkpoint_start]
+    let leading: Vec<Value> = payload_input[..checkpoint_start]
         .iter()
         .filter(|item| item.is_object())
         .cloned()
+        .collect();
+    // The brief stands once, explicitly, in front of the checkpoint: a provider-retained copy of it
+    // inside the replacement input is dropped (senpi#8307 `withoutExplicitCopies`).
+    let brief_contents: Vec<Value> = leading
+        .iter()
+        .skip(prompt_end)
+        .filter_map(|item| item.get("content").cloned())
+        .collect();
+    let input: Vec<Value> = leading
+        .into_iter()
         .chain(
             remote
                 .details
                 .replacement_input
                 .into_iter()
-                .map(Value::Object),
+                .filter_map(|item| {
+                    let item = Value::Object(item);
+                    let is_copy = item.get("role").and_then(Value::as_str) == Some("user")
+                        && item.get("content").is_some_and(|content| {
+                            brief_contents.iter().any(|kept| kept == content)
+                        });
+                    (!is_copy).then_some(item)
+                }),
         )
         .chain(
             payload_input[checkpoint_start + expected.len()..]
@@ -1019,6 +1104,7 @@ mod replay_boundary_tests {
                     json!({"role":"user","content":[{"type":"input_text","text":format!("{}s{}", maho_core::messages::COMPACTION_SUMMARY_PREFIX, maho_core::messages::COMPACTION_SUMMARY_SUFFIX)}]}),
                     json!({"role":"user","content":[{"type":"input_text","text":"kept"}]}),
                 ],
+                pinned_brief_item: None,
             })
         );
         assert_eq!(marked[0][CONTEXT_PROVENANCE_FIELD]["ordinal"], 0);
@@ -1119,6 +1205,7 @@ mod replay_boundary_tests {
                 json!({"role":"user","content":[{"type":"input_text","text":"continue"}]}),
                 call.clone(),
             ],
+            pinned_brief_item: None,
         };
         let mut payload = sealed_payload(&boundary);
         payload["input"]
@@ -1295,6 +1382,102 @@ mod replay_boundary_tests {
             ),
             (messages, None)
         );
+    }
+
+    /// A branch whose first user message is gone from the kept window: the compaction entry pins it
+    /// (`firstUserMessage`), and the remote checkpoint replays beside it (senpi#8307).
+    fn brief_branch() -> Vec<Value> {
+        let details = json!({"schema":OPENAI_REMOTE_COMPACTION_SCHEMA,"mode":"openai-remote","provider":"openai","api":"openai-responses","transport":"compact-endpoint","modelId":"m","responseId":"r","createdAt":1,"requestInputItemCount":4,"retainedInputItemCount":2,"replacementInput":[{"type":"message","role":"user","content":[{"type":"input_text","text":"the brief"}]},{"type":"compaction","encrypted_content":"x"}],"origin":{"endpoint":"https://api.openai.com/v1","trustDomain":"https://api.openai.com","authTenantFingerprint":"sha256:abc"}});
+        vec![
+            json!({"type":"message","id":"a","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"the brief","timestamp":0}}),
+            json!({"type":"message","id":"q","parentId":"a","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"another question","timestamp":0}}),
+            json!({"type":"compaction","id":"c","parentId":"q","timestamp":"1970-01-01T00:00:00.000Z","summary":"s","firstKeptEntryId":"q","tokensBefore":5,"firstUserMessage":{"entryId":"a","message":{"role":"user","content":"the brief","timestamp":0}},"details":details}),
+            json!({"type":"message","id":"d","parentId":"c","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"new","timestamp":0}}),
+        ]
+    }
+
+    #[test]
+    fn the_pinned_brief_leads_the_replay_and_its_provider_copy_is_dropped() {
+        let branch = brief_branch();
+        let (messages, entry_ids) = context(&branch);
+        let (marked, boundary) =
+            mark_openai_remote_replay_boundary(messages, &entry_ids, Some(&model()), &branch, &[]);
+        let boundary = boundary.expect("sealed boundary");
+        // The brief is sealed apart from the expected checkpoint items: it leads the marked messages,
+        // stamped pinned with no ordinal, and the summary follows without it.
+        assert_eq!(
+            boundary.pinned_brief_item,
+            Some(json!({"role":"user","content":[{"type":"input_text","text":"the brief"}]}))
+        );
+        assert_eq!(boundary.expected_ordinals, vec![1, 2]);
+        assert_eq!(
+            marked[0]["content"],
+            boundary.pinned_brief_item.as_ref().unwrap()["content"]
+        );
+        assert_eq!(marked[0][CONTEXT_PROVENANCE_FIELD]["pinnedBrief"], true);
+        assert_eq!(marked[0][CONTEXT_PROVENANCE_FIELD]["ordinal"], -1);
+        assert_ne!(
+            marked[1][CONTEXT_PROVENANCE_FIELD].get("pinnedBrief"),
+            Some(&json!(true))
+        );
+
+        // The final payload: developer prompt, the pinned brief item, the sealed checkpoint items, then
+        // the post-checkpoint turn.
+        let mut input = vec![json!({"role":"developer","content":"prompt"})];
+        input.push(
+            boundary
+                .pinned_brief_item
+                .clone()
+                .expect("pinned brief item"),
+        );
+        input.extend(boundary.expected_items.iter().cloned());
+        input.push(json!({"role":"user","content":[{"type":"input_text","text":"new"}]}));
+        let payload = json!({"model":"m","input":input,"stream":true});
+        let events = std::cell::RefCell::new(Vec::new());
+        let rewritten = rewrite_openai_payload_with_remote_compaction(
+            &payload,
+            Some(&model()),
+            &branch,
+            Some(&origin()),
+            Some(&boundary),
+            &|data| events.borrow_mut().push(data),
+        );
+        // The retained copy of the brief inside the replacement input is dropped: the brief stands
+        // once, explicitly, in front of the checkpoint.
+        assert_eq!(
+            rewritten,
+            Some(json!({"model":"m","input":[
+                {"role":"developer","content":"prompt"},
+                {"role":"user","content":[{"type":"input_text","text":"the brief"}]},
+                {"type":"compaction","encrypted_content":"x"},
+                {"role":"user","content":[{"type":"input_text","text":"new"}]},
+            ],"stream":true}))
+        );
+        assert_eq!(events.into_inner()[0]["action"], "remote_payload_rewritten");
+    }
+
+    #[test]
+    fn a_brief_whose_holder_is_before_the_kept_window_stays_pinned_through_the_pin() {
+        // The brief's own entry precedes the kept window, so the compaction entry carries it as
+        // `firstUserMessage`; that pin is what the matcher finds, and it leads the replay.
+        let branch = brief_branch();
+        let holder = session_brief_matcher(&branch).expect("brief holder");
+        assert_eq!(holder, "c");
+    }
+
+    #[test]
+    fn a_brief_a_context_edit_removed_from_the_projection_is_not_matched() {
+        // A context_edit whose target is the brief turns its message into the replacement in the
+        // upstream projection; the Rust projection has no context_edit entries, so the exclusion
+        // that reaches this matcher is the one the projection itself makes: the brief's entry sits
+        // before the kept window and the compaction carries no pin, so build_context_entries drops
+        // it and find_session_brief_in_entries finds nothing to match.
+        let mut branch = brief_branch();
+        branch[2]
+            .as_object_mut()
+            .expect("compaction")
+            .remove("firstUserMessage");
+        assert_eq!(session_brief_matcher(&branch), None);
     }
 }
 

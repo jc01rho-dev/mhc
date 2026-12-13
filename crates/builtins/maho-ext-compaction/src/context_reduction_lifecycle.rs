@@ -438,6 +438,7 @@ mod tests {
                 compaction_entry_id: "c".into(),
                 expected_ordinals: vec![0],
                 expected_items: vec![json!({"role":"user","content":"kept"})],
+                pinned_brief_item: None,
             }))),
         };
         clear_replay_boundary(&options);
