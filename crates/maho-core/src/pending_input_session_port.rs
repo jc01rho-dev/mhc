@@ -988,18 +988,21 @@ mod tests {
             .store
             .current("c-1")
             .unwrap_or_else(|| panic!("c-1 admitted"));
-        let edited = s.store.apply(
-            "c-1",
-            PendingInputEvent::Edit {
-                target: MutationTarget {
-                    effect_id: "e-edit".into(),
-                    handle: current.handle.clone(),
-                    expected_revision: current.revision,
+        let edited = s
+            .store
+            .apply(
+                "c-1",
+                PendingInputEvent::Edit {
+                    target: MutationTarget {
+                        effect_id: "e-edit".into(),
+                        handle: current.handle.clone(),
+                        expected_revision: current.revision,
+                    },
+                    text: "edited".into(),
+                    attachments: current.attachments.clone(),
                 },
-                text: "edited".into(),
-                attachments: current.attachments.clone(),
-            },
-        );
+            )
+            .await;
         assert!(
             edited.is_ok(),
             "the edit is recorded before it reaches the held copy: {edited:?}"
@@ -1067,16 +1070,19 @@ mod tests {
             .store
             .current("c-1")
             .unwrap_or_else(|| panic!("c-1 admitted"));
-        let removed = s.store.apply(
-            "c-1",
-            PendingInputEvent::Remove {
-                target: MutationTarget {
-                    effect_id: "e-remove".into(),
-                    handle: current.handle.clone(),
-                    expected_revision: current.revision,
+        let removed = s
+            .store
+            .apply(
+                "c-1",
+                PendingInputEvent::Remove {
+                    target: MutationTarget {
+                        effect_id: "e-remove".into(),
+                        handle: current.handle.clone(),
+                        expected_revision: current.revision,
+                    },
                 },
-            },
-        );
+            )
+            .await;
         assert!(
             removed.is_ok(),
             "the removal is recorded before it reaches the held copy: {removed:?}"

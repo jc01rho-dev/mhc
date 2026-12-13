@@ -809,7 +809,7 @@ impl PendingInputStore {
 /// callbacks still run (upstream's per-callback try/catch; Rust hooks signal by panicking, not `Result`).
 /// The hook references cross the unwind boundary only for the call itself: the hooks are shared `Arc`
 /// values that take their inputs by reference, so a panic cannot leave them torn.
-fn catch_recovery<'a>(callback: impl FnOnce() + UnwindSafeRef<'a>) -> Result<(), String> {
+fn catch_recovery<'a>(callback: impl UnwindSafeRef<'a>) -> Result<(), String> {
     // `AssertUnwindSafe` is the standard way to state that: the closures capture only references
     // into shared state (`Arc` hooks, immutable snapshots), never data a panic would corrupt.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback))
@@ -818,7 +818,7 @@ fn catch_recovery<'a>(callback: impl FnOnce() + UnwindSafeRef<'a>) -> Result<(),
 /// A closure the recovery hooks can be wrapped in: implemented for every `FnOnce`, so the bound
 /// above names the call, not the closure's captures (which are all shared references).
 trait UnwindSafeRef<'a>: FnOnce() + 'a {}
-impl<'a, F> UnwindSafeRef<'a> for F where F: 'a {}
+impl<'a, F> UnwindSafeRef<'a> for F where F: FnOnce() + 'a {}
 
 fn panic_message(error: &(dyn std::any::Any + Send)) -> String {
     if let Some(message) = error.downcast_ref::<&str>() {

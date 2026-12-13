@@ -121,7 +121,10 @@ fn deterministic_uuid(parts: &[&str]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    let variant = ((u8::from_str_radix(&hex[16..17], 16).unwrap_or(0) & 0x3) | 0x8).to_string(16);
+    let variant = format!(
+        "{:x}",
+        (u8::from_str_radix(&hex[16..17], 16).unwrap_or(0) & 0x3) | 0x8
+    );
     format!(
         "{}-{}-4{}-{}{}-{}",
         &hex[0..8],
@@ -156,17 +159,20 @@ fn with_sdk_tool_names(
     let Some(blocks) = content.as_array() else {
         return content.clone();
     };
+    let no_custom_names = BTreeMap::new();
+    let custom_tool_name_to_sdk = custom_tool_name_to_sdk.unwrap_or(&no_custom_names);
     Value::Array(
         blocks
             .iter()
             .map(|block| {
                 if block["type"] == "tool_use"
                     && let Some(name) = block["name"].as_str()
-                    && let Some(mapped) =
-                        crate::tools::map_pi_tool_name_to_sdk(name, custom_tool_name_to_sdk)
                 {
                     let mut block = block.clone();
-                    block["name"] = json!(mapped);
+                    block["name"] = json!(crate::tools::map_pi_tool_name(
+                        name,
+                        custom_tool_name_to_sdk
+                    ));
                     block
                 } else {
                     block.clone()
@@ -245,8 +251,9 @@ pub fn build_seed_transcript(
             unsigned_thinking_replay: None,
         },
     );
-    let version = crate::executable_version::bundled_claude_code_version()
-        .unwrap_or_else(|| "unknown".to_owned());
+    // senpi reads `claudeCodeVersion` from the Claude Agent SDK's package manifest and writes `unknown` when a
+    // compiled build cannot resolve it. The native port ships no SDK package, so it always takes that branch.
+    let version = "unknown".to_owned();
     let mut entries: Vec<SeedTranscriptEntry> = Vec::new();
     let mut assistant_uuid_by_index: BTreeMap<usize, String> = BTreeMap::new();
     let mut timestamp_ms = history.first().map(message_timestamp).unwrap_or(0);

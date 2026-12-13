@@ -140,7 +140,7 @@ impl SessionRegistry {
     pub async fn turn(
         &mut self,
         input: ResidentInput<'_>,
-        deliver: impl FnMut(Value),
+        mut deliver: impl FnMut(Value),
     ) -> anyhow::Result<crate::session_registry_pump::TurnResult> {
         // senpi resets the dispatch shape per stream call: a turn that fails before dispatch has none.
         self.dispatch_shapes.remove(input.session);
@@ -243,19 +243,20 @@ impl SessionRegistry {
         // apply. The seed chooses the entry's sdk id and resume shape before the process spawns (upstream
         // creates the entry with the seed's id), so the child resumes the seeded transcript instead of
         // starting a fresh line under a swapped-in id the query options never carried.
-        let cold_decision = matches!(
+        let cold = matches!(
             decision,
             Decision::Bootstrap { .. } | Decision::Flatten { .. }
         );
         let mut frames_seed: Option<crate::cold_seed_frames::ColdSeedFrames> = None;
         let mut frames_transcript_path: Option<std::path::PathBuf> = None;
-        if cold_decision
+        if cold
             && input.cold_seed_replay != Some("flat")
             && let Some(seed_model) = input.seed_model
             && let Some(cwd) = input.options["cwd"].as_str()
             && let Some(config_dir) = crate::cold_seed_frames::seed_config_dir(input.environment)
-            && let Ok(context_messages) =
-                serde_json::from_value::<Vec<Message>>(input.context["messages"].clone())
+            && let Ok(context_messages) = serde_json::from_value::<Vec<maho_ai::types::Message>>(
+                input.context["messages"].clone(),
+            )
             && crate::cold_seed_frames::frames_apply(&context_messages)
         {
             let frames = crate::cold_seed_frames::build_cold_seed_frames(
@@ -272,7 +273,7 @@ impl SessionRegistry {
                 },
             );
             match crate::history_transcript::write_seed_transcript(
-                Some(&config_dir),
+                Some(config_dir.as_path()),
                 Path::new(cwd),
                 &frames.entries,
             ) {
@@ -287,14 +288,14 @@ impl SessionRegistry {
                 }
             }
         }
-        let (sdk_id, resume) = if let Some(frames) = &frames_seed {
-            (frames.sdk_session_id.clone(), Some(None))
-        } else {
-            (sdk_id, resume)
+        let sdk_id = match &frames_seed {
+            Some(frames) => frames.sdk_session_id.clone(),
+            None => sdk_id,
         };
-        // A frames seed resumes the transcript it just wrote, not a checkpoint lineage: it takes the plain
-        // create-with-resume shape below and never the checkpoint-recovery reattach the `resume` arm runs.
+        // A frames seed resumes the transcript it just wrote (at its end), not a checkpoint lineage: it takes the
+        // plain create below with `resume_at: Some(None)` and never the checkpoint-recovery reattach.
         let frames_resume = frames_seed.is_some();
+        let resume = if frames_resume { None } else { resume };
         if !matches!(decision, Decision::Delta { .. }) {
             self.close(input.session).await?;
             self.evict_expired(input.now).await;
@@ -318,8 +319,8 @@ impl SessionRegistry {
             let recovered = std::sync::Mutex::new(None);
             let recovered = &recovered;
             let create = async {
-                let plain_create = |resume_at: Option<Option<&str>>| async move {
-                    SessionEntry::create(CreateEntry {
+                let Some(resume_at) = resume else {
+                    return SessionEntry::create(CreateEntry {
                         session_id: input.session,
                         sdk_session_id: &sdk_id,
                         account_name: input.account,
@@ -331,17 +332,11 @@ impl SessionRegistry {
                         environment: input.environment,
                         generation,
                         now: input.now,
-                        resume_at,
+                        resume_at: frames_resume.then_some(None),
                         verify_initialization: input.verify_initialization,
                     })
                     .await
-                    .map(|entry| (entry, from))
-                };
-                if frames_resume {
-                    return plain_create(Some(None)).await;
-                }
-                let Some(resume_at) = resume else {
-                    return plain_create(None).await;
+                    .map(|entry| (entry, from));
                 };
                 // senpi `reattachRecoveringCheckpoint`: a fork point Claude Code reports missing from its transcript
                 // forks at the next earlier verified boundary instead of re-sending the whole conversation.
@@ -494,10 +489,6 @@ impl SessionRegistry {
         {
             entry.assistant_uuid_by_index = frames.assistant_uuid_by_sent_count.clone();
         }
-        let cold = matches!(
-            decision,
-            Decision::Bootstrap { .. } | Decision::Flatten { .. }
-        );
         let blocks = if let Some(frames) = &frames_seed {
             frames.prompt.clone()
         } else if cold {
@@ -561,7 +552,7 @@ impl SessionRegistry {
             &hashes,
             (input.now, input.signal),
             &mut self.bindings,
-            deliver,
+            &mut deliver,
         )
         .await;
         let (kind, reason, delta) = match &decision {
@@ -634,15 +625,10 @@ impl SessionRegistry {
         // senpi#1977: a rejected frames seed (before anything visible) is re-run once flat: the resident process
         // is closed, the binding forgotten, the transcript deleted, and the turn dispatched flat. No second fallback.
         if frames_seed.is_some()
-            && result.is_err()
-            && result.as_ref().err().is_some_and(|error| {
-                crate::cold_seed_frames::is_frames_seed_rejection(&error.to_string())
-            })
+            && let Err(error) = &result
+            && crate::cold_seed_frames::is_frames_seed_rejection(&error.to_string())
         {
-            maho_ext_api::diagnostic(&format!(
-                "claude_sdk_oauth_frames_seed_rejected {}",
-                result.as_ref().expect_err("rejection").to_string()
-            ));
+            maho_ext_api::diagnostic(&format!("claude_sdk_oauth_frames_seed_rejected {error}"));
             if let Some(mut entry) = self.entries.remove(input.session) {
                 let _ = entry.close().await;
             }
@@ -650,31 +636,31 @@ impl SessionRegistry {
             if let Some(path) = frames_transcript_path.take() {
                 let _ = std::fs::remove_file(path);
             }
-            return self
-                .turn(
-                    ResidentInput {
-                        session: input.session,
-                        account: input.account,
-                        model: input.model,
-                        context: input.context,
-                        options: input.options,
-                        executable: input.executable,
-                        environment: input.environment,
-                        auth_lane: input.auth_lane,
-                        custom: input.custom,
-                        tool_note: input.tool_note,
-                        now: input.now,
-                        transcript_available: input.transcript_available,
-                        signal: input.signal,
-                        credential_digest: input.credential_digest,
-                        context_window: input.context_window,
-                        seed_model: input.seed_model,
-                        cold_seed_replay: Some("flat"),
-                        verify_initialization: input.verify_initialization,
-                    },
-                    deliver,
-                )
-                .await;
+            // Boxed: an async fn that calls itself needs the recursive future behind a pointer.
+            return Box::pin(self.turn(
+                ResidentInput {
+                    session: input.session,
+                    account: input.account,
+                    model: input.model,
+                    context: input.context,
+                    options: input.options,
+                    executable: input.executable,
+                    environment: input.environment,
+                    auth_lane: input.auth_lane,
+                    custom: input.custom,
+                    tool_note: input.tool_note,
+                    now: input.now,
+                    transcript_available: input.transcript_available,
+                    signal: input.signal,
+                    credential_digest: input.credential_digest,
+                    context_window: input.context_window,
+                    seed_model: input.seed_model,
+                    cold_seed_replay: Some("flat"),
+                    verify_initialization: input.verify_initialization,
+                },
+                deliver,
+            ))
+            .await;
         }
         if result.is_err()
             || self.entries.get(input.session).is_some_and(|entry| {

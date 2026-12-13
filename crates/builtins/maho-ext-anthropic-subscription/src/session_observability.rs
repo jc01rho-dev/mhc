@@ -300,6 +300,7 @@ mod tests {
                     seat: None,
                     seat_changed: None,
                     diverged_path: None,
+                    replay_mode: None,
                 },
                 &mut PendingCloseCauses::default(),
             );
@@ -327,6 +328,7 @@ mod tests {
                 seat: None,
                 seat_changed: None,
                 diverged_path: None,
+                replay_mode: None,
             },
             &mut pending,
         );
