@@ -285,7 +285,7 @@ pub async fn run_abort_dispatched(
                 Some(Value::Object(data))
             }
             (Some(status), None) => Some(effect_answer(status, ctx.session_id.as_deref(), false)),
-            (None, Some(decided)) => object(decided.clone()).into(),
+            (None, Some(decided)) => Some(Value::Object(object(decided.clone()))),
             (None, None) => None,
         };
         return respond(id, "abort", data);
