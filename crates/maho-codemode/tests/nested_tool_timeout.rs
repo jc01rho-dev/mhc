@@ -120,6 +120,8 @@ async fn default_safety_deadline_bounds_a_call_without_an_explicit_timeout() {
         DEFAULT_NESTED_TOOL_TIMEOUT_MS,
     );
     tokio::pin!(call);
+    // The deadline timer starts at the call's first poll, so register it at t=0 before advancing.
+    assert!(poll_once(&mut call).await.is_pending());
     tokio::time::advance(Duration::from_millis(60_000)).await;
     assert!(poll_once(&mut call).await.is_pending());
     tokio::time::advance(Duration::from_millis(1_740_000)).await;
