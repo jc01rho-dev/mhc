@@ -7070,9 +7070,7 @@ struct AnsweredWatch<'a> {
 impl AnsweredRequests {
     /// Watches one request; a request sent without an id is owed no answer and is not watched.
     fn watch(&self, connection: Option<&str>, id: Option<&str>) -> Option<AnsweredWatch<'_>> {
-        let Some(id) = id else {
-            return None;
-        };
+        let id = id?;
         let connection = connection.unwrap_or_default().to_owned();
         lock(&self.watching).push((connection.clone(), id.to_owned(), false));
         Some(AnsweredWatch {
@@ -7081,6 +7079,14 @@ impl AnsweredRequests {
             id: id.to_owned(),
         })
     }
+    /// Whether the watched request already took an answer (asked by the one place that answers a throw).
+    fn answered(&self, watch: &AnsweredWatch<'_>) -> bool {
+        lock(&self.watching)
+            .iter()
+            .any(|(connection, id, answered)| {
+                connection == &watch.connection && id == &watch.id && *answered
+            })
+    }
     /// Whether `connection` already took an answer under `id` (asked by the one place that answers a throw).
     fn was_answered(&self, connection: Option<&str>, id: &str) -> bool {
         let connection = connection.unwrap_or_default();
@@ -7088,14 +7094,6 @@ impl AnsweredRequests {
             .iter()
             .any(|(watched, watched_id, answered)| {
                 watched.as_str() == connection && watched_id == id && *answered
-            })
-    }
-    /// Told by the writer of each value it took into a queue for `connection`; a value refused is never told.
-    fn answered(&self, watch: &AnsweredWatch<'_>) -> bool {
-        lock(&self.watching)
-            .iter()
-            .any(|(connection, id, answered)| {
-                connection == &watch.connection && id == &watch.id && *answered
             })
     }
     /// `connection` took a `type:"response"` value under `id` for writing.
@@ -11348,6 +11346,10 @@ mod tests {
                 |_| {},
             ),
         );
+        let _watch = core
+            .answered
+            .watch(Some("caller"), Some("answered-1"))
+            .expect("watch");
         core.answered.taken(Some("caller"), Some("answered-1"));
         core.answer_line_failure(
             Some("caller"),
