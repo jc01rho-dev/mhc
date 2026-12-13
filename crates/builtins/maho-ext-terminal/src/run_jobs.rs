@@ -249,7 +249,7 @@ mod tests {
             .unwrap();
 
         let stop = in_process_stop(Arc::clone(&manager), Arc::clone(&notifier), id.clone());
-        stop("7".to_owned()).await.unwrap();
+        stop(Some("7".to_owned())).await.unwrap();
 
         assert!(lock(&manager).get(&id).unwrap().exited().unwrap());
         assert_eq!(lock(&notifier).run_jobs.finish(&id), Some("7".to_owned()));

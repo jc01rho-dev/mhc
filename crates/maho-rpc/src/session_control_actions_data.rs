@@ -274,6 +274,7 @@ mod tests {
                 background_stopped.store(true, Ordering::SeqCst);
                 RunBackgroundStopOutcome::default()
             },
+            no_whole_set,
         )
         .await;
         assert_eq!(
