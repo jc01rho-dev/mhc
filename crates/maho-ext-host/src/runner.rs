@@ -7,7 +7,6 @@ pub type PromptStartObserver<'a> =
 pub mod handler_budget;
 #[path = "shutdown_quit_budget.rs"]
 pub mod shutdown_quit_budget;
-pub mod tool_call_work;
 #[path = "tool_hook_wait.rs"]
 pub mod tool_hook_wait;
 use std::{
@@ -2370,19 +2369,21 @@ impl ExtensionRunner {
         for (path, handler) in self.handlers(kind) {
             let context = self.create_context_for_extension(Some(&path))?;
             let handled = if let Some((budget, waits, scope)) = &budgeted {
-                let handler_future = handler(&mut event, &context);
-                let outcome = handler_budget::run_budgeted_handler(
-                    &path,
-                    kind.as_str(),
-                    *budget,
-                    Some((waits.as_ref(), *scope)),
-                    self.handler_stall_listener.as_ref(),
-                    if is_tool_call_event {
-                        self.tool_call_work.track(handler_future)
-                    } else {
-                        handler_future
-                    },
-                )
+                let outcome = {
+                    let handler_future = handler(&mut event, &context);
+                    handler_budget::run_budgeted_handler(
+                        &path,
+                        kind.as_str(),
+                        *budget,
+                        Some((waits.as_ref(), *scope)),
+                        self.handler_stall_listener.as_ref(),
+                        if is_tool_call_event {
+                            self.tool_call_work.track(handler_future)
+                        } else {
+                            handler_future
+                        },
+                    )
+                }
                 .await;
                 match outcome {
                     handler_budget::BudgetedHandlerOutcome::Settled(result) => result,
@@ -2393,9 +2394,10 @@ impl ExtensionRunner {
                     }
                 }
             } else if is_tool_call_event {
-                self.tool_call_work
-                    .track(handler(&mut event, &context))
-                    .await
+                {
+                    let handler_future = handler(&mut event, &context);
+                    self.tool_call_work.track(handler_future).await
+                }
             } else {
                 handler(&mut event, &context).await
             };
@@ -3301,7 +3303,10 @@ impl ExtensionRunner {
             // No deadline: a tool_call handler may hold an approval prompt open. The turn's abort still ends
             // the wait, and the tool then does not run (senpi#7069).
             let waited = tool_hook_wait::wait_for_tool_hook(
-                self.tool_call_work.track(handler(&mut current, &context)),
+                {
+                    let handler_future = handler(&mut current, &context);
+                    self.tool_call_work.track(handler_future)
+                },
                 tool_hook_wait::running_turn_signal(&context),
                 0,
             )
@@ -3366,7 +3371,10 @@ impl ExtensionRunner {
                 std::env::var(name).ok()
             });
             let waited = tool_hook_wait::wait_for_tool_hook(
-                self.tool_call_work.track(handler(&mut current, &context)),
+                {
+                    let handler_future = handler(&mut current, &context);
+                    self.tool_call_work.track(handler_future)
+                },
                 tool_hook_wait::running_turn_signal(&context),
                 timeout_ms,
             )

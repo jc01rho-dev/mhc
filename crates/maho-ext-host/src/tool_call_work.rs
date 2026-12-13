@@ -25,12 +25,14 @@ pub struct ToolCallWork {
 }
 
 impl ToolCallWork {
-    /// Records `work` while it runs and returns it unchanged, so a caller's own await keeps its
-    /// timing. The finished marker is removed by the outer future this returns, so a wait that
-    /// abandons the future forgets the work at once.
-    pub fn track<Fut>(&self, work: Fut) -> Pin<Box<Fut>>
+    /// Records `work` while it runs. The finished marker is removed by the outer future this
+    /// returns, so a wait that abandons the future forgets the work at once.
+    pub fn track<'a, Fut>(
+        &self,
+        work: Fut,
+    ) -> Pin<Box<dyn Future<Output = Fut::Output> + Send + 'a>>
     where
-        Fut: Future + Send + 'static,
+        Fut: Future + Send + 'a,
     {
         let id = self
             .next_id
@@ -40,14 +42,15 @@ impl ToolCallWork {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id);
         let running = Arc::clone(&self.running);
-        Box::pin(async move {
+        let boxed: Pin<Box<dyn Future<Output = Fut::Output> + Send + 'a>> = Box::pin(async move {
             let outcome = work.await;
             running
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&id);
             outcome
-        })
+        });
+        boxed
     }
 
     /// Handlers still running for the current run's tool calls.
