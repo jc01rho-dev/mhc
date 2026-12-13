@@ -262,7 +262,7 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             reason: get(record, "reason")?,
             // senpi#7989 added `scope`; a record written before it had none, and its fallback stayed
             // on the session the way a staying policy does.
-            scope: get(record, "scope")?.unwrap_or_else(|| "session".to_owned()),
+            scope: get::<String>(record, "scope").unwrap_or_else(|| "session".to_owned()),
             limit: get(record, "limit"),
         }),
         "retry_fallback_exhausted" => Some(E::RetryFallbackExhausted {
