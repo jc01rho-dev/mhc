@@ -54,6 +54,13 @@ fn pooled_credential(credential: &Value) -> Option<maho_ai::auth::pool::slots::P
     serde_json::from_value(credential.clone()).ok()
 }
 
+/// A signed-out OAuth registration stays stored for re-login but is not a credential the provider
+/// has (senpi#6884).
+pub fn is_signed_out_registration(credential: &Value) -> bool {
+    let pooled = pooled_credential(credential);
+    maho_ai::auth::pool::slots::is_signed_out_registration(pooled.as_ref())
+}
+
 fn from_pool_kind(kind: maho_ai::auth::pool::kinds::CredentialKind) -> CredentialKind {
     match kind {
         maho_ai::auth::pool::kinds::CredentialKind::OAuth => CredentialKind::Oauth,
@@ -287,9 +294,25 @@ pub fn write_auth_file(path: &str, content: &str) -> Result<(), String> {
     }
     if let Err(error) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
+        return Err(rename_failure_message(&error, cfg!(windows)));
     }
     Ok(())
+}
+
+/// On Windows a rename onto a file another process holds open fails with access denied or a
+/// sharing/lock violation. Say that the file may be in use and that nothing was saved, and keep
+/// the original error (with its OS code) at the end instead of a bare `rename` failure
+/// (senpi#6860). Any other failure keeps its own text.
+fn rename_failure_message(error: &std::io::Error, windows: bool) -> String {
+    let held_open = windows
+        && (error.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(error.raw_os_error(), Some(5 | 32 | 33)));
+    if !held_open {
+        return error.to_string();
+    }
+    format!(
+        "Could not replace auth.json: it may be in use, so this change was not saved. Retry after closing the file; if the error persists, check write permissions. {error}"
+    )
 }
 
 /// Unix applies `mode` best-effort. Windows ignores the mode bits and always makes a file
@@ -710,6 +733,172 @@ pub fn read_by_provider_id(data: &AuthStorageData, provider_id: &str) -> Option<
     None
 }
 
+/// Every stored spelling of a provider id: the canonical key and the legacy ids that normalize to
+/// it. Reads already fall back to the legacy spelling (senpi#1989); removal reaches it too, so a
+/// readable credential can never survive removal (senpi#6644).
+fn provider_key_spellings(provider_id: &str) -> Vec<String> {
+    let canonical = maho_ai::legacy_provider_ids::normalize_provider_id(provider_id);
+    let mut keys = vec![canonical.clone()];
+    keys.extend(
+        maho_ai::legacy_provider_ids::legacy_provider_ids_for(&canonical)
+            .into_iter()
+            .map(str::to_owned),
+    );
+    keys
+}
+
+/// Removes every stored spelling of a provider, so a legacy copy can neither survive a sign-out
+/// nor reappear once the canonical entry is gone (senpi#6644).
+fn remove_provider_keys(data: &mut AuthStorageData, provider_id: &str) {
+    for key in provider_key_spellings(provider_id) {
+        data.remove(&key);
+    }
+}
+
+/// Clears session secrets without discarding the registration's non-secret metadata: what a
+/// sign-out leaves behind (senpi `clearTokens`).
+fn clear_tokens(credential: &mut Map<String, Value>) {
+    credential.insert("access".to_owned(), Value::String(String::new()));
+    credential.insert("refresh".to_owned(), Value::String(String::new()));
+    credential.insert("expires".to_owned(), Value::from(0.0));
+    credential.remove("idToken");
+    credential.remove("key");
+    credential.insert("signedOut".to_owned(), Value::Bool(true));
+}
+
+/// The pooled accounts a write signed out: signed out in `next` and not signed out before it.
+fn newly_signed_out_accounts(current: Option<&Value>, next: &Value) -> Vec<String> {
+    if next.get("type").and_then(Value::as_str) != Some("oauth") {
+        return Vec::new();
+    }
+    // An account the write removed entirely ended its sign-in too, like the slot-health side
+    // (senpi#6644): its shadow copy must lose the token as well.
+    let next_names: Vec<&str> = next
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(|accounts| {
+            accounts
+                .iter()
+                .filter_map(|account| account.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ended: Vec<String> = current
+        .filter(|current| current.get("type").and_then(Value::as_str) == Some("oauth"))
+        .and_then(|current| current.get("accounts"))
+        .and_then(Value::as_array)
+        .map(|accounts| {
+            accounts
+                .iter()
+                .filter_map(|account| account.get("name").and_then(Value::as_str))
+                .filter(|name| !next_names.contains(name))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(accounts) = next.get("accounts").and_then(Value::as_array) else {
+        let mut seen = Vec::new();
+        for name in ended {
+            if !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
+        return seen;
+    };
+    let signed_out_before = |name: &str| {
+        current
+            .filter(|current| current.get("type").and_then(Value::as_str) == Some("oauth"))
+            .and_then(|current| current.get("accounts"))
+            .and_then(Value::as_array)
+            .is_some_and(|accounts| {
+                accounts.iter().any(|account| {
+                    account.get("name").and_then(Value::as_str) == Some(name)
+                        && account.get("signedOut").and_then(Value::as_bool) == Some(true)
+                })
+            })
+    };
+    for account in accounts {
+        let Some(name) = account.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let signed_out = account.get("signedOut").and_then(Value::as_bool) == Some(true);
+        if signed_out && !signed_out_before(name) && !ended.iter().any(|ended| ended == name) {
+            ended.push(name.to_owned());
+        }
+    }
+    ended
+}
+
+/// A shadowed duplicate after a sign-out: an OAuth registration keeps its non-secret metadata signed
+/// out (every account after a full sign-out, the named ones after a one-account sign-out), while a
+/// non-OAuth duplicate is dropped. `accounts` is None for a full sign-out.
+fn signed_out_duplicate(credential: &Value, accounts: Option<&[String]>) -> Option<Value> {
+    let Some(object) = credential.as_object() else {
+        return accounts.map(|_| credential.clone());
+    };
+    if object.get("type").and_then(Value::as_str) != Some("oauth") {
+        return accounts.map(|_| credential.clone());
+    }
+    let mut next = object.clone();
+    if accounts.is_none() {
+        clear_tokens(&mut next);
+    }
+    if let Some(entries) = next.get_mut("accounts").and_then(Value::as_array_mut) {
+        for entry in entries {
+            let Some(account) = entry.as_object_mut() else {
+                continue;
+            };
+            let name = account.get("name").and_then(Value::as_str);
+            let selected = accounts.is_none()
+                || accounts.is_some_and(|accounts| {
+                    accounts
+                        .iter()
+                        .any(|signed_out| Some(signed_out.as_str()) == name)
+                });
+            if selected {
+                clear_tokens(account);
+            }
+        }
+    }
+    Some(Value::Object(next))
+}
+
+/// A sign-out also signs out a shadowed duplicate under another spelling, so no live session token
+/// stays on disk behind it: all of it after a full sign-out, the same accounts after a one-account
+/// sign-out (senpi#6644).
+fn clear_shadowed_provider_keys(
+    data: &mut AuthStorageData,
+    provider_id: &str,
+    current: Option<&Value>,
+    next: &Value,
+) {
+    let accounts = if is_signed_out_registration(next) {
+        None
+    } else {
+        let signed_out = newly_signed_out_accounts(current, next);
+        if signed_out.is_empty() {
+            return;
+        }
+        Some(signed_out)
+    };
+    for spelling in provider_key_spellings(provider_id) {
+        if spelling == provider_id {
+            continue;
+        }
+        let Some(shadow) = data.get(&spelling).cloned() else {
+            continue;
+        };
+        match signed_out_duplicate(&shadow, accounts.as_deref()) {
+            Some(cleared) => {
+                data.insert(spelling, cleared);
+            }
+            None => {
+                data.remove(&spelling);
+            }
+        }
+    }
+}
+
 pub fn serialize_auth_data(data: &AuthStorageData) -> String {
     let mut serialized = serde_json::to_string_pretty(&Value::Object(data.clone()))
         .unwrap_or_else(|_| "{}".to_owned());
@@ -907,6 +1096,7 @@ impl ReadOnlyAuthStorage {
     pub fn list(&self) -> Vec<(String, CredentialKind)> {
         self.data
             .iter()
+            .filter(|(_, credential)| !is_signed_out_registration(credential))
             .filter_map(|(provider_id, credential)| {
                 credential_kind(credential).map(|kind| (provider_id.clone(), kind))
             })
@@ -1307,6 +1497,7 @@ impl AuthStorage {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
+            .filter(|(_, credential)| !is_signed_out_registration(credential))
             .filter_map(|(provider_id, credential)| {
                 credential_kind(credential).map(|kind| (provider_id.clone(), kind))
             })
@@ -1354,12 +1545,14 @@ impl AuthStorage {
             let mut replacement = None;
             match &credential {
                 Some(value) => {
+                    let previous = read_by_provider_id(&data, provider_id);
                     replacement =
                         self.note_replacement(provider_id, data.get(provider_id), value, current);
+                    clear_shadowed_provider_keys(&mut data, provider_id, previous.as_ref(), value);
                     data.insert(provider_id.to_owned(), value.clone());
                 }
                 None => {
-                    data.remove(provider_id);
+                    remove_provider_keys(&mut data, provider_id);
                 }
             }
             let serialized = serialize_auth_data(&data);
@@ -1585,13 +1778,19 @@ impl AuthStorage {
                         let existing = read_by_provider_id(&data, provider_id);
                         let Some(next) = f(existing.clone()).await? else {
                             if delete_on_none {
-                                data.remove(provider_id);
+                                remove_provider_keys(&mut data, provider_id);
                                 let serialized = serialize_auth_data(&data);
                                 return Ok(((data, None), Some(serialized)));
                             }
                             return Ok(((data, existing), None));
                         };
                         self.note_replacement(provider_id, existing.as_ref(), &next, current);
+                        clear_shadowed_provider_keys(
+                            &mut data,
+                            provider_id,
+                            existing.as_ref(),
+                            &next,
+                        );
                         data.insert(provider_id.to_owned(), next.clone());
                         let serialized = serialize_auth_data(&data);
                         Ok(((data, Some(next)), Some(serialized)))
@@ -1607,7 +1806,7 @@ impl AuthStorage {
                         match f(existing.clone()).await {
                             Err(error) => Err(error),
                             Ok(None) if delete_on_none => {
-                                data.remove(provider_id);
+                                remove_provider_keys(&mut data, provider_id);
                                 let serialized = serialize_auth_data(&data);
                                 backend
                                     .with_lock(|_| Ok(((), Some(serialized))))
@@ -1620,6 +1819,12 @@ impl AuthStorage {
                                     existing.as_ref(),
                                     &next,
                                     content.as_deref(),
+                                );
+                                clear_shadowed_provider_keys(
+                                    &mut data,
+                                    provider_id,
+                                    existing.as_ref(),
+                                    &next,
                                 );
                                 data.insert(provider_id.to_owned(), next.clone());
                                 let serialized = serialize_auth_data(&data);
@@ -1664,7 +1869,8 @@ impl AuthStorage {
     }
 
     pub fn has(&self, provider_id: &str) -> bool {
-        self.get(provider_id).is_some()
+        self.get(provider_id)
+            .is_some_and(|credential| !is_signed_out_registration(&credential))
     }
 
     pub fn set_cached(&mut self, provider_id: &str, credential: Value) {
@@ -2030,6 +2236,116 @@ mod tests {
     }
 
     #[test]
+    fn removal_reaches_every_spelling_of_a_provider_and_leaves_siblings_alone() {
+        // Given: the same provider stored under both its canonical and its legacy id.
+        let mut data = AuthStorageData::new();
+        data.insert("chatgpt-subscription".to_owned(), api_key("canonical"));
+        data.insert("openai-codex".to_owned(), api_key("legacy"));
+        data.insert("openai".to_owned(), api_key("sibling"));
+
+        // Then: both spellings are keys the provider is stored under, and a read prefers the canonical.
+        assert_eq!(
+            provider_key_spellings("chatgpt-subscription"),
+            vec!["chatgpt-subscription".to_owned(), "openai-codex".to_owned()]
+        );
+        assert_eq!(
+            credential_key(&read_by_provider_id(&data, "chatgpt-subscription").expect("read")),
+            Some("canonical")
+        );
+
+        // When: the provider is removed.
+        remove_provider_keys(&mut data, "chatgpt-subscription");
+
+        // Then: neither spelling survives, so a read cannot fall back to the legacy copy, and the
+        // unrelated provider is untouched.
+        assert!(read_by_provider_id(&data, "chatgpt-subscription").is_none());
+        assert!(!data.contains_key("openai-codex"));
+        assert!(data.contains_key("openai"));
+    }
+
+    #[tokio::test]
+    async fn a_credential_stored_under_the_legacy_id_is_read_and_removed_like_the_canonical_one() {
+        // Given: a legacy-keyed entry the load seam's key migration leaves alone (it is not an
+        // object), beside an unrelated provider.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("auth.json").to_string_lossy().into_owned();
+        std::fs::write(
+            &path,
+            json!({"openai-codex": "legacy-value", "openai": api_key("sibling")}).to_string(),
+        )
+        .expect("auth.json");
+        let storage = AuthStorage::create(&path);
+
+        // Then: reads reach it, so presence does too.
+        assert_eq!(
+            storage.get("chatgpt-subscription"),
+            Some(json!("legacy-value"))
+        );
+        assert!(storage.has("chatgpt-subscription"));
+
+        // When: the provider is removed.
+        storage.delete("chatgpt-subscription").expect("remove");
+
+        // Then: the legacy key is gone from memory and from the file, and the sibling survives.
+        assert!(storage.get("chatgpt-subscription").is_none());
+        assert!(!storage.has("chatgpt-subscription"));
+        let stored: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read auth.json"))
+                .expect("json");
+        assert!(stored.get("openai-codex").is_none());
+        assert_eq!(stored["openai"], api_key("sibling"));
+    }
+
+    #[test]
+    fn a_sign_out_clears_a_shadowed_duplicate_under_the_legacy_key() {
+        // Given: the canonical entry signed in, and a stale pooled duplicate under the legacy id.
+        let mut data = AuthStorageData::new();
+        let pool = |work_access: &str, personal_access: &str| {
+            json!({"type": "oauth", "access": work_access, "refresh": "r", "idToken": "id",
+            "accounts": [
+                {"name": "work", "access": work_access, "refresh": "r"},
+                {"name": "personal", "access": personal_access, "refresh": "s"}
+            ]})
+        };
+        data.insert("chatgpt-subscription".to_owned(), pool("a", "b"));
+        data.insert("openai-codex".to_owned(), pool("stale", "stale-b"));
+        let next = json!({"type": "oauth", "access": "a", "refresh": "r", "accounts": [
+            {"name": "work", "access": "", "refresh": "", "signedOut": true},
+            {"name": "personal", "access": "b", "refresh": "s"}
+        ]});
+
+        // When: one account is signed out.
+        let current = data["chatgpt-subscription"].clone();
+        clear_shadowed_provider_keys(&mut data, "chatgpt-subscription", Some(&current), &next);
+
+        // Then: the same account is signed out under the legacy id and no token survives for it,
+        // while the sibling account and the provider itself stay signed in.
+        let shadow = &data["openai-codex"];
+        assert_eq!(shadow["accounts"][0]["access"], "");
+        assert_eq!(shadow["accounts"][0]["refresh"], "");
+        assert_eq!(shadow["accounts"][0]["signedOut"], true);
+        assert_eq!(shadow["accounts"][1]["access"], "stale-b");
+        assert!(!is_signed_out_registration(&next));
+
+        // When: the last account signs out too.
+        let full = json!({"type": "oauth", "access": "", "refresh": "", "signedOut": true,
+        "accounts": [
+            {"name": "work", "access": "", "refresh": "", "signedOut": true},
+            {"name": "personal", "access": "", "refresh": "", "signedOut": true}
+        ]});
+        let current = data["chatgpt-subscription"].clone();
+        clear_shadowed_provider_keys(&mut data, "chatgpt-subscription", Some(&current), &full);
+
+        // Then: the whole duplicate is signed out, flat fields and every account.
+        let shadow = &data["openai-codex"];
+        assert_eq!(shadow["access"], "");
+        assert_eq!(shadow["refresh"], "");
+        assert_eq!(shadow["signedOut"], true);
+        assert!(shadow.get("idToken").is_none());
+        assert_eq!(shadow["accounts"][1]["signedOut"], true);
+    }
+
+    #[test]
     fn migrates_legacy_provider_keys_verbatim_and_lets_the_canonical_entry_win() {
         let mut data = AuthStorageData::new();
         data.insert("openai-codex".to_owned(), json!({ "type": "api_key", "key": "k", "accounts": [ { "name": "login-1" } ], "pinned": "login-1" }));
@@ -2087,6 +2403,20 @@ mod tests {
         );
         let (_again, flag) = repair_poisoned_pool_slots(&repaired);
         assert!(!flag);
+    }
+
+    #[test]
+    fn windows_rename_onto_a_held_file_keeps_the_original_error_and_says_it_was_not_saved() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let sharing_violation = std::io::Error::from_raw_os_error(32);
+        for error in [denied, sharing_violation] {
+            let message = rename_failure_message(&error, true);
+            assert_ne!(message, error.to_string());
+            assert!(message.ends_with(&error.to_string()), "{message}");
+            assert_eq!(rename_failure_message(&error, false), error.to_string());
+        }
+        let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(rename_failure_message(&missing, true), missing.to_string());
     }
 
     #[test]
@@ -2682,6 +3012,50 @@ mod tests {
                     .is_symlink()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_registration_is_retained_but_not_listed_or_has() {
+        // Given: a ChatGPT registration a sign-out left behind beside a real api key.
+        let storage = AuthStorage::in_memory(AuthStorageData::new());
+        storage
+            .set(
+                "chatgpt-subscription",
+                Some(serde_json::json!({
+                    "type": "oauth", "access": "", "refresh": "", "expires": 0.0,
+                    "signedOut": true
+                })),
+            )
+            .unwrap();
+        storage.set("openai", Some(api_key("stored"))).unwrap();
+
+        // Then: the registration is kept for re-login, but it is not a credential the provider has.
+        assert!(storage.get("chatgpt-subscription").is_some());
+        assert!(!storage.has("chatgpt-subscription"));
+        assert!(storage.has("openai"));
+        assert_eq!(
+            storage.list(),
+            vec![("openai".to_owned(), CredentialKind::ApiKey)]
+        );
+
+        // When: a new sign-in stores fresh tokens.
+        storage
+            .set(
+                "chatgpt-subscription",
+                Some(serde_json::json!({
+                    "type": "oauth", "access": "fresh", "refresh": "fresh-refresh",
+                    "expires": 4102444800000_i64
+                })),
+            )
+            .unwrap();
+
+        // Then: the provider is a credential again.
+        assert!(storage.has("chatgpt-subscription"));
+        assert!(
+            storage
+                .list()
+                .contains(&("chatgpt-subscription".to_owned(), CredentialKind::Oauth))
+        );
     }
 
     #[tokio::test]
