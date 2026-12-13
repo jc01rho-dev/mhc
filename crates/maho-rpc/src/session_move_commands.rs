@@ -232,6 +232,9 @@ pub fn validate_move_request(command: &Value) -> Result<(), String> {
         }
         return Ok(());
     }
+    if op == "copy" {
+        return validate_copy(command);
+    }
     if !bundle::is_move_id(&command["moveId"]) {
         return Err("moveId must be a plain id.".into());
     }
@@ -354,6 +357,30 @@ pub fn validate_move_request(command: &Value) -> Result<(), String> {
     Ok(())
 }
 
+const PLAIN_ID_RULE: &str =
+    "a letter or digit, then letters, digits, '.', '_' or '-', at most 128 characters";
+
+/// senpi `parseCopy` (senpi#5889): the session file to copy, a plain id for the copy and, if given, the absolute
+/// folder it lands in.
+fn validate_copy(command: &Value) -> Result<(), String> {
+    if command["sessionPath"]
+        .as_str()
+        .is_none_or(|path| path.trim().is_empty())
+    {
+        return Err("copy needs sessionPath, the session file to copy.".into());
+    }
+    if !bundle::is_plain_id(&command["sessionId"]) {
+        return Err(format!("sessionId must be a plain id: {PLAIN_ID_RULE}."));
+    }
+    if command.get("sessionDir").is_some_and(|dir| {
+        dir.as_str()
+            .is_none_or(|dir| dir.trim().is_empty() || !Path::new(dir).has_root())
+    }) {
+        return Err("sessionDir must be an absolute path.".into());
+    }
+    Ok(())
+}
+
 async fn session_dir_refusal(session_dir: Option<&str>) -> Option<&'static str> {
     let dir = session_dir?;
     let mut cur = Path::new(dir);
@@ -399,11 +426,11 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
         return refusal_with_extra(command, "invalid_move_request", &error, None);
     }
     let op = command["op"].as_str().unwrap_or_default();
-    if op != "import" && op != "identity" && !bundle::is_move_id(&command["moveId"]) {
+    if !matches!(op, "import" | "identity" | "copy") && !bundle::is_move_id(&command["moveId"]) {
         return refusal_with_extra(
             command,
             "invalid_move_request",
-            "moveId must be a plain id: a letter or digit, then letters, digits, '.', '_' or '-', at most 128 characters.",
+            &format!("moveId must be a plain id: {PLAIN_ID_RULE}."),
             None,
         );
     }
@@ -684,6 +711,30 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 .await?;
                 Ok(json!({"ownership":"moved"}))
             }
+            "copy" => {
+                // senpi#5889: the copy lands in `sessionDir`, or in this host's session folder for the source's
+                // working directory.
+                let source = ordered_real_path(text(command, "sessionPath")?).await;
+                let session_dir = command
+                    .get("sessionDir")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let copied = maho_core::session_move::copy::copy_session_as(
+                    maho_core::session_move::copy::CopySessionOptions {
+                        source_file: &source,
+                        session_id: command["sessionId"].as_str().unwrap_or_default(),
+                        session_dir: &|cwd: &str| -> String {
+                            session_dir.clone().unwrap_or_else(|| {
+                                maho_core::session_manager::get_default_session_dir_with(
+                                    cwd, agent_dir,
+                                )
+                            })
+                        },
+                    },
+                )
+                .await?;
+                Ok(json!({"session_id": copied.session_id, "session_path": copied.session_path}))
+            }
             _ => Err("invalid_move_request: invalid move operation".into()),
         }
     }
@@ -951,5 +1002,138 @@ mod tests {
         .await;
         assert_eq!(status_landing["success"], true);
         assert_eq!(status_landing["data"]["state"], "receiving");
+    }
+
+    /// A session `s1` in `folder` that moved away (sealed for move `m-1`, then `session_moved`): this host refuses
+    /// every write to it.
+    fn moved_away_session(folder: &Path, cwd: &Path) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let path = folder.join("2026-11-11T00-00-00-000Z_s1.jsonl");
+        let entries = [
+            json!({"type":"session","version":3,"id":"s1","timestamp":"2026-11-11T00:00:00.000Z","cwd":cwd.to_string_lossy()}),
+            json!({"type":"message","id":"e1","parentId":null,"timestamp":"2026-11-11T00:00:01.000Z","message":{"role":"user","content":"remember 42","timestamp":1}}),
+            json!({"type":"custom","customType":"session_released","id":"e2","parentId":"e1","timestamp":"2026-11-11T00:00:02.000Z","data":{"reason":"move","move_id":"m-1","session_id":"s1","target":"dev-b"}}),
+            json!({"type":"custom","customType":"session_moved","id":"e3","parentId":"e2","timestamp":"2026-11-11T00:00:03.000Z","data":{"move_id":"m-1","session_id":"s1","target":"dev-b"}}),
+        ];
+        let mut text = String::new();
+        for entry in entries {
+            text.push_str(&entry.to_string());
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn entries_of(path: &Path) -> Vec<Value> {
+        maho_core::session_manager::load_entries_from_file(&path.to_string_lossy())
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn copy(agent_dir: &Path, mut command: Value) -> Value {
+        command["id"] = json!("c");
+        command["op"] = json!("copy");
+        move_session(&agent_dir.to_string_lossy(), &[], &command).await
+    }
+
+    // senpi rpc-move-session-copy.test.ts (senpi#5889): a session that is read-only here copies into a new, writable
+    // session under the new id, in this host's folder for the source's cwd; the source is only read.
+    #[tokio::test]
+    async fn copy_writes_a_writable_session_under_the_new_id_and_leaves_the_source_as_it_was() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let source = moved_away_session(&temp.path().join("from"), &repo);
+        let before = std::fs::read_to_string(&source).unwrap();
+
+        let reply = copy(
+            &agent_dir,
+            json!({"sessionPath": source.to_string_lossy(), "sessionId": "copy-5889"}),
+        )
+        .await;
+
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(reply["data"]["session_id"], "copy-5889");
+        let copy_path = PathBuf::from(reply["data"]["session_path"].as_str().unwrap());
+        let default_dir = maho_core::session_manager::get_default_session_dir_path(
+            &repo.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+        );
+        assert_eq!(copy_path.parent(), Some(Path::new(&default_dir)));
+        let copied = entries_of(&copy_path);
+        assert_eq!(
+            maho_core::session_move::ownership::header_session_id(&copied),
+            Some("copy-5889")
+        );
+        assert!(
+            std::fs::read_to_string(&copy_path)
+                .unwrap()
+                .contains("remember 42")
+        );
+        assert_eq!(session_ownership(&copied), SessionOwnership::Writable);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), before);
+        assert!(matches!(
+            session_ownership(&entries_of(&source)),
+            SessionOwnership::Refused(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn copy_lands_in_the_session_dir_it_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let source = moved_away_session(&temp.path().join("from"), &repo);
+        let session_dir = temp.path().join("chosen");
+
+        let reply = copy(
+            &agent_dir,
+            json!({"sessionPath": source.to_string_lossy(), "sessionId": "copy-5889", "sessionDir": session_dir.to_string_lossy()}),
+        )
+        .await;
+
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(
+            Path::new(reply["data"]["session_path"].as_str().unwrap()).parent(),
+            Some(session_dir.as_path())
+        );
+    }
+
+    // senpi#5889: an id a session file in that folder already carries is refused `move_target_occupied`; the source's
+    // own id or an id that is not plain is refused `invalid_move_request`. Nothing is written.
+    #[tokio::test]
+    async fn copy_refuses_a_taken_own_or_unplain_id_and_writes_nothing() {
+        for (session_id, code) in [
+            ("taken", "move_target_occupied"),
+            ("s1", "invalid_move_request"),
+            ("../escape", "invalid_move_request"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let source = moved_away_session(&temp.path().join("from"), &repo);
+            let dir = PathBuf::from(maho_core::session_manager::get_default_session_dir_with(
+                &repo.to_string_lossy(),
+                &agent_dir.to_string_lossy(),
+            ));
+            let command = json!({"sessionPath": source.to_string_lossy(), "sessionId": session_id});
+            if session_id == "taken" {
+                assert_eq!(copy(&agent_dir, command.clone()).await["success"], true);
+            }
+            let files = names(&dir);
+
+            let reply = copy(&agent_dir, command).await;
+
+            assert_eq!(reply["errorCode"], code, "{session_id}: {reply}");
+            assert_eq!(names(&dir), files, "{session_id}");
+            assert!(source.exists());
+        }
     }
 }
