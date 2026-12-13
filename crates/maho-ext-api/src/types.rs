@@ -799,8 +799,8 @@ pub struct ExtensionFailure {
     pub code: Option<String>,
     /// Original cancellation reason; its native payload preserves identity across clones.
     pub abort_reason: Option<Box<maho_ai::utils::abort::AbortReason>>,
-    /// The user-facing contract (senpi `userFacing`): what happened and what to do, shown instead of the raw message.
-    pub user_facing: Option<crate::user_facing_error::UserFacingErrorInfo>,
+    /// The user-facing contract (senpi `userFacing`): what happened and what to do, shown instead of the raw message. Boxed: most failures carry none, and this is the `Err` type of the API.
+    pub user_facing: Option<Box<crate::user_facing_error::UserFacingErrorInfo>>,
 }
 impl ExtensionFailure {
     pub fn from_abort_reason(reason: maho_ai::utils::abort::AbortReason) -> Self {

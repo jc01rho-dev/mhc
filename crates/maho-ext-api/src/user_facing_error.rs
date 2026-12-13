@@ -61,7 +61,7 @@ impl std::error::Error for UserFacingError {}
 impl From<UserFacingError> for ExtensionFailure {
     fn from(error: UserFacingError) -> Self {
         let mut failure = ExtensionFailure::new(error.message);
-        failure.user_facing = Some(error.user_facing);
+        failure.user_facing = Some(Box::new(error.user_facing));
         failure
     }
 }
@@ -179,7 +179,7 @@ pub fn sanitize_user_facing_info(info: &UserFacingErrorInfo) -> Option<UserFacin
 pub fn user_facing_error_of(failure: &ExtensionFailure) -> Option<UserFacingErrorInfo> {
     failure
         .user_facing
-        .as_ref()
+        .as_deref()
         .and_then(sanitize_user_facing_info)
 }
 

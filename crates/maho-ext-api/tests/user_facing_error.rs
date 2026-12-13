@@ -15,7 +15,7 @@ fn info(code: &str, message: &str) -> UserFacingErrorInfo {
 
 fn failure_with(info: UserFacingErrorInfo) -> ExtensionFailure {
     ExtensionFailure {
-        user_facing: Some(info),
+        user_facing: Some(Box::new(info)),
         ..ExtensionFailure::new("raw")
     }
 }
