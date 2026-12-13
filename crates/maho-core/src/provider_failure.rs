@@ -13,10 +13,26 @@ use maho_ai::types::{
 /// senpi `ProviderFailureCategory`: a diagnostic category, or `request_refused` — an `auth` failure on a
 /// credential that served a response moments before, so the provider refused this request rather than the
 /// key (senpi#2491).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderFailureCategory {
     Diagnostic(Category),
+    PolicyRefusal,
     RequestRefused,
+    #[default]
+    #[allow(dead_code)]
+    Unclassified,
+}
+
+impl ProviderFailureCategory {
+    /// The `agent_end.failure.category` wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Diagnostic(category) => category.as_str(),
+            Self::PolicyRefusal => "policy_refusal",
+            Self::RequestRefused => "request_refused",
+            Self::Unclassified => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +56,12 @@ pub struct ProviderFailure {
 
 fn known_detail(category: ProviderFailureCategory) -> Option<(&'static str, &'static str)> {
     let category = match category {
+        ProviderFailureCategory::PolicyRefusal => {
+            return Some((
+                "the model declined this request under its provider's usage policy",
+                "rephrase the request; it is left out of later requests, so the conversation can continue",
+            ));
+        }
         ProviderFailureCategory::RequestRefused => {
             return Some((
                 "the provider refused this request, but the same key worked moments ago, so it may still be valid",
@@ -47,6 +69,7 @@ fn known_detail(category: ProviderFailureCategory) -> Option<(&'static str, &'st
             ));
         }
         ProviderFailureCategory::Diagnostic(category) => category,
+        ProviderFailureCategory::Unclassified => return None,
     };
     Some(match category {
         Category::Auth => (
@@ -96,14 +119,20 @@ fn iso_string(epoch_ms: i64) -> Option<String> {
     Some(instant.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
+/// senpi `refusesProvider`: an `auth` failure rules out its provider for the rest of the fallback walk: every
+/// other model of that provider goes through the same credential (senpi#7832), and a request-level refusal of a
+/// key that served moments ago (senpi#2491) is no better. A fallback to another provider can still help.
+pub fn refuses_provider(message: &maho_ai::types::AssistantMessage) -> bool {
+    message
+        .provider_diagnostic
+        .as_ref()
+        .and_then(sanitize_provider_diagnostic)
+        .is_some_and(|diagnostic| diagnostic.category == Category::Auth)
+}
+
 /// An `auth` failure on a credential that served a response moments before: the request was refused, not the key.
 pub fn is_request_level_refusal(message: &maho_ai::types::AssistantMessage) -> bool {
-    message.credential_served_recently == Some(true)
-        && message
-            .provider_diagnostic
-            .as_ref()
-            .and_then(sanitize_provider_diagnostic)
-            .is_some_and(|diagnostic| diagnostic.category == Category::Auth)
+    message.credential_served_recently == Some(true) && refuses_provider(message)
 }
 
 /// The provider and model a turn was meant to run on.
@@ -204,14 +233,32 @@ pub fn provider_failure_of(
         .provider_diagnostic
         .as_ref()
         .and_then(sanitize_provider_diagnostic);
-    let mut failure = describe_provider_failure(
-        sanitized.as_ref(),
-        &last.provider,
-        DescribeOptions {
-            model: Some(&last.model),
-            request_refused: is_request_level_refusal(last),
-        },
-    );
+    let mut failure = if maho_ai::utils::stop_details::is_classifier_refusal(last) {
+        // senpi#7989: a policy refusal is the model's answer, reported ahead of any diagnostic.
+        let (reason, action) =
+            known_detail(ProviderFailureCategory::PolicyRefusal).unwrap_or(("", ""));
+        ProviderFailure {
+            category: ProviderFailureCategory::PolicyRefusal,
+            provider: last.provider.clone(),
+            model: Some(last.model.clone()),
+            selected_provider: None,
+            selected_model: None,
+            http_status: sanitized.as_ref().and_then(|d| d.http_status),
+            code: sanitized.as_ref().and_then(|d| d.code.clone()),
+            resets_at: sanitized.as_ref().and_then(|d| d.resets_at),
+            reason: reason.to_owned(),
+            action: action.to_owned(),
+        }
+    } else {
+        describe_provider_failure(
+            sanitized.as_ref(),
+            &last.provider,
+            DescribeOptions {
+                model: Some(&last.model),
+                request_refused: is_request_level_refusal(last),
+            },
+        )
+    };
     if let Some(selected) = selected
         && (selected.provider != last.provider || selected.model != last.model)
     {
