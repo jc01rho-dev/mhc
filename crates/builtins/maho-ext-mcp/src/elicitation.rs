@@ -221,11 +221,11 @@ async fn private_elicitation(
     }
 }
 
-/// The client's `elicitation/create` handler (upstream `configureMcpElicitation`).
 /// JSON-RPC code of a sender demanding URL-mode consent before the call runs (upstream
 /// `URL_ELICITATION_REQUIRED`).
 pub const URL_ELICITATION_REQUIRED: i64 = -32042;
 
+/// The client's `elicitation/create` handler (upstream `configureMcpElicitation`).
 pub async fn handle_client_elicitation(
     client: &Arc<McpClient>,
     ui: Option<&Arc<dyn ExtensionUi>>,
@@ -305,51 +305,68 @@ pub async fn handle_mcp_elicitation_with_browser(
     run_elicitation_form(ui, server_label, message, schema, timeout).await
 }
 
-/// Runs one collector under the elicitation timeout: on expiry the collector's signal aborts and it resolves to
-/// cancel, so a wedged dialog can never wedge the pipeline.
+/// How long a collector whose timeout expired gets to settle on its own once its signal aborted (its dialogs close and
+/// it resolves to cancel) before a UI that ignores the abort is abandoned.
+const ELICITATION_ABORT_GRACE: Duration = Duration::from_secs(1);
+
+/// Runs `work` under the elicitation timeout, which owns `signal`, the signal `work`'s dialogs follow. On expiry the
+/// signal aborts first, so the host closes its dialog and the collector settles by itself as a cancel; a UI that
+/// ignores the abort is abandoned once the grace passes, so a wedged dialog can never wedge the pipeline. `None` means
+/// the collector never answered. The signal is aborted on every exit.
+async fn bounded_by_timeout<T>(
+    timeout: Duration,
+    signal: &AbortSignal,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    let answer = match tokio::time::timeout(timeout, &mut work).await {
+        Ok(answer) => Some(answer),
+        Err(_) => {
+            signal.abort();
+            tokio::time::timeout(ELICITATION_ABORT_GRACE, &mut work)
+                .await
+                .ok()
+        }
+    };
+    signal.abort();
+    answer
+}
+
+/// Runs one URL-mode collector under the elicitation timeout (`bounded_by_timeout`): an answer nobody gave in time
+/// is a cancel.
 async fn run_mcp_elicitation_with_timeout<F, Fut>(
     timeout: Duration,
     collect: F,
 ) -> Result<ElicitationResponse, ElicitationRejection>
 where
     F: FnOnce(AbortSignal) -> Fut,
-    Fut: std::future::Future<Output = crate::modern::elicitation::MrtrInputResponse>,
+    Fut: Future<Output = crate::modern::elicitation::MrtrInputResponse>,
 {
-    let abort = AbortSignal::default();
-    let result = tokio::time::timeout(timeout, collect(abort.clone())).await;
-    abort.abort();
-    match result {
+    use crate::modern::elicitation::MrtrInputResponse;
+    let signal = AbortSignal::default();
+    let answered = bounded_by_timeout(timeout, &signal, collect(signal.clone())).await;
+    Ok(match answered {
         // URL-mode consent: an accept carries no content.
-        Ok(answer) => Ok(match answer {
-            crate::modern::elicitation::MrtrInputResponse::Accept { .. } => ElicitationResponse {
-                action: ElicitationAction::Accept,
-                content: None,
-            },
-            crate::modern::elicitation::MrtrInputResponse::Decline => {
-                response(ElicitationAction::Decline)
-            }
-            crate::modern::elicitation::MrtrInputResponse::Cancel => {
-                response(ElicitationAction::Cancel)
-            }
-        }),
-        Err(_) => Ok(response(ElicitationAction::Cancel)),
-    }
+        Some(MrtrInputResponse::Accept { .. }) => ElicitationResponse {
+            action: ElicitationAction::Accept,
+            content: None,
+        },
+        Some(MrtrInputResponse::Decline) => response(ElicitationAction::Decline),
+        Some(MrtrInputResponse::Cancel) | None => response(ElicitationAction::Cancel),
+    })
 }
 
 /// Answer a legacy `-32042` through a registered consenter (upstream `answerUrlElicitationRequired` with the
 /// client's consent): a malformed payload, or a consenter that cannot answer, yields `None` so the caller
-/// keeps the original error. `server_label`/`open` are unused here — the consenter already bound them.
+/// keeps the original error.
 pub async fn answer_url_elicitation_required_with(
     consent: &LegacyUrlConsent,
     error: &Value,
     entries: &[Value],
-    server_label: &str,
-    open: &crate::auth::challenge_login::BrowserOpener,
 ) -> Option<Value> {
     if error.get("code").and_then(Value::as_i64) != Some(URL_ELICITATION_REQUIRED) {
         return None;
     }
-    let _ = (server_label, open);
     let mut requests = Vec::new();
     for entry in entries {
         let url = (entry.get("mode").and_then(Value::as_str) == Some("url"))
@@ -382,6 +399,33 @@ pub async fn answer_url_elicitation_required_with(
     )
 }
 
+/// The consenter a host UI registers on its clients (upstream `registerLegacyUrlConsent`): each requested URL goes
+/// through the shared consent dialog, bounded by `timeout`. A dialog nobody answered in time is a refusal (the user did
+/// not continue), never "no human": the model must still be told the call did not run, without the URL.
+pub fn legacy_url_consent_for_ui(
+    ui: Arc<dyn ExtensionUi>,
+    server_label: String,
+    open: crate::auth::challenge_login::BrowserOpener,
+    timeout: Duration,
+) -> LegacyUrlConsent {
+    Arc::new(move |message, url| {
+        let ui = ui.clone();
+        let server_label = server_label.clone();
+        let open = open.clone();
+        Box::pin(async move {
+            let presentation = crate::modern::url_elicitation::presentation_for_ui(&ui);
+            let signal = AbortSignal::default();
+            let answer = bounded_by_timeout(
+                timeout,
+                &signal,
+                collect_url_consent(&presentation, &server_label, &message, &url, &signal, &open),
+            )
+            .await;
+            Some(answer.is_some_and(|answer| answer.accepted()))
+        })
+    })
+}
+
 /// Answer a legacy `-32042` tool-call error: show each requested URL through the consent dialog, then tell the
 /// model the call needs a retry. `None` when the error is not a well-formed `-32042` or no human can answer, so
 /// the caller keeps the original error.
@@ -392,75 +436,18 @@ pub async fn answer_url_elicitation_required(
     open: &crate::auth::challenge_login::BrowserOpener,
     timeout: Duration,
 ) -> Option<Value> {
-    if error.get("code").and_then(Value::as_i64) != Some(URL_ELICITATION_REQUIRED) {
-        return None;
-    }
-    let entries = error.get("data")?.get("elicitations")?.as_array()?;
-    if entries.is_empty() {
-        return None;
-    }
-    let mut requests = Vec::new();
-    for entry in entries {
-        let url = (entry.get("mode").and_then(Value::as_str) == Some("url"))
-            .then(|| {
-                entry
-                    .get("url")
-                    .and_then(crate::modern::url_elicitation::parse_elicitation_url)
-            })
-            .flatten()?;
-        let message = entry.get("message")?.as_str()?;
-        requests.push((message.to_owned(), url));
-    }
+    let entries = error
+        .get("data")?
+        .get("elicitations")?
+        .as_array()
+        .filter(|entries| !entries.is_empty())?;
     let ui = ui?;
     if private_mcp_forms(ui).is_some() {
         return None;
     }
-    let mut opened = false;
-    for (message, url) in &requests {
-        let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
-        let signal = AbortSignal::default();
-        let collected = tokio::time::timeout(timeout, async {
-            collect_url_consent(&presentation, server_label, message, url, &signal, open).await
-        })
-        .await;
-        signal.abort();
-        // A timeout is a non-accept (the user did not continue), never the raw error: the guidance still
-        // tells the model the call did not run.
-        let answer = match collected {
-            Ok(answer) => answer,
-            Err(_) => crate::modern::elicitation::MrtrInputResponse::Cancel,
-        };
-        if !answer.accepted() {
-            let text = if opened {
-                "The MCP server needs the user to complete a step in the browser before this tool can run. "
-                    .to_owned()
-                    + "The user completed an earlier step, then did not continue. The tool call did not run."
-            } else {
-                "The MCP server needs the user to complete a step in the browser before this tool can run, and the user did not continue. The tool call did not run.".to_owned()
-            };
-            return Some(json!({"content":[{"type":"text","text":text}],"isError":true}));
-        }
-        opened = true;
-    }
-    Some(
-        json!({"content":[{"type":"text","text":"The MCP server needs the user to complete a step in the browser before this tool can run. The user was sent to complete it. Retry this tool call after the user confirms the step is done."}],"isError":true}),
-    )
-}
-async fn collect_mrtr_form_timed(
-    presentation: &maho_core::mcp_mrtr_presentations::McpMrtrPresentation,
-    server_label: &str,
-    message: &str,
-    schema: &Value,
-    signal: &AbortSignal,
-) -> Result<crate::modern::elicitation::MrtrInputResponse, crate::modern::errors::McpMrtrError> {
-    crate::modern::elicitation::collect_mrtr_form(
-        presentation,
-        server_label,
-        message,
-        schema,
-        signal,
-    )
-    .await
+    let consent =
+        legacy_url_consent_for_ui(ui.clone(), server_label.to_owned(), open.clone(), timeout);
+    answer_url_elicitation_required_with(&consent, error, entries).await
 }
 
 pub async fn run_elicitation_form(
@@ -470,37 +457,25 @@ pub async fn run_elicitation_form(
     schema: &Value,
     timeout: Duration,
 ) -> Result<ElicitationResponse, ElicitationRejection> {
+    use crate::modern::elicitation::{MrtrInputResponse, collect_mrtr_form};
     if !validate_mrtr_form(schema) {
         return Err(reject());
     }
     let presentation = crate::modern::url_elicitation::presentation_for_ui(ui);
-    // The timeout owns this signal: on expiry it aborts the collector (which then resolves to cancel) instead of
-    // abandoning a live future that still holds the presented binding (review MEDIUM).
     let signal = AbortSignal::default();
-    let collected = tokio::time::timeout(
+    let collected = bounded_by_timeout(
         timeout,
-        collect_mrtr_form_timed(&presentation, server_label, message, schema, &signal),
+        &signal,
+        collect_mrtr_form(&presentation, server_label, message, schema, &signal),
     )
     .await;
-    signal.abort();
     match collected {
-        Ok(collected) => match collected {
-            Ok(answer) => Ok(match answer {
-                crate::modern::elicitation::MrtrInputResponse::Accept { content } => {
-                    ElicitationResponse {
-                        action: ElicitationAction::Accept,
-                        content: Some(content),
-                    }
-                }
-                crate::modern::elicitation::MrtrInputResponse::Decline => {
-                    response(ElicitationAction::Decline)
-                }
-                crate::modern::elicitation::MrtrInputResponse::Cancel => {
-                    response(ElicitationAction::Cancel)
-                }
-            }),
-            Err(_) => Err(reject()),
-        },
-        Err(_) => Ok(response(ElicitationAction::Cancel)),
+        Some(Ok(MrtrInputResponse::Accept { content })) => Ok(ElicitationResponse {
+            action: ElicitationAction::Accept,
+            content: Some(content),
+        }),
+        Some(Ok(MrtrInputResponse::Decline)) => Ok(response(ElicitationAction::Decline)),
+        Some(Ok(MrtrInputResponse::Cancel)) | None => Ok(response(ElicitationAction::Cancel)),
+        Some(Err(_)) => Err(reject()),
     }
 }

@@ -26,13 +26,25 @@ impl MrtrInputResponse {
     }
 }
 
-/// A presented binding that unbinds on drop, so a dropped or panicked form walk never leaves a stale callback
-/// registered for its dialog key (review MEDIUM).
-struct PresentedGuard(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+/// A presented binding that unbinds on drop, so an abandoned (dropped) or panicked collector never leaves a stale
+/// callback registered for its dialog key (review MEDIUM).
+pub(super) struct PresentedGuard(std::sync::Arc<dyn std::any::Any + Send + Sync>);
 impl Drop for PresentedGuard {
     fn drop(&mut self) {
         crate::form_types::bind_mcp_form_presented(&self.0, None);
     }
+}
+
+/// senpi `bindMcpFormPresented(opts, ...)`: binds the presentation's `presented` callback to the dialog key `key`
+/// for as long as the returned guard lives. `None` when the presentation has no such callback.
+pub(super) fn bind_presented(
+    presentation: &McpMrtrPresentation,
+    key: &std::sync::Arc<dyn std::any::Any + Send + Sync>,
+) -> Option<PresentedGuard> {
+    presentation.presented.clone().map(|presented| {
+        crate::form_types::bind_mcp_form_presented(key, Some(Box::new(move || presented())));
+        PresentedGuard(key.clone())
+    })
 }
 
 static VT_SEQUENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -257,13 +269,7 @@ pub async fn collect_mrtr_form(
     // senpi bindMcpFormPresented(opts, ...): the callback is keyed by the dialog options; every dialog of this
     // form carries the same key in `ExtensionUiDialogOptions::presented`, which the host marks once on screen.
     let presented_key: std::sync::Arc<dyn std::any::Any + Send + Sync> = std::sync::Arc::new(());
-    let _presented_guard = presentation.presented.clone().map(|presented| {
-        crate::form_types::bind_mcp_form_presented(
-            &presented_key,
-            Some(Box::new(move || presented())),
-        );
-        PresentedGuard(presented_key.clone())
-    });
+    let _presented_guard = bind_presented(presentation, &presented_key);
     let empty = Map::new();
     let properties = requested_schema
         .get("properties")

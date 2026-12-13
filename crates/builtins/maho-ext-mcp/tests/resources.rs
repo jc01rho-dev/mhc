@@ -280,75 +280,8 @@ async fn no_template_tool_is_registered_without_templates() {
         .unwrap();
 }
 
-// Row 69: the catalog collects `resources/templates/list` from the live server, and a non-empty template set
-// survives the cache serialize -> normalize round trip under its `resourceTemplates` field name.
-#[tokio::test]
-async fn templates_are_collected_from_the_server_and_round_trip_the_cache() {
-    use maho_ext_mcp::{
-        catalog::collect_client_pages,
-        catalog_cache::{McpCachedServerCatalog, normalize_cache_file},
-        config_schema::*,
-        log::McpLogger,
-        transport::*,
-    };
-    let root = tempfile::tempdir().unwrap();
-    let config = McpServerConfig {
-        transport: Some(Transport::Stdio),
-        command: Some(support::node()),
-        args: Some(vec![
-            support::senpi("packages/coding-agent/test/mcp/fixtures/stdio-server.ts"),
-            "--resource-template".into(),
-            "fixture://template/{id}".into(),
-        ]),
-        connect_timeout_ms: Some(5000.0),
-        ..Default::default()
-    };
-    let transport = create_mcp_transport(
-        "fx",
-        &config,
-        None,
-        Arc::new(Mutex::new(McpLogger::new("fx", root.path(), None).unwrap())),
-    )
-    .unwrap();
-    let client = connect_mcp_transport(&transport).await.unwrap();
-    let templates = collect_client_pages(
-        &client,
-        "resources/templates/list",
-        "resourceTemplates",
-        Duration::from_secs(3),
-    )
-    .await
-    .unwrap()
-    .items;
-    assert_eq!(templates.len(), 1);
-    assert_eq!(templates[0]["uriTemplate"], "fixture://template/{id}");
-    let catalog = McpCachedServerCatalog {
-        modern: false,
-        config_hash: "hash".into(),
-        credential_identity: None,
-        fetched_at: 1.0,
-        tools: Vec::new(),
-        resources: Vec::new(),
-        resource_templates: templates,
-        prompts: Vec::new(),
-        instructions: None,
-    };
-    let cache_value =
-        json!({"version": 1, "servers": {"fx": serde_json::to_value(&catalog).unwrap()}});
-    assert_eq!(
-        cache_value["servers"]["fx"]["resourceTemplates"][0]["uriTemplate"],
-        "fixture://template/{id}"
-    );
-    let normalized = normalize_cache_file(&cache_value);
-    assert_eq!(
-        normalized.servers["fx"].resource_templates[0]["uriTemplate"],
-        "fixture://template/{id}"
-    );
-    shutdown_mcp_transport(&transport).await.unwrap();
-}
-
 // Review (MEDIUM): with the scope server not first, the template list still runs under the scoped server's own
-// output guard (its agent_dir/artifacts/limits), never the first server's.
+// output guard (its agent_dir, artifacts and limits), never the first server's.
 #[tokio::test]
 async fn scoped_template_list_uses_the_scoped_servers_guard() {
     use maho_ext_api::{AbortSignal, ToolCall, ToolContent};
@@ -361,22 +294,23 @@ async fn scoped_template_list_uses_the_scoped_servers_guard() {
         json!({"uriTemplate": "scoped://{id}", "name": "Scoped"}),
     ])
     .await;
-    // The scoped server spills any output over a tiny limit into its own agent_dir; using the first server's
-    // guard (or first server's agent_dir) would either not spill or spill to the wrong directory.
+    // `template_fixture` names every server "fx" and the scope is picked by name, so the second one gets its own.
+    scoped.server = "scoped".into();
+    // The scoped server spills any output over a tiny limit into its own agent_dir; the first server has no limit
+    // and another agent_dir, so guarding with it would neither spill nor spill there.
     scoped.output_guard = Some(OutputGuardSettings {
         max_bytes: Some(1.0),
         max_lines: Some(1.0),
         max_tokens: None,
     });
-    let servers = Arc::new(move || vec![first.clone(), scoped.clone()]);
-    let tools = create_mcp_resource_tools(servers);
+    let tools = create_mcp_resource_tools(Arc::new(move || vec![first.clone(), scoped.clone()]));
     let template_tool = tools
         .iter()
         .find(|tool| tool.name == "mcp_list_resource_templates")
         .expect("the template tool is registered");
     let list = (template_tool.execute)(ToolCall {
         id: "t1",
-        params: json!({"server": "fx"}),
+        params: json!({"server": "scoped"}),
         signal: AbortSignal::default(),
         on_update: None,
         context: None,
@@ -384,21 +318,16 @@ async fn scoped_template_list_uses_the_scoped_servers_guard() {
     .await
     .unwrap();
     let ToolContent::Text { text, .. } = &list.content[0] else {
-        panic!("template list is text");
+        panic!("the template list is text");
     };
     assert!(text.contains("scoped://{id}"), "{text}");
     assert!(text.contains("exceeded outputGuard"), "{text}");
-    let spilled = scoped_root.path().join("tmp/mcp-out");
-    let spilled_first = first_root.path().join("tmp/mcp-out");
+    let spilled = std::fs::read_dir(scoped_root.path().join("tmp/mcp-out"))
+        .expect("the scoped server's agent_dir holds the spill file")
+        .count();
+    assert_eq!(spilled, 1);
     assert!(
-        spilled.is_dir()
-            && std::fs::read_dir(&spilled)
-                .map(|mut entries| entries.next().is_some())
-                .unwrap_or(false),
-        "the scoped server's agent_dir holds the spill file"
-    );
-    assert!(
-        !spilled_first.exists(),
+        !first_root.path().join("tmp/mcp-out").exists(),
         "the first server's agent_dir stays untouched"
     );
     maho_ext_mcp::transport::shutdown_mcp_transport(&first_transport)

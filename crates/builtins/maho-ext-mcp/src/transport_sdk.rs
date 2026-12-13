@@ -1969,35 +1969,14 @@ impl McpClient {
         if let Some(ui) = &ui
             && crate::form_types::private_mcp_forms(ui).is_none()
         {
-            let consent_ui = ui.clone();
-            let consent_label = self.server.clone();
-            let opener = crate::auth::challenge_login::system_browser_opener();
-            let timeout = Duration::from_millis(crate::elicitation::MCP_ELICITATION_TIMEOUT_MS);
             crate::elicitation::register_legacy_url_consent(
                 self,
-                Arc::new(move |message, url| {
-                    let ui = consent_ui.clone();
-                    let label = consent_label.clone();
-                    let open = opener.clone();
-                    Box::pin(async move {
-                        let presentation = crate::modern::url_elicitation::presentation_for_ui(&ui);
-                        let signal = maho_ext_api::AbortSignal::default();
-                        let collected = tokio::time::timeout(timeout, async {
-                            crate::modern::url_elicitation::collect_url_consent(
-                                &presentation,
-                                &label,
-                                &message,
-                                &url,
-                                &signal,
-                                &open,
-                            )
-                            .await
-                        })
-                        .await;
-                        signal.abort();
-                        collected.ok().map(|answer| answer.accepted())
-                    })
-                }),
+                crate::elicitation::legacy_url_consent_for_ui(
+                    ui.clone(),
+                    self.server.clone(),
+                    crate::auth::challenge_login::system_browser_opener(),
+                    Duration::from_millis(crate::elicitation::MCP_ELICITATION_TIMEOUT_MS),
+                ),
             );
         }
         let mut requests = self.notifications.subscribe();

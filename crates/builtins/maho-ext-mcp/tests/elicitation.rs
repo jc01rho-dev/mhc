@@ -3,7 +3,10 @@ use maho_ext_api::*;
 use maho_ext_mcp::elicitation::*;
 use serde_json::json;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -552,7 +555,6 @@ fn error_entries(urls: &[&str]) -> serde_json::Value {
 // A second URL refused after the first was opened: the guidance says an earlier step completed, then stopped.
 #[tokio::test]
 async fn a_late_decline_says_an_earlier_step_completed() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded = opened.clone();
     let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(move |url| {
@@ -585,15 +587,33 @@ async fn a_late_decline_says_an_earlier_step_completed() {
     assert_eq!(opened.lock().unwrap().len(), 1);
 }
 
-struct HangingSelectUi;
+/// A UI whose dialogs never answer on their own. It keeps the `presented` key of the dialog it was last handed; with
+/// `honors_abort` the dialog closes (answers `None`) once its signal aborts, as a host UI does, and `saw_abort`
+/// records that it did.
+#[derive(Default)]
+struct HangingSelectUi {
+    presented: Mutex<Option<DialogPresentedKey>>,
+    honors_abort: bool,
+    saw_abort: AtomicBool,
+}
 impl ExtensionUi for HangingSelectUi {
     fn select<'a>(
         &'a self,
         _: &'a str,
         _: &'a [String],
-        _: ExtensionUiDialogOptions,
+        opts: ExtensionUiDialogOptions,
     ) -> UiFuture<'a, Option<String>> {
-        Box::pin(async { std::future::pending().await })
+        *self.presented.lock().unwrap() = opts.presented.clone();
+        Box::pin(async move {
+            match opts.signal.filter(|_| self.honors_abort) {
+                Some(signal) => {
+                    signal.cancelled().await;
+                    self.saw_abort.store(true, Ordering::SeqCst);
+                    None
+                }
+                None => std::future::pending().await,
+            }
+        })
     }
     fn confirm<'a>(
         &'a self,
@@ -633,7 +653,7 @@ impl ExtensionUi for HangingSelectUi {
 // A dialog that never answers is bounded by the timeout, which cancels the consent instead of waiting forever.
 #[tokio::test(start_paused = true)]
 async fn a_hanging_consent_is_cancelled_by_the_timeout() {
-    let ui: Arc<dyn ExtensionUi> = Arc::new(HangingSelectUi);
+    let ui: Arc<dyn ExtensionUi> = Arc::new(HangingSelectUi::default());
     let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(|_| Ok(()));
     let error = error_entries(&["https://idp.example.test/authorize"]);
     let answer =
@@ -644,50 +664,102 @@ async fn a_hanging_consent_is_cancelled_by_the_timeout() {
     assert!(text.contains("did not continue"), "{text}");
 }
 
-// Review (LOW): the parsed URL's normalized href bounds the length, not the raw input: a padded value whose
-// normalized form fits is allowed, and one whose normalized form exceeds the limit is refused.
+// Review (LOW): the length bound applies to the parsed URL's normalized href (what the user sees and what opens), not
+// to the raw text: whitespace the parse drops fits, while percent-encoding can grow a short raw value past the limit.
 #[test]
 fn elicitation_url_length_is_measured_on_the_normalized_url() {
     use maho_ext_mcp::modern::url_elicitation::{
         MCP_ELICITATION_URL_MAX_LENGTH, parse_elicitation_url,
     };
-    let tail = "a".repeat(MCP_ELICITATION_URL_MAX_LENGTH - 15);
-    let exact = format!("https://e.com/{tail}");
+    let prefix = "https://e.com/";
+    let exact = format!(
+        "{prefix}{}",
+        "a".repeat(MCP_ELICITATION_URL_MAX_LENGTH - prefix.len())
+    );
     assert_eq!(exact.len(), MCP_ELICITATION_URL_MAX_LENGTH);
     assert!(parse_elicitation_url(&json!(exact)).is_some());
-    let padded = format!("  {}  ", exact);
+    let padded = format!("  {exact}  ");
     assert!(padded.len() > MCP_ELICITATION_URL_MAX_LENGTH);
     assert!(parse_elicitation_url(&json!(padded)).is_some());
-    let over = format!("https://e.com/{tail}a");
-    assert_eq!(over.len(), MCP_ELICITATION_URL_MAX_LENGTH + 1);
-    assert!(parse_elicitation_url(&json!(over)).is_none());
+    assert!(parse_elicitation_url(&json!(format!("{exact}a"))).is_none());
+    // 400 two-byte characters are 800 raw bytes but 2,400 percent-encoded characters.
+    let expanded = format!("{prefix}{}", "\u{e9}".repeat(400));
+    assert!(expanded.len() < MCP_ELICITATION_URL_MAX_LENGTH);
+    assert!(parse_elicitation_url(&json!(expanded)).is_none());
 }
 
-// Review (LOW): `MrtrInputResponse::Accept` requires its `content` on the wire — a content-less form accept is a
-// processing error, never a fabricated empty accept. URL-mode accepts are built content-less by their senders.
-#[test]
-fn a_form_accept_without_content_is_rejected_on_the_wire() {
-    use maho_ext_mcp::modern::elicitation::MrtrInputResponse;
-    assert!(serde_json::from_value::<MrtrInputResponse>(json!({"action":"accept"})).is_err());
-    let empty =
-        serde_json::from_value::<MrtrInputResponse>(json!({"action":"accept","content":{}}))
-            .expect("an empty form still carries its content object");
-    assert!(empty.accepted());
-    assert_eq!(
-        serde_json::to_value(&empty).unwrap(),
-        json!({"action":"accept","content":{}})
-    );
-}
-
-// Review (MEDIUM): after a timed-out consent, the presented binding is released, so the next dialog on a fresh
-// key can still be presented (no stale callback wedges the pipeline).
+// Review (MEDIUM): a collector the timeout abandons mid-dialog releases its `presented` binding, so the late
+// "presented" mark of the dead dialog fires nothing.
 #[tokio::test(start_paused = true)]
-async fn a_timed_out_consent_releases_its_presented_binding() {
-    let hanging_ui: Arc<dyn ExtensionUi> = Arc::new(HangingSelectUi);
+async fn an_abandoned_collector_releases_its_presented_binding() {
+    use maho_ext_mcp::{
+        form_types::mark_mcp_form_presented,
+        modern::{
+            elicitation::collect_mrtr_form,
+            url_elicitation::{collect_url_consent, presentation_for_ui},
+        },
+    };
+    let url = url::Url::parse("https://idp.example.test/authorize").unwrap();
+    let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(|_| Ok(()));
+    let schema = bool_schema();
+    let window = Duration::from_millis(50);
+    for url_mode in [true, false] {
+        let hanging = Arc::new(HangingSelectUi::default());
+        let dialogs: Arc<dyn ExtensionUi> = hanging.clone();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let count = fired.clone();
+        let mut presentation = presentation_for_ui(&dialogs);
+        presentation.presented = Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        let signal = AbortSignal::default();
+        let abandoned = if url_mode {
+            tokio::time::timeout(
+                window,
+                collect_url_consent(&presentation, "fx", "Sign in", &url, &signal, &open),
+            )
+            .await
+            .is_err()
+        } else {
+            tokio::time::timeout(
+                window,
+                collect_mrtr_form(&presentation, "fx", "Ask", &schema, &signal),
+            )
+            .await
+            .is_err()
+        };
+        assert!(
+            abandoned,
+            "the hanging dialog is abandoned by the timeout (url mode: {url_mode})"
+        );
+        let key = hanging
+            .presented
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the dialog carried its presented key");
+        mark_mcp_form_presented(Some(&key.0));
+        assert_eq!(
+            fired.load(Ordering::SeqCst),
+            0,
+            "the abandoned dialog's binding was released (url mode: {url_mode})"
+        );
+    }
+}
+
+// Review (MEDIUM): the timeout owns the signal the dialogs follow and aborts it before it abandons the collector, so a
+// host dialog closes together with its consent instead of staying on screen.
+#[tokio::test(start_paused = true)]
+async fn the_timeout_aborts_the_signal_a_consent_dialog_follows() {
+    let hanging = Arc::new(HangingSelectUi {
+        honors_abort: true,
+        ..Default::default()
+    });
+    let dialogs: Arc<dyn ExtensionUi> = hanging.clone();
     let open: maho_ext_mcp::auth::challenge_login::BrowserOpener = Arc::new(|_| Ok(()));
     let error = error_entries(&["https://idp.example.test/authorize"]);
     let answer = answer_url_elicitation_required(
-        Some(&hanging_ui),
+        Some(&dialogs),
         &error,
         "fx",
         &open,
@@ -695,33 +767,36 @@ async fn a_timed_out_consent_releases_its_presented_binding() {
     )
     .await
     .expect("the timeout cancels the consent");
+    let text = answer["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("did not continue"), "{text}");
     assert!(
-        answer["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("did not continue")
-    );
-    // A fresh consent through the same UI still reaches its dialog and answers.
-    let responsive = ui(default_input, |_| Some("Decline".into()));
-    let second = answer_url_elicitation_required(
-        Some(&responsive),
-        &error,
-        "fx",
-        &open,
-        Duration::from_secs(300),
-    )
-    .await
-    .expect("the next dialog still answers");
-    assert!(
-        second["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("did not continue")
+        hanging.saw_abort.load(Ordering::SeqCst),
+        "the dialog saw its signal abort"
     );
 }
 
-// Review HIGH: the real legacy dispatch answers a `-32042` tool error through the registered consenter, so the
-// caller receives retry guidance instead of the raw error — and the URL never reaches the model.
+#[tokio::test(start_paused = true)]
+async fn the_timeout_aborts_the_signal_a_form_dialog_follows() {
+    let hanging = Arc::new(HangingSelectUi {
+        honors_abort: true,
+        ..Default::default()
+    });
+    let dialogs: Arc<dyn ExtensionUi> = hanging.clone();
+    assert_eq!(
+        run_elicitation_form(&dialogs, "fx", "Ask", &schema(), Duration::from_millis(50))
+            .await
+            .unwrap(),
+        cancel()
+    );
+    assert!(
+        hanging.saw_abort.load(Ordering::SeqCst),
+        "the dialog saw its signal abort"
+    );
+}
+
+// Review HIGH: a `-32042` tool error on the real legacy dispatch is answered through the consenter the host UI's
+// registration installs on the client: the consent dialog names the server and the URL, and the model gets retry
+// guidance without the URL.
 #[tokio::test]
 async fn a_legacy_tool_error_32042_is_answered_through_the_real_dispatch() {
     use maho_ext_mcp::{
@@ -739,47 +814,21 @@ async fn a_legacy_tool_error_32042_is_answered_through_the_real_dispatch() {
         args: Some(vec!["-e".into(), script.into()]),
         ..Default::default()
     };
-    let transport = create_mcp_transport(
+    let mut transport = create_mcp_transport(
         "fx",
         &config,
         None,
         Arc::new(Mutex::new(McpLogger::new("fx", root.path(), None).unwrap())),
     )
     .unwrap();
+    // Only the host UI is wired: connecting installs the `-32042` consenter on the client.
+    let dialogs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let shown = dialogs.clone();
+    transport.elicitation_ui = Some(ui(default_input, move |title| {
+        shown.lock().unwrap().push(title.to_owned());
+        Some("Decline".into())
+    }));
     let client = connect_mcp_transport(&transport).await.unwrap();
-    // The consenter a host UI registers in production (upstream `registerLegacyUrlConsent`); here it records
-    // instead of opening a browser, and answers by running the real collector over a scripted UI.
-    let opened: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let recorded = opened.clone();
-    let consent_ui = ui(default_input, |_| Some("Open".into()));
-    register_legacy_url_consent(
-        &client,
-        Arc::new(move |message, url: url::Url| {
-            let ui = consent_ui.clone();
-            let recorded = recorded.clone();
-            Box::pin(async move {
-                let presentation = maho_ext_mcp::modern::url_elicitation::presentation_for_ui(&ui);
-                let open: maho_ext_mcp::auth::challenge_login::BrowserOpener =
-                    Arc::new(move |opened_url: &url::Url| {
-                        recorded
-                            .lock()
-                            .unwrap()
-                            .push(opened_url.as_str().to_owned());
-                        Ok(())
-                    });
-                let answer = maho_ext_mcp::modern::url_elicitation::collect_url_consent(
-                    &presentation,
-                    "fx",
-                    &message,
-                    &url,
-                    &AbortSignal::default(),
-                    &open,
-                )
-                .await;
-                Some(answer.accepted())
-            })
-        }),
-    );
     let result = call_mcp_tool_request(
         &client,
         json!({"name": "fixture"}),
@@ -791,11 +840,14 @@ async fn a_legacy_tool_error_32042_is_answered_through_the_real_dispatch() {
     .unwrap();
     assert_eq!(result["isError"], true);
     let text = result["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("Retry this tool call"), "{text}");
+    assert!(text.contains("did not continue"), "{text}");
     assert!(!text.contains("example.test"), "{text}");
-    assert_eq!(
-        opened.lock().unwrap().as_slice(),
-        ["https://idp.example.test/authorize"]
+    let titles = dialogs.lock().unwrap().clone();
+    assert_eq!(titles.len(), 1, "{titles:?}");
+    assert!(titles[0].contains("MCP server: fx"), "{titles:?}");
+    assert!(
+        titles[0].contains("https://idp.example.test/authorize"),
+        "{titles:?}"
     );
     shutdown_mcp_transport(&transport).await.unwrap();
 }

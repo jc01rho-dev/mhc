@@ -2,7 +2,7 @@
 //!
 //! The only URLs offered are https, or http on a loopback host, without userinfo and at most 2,048 characters. The
 //! URL opens in the system browser only after the user chooses Open; it is never fetched and never handed to the model.
-use super::elicitation::{MrtrInputResponse, inert};
+use super::elicitation::{MrtrInputResponse, bind_presented, inert};
 use crate::wrap::McpLinkedSignal;
 use maho_core::mcp_mrtr_presentations::McpMrtrPresentation;
 use maho_ext_api::{AbortSignal, ExtensionUi, ExtensionUiDialogOptions};
@@ -46,28 +46,6 @@ pub fn parse_elicitation_url(value: &Value) -> Option<url::Url> {
                 .host_str()
                 .is_some_and(|host| LOOPBACK_HOSTS.contains(&host)));
     allowed.then_some(url)
-}
-
-/// A presented binding that unbinds on drop, so a dropped or panicked collector never leaves a stale callback
-/// registered for its dialog key (review MEDIUM).
-struct PresentedGuard(std::sync::Arc<dyn std::any::Any + Send + Sync>);
-impl Drop for PresentedGuard {
-    fn drop(&mut self) {
-        crate::form_types::bind_mcp_form_presented(&self.0, None);
-    }
-}
-
-fn bind_presented(
-    presentation: &McpMrtrPresentation,
-    presented_key: &std::sync::Arc<dyn std::any::Any + Send + Sync>,
-) -> Option<PresentedGuard> {
-    presentation.presented.clone().map(|presented| {
-        crate::form_types::bind_mcp_form_presented(
-            presented_key,
-            Some(Box::new(move || presented())),
-        );
-        PresentedGuard(presented_key.clone())
-    })
 }
 
 /// URL-mode consent: shows the requesting server, its message, the full URL and its host, and opens the URL in the

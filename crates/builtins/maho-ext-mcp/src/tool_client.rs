@@ -62,13 +62,8 @@ pub async fn call_mcp_tool_request(
                 else {
                     return Err(error);
                 };
-                let label = error
-                    .server_name
-                    .clone()
-                    .unwrap_or_else(|| client.server.clone());
-                let opener = crate::auth::challenge_login::system_browser_opener();
                 match crate::elicitation::answer_url_elicitation_required_with(
-                    &consent, cause, entries, &label, &opener,
+                    &consent, cause, entries,
                 )
                 .await
                 {

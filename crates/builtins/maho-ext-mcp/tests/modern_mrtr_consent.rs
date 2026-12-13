@@ -165,6 +165,7 @@ async fn run_elicitation_form(
 }
 
 /// Review (LOW): a form accept without `content` on the wire is a processing error for the presenter authority;
+/// an empty form still accepts with its (empty) content object, which is what goes back out.
 /// URL-mode accepts never travel as a content-carrying form accept (their senders drop the field instead).
 #[test]
 fn a_form_accept_without_content_is_rejected() {
@@ -173,6 +174,10 @@ fn a_form_accept_without_content_is_rejected() {
         serde_json::from_value::<MrtrInputResponse>(json!({"action": "accept", "content": {}}))
             .expect("an empty form accept still carries its content object");
     assert!(empty.accepted());
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap(),
+        json!({"action": "accept", "content": {}})
+    );
 }
 
 /// Upstream case: `rejects invalid calendar defaults (%s)` in `modern-mrtr-consent.test.ts`
