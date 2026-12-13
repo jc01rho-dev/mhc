@@ -77,7 +77,7 @@ impl WalkGuard {
     /// Whether this directory met during the walk is left unentered.
     pub fn skips(&self, dir: &Path) -> bool {
         let folded = fold(&absolute(dir), self.case_insensitive);
-        self.skipped.iter().any(|known| *known == folded)
+        self.skipped.contains(&folded)
     }
 }
 
