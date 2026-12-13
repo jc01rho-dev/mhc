@@ -1925,24 +1925,24 @@ pub fn prepare_compaction(
         Vec::new()
     };
 
+    let pinned_cut = find_cut_point_with_pinned_brief(
+        path_entries,
+        boundary_start,
+        boundary_end,
+        settings.keep_recent_tokens,
+    );
     let only_the_pinned_brief = history_end > boundary_start
-        && settings.keep_recent_tokens >= 0
+        && pinned_cut.first_kept_entry_index < cut_point.first_kept_entry_index
+        && settings.keep_recent_tokens >= 20_000
         && crate::session_brief::find_session_brief_in_entries(path_entries).is_some_and(
             |located| {
                 let holder_id = located.holder.get("id").and_then(Value::as_str);
-                let unpinned_first_kept = find_cut_point(
-                    path_entries,
-                    boundary_start,
-                    boundary_end,
-                    settings.keep_recent_tokens,
-                )
-                .first_kept_entry_index;
                 let brief_in_kept_window = located.holder.get("type").and_then(Value::as_str)
                     == Some("message")
                     && path_entries
                         .iter()
                         .position(|entry| entry_id(entry).as_deref() == holder_id)
-                        .is_some_and(|index| index >= unpinned_first_kept);
+                        .is_some_and(|index| index >= pinned_cut.first_kept_entry_index);
                 brief_in_kept_window
                     && turn_prefix_messages.is_empty()
                     && (boundary_start..history_end).all(|index| {
