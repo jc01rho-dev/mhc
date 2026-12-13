@@ -152,10 +152,7 @@ async fn open_no_follow_read(path: &str) -> std::io::Result<tokio::fs::File> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(nix::libc::O_NOFOLLOW);
-    }
+    options.custom_flags(nix::libc::O_NOFOLLOW);
     options.open(path).await
 }
 
