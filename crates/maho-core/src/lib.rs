@@ -199,6 +199,7 @@ pub mod session_move;
 pub mod session_record;
 pub mod session_recovery_identity;
 pub mod session_relocation;
+pub mod session_retirement;
 pub mod session_settled;
 pub mod session_sidecar_store;
 pub mod session_spawned_by;
@@ -264,6 +265,7 @@ pub mod pending_input_session;
 pub mod pending_input_session_port;
 pub mod pending_input_store;
 pub mod pending_input_types;
+pub mod policy_refusal_streak;
 pub mod process_crash_record;
 pub mod process_footprint;
 #[cfg(test)]

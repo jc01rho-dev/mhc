@@ -280,6 +280,23 @@ impl ExternalAdmission {
             return Ok(result("turn_conflict", l.epoch));
         }
         let busy = busy || l.pending.values().any(|p| p == "start");
+        // A notice takes no turn (senpi#7964): there is no turn to name, start, join or reserve, so no hold or cap keeps
+        // it. It is written into the transcript without a run - at once on an idle session, at the running run's next
+        // tool boundary otherwise - and the next turn, whatever starts it, reads it.
+        if input["deliverAs"] == "notice" {
+            if input.get("expected_turn_id").is_some() || input.get("whenIdle").is_some() {
+                return Err(
+                    "a \"notice\" never starts or joins a turn: omit expected_turn_id and whenIdle"
+                        .to_owned(),
+                );
+            }
+            let message = delivery_message(input);
+            l.pending.insert(id.into(), "notice".into());
+            let epoch = l.epoch;
+            drop(l);
+            deliver(message, "notice")?;
+            return Ok(result("queued", epoch));
+        }
         let (kind, lane, pending_lane, held) = if !busy && input["whenIdle"] != "queue" {
             if held_by.is_empty() {
                 ("started", "start", "start", false)
@@ -490,14 +507,16 @@ impl ExternalAdmission {
             }
         }
     }
-    /// Cleared carriers are no longer held; custody not yet enqueued for recovery still owns its delivery.
+    /// Cleared carriers are no longer held; custody not yet enqueued for recovery still owns its delivery, and a
+    /// notice is in no queue a clear empties: it is still written, so it stays held until then (senpi#7964).
     pub fn drop_queued(&self) {
         self.release_restored();
         let mut l = self
             .ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        l.pending.retain(|_, lane| lane == "start");
+        l.pending
+            .retain(|_, lane| lane == "start" || lane == "notice");
     }
 }
 pub fn delivery_message(input: &Value) -> Value {
@@ -526,6 +545,22 @@ pub fn ledger_lane_for_kind(kind: &str) -> &'static str {
     }
 }
 
+
+/// A notice delivery (senpi#7964): written into the transcript without a turn, never run as a turn's input. The
+/// message may come back from durable custody on disk, so only its own details decide.
+pub fn is_notice_delivery(message: &serde_json::Value) -> bool {
+    message["customType"] == SESSION_CONTROL_DELIVERY_TYPE
+        && is_session_control_delivery_details(&message["details"])
+        && message["details"]["deliverAs"] == "notice"
+}
+
+/// As [`is_notice_delivery`] over a carrier's typed parts.
+pub fn is_notice_delivery_typed(custom_type: &str, details: Option<&serde_json::Value>) -> bool {
+    custom_type == SESSION_CONTROL_DELIVERY_TYPE
+        && details.is_some_and(|details| {
+            is_session_control_delivery_details(details) && details["deliverAs"] == "notice"
+        })
+}
 #[cfg(test)]
 mod tests {
     use super::*;

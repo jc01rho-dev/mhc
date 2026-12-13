@@ -1303,6 +1303,7 @@ pub fn create_worker_host_core(
         .with_worker_registry(workers)
         .with_tool_runtime(tool_runtime),
     )
+    .attach_self()
 }
 
 /// One isolated session worker: this binary re-entered under the internal rpc-session-worker role

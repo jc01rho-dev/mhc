@@ -160,6 +160,12 @@ pub async fn on_select(
         .iter()
         .map(|option| option.label.clone())
         .collect::<Vec<_>>();
+    // senpi#1783: the provider ids travel with the labels, so a client answers with either.
+    let option_ids = prompt
+        .options
+        .iter()
+        .map(|option| option.id.clone())
+        .collect::<Vec<_>>();
     let value = ui
         .select(
             &prompt.message,
@@ -167,6 +173,7 @@ pub async fn on_select(
             ExtensionUiDialogOptions {
                 signal: Some(dialog.signal.clone()),
                 timeout_ms: None,
+                option_ids,
                 ..Default::default()
             },
         )
@@ -174,11 +181,17 @@ pub async fn on_select(
     if dialog.signal.is_aborted() {
         return Err(ExtensionFailure::new("Login cancelled"));
     }
-    Ok(value.and_then(|label| {
+    Ok(value.and_then(|answered| {
         prompt
             .options
             .iter()
-            .find(|option| option.label == label)
+            .find(|option| option.id == answered)
+            .or_else(|| {
+                prompt
+                    .options
+                    .iter()
+                    .find(|option| option.label == answered)
+            })
             .map(|option| option.id.clone())
     }))
 }
@@ -186,6 +199,109 @@ pub async fn on_select(
 mod tests {
     use super::*;
     use maho_ai::utils::abort::AbortController;
+
+    /// A UI that answers every select with `answer` and remembers the options it was given.
+    struct AnsweringUi {
+        answer: Option<String>,
+        seen: std::sync::Mutex<Vec<ExtensionUiDialogOptions>>,
+    }
+    impl ExtensionUi for AnsweringUi {
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            opts: ExtensionUiDialogOptions,
+        ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+            self.seen.lock().expect("seen").push(opts);
+            Box::pin(async move { self.answer.clone() })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> maho_ext_api::UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(
+            &self,
+            _: &str,
+            _: Option<maho_ext_api::WidgetContent>,
+            _: maho_ext_api::ExtensionWidgetOptions,
+        ) {
+        }
+        fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+        fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: maho_ext_api::ComponentFactory,
+            _: maho_ext_api::CustomUiOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, serde_json::Value> {
+            Box::pin(async { Err(ExtensionFailure::new("not used")) })
+        }
+        fn theme(&self) -> maho_ext_api::Theme {
+            maho_ext_api::Theme::default()
+        }
+    }
+
+    fn second_option_prompt() -> OAuthSelectPrompt {
+        use maho_ai::compat::extension_oauth_types::OAuthSelectOption;
+        OAuthSelectPrompt {
+            message: "Choose an account".into(),
+            options: vec![
+                OAuthSelectOption {
+                    id: "a".into(),
+                    label: "Account A".into(),
+                    description: None,
+                },
+                OAuthSelectOption {
+                    id: "b".into(),
+                    label: "Account B".into(),
+                    description: None,
+                },
+            ],
+            signal: None,
+        }
+    }
+
+    // senpi#1783 / rpc-login-interactive-prompts.test.ts: the login select advertises the provider ids beside the
+    // labels, and answers with either the id or the legacy label.
+    #[tokio::test]
+    async fn a_login_select_carries_the_option_ids_and_answers_with_either() {
+        for answer in ["b", "Account B"] {
+            let ui = AnsweringUi {
+                answer: Some(answer.into()),
+                seen: std::sync::Mutex::new(Vec::new()),
+            };
+            let login = AbortController::new();
+            let chosen = on_select(&ui, &login.signal(), second_option_prompt())
+                .await
+                .expect("select answers");
+            assert_eq!(chosen.as_deref(), Some("b"), "answered {answer}");
+            let seen = ui.seen.lock().expect("seen");
+            assert_eq!(
+                seen.first().map(|opts| opts.option_ids.clone()),
+                Some(vec!["a".to_owned(), "b".to_owned()])
+            );
+        }
+    }
+
     #[test]
     fn either_abort_source_releases_dialog() {
         let login = AbortController::new();

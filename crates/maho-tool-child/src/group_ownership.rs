@@ -284,8 +284,9 @@ pub fn process_is_live(pid: u32) -> bool {
 }
 
 /// Local copy of `processIsRunning`: live, and not an exited-but-unreaped zombie (state Z). Linux reads the kernel
-/// state in process; other unixes ask `ps -o stat=` like upstream, where exit status 1 means the pid is gone and any
-/// other probe failure on a live pid answers running. Windows has no zombie state.
+/// state in process, macOS reads libproc's `pbi_status`, and other unixes ask `ps -o stat=` like upstream, where
+/// exit status 1 means the pid is gone and any other probe failure on a live pid answers running. Windows has no
+/// zombie state.
 pub fn process_is_running(pid: u32) -> bool {
     process_is_live(pid) && !process_is_zombie(pid)
 }
@@ -301,7 +302,68 @@ fn process_is_zombie(pid: u32) -> bool {
         .is_some_and(|state| state == 'Z')
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+/// `SZOMB` from `<sys/proc.h>`: the state of an exited, unreaped process. `SRUN` is the running state the self-check
+/// below expects to read for this very process.
+#[cfg(target_os = "macos")]
+const DARWIN_SRUN: u32 = 2;
+/// The state `SZOMB` compares against; the pure rule reads it on every platform so its test needs no macOS.
+const DARWIN_SZOMB: u32 = 5;
+/// `sizeof(struct proc_bsdinfo)` on 64-bit darwin and the byte offset of its `pbi_status` field.
+#[cfg(target_os = "macos")]
+const DARWIN_BSDINFO_BYTES: usize = 136;
+const DARWIN_PBI_STATUS_OFFSET: usize = 4;
+
+/// Whether a darwin `pbi_status` names an exited, unreaped process. Pure, so the rule is provable on any host.
+pub fn darwin_status_is_zombie(status: u32) -> bool {
+    status == DARWIN_SZOMB
+}
+
+/// The `pbi_status` field of one `struct proc_bsdinfo` buffer; `None` when the buffer is too short.
+pub fn darwin_pbi_status(bytes: &[u8]) -> Option<u32> {
+    let raw: [u8; 4] = bytes
+        .get(DARWIN_PBI_STATUS_OFFSET..DARWIN_PBI_STATUS_OFFSET + 4)?
+        .try_into()
+        .ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
+/// senpi#8063: macOS reads the state through libproc in process, so no `ps` child runs on a thread that may be the
+/// engine's main loop. The layout is pinned by `proc_pidinfo`'s own struct: a build whose self-check does not see
+/// this process as running reads nothing, and a pid whose state cannot be read is not a known zombie, which leaves
+/// it counted as running (upstream answers the same for a probe that fails against a live pid).
+#[cfg(target_os = "macos")]
+fn process_is_zombie(pid: u32) -> bool {
+    darwin_status_reader_is_sane() && darwin_pbi_status_of(pid).is_some_and(darwin_status_is_zombie)
+}
+
+/// One pid's `PROC_PIDTBSDINFO` buffer. Arg 1 includes zombies, which the flavor's same-user check would hide.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn darwin_bsd_info(pid: u32) -> Option<[u8; DARWIN_BSDINFO_BYTES]> {
+    let pid = i32::try_from(pid).ok()?;
+    let size = i32::try_from(DARWIN_BSDINFO_BYTES).ok()?;
+    // `PROC_PIDTBSDINFO` from `<libproc.h>`.
+    const PROC_PIDTBSDINFO: libc::c_int = 3;
+    let mut buffer = [0_u8; DARWIN_BSDINFO_BYTES];
+    // SAFETY: `buffer` is a writable array of exactly `size` bytes, the size `PROC_PIDTBSDINFO` fills.
+    let written =
+        unsafe { libc::proc_pidinfo(pid, PROC_PIDTBSDINFO, 1, buffer.as_mut_ptr().cast(), size) };
+    (written == size).then_some(buffer)
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_pbi_status_of(pid: u32) -> Option<u32> {
+    darwin_bsd_info(pid).as_deref().and_then(darwin_pbi_status)
+}
+
+/// Whether this build reads the pinned offset correctly: this running process must read as running, once.
+#[cfg(target_os = "macos")]
+fn darwin_status_reader_is_sane() -> bool {
+    static SANE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SANE.get_or_init(|| darwin_pbi_status_of(std::process::id()) == Some(DARWIN_SRUN))
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn process_is_zombie(pid: u32) -> bool {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -645,6 +707,29 @@ mod tests {
                 ("d", GroupVerdict::Detached, None),
             ]
         );
+    }
+
+    /// process-identity.test.ts "16191-process-running-no-spawn": a live pid answers running and an exited one does
+    /// not, from the kernel state alone; the darwin rule that decides it is the pure `SZOMB` comparison and the
+    /// pinned `pbi_status` offset.
+    #[cfg(unix)]
+    #[test]
+    fn process_running_reads_the_kernel_state_without_a_ps_child() {
+        assert!(process_is_running(std::process::id()));
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_is_running(pid), "a reaped pid is not running");
+    }
+
+    #[test]
+    fn a_darwin_status_of_szomb_is_a_zombie_and_the_offset_is_pinned() {
+        assert!(!darwin_status_is_zombie(2), "SRUN is not a zombie");
+        assert!(darwin_status_is_zombie(5), "SZOMB is");
+        let mut info = [0_u8; 136];
+        info[4..8].copy_from_slice(&5_u32.to_le_bytes());
+        assert_eq!(darwin_pbi_status(&info), Some(5));
+        assert_eq!(darwin_pbi_status(&info[..4]), None);
     }
 
     #[test]

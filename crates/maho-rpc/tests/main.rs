@@ -17,6 +17,8 @@ mod connection_queue;
 mod ensure_endpoint;
 #[path = "extension_dialogs.rs"]
 mod extension_dialogs;
+#[path = "handoff_preflight.rs"]
+mod handoff_preflight;
 #[path = "host_handoff.rs"]
 mod host_handoff;
 #[path = "host_memory_timer.rs"]

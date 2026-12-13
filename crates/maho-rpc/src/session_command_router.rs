@@ -24,10 +24,21 @@ pub enum DrainStep {
 pub struct HandoffDrain {
     draining: bool,
     exit_requested: bool,
+    /// When this generation began its handoff drain, on the host's own clock; the preflight deadline
+    /// counts from here (senpi `RouterContext.drainStartedAt`, senpi#8061).
+    drain_started_at: Option<f64>,
+    /// How long a drain waits on a prompt still in preflight before it fails that prompt and parks the
+    /// session (senpi `RouterContext.handoffGraceMs`).
+    grace_ms: f64,
 }
 impl HandoffDrain {
     pub fn begin(&mut self) {
+        self.begin_at(crate::connection_handler::now_ms());
+    }
+    /// [`HandoffDrain::begin`] on the caller's clock, so a drain and its deadline share one time base.
+    pub fn begin_at(&mut self, now: f64) {
         self.draining = true;
+        self.drain_started_at.get_or_insert(now);
     }
     pub fn is_draining(&self) -> bool {
         self.draining
@@ -46,14 +57,25 @@ impl HandoffDrain {
     pub fn reopen(&mut self) {
         self.draining = false;
     }
+    /// The grace this drain waits on a prompt in preflight (senpi `handoffGraceMs`).
+    pub fn set_grace_ms(&mut self, grace_ms: f64) {
+        self.grace_ms = grace_ms;
+    }
+    /// Whether the drain has waited the whole handoff grace on an unsettled preflight, so it is abandoned
+    /// instead of pinning this generation (senpi `abandonOverduePreflights`, senpi#8061).
+    pub fn preflight_overdue(&self, now: f64) -> bool {
+        self.draining && now - self.drain_started_at.unwrap_or(now) >= self.grace_ms
+    }
     /// Park what has settled, and exit once the host holds nothing. A busy accepted open
     /// (`active_open`) blocks the pass, exactly as senpi's `activeRequests.has(undefined)` guard
-    /// does; a non-empty registry or an in-flight park keeps sweeping.
+    /// does; a non-empty registry, an in-flight park, or a prompt still in preflight (senpi's
+    /// `pendingPrompts`) keeps sweeping (senpi#8057).
     pub fn step(
         &mut self,
         active_open: bool,
         registry_size: usize,
         handoff_parks: usize,
+        preflights: usize,
     ) -> DrainStep {
         if !self.draining {
             return DrainStep::Idle;
@@ -61,7 +83,7 @@ impl HandoffDrain {
         if active_open {
             return DrainStep::Sweep;
         }
-        if registry_size > 0 || handoff_parks > 0 {
+        if registry_size > 0 || handoff_parks > 0 || preflights > 0 {
             return DrainStep::Sweep;
         }
         if self.exit_requested {
@@ -77,13 +99,37 @@ mod drain_tests {
     #[test]
     fn drain_waits_for_settled_work_then_exits_once() {
         let mut drain = HandoffDrain::default();
-        assert_eq!(drain.step(false, 0, 0), DrainStep::Idle);
+        assert_eq!(drain.step(false, 0, 0, 0), DrainStep::Idle);
         drain.begin();
-        assert_eq!(drain.step(true, 1, 0), DrainStep::Sweep);
-        assert_eq!(drain.step(false, 1, 0), DrainStep::Sweep);
-        assert_eq!(drain.step(false, 0, 1), DrainStep::Sweep);
-        assert_eq!(drain.step(false, 0, 0), DrainStep::Exit);
-        assert_eq!(drain.step(false, 0, 0), DrainStep::Exit);
+        assert_eq!(drain.step(true, 1, 0, 0), DrainStep::Sweep);
+        assert_eq!(drain.step(false, 1, 0, 0), DrainStep::Sweep);
+        assert_eq!(drain.step(false, 0, 1, 0), DrainStep::Sweep);
+        assert_eq!(drain.step(false, 0, 0, 0), DrainStep::Exit);
+        assert_eq!(drain.step(false, 0, 0, 0), DrainStep::Exit);
+    }
+    /// senpi#8057: a prompt the host acknowledged whose preflight has not started the turn is still in
+    /// flight, so the drain neither parks its session nor leaves the generation.
+    #[test]
+    fn an_unstarted_prompt_preflight_holds_the_drain_open() {
+        let mut drain = HandoffDrain::default();
+        drain.begin_at(1_000.);
+        assert_eq!(drain.step(false, 1, 0, 1), DrainStep::Sweep);
+        assert_eq!(drain.step(false, 0, 0, 1), DrainStep::Sweep);
+        assert_eq!(drain.step(false, 0, 0, 0), DrainStep::Exit);
+    }
+    /// senpi#8061: the deadline counts from the drain's own start, and only once the whole grace passed.
+    #[test]
+    fn a_preflight_is_overdue_only_after_the_grace_from_the_drain_start() {
+        let mut drain = HandoffDrain::default();
+        drain.set_grace_ms(2_000.);
+        assert!(!drain.preflight_overdue(10_000.), "no drain, no deadline");
+        drain.begin_at(1_000.);
+        drain.begin_at(5_000.);
+        assert!(
+            !drain.preflight_overdue(2_999.),
+            "the first start is the base"
+        );
+        assert!(drain.preflight_overdue(3_000.));
     }
 }
 #[derive(Default)]

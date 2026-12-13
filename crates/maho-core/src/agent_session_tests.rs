@@ -21365,4 +21365,852 @@ mod request_prefix_admission {
             "the usage already includes the prefix: {tokens}"
         );
     }
+// ---------------------------------------------------------------------------
+}
+
+// senpi#8003 blocked by history (row 56), ported from
+// test/suite/regressions/8003-blocked-by-history-session.test.ts.
+
+/// senpi 8003 session test: `"Cyber safeguards flagged this message. (invalid_request)"`.
+fn refusal_response() -> maho_ai::types::AssistantMessage {
+    maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("Cyber safeguards flagged this message. (invalid_request)".into()),
+            ..Default::default()
+        },
+    )
+}
+
+fn held_by_history(session: &AgentSession) -> bool {
+    session
+        .holds()
+        .iter()
+        .any(|hold| hold.key == crate::policy_refusal_streak::BLOCKED_BY_HISTORY_HOLD_KEY)
+}
+
+/// A session wired like `createHarness`: the faux provider is registered on the runtime, so its
+/// model is streamable and its calls are observable. One provider per session attribution.
+fn ledger_session(
+    responses: Vec<maho_ai::providers::faux::FauxResponseStep>,
+) -> (AgentSession, maho_ai::providers::faux::FauxProviderHandle) {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(responses);
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    (session, provider)
+}
+
+fn notice_record() -> serde_json::Value {
+    serde_json::json!({"delivery_id": "n-1", "text": "NOTICE: the build is green", "deliverAs": "notice"})
+}
+
+#[tokio::test]
+async fn blocked_by_history_holds_the_session_after_two_refusals_for_different_inputs() {
+    let (session, _provider) =
+        ledger_session(vec![refusal_response().into(), refusal_response().into()]);
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .expect("first");
+    assert_eq!(session.blocked_by_history(), None);
+    assert!(!held_by_history(&session));
+    session
+        .prompt("second", PromptOptions::default())
+        .await
+        .expect("second");
+    assert_eq!(
+        session.blocked_by_history().map(|blocked| blocked.refusals),
+        Some(2)
+    );
+    assert!(held_by_history(&session));
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn blocked_by_history_counts_the_same_input_refused_twice_only_once() {
+    let (session, _provider) =
+        ledger_session(vec![refusal_response().into(), refusal_response().into()]);
+    session
+        .prompt("same", PromptOptions::default())
+        .await
+        .expect("one");
+    session
+        .prompt("same", PromptOptions::default())
+        .await
+        .expect("two");
+    assert_eq!(session.blocked_by_history(), None);
+    assert!(!held_by_history(&session));
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn blocked_by_history_is_cleared_by_an_answered_turn() {
+    let (session, _provider) = ledger_session(vec![
+        refusal_response().into(),
+        refusal_response().into(),
+        maho_ai::providers::faux::faux_assistant_message("answered", Default::default()).into(),
+    ]);
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .expect("first");
+    session
+        .prompt("second", PromptOptions::default())
+        .await
+        .expect("second");
+    assert!(held_by_history(&session));
+    session
+        .prompt("third", PromptOptions::default())
+        .await
+        .expect("third");
+    assert_eq!(session.blocked_by_history(), None);
+    assert!(!held_by_history(&session));
+    assert_eq!(
+        session
+            .messages()
+            .iter()
+            .rev()
+            .find_map(AgentMessage::as_assistant)
+            .map(|message| {
+                match message.content.first() {
+                    Some(maho_ai::types::ContentBlock::Text(text)) => text.text.clone(),
+                    _ => String::new(),
+                }
+            }),
+        Some("answered".to_owned())
+    );
+    session.dispose().await;
+}
+
+/// The person's own input is never held by `blocked_by_history`, and its refusal does not feed a
+/// second automatic turn's streak (upstream "a person's input still runs while the history hold is up").
+#[tokio::test]
+async fn blocked_by_history_does_not_hold_a_persons_input() {
+    let (session, provider) = ledger_session(vec![
+        refusal_response().into(),
+        refusal_response().into(),
+        maho_ai::providers::faux::faux_assistant_message("answered", Default::default()).into(),
+    ]);
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .expect("first");
+    session
+        .prompt("second", PromptOptions::default())
+        .await
+        .expect("second");
+    assert!(held_by_history(&session));
+    session
+        .prompt("third", PromptOptions::default())
+        .await
+        .expect("third");
+    assert_eq!(provider.get_call_log().len(), 3);
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn blocked_by_history_is_cleared_by_a_model_switch() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(vec![
+            maho_ai::providers::faux::FauxModelDefinition {
+                id: "first-model".into(),
+                ..Default::default()
+            },
+            maho_ai::providers::faux::FauxModelDefinition {
+                id: "second-model".into(),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    })
+    .expect("faux provider");
+    provider.set_responses(vec![refusal_response().into(), refusal_response().into()]);
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    session.agent.set_model(
+        provider
+            .get_model(Some("first-model"))
+            .expect("first model"),
+    );
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("faux auth");
+    session
+        .prompt("first", PromptOptions::default())
+        .await
+        .expect("first");
+    session
+        .prompt("second", PromptOptions::default())
+        .await
+        .expect("second");
+    assert!(held_by_history(&session));
+    session
+        .set_model(
+            provider
+                .get_model(Some("second-model"))
+                .expect("second model"),
+        )
+        .await
+        .expect("switch");
+    assert_eq!(session.blocked_by_history(), None);
+    assert!(!held_by_history(&session));
+    session.dispose().await;
+}
+
+// ---------------------------------------------------------------------------
+// senpi#7964 delivery notices (row 47), ported from
+// test/suite/regressions/7964-delivery-notice.test.ts.
+
+fn notice_entries(session: &AgentSession) -> Vec<serde_json::Value> {
+    session.with_session_manager(|manager| {
+        manager
+            .entries()
+            .into_iter()
+            .filter(|entry| {
+                entry["type"] == "custom_message"
+                    && entry["customType"]
+                        == crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE
+            })
+            .map(|entry| entry["details"].clone())
+            .collect()
+    })
+}
+
+fn count_agent_starts(
+    session: &AgentSession,
+) -> (
+    Arc<std::sync::atomic::AtomicUsize>,
+    AgentSessionSubscription,
+) {
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = starts.clone();
+    let subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart) = event {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    (starts, subscription)
+}
+
+fn notice_seen_in(context: &maho_ai::types::Context) -> bool {
+    context.messages.iter().any(|message| {
+        serde_json::to_string(message)
+            .map_or(false, |wire| wire.contains("NOTICE: the build is green"))
+    })
+}
+
+#[tokio::test]
+async fn a_notice_is_written_on_an_idle_session_without_a_turn_and_read_by_the_next() {
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_recorder = seen.clone();
+    let answer = maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
+        move |context, _options, _state, _model| {
+            let seen = seen_recorder.clone();
+            Box::pin(async move {
+                seen.lock().expect("seen").push(notice_seen_in(context));
+                maho_ai::providers::faux::faux_assistant_message("ok", Default::default())
+            })
+        },
+    ));
+    let (session, _provider) = ledger_session(vec![answer]);
+    let (starts, _subscription) = count_agent_starts(&session);
+    let (written_tx, mut written_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let _written = session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageEnd { .. })
+        ) {
+            let _ = written_tx.send(());
+        }
+    }));
+    let admitted = session
+        .admit_external_message(&notice_record(), &serde_json::json!({}))
+        .expect("admit");
+    assert_eq!(admitted["kind"], "queued");
+    tokio::time::timeout(std::time::Duration::from_secs(5), written_rx.recv())
+        .await
+        .expect("bounded write")
+        .expect("written");
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        notice_entries(&session),
+        vec![
+            serde_json::json!({"delivery_id": "n-1", "deliverAs": "notice", "source": "session_control"})
+        ]
+    );
+    assert_eq!(
+        session.external_admission().list(),
+        serde_json::json!({"pending": [], "emitted": ["n-1"]})
+    );
+    assert_eq!(
+        session
+            .admit_external_message(&notice_record(), &serde_json::json!({}))
+            .expect("duplicate")["kind"],
+        "already_admitted"
+    );
+    session
+        .prompt("next", PromptOptions::default())
+        .await
+        .expect("prompt");
+    assert_eq!(*seen.lock().expect("seen"), vec![true]);
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_notice_record_naming_a_turn_field_is_refused() {
+    let (session, _provider) = ledger_session(vec![]);
+    let mut with_turn = notice_record();
+    with_turn["whenIdle"] = serde_json::json!("queue");
+    assert!(
+        session
+            .admit_external_message(&with_turn, &serde_json::json!({}))
+            .is_err()
+    );
+    let mut with_epoch = notice_record();
+    with_epoch["expected_turn_id"] = serde_json::json!(3);
+    assert!(
+        session
+            .admit_external_message(&with_epoch, &serde_json::json!({}))
+            .is_err()
+    );
+    assert_eq!(
+        session
+            .admit_external_message(&notice_record(), &serde_json::json!({}))
+            .expect("plain")["kind"],
+        "queued"
+    );
+    session.dispose().await;
+}
+
+/// The busy-run case pins what the upstream test asserts: the notice joins the context of the
+/// run's next request, no extra request follows, and no second run starts.
+#[tokio::test]
+async fn a_notice_joins_a_busy_run_at_its_next_tool_boundary_without_a_new_turn() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let tool_started = started.clone();
+    let tool_release = release.clone();
+    let mut wait = test_tool("wait");
+    wait.execute = Arc::new(move |_, _, _, _| {
+        let started = tool_started.clone();
+        let release = tool_release.clone();
+        Box::pin(async move {
+            started.notify_one();
+            release.notified().await;
+            AgentToolResult::text("released")
+        })
+    });
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let seen_answer = seen.clone();
+    let answer = maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
+        move |context, _options, _state, _model| {
+            let seen = seen_answer.clone();
+            Box::pin(async move {
+                seen.lock().expect("seen").push(notice_seen_in(context));
+                maho_ai::providers::faux::faux_assistant_message("done", Default::default())
+            })
+        },
+    ));
+    let never = maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
+        move |_context, _options, _state, _model| {
+            Box::pin(async move {
+                maho_ai::providers::faux::faux_assistant_message("never", Default::default())
+            })
+        },
+    ));
+    let (session, provider) = ledger_session(vec![]);
+    session.register_tool_definition(test_definition("wait"), empty_source_info(), wait);
+    let call = maho_ai::types::ContentBlock::ToolCall(maho_ai::types::ToolCall {
+        id: "wait-1".into(),
+        name: "wait".into(),
+        arguments: serde_json::Map::new(),
+        ..Default::default()
+    });
+    let mut tool_message = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    tool_message.content = vec![call];
+    tool_message.stop_reason = StopReason::ToolUse;
+    provider.set_responses(vec![tool_message.into(), answer, never]);
+    let (starts, _subscription) = count_agent_starts(&session);
+    let run_session = session.clone();
+    let run =
+        tokio::spawn(async move { run_session.prompt("start", PromptOptions::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .expect("tool started");
+    let admitted = session
+        .admit_external_message(&notice_record(), &serde_json::json!({}))
+        .expect("admit");
+    assert_eq!(admitted["kind"], "queued");
+    release.notify_one();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("bounded run")
+        .expect("run joins")
+        .expect("prompt");
+    assert_eq!(outcome, PromptDisposition::Handled);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.get_pending_response_count(), 1);
+    assert_eq!(*seen.lock().expect("seen"), vec![true]);
+    assert_eq!(
+        session.external_admission().list(),
+        serde_json::json!({"pending": [], "emitted": ["n-1"]})
+    );
+    session.dispose().await;
+}
+
+/// The no-boundary case: the run answers in full while the notice is still waiting, so it is
+/// written without a turn afterwards and never runs as a follow-up.
+#[tokio::test]
+async fn a_notice_is_written_without_a_turn_when_its_run_ends_without_a_tool_boundary() {
+    let streaming = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let first = {
+        let streaming = streaming.clone();
+        let finish = finish.clone();
+        maho_ai::providers::faux::FauxResponseStep::Factory(Arc::new(
+            move |_context, _options, _state, _model| {
+                let streaming = streaming.clone();
+                let finish = finish.clone();
+                Box::pin(async move {
+                    streaming.notify_one();
+                    finish.notified().await;
+                    maho_ai::providers::faux::faux_assistant_message(
+                        "only answer",
+                        Default::default(),
+                    )
+                })
+            },
+        ))
+    };
+    let (session, provider) = ledger_session(vec![
+        first,
+        maho_ai::providers::faux::faux_assistant_message("never", Default::default()).into(),
+    ]);
+    let (starts, _subscription) = count_agent_starts(&session);
+    let run_session = session.clone();
+    let run =
+        tokio::spawn(async move { run_session.prompt("start", PromptOptions::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), streaming.notified())
+        .await
+        .expect("streaming");
+    let admitted = session
+        .admit_external_message(&notice_record(), &serde_json::json!({}))
+        .expect("admit");
+    assert_eq!(admitted["kind"], "queued");
+    finish.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("bounded run")
+        .expect("run joins")
+        .expect("prompt");
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.get_pending_response_count(), 1);
+    assert_eq!(
+        notice_entries(&session),
+        vec![
+            serde_json::json!({"delivery_id": "n-1", "deliverAs": "notice", "source": "session_control"})
+        ]
+    );
+    assert_eq!(
+        session.external_admission().list(),
+        serde_json::json!({"pending": [], "emitted": ["n-1"]})
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_notice_is_taken_by_a_session_a_persons_stop_holds_starting_nothing() {
+    let (session, _provider) = ledger_session(vec![]);
+    lock(&session.engine_turn_hold).add_hold(
+        crate::engine_turn_hold::HoldKind::SessionHold,
+        Some("session_hold:1"),
+        Some(serde_json::json!({"localSeq": 1})),
+    );
+    let (starts, _subscription) = count_agent_starts(&session);
+    let admitted = session
+        .admit_external_message(&notice_record(), &serde_json::json!({}))
+        .expect("admit");
+    assert_eq!(admitted["kind"], "queued");
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    assert!(session.paused());
+    assert_eq!(notice_entries(&session).len(), 1);
+    session.dispose().await;
+}
+
+// ---------------------------------------------------------------------------
+// senpi#8002 input queued while its run ends (row 59), ported from
+// test/suite/regressions/8002-queued-input-on-idle-session.test.ts.
+
+fn assistant_texts(session: &AgentSession) -> Vec<String> {
+    session
+        .messages()
+        .iter()
+        .filter_map(AgentMessage::as_assistant)
+        .map(|message| match message.content.first() {
+            Some(maho_ai::types::ContentBlock::Text(text)) => text.text.clone(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_queued_while_its_run_ends_starts_its_own_turn() {
+    let session = {
+        let (session, _provider) = ledger_session(vec![
+            refusal_response().into(),
+            maho_ai::providers::faux::faux_assistant_message("hello back", Default::default())
+                .into(),
+        ]);
+        session
+    };
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
+        ) {
+            let _ = started_tx.send(());
+        }
+    }));
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_runs = runs.clone();
+    let _runs = session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
+        ) {
+            counted_runs.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let first_session = session.clone();
+    let first = tokio::spawn(async move {
+        first_session
+            .prompt("first", PromptOptions::default())
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started_rx.recv())
+        .await
+        .expect("first turn started")
+        .expect("started");
+    let idle_wait = session.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:8002>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(maho_ext_api::EventKind::Input, vec![Arc::new(move |event, _| {
+        let is_second = matches!(event, maho_ext_api::ExtensionEvent::Input(input) if input.text == "second");
+        let wait = idle_wait.clone();
+        Box::pin(async move {
+            if is_second { wait.wait_for_idle().await; }
+            Ok(maho_ext_api::EventResult::Input(maho_ext_api::InputEventResult::Continue))
+        })
+    })]);
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let dispositions = Arc::new(Mutex::new(Vec::new()));
+    let admitted = dispositions.clone();
+    let second_session = session.clone();
+    let second = tokio::spawn(async move {
+        second_session
+            .prompt(
+                "second",
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::FollowUp),
+                    prompt_admitted: Some(Arc::new(move |disposition| {
+                        lock(&admitted).push(disposition);
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("bounded first")
+        .expect("first joins")
+        .expect("first");
+    tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("bounded second")
+        .expect("second joins")
+        .expect("second");
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert_eq!(*lock(&dispositions), vec![PromptDisposition::Queued]);
+    assert_eq!(session.pending_message_count(), 0);
+    assert!(!session.is_streaming());
+    assert_eq!(
+        assistant_texts(&session).last().map(String::as_str),
+        Some("hello back")
+    );
+    session.dispose().await;
+}
+
+// ---------------------------------------------------------------------------
+// senpi#8061 (row 51): a prompt preflight abandoned by a draining host, ported from
+// test/suite/regressions/8061-admission-stall-abandon.test.ts and the _prompt signal checks of
+// #8062. The abandonment cancels only the preparation: nothing is queued or written, and the
+// session never sees a user abort.
+
+/// Installs a `before_agent_start` handler that announces `entered` and then waits on `gate` forever
+/// (until the gate is released), mimicking a hung extension step in a prompt's preflight.
+fn hung_before_agent_start(
+    session: &AgentSession,
+    entered: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Notify>,
+) -> maho_ext_api::LoadedExtension {
+    let entered_hook = entered;
+    let gate_hook = gate.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:8061-hung>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::BeforeAgentStart,
+        vec![Arc::new(move |_event, _| {
+            let entered = entered_hook.clone();
+            let gate = gate_hook.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                gate.notified().await;
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    extension
+}
+
+#[tokio::test]
+async fn an_abandoned_preflight_never_starts_its_turn_or_writes_the_transcript() {
+    // senpi#8061: the drain's cancellation reaches the preparation through `preflight_abort`, which is not the
+    // prompt's own `signal`: abandoning a preflight must not look like a user abort to the session.
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "should-never-run",
+            Default::default(),
+        )],
+        0,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![hung_before_agent_start(
+                &session,
+                Arc::clone(&entered),
+                Arc::clone(&gate),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let session_abort_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = session_abort_seen.clone();
+    let _sub = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::SessionAbort) {
+            seen.store(true, Ordering::SeqCst);
+        }
+    }));
+    let dispositions = Arc::new(Mutex::new(Vec::new()));
+    let observed = dispositions.clone();
+    let controller = maho_ai::utils::abort::AbortController::new();
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    let prompt_session = session.clone();
+    let signal = controller.signal();
+    let prompt_task = tokio::spawn(async move {
+        prompt_session
+            .prompt(
+                "stalled",
+                PromptOptions {
+                    preflight_abort: Some(signal),
+                    prompt_admitted: Some(Arc::new(move |disposition| {
+                        lock(&observed).push(disposition)
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_wait)
+        .await
+        .expect("before_agent_start entered");
+    controller.abort(None);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task)
+        .await
+        .expect("abandoned prompt must settle")
+        .expect("join");
+    gate.notify_one();
+    assert_eq!(result, Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned()));
+    assert!(
+        lock(&dispositions).is_empty(),
+        "an abandoned preflight settles no disposition"
+    );
+    assert!(
+        session.messages().is_empty(),
+        "provider turn must never start after the abandonment"
+    );
+    assert!(
+        !session_abort_seen.load(Ordering::SeqCst),
+        "abandoning a preflight is not a user abort"
+    );
+    session.dispose().await;
+}
+
+/// The same abandonment released *after* the hung step resolves still never starts the turn: the
+/// check after the await the preflight could not leave is what stops the write (#8062).
+#[tokio::test]
+async fn a_preflight_abandoned_while_its_hung_step_runs_never_writes_when_released() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "should-never-run",
+            Default::default(),
+        )],
+        0,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![hung_before_agent_start(
+                &session,
+                Arc::clone(&entered),
+                Arc::clone(&gate),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let controller = maho_ai::utils::abort::AbortController::new();
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    let prompt_session = session.clone();
+    let signal = controller.signal();
+    let prompt_task = tokio::spawn(async move {
+        prompt_session
+            .prompt(
+                "stalled",
+                PromptOptions {
+                    preflight_abort: Some(signal),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_wait)
+        .await
+        .expect("before_agent_start entered");
+    controller.abort(None);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), prompt_task)
+        .await
+        .expect("abandoned prompt must settle without waiting for the hung step")
+        .expect("join");
+    gate.notify_one();
+    assert_eq!(result, Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned()));
+    assert!(
+        session.messages().is_empty(),
+        "provider turn must never start after the abandonment"
+    );
+    assert_eq!(session.pending_message_count(), 0);
+    session.dispose().await;
+}
+
+/// senpi#8061 (`5b0570bf50`): the abandoned preflight stops counting as session work at the abort, even while the
+/// hung step it cannot leave still holds the prompt, so a draining host can park the session instead of keeping the
+/// generation alive for it.
+#[tokio::test]
+async fn an_abandoned_preflight_stops_counting_as_session_work_at_the_abort() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "should-never-run",
+            Default::default(),
+        )],
+        0,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![hung_before_agent_start(
+                &session,
+                Arc::clone(&entered),
+                Arc::clone(&gate),
+            )],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let controller = maho_ai::utils::abort::AbortController::new();
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    let prompt_session = session.clone();
+    let signal = controller.signal();
+    let _prompt_task = tokio::spawn(async move {
+        prompt_session
+            .prompt(
+                "stalled",
+                PromptOptions {
+                    preflight_abort: Some(signal),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_wait)
+        .await
+        .expect("before_agent_start entered");
+    assert!(
+        session.activity_snapshot().has_session_work,
+        "a prompt in preflight is session work before the abandonment"
+    );
+    controller.abort(None);
+    assert!(
+        !session.activity_snapshot().has_session_work,
+        "the abandoned preflight released its session work at the abort"
+    );
+    gate.notify_one();
+    session.dispose().await;
 }

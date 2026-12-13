@@ -1975,6 +1975,10 @@ pub struct ExtensionUiDialogOptions {
     pub ephemeral: bool,
     pub signal: Option<AbortSignal>,
     pub timeout_ms: Option<u64>,
+    /// Stable ids for the choices of a `select`, in the same order as the labels (senpi `optionIds`, senpi#1783): a
+    /// login's provider ids travel with the display labels, so a client answers with either. Empty when the dialog
+    /// offers none, and never an RPC field then.
+    pub option_ids: Vec<String>,
     /// The tool call this dialog is about (senpi `dialogCall`), absent for a dialog that is not a
     /// permission request.
     pub tool_call_id: Option<String>,
@@ -4323,6 +4327,8 @@ pub enum DeliverAs {
     Steer,
     FollowUp,
     NextTurn,
+    /// A delivery written without ever starting or adding a turn (senpi#7964).
+    Notice,
 }
 #[derive(Clone, Debug, Default)]
 pub struct SendMessageOptions {

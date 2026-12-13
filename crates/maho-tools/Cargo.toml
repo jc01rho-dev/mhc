@@ -26,8 +26,14 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process"] }
 
-[lints]
-workspace = true
+# Mirrors the workspace lints with `unsafe_code = "deny"`: `darwin_process_table`'s libproc/`sysctl` binding
+# (`target_os = "macos"`) calls `libc` under a module-scoped allow with SAFETY notes, as `maho-core` and
+# `maho-rpc` do for their own darwin and Win32 probes.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
 
 [[test]]
 name = "integration"
