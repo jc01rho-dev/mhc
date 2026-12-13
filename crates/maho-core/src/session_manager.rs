@@ -227,8 +227,7 @@ pub fn parse_session_entries(content: &str) -> Vec<Value> {
     content
         .trim()
         .split('\n')
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(parse_session_entry_line)
         .collect()
 }
 
@@ -249,7 +248,11 @@ pub(crate) fn parse_session_entry_line(line: &str) -> Option<Value> {
     if line.trim().is_empty() {
         return None;
     }
-    serde_json::from_str::<Value>(line).ok()
+    // A malformed line is skipped, except for a whole entry another writer appended after a torn fragment (senpi#3904).
+    match serde_json::from_str::<Value>(line) {
+        Ok(entry) => Some(entry),
+        Err(_) => crate::session_torn_line::entry_after_torn_prefix(line).map(|(entry, _)| entry),
+    }
 }
 
 pub fn get_latest_compaction_entry(entries: &[Value]) -> Option<Value> {
@@ -4537,6 +4540,39 @@ mod tests {
             .next()
             .expect("header");
         assert!(first.get("engineVersion").is_none(), "{first}");
+    }
+
+    /// senpi#3904 (fc4e6459de): an entry another writer appended after a torn fragment on the same
+    /// line still loads; the fragment itself is skipped.
+    #[test]
+    fn loads_an_entry_appended_after_a_torn_fragment() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let a = json!({ "type": "custom", "id": "a", "parentId": null, "timestamp": "t", "customType": "fixture", "data": "a" });
+        let torn_full = serialize_entry(
+            &json!({ "type": "custom", "id": "torn", "parentId": null, "timestamp": "t", "customType": "fixture", "data": { "nested": { "kept": false } } }),
+        );
+        let b = json!({ "type": "custom", "id": "b", "parentId": "a", "timestamp": "t", "customType": "fixture", "data": { "x": 1 } });
+        let path = tmp.path().join("torn.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}{}\n\n",
+                serialize_entry(&header(
+                    "legacy",
+                    Some(CURRENT_SESSION_VERSION),
+                    dir.as_str()
+                )),
+                serialize_entry(&a),
+                &torn_full[..60],
+                serialize_entry(&b),
+            ),
+        )
+        .expect("write torn fixture");
+        let entries = load_entries_from_file(path.to_str().expect("path"));
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries[1], a);
+        assert_eq!(entries[2], b);
     }
 
     #[test]
