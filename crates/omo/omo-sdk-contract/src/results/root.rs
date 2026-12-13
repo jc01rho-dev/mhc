@@ -192,8 +192,6 @@ const ENGINE_ANSWERS: &[(&str, Shape)] = &[
                 field("max_out", Shape::Number),
                 field("thinking", BOOL),
                 field("images", BOOL),
-                // senpi#7891: its provider has configured auth, i.e. `set_model` accepts it.
-                field("available", BOOL),
             ]),
             0,
         ),

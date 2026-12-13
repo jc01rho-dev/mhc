@@ -154,6 +154,11 @@ impl StartupStallNotice {
             (inner.last_phase)().as_ref(),
             now,
         );
+        // `ready()` may have landed while the line was being built: re-check immediately before the
+        // write, so a startup that just finished never prints a stall line after its own ready signal.
+        if inner.stopped.load(Ordering::SeqCst) {
+            return;
+        }
         if !(inner.write)(&line) {
             // stderr is gone (a hung-up terminal): there is nowhere left to report, so stop.
             inner.stopped.store(true, Ordering::SeqCst);
@@ -202,18 +207,6 @@ pub fn stall_line(
         "{label}: startup has not finished after {:.0}s; {where_}\n",
         elapsed.as_secs_f64()
     )
-}
-
-/// A single-session stdio RPC launch (`--mode rpc` / `--mode=rpc`); a `--multi-session` host serves
-/// sockets instead.
-pub fn is_stdio_rpc_launch(args: &[String]) -> bool {
-    if args.iter().any(|arg| arg == "--multi-session") {
-        return false;
-    }
-    args.iter().enumerate().any(|(index, arg)| {
-        arg == "--mode=rpc"
-            || (arg == "--mode" && args.get(index + 1).is_some_and(|next| next == "rpc"))
-    })
 }
 
 /// The notice a stdio RPC launch arms in `main()`: one line per deadline on stderr, named for this
@@ -342,30 +335,6 @@ mod tests {
             clock: startup_clock(clock),
         });
         (notice, lines)
-    }
-
-    #[test]
-    fn a_stdio_rpc_launch_is_recognised() {
-        let args = |argv: &[&str]| argv.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        assert!(is_stdio_rpc_launch(&args(&["--mode", "rpc"])));
-        assert!(is_stdio_rpc_launch(&args(&["--mode=rpc", "--no-session"])));
-        assert!(is_stdio_rpc_launch(&args(&[
-            "--offline",
-            "--mode",
-            "rpc",
-            "--extension",
-            "x.ts"
-        ])));
-        assert!(!is_stdio_rpc_launch(&args(&[
-            "--mode",
-            "rpc",
-            "--multi-session",
-            "--listen",
-            "unix:///tmp/h.sock"
-        ])));
-        assert!(!is_stdio_rpc_launch(&args(&["--mode", "json"])));
-        assert!(!is_stdio_rpc_launch(&args(&["-p", "hello"])));
-        assert!(!is_stdio_rpc_launch(&args(&[])));
     }
 
     /// senpi test `7556-rpc-startup-stall-notice.test.ts`: the first line lands at the deadline, and it

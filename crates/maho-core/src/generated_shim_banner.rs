@@ -69,11 +69,24 @@ pub fn is_generated_shim(content: &str) -> bool {
 }
 
 /// The single `export { default } from "<specifier>";` line after the banner, when nothing else follows it.
+/// The banner is skipped by its own recorded text rather than assuming it is one line: a rebranded or
+/// older seed may carry a banner with a trailing blank line, and its re-export is still the seed's own.
 fn seeded_shim_specifier(content: &str) -> Option<String> {
-    if !has_generated_shim_banner(content) {
-        return None;
+    let banner = accepted_shim_banner_prefixes()
+        .into_iter()
+        .find(|prefix| content.starts_with(prefix))?;
+    let mut body = &content[banner.len()..];
+    // Tolerate the banner's own trailing blank lines (a multi-line historical banner, or a seed that
+    // wrote an extra newline): without this, such a shim would look like a user extension.
+    while let Some(rest) = body.strip_prefix('\r') {
+        body = rest;
     }
-    let (_, body) = content.split_once('\n')?;
+    while let Some(rest) = body.strip_prefix('\n') {
+        body = rest;
+        while let Some(rest) = body.strip_prefix('\r') {
+            body = rest;
+        }
+    }
     let line = body
         .strip_suffix("\r\n")
         .or_else(|| body.strip_suffix('\n'))
@@ -169,6 +182,20 @@ mod tests {
             "{banner}export {{ default }} from \"builtin:{id}\";\n",
             banner = generated_shim_banner()
         )
+    }
+
+    /// senpi#7625 review (LOW): a seed whose banner is followed by a blank line (a multi-line historical
+    /// banner, or an extra newline) is still the seed's own shim, never the person's extension.
+    #[test]
+    fn a_banner_followed_by_a_blank_line_is_still_a_generated_shim() {
+        let banner = generated_shim_banner();
+        let blank = format!("{banner}\nexport {{ default }} from \"builtin:diff\";\n");
+        assert!(is_generated_shim(&blank));
+        let crlf = format!(
+            "{}export {{ default }} from \"file:///x/diff.js\";\r\n",
+            banner.replace('\n', "\r\n")
+        );
+        assert!(is_generated_shim(&crlf));
     }
 
     #[test]

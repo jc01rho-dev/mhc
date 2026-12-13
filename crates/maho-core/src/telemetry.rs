@@ -153,6 +153,17 @@ mod tests {
             None,
             Some(&env(&[("SENPI_DISABLE_TELEMETRY", "true")]))
         ));
+        // Every brand prefix this machine may already carry keeps working, the newest one included.
+        assert!(!is_install_telemetry_enabled(
+            &settings,
+            None,
+            Some(&env(&[("MAHO_DISABLE_TELEMETRY", "yes")]))
+        ));
+        assert!(!is_install_telemetry_enabled(
+            &settings,
+            None,
+            Some(&env(&[("PI_DISABLE_TELEMETRY", "1")]))
+        ));
     }
 
     #[test]
