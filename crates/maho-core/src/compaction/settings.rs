@@ -25,7 +25,7 @@ pub struct CompactionSettings {
 pub fn default_compaction_settings() -> CompactionSettings {
     CompactionSettings {
         enabled: true,
-        reserve_tokens: 16384,
+        reserve_tokens: 32768,
         keep_recent_tokens: 20000,
         speculative_enabled: Some(true),
         speculative_fraction: Some(0.75),
@@ -79,7 +79,7 @@ mod tests {
     fn the_defaults_match_the_pinned_source() {
         let settings = default_compaction_settings();
         assert!(settings.enabled);
-        assert_eq!(settings.reserve_tokens, 16384);
+        assert_eq!(settings.reserve_tokens, 32768);
         assert_eq!(settings.keep_recent_tokens, 20000);
         assert_eq!(settings.speculative_enabled, Some(true));
         assert_eq!(settings.speculative_fraction, Some(0.75));
