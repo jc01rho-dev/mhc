@@ -487,7 +487,7 @@ fn test_classify_terminal_when_the_walk_is_unreadable_or_has_an_unreadable_ances
         World {
             walk: Walk::Chain(vec![
                 node(CALLER.pid, Some(root_file("/usr/bin/omo-fake")), false),
-                node(1, None, true),
+                node(1, None, false),
             ]),
             ..World::listed_emulator()
         },
@@ -594,14 +594,16 @@ fn test_classify_terminal_when_a_macos_emulators_signature_does_not_verify_then_
 }
 
 #[test]
-fn test_classify_terminal_when_the_shipped_list_names_no_linux_host_then_an_unknown_emulator_is_unlisted()
+fn test_classify_terminal_when_the_shipped_list_names_no_linux_host_then_an_unknown_emulator_is_platform_unsupported()
  {
+    // Row 64 ships no listed host (the Linux and macOS lists are rows 40/58), so no emulator can be
+    // admitted on Linux yet: "not available on this platform", not "not on the list".
     assert_eq!(
         classify_with(World::listed_emulator(), &terminal_hosts()),
         Err(Refused {
             step: 3,
-            reason: Reason::HolderUnlisted,
-            holder_class: Some(HolderClass::Unlisted)
+            reason: Reason::PlatformUnsupported,
+            holder_class: None
         })
     );
 }

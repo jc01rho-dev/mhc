@@ -445,7 +445,7 @@ pub async fn run_sync(ctx: &RemoteContext, args: &[String]) -> i32 {
         return RemoteExit::Ok.code();
     }
     if first == "ownership" {
-        return crate::sync_ownership::run_ownership(ctx, &args[1..]);
+        return crate::sync_ownership::run_ownership(ctx, &args[1..], &store_of(ctx)).await;
     }
     if first == "enable" || first == "disable" {
         let context = match switch_context(ctx).await {

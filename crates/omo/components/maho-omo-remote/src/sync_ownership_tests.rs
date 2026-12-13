@@ -12,6 +12,7 @@ use memory_core::sync::engine::atomic::write_json;
 use memory_core::sync::engine::ownership::{DECISION_FILE, UNDECIDED_FILE, UndecidedNotice};
 
 use super::{MemoryRepos, run_ownership};
+use crate::account_store::{AccountCredentialStore, AccountStoreError, BoxFuture, Credentials};
 use crate::context::RemoteContext;
 
 fn root_with(ids: &[&str]) -> (tempfile::TempDir, PathBuf) {
@@ -37,6 +38,20 @@ fn wait(repo: &std::path::Path, account: &str, files: u64) {
 }
 
 type Lines = (Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>);
+
+/// A device with no stored sign-in.
+struct NoSignIn;
+impl AccountCredentialStore for NoSignIn {
+    fn read(&self) -> BoxFuture<'_, Result<Option<Credentials>, AccountStoreError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn write(&self, _value: &Credentials) -> BoxFuture<'_, Result<(), AccountStoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn clear(&self) -> BoxFuture<'_, Result<(), AccountStoreError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
 
 fn context() -> (RemoteContext, Lines) {
     let out = Arc::new(Mutex::new(Vec::new()));
@@ -146,18 +161,21 @@ fn test_memory_repos_decide_when_the_repo_waits_then_the_decision_is_recorded_th
     assert!(a.join(".git").join(DECISION_FILE).exists());
 }
 
-#[test]
-fn test_run_ownership_when_not_signed_in_then_refused_before_anything_is_read() {
+#[tokio::test]
+async fn test_run_ownership_when_not_signed_in_then_refused_before_anything_is_read() {
     let (ctx, (out, err)) = context();
-    assert_eq!(run_ownership(&ctx, &args(&["set-aside"])), 1);
+    assert_eq!(
+        run_ownership(&ctx, &args(&["set-aside"]), &NoSignIn).await,
+        1
+    );
     assert!(lines(&out).is_empty());
     assert_eq!(lines(&err), vec!["Not signed in. Run `mhc login` first."]);
 }
 
-#[test]
-fn test_run_ownership_when_the_argument_is_unknown_then_usage() {
+#[tokio::test]
+async fn test_run_ownership_when_the_argument_is_unknown_then_usage() {
     let (ctx, (out, err)) = context();
-    assert_eq!(run_ownership(&ctx, &args(&["use"])), 2);
+    assert_eq!(run_ownership(&ctx, &args(&["use"]), &NoSignIn).await, 2);
     assert!(lines(&out).is_empty());
     assert_eq!(
         lines(&err)[0],
@@ -165,18 +183,18 @@ fn test_run_ownership_when_the_argument_is_unknown_then_usage() {
     );
 }
 
-#[test]
-fn test_run_ownership_when_help_then_the_usage_and_no_failure() {
+#[tokio::test]
+async fn test_run_ownership_when_help_then_the_usage_and_no_failure() {
     let (ctx, (out, err)) = context();
-    assert_eq!(run_ownership(&ctx, &args(&["--help"])), 0);
+    assert_eq!(run_ownership(&ctx, &args(&["--help"]), &NoSignIn).await, 0);
     assert!(lines(&out)[0].starts_with("usage: mhc sync ownership"));
     assert!(lines(&err).is_empty());
 }
 
-#[test]
-fn test_run_ownership_when_repo_has_no_value_then_usage() {
+#[tokio::test]
+async fn test_run_ownership_when_repo_has_no_value_then_usage() {
     let (ctx, (_, err)) = context();
-    assert_eq!(run_ownership(&ctx, &args(&["--repo"])), 2);
+    assert_eq!(run_ownership(&ctx, &args(&["--repo"]), &NoSignIn).await, 2);
     assert_eq!(
         lines(&err)[0],
         "mhc sync ownership: --repo needs a path".to_owned()

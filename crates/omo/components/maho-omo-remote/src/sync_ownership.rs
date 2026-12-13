@@ -86,15 +86,18 @@ impl MemoryRepos {
     }
 }
 
-/// The account this device is signed in to, or the reason it is not.
-fn signed_in_account(ctx: &RemoteContext) -> Result<String, String> {
-    let account = mhc_relayd::RelaydConfig::load(&ctx.state_dir)
-        .unwrap_or_default()
-        .account;
-    if account.is_empty() {
-        Err("Not signed in. Run `mhc login` first.".to_owned())
-    } else {
-        Ok(account)
+/// The account this device's stored sign-in names, or the reason there is none: ownership is a
+/// choice of the signed-in account, never of the relay's local name.
+async fn signed_in_account(
+    store: &dyn crate::account_store::AccountCredentialStore,
+) -> Result<String, String> {
+    match store.read().await {
+        Ok(Some(credentials)) => credentials
+            .effective_account_id()
+            .map(str::to_owned)
+            .ok_or_else(|| "Not signed in to an account. Run `mhc login` first.".to_owned()),
+        Ok(None) => Err("Not signed in. Run `mhc login` first.".to_owned()),
+        Err(error) => Err(error.message().to_owned()),
     }
 }
 
@@ -166,7 +169,11 @@ fn render_ambiguous(ctx: &RemoteContext, waiting: &[Undecided]) -> i32 {
 }
 
 /// `mhc sync ownership [set-aside] [--repo <path>]`; the process exit code.
-pub fn run_ownership(ctx: &RemoteContext, args: &[String]) -> i32 {
+pub async fn run_ownership(
+    ctx: &RemoteContext,
+    args: &[String],
+    store: &dyn crate::account_store::AccountCredentialStore,
+) -> i32 {
     let mut command: Option<&str> = None;
     let mut repo: Option<String> = None;
     let mut index = 0;
@@ -195,7 +202,7 @@ pub fn run_ownership(ctx: &RemoteContext, args: &[String]) -> i32 {
             }
         }
     }
-    let account = match signed_in_account(ctx) {
+    let account = match signed_in_account(store).await {
         Ok(account) => account,
         Err(reason) => {
             ctx.err(&reason);

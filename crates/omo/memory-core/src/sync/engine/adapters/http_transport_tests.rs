@@ -707,8 +707,8 @@ async fn a_stream_that_ends_before_any_cursor_is_reported_down_with_its_reason()
     assert_eq!(service.seen.borrow().len(), 2);
 }
 
-#[tokio::test]
-async fn an_announced_head_inside_retained_history_is_answered_without_a_state_read()
+#[test]
+fn an_announced_head_inside_retained_history_is_answered_without_a_state_read()
 -> Result<(), Box<dyn std::error::Error>> {
     let digest = b64url_of_hex(&"ab".repeat(32));
     let rows = format!(

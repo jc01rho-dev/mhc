@@ -32,9 +32,12 @@ impl Clock for ManualClock {
 
 /// A clock whose timers fire only when the test releases them, each with the delay it was armed
 /// with: deterministic, no sleeps.
+/// One armed timer: its callback until it fires or is cancelled.
+type ArmedSlot = std::rc::Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+
 #[derive(Default)]
 struct ReleasingClock {
-    armed: RefCell<Vec<(u64, std::rc::Rc<RefCell<Option<Box<dyn FnOnce()>>>>)>>,
+    armed: RefCell<Vec<(u64, ArmedSlot)>>,
 }
 
 impl Clock for ReleasingClock {
