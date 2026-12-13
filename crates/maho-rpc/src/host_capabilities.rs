@@ -173,7 +173,6 @@ pub fn multi_session_host_capabilities(
         // Both shared runtimes dispatch through the active session-writing holder guard.
         SESSION_HELD_CAPABILITY,
         RESUME_SESSION_CAPABILITY,
-        STREAM_START_TIMEOUT_STATE_CAPABILITY,
         ATTENDED_CAPABILITY,
         // Each session's telemetry is decided from the host's setting and its own callers' answers (senpi#7446).
         TELEMETRY_CONSENT_CAPABILITY,

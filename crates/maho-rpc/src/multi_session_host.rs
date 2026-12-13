@@ -1039,7 +1039,6 @@ impl HostCore {
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
             SESSION_HELD_CAPABILITY,
             RESUME_SESSION_CAPABILITY,
-            STREAM_START_TIMEOUT_STATE_CAPABILITY,
             ATTENDED_CAPABILITY,
             // `get_state`/`get_entries` marked `observe` never attach, and history reads page backward too (senpi#4267).
             OBSERVE_READS_CAPABILITY,
@@ -7327,16 +7326,6 @@ mod handoff_tests {
         assert_eq!(answer["command"], "get_protocol_info");
         assert_eq!(answer["data"]["runtimeBuildId"], "sha256:loaded");
         assert!(answer["data"].get("handover").is_none());
-    }
-    /// senpi#7889: a multi-session host advertises that its session state carries `streamStartTimeoutMs`.
-    #[tokio::test]
-    async fn advertises_stream_start_timeout_state() {
-        assert!(
-            idle_core()
-                .advertised_capabilities()
-                .iter()
-                .any(|capability| capability == "stream_start_timeout_state")
-        );
     }
     /// senpi `detachConnection`: the asking connection's attachments are gone before the answer, which names
     /// no session when nothing waits on a turn; a stdio caller is refused.
