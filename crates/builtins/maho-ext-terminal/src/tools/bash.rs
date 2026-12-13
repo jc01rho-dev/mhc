@@ -395,11 +395,28 @@ pub async fn execute_configured_bash_with_launch(
             Duration::from_secs_f64(timeout)
                 + Duration::from_millis(crate::shared::KILLED_SESSION_EXIT_GRACE_MS)
         });
+    // The stop is issued at the moment the abort or the timeout lands, while the command is still running
+    // (senpi#7863): `runtime.kill()` snapshots the descendant tree from the command's shell, and that shell is
+    // only named by its pid until it exits.
+    let stop_manager = manager.clone();
+    let stop_id = id.clone();
+    let mut tree_kill = move || {
+        if let Some(runtime) = stop_manager
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&stop_id)
+        {
+            if let Err(error) = runtime.kill() {
+                maho_ext_api::diagnostic(&format!("terminal tree kill failed: {error}"));
+            }
+        }
+    };
     let outcome = super::foreground_detach::foreground_outcome(
         exit,
         &call.signal,
         detach_delay,
         timeout_grace,
+        &mut tree_kill,
     );
     tokio::pin!(outcome);
     let mut updates = if call.on_update.is_some() {
@@ -504,18 +521,15 @@ pub async fn execute_configured_bash_with_launch(
     };
     cleanup.armed = false;
     let sweep_manager = manager.clone();
-    // Interrupt is "stop now": SIGKILL the whole process group in one shot (upstream). The exited
-    // session is reaped by its own exit waiter and pruned by the manager, so no blocking exit wait
-    // runs on the async runtime here (upstream never calls manager.stop on the abort path).
+    // The tree kill already went out at the instant the abort or the timeout landed (see `tree_kill` above);
+    // this sweep only settles the session as cancelled. Killing again here would be a second group signal with
+    // no tree snapshot, because the command's shell is gone by now.
     if sweep
         && let Some(runtime) = manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&id)
     {
-        if let Err(error) = runtime.kill() {
-            maho_ext_api::diagnostic(&format!("terminal abort cleanup failed: {error}"));
-        }
         runtime.settle_cancelled();
     }
     let mut manager = manager
