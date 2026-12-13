@@ -75,6 +75,8 @@ pub struct SessionStatusRuntimeView {
     pub follow_up: usize,
     pub pending_questions: usize,
     pub waiting: Option<maho_core::retry_wait::RetryWait>,
+    /// The hold the row reports (senpi `sessionRowHold`, senpi#7583/#8003); absent for a session no hold pauses.
+    pub hold: Option<Value>,
 }
 
 /// One session's views as the stream reads them.
@@ -156,6 +158,14 @@ pub fn derive_session_status(
         && let Ok(value) = serde_json::to_value(waiting)
     {
         record.insert("waiting".into(), value);
+    }
+    // senpi#7583: a paused session's row names the hold a peer cannot release first; a blocked-by-history hold
+    // (senpi#8003) carries its public data.
+    if terminal.is_none()
+        && entry.state == RpcSessionState::Open
+        && let Some(hold) = runtime.and_then(|runtime| runtime.hold.clone())
+    {
+        record.insert("hold".into(), hold);
     }
     record.insert("context".into(), Value::Object(entry.context.clone()));
     record
@@ -301,6 +311,32 @@ mod tests {
             None,
         );
         assert!(!closed_with_wait.contains_key("waiting"));
+        // senpi#8003/#8017: a paused session's row reports the blocked hold with its public data; a terminal row
+        // reports none.
+        let blocked = json!({"kind": "blocked_by_history", "key": "blocked-by-history", "since": "2026-12-02T00:00:00.000Z", "queueDepth": 1, "data": {"model": "faux/m", "refusals": 2, "since": "2026-12-02T00:00:00.000Z"}});
+        let held = derive_session_status(
+            &open,
+            Some(&SessionStatusRuntimeView {
+                hold: Some(blocked.clone()),
+                ..Default::default()
+            }),
+            0,
+            None,
+            None,
+        );
+        assert_eq!(held["status"], "idle");
+        assert_eq!(held["hold"], blocked);
+        let terminal_row = derive_session_status(
+            &open,
+            Some(&SessionStatusRuntimeView {
+                hold: Some(blocked),
+                ..Default::default()
+            }),
+            0,
+            Some(&closed),
+            None,
+        );
+        assert!(!terminal_row.contains_key("hold"));
     }
 
     #[test]

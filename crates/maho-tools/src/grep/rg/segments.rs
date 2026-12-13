@@ -4,7 +4,6 @@ use super::{
     enumerate::Candidate,
     json_rows::{FileRows, collect_segment_rows},
     paths::path_order,
-    prefix_pass::{MAX_FILE_BYTES, read_searchable_prefix},
     process::{check, run},
 };
 use crate::{definition::AbortSignal, grep::engine::*};
@@ -21,21 +20,9 @@ fn capped_limit(head: &Candidate) -> usize {
         .clamp(CAPPED_BATCH_SIZE, MAX_CAPPED_BATCH_SIZE) as usize
 }
 
-fn joins(previous: &[&Candidate], candidate: &Candidate, request: &GrepEngineRequest) -> bool {
-    let head = previous[0];
-    let max = MAX_FILE_BYTES as u64;
-    if head.size > max || candidate.size > max {
-        return false;
-    }
-    let under_cap = request.max_count.is_none() || previous.len() < capped_limit(head);
-    // Explicit files from any root share one rg launch; binary members stay out of its argv.
-    if head.root.file && candidate.root.file {
-        return under_cap;
-    }
-    !head.binary
-        && !candidate.binary
-        && std::sync::Arc::ptr_eq(&head.root, &candidate.root)
-        && under_cap
+// Every member is named by its absolute path, so files of any root or size may share a segment.
+fn joins(previous: &[&Candidate], request: &GrepEngineRequest) -> bool {
+    request.max_count.is_none() || previous.len() < capped_limit(previous[0])
 }
 
 pub struct SegmentPlan<'a> {
@@ -56,6 +43,7 @@ pub fn plan_segments<'a>(
     let mut segments: Vec<Vec<&Candidate>> = Vec::new();
     let mut room = 0usize;
     for candidate in ordered {
+        // Binary members never reach the segment's argv.
         let cost = if candidate.binary {
             0
         } else {
@@ -63,7 +51,7 @@ pub fn plan_segments<'a>(
         };
         let joined = segments
             .last()
-            .is_some_and(|previous| joins(previous, candidate, request) && cost <= room);
+            .is_some_and(|previous| joins(previous, request) && cost <= room);
         if let (true, Some(previous)) = (joined, segments.last_mut()) {
             previous.push(candidate);
             room -= cost;
@@ -91,9 +79,8 @@ fn admit_files(
     files: BTreeMap<String, FileRows<'_>>,
     request: &GrepEngineRequest,
     result: &mut GrepEngineResult,
-) -> Option<u32> {
+) {
     let mode = request.mode.unwrap_or(GrepMode::Content);
-    let mut last_committed = None;
     let mut segment_files: Vec<_> = files.into_values().collect();
     segment_files.sort_by(|a, b| path_order(&a.candidate.display, &b.candidate.display));
     for file in segment_files {
@@ -128,7 +115,6 @@ fn admit_files(
         if admitted_len == 0 {
             continue;
         }
-        last_committed = Some(file.candidate.ordinal);
         result.counts.files += 1;
         if let Some(total) = &mut result.counts.matches {
             *total += u32::try_from(admitted_len).unwrap_or(u32::MAX);
@@ -160,7 +146,10 @@ fn admit_files(
             }
         }
     }
-    last_committed
+}
+
+fn has_match(file: Option<&FileRows<'_>>) -> bool {
+    file.is_some_and(|file| file.rows.values().any(|row| !row.is_context))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,6 +174,11 @@ pub async fn search_segments(
             platform: None,
         },
     );
+    let cap_reached = |result: &GrepEngineResult| {
+        request
+            .max_count
+            .is_some_and(|max| admitted_count(mode, result) >= max)
+    };
     let mut matcher_ran = false;
     let pattern_args = || {
         let mut args = matcher.to_vec();
@@ -193,66 +187,50 @@ pub async fn search_segments(
     };
     for (segment_index, segment) in segments.iter().enumerate() {
         check(deadline, signal)?;
-        let last_ordinal = segment.last().map_or(0, |candidate| candidate.ordinal);
+        // One launch names every searchable file of the segment; rg reads each in full, streaming.
         let searchable: Vec<&Candidate> = segment
             .iter()
             .copied()
             .filter(|candidate| !candidate.binary)
             .collect();
-        let Some(&first) = searchable.first() else {
-            result.files_searched = last_ordinal;
-            continue;
-        };
-        let oversized = first.size > MAX_FILE_BYTES as u64;
-        let prefix = if oversized {
-            read_searchable_prefix(first, result, deadline, signal).await?
-        } else {
-            None
-        };
-        if oversized && prefix.is_none() {
-            result.files_searched = first.ordinal;
-            continue;
-        }
-        matcher_ran = true;
-        let output = if oversized {
-            run(
-                &pattern_args(),
-                Path::new(&request.cwd),
-                prefix,
-                deadline,
-                signal,
-            )
-            .await?
-        } else {
-            run(
+        let mut batch: BTreeMap<String, FileRows<'_>> = BTreeMap::new();
+        if let Some(&first) = searchable.first() {
+            matcher_ran = true;
+            let output = run(
                 &segment_flags(&searchable, &request.pattern, walk, matcher),
                 &first.root.cwd,
                 None,
                 deadline,
                 signal,
             )
-            .await?
-        };
-        check(deadline, signal)?;
-        let collected = collect_segment_rows(&output, &searchable, request, oversized)?;
-        // Nothing from a partially completed segment is visible before this point.
-        if oversized {
-            result.prefix_searched += 1;
+            .await?;
+            check(deadline, signal)?;
+            let collected = collect_segment_rows(&output, &searchable, request)?;
+            result.skipped_binary +=
+                u32::try_from(collected.segment_binary.len()).unwrap_or(u32::MAX);
+            batch = collected.files;
         }
-        result.skipped_binary += u32::try_from(collected.segment_binary.len()).unwrap_or(u32::MAX);
-        let last_committed = admit_files(collected.files, request, result);
-        result.files_searched = last_ordinal;
-        if let Some(max) = request.max_count
-            && admitted_count(mode, result) >= max
-        {
-            // A segment may have searched beyond the cap; only the admitted prefix counts.
-            if let Some(ordinal) = last_committed {
-                result.files_searched = ordinal;
+        // Commit in path order, one file at a time, so a cap leaves an exact ordered prefix.
+        for (index, candidate) in segment.iter().enumerate() {
+            let file = batch.remove(&candidate.display);
+            if let Some(file) = file {
+                admit_files(
+                    BTreeMap::from([(candidate.display.clone(), file)]),
+                    request,
+                    result,
+                );
             }
-            if segment_index + 1 < segments.len() {
+            result.files_searched = candidate.ordinal;
+            if !cap_reached(result) {
+                continue;
+            }
+            let rest = &segment[index + 1..];
+            if segment_index + 1 < segments.len()
+                || rest.iter().any(|next| has_match(batch.get(&next.display)))
+            {
                 result.limit_reached = true;
             }
-            break;
+            return Ok(());
         }
     }
     // An empty/all-skipped corpus must still report a malformed matcher, not a false no-match.
@@ -383,6 +361,119 @@ mod tests {
             .flatten()
             .map(|c| c.absolute.clone())
             .collect()
+    }
+
+    fn named(args: &[String]) -> &[String] {
+        match args.iter().position(|arg| arg == "--") {
+            Some(index) => &args[index + 2..],
+            None => &[],
+        }
+    }
+
+    /// senpi test/suite/regressions/8024-grep-rg-explicit-path-batches.test.ts, at the planning seam:
+    /// every candidate is named by its absolute path, so large files no longer split a batch of small ones.
+    #[test]
+    fn explicit_path_batches_keep_large_files_off_the_segment_boundary() {
+        let request = request("needle");
+        let walk = walker_flags(&request);
+        let matcher = matcher_flags(&request);
+        let mut candidates = tree_candidates(60, |i| format!("f{i}.txt"));
+        for index in [7, 23, 41] {
+            candidates[index].size = 4 * 1024 * 1024 + 10;
+        }
+        let segments = plan_segments(
+            &candidates,
+            &request,
+            &SegmentPlan {
+                walk: &walk,
+                matcher: &matcher,
+                budget: None,
+                platform: Some("linux"),
+            },
+        );
+        assert_eq!(segments.len(), 1, "small and large files share one launch");
+        let argv = segment_flags(&segments[0], &request.pattern, &walk, &matcher);
+        assert_eq!(named(&argv).len(), candidates.len());
+        for candidate in &candidates {
+            assert!(
+                argv.contains(&candidate.absolute.to_string_lossy().into_owned()),
+                "the segment names the candidate itself"
+            );
+        }
+        // rg searches a named file as-is, so no launch re-walks a root or whitelists a glob.
+        for root in candidates.iter().map(|candidate| &candidate.root.path) {
+            assert!(
+                !argv.contains(&root.to_string_lossy().into_owned()),
+                "no launch re-walks the root"
+            );
+        }
+        assert!(!argv.iter().any(|arg| arg == "!**/*"));
+        assert!(!argv.iter().any(|arg| arg == "--max-filesize"));
+    }
+
+    /// The same upstream test: the batch boundary follows the argv budget, not where large files fall.
+    #[test]
+    fn path_batches_are_bounded_by_the_argv_budget_only() {
+        let request = request("needle");
+        let walk = walker_flags(&request);
+        let matcher = matcher_flags(&request);
+        let mut candidates: Vec<_> = (0..63).map(|i| file_candidate(i, "f.txt")).collect();
+        for index in [7, 23, 41] {
+            candidates[index].size = 4 * 1024 * 1024 + 10;
+        }
+        // A budget that fits exactly ten path arguments per launch, whatever the platform limit is.
+        let per_launch = 10;
+        let path_cost = argument_cost(&candidates[0], "linux");
+        let base = command_line(
+            &segment_flags(&[&candidates[0]], "needle", &walk, &matcher),
+            "linux",
+        );
+        let budget = base + (per_launch - 1) * path_cost;
+        let segments = plan_segments(
+            &candidates,
+            &request,
+            &SegmentPlan {
+                walk: &walk,
+                matcher: &matcher,
+                budget: Some(budget),
+                platform: Some("linux"),
+            },
+        );
+        assert_eq!(segments.len(), candidates.len().div_ceil(per_launch));
+        assert_eq!(
+            segments[0].len(),
+            per_launch,
+            "a full batch is not split by where the large files fall"
+        );
+        assert_eq!(flatten(&segments).len(), candidates.len());
+        for segment in &segments {
+            let argv = segment_flags(segment, &request.pattern, &walk, &matcher);
+            assert!(command_line(&argv, "linux") <= budget);
+        }
+    }
+
+    /// A large file is searched in full by the same launch: no prefix pass, no size cap in argv.
+    #[test]
+    fn a_large_file_adds_no_prefix_launch() {
+        let request = request("needle");
+        let walk = walker_flags(&request);
+        let matcher = matcher_flags(&request);
+        let mut candidates: Vec<_> = (0..4).map(|i| file_candidate(i, "f.txt")).collect();
+        candidates[2].size = 9 * 1024 * 1024;
+        let segments = plan_segments(
+            &candidates,
+            &request,
+            &SegmentPlan {
+                walk: &walk,
+                matcher: &matcher,
+                budget: None,
+                platform: Some("linux"),
+            },
+        );
+        assert_eq!(segments.len(), 1);
+        let argv = segment_flags(&segments[0], &request.pattern, &walk, &matcher);
+        assert!(argv.iter().any(|arg| arg == "--no-mmap"));
+        assert_eq!(named(&argv).len(), 4);
     }
 
     #[test]
@@ -557,7 +648,7 @@ mod tests {
             segment_flags(&[&files[1]], "needle", &[], &[])
                 .last()
                 .cloned(),
-            Some(files[1].root.path.to_string_lossy().into_owned())
+            Some(files[1].absolute.to_string_lossy().into_owned())
         );
     }
 
@@ -589,7 +680,7 @@ mod tests {
 
     fn comparable(result: &GrepEngineResult) -> String {
         format!(
-            "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}",
+            "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}",
             result.matches,
             result
                 .file_counts
@@ -602,10 +693,10 @@ mod tests {
                 result.counts.exact
             ),
             result.files_searched,
+            result.files_total,
+            result.resume_after,
             result.limit_reached,
             result.per_file_limit_reached,
-            result.skipped_oversized,
-            result.prefix_searched,
             result.skipped_binary,
             result.missing_paths,
             result

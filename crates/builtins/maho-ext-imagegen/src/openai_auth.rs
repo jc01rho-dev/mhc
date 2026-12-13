@@ -55,8 +55,11 @@ async fn stored_key_without_catalog_model(
     })
 }
 
+/// `session_id` is the calling session (senpi#3924 `resolveConfiguredOpenAi(registry, sessionId)`),
+/// so the key belongs to the account that session's turns use; `None` resolves session-less.
 pub async fn resolve_configured_openai(
     registry: &dyn ImageGenAuthRegistry,
+    session_id: Option<&str>,
 ) -> Option<ConfiguredOpenAi> {
     let stored = registry.stored_openai_is_api_key();
     let model = registry.get_all().into_iter().find(|candidate| {
@@ -71,11 +74,16 @@ pub async fn resolve_configured_openai(
     };
     let source = registry.get_provider_auth_source("openai");
     let tier = openai_tier(stored, &model.base_url, source.as_deref())?;
-    let resolved = registry
-        .get_api_key_and_headers(&model)
-        .await
-        .ok()
-        .flatten()?;
+    let resolved = match session_id {
+        Some(session_id) => {
+            registry
+                .get_api_key_and_headers_for_session(&model, session_id)
+                .await
+        }
+        None => registry.get_api_key_and_headers(&model).await,
+    }
+    .ok()
+    .flatten()?;
     let base_url = non_empty(resolved.base_url.as_deref())
         .map_or_else(|| model.base_url.clone(), str::to_owned);
     let (api_key, headers) = credential_parts(Some(resolved))?;
