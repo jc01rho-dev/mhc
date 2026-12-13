@@ -1,17 +1,40 @@
 use maho_ext_config_reload::generated_shim_filter::exclude_generated_extension_shims;
 use std::fs;
 
+/// The seed step's own shim for a natively linked default: the banner plus its single re-export.
+fn seeded_shim(id: &str) -> String {
+    format!(
+        "{}export {{ default }} from \"builtin:{id}\";\n",
+        maho_core::generated_shim_banner::generated_shim_banner()
+    )
+}
+
 #[test]
 fn generated_global_shim_is_dropped() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join("extensions")).unwrap();
     let shim = root.path().join("extensions/diff.js");
-    fs::write(
-        &shim,
-        maho_core::generated_shim_banner::generated_shim_banner(),
-    )
-    .unwrap();
+    fs::write(&shim, seeded_shim("diff")).unwrap();
     assert!(exclude_generated_extension_shims(&[shim], root.path()).is_empty());
+}
+
+/// senpi test `2765-stale-generated-extension-shims.test.ts` (senpi#7625): the seed step writes only its own
+/// re-export, so a banner file that re-exports a relative path is the person's own extension and stays watched.
+#[test]
+fn a_banner_file_with_a_relative_reexport_is_the_users_own_extension() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("extensions")).unwrap();
+    let shim = root.path().join("extensions/diff.js");
+    let relative = format!(
+        "{}export {{ default }} from \"./my-diff.js\";\n",
+        maho_core::generated_shim_banner::generated_shim_banner()
+    );
+    fs::write(&shim, &relative).unwrap();
+    assert_eq!(
+        exclude_generated_extension_shims(std::slice::from_ref(&shim), root.path()),
+        [shim.clone()]
+    );
+    assert_eq!(fs::read_to_string(&shim).unwrap(), relative);
 }
 #[test]
 fn user_extension_passes_through() {
@@ -69,11 +92,7 @@ fn an_existing_default_named_extension_still_passes_through() {
 fn paths_outside_extensions_are_never_dropped() {
     let root = tempfile::tempdir().unwrap();
     let settings = root.path().join("settings.json");
-    fs::write(
-        &settings,
-        maho_core::generated_shim_banner::generated_shim_banner(),
-    )
-    .unwrap();
+    fs::write(&settings, seeded_shim("diff")).unwrap();
     assert_eq!(
         exclude_generated_extension_shims(std::slice::from_ref(&settings), root.path()),
         [settings]
