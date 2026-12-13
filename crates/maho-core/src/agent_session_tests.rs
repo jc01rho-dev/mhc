@@ -21574,7 +21574,6 @@ fn gated_tool_end_session() -> (
     AgentSession,
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 ) {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
@@ -21611,7 +21610,7 @@ fn gated_tool_end_session() -> (
     let marker_session = session.weak_accessor();
     let mut started = Some(started_tx);
     let mut release = Some(release_rx);
-    let mut fired = Some(fired_tx);
+    let fired = Some(fired_tx);
     extension.handlers.insert(
         maho_ext_api::EventKind::ToolExecutionEnd,
         vec![Arc::new(move |_, _| {
@@ -21648,14 +21647,16 @@ fn gated_tool_end_session() -> (
     futures::executor::block_on(async move {
         bound.set_extension_runner(runner).await;
     });
-    (session, started_rx, release_tx, fired_tx, fired_rx)
+    (session, started_rx, release_tx, fired_rx)
 }
 
 #[tokio::test(start_paused = true)]
 async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
-    let (session, started_rx, release_tx, _fired_tx, _fired_rx) = gated_tool_end_session();
+    let (session, started_rx, release_tx, _fired_rx) = gated_tool_end_session();
     let pending = session.extension_runner_snapshot();
-    let prompt = tokio::spawn(session.prompt("input", Default::default()));
+    let prompt_session = session.clone();
+    let prompt =
+        tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
     let started = tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
         .await
         .expect("handler bounded")
@@ -21671,8 +21672,10 @@ async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
 
 #[tokio::test(start_paused = true)]
 async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
-    let (session, started_rx, release_tx, _fired_tx, fired_rx) = gated_tool_end_session();
-    let prompt = tokio::spawn(session.prompt("input", Default::default()));
+    let (session, started_rx, release_tx, fired_rx) = gated_tool_end_session();
+    let prompt_session = session.clone();
+    let prompt =
+        tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
     let started = tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
         .await
         .expect("handler bounded")
