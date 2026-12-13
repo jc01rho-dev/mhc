@@ -21366,8 +21366,6 @@ mod request_prefix_admission {
         );
     }
 }
-// ---------------------------------------------------------------------------
-}
 
 // senpi#8003 blocked by history (row 56), ported from
 // test/suite/regressions/8003-blocked-by-history-session.test.ts.
