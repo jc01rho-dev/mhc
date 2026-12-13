@@ -1787,7 +1787,7 @@ impl ExtensionRunner {
         };
         let mut paths: Vec<String> = Vec::new();
         for (path, _) in self.handlers(EventKind::SessionStop) {
-            if !paths.iter().any(|known| *known == path) {
+            if !paths.contains(&path) {
                 paths.push(path);
             }
         }
@@ -3564,16 +3564,13 @@ async fn run_stop_session_handler(
     tokio::pin!(future);
     let cap = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(cap);
-    loop {
-        tokio::select! {
-            result = &mut future => return result,
-            () = &mut cap, if timeout_ms > 0 => {
-                signal.abort();
-                return Err(ExtensionFailure::new(format!(
-                    "session_stop handler timed out after {timeout_ms}ms"
-                )));
-            }
-            else => return future.await,
+    tokio::select! {
+        result = &mut future => result,
+        () = &mut cap, if timeout_ms > 0 => {
+            signal.abort();
+            Err(ExtensionFailure::new(format!(
+                "session_stop handler timed out after {timeout_ms}ms"
+            )))
         }
     }
 }
