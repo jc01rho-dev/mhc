@@ -101,20 +101,7 @@ pub fn worker_runtime_view(state: &Value) -> SessionStatusRuntimeView {
             .get("retryWait")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
         // senpi#7583: a worker's hold rides its last published state's `holds`.
-        hold: state
-            .get("holds")
-            .and_then(|holds| {
-                serde_json::from_value::<Vec<maho_core::engine_turn_hold::SessionHold>>(
-                    holds.clone(),
-                )
-                .ok()
-            })
-            .and_then(|holds| {
-                crate::session_row_hold::session_row_hold(
-                    &holds,
-                    state["pausedHeldInputCount"].as_u64().unwrap_or(0) as usize,
-                )
-            }),
+        hold: crate::session_row_hold::worker_state_row_hold(state),
     }
 }
 
