@@ -138,12 +138,10 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
         }
     };
     tokio::select! {
-        result = &mut exec_fut => {
-            let result = result;
+        finished = &mut exec_fut => {
             // exec_command finished before readiness was signalled: fall through to the asserts
             // below, which report the kill outcome directly.
-            let _ = &result;
-            return assert_descendant_killed(&marker, &held, result).await;
+            return assert_descendant_killed(&marker, &held, finished).await;
         }
         () = ready_wait => {}
     }
