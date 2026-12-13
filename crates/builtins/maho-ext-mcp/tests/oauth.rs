@@ -170,7 +170,7 @@ async fn missing_refresh_token_is_reported_before_discovery() {
     );
 }
 #[tokio::test]
-async fn refresh_does_not_retry_unclassified_token_errors() {
+async fn refresh_does_not_retry_a_refusal_that_is_not_transient() {
     use maho_ext_mcp::auth::{oauth_provider::McpOAuthProvider, token_store::McpTokenStore};
     use std::sync::{
         Arc,
@@ -235,8 +235,10 @@ async fn refresh_does_not_retry_unclassified_token_errors() {
     let result = manager.refresh().await;
     shutdown.send(()).unwrap();
     server.await.unwrap();
+    // senpi#7859: `invalid_request` is no RFC 6749 code that spends the grant or refuses the client, so the refusal
+    // asks for a new sign-in and keeps the record instead of being retried as a transient failure.
     assert!(
-        matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient)
+        matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -330,7 +332,7 @@ async fn concurrent_failed_refreshes_share_one_request_and_later_calls_retry() {
     server.await.unwrap();
     for result in [first, second, later] {
         assert!(
-            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient)
+            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
         );
     }
     assert_eq!(concurrent_hits, 1);

@@ -316,6 +316,15 @@ fn refused_error(
         OAuthRequestError::Flow(flow) => super::oauth_errors::describe_oauth_error(flow),
         other => other.to_string(),
     };
+    // The server's own RFC 6749 section 5.2 code survives the reclassification: a caller reads what was refused
+    // (senpi#7859) rather than only this port's summary of it.
+    let (oauth_error, oauth_error_description) = match error {
+        OAuthRequestError::Flow(flow) => (
+            flow.oauth_error.clone(),
+            flow.oauth_error_description.clone(),
+        ),
+        _ => (None, None),
+    };
     let (kind, text) = match failure {
         TokenEndpointFailure::GrantRejected => (
             OAuthFailureKind::InvalidGrant,
@@ -336,5 +345,8 @@ fn refused_error(
             ),
         ),
     };
-    OAuthRequestError::Flow(Box::new(OAuthFlowError::new(kind, text)))
+    let mut failure = OAuthFlowError::new(kind, text);
+    failure.oauth_error = oauth_error;
+    failure.oauth_error_description = oauth_error_description;
+    OAuthRequestError::Flow(Box::new(failure))
 }
