@@ -24627,52 +24627,6 @@ async fn switch_trust_fixture() -> SwitchTrustFixture {
     }
 }
 
-impl SwitchTrustFixture {
-    fn bind_ui(&self, answer: Option<&'static str>) -> AskedPrompts {
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        self.session.state().extension_ui_context = Some(Arc::new(AnsweringUi {
-            answer,
-            asked: asked.clone(),
-        }));
-        asked
-    }
-
-    async fn switch_into_other(&self) {
-        assert!(
-            self.session
-                .switch_session(&self.other_session)
-                .await
-                .expect("switch")
-        );
-        assert_eq!(self.session.cwd(), self.other);
-    }
-
-    fn trusted(&self) -> bool {
-        self.session
-            .with_settings_manager(|settings| settings.is_project_trusted())
-    }
-
-    fn has_other_skill(&self) -> bool {
-        self.session.loaded_skills().is_some_and(|loaded| {
-            loaded
-                .skills
-                .iter()
-                .any(|skill| skill.name == "other-skill")
-        })
-    }
-
-    fn store(&self) -> crate::trust_manager::ProjectTrustStore {
-        crate::trust_manager::ProjectTrustStore::new(&self.agent_dir)
-    }
-
-    async fn refresh_trust(&self) -> bool {
-        let actions = self.session.extension_context_actions();
-        maho_ext_api::ExtensionContextActions::refresh_project_trust(actions.as_ref())
-            .await
-            .expect("fresh trust read")
-    }
-}
-
 // senpi interactive `switchSession({ projectTrustContextFactory })`: a project nothing decided is asked with
 // the launch prompt's text and choices; a session-only answer trusts it for this host only (cache), and its
 // project code loads.
