@@ -729,32 +729,26 @@ fn push_block_end(
                 Some(ContentBlock::Text(text)) => text.text.clone(),
                 _ => String::new(),
             };
-            // block_index() drifts past the open block once a native part is appended; capture
-            // keeps the block's own index.
-            sink.push_with_hint(
-                AssistantMessageEvent::TextEnd {
-                    content_index: block_index(output),
-                    content,
-                    partial: output.clone(),
-                },
-                crate::utils::assistant_capture::CaptureHint::content_index(current_block.index),
-            );
+            // The open block's own index: block_index() drifts past it once a native part is
+            // appended, and consumers read content_index directly.
+            sink.push(AssistantMessageEvent::TextEnd {
+                content_index: current_block.index,
+                content,
+                partial: output.clone(),
+            });
         }
         CurrentBlockKind::Thinking => {
             let content = match output.content.get(current_block.index) {
                 Some(ContentBlock::Thinking(thinking)) => thinking.thinking.clone(),
                 _ => String::new(),
             };
-            // block_index() drifts past the open block once a native part is appended; capture
-            // keeps the block's own index.
-            sink.push_with_hint(
-                AssistantMessageEvent::ThinkingEnd {
-                    content_index: block_index(output),
-                    content,
-                    partial: output.clone(),
-                },
-                crate::utils::assistant_capture::CaptureHint::content_index(current_block.index),
-            );
+            // The open block's own index: block_index() drifts past it once a native part is
+            // appended, and consumers read content_index directly.
+            sink.push(AssistantMessageEvent::ThinkingEnd {
+                content_index: current_block.index,
+                content,
+                partial: output.clone(),
+            });
         }
     }
 }
@@ -857,16 +851,11 @@ fn handle_chunk(
                                 incoming_signature,
                             );
                         }
-                        sink.push_with_hint(
-                            AssistantMessageEvent::ThinkingDelta {
-                                content_index: block_index(output),
-                                delta: text,
-                                partial: output.clone(),
-                            },
-                            crate::utils::assistant_capture::CaptureHint::content_index(
-                                current_block.index,
-                            ),
-                        );
+                        sink.push(AssistantMessageEvent::ThinkingDelta {
+                            content_index: current_block.index,
+                            delta: text,
+                            partial: output.clone(),
+                        });
                     }
                     CurrentBlockKind::Text => {
                         if let Some(ContentBlock::Text(block)) =
@@ -888,16 +877,11 @@ fn handle_chunk(
                                 incoming_signature,
                             );
                         }
-                        sink.push_with_hint(
-                            AssistantMessageEvent::TextDelta {
-                                content_index: block_index(output),
-                                delta: text,
-                                partial: output.clone(),
-                            },
-                            crate::utils::assistant_capture::CaptureHint::content_index(
-                                current_block.index,
-                            ),
-                        );
+                        sink.push(AssistantMessageEvent::TextDelta {
+                            content_index: current_block.index,
+                            delta: text,
+                            partial: output.clone(),
+                        });
                     }
                 }
             }

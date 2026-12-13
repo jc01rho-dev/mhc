@@ -640,19 +640,10 @@ struct ContainmentWitness {
 
 #[cfg(unix)]
 fn start_containment_witness() -> Result<ContainmentWitness, String> {
-    use std::os::fd::FromRawFd;
-    let mut fds = [0; 2];
-    // SAFETY: fds points to two valid i32 slots for pipe2.
-    #[allow(unsafe_code)]
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    // SAFETY: both ends are fresh pipe descriptors owned by this call.
-    #[allow(unsafe_code)]
-    let read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
-    #[allow(unsafe_code)]
-    let write = unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) };
+    // std::io::pipe sets CLOEXEC on both ends on every Unix (pipe2 where it exists, pipe plus
+    // FD_CLOEXEC on macOS), so the descriptors stay out of unrelated children.
+    let (read, write) = std::io::pipe().map_err(|error| error.to_string())?;
+    let write = std::os::fd::OwnedFd::from(write);
     let reader = tokio::task::spawn_blocking(move || {
         // Await EOF directly on the read end: upstream spawns /bin/cat as the reader and
         // waits for its exit, which is exactly this kernel EOF event (all writers closed).

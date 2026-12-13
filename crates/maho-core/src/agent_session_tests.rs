@@ -6831,6 +6831,71 @@ async fn cycling_applies_the_favorite_entry_thinking_level() {
     );
 }
 
+/// senpi#3839: a favorite cycle that the `model_select` hook pushes over the target's budget must leave the active
+/// model's thinking level and the session history as they were.
+#[tokio::test]
+async fn a_cycle_rejected_after_model_select_leaves_thinking_and_history_alone() {
+    let (session, models) =
+        reasoning_faux_session(vec![("think-1", 128_000), ("think-2", 128_000)]);
+    session.state().uses_default_stream_function = false;
+    session.set_session_thinking_level(ModelThinkingLevel::High);
+    session.set_favorite_models(
+        models
+            .iter()
+            .map(|model| SessionModelEntry {
+                model: model.clone(),
+                thinking_level: (model.id == "think-2").then_some(ThinkingLevel::Low),
+                thinking_selection: None,
+                service_tier: None,
+            })
+            .collect(),
+    );
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:model-select-growth>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::ModelSelect,
+        vec![Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::ModelSelect(
+                    maho_ext_api::ModelSelectEventResult {
+                        system_prompt: Some(Some("large ".repeat(400_000))),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let before = session.with_session_manager(|manager| manager.entries().len());
+    let selection_before = session.thinking_selection();
+
+    let result = session.cycle_model(true).await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(session.model().id, "think-1");
+    assert_eq!(session.thinking_level(), ModelThinkingLevel::High);
+    assert_eq!(session.thinking_selection(), selection_before);
+    let appended: Vec<String> = session
+        .with_session_manager(|manager| manager.entries())
+        .into_iter()
+        .skip(before)
+        .filter_map(|entry| entry["type"].as_str().map(str::to_owned))
+        .filter(|kind| kind == "model_change" || kind == "thinking_level_change")
+        .collect();
+    assert!(appended.is_empty(), "{appended:?}");
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn cycling_to_a_single_inadmissible_alternative_surfaces_the_budget_error() {
     let (session, models) =
@@ -8161,7 +8226,7 @@ async fn the_turn_deadline_stops_a_held_run_and_releases_its_handlers() {
 }
 
 #[tokio::test]
-async fn unbound_reload_keeps_flag_values_and_skips_session_start() {
+async fn unbound_reload_keeps_flag_values_and_still_starts_the_rebuilt_extensions() {
     let session = test_session();
     let starts = Arc::new(Mutex::new(0_usize));
     let mut extension = maho_ext_api::LoadedExtension::new(
@@ -8206,7 +8271,72 @@ async fn unbound_reload_keeps_flag_values_and_skips_session_start() {
         .as_ref()
         .and_then(|runner| runner.runtime.get_flag("no-ask-user"));
     assert_eq!(flag, Some(FlagValue::Boolean(true)));
-    assert_eq!(*lock(&starts), 0);
+    // senpi#8095 / #7546: a headless reload emits session_start { reason: "reload" } on the rebuilt runner.
+    assert_eq!(*lock(&starts), 1);
+    session.dispose().await;
+}
+
+/// senpi#7546: the surviving runner of a failed reload starts again with `session_start { reason: "reload" }`.
+#[tokio::test]
+async fn a_failed_reload_restarts_the_surviving_runner_with_a_reload_session_start() {
+    let session = test_session();
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:reload-recovery>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let seen = reasons.clone();
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionStart,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::SessionStart(start) = event {
+                lock(&seen).push(start.reason);
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    // A bound runtime factory lets reload get past the recreation check and reach the resource load.
+    let retained = extension.clone();
+    let mut runner = maho_ext_host::ExtensionRunner::new(
+        vec![extension],
+        Default::default(),
+        Default::default(),
+        test_extension_context(&session),
+    );
+    runner.set_runtime_factory(Arc::new(move |context| {
+        let extension = retained.clone();
+        Box::pin(async move {
+            Ok(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                context,
+            ))
+        })
+    }));
+    session.set_extension_runner(runner).await;
+
+    // An npm source whose name climbs out of the package install root is refused while its path is
+    // computed (no network, no npm), so the resource load fails before the runner swap and reload
+    // takes the Err branch: the surviving runner starts again and the error is returned.
+    session.set_resource_loader_inputs(crate::resource_loader::ResourceLoaderInputs {
+        additional_extension_paths: vec!["npm:../../outside".to_owned()],
+        ..Default::default()
+    });
+    let error = session.reload().await.expect_err("resource load fails");
+
+    assert!(!error.is_empty());
+    // Only the resource-load Err branch emits this start: an earlier refusal (no factory) emits none,
+    // and a load that succeeded would have returned Ok.
+    assert_eq!(*lock(&reasons), vec![maho_ext_api::SessionReason::Reload]);
+    // The surviving runner was never invalidated: its runtime is still active.
+    let runner = session.extension_runner.lock().await.clone();
+    let runner = runner.expect("the surviving runner is still installed");
+    assert!(
+        runner.runtime.assert_active().is_ok(),
+        "the surviving runtime must not be stale"
+    );
     session.dispose().await;
 }
 
@@ -16771,6 +16901,57 @@ async fn provider_overflow_recovers_when_proactive_compaction_is_disabled() {
         StopReason::Stop
     );
     assert_eq!(session.compaction_state().status(), "completed");
+}
+
+/// senpi#8071 "performs zero automatic compaction and zero retry attempts on a FixedOverheadOverflowError":
+/// the fixed overhead cannot be compacted away, so the turn ends instead of looping. The refusal also
+/// carries the provider's context-window phrase, so only the fixed-overhead classifier keeps it out
+/// of the compact-and-retry loop.
+#[tokio::test]
+async fn fixed_overhead_overflow_neither_compacts_nor_retries() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("senpi:no-turn-retry:Fixed request overhead (system prompt ~40000 tokens + tool schemas ~200000 tokens = about 240000 tokens) exceeds the model's context window (200000 tokens); compaction cannot reduce it. Disable unused tools or connectors, reduce the system prompt, or switch to a model with a larger context window.".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(vec![failed], 2);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"enabled":true,"keepRecentTokens":1,"reserveTokens":0}),
+        )]))
+    });
+    let counts = Arc::new(Mutex::new((0usize, 0usize)));
+    let captured = counts.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| match event {
+        AgentSessionEvent::CompactionStart { .. } => lock(&captured).0 += 1,
+        AgentSessionEvent::AutoRetryStart { .. } => lock(&captured).1 += 1,
+        _ => {}
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("hello", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("prompt");
+    assert_eq!(*lock(&counts), (0, 0));
+    let messages = session.messages();
+    let final_error = messages
+        .iter()
+        .find_map(|message| {
+            message.as_assistant().filter(|assistant| {
+                assistant
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|error| error.contains("Fixed request overhead"))
+            })
+        })
+        .expect("the turn ends with the stated cause");
+    assert_eq!(final_error.stop_reason, StopReason::Error);
 }
 
 #[tokio::test]
