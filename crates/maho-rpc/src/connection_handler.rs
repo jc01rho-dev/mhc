@@ -731,6 +731,17 @@ pub fn build_rpc_session_state_with_dialogs(
     if let Some(turn_id) = session.current_turn_id() {
         state["currentTurnId"] = turn_id.into();
     }
+    // senpi#8003: present while two policy refusals in a row on one model hold automatic turns on the history.
+    if let Some(blocked) = session.blocked_by_history()
+        && let Ok(value) = serde_json::to_value(blocked)
+    {
+        state["blockedByHistory"] = value;
+    }
+    // senpi#7583/#8017: the worker publishes its row hold in its state snapshot (upstream `snapshot.hold` rides
+    // above the state; the fork's snapshot carries the state only, so the status source reads it here).
+    if let Some(hold) = crate::session_row_hold::live_row_hold(session) {
+        state["hold"] = hold;
+    }
     if let Some(context_usage) = session.get_context_usage() {
         state["contextUsage"] = serde_json::json!({"tokens":context_usage.tokens,"contextWindow":context_usage.context_window,"percent":context_usage.percent});
     }
@@ -756,7 +767,7 @@ pub fn build_rpc_session_state_with_dialogs(
 }
 /// The classic `get_protocol_info` capabilities that precede the tool-runtime and negotiated ones (senpi
 /// connection-handler.ts), `entries_tail` last.
-const CLASSIC_CAPABILITIES: [&str; 21] = [
+const CLASSIC_CAPABILITIES: [&str; 22] = [
     "multi_session",
     crate::custom_capability::SNAPSHOT_CURSOR_CAPABILITY,
     crate::custom_capability::UI_ANSWER_LEDGER_CAPABILITY,
@@ -778,6 +789,8 @@ const CLASSIC_CAPABILITIES: [&str; 21] = [
     crate::custom_capability::RESUME_SESSION_CAPABILITY,
     crate::custom_capability::PERSON_INPUTS_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
+    // `admit_external_message { deliverAs: "notice" }`: a delivery that never starts or adds a turn (senpi#7964).
+    crate::custom_capability::DELIVERY_NOTICE_CAPABILITY,
 ];
 /// The abort an `abort` / `interrupt` runs: with `keepQueued` the input queued behind the ended run starts the next
 /// turn (senpi#7861).
@@ -1182,21 +1195,71 @@ async fn run_prompt_command(
             unknown_command_as_text: unknown_command_as_text.unwrap_or(false),
             ..Default::default()
         };
+        // senpi#8057/#8061: a `prompt` answers `queued` before its preflight runs the turn, so the request settles
+        // while the preparation continues. A draining host keeps such a session and, once the handoff grace passed,
+        // abandons the preparation: it is cancelled before the turn can start, nothing of it is recorded, and the
+        // client is answered `handoff_preflight_expired` instead of losing it.
+        let preflights = crate::prompt_preflights::current_session_preflights();
+        let cancel = std::sync::Arc::new(crate::prompt_preflights::PreflightCancel::default());
+        // The failure answers its requester only (a `response` record is delivered to the connection in scope), and the
+        // drain that abandons the preflight runs outside that scope, so the requester is captured here.
+        let requester = crate::multi_session_host::CURRENT_CONNECTION
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        let ticket = preflights.as_ref().map(|preflights| {
+            let cancellation = std::sync::Arc::clone(&cancel);
+            let abandoned_sink = sink.clone();
+            let response = crate::prompt_preflights::preflight_abandoned_response(
+                command.id.as_deref(),
+                command.session_id.as_deref(),
+            );
+            std::sync::Arc::new(preflights.track(move || {
+                cancellation.abort();
+                // The abandoned prompt never answers for itself: its failure is on the wire now.
+                if let Some(sink) = abandoned_sink {
+                    crate::multi_session_host::CURRENT_CONNECTION
+                        .sync_scope(requester, || sink(response));
+                }
+            }))
+        });
         let result = match options {
             Err(error) => Err(error),
             Ok(mut options) => {
+                if preflights.is_some() {
+                    options.preflight_abort = Some(cancel.signal());
+                }
+                // The turn start claims the ticket atomically: a drain that abandoned first wins (the prompt then fails
+                // as abandoned), otherwise the abandonment finds the ticket settled and cuts nothing short.
+                if let Some(ticket) = &ticket {
+                    let claiming = std::sync::Arc::clone(ticket);
+                    options.preflight_claim =
+                        Some(std::sync::Arc::new(move || claiming.try_settle()));
+                }
                 if let Some(sink) = sink {
                     let admitted = admitted.clone();
                     let id = command.id.clone();
                     let session_id = command.session_id.clone();
+                    let settle = ticket.clone();
                     options.prompt_admitted = Some(std::sync::Arc::new(move |disposition| {
                         if admitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
                             return;
                         }
                         let disposition = match disposition {
-                            maho_core::agent_session::PromptDisposition::Started => "started",
+                            maho_core::agent_session::PromptDisposition::Started => {
+                                // The turn is running: the drain may no longer abandon this prompt.
+                                if let Some(ticket) = &settle {
+                                    ticket.settle();
+                                }
+                                "started"
+                            }
                             maho_core::agent_session::PromptDisposition::Queued => "queued",
-                            maho_core::agent_session::PromptDisposition::Handled => "handled",
+                            maho_core::agent_session::PromptDisposition::Handled => {
+                                if let Some(ticket) = &settle {
+                                    ticket.settle();
+                                }
+                                "handled"
+                            }
                         };
                         let mut record = serde_json::json!({"type":"response","command":"prompt","success":true,"data":{"disposition":disposition}});
                         if let Some(id) = &id {
@@ -1213,6 +1276,11 @@ async fn run_prompt_command(
             }
         };
         if admitted.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        // senpi client-input-handler.ts: an abandoned preflight was already answered with its failure; the prompt's
+        // own future unwinds without a second answer (senpi `if (cancel.signal.aborted) return`).
+        if cancel.signal().aborted() || ticket.as_ref().is_some_and(|ticket| ticket.abandoned()) {
             return None;
         }
         // senpi client-input-handler: a refusal carries its own error code and data so a client can
@@ -1817,6 +1885,8 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::AttachSession{..}|RpcCommandBody::ReleaseAttachment|RpcCommandBody::ReclaimSession{..}=>{let kind=match &command.body{RpcCommandBody::AttachSession{..}=>"attach_session",RpcCommandBody::ReleaseAttachment=>"release_attachment",_=>"reclaim_session"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:format!("Unknown command: {kind}"),error_code:None,error_data:None}});},
         RpcCommandBody::SubscribeSessions|RpcCommandBody::UnsubscribeSessions=>{let kind=if matches!(command.body,RpcCommandBody::SubscribeSessions){"subscribe_sessions"}else{"unsubscribe_sessions"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:format!("Unknown command: {kind}"),error_code:None,error_data:None}});},
         RpcCommandBody::ListSessions{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"list_sessions".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: list_sessions".into(),error_code:None,error_data:None}}),
+        // senpi: a classic binding carries no agent-directory session store, so there is nothing to retire by id.
+        RpcCommandBody::RetireSession{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"retire_session".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: retire_session".into(),error_code:None,error_data:None}}),
         // senpi: only a multi-session host tracks attachments per connection; the classic handler has no such command.
         RpcCommandBody::Warm{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"warm".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: warm".into(),error_code:None,error_data:None}}),
         RpcCommandBody::DetachConnection=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"detach_connection".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: detach_connection".into(),error_code:None,error_data:None}}),
@@ -2231,8 +2301,17 @@ impl maho_ext_api::ExtensionUi for RpcExtensionUi {
         options: &'a [String],
         opts: maho_ext_api::ExtensionUiDialogOptions,
     ) -> maho_ext_api::UiFuture<'a, Option<String>> {
-        self.ask(&opts,None,serde_json::json!({"method":"select","title":title,"options":options,"timeout":opts.timeout_ms}),|response|{
-            if response["cancelled"].as_bool()==Some(true){None}else{response["value"].as_str().map(str::to_owned)}
+        // senpi#1783: a login's stable option ids ride beside the labels, in the same order, and only when given.
+        let mut frame = serde_json::json!({"method":"select","title":title,"options":options,"timeout":opts.timeout_ms});
+        if let Some(option_ids) = opts.option_ids.as_deref().filter(|ids| !ids.is_empty()) {
+            frame["optionIds"] = serde_json::json!(option_ids);
+        }
+        self.ask(&opts, None, frame, |response| {
+            if response["cancelled"].as_bool() == Some(true) {
+                None
+            } else {
+                response["value"].as_str().map(str::to_owned)
+            }
         })
     }
     fn confirm<'a>(
@@ -4161,7 +4240,8 @@ mod new_session_tests {
                 "session_model_scope",
                 "resume_session",
                 "person_inputs",
-                "entries_tail"
+                "entries_tail",
+                "delivery_notice"
             ]
         );
         let open = serde_json::to_value(

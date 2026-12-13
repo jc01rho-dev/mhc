@@ -7,6 +7,10 @@ pub mod bash_executor;
 pub mod bash_sandbox;
 pub mod bounded_realpath;
 pub mod credential_proxy_holds;
+/// The darwin process table read without a `ps` child (senpi#8068): declared for macOS builds and for tests, so
+/// its parsers and self-check run on Linux too.
+#[cfg(any(target_os = "macos", test))]
+pub mod darwin_process_table;
 pub mod definition;
 pub mod edit;
 pub mod edit_diff;
@@ -15,6 +19,8 @@ pub mod file_mutation_queue;
 pub mod filesystem_policy;
 pub mod find;
 pub mod grep;
+/// The macOS host PATH merge from path_helper's `/etc/paths` and `/etc/paths.d` (senpi#8030, senpi#8027).
+pub mod host_system_path;
 pub mod index;
 pub mod json_usize;
 pub mod kernel_process_identity;
