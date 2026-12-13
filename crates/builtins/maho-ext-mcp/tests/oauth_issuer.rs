@@ -7,8 +7,8 @@ use axum::{
 };
 use maho_ext_mcp::auth::{
     oauth::{
-        OAuthRequestError, OAuthServerInfo, begin_authorization, client_credentials_grant,
-        complete_authorization, reset_discovery_cache,
+        OAuthRequestError, OAuthServerInfo, begin_authorization, begin_authorization_forced,
+        client_credentials_grant, complete_authorization, reset_discovery_cache,
     },
     oauth_errors::OAuthFailureKind,
     oauth_issuer::{
@@ -749,13 +749,20 @@ async fn the_code_is_redeemed_at_the_authorization_server_the_sign_in_started_wi
     .await
     .unwrap();
 
+    // The fixture records each request's path, so the flow's own tenant path proves which server was asked: the
+    // re-discovered `/other` would have shown up as `/other/token`.
+    let issuer_path = url::Url::parse(&fixture.issuer)
+        .unwrap()
+        .path()
+        .trim_end_matches('/')
+        .to_owned();
     let token_paths: Vec<String> = fixture
         .requests()
         .into_iter()
         .filter(|(path, _)| path.ends_with("/token"))
         .map(|(path, _)| path)
         .collect();
-    assert_eq!(token_paths, vec![format!("{}/token", fixture.issuer)]);
+    assert_eq!(token_paths, vec![format!("{issuer_path}/token")]);
     let record = fixture.store().read().unwrap().unwrap();
     assert_eq!(record.issuer.as_deref(), Some(fixture.issuer.as_str()));
     assert_eq!(record.access_token.as_deref(), Some("new-access"));
@@ -834,9 +841,10 @@ async fn a_second_flow_does_not_replace_the_verifier_the_approving_sign_in_redee
     begin_authorization(&mut other, &fixture.client)
         .await
         .unwrap();
+    let other_verifier = other.code_verifier().unwrap();
     assert_eq!(
         fixture.store().read().unwrap().unwrap().code_verifier,
-        Some(other.code_verifier().unwrap())
+        Some(other_verifier.clone())
     );
 
     complete_authorization(
@@ -860,7 +868,7 @@ async fn a_second_flow_does_not_replace_the_verifier_the_approving_sign_in_redee
         .map(|(_, value)| value.into_owned())
         .expect("the exchange carries a verifier");
     assert_eq!(verifier, own);
-    assert_ne!(verifier, other.code_verifier().unwrap());
+    assert_ne!(verifier, other_verifier);
 }
 
 /// senpi#7827: a spent flow's verifier is not redeemable again, and the exchange leaves stored tokens alone.
@@ -960,7 +968,8 @@ async fn a_completed_exchange_promotes_the_staged_client() {
         Some(&fixture.issuer),
     )
     .unwrap();
-    let begin = begin_authorization(&mut flow, &fixture.client)
+    // The signed-in grant's tokens must not short-circuit this flow: it is a re-registration of its own client.
+    let begin = begin_authorization_forced(&mut flow, &fixture.client)
         .await
         .unwrap();
     let state = begin
