@@ -315,6 +315,7 @@ mod tests {
                 vec!["gw/gpt-6.1-sol".into()],
             )]),
             events: Vec::new(),
+            revert_policy: FallbackRevertPolicy::Turn,
         };
         let mut controller = RetryFallbackController::new(
             deps,
