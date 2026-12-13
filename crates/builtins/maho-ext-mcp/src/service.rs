@@ -1427,8 +1427,10 @@ impl McpService {
         self.connections.get(name).cloned().ok_or_else(|| {
             crate::errors::McpError::new(
                 crate::errors::McpErrorKind::Connect,
+                // Upstream `#entryForName` answers `Unknown MCP server: <name>`; the removal it can mean is named
+                // after it so an operator reads both what happened and why nothing was reconnected (senpi#7498).
                 format!(
-                    "MCP server {name} is no longer configured; there is nothing to reconnect."
+                    "Unknown MCP server: {name} (it is no longer configured; there is nothing to reconnect)."
                 ),
             )
             .into()
