@@ -155,6 +155,128 @@ fn registration_entry(
     }
 }
 
+struct CapturingRegistrar {
+    tools: Mutex<Vec<ToolDefinition>>,
+}
+impl McpToolRegistrar for CapturingRegistrar {
+    fn get_active_tools(&self) -> Result<Vec<String>, ExtensionFailure> {
+        Ok(Vec::new())
+    }
+    fn set_active_tools(&self, _: Vec<String>) -> Result<(), ExtensionFailure> {
+        Ok(())
+    }
+    fn register_tool(&self, tool: ToolDefinition) -> Result<(), ExtensionFailure> {
+        self.tools.lock().unwrap().push(tool);
+        Ok(())
+    }
+    fn register_tool_with_renderers(
+        &self,
+        tool: ToolDefinition,
+        _: maho_ext_mcp::tool_registrar::McpToolRenderers,
+    ) -> Result<(), ExtensionFailure> {
+        self.register_tool(tool)
+    }
+}
+
+/// Review (MEDIUM): a server collected under `resourceTemplates` survives the cache round trip and reaches the
+/// session as a resource server whose template list tool shows the collected template.
+#[tokio::test]
+async fn collected_templates_reach_the_session_through_the_cache_round_trip() {
+    use maho_ext_api::{AbortSignal, ToolCall, ToolContent};
+    use maho_ext_mcp::catalog_cache::{
+        McpCachedServerCatalog, normalize_cache_file, write_mcp_cached_server,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let collected = McpCachedServerCatalog {
+        modern: false,
+        config_hash: "hash".into(),
+        credential_identity: None,
+        fetched_at: 1.0,
+        tools: vec![json!({"name": "present", "inputSchema": {"type": "object"}})],
+        resources: Vec::new(),
+        resource_templates: vec![
+            json!({"uriTemplate": "fixture://template/{id}", "name": "Fixture"}),
+        ],
+        prompts: Vec::new(),
+        instructions: None,
+    };
+    write_mcp_cached_server(root.path(), "fx", collected).unwrap();
+    let file = std::fs::read_to_string(root.path().join("cache/mcp-cache.json")).unwrap();
+    assert!(file.contains("resourceTemplates"), "{file}");
+    let normalized =
+        normalize_cache_file(&serde_json::from_str::<serde_json::Value>(&file).unwrap());
+    let mut config = config();
+    config
+        .servers
+        .insert("fx".into(), server("fx", Exposure::Direct));
+    let registrar = Arc::new(CapturingRegistrar {
+        tools: Mutex::new(Vec::new()),
+    });
+    let mut entry = registration_entry("fx", root.path(), Some(normalized.servers["fx"].clone()));
+    // A resource server is built only over a live client, so the cached entry rides a connected legacy server.
+    let connection = ServerConnection::new(
+        "fx",
+        McpServerConfig {
+            enabled: Some(true),
+            transport: Some(Transport::Stdio),
+            command: Some(crate::support::node()),
+            args: Some(vec![
+                "-e".into(),
+                crate::support::legacy_template_server("[]"),
+            ]),
+            connect_timeout_ms: Some(5000.0),
+            ..Default::default()
+        },
+        None,
+        entry.logger.clone(),
+    );
+    connection
+        .connect()
+        .await
+        .expect("the legacy server connects");
+    entry.connection = connection.clone();
+    let mut registry = maho_ext_mcp::expose::tier_b::McpTierBRegistry::default();
+    let registration = register_direct_mcp_tools(
+        registrar.clone(),
+        &config,
+        vec![entry],
+        None,
+        &mut registry,
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("the cached server registers");
+    assert!(registration.resource_servers.iter().any(|entry| {
+        entry.server == "fx"
+            && entry
+                .resource_templates
+                .iter()
+                .any(|template| template["uriTemplate"] == "fixture://template/{id}")
+    }));
+    let template_tool = registrar
+        .tools
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|tool| tool.name == "mcp_list_resource_templates")
+        .expect("the template tool is registered for the cached server")
+        .clone();
+    let list = (template_tool.execute)(ToolCall {
+        id: "t1",
+        params: json!({"server": "fx"}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(&list.content[0], ToolContent::Text { text, .. } if text.contains("fixture://template/{id}"))
+    );
+    connection.dispose().await.expect("dispose");
+}
+
 #[tokio::test]
 async fn unconnected_server_without_cache_does_not_log_filter_warning() {
     let root = tempfile::tempdir().unwrap();
@@ -194,6 +316,7 @@ async fn cached_server_filtered_to_zero_still_logs_server_name_warning() {
         fetched_at: 0.0,
         tools: vec![json!({"name":"present", "inputSchema":{"type":"object"}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };

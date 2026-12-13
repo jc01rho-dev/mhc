@@ -164,6 +164,22 @@ async fn run_elicitation_form(
     .await
 }
 
+/// Review (LOW): a form accept without `content` on the wire is a processing error for the presenter authority;
+/// an empty form still accepts with its (empty) content object, which is what goes back out.
+/// URL-mode accepts never travel as a content-carrying form accept (their senders drop the field instead).
+#[test]
+fn a_form_accept_without_content_is_rejected() {
+    assert!(serde_json::from_value::<MrtrInputResponse>(json!({"action": "accept"})).is_err());
+    let empty =
+        serde_json::from_value::<MrtrInputResponse>(json!({"action": "accept", "content": {}}))
+            .expect("an empty form accept still carries its content object");
+    assert!(empty.accepted());
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap(),
+        json!({"action": "accept", "content": {}})
+    );
+}
+
 /// Upstream case: `rejects invalid calendar defaults (%s)` in `modern-mrtr-consent.test.ts`
 #[test]
 fn rejects_invalid_calendar_defaults() {
@@ -462,4 +478,53 @@ async fn invalid_field_values_require_re_entry_and_cannot_submit_partial_data() 
         }
     );
     assert_eq!(ui.input_calls(), 2);
+}
+
+/// Review MEDIUM: the collector's boolean branch accepts yes/no/y/n (any case, trimmed) as data, and an
+/// unrecognized answer is invalid input that fails the form — never a fabricated `false`.
+#[tokio::test]
+async fn boolean_answers_accept_yes_no_spellings_and_reject_garbage() {
+    for (answer, expected) in [
+        ("Yes", true),
+        ("yes", true),
+        ("y", true),
+        ("Y", true),
+        (" true ", true),
+        ("No", false),
+        ("no", false),
+        ("n", false),
+        ("False", false),
+    ] {
+        let ui = ScriptedUi::new(vec!["Continue", answer, "Submit"], vec![]);
+        let result = run_elicitation_form(
+            ui.clone(),
+            "question",
+            json!({
+                "properties": { "flag": { "type": "boolean" } },
+                "required": ["flag"]
+            }),
+        )
+        .await
+        .unwrap();
+        let expected_content = serde_json::Map::from_iter([("flag".into(), json!(expected))]);
+        assert_eq!(
+            result,
+            MrtrInputResponse::Accept {
+                content: expected_content
+            },
+            "answer {answer:?}"
+        );
+    }
+    let ui = ScriptedUi::new(vec!["Continue", "maybe", "Submit"], vec![]);
+    let result = run_elicitation_form(
+        ui,
+        "question",
+        json!({
+            "properties": { "flag": { "type": "boolean" } },
+            "required": ["flag"]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, MrtrInputResponse::Cancel);
 }

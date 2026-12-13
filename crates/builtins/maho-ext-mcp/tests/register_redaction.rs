@@ -118,6 +118,7 @@ async fn tool_exec_error_text_redacts_resolved_values() {
         fetched_at: 0.0,
         tools: vec![json!({"name": "tool", "inputSchema": {"type": "object"}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };

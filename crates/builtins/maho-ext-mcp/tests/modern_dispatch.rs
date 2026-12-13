@@ -457,11 +457,14 @@ async fn does_not_downgrade_a_recognized_modern_error_to_sdk_initialize() {
 /// createMcpRequestClient / elicitationEnabled plumbing (modern/client.ts: `new Client(..., { capabilities:
 /// mcpClientCapabilities(legacyEligible) })` with `legacyEligible = legacyMcpFormEligible(uiProvider,
 /// elicitationEnabled)`): through the real dispatch path, a disabled connection advertises no elicitation
-/// capability in `initialize`, an enabled one advertises `{ elicitation: {} }`. Not an upstream it() case.
+/// capability in `initialize`, an enabled one advertises `{ elicitation: { form: {}, url: {} } }`. Not an upstream it() case.
 #[tokio::test]
 async fn elicitation_enabled_reaches_the_legacy_initialize_capabilities_through_dispatch() {
     tokio::time::timeout(BOUND, async {
-        for (enabled, capabilities) in [(false, json!({})), (true, json!({"elicitation": {}}))] {
+        for (enabled, capabilities) in [
+            (false, json!({})),
+            (true, json!({"elicitation": {"form": {}, "url": {}}})),
+        ] {
             let (url, stop, wire, _gets) = legacy_stub(Discover::MethodNotFound).await;
             let root = tempfile::tempdir().unwrap();
             let mut connection =

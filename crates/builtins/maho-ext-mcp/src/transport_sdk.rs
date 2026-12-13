@@ -40,7 +40,7 @@ pub enum McpTransportSpec {
 }
 type Reply = oneshot::Sender<Result<Value, McpError>>;
 pub struct McpClient {
-    server: String,
+    pub(crate) server: String,
     io: ClientTransport,
     pending: Arc<Mutex<BTreeMap<u64, Reply>>>,
     next_id: AtomicU64,
@@ -1704,6 +1704,7 @@ impl McpClient {
     fn legacy_initialize_params(&self) -> Value {
         let capabilities = crate::elicitation::mcp_client_capabilities(
             self.protocol.legacy_form_eligible().unwrap_or(true),
+            !self.protocol.private_forms.load(Ordering::Acquire),
         );
         json!({"protocolVersion":crate::modern::era::LATEST_PROTOCOL_VERSION,"capabilities":capabilities,"clientInfo":mcp_client_info()})
     }
@@ -1963,6 +1964,21 @@ impl McpClient {
         self: &Arc<Self>,
         ui: Option<Arc<dyn maho_ext_api::ExtensionUi>>,
     ) -> tokio::task::JoinHandle<()> {
+        // Upstream `configureMcpElicitation`: a host UI registers the legacy URL consenter on this client, so a
+        // `-32042` tool error can show the same consent dialog (`call_mcp_tool_request` answers it).
+        if let Some(ui) = &ui
+            && crate::form_types::private_mcp_forms(ui).is_none()
+        {
+            crate::elicitation::register_legacy_url_consent(
+                self,
+                crate::elicitation::legacy_url_consent_for_ui(
+                    ui.clone(),
+                    self.server.clone(),
+                    crate::auth::challenge_login::system_browser_opener(),
+                    Duration::from_millis(crate::elicitation::MCP_ELICITATION_TIMEOUT_MS),
+                ),
+            );
+        }
         let mut requests = self.notifications.subscribe();
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
