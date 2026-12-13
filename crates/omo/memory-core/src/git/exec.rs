@@ -188,7 +188,7 @@ const NO_FSMONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
 /// chmod afterwards; the store an older version left readable is repaired on open
 /// (`repo_config_defaults::ensure_repo_config_defaults`). Windows has no such modes.
 #[cfg(unix)]
-const OWNER_ONLY_UMASK: libc::mode_t = 0o077;
+pub(crate) const OWNER_ONLY_UMASK: libc::mode_t = 0o077;
 
 fn with_no_fsmonitor(caller_argv: &[String]) -> Vec<String> {
     NO_FSMONITOR

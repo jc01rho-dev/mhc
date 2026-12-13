@@ -286,3 +286,41 @@ fn given_a_walk_that_fails_when_defaults_are_ensured_then_the_marker_is_not_reco
         "an incomplete walk leaves the marker unset so the next open retries"
     );
 }
+
+#[test]
+fn given_a_store_under_umask_022_when_maintenance_packs_it_then_the_packs_stay_owner_only() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().canonicalize().expect("canonical");
+    let _umask = UmaskGuard::under_022();
+    let repo = init_store(&root);
+    write_note(&repo.dir.join("fact.md"), "fact\n");
+    repo.commit_write(
+        &["fact.md"],
+        "record fact",
+        &super::repo_types::GitCommitAuthor {
+            agent_id: "owner-only-agent".into(),
+            author_name: AUTHOR_NAME.into(),
+            author_email: None,
+        },
+    )
+    .expect("commit");
+    // A loose-object bound of 1 makes the pass pack what the commit wrote.
+    super::repo_maintenance::run_memory_repo_maintenance(
+        &repo.dir,
+        &super::repo_maintenance::GitMaintenanceOptions {
+            min_loose_objects: 1,
+            timeout_ms: 60_000,
+            executable: None,
+        },
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .expect("maintenance");
+    let packs = std::fs::read_dir(repo.dir.join(".git/objects/pack"))
+        .expect("pack dir")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pack"))
+        .count();
+    assert!(packs > 0, "the pass wrote a pack");
+    let open = readable_by_others(&root.join("repo"));
+    assert!(open.is_empty(), "readable by others: {open:?}");
+}

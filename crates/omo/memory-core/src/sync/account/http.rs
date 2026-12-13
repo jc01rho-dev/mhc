@@ -215,15 +215,11 @@ impl AccountHttp {
         self.append("/v1/sync/keys", "PUT", Self::keyring_body(request))
             .await
     }
-    /// The first device's genesis (#13335, #14433): the same keyring route, carrying the genesis
-    /// body and its two wraps.
-    pub async fn append_genesis(
-        &self,
-        request: &crate::sync::genesis::GenesisAppend,
-    ) -> EngineResult<AppendResult> {
-        let body =
-            serde_json::to_value(request).map_err(|error| EngineError::Other(error.to_string()))?;
-        self.append("/v1/sync/keys", "PUT", body).await
+    /// The first device's genesis (#13335, #14433): the same keyring route, carrying the serialized
+    /// [`crate::sync::genesis::GenesisAppend`] as the stored intent keeps it, so a resumed run re-sends
+    /// the exact transaction.
+    pub async fn append_genesis(&self, request: &Value) -> EngineResult<AppendResult> {
+        self.append("/v1/sync/keys", "PUT", request.clone()).await
     }
     pub async fn recovery_join(&self, request: KeyringAppendRequest) -> EngineResult<AppendResult> {
         self.append(

@@ -174,3 +174,37 @@ fn a_retired_journal_keeps_the_account_stamp() -> Result<(), Box<dyn std::error:
     assert_eq!(journal.state()?.account.as_deref(), Some("acc_a"));
     Ok(())
 }
+
+#[test]
+fn an_unowned_journal_quarantines_its_sealed_batch_when_an_account_claims_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let git = tempfile::tempdir()?;
+    let journal = SyncJournal::new(git.path());
+    // A journal an older version wrote: pending work, no account recorded.
+    journal.set_pending(&sealed_pending())?;
+    journal.claim_account(Some("acc_b"))?;
+    assert_eq!(journal.state()?.account.as_deref(), Some("acc_b"));
+    assert_eq!(journal.pending()?, PendingOps::default());
+    Ok(())
+}
+
+#[test]
+fn a_switch_cut_short_after_the_stamp_still_restores_the_accounts_parked_ops()
+-> Result<(), Box<dyn std::error::Error>> {
+    let git = tempfile::tempdir()?;
+    let journal = SyncJournal::new(git.path());
+    journal.claim_account(Some("acc_a"))?;
+    journal.set_pending(&sealed_pending())?;
+    journal.claim_account(Some("acc_b"))?;
+    // Back to acc_a, but as if the process died right after the stamp moved: acc_b's (empty)
+    // work is aside, the stamp says acc_a, and acc_a's parked ops are not restored yet.
+    journal.update_state(|s| s.account = Some("acc_a".into()))?;
+    journal.claim_account(Some("acc_a"))?;
+    assert_eq!(journal.pending()?, sealed_pending());
+    // A repeated claim is a no-op: the restored ops stay and are not parked under acc_b.
+    journal.claim_account(Some("acc_a"))?;
+    assert_eq!(journal.pending()?, sealed_pending());
+    journal.claim_account(Some("acc_b"))?;
+    assert_eq!(journal.pending()?, PendingOps::default());
+    Ok(())
+}

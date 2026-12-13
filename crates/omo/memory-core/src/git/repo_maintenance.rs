@@ -253,10 +253,21 @@ fn run_git(
     // pass stopped on abort or timeout must stop that grandchild too, or it keeps writing a pack
     // behind the next pass (#15429). Only maintenance does this; a commit's backgrounded mirror push
     // must outlive the commit.
+    // The pass writes packs, indexes and reflogs into an owner-only store, so its git runs under
+    // the same umask 077 as every other memory git, whatever this process's umask (#15479).
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+        // SAFETY: umask is async-signal-safe and takes no pointer; nothing else runs between fork
+        // and exec.
+        #[allow(unsafe_code)]
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(super::exec::OWNER_ONLY_UMASK);
+                Ok(())
+            });
+        }
     }
     let mut child = command
         .spawn()

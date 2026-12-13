@@ -194,24 +194,45 @@ impl SyncJournal {
             return Ok(());
         };
         let owner = self.state()?.account;
-        if owner.as_deref() == Some(account) {
-            return Ok(());
-        }
-        if let Some(owner) = owner {
+        if owner.as_deref() != Some(account) {
+            // The previous owner's work is set aside and the pending slot emptied BEFORE the stamp
+            // moves, so a crash anywhere below never hands one account's ops to the other.
             let pending = self.pending()?;
-            if pending.outgoing.is_some() || !pending.items.is_empty() {
-                write_json(&self.pending_of_account(&owner), &pending)?;
+            let aside = match &owner {
+                Some(owner) => Some(self.pending_of_account(owner)),
+                // A journal from before accounts were recorded: a sealed batch was sealed on some
+                // account's chain, which is not known, so it is quarantined rather than pushed
+                // under this one. Unsealed ops are the device's own edits and stay.
+                None if pending.outgoing.is_some() => Some(self.pending_unowned()),
+                None => None,
+            };
+            if let Some(aside) = aside
+                && (pending.outgoing.is_some() || !pending.items.is_empty())
+            {
+                write_json(&aside, &pending)?;
                 self.set_pending(&PendingOps::default())?;
             }
-            let mine = self.pending_of_account(account);
-            if resilient::exists(&mine) {
-                let kept: PendingOps = read_json(&mine, PendingOps::default())?;
+            self.update_state(|s| s.account = Some(account.to_string()))?;
+        }
+        // This account's parked ops come back; this also finishes a switch a crash cut short.
+        let mine = self.pending_of_account(account);
+        if resilient::exists(&mine) {
+            let kept: PendingOps = read_json(&mine, PendingOps::default())?;
+            let current = self.pending()?;
+            if current == PendingOps::default() {
                 self.set_pending(&kept)?;
+                remove_atomic(&mine)?;
+            } else if current == kept {
+                // Restored before a crash, not yet removed.
                 remove_atomic(&mine)?;
             }
         }
-        self.update_state(|s| s.account = Some(account.to_string()))?;
         Ok(())
+    }
+
+    /// Where a sealed batch of a journal that recorded no account is quarantined.
+    fn pending_unowned(&self) -> PathBuf {
+        self.dir.join("pending.unowned.json")
     }
 
     /// Moves the whole journal aside (another device's, carried by a copied repo); a fresh one starts empty.

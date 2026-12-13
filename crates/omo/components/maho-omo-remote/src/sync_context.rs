@@ -30,22 +30,47 @@ pub struct SyncContext {
     pub keyring: Rc<dyn DeviceKeyring>,
     pub pin_dir: PathBuf,
     pub http: HttpTransportOptions,
+    /// The sign-in this verb started with (#13138): each pin write and switch call first checks
+    /// that it is still the stored one. `None` runs unfenced (tests).
+    pub fence: Option<SignInFence>,
 }
 
 impl SyncContext {
     pub fn account_http(&self) -> AccountHttp {
         create_account_http(self.http.clone())
     }
+
+    /// Refuses the next effect when another sign-in replaced the one this verb started with.
+    pub async fn hold_sign_in(&self) -> Result<(), String> {
+        match &self.fence {
+            Some(fence) => fence.hold().await,
+            None => Ok(()),
+        }
+    }
 }
 
-/// The account service origin this process would talk to, or the local-mode refusal: with no
-/// origin configured mhc sends nothing anywhere.
-pub fn service_origin(env: &SyncEnv) -> Result<String, String> {
-    let resolved = maho_service_endpoints::resolve_service_api(None, |key| env.get(key).cloned())
-        .map_err(|error| error.to_string())?;
-    match resolved {
-        Some(origin) => Ok(origin.origin),
-        None => Err(maho_service_endpoints::LOCAL_MODE_NOTICE.to_owned()),
+/// The sign-in a switch verb started with, and the store it is re-read from before each effect.
+pub struct SignInFence {
+    sign_in: crate::sync_sign_in::SyncSignIn,
+    store: Box<dyn AccountCredentialStore>,
+}
+
+impl SignInFence {
+    /// Captures the stored sign-in now, before anything of it is read or used.
+    pub async fn capture(store: Box<dyn AccountCredentialStore>) -> Self {
+        let sign_in = crate::sync_sign_in::SyncSignIn::capture(store.as_ref()).await;
+        Self { sign_in, store }
+    }
+
+    /// `Ok` while the stored sign-in is still the captured one (a refreshed token included).
+    pub async fn hold(&self) -> Result<(), String> {
+        let check = self.sign_in.check(self.store.as_ref()).await;
+        match check.refusal() {
+            None => Ok(()),
+            Some(reason) => Err(format!(
+                "mhc sync: stopped because the sign-in changed while it ran ({reason}). Run the command again."
+            )),
+        }
     }
 }
 
@@ -77,23 +102,27 @@ fn keyring_of(credentials: &Credentials) -> Result<DeviceKeyringImpl, String> {
     .map_err(|error| format!("mhc sync: this device's key material is unusable ({error})"))
 }
 
-/// The signed-in sync context over `env` (this process's by default), or the product text saying
-/// why it cannot be built: local mode, not signed in, or an unreadable stored sign-in.
+/// The signed-in sync context against `service_origin` (the origin the stored sign-in is keyed by),
+/// or the product text saying why it cannot be built: a local-only process, not signed in, or an
+/// unreadable stored sign-in.
 pub async fn signed_in_sync_context(
     store: &dyn AccountCredentialStore,
     client: Rc<dyn HttpClient>,
+    service_origin: &str,
     env: &SyncEnv,
     cwd: &Path,
 ) -> Result<SyncContext, String> {
-    let service_origin = service_origin(env)?;
+    maho_service_endpoints::refuse_if_local_only("memory.sync")
+        .map_err(|refused| refused.to_string())?;
+    let service_origin = service_origin.to_owned();
     let credentials = match store.read().await {
         Ok(Some(credentials)) => credentials,
         Ok(None) => return Err("Not signed in. Run `mhc login` first.".to_owned()),
         Err(error) => return Err(error.message().to_owned()),
     };
     let account = credentials
-        .account_id
-        .clone()
+        .effective_account_id()
+        .map(str::to_owned)
         .ok_or("Not signed in to an account. Run `mhc login` first.")?;
     let keyring = keyring_of(&credentials)?;
     let token = credentials.access_token.clone();
@@ -111,6 +140,7 @@ pub async fn signed_in_sync_context(
         service_origin,
         keyring: Rc::new(keyring),
         pin_dir: pin_dir(env, cwd),
+        fence: None,
     })
 }
 

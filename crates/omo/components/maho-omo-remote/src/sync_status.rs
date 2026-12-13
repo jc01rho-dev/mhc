@@ -396,12 +396,17 @@ fn store_of(ctx: &RemoteContext) -> crate::account_store::FileAccountCredentialS
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.state_dir.clone());
-    let api = maho_core::config::current_env()
+    crate::account_store::FileAccountCredentialStore::new(&home, &account_api())
+}
+
+/// The account service origin the account verbs use, for both the stored sign-in's key and the
+/// requests sent under it, so the two never name different services.
+fn account_api() -> String {
+    maho_core::config::current_env()
         .into_iter()
         .find(|(key, _)| key == "OMO_SERVICE_API_URL")
         .map(|(_, value)| value)
-        .unwrap_or_else(|| "https://api.omo.dev".into());
-    crate::account_store::FileAccountCredentialStore::new(&home, &api)
+        .unwrap_or_else(|| "https://api.omo.dev".into())
 }
 
 /// The account this device is signed in to. A sign-in that another replaced while the report ran
@@ -425,13 +430,19 @@ async fn switch_context(ctx: &RemoteContext) -> Result<crate::sync_context::Sync
     let env: crate::sync_context::SyncEnv = maho_core::config::current_env().into_iter().collect();
     let cwd = std::env::current_dir().unwrap_or_default();
     let client = crate::sync_context::ReqwestSyncClient::new()?;
-    crate::sync_context::signed_in_sync_context(
+    // The sign-in is captured before anything of it is read, so every later effect is tied to it.
+    let fence = crate::sync_context::SignInFence::capture(Box::new(store_of(ctx))).await;
+    let mut context = crate::sync_context::signed_in_sync_context(
         &store_of(ctx),
         std::rc::Rc::new(client),
+        &account_api(),
         &env,
         &cwd,
     )
-    .await
+    .await?;
+    fence.hold().await?;
+    context.fence = Some(fence);
+    Ok(context)
 }
 
 /// Runs `mhc sync <args>`; the process exit code.
@@ -448,6 +459,14 @@ pub async fn run_sync(ctx: &RemoteContext, args: &[String]) -> i32 {
         return crate::sync_ownership::run_ownership(ctx, &args[1..], &store_of(ctx)).await;
     }
     if first == "enable" || first == "disable" {
+        let checked = if first == "enable" {
+            crate::sync_enable::enable_args(ctx, &args[1..])
+        } else {
+            crate::sync_disable::disable_args(ctx, &args[1..])
+        };
+        if let Some(code) = checked {
+            return code;
+        }
         let context = match switch_context(ctx).await {
             Ok(context) => context,
             Err(error) => {
@@ -456,9 +475,9 @@ pub async fn run_sync(ctx: &RemoteContext, args: &[String]) -> i32 {
             }
         };
         return if first == "enable" {
-            crate::sync_enable::run_enable_verb(ctx, &context, &args[1..]).await
+            crate::sync_enable::run_enable_verb(ctx, &context).await
         } else {
-            crate::sync_disable::run_disable(ctx, &context, &args[1..]).await
+            crate::sync_disable::run_disable(ctx, &context).await
         };
     }
     if first != "status" {

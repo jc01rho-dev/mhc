@@ -10,7 +10,7 @@
 //! {enable.ts,enable-phrase.ts} and packages/memory-core/src/sync/genesis/{phrase-gate.ts,
 //! phrase-bridge.ts}.
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 
 use memory_core::sync::{
     account::{
@@ -24,7 +24,8 @@ use memory_core::sync::{
     genesis::{
         build::build_genesis,
         intent_store::{
-            genesis_intent_location, load_genesis_intent, phrase_marker_place, store_genesis_intent,
+            genesis_intent_location, load_genesis_intent, phrase_marker_place,
+            retire_genesis_intent, store_genesis_intent,
         },
         phrase_gate::{PhraseGate, PhraseGateRefusal, ServiceFloor, phrase_creation_refusal},
         phrase_marker::{
@@ -65,6 +66,9 @@ pub enum EnableVerbOutcome {
     Cancelled,
     InProgress,
     AcknowledgeRequired,
+    /// The service refused the first device's genesis append; a rate limit keeps the stored
+    /// genesis for the next run, any other refusal drops it (the phrase was never saved).
+    GenesisRefused(memory_core::sync::recovery::ports::TransportRefusal),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +87,7 @@ impl EnableVerbOutcome {
                 | Self::PasskeyUnavailable
                 | Self::PhraseUnavailable { .. }
                 | Self::AcknowledgeRequired
+                | Self::GenesisRefused(_)
         )
     }
 }
@@ -105,13 +110,63 @@ pub struct EnableInput<'a> {
     pub method: Option<EnableMethod>,
 }
 
+/// One enable run's answer, and whether a phrase an earlier run showed on this device turned out
+/// never saved (the person is told to discard it before anything else happens).
+#[derive(Debug, PartialEq, Eq)]
+pub struct EnableRun {
+    pub outcome: EnableVerbOutcome,
+    pub earlier_phrase_void: bool,
+}
+
 /// Turns sync on through [`enable_sync`], then creates the first device's phrase genesis when the
-/// account has none yet.
-pub async fn run_enable(input: EnableInput<'_>) -> Result<EnableVerbOutcome, String> {
+/// account has none yet. The whole run holds this device's genesis ceremony lock, so a second
+/// `mhc sync enable` answers in progress instead of minting a second phrase; a genesis an earlier
+/// run stored but did not finish is completed first (upstream enable.ts, complete.ts).
+pub async fn run_enable(input: EnableInput<'_>) -> Result<EnableRun, String> {
     let context = input.context;
+    let location = intent_location(context);
+    let Some(_lock) = CeremonyLock::acquire(&location)? else {
+        return Ok(EnableRun {
+            outcome: EnableVerbOutcome::InProgress,
+            earlier_phrase_void: false,
+        });
+    };
     let chain = context.account_http();
     let pairing =
         memory_core::sync::account::pairing_http::create_pairing_http(context.account_http());
+    // Every switch call and pin write below runs under the sign-in this verb started with.
+    context.hold_sign_in().await?;
+    if let Some(intent) = load_genesis_intent(&location).map_err(|error| error.to_string())? {
+        let digest = intent["genesisDigest"]
+            .as_str()
+            .ok_or("mhc sync enable: the stored genesis is unreadable")?
+            .to_owned();
+        pairing
+            .set_account_sync(true)
+            .await
+            .map_err(|error| format!("mhc sync enable: {error}"))?;
+        memory_core::sync::account::device_switch::turn_device_sync_on(
+            &pairing,
+            &context.service_device_id,
+            &context.pin_dir,
+            &context.account,
+        )
+        .await
+        .map_err(|error| format!("mhc sync enable: {error}"))?;
+        let outcome = complete_genesis(
+            context,
+            &chain,
+            &pairing,
+            &location,
+            &digest,
+            &intent["request"],
+        )
+        .await?;
+        return Ok(EnableRun {
+            outcome,
+            earlier_phrase_void: false,
+        });
+    }
     let outcome = enable_sync(
         &context.account,
         &context.service_device_id,
@@ -123,10 +178,180 @@ pub async fn run_enable(input: EnableInput<'_>) -> Result<EnableVerbOutcome, Str
     .await
     .map_err(|error| format!("mhc sync enable: {error}"))?;
     match outcome {
-        EnableOutcome::Joined => Ok(EnableVerbOutcome::Joined { created: false }),
-        EnableOutcome::JoinRequired => Ok(EnableVerbOutcome::JoinRequired),
+        EnableOutcome::Joined => Ok(EnableRun {
+            outcome: EnableVerbOutcome::Joined { created: false },
+            earlier_phrase_void: false,
+        }),
+        EnableOutcome::JoinRequired => Ok(EnableRun {
+            outcome: EnableVerbOutcome::JoinRequired,
+            earlier_phrase_void: false,
+        }),
         EnableOutcome::NeedsFirstDevice => first_device(input, &chain, &pairing).await,
     }
+}
+
+fn intent_location(context: &SyncContext) -> std::path::PathBuf {
+    genesis_intent_location(
+        &context.pin_dir,
+        &context.account,
+        &context.keyring.principal().id,
+    )
+}
+
+/// This device's genesis ceremony lock: the file `genesis_lock_held_by_live_owner` reads, held for
+/// one enable run and released on drop.
+struct CeremonyLock {
+    path: std::path::PathBuf,
+    nonce: String,
+}
+
+impl CeremonyLock {
+    /// The lock, or `None` when another live process holds it.
+    fn acquire(location: &std::path::Path) -> Result<Option<Self>, String> {
+        use memory_core::locks::acquire::{AcquireLockError, AcquireLockOptions, acquire_lock};
+        use memory_core::locks::lock_record::{CreateLockRecordOptions, create_lock_record};
+        let path = std::path::PathBuf::from(format!("{}.lock", location.to_string_lossy()));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("mhc sync enable: {error}"))?;
+        }
+        let record = create_lock_record("sync-genesis", CreateLockRecordOptions::default())
+            .map_err(|error| format!("mhc sync enable: {error:?}"))?;
+        match acquire_lock(&path, &record, &AcquireLockOptions::default()) {
+            Ok(()) => Ok(Some(Self {
+                path,
+                nonce: record.nonce,
+            })),
+            Err(AcquireLockError::Contention(_)) => Ok(None),
+            Err(error) => Err(format!("mhc sync enable: {error}")),
+        }
+    }
+}
+
+impl Drop for CeremonyLock {
+    fn drop(&mut self) {
+        // A lock left behind by a failed release is a dead owner's, which the next run takes over.
+        let _ = memory_core::locks::acquire::release_lock(&self.path, self.nonce.as_str());
+    }
+}
+
+/// Completes a stored genesis transaction, and only that one (upstream complete.ts): appends it
+/// unless the served chain already starts with it, walks the chain from this device's creator
+/// anchor, pins the root and retires the intent. A service refusal retires the intent and the
+/// marker so the next run starts over; a lost race joins the winner's chain.
+async fn complete_genesis(
+    context: &SyncContext,
+    chain: &memory_core::sync::account::http::AccountHttp,
+    pairing: &memory_core::sync::account::pairing_http::PairingHttp,
+    location: &std::path::Path,
+    digest: &str,
+    request: &serde_json::Value,
+) -> Result<EnableVerbOutcome, String> {
+    use memory_core::sync::recovery::ports::TransportRefusal;
+    let failed = |error: &dyn std::fmt::Display| format!("mhc sync enable: {error}");
+    let first_digest = |keys: &[serde_json::Value]| {
+        keys.first()
+            .and_then(|key| key["digest"].as_str())
+            .map(str::to_owned)
+    };
+    let keys = chain
+        .list_keys()
+        .await
+        .map_err(|error| failed(&error))?
+        .ok_or("mhc sync enable: the service returned a malformed key list")?;
+    if first_digest(&keys).as_deref() != Some(digest) {
+        match chain
+            .append_genesis(request)
+            .await
+            .map_err(|error| failed(&error))?
+        {
+            Ok(1) => {}
+            Ok(_) => {
+                return Err("mhc sync enable: the service placed the genesis off the root".into());
+            }
+            Err(TransportRefusal::StaleBase) => {
+                let current = chain
+                    .list_keys()
+                    .await
+                    .map_err(|error| failed(&error))?
+                    .ok_or("mhc sync enable: the service returned a malformed key list")?;
+                if first_digest(&current).as_deref() != Some(digest) {
+                    // Another device's genesis won: this phrase was never saved, and this device
+                    // joins that chain instead.
+                    forget_ceremony(context, location)?;
+                    return Ok(EnableVerbOutcome::JoinRequired);
+                }
+            }
+            Err(TransportRefusal::RateLimited) => {
+                // The intent stays; the next run resumes this exact transaction.
+                return Ok(EnableVerbOutcome::GenesisRefused(
+                    TransportRefusal::RateLimited,
+                ));
+            }
+            Err(refusal) => {
+                // The words shown were never saved: withdraw this device's switch and start over
+                // next time. The account switch is shared consent and stays (upstream review LOW).
+                forget_ceremony(context, location)?;
+                pairing
+                    .set_device_sync(&context.service_device_id, false)
+                    .await
+                    .map_err(|error| failed(&error))?;
+                return Ok(EnableVerbOutcome::GenesisRefused(refusal));
+            }
+        }
+    }
+    let mut walked = memory_core::sync::account::account_chain::open_account_chain(
+        context.account.clone(),
+        memory_core::sync::crypto::anchor::ChainAnchor::Bootstrap(
+            memory_core::sync::crypto::anchor::creator_anchor(
+                context.account.clone(),
+                context.keyring.as_ref(),
+            ),
+        ),
+        context.keyring.clone(),
+        chain.clone(),
+        memory_core::sync::crypto::rejection::RejectionCounter::default(),
+    )
+    .await
+    .map_err(|error| failed(&error))?;
+    let served = chain
+        .state()
+        .await
+        .map_err(|error| failed(&error))?
+        .ok_or("mhc sync enable: the service returned a malformed state")?;
+    walked
+        .reach(served.head.seq)
+        .await
+        .map_err(|error| failed(&error))?;
+    let Some(pin) = walked
+        .state()
+        .pin()
+        .cloned()
+        .filter(|pin| walked.state().anchored() && pin.genesis_digest() == digest)
+    else {
+        return Err(
+            "mhc sync enable: the served chain does not start from this device's genesis".into(),
+        );
+    };
+    if !walked.is_member() {
+        return Err("mhc sync enable: the genesis does not admit this device".into());
+    }
+    context.hold_sign_in().await?;
+    memory_core::sync::crypto::trust_pin::pin_trust_anchor(
+        &context.pin_dir,
+        &context.account,
+        &pin,
+    )
+    .map_err(|error| failed(&error))?;
+    retire_genesis_intent(location).map_err(|error| failed(&error))?;
+    delete_phrase_genesis_marker(&place_of(context)).map_err(|error| failed(&error))?;
+    Ok(EnableVerbOutcome::Joined { created: true })
+}
+
+/// Drops a ceremony whose words were never saved: its intent and its marker.
+fn forget_ceremony(context: &SyncContext, location: &std::path::Path) -> Result<(), String> {
+    retire_genesis_intent(location).map_err(|error| format!("mhc sync enable: {error}"))?;
+    delete_phrase_genesis_marker(&place_of(context))
+        .map_err(|error| format!("mhc sync enable: {error}"))
 }
 
 fn place_of(
@@ -147,15 +372,9 @@ async fn first_device(
     input: EnableInput<'_>,
     chain: &memory_core::sync::account::http::AccountHttp,
     pairing: &memory_core::sync::account::pairing_http::PairingHttp,
-) -> Result<EnableVerbOutcome, String> {
+) -> Result<EnableRun, String> {
     let context = input.context;
     let place = place_of(context);
-    let location = genesis_intent_location(
-        &context.pin_dir,
-        &context.account,
-        &context.keyring.principal().id,
-    );
-    let intent = load_genesis_intent(&location).map_err(|error| error.to_string())?;
     let pinned = match memory_core::sync::crypto::trust_pin::load_trust_anchor(
         &context.pin_dir,
         &context.account,
@@ -172,44 +391,56 @@ async fn first_device(
         .map_err(|error| format!("mhc sync enable: {error}"))?
         .ok_or("mhc sync enable: the service returned a malformed key list")?;
     let chain_empty = keys.is_empty() && pinned.is_none();
-    match genesis_phrase_state(
+    let earlier = genesis_phrase_state(
         &place,
         &GenesisPhraseFacts {
-            intent_present: intent.is_some(),
+            // The caller completed any stored intent before reaching here.
+            intent_present: false,
             pinned_genesis_digest: pinned.as_deref(),
             chain_empty,
         },
     )
-    .map_err(|error| format!("mhc sync enable: {error}"))?
-    {
-        GenesisPhraseState::Saved => {
-            delete_phrase_genesis_marker(&place)
-                .map_err(|error| format!("mhc sync enable: {error}"))?;
+    .map_err(|error| format!("mhc sync enable: {error}"))?;
+    let earlier_phrase_void = match earlier {
+        GenesisPhraseState::Saved => false,
+        // A phrase an earlier run showed was certainly not saved: the person is told to discard
+        // it, and this run goes on (upstream's void notice, then the rerun).
+        GenesisPhraseState::Void => true,
+        GenesisPhraseState::Unresolved => {
+            return Ok(EnableRun {
+                outcome: EnableVerbOutcome::AcknowledgeRequired,
+                earlier_phrase_void: false,
+            });
         }
-        GenesisPhraseState::Void | GenesisPhraseState::Unresolved => {
-            return Ok(EnableVerbOutcome::AcknowledgeRequired);
-        }
-        GenesisPhraseState::None => {}
+        GenesisPhraseState::None => false,
+    };
+    if earlier_phrase_void || matches!(earlier, GenesisPhraseState::Saved) {
+        delete_phrase_genesis_marker(&place)
+            .map_err(|error| format!("mhc sync enable: {error}"))?;
     }
+    let run = |outcome| EnableRun {
+        outcome,
+        earlier_phrase_void,
+    };
     if !chain_empty {
         // The account already has a chain: this device joins it, and no phrase is ever shown.
-        return Ok(EnableVerbOutcome::JoinRequired);
+        return Ok(run(EnableVerbOutcome::JoinRequired));
     }
     let Some(surface) = input.surface else {
-        return Ok(EnableVerbOutcome::PhraseUnavailable {
+        return Ok(run(EnableVerbOutcome::PhraseUnavailable {
             reason: PhraseGateRefusal::Disabled,
             devices: Vec::new(),
-        });
+        }));
     };
     let Some(method) = input.method else {
-        return Ok(EnableVerbOutcome::MethodRequired {
+        return Ok(run(EnableVerbOutcome::MethodRequired {
             methods: vec![EnableMethod::Phrase],
-        });
+        }));
     };
-    match method {
-        EnableMethod::Passkey => Ok(EnableVerbOutcome::PasskeyUnavailable),
-        EnableMethod::Phrase => create_phrase_genesis(context, chain, pairing, surface).await,
-    }
+    Ok(run(match method {
+        EnableMethod::Passkey => EnableVerbOutcome::PasskeyUnavailable,
+        EnableMethod::Phrase => create_phrase_genesis(context, chain, pairing, surface).await?,
+    }))
 }
 
 /// The service floor this ceremony read, fresh: the service's own `accepts_phrase_keys` and the
@@ -324,6 +555,7 @@ async fn create_phrase_genesis(
         },
     )
     .map_err(|error| format!("mhc sync enable: {error}"))?;
+    let request = serde_json::to_value(&append).map_err(|error| error.to_string())?;
     let intent = serde_json::json!({
         "version": 1,
         "account": context.account,
@@ -331,11 +563,11 @@ async fn create_phrase_genesis(
         "serviceDeviceId": context.service_device_id,
         "syncPrincipal": context.keyring.principal().id,
         "genesisDigest": digest,
-        "request": serde_json::to_value(&append).map_err(|error| error.to_string())?,
+        "request": request,
     });
-    if store_genesis_intent(&location, &intent).is_err() {
-        return Ok(EnableVerbOutcome::InProgress);
-    }
+    context.hold_sign_in().await?;
+    store_genesis_intent(&location, &intent)
+        .map_err(|error| format!("mhc sync enable: {error}"))?;
     pairing
         .set_account_sync(true)
         .await
@@ -348,27 +580,8 @@ async fn create_phrase_genesis(
     )
     .await
     .map_err(|error| format!("mhc sync enable: {error}"))?;
-    match chain.append_genesis(&append).await {
-        Ok(Ok(_seq)) => {
-            delete_phrase_genesis_marker(&place)
-                .map_err(|error| format!("mhc sync enable: {error}"))?;
-            Ok(EnableVerbOutcome::Joined { created: true })
-        }
-        Ok(Err(_refusal)) => {
-            // The service refused the genesis: the device switch goes back off and the phrase
-            // the person saw never became the account's key.
-            pairing
-                .set_device_sync(&context.service_device_id, false)
-                .await
-                .map_err(|error| format!("mhc sync enable: {error}"))?;
-            let (_, devices) = read_floor(chain).await;
-            Ok(EnableVerbOutcome::PhraseUnavailable {
-                reason: PhraseGateRefusal::ServiceFloorOff,
-                devices,
-            })
-        }
-        Err(error) => Err(format!("mhc sync enable: {error}")),
-    }
+    // From here a failure keeps the intent, and the next run completes this exact transaction.
+    complete_genesis(context, chain, pairing, &location, &digest, &request).await
 }
 
 fn cancel(
@@ -517,33 +730,13 @@ fn open_terminal() -> std::io::Result<std::fs::File> {
         .open("CONIN$")
 }
 
-/// Whether a person could be shown a phrase here: an interactive terminal to open, and no agent
-/// harness or CI marker in the environment.
-pub fn phrase_surface_available(env: &crate::sync_context::SyncEnv) -> bool {
-    let harness = [
-        "CLAUDECODE",
-        "CLAUDE_CODE",
-        "CURSOR_AGENT",
-        "CODEX_SANDBOX",
-        "GEMINI_CLI",
-        "OMO_AGENT",
-        "SENPI",
-        "CI",
-    ]
-    .iter()
-    .any(|key| {
-        env.get(*key)
-            .is_some_and(|value| !value.is_empty() && value != "0")
-    });
-    !harness && (std::io::stdin().is_terminal() || std::io::stdout().is_terminal())
-}
-
-/// A phrase created with an intent already stored is a concurrent ceremony: another process is
-/// between storing its intent and appending it.
-pub fn in_progress_phrase(
-    place: &memory_core::sync::genesis::phrase_marker::PhraseGenesisPlace,
-) -> std::io::Result<bool> {
-    memory_core::sync::genesis::phrase_marker::genesis_lock_held_by_live_owner(place)
+/// Whether a recovery phrase may be shown on this process's terminal: the one terminal check
+/// (security design 5.2, #15556) admits it - the caller in the foreground of its own controlling
+/// terminal with both stdio on it, no agent marker or harness on the walk, and every holder a
+/// listed terminal host. Default deny: anything else never sees a word.
+pub fn phrase_terminal_admitted(ports: &dyn crate::terminal_check::TerminalPorts) -> bool {
+    crate::terminal_check::classify_terminal(ports, &crate::terminal_check::terminal_hosts())
+        .is_ok()
 }
 
 /// The person runs the verb from a terminal; an agent harness or a redirect never sees words.
@@ -551,6 +744,9 @@ pub const RUN_IT_YOURSELF: &str = "Run `mhc sync enable` yourself in a terminal.
 const DESKTOP_SETUP: &str =
     "To set up your first device, use the OmO desktop app on a device that supports passkey setup.";
 const CANCELLED: &str = "Turning on memory sync was cancelled. Nothing was saved.";
+const EARLIER_PHRASE_VOID: &str = "The recovery phrase an earlier `mhc sync enable` showed on this device was never saved. Discard it.";
+const GENESIS_RATE_LIMITED: &str = "The sync service is limiting requests right now. Wait a few minutes, then run `mhc sync enable` again to finish turning sync on.";
+const GENESIS_REFUSED: &str = "The sync service refused this account's first recovery key, so the recovery phrase shown was not saved. Discard it and run `mhc sync enable` again.";
 const CEREMONY_RUNNING: &str = "Another OmO window or terminal on this device is in the middle of a recovery setup. Finish or cancel it there, then run `mhc sync enable` again.";
 const JOIN_PENDING: &str = "Approve this device from a device that already syncs, or use the desktop app. Then run `mhc sync status` to check it joined.";
 const ENABLE_USAGE: &str = "usage: mhc sync enable\n\n  Turns memory sync on for this device. On your account's first device it creates the\n  account's recovery phrase on this terminal.";
@@ -608,6 +804,18 @@ pub fn enable_report(
             };
             (Vec::new(), errors, unsupported)
         }
+        EnableVerbOutcome::GenesisRefused(refusal) => (
+            Vec::new(),
+            vec![
+                if *refusal == memory_core::sync::recovery::ports::TransportRefusal::RateLimited {
+                    GENESIS_RATE_LIMITED
+                } else {
+                    GENESIS_REFUSED
+                }
+                .to_owned(),
+            ],
+            crate::exit::RemoteExit::Failed.code(),
+        ),
         EnableVerbOutcome::MethodRequired { .. }
         | EnableVerbOutcome::PasskeyUnavailable
         | EnableVerbOutcome::AcknowledgeRequired => (
@@ -621,22 +829,22 @@ pub fn enable_report(
 }
 
 /// Runs `mhc sync enable <args>` over a signed-in context; the process exit code.
-pub async fn run_enable_verb(
-    ctx: &crate::context::RemoteContext,
-    context: &SyncContext,
-    args: &[String],
-) -> i32 {
+/// Answers `--help` and an unknown argument before any sign-in is read; `None` means run.
+pub fn enable_args(ctx: &crate::context::RemoteContext, args: &[String]) -> Option<i32> {
     if args.iter().any(|arg| crate::usage::is_help_flag(arg)) {
         ctx.out(ENABLE_USAGE);
-        return crate::exit::RemoteExit::Ok.code();
+        return Some(crate::exit::RemoteExit::Ok.code());
     }
-    if let Some(other) = args.first() {
-        ctx.err(&format!("mhc sync enable: unknown argument {other}"));
-        ctx.err(ENABLE_USAGE);
-        return crate::exit::RemoteExit::Usage.code();
-    }
-    let env: crate::sync_context::SyncEnv = maho_core::config::current_env().into_iter().collect();
-    let available = phrase_surface_available(&env);
+    let other = args.first()?;
+    ctx.err(&format!("mhc sync enable: unknown argument {other}"));
+    ctx.err(ENABLE_USAGE);
+    Some(crate::exit::RemoteExit::Usage.code())
+}
+
+/// Runs `mhc sync enable` over a signed-in context, its arguments already checked by
+/// [`enable_args`]; the process exit code.
+pub async fn run_enable_verb(ctx: &crate::context::RemoteContext, context: &SyncContext) -> i32 {
+    let available = phrase_terminal_admitted(crate::terminal_check::real_terminal_ports().as_ref());
     let mut terminal = ControllingTerminal;
     let surface: Option<&mut dyn PhraseSurface> =
         if available { Some(&mut terminal) } else { None };
@@ -648,13 +856,16 @@ pub async fn run_enable_verb(
     })
     .await
     {
-        Ok(outcome) => outcome,
+        Ok(run) => run,
         Err(error) => {
             ctx.err(&error);
             return crate::exit::RemoteExit::Failed.code();
         }
     };
-    let (lines, errors, code) = enable_report(&outcome, available);
+    if outcome.earlier_phrase_void {
+        ctx.err(EARLIER_PHRASE_VOID);
+    }
+    let (lines, errors, code) = enable_report(&outcome.outcome, available);
     for line in lines {
         ctx.out(&line);
     }
@@ -667,6 +878,34 @@ pub async fn run_enable_verb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_enable_on_this_device_finds_the_ceremony_held() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let location = dir.path().join("intent");
+        let first = CeremonyLock::acquire(&location)?;
+        assert!(first.is_some());
+        assert!(CeremonyLock::acquire(&location)?.is_none());
+        drop(first);
+        assert!(CeremonyLock::acquire(&location)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_rate_limited_genesis_is_resumed_and_any_other_refusal_starts_over() {
+        use memory_core::sync::recovery::ports::TransportRefusal;
+        let (_, limited, code) = enable_report(
+            &EnableVerbOutcome::GenesisRefused(TransportRefusal::RateLimited),
+            true,
+        );
+        assert_eq!(limited, vec![GENESIS_RATE_LIMITED.to_owned()]);
+        assert_eq!(code, crate::exit::RemoteExit::Failed.code());
+        let (_, refused, _) = enable_report(
+            &EnableVerbOutcome::GenesisRefused(TransportRefusal::Refused),
+            true,
+        );
+        assert_eq!(refused, vec![GENESIS_REFUSED.to_owned()]);
+    }
 
     fn blocker(label: &str) -> PhraseKeyBlocker {
         PhraseKeyBlocker {
@@ -712,10 +951,10 @@ mod tests {
     }
 
     #[test]
-    fn the_surface_is_refused_under_a_harness_or_ci_marker() {
-        let mut env = crate::sync_context::SyncEnv::new();
-        env.insert("CI".into(), "1".into());
-        assert!(!phrase_surface_available(&env));
+    fn a_platform_the_terminal_check_cannot_read_never_shows_a_phrase() {
+        assert!(!phrase_terminal_admitted(
+            &crate::terminal_check::UnsupportedPorts::new()
+        ));
     }
 
     #[test]

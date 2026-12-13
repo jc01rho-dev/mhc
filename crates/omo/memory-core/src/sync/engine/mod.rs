@@ -19,6 +19,8 @@ pub mod ownership;
 pub mod ports;
 pub mod push;
 pub mod receive;
+#[cfg(test)]
+mod test_device;
 
 pub use crate::sync::item::case_fold;
 pub use adapters::http_transport::{HttpTransportOptions, SyncHttpError, create_http_transport};

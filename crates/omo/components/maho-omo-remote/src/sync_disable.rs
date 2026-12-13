@@ -35,6 +35,8 @@ const REFUSED_LINE: &str =
 /// Turns this device's sync off through [`disable_sync`]; the service's answer as the verb states it.
 pub async fn disable_in(context: &SyncContext) -> Result<DisableVerbOutcome, String> {
     let pairing = create_pairing_http(context.account_http());
+    // The off mark is written under the sign-in this verb started with (#13138).
+    context.hold_sign_in().await?;
     match disable_sync(
         &pairing,
         &context.service_device_id,
@@ -67,17 +69,21 @@ pub fn render(ctx: &RemoteContext, outcome: DisableVerbOutcome) -> i32 {
     }
 }
 
-/// Runs `mhc sync disable <args>` over a signed-in context; the process exit code.
-pub async fn run_disable(ctx: &RemoteContext, context: &SyncContext, args: &[String]) -> i32 {
+/// Answers `--help` and an unknown argument before any sign-in is read; `None` means run.
+pub fn disable_args(ctx: &RemoteContext, args: &[String]) -> Option<i32> {
     if args.iter().any(|arg| is_help_flag(arg)) {
         ctx.out(USAGE);
-        return RemoteExit::Ok.code();
+        return Some(RemoteExit::Ok.code());
     }
-    if let Some(other) = args.first() {
-        ctx.err(&format!("mhc sync disable: unknown argument {other}"));
-        ctx.err(USAGE);
-        return RemoteExit::Usage.code();
-    }
+    let other = args.first()?;
+    ctx.err(&format!("mhc sync disable: unknown argument {other}"));
+    ctx.err(USAGE);
+    Some(RemoteExit::Usage.code())
+}
+
+/// Runs `mhc sync disable` over a signed-in context, its arguments already checked by
+/// [`disable_args`]; the process exit code.
+pub async fn run_disable(ctx: &RemoteContext, context: &SyncContext) -> i32 {
     match disable_in(context).await {
         Ok(outcome) => render(ctx, outcome),
         Err(error) => {
@@ -168,6 +174,7 @@ mod tests {
             service_origin: "https://test.invalid".into(),
             keyring: Rc::new(keyring),
             pin_dir: pin_dir.to_path_buf(),
+            fence: None,
             http: HttpTransportOptions {
                 base_url: "https://test.invalid".into(),
                 token: Rc::new(|| Box::pin(async { Ok("token".into()) })),

@@ -427,6 +427,19 @@ async fn append_batch(
     let upload_id = match (&body.upload_id, &body.inline) {
         (Some(upload_id), None) => upload_id.clone(),
         (None, Some(inline)) => {
+            // A repost or a stale base is answered before anything is stored, so neither leaves an
+            // orphan upload behind.
+            if let Some(seq) = state
+                .store
+                .precheck_append(
+                    &device.account,
+                    body.idempotency_key.as_deref(),
+                    body.base_seq,
+                )
+                .map_err(stored)?
+            {
+                return Ok(Json(json!({ "seq": seq })));
+            }
             let bytes = URL_SAFE_NO_PAD
                 .decode(inline.trim_end_matches('='))
                 .map_err(|_| Refusal::new(400, "malformed_inline"))?;

@@ -279,6 +279,45 @@ async fn two_devices_pair_push_and_pull_through_the_real_client()
 }
 
 #[tokio::test]
+async fn an_inline_append_lands_in_one_request_and_a_repost_or_stale_base_stores_no_upload()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (base, state) = serve().await?;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let a = transport(&base, "tok-a");
+            let b = transport(&base, "tok-b");
+            // The state read tells the client the service takes inline batches.
+            a.pull(0, 500, None).await?;
+            assert!(a.inline_bytes() > 0, "the service announced inline batches");
+            let object = b"inline-sealed-batch".to_vec();
+            let digest = hex(&object);
+            let batch = bid("inline");
+            let request = |base_seq| AppendRequest {
+                inline: Some(object.clone()),
+                ..append_request("", &digest, base_seq, &batch)
+            };
+            assert_eq!(a.append(request(0)).await?, AppendResult::Ok { seq: 1 });
+            let page = b.pull(0, 500, None).await?;
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(b.download(&page.entries[0].object_id).await?, object);
+            let uploads = |state: &ServerState| state.store().object_count("account-1");
+            let stored = uploads(&state)?;
+            // A repost answers its seq and a stale base is refused, neither storing an upload.
+            assert_eq!(a.append(request(0)).await?, AppendResult::Ok { seq: 1 });
+            let stale = AppendRequest {
+                inline: Some(b"another".to_vec()),
+                ..append_request("", &hex(b"another"), 0, &bid("stale"))
+            };
+            assert_eq!(a.append(stale).await?, AppendResult::StaleBase { head: 1 });
+            assert_eq!(uploads(&state)?, stored);
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_object_uploaded_with_the_wrong_bytes_is_refused()
 -> Result<(), Box<dyn std::error::Error>> {
     let (base, _state) = serve().await?;
