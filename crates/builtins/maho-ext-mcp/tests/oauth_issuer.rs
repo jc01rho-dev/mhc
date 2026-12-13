@@ -592,20 +592,16 @@ async fn binding_a_refresh_naming_another_issuer_keeps_the_grant_bound_to_the_is
     let fixture = fixture().await;
     sign_in(&fixture).await;
     expire_soon(&fixture, |_| {});
-    let previous_access = fixture
-        .store()
-        .read()
-        .unwrap()
-        .and_then(|record| record.access_token.clone());
     fixture.idp.lock().unwrap().token_issuer = Some(OTHER_AS.into());
+    let before = refresh_requests(&fixture);
     let refreshed = refresh_manager(&fixture).ensure_fresh().await.unwrap();
+    assert_eq!(refresh_requests(&fixture), before + 1);
     let record = fixture.store().read().unwrap().unwrap();
     assert_eq!(record.issuer.as_deref(), Some(fixture.issuer.as_str()));
     let access = record
         .access_token
         .as_deref()
         .expect("refreshed access token");
-    assert_ne!(Some(access), previous_access.as_deref());
     assert_eq!(refreshed.expect("fresh tokens").access_token, access);
 }
 

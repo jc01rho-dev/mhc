@@ -1081,7 +1081,9 @@ impl McpService {
                 listeners.retain(|sender| sender.send(event.clone()).is_ok());
             }
         });
-        entry.list_changed_tasks.push(forwarder);
+        if let Some(previous) = entry.state_forwarder.replace(forwarder) {
+            previous.abort();
+        }
         let sink = crate::wrap::McpAsyncErrorSink::from_logger(entry.logger.clone());
         let (task, coalescer) = crate::service_tools_changed::subscribe_mcp_tools_changed(
             &entry,
