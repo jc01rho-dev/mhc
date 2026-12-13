@@ -196,6 +196,7 @@ struct FakeSurface {
     start_answer: Mutex<Result<PromptStart, String>>,
     waited: Mutex<Vec<String>>,
     creations: Mutex<Vec<(String, String)>>,
+    created_metadata: Mutex<Vec<(String, Value, Option<String>)>>,
 }
 
 impl CreateSurface for FakeSurface {
@@ -265,6 +266,23 @@ impl CreateSurface for FakeSurface {
             .push((creator.to_owned(), created.to_owned()));
         Ok(())
     }
+
+    fn set_creation_metadata(
+        &self,
+        created: &str,
+        value: &Value,
+        updated_by: Option<&str>,
+    ) -> Result<(), String> {
+        self.created_metadata
+            .lock()
+            .expect("created metadata")
+            .push((
+                created.to_owned(),
+                value.clone(),
+                updated_by.map(str::to_owned),
+            ));
+        Ok(())
+    }
 }
 
 fn sent_answer(delivery: Value) -> Value {
@@ -317,6 +335,7 @@ fn fixture() -> Fixture {
         })),
         waited: Mutex::new(Vec::new()),
         creations: Mutex::new(Vec::new()),
+        created_metadata: Mutex::new(Vec::new()),
     };
     Fixture {
         workspace,
@@ -1171,6 +1190,7 @@ fn component_over(
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
+        this_device: None,
     }))
 }
 

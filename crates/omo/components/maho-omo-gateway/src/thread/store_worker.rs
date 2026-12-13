@@ -83,6 +83,33 @@ pub enum WorkerRequest {
         record: ThreadCreationRecord,
         now: i64,
     },
+    ThreadOpener {
+        created: String,
+    },
+    ThreadOpeners {
+        created: Vec<String>,
+    },
+    ThreadChildren {
+        creator: String,
+    },
+    HandOverThread {
+        request: Box<super::store_ledger_ops::HandOverRequest>,
+        now: i64,
+    },
+    SetThreadMetadata {
+        durable_id: String,
+        value: Value,
+        updated_by: Option<String>,
+        now: i64,
+    },
+    ThreadMetadata {
+        durable_id: String,
+    },
+    MarkNoticeSeen {
+        durable_id: String,
+        notice_id: String,
+        now: i64,
+    },
     Close,
 }
 
@@ -196,6 +223,45 @@ pub fn handle_request(store: &dyn GatewayStoreApi, request: WorkerRequest) -> Wo
                 Err(error) => WorkerReply::error(error.message(), error.code()),
             }
         }
+        WorkerRequest::ThreadOpener { created } => match store.thread_opener(&created) {
+            Ok(opener) => value(&opener),
+            Err(error) => WorkerReply::error(error.message(), error.code()),
+        },
+        WorkerRequest::ThreadOpeners { created } => match store.thread_openers(&created) {
+            Ok(openers) => value(&openers),
+            Err(error) => WorkerReply::error(error.message(), error.code()),
+        },
+        WorkerRequest::ThreadChildren { creator } => match store.thread_children(&creator) {
+            Ok(children) => value(&children),
+            Err(error) => WorkerReply::error(error.message(), error.code()),
+        },
+        WorkerRequest::HandOverThread { request, now } => {
+            match store.hand_over_thread(&request, now) {
+                Ok(result) => value(&result),
+                Err(error) => WorkerReply::error(error.message(), error.code()),
+            }
+        }
+        WorkerRequest::SetThreadMetadata {
+            durable_id,
+            value: metadata,
+            updated_by,
+            now,
+        } => match store.set_thread_metadata(&durable_id, &metadata, updated_by.as_deref(), now) {
+            Ok(result) => value(&result),
+            Err(error) => WorkerReply::error(error.message(), error.code()),
+        },
+        WorkerRequest::ThreadMetadata { durable_id } => match store.thread_metadata(&durable_id) {
+            Ok(metadata) => value(&metadata),
+            Err(error) => WorkerReply::error(error.message(), error.code()),
+        },
+        WorkerRequest::MarkNoticeSeen {
+            durable_id,
+            notice_id,
+            now,
+        } => match store.mark_notice_seen(&durable_id, &notice_id, now) {
+            Ok(seen) => value(&seen),
+            Err(error) => WorkerReply::error(error.message(), error.code()),
+        },
         WorkerRequest::Close => WorkerReply::Closed,
     }
 }
@@ -236,6 +302,7 @@ mod tests {
                 },
                 endpoint_kind: None,
                 collapse_key: None,
+                notice: None,
             }),
         };
         let json = serde_json::to_value(&request).expect("serialize");

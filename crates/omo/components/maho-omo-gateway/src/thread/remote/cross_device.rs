@@ -420,6 +420,7 @@ mod tests {
             skills: None,
             worktree: None,
             warnings: None,
+            created_by: None,
         }
     }
 
@@ -439,6 +440,7 @@ mod tests {
             devices: None,
             remote_unavailable: None,
             aliases_unavailable: None,
+            parentage_error: None,
         }
     }
 

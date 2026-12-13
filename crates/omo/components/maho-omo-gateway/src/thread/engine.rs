@@ -51,6 +51,8 @@ pub struct GatewayDeliverRequest {
     /// Replaces the sender's earlier undelivered delivery to this target under the same key (omo#14428).
     pub collapse_key: Option<String>,
     pub root_id: Option<String>,
+    /// Set only by a sub-session notice (#15221 row 25).
+    pub notice: Option<String>,
 }
 
 impl GatewayDeliverRequest {
@@ -65,6 +67,7 @@ impl GatewayDeliverRequest {
             idempotency_key: None,
             collapse_key: None,
             root_id: None,
+            notice: None,
         }
     }
 }
@@ -282,6 +285,7 @@ impl GatewayEngine {
             },
             endpoint_kind: endpoint.as_ref().map(|endpoint| endpoint.kind),
             collapse_key: request.collapse_key.clone(),
+            notice: request.notice.clone(),
         };
         let outcome = match self.options.store.enqueue(&enqueue) {
             Ok(outcome) => outcome,
@@ -452,6 +456,7 @@ pub fn envelope_of(row: &super::types::DeliveryRow) -> DeliveryEnvelope {
         root_id: row.envelope.root_id.clone(),
         hop: row.envelope.hop,
         delivery_id: row.envelope.delivery_id.clone(),
+        notice: row.envelope.notice.clone(),
     }
 }
 
@@ -785,6 +790,7 @@ mod tests {
             log: None,
             notify: None,
             on_admitted: None,
+            on_notice_admitted: None,
             admit_intake: None,
             wake_gated: None,
         }));

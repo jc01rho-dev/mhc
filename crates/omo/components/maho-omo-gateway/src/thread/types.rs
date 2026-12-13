@@ -263,6 +263,10 @@ pub struct DeliveryEnvelope {
     pub root_id: String,
     pub hop: i64,
     pub delivery_id: String,
+    /// A sub-session notice (#15221 row 25): the delivery id of the outside send it reports, rendered as `notice=`
+    /// in the header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// JSON written before provenance was recorded remains readable, never attributed to the receiver.
@@ -276,6 +280,8 @@ pub struct StoredDeliveryEnvelope {
     pub root_id: String,
     pub hop: i64,
     pub delivery_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 impl StoredDeliveryEnvelope {
@@ -288,6 +294,7 @@ impl StoredDeliveryEnvelope {
             root_id: envelope.root_id,
             hop: envelope.hop,
             delivery_id: envelope.delivery_id,
+            notice: envelope.notice,
         }
     }
 }
@@ -402,6 +409,9 @@ pub struct EnqueueRequest {
     /// Replaces the sender's earlier undelivered delivery to this target under the same key (omo#14428).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapse_key: Option<String>,
+    /// A sub-session notice (#15221 row 25): the outside send's delivery id, written into the envelope header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

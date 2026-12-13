@@ -186,6 +186,7 @@ fn component(
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
+        this_device: None,
     }))
 }
 
@@ -246,6 +247,7 @@ fn enqueue_promised_follow_up(
             },
             endpoint_kind: None,
             collapse_key: None,
+            notice: None,
         })
         .expect("enqueue");
     assert!(
@@ -509,6 +511,7 @@ fn thread_read_with_a_delivery_id_answers_that_deliverys_outcome_without_a_host(
             },
             endpoint_kind: None,
             collapse_key: None,
+            notice: None,
         })
         .expect("enqueue");
     assert!(matches!(enqueued, EnqueueOutcome::Inserted { .. }));
@@ -584,6 +587,7 @@ fn an_auto_send_to_a_running_session_steers_the_turn_its_runtime_reports() {
         log: None,
         notify: None,
         on_admitted: None,
+        on_notice_admitted: None,
         admit_intake: None,
         wake_gated: None,
     });
@@ -970,6 +974,7 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
             },
             endpoint_kind: None,
             collapse_key: None,
+            notice: None,
         })
         .expect("enqueue");
     assert!(matches!(enqueued, EnqueueOutcome::Inserted { .. }));
@@ -1006,6 +1011,7 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
+        this_device: None,
     }));
 
     let listed = run(&comp, "thread_list", json!({}));

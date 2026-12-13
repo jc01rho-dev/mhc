@@ -186,6 +186,12 @@ pub struct SessionOpenRequest {
     pub fork_from: Option<String>,
     pub name: Option<String>,
     pub initial_skills: Vec<String>,
+    /// The session that opened a new thread and its device (#15221 row 25), carried on the context like
+    /// `initial_skills`.
+    pub opened_by: Option<crate::thread::opened_by::OpenedBy>,
+    /// The new thread's metadata value (#15221 row 25), carried on the context so its hosting device stores
+    /// it too.
+    pub metadata: Option<serde_json::Value>,
     pub permission_preset: Option<String>,
     pub provider: Option<String>,
     pub model_id: Option<String>,

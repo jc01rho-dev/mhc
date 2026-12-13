@@ -12,8 +12,7 @@ use super::drain::{InboxDrain, InboxDrainOptions};
 use super::engine::{GatewayEngine, GatewayEngineOptions, GatewayResolve};
 use super::store_api::GatewayStoreApi;
 use super::tools::{
-    ThreadSendAs, ThreadTool, ThreadToolsOptions, build_extension_tools, create_thread_send_as,
-    create_thread_tools,
+    ThreadSendAs, ThreadTool, ThreadToolsOptions, create_thread_send_as, create_thread_tools,
 };
 
 pub struct GatewayThreadComponentOptions {
@@ -40,6 +39,9 @@ pub struct GatewayThreadComponentOptions {
         Arc<dyn Fn() -> Vec<super::reply_permission::ReplySender> + Send + Sync>,
     /// The newest engine version installed on this device (#15901); absent, no `engine_outdated` is claimed.
     pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
+    /// This device's account id, for noticing who opened a thread and walking a sub-session notice
+    /// (#15221 row 25); absent when no account is signed in here.
+    pub this_device: Option<String>,
 }
 
 /// One session's gateway: its drain and the tools its model calls.
@@ -57,6 +59,9 @@ pub struct GatewayThreadComponent {
     /// The current run's reply allowance, driven by `agent_start`, `message_start`, `message_end` and `agent_settled`.
     run: Arc<std::sync::Mutex<super::run_context::RunContext>>,
     registration: Arc<std::sync::Mutex<super::tools::ExtensionToolRegistration>>,
+    /// The sub-session notice deps (#15221 row 25): each outbound send and each admitted notice walks the caller's
+    /// openers through this.
+    pub notices: Arc<super::subsession_notice::SubsessionNoticeDeps>,
     log: NotifyCallback,
 }
 
@@ -80,18 +85,6 @@ pub fn create_gateway_thread_component_with_alerts(
         resolve: options.resolve.clone(),
         now: None,
     });
-    let drain = Arc::new(InboxDrain::new(InboxDrainOptions {
-        store: options.store.clone(),
-        runtime: options.runtime.clone(),
-        durable_id: options.durable_id.clone(),
-        session_path: options.session_path.clone(),
-        now: None,
-        log: options.log.clone(),
-        notify: options.notify.clone(),
-        on_admitted: None,
-        admit_intake: None,
-        wake_gated: None,
-    }));
     let tool_options = Arc::new(ThreadToolsOptions {
         store: options.store.clone(),
         engine: engine.clone(),
@@ -112,8 +105,57 @@ pub fn create_gateway_thread_component_with_alerts(
         ),
         installed_engine_version: options.installed_engine_version.clone(),
     });
+    let notices = Arc::new(super::tools::notice_deps(
+        &tool_options,
+        options.this_device.clone(),
+    ));
     let tools = create_thread_tools(tool_options.clone());
     let send_as = create_thread_send_as(tool_options);
+    let drain = Arc::new(InboxDrain::new(InboxDrainOptions {
+        store: options.store.clone(),
+        runtime: options.runtime.clone(),
+        durable_id: options.durable_id.clone(),
+        session_path: options.session_path.clone(),
+        now: None,
+        log: options.log.clone(),
+        notify: options.notify.clone(),
+        on_admitted: None,
+        on_notice_admitted: Some(Arc::new({
+            let notices = notices.clone();
+            let store = options.store.clone();
+            let durable_id = options.durable_id.clone();
+            let log = options.log.clone();
+            move |delivery_id: &str| {
+                let notices = notices.clone();
+                let store = store.clone();
+                let durable_id = durable_id.clone();
+                let delivery_id = delivery_id.to_owned();
+                let log = log.clone();
+                let _ = std::thread::spawn(move || {
+                    let text = match store.delivery_view(&delivery_id) {
+                        Ok(Some(view)) => view.text,
+                        _ => return,
+                    };
+                    if let Err(error) = super::subsession_notice::forward_received_notice(
+                        &notices,
+                        &durable_id,
+                        &text,
+                    ) {
+                        let line = format!(
+                            "thread gateway: a sub-session notice was not passed on: {error}"
+                        );
+                        if let Some(log) = &log {
+                            log(&line);
+                        } else {
+                            maho_ext_api::diagnostic(&line);
+                        }
+                    }
+                });
+            }
+        })),
+        admit_intake: None,
+        wake_gated: None,
+    }));
     let seams = operator_alerts.unwrap_or_default();
     let alert_env = seams.env.unwrap_or_else(omo_config_core::process_env);
     let settings_env = alert_env.clone();
@@ -173,6 +215,7 @@ pub fn create_gateway_thread_component_with_alerts(
         alerts,
         durable_id: options.durable_id.clone(),
         run,
+        notices,
     }
 }
 
@@ -324,7 +367,22 @@ impl GatewayThreadComponent {
                 async move { super::tools::resolve_caller_durable_id(&resolve, &runtime_id).await },
             )
         });
-        let declared = build_extension_tools(self.store.clone(), caller, resolver);
+        let declared = super::tools::build_extension_tools_with_originate(
+            self.store.clone(),
+            caller,
+            resolver,
+            Some(self.notices.clone()),
+            Arc::new({
+                let log = self.log.clone();
+                move |line: &str| {
+                    if let Some(log) = &log {
+                        log(line);
+                    } else {
+                        maho_ext_api::diagnostic(line);
+                    }
+                }
+            }),
+        );
         let log = self.log.clone();
         self.registration
             .lock()
@@ -357,11 +415,30 @@ impl GatewayThreadComponent {
         use maho_ext_api::*;
         let component = Arc::clone(self);
         let runtime = api.runtime.clone();
+        let profile_context = api.profile.session_context.clone();
+        let ledger_store = self.store.clone();
+        if let Err(error) = api.rpc_handle(
+            super::ledger_change::THREAD_LEDGER_RPC,
+            Arc::new(move |data| {
+                let store = ledger_store.clone();
+                Box::pin(async move {
+                    Ok(super::ledger_change::answer_ledger_request(
+                        store.as_ref(),
+                        &data,
+                    ))
+                })
+            }),
+        ) {
+            maho_ext_api::diagnostic(&format!(
+                "thread gateway: the ledger rpc was not registered: {error}"
+            ));
+        }
         api.on(
             EventKind::SessionStart,
             Arc::new(move |_, ctx| {
                 let component = Arc::clone(&component);
                 let runtime = runtime.clone();
+                let profile_context = profile_context.clone();
                 Box::pin(async move {
                     let mut session_api = ExtensionApi::new(
                         LoadedExtension::new(
@@ -378,6 +455,25 @@ impl GatewayThreadComponent {
                         Vec::new(),
                         ctx.session_manager.session_id().to_owned(),
                     )?;
+                    let durable_id = ctx.session_manager.session_id().to_owned();
+                    let entries = ctx.session_manager.get_entries();
+                    let store = component.store.clone();
+                    let log = component.log.clone();
+                    super::opened_by::record_opened_by(
+                        &store,
+                        &profile_context,
+                        &entries,
+                        &durable_id,
+                        None,
+                        &|custom_type, data| session_api.append_entry(custom_type, data),
+                        &|line| {
+                            if let Some(log) = &log {
+                                log(line);
+                            } else {
+                                maho_ext_api::diagnostic(line);
+                            }
+                        },
+                    );
                     Ok(EventResult::None)
                 })
             }),
@@ -650,6 +746,7 @@ mod tests {
             caller_reply_targets: Arc::new(Vec::new),
             caller_reply_senders: Arc::new(Vec::new),
             installed_engine_version: None,
+            this_device: None,
         }))
     }
 

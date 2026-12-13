@@ -9,6 +9,7 @@ pub mod attach_pool;
 pub mod closed_rows;
 pub mod cross_device;
 pub mod device_service;
+pub mod far_request;
 pub mod lookup_gate;
 pub mod monitor_source;
 pub mod outcome;

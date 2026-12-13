@@ -3,6 +3,8 @@
 //! Upstream counterpart: `thread/tools.ts`. Every failure is data (`{ kind: "error", error }`), and a
 //! session op's tool is its own namespace (`ext_<extension>_<toolName>`).
 
+pub mod parentage;
+
 pub type ExecuteCallback = Arc<dyn Fn(&str, Value) -> BoxFuture<Value> + Send + Sync>;
 pub type ThreadSendAs = Arc<dyn Fn(String, Value) -> BoxFuture<Value> + Send + Sync>;
 use std::path::PathBuf;
@@ -214,6 +216,11 @@ pub(crate) async fn deliver_thread_send(
     request.collapse_key = args
         .get("collapse_key")
         .and_then(Value::as_str)
+        .map(str::to_owned);
+    request.notice = args
+        .get("__notice")
+        .and_then(Value::as_str)
+        .filter(|notice| !notice.is_empty())
         .map(str::to_owned);
     // #15901: the target engine version is read from the view this send resolves in, before the delivery, so a
     // session restarted during the send cannot move the claim to the new holder or lose it. Upstream's
@@ -539,11 +546,60 @@ pub fn build_extension_tools(
     caller: Arc<dyn Fn() -> String + Send + Sync>,
     resolve: CallerResolver,
 ) -> Vec<ThreadTool> {
+    build_extension_tools_with_originate(store, caller, resolve, None, Arc::new(|_| {}))
+}
+
+/// Tells an outbound op's committed send up the caller's openers; injected so the extension-tool adapter
+/// does not reach the notice walk itself.
+pub type OriginateNotice =
+    Arc<dyn Fn(super::subsession_notice::OutsideSend, &str) -> Result<(), String> + Send + Sync>;
+
+pub fn build_extension_tools_with_originate(
+    store: Arc<dyn GatewayStoreApi>,
+    caller: Arc<dyn Fn() -> String + Send + Sync>,
+    resolve: CallerResolver,
+    notices: Option<Arc<super::subsession_notice::SubsessionNoticeDeps>>,
+    log: Arc<dyn Fn(&str) + Send + Sync>,
+) -> Vec<ThreadTool> {
+    let originate: OriginateNotice = Arc::new(move |outside, _delivery| match &notices {
+        Some(deps) => super::subsession_notice::originate_subsession_notice(deps, &outside),
+        None => Ok(()),
+    });
     store
         .session_callable_ops()
         .into_iter()
-        .map(|declared| extension_tool(store.clone(), caller.clone(), resolve.clone(), declared))
+        .map(|declared| {
+            extension_tool(
+                store.clone(),
+                caller.clone(),
+                resolve.clone(),
+                declared,
+                originate.clone(),
+                log.clone(),
+            )
+        })
         .collect()
+}
+
+/// The outside send an outbound op answered with (`{ delivery_id, destination }`), or none when it
+/// answered otherwise.
+fn outside_send_of(
+    result: &StoreExtensionResult<Value>,
+    child: &str,
+) -> Option<super::subsession_notice::OutsideSend> {
+    let StoreExtensionResult::Ok { value } = result else {
+        return None;
+    };
+    let delivery_id = value.get("delivery_id")?.as_str()?;
+    if delivery_id.is_empty() {
+        return None;
+    }
+    let destination = value.get("destination")?.as_str()?;
+    Some(super::subsession_notice::OutsideSend {
+        delivery_id: delivery_id.to_owned(),
+        child: child.to_owned(),
+        destination: destination.to_owned(),
+    })
 }
 
 fn extension_tool(
@@ -551,26 +607,34 @@ fn extension_tool(
     caller: Arc<dyn Fn() -> String + Send + Sync>,
     resolve: CallerResolver,
     declared: DeclaredSessionOp,
+    originate: OriginateNotice,
+    log: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> ThreadTool {
+    let outbound = declared.entry.outbound == Some(true);
     ThreadTool {
         name: declared.registered_name,
         description: declared.entry.description.unwrap_or_default(),
         parameters: declared.entry.parameters,
         execute: Arc::new(move |_call_id: &str, args: Value| {
-            let (store, caller, resolve, extension, op) = (
+            let (store, caller, resolve, extension, op, originate, log) = (
                 store.clone(),
                 caller.clone(),
                 resolve.clone(),
                 declared.extension.clone(),
                 declared.entry.op.clone(),
+                originate.clone(),
+                log.clone(),
             );
             Box::pin(async move {
-                let result = match resolve(caller()).await {
+                let caller_durable_id = resolve(caller()).await;
+                let result = match &caller_durable_id {
                     Some(caller_durable_id) => store.extension_session_await(
                         &extension,
                         &op,
                         &args,
-                        &SessionCaller { caller_durable_id },
+                        &SessionCaller {
+                            caller_durable_id: caller_durable_id.clone(),
+                        },
                         store.now(),
                     ),
                     None => StoreExtensionResult::refused(
@@ -578,6 +642,20 @@ fn extension_tool(
                         "The calling session's durable id is not in the thread address book; the op was not run.",
                     ),
                 };
+                // #15221 row 25: an outbound op's committed send is told up the caller's openers. A notice
+                // that cannot go is logged and never turns the committed op into a failure.
+                if outbound
+                    && let Some(caller_durable_id) = &caller_durable_id
+                    && let Some(outside) = outside_send_of(&result, caller_durable_id)
+                {
+                    let delivery_id = outside.delivery_id.clone();
+                    if let Err(error) = originate(outside, &delivery_id) {
+                        log(&format!(
+                            "thread gateway: the sub-session notice of delivery {} stopped: {error}",
+                            super::remote::ports::escape_for_display(&delivery_id)
+                        ));
+                    }
+                }
                 match result {
                     StoreExtensionResult::Ok { value } => json!({"kind":"ok", "value":value}),
                     StoreExtensionResult::Refused { code, message } => {
@@ -601,18 +679,73 @@ pub async fn record_thread_creator(
     let Some(created_id) = created["thread"]["thread_id"].as_str() else {
         return Ok(());
     };
-    if let Some(creator) = resolve_caller_durable_id(resolve, runtime_id).await
+    let creator = resolve_caller_durable_id(resolve, runtime_id).await;
+    if let Some(creator) = &creator
         && creator != created_id
     {
         store.record_thread_creation(
             &super::store_extension_facade::ThreadCreationRecord {
-                creator_durable_id: creator,
+                creator_durable_id: creator.clone(),
                 created_durable_id: created_id.to_owned(),
+                creator_device: None,
+                created_device: None,
             },
             store.now(),
         )?;
     }
     Ok(())
+}
+
+/// The deps a sub-session notice walk runs on (#15221 row 25): each notice is a `thread_send` as the session
+/// whose engine walks, queued behind its target's turn (never a steer), under its own key with the
+/// `notice=` marker in the envelope header; a refused send stops the walk with its refusal as the error.
+pub fn notice_deps(
+    options: &Arc<ThreadToolsOptions>,
+    this_device: Option<String>,
+) -> super::subsession_notice::SubsessionNoticeDeps {
+    let store = options.store.clone();
+    let options_for_send = options.clone();
+    let here = this_device.unwrap_or_default();
+    super::subsession_notice::SubsessionNoticeDeps {
+        store,
+        this_device: Arc::new(move || {
+            let here = here.clone();
+            Box::pin(async move { here })
+        }),
+        send: Arc::new(move |notice| {
+            let options = options_for_send.clone();
+            Box::pin(async move {
+                let mut args = serde_json::Map::new();
+                args.insert("thread".to_owned(), json!(notice.address));
+                args.insert("message".to_owned(), json!(notice.text));
+                args.insert("delivery".to_owned(), json!("follow_up"));
+                args.insert("idempotency_key".to_owned(), json!(notice.idempotency_key));
+                args.insert("__notice".to_owned(), json!(notice.notice));
+                let answered = deliver_thread_send(
+                    &options,
+                    notice.from.clone(),
+                    None,
+                    &format!("notice:{}", notice.idempotency_key),
+                    Value::Object(args),
+                )
+                .await;
+                if answered.get("kind").and_then(Value::as_str) == Some("ok") {
+                    return Ok(());
+                }
+                let code = answered
+                    .get("error")
+                    .and_then(|error| error.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
+                let message = answered
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Err(format!("{code}: {message}"))
+            })
+        }),
+    }
 }
 
 /// Registry state persists across session starts; duplicate composed names skip every declaration.
@@ -771,6 +904,7 @@ mod tests {
                 description: Some("Open.".into()),
                 await_spec: None,
                 wake: None,
+                outbound: None,
             },
             extension: "alpha".into(),
             registered_name: "ext_alpha_open".into(),

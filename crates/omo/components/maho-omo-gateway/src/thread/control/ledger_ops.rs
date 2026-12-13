@@ -1,0 +1,383 @@
+//! A hand-over and metadata change made from here, spread to every device they touch (#15221 row 25).
+//!
+//! Upstream counterpart: `thread/control/ledger-ops.ts` (`handOverThreadOp`, `setThreadMetadataOp`).
+//! The change is applied here, then sent to every other device in `places` (`omo.thread.ledger`,
+//! `ledger-change.ts`). A device it could not reach, or that refused, is named in `not_recorded`, never
+//! dropped.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::locate::{LocatedControl, RemoteControlLocator, ThreadCall, locate_control};
+use super::port::control_identity;
+use crate::thread::errors::thread_tool_failure;
+use crate::thread::ledger_change::{
+    LedgerAnswer, LedgerChange, THREAD_LEDGER_RPC, apply_ledger_change,
+};
+use crate::thread::remote::far_request::far_extension_request;
+use crate::thread::tools::ThreadToolsOptions;
+
+#[derive(Debug, Clone, Default)]
+struct Where {
+    thread: String,
+    device: Option<String>,
+    cwd: Option<String>,
+}
+
+fn where_of(found: &LocatedControl) -> Where {
+    match found {
+        LocatedControl::Control(control) => {
+            let (thread, device) = control_identity(control.as_ref());
+            Where {
+                thread,
+                device,
+                cwd: None,
+            }
+        }
+        LocatedControl::NotLive {
+            thread_id, device, ..
+        } => Where {
+            thread: thread_id.clone(),
+            device: device.clone(),
+            cwd: None,
+        },
+        LocatedControl::Error(_) => Where::default(),
+    }
+}
+
+fn refusal(answer: &LedgerAnswer, thread: &str) -> Value {
+    let (code, message, next) = match answer {
+        LedgerAnswer::Ok => (
+            "invalid_arguments".to_owned(),
+            String::new(),
+            "Fix the request and retry.",
+        ),
+        LedgerAnswer::Refused {
+            code,
+            message,
+            bytes,
+            limit,
+        } => {
+            let next = if code == "metadata_too_large" {
+                "Store a value of at most 4096 bytes as JSON; keep the rest in a file the thread can read."
+            } else if code == "not_creator" {
+                "Only the thread's current opener (its created_by) can hand it over."
+            } else {
+                "Fix the request and retry."
+            };
+            let _ = (bytes, limit);
+            (code.clone(), message.clone(), next)
+        }
+    };
+    let code = if code == "metadata_too_large" || code == "not_creator" {
+        code
+    } else {
+        "invalid_arguments".to_owned()
+    };
+    let mut details = serde_json::Map::new();
+    details.insert("thread".to_owned(), json!(thread));
+    if let LedgerAnswer::Refused {
+        bytes: Some(bytes),
+        limit: Some(limit),
+        ..
+    } = answer
+    {
+        details.insert("bytes".to_owned(), json!(bytes));
+        details.insert("limit".to_owned(), json!(limit));
+    }
+    json!({
+        "kind": "error",
+        "error": thread_tool_failure(code, message, next, Some(Value::Object(details))),
+    })
+}
+
+async fn this_device_id(options: &ThreadToolsOptions) -> Option<String> {
+    let surface = options
+        .remote
+        .as_deref()
+        .and_then(RemoteControlLocator::remote_surface)?;
+    surface.sessions.this_device().await
+}
+
+async fn spread(
+    options: &ThreadToolsOptions,
+    change: &LedgerChange,
+    places: &[Where],
+) -> (Vec<String>, Vec<Value>) {
+    let here = this_device_id(options).await;
+    let mut far: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for place in places {
+        let Some(device) = &place.device else {
+            continue;
+        };
+        if here.as_deref() == Some(device.as_str()) {
+            continue;
+        }
+        far.entry(device.clone()).or_insert_with(|| {
+            place
+                .cwd
+                .as_deref()
+                .filter(|cwd| Path::new(cwd).is_absolute())
+                .map(str::to_owned)
+        });
+    }
+    let mut recorded_on = vec![here.unwrap_or_else(|| "here".to_owned())];
+    let mut not_recorded: Vec<Value> = Vec::new();
+    let Some(surface) = options
+        .remote
+        .as_deref()
+        .and_then(RemoteControlLocator::remote_surface_arc)
+    else {
+        for device in far.keys() {
+            not_recorded.push(json!({
+                "device": device,
+                "code": "folder_unknown",
+                "message": format!("No folder on device {device} is known to open the request in."),
+            }));
+        }
+        return (recorded_on, not_recorded);
+    };
+    let payload = match change {
+        LedgerChange::HandOver {
+            created,
+            from,
+            to,
+            to_device,
+        } => {
+            let mut payload =
+                json!({ "op": "hand_over", "created": created, "from": from, "to": to });
+            if let Some(device) = to_device {
+                payload["to_device"] = json!(device);
+            }
+            payload
+        }
+        LedgerChange::SetMetadata {
+            thread,
+            value,
+            updated_by,
+        } => {
+            let mut payload = json!({ "op": "set_metadata", "thread": thread, "value": value });
+            if let Some(by) = updated_by {
+                payload["updated_by"] = json!(by);
+            }
+            payload
+        }
+    };
+    for (device, cwd) in &far {
+        let Some(cwd) = cwd else {
+            not_recorded.push(json!({
+                "device": device,
+                "code": "folder_unknown",
+                "message": format!("No folder on device {device} is known to open the request in."),
+            }));
+            continue;
+        };
+        let answered = far_extension_request(
+            surface.as_ref(),
+            device,
+            cwd,
+            THREAD_LEDGER_RPC,
+            payload.clone(),
+            (
+                &format!("omo on device {device} cannot record hand-overs or metadata yet."),
+                "Update omo on that device, then retry; the change is already recorded here.",
+            ),
+        )
+        .await;
+        match answered {
+            Ok(answered) if answered.data.get("kind").and_then(Value::as_str) == Some("ok") => {
+                recorded_on.push(device.clone());
+            }
+            Ok(answered) => {
+                let code = answered
+                    .data
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unexpected_reply")
+                    .to_owned();
+                let message = answered
+                    .data
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                not_recorded.push(json!({ "device": device, "code": code, "message": message }));
+            }
+            Err(failure) => {
+                not_recorded.push(json!({
+                    "device": device,
+                    "code": failure.code.as_str(),
+                    "message": failure.message,
+                }));
+            }
+        }
+    }
+    (recorded_on, not_recorded)
+}
+
+/// Hands `thread` to `to` (#15221 row 25): recorded on the old opener's device, the new opener's and the
+/// child's. A caller with a session must be the current opener; the CLI acts for the account.
+pub async fn hand_over_thread_op(
+    options: &ThreadToolsOptions,
+    call: &ThreadCall,
+    thread: &str,
+    to: &str,
+    all_scope: bool,
+) -> Value {
+    let child = match locate_control(call, thread, all_scope).await {
+        LocatedControl::Error(failure) => return error_value(failure),
+        other => other,
+    };
+    let heir = match locate_control(call, to, true).await {
+        LocatedControl::Error(failure) => return error_value(failure),
+        other => other,
+    };
+    let created = where_of(&child);
+    let next = where_of(&heir);
+    if created.thread == next.thread {
+        return json!({
+            "kind": "error",
+            "error": thread_tool_failure(
+                "invalid_arguments",
+                "A thread cannot be handed to itself.",
+                "Name another thread as to.",
+                Some(json!({ "thread": created.thread })),
+            ),
+        });
+    }
+    let opener = match options.store.thread_opener(&created.thread) {
+        Ok(Some(opener)) => opener,
+        Ok(None) => {
+            return json!({
+                "kind": "error",
+                "error": thread_tool_failure(
+                    "not_found",
+                    format!("This device has no record of who opened {}.", created.thread),
+                    "Run the hand-over on the device of its opener or of the thread itself (tool.thread_list() in an eval cell shows created_by).",
+                    Some(json!({ "thread": created.thread })),
+                ),
+            });
+        }
+        Err(error) => {
+            return json!({
+                "kind": "error",
+                "error": thread_tool_failure(
+                    "host_unavailable",
+                    format!(
+                        "children_of needs this device's record of who opened each thread, and it could not be read: {}",
+                        error.message()
+                    ),
+                    "List again without children_of, or retry once the gateway store answers.",
+                    None,
+                ),
+            });
+        }
+    };
+    let caller = call
+        .book
+        .iter()
+        .find(|entry| entry.durable_id == call.caller_id)
+        .map(|entry| entry.durable_id.clone());
+    if let Some(caller) = &caller
+        && *caller != opener.creator_durable_id
+    {
+        return refusal(
+            &LedgerAnswer::Refused {
+                code: "not_creator".to_owned(),
+                message: format!("{caller} did not open {}.", created.thread),
+                bytes: None,
+                limit: None,
+            },
+            &created.thread,
+        );
+    }
+    let to_device = match &next.device {
+        Some(device) => Some(device.clone()),
+        None => this_device_id(options).await,
+    };
+    let change = LedgerChange::HandOver {
+        created: created.thread.clone(),
+        from: opener.creator_durable_id.clone(),
+        to: next.thread.clone(),
+        to_device: to_device.clone(),
+    };
+    let local = apply_ledger_change(options.store.as_ref(), &change);
+    if local != LedgerAnswer::Ok {
+        return refusal(&local, &created.thread);
+    }
+    let mut previous = Where {
+        device: opener.creator_device.clone(),
+        ..Where::default()
+    };
+    if let Some(previous_device) = &previous.device
+        && Some(previous_device.as_str()) != created.device.as_deref()
+        && Some(previous_device.as_str()) != next.device.as_deref()
+        && let LocatedControl::NotLive { .. } | LocatedControl::Control(_) =
+            locate_control(call, &opener.creator_durable_id, true).await
+    {
+        previous.cwd = title_folder_hint(call, &opener.creator_durable_id);
+    }
+    let (recorded_on, not_recorded) =
+        spread(options, &change, &[created.clone(), next.clone(), previous]).await;
+    let mut created_by = json!({ "thread": next.thread });
+    if let Some(device) = &to_device {
+        created_by["device"] = json!(device);
+    }
+    json!({
+        "kind": "ok",
+        "thread": created.thread,
+        "created_by": created_by,
+        "handed_over_from": opener.creator_durable_id,
+        "recorded_on": recorded_on,
+        "not_recorded": not_recorded,
+    })
+}
+
+/// Sets `thread`'s one metadata value, at most 4 KB as JSON, here and on the device that holds the thread.
+pub async fn set_thread_metadata_op(
+    options: &ThreadToolsOptions,
+    call: &ThreadCall,
+    thread: &str,
+    value: &Value,
+    all_scope: bool,
+) -> Value {
+    let found = match locate_control(call, thread, all_scope).await {
+        LocatedControl::Error(failure) => return error_value(failure),
+        other => other,
+    };
+    let target = where_of(&found);
+    let caller = call
+        .book
+        .iter()
+        .find(|entry| entry.durable_id == call.caller_id)
+        .map(|entry| entry.durable_id.clone());
+    let change = LedgerChange::SetMetadata {
+        thread: target.thread.clone(),
+        value: value.clone(),
+        updated_by: caller,
+    };
+    let local = apply_ledger_change(options.store.as_ref(), &change);
+    if local != LedgerAnswer::Ok {
+        return refusal(&local, &target.thread);
+    }
+    let (recorded_on, not_recorded) = spread(options, &change, &[target.clone()]).await;
+    json!({
+        "kind": "ok",
+        "thread": target.thread,
+        "recorded_on": recorded_on,
+        "not_recorded": not_recorded,
+    })
+}
+
+fn error_value(failure: crate::thread::errors::ThreadToolFailure) -> Value {
+    json!({ "kind": "error", "error": failure })
+}
+
+fn title_folder_hint(call: &ThreadCall, thread_id: &str) -> Option<String> {
+    call.book
+        .iter()
+        .find(|entry| entry.durable_id == thread_id || entry.thread_id == thread_id)
+        .map(|entry| entry.cwd.clone())
+}

@@ -32,6 +32,10 @@ pub struct RetainedRegistration {
 pub struct ThreadCreationRecord {
     pub creator_durable_id: String,
     pub created_durable_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_device: Option<String>,
 }
 
 /// A newer core schema refuses extension requests as data.

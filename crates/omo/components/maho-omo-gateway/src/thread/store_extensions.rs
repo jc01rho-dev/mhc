@@ -47,6 +47,11 @@ pub struct SessionCallableOp {
     pub await_spec: Option<AwaitSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<String>,
+    /// The op delivers outside the account (a chat or channel send) and answers `{ delivery_id, destination }` on
+    /// success: the calling session's openers are told of it (#15221 row 25). An op that reports its own sends
+    /// leaves it unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound: Option<bool>,
 }
 
 impl SessionCallableOp {

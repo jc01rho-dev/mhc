@@ -59,6 +59,7 @@ fn send_keyed(delivery_id: &str, idempotency_key: &str, now: i64) -> EnqueueRequ
         },
         endpoint_kind: None,
         collapse_key: None,
+        notice: None,
     }
 }
 

@@ -238,6 +238,7 @@ pub fn list_threads(
         devices: None,
         remote_unavailable: None,
         aliases_unavailable: None,
+        parentage_error: None,
     }
 }
 
@@ -353,6 +354,9 @@ fn read_degraded(
         device: None,
         queued_turns: None,
         queued_turns_error: None,
+        created_by: None,
+        metadata: None,
+        parentage_error: None,
     });
     // A not-live thread's queued follow-ups live in this device's store and can still be retracted, so a file
     // read lists them too (#15871).
@@ -399,6 +403,9 @@ pub async fn read_thread(
         device,
         queued_turns: None,
         queued_turns_error: None,
+        created_by: None,
+        metadata: None,
+        parentage_error: None,
     });
     // A live thread on another device waits in that device's queue, which this device's store must not be
     // consulted for under the same durable id (a local leftover row would be the wrong queue, as in retract).
@@ -579,6 +586,7 @@ mod tests {
                 },
                 endpoint_kind: None,
                 collapse_key: None,
+                notice: None,
             })
             .expect("enqueue");
         assert!(matches!(sent, EnqueueOutcome::Inserted { .. }));
@@ -644,6 +652,7 @@ mod tests {
                 devices: None,
                 remote_unavailable: None,
                 aliases_unavailable: None,
+                parentage_error: None,
             },
         );
         assert_eq!(empty.backlog_error, None);

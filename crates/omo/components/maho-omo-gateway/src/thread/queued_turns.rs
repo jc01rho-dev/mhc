@@ -97,6 +97,7 @@ mod tests {
                 root_id: "r-1".into(),
                 hop: 0,
                 delivery_id: format!("d-{seq}"),
+                notice: None,
             },
             body: "hi".into(),
             bytes: 2,

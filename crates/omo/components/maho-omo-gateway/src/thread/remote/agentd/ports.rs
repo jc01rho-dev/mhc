@@ -26,7 +26,7 @@ use crate::thread::control::relay_session_host::{
 };
 use crate::thread::control::session_host::{OPEN_SESSION_FORK, opened_thread};
 use crate::thread::host_view::ThreadHostSession;
-use crate::thread::initial_skills::INITIAL_SKILLS_CONTEXT_KEY;
+use crate::thread::opened_by::open_context;
 use crate::thread::remote::address_book::relay_address_entry;
 use crate::thread::remote::attach_pool::{AttachTransport, AttachedClient};
 use crate::thread::remote::lookup_gate::{LookupGate, LookupStart};
@@ -1199,11 +1199,22 @@ fn launch_from_open_rpc(rpc: &Value) -> Value {
             .and_then(Value::as_array)
             .filter(|skills| !skills.is_empty())
     {
-        let encoded = serde_json::to_string(skills).unwrap_or_default();
-        launch.insert(
-            "context".to_owned(),
-            json!({ INITIAL_SKILLS_CONTEXT_KEY: encoded }),
-        );
+        let names: Vec<String> = skills
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let opened_by = obj.get("openedBy").and_then(|value| {
+            let thread = value.get("thread")?.as_str()?;
+            let device = value.get("device")?.as_str()?;
+            (!thread.is_empty() && !device.is_empty()).then(|| crate::thread::opened_by::OpenedBy {
+                thread: thread.to_owned(),
+                device: device.to_owned(),
+            })
+        });
+        if let Some(context) = open_context(Some(&names), opened_by.as_ref(), obj.get("metadata")) {
+            launch.insert("context".to_owned(), context);
+        }
     }
     Value::Object(launch)
 }
@@ -1237,12 +1248,12 @@ pub fn launch_of(request: &SessionOpenRequest) -> Value {
     if let Some(name) = request.name.as_deref().filter(|name| !name.is_empty()) {
         launch.insert("name".to_owned(), json!(name));
     }
-    if !request.initial_skills.is_empty() {
-        let encoded = serde_json::to_string(&request.initial_skills).unwrap_or_default();
-        launch.insert(
-            "context".to_owned(),
-            json!({ INITIAL_SKILLS_CONTEXT_KEY: encoded }),
-        );
+    if let Some(context) = open_context(
+        Some(&request.initial_skills),
+        request.opened_by.as_ref(),
+        request.metadata.as_ref(),
+    ) {
+        launch.insert("context".to_owned(), context);
     }
     Value::Object(launch)
 }

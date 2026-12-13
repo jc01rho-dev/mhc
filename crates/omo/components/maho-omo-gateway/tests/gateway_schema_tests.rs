@@ -502,6 +502,7 @@ fn send_to_b(delivery_id: &str, now: i64) -> EnqueueRequest {
         },
         endpoint_kind: None,
         collapse_key: None,
+        notice: None,
     }
 }
 

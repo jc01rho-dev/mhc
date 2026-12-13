@@ -288,6 +288,7 @@ impl Extension for NativeThreadComponent {
                             installed_engine_version: Some(Arc::new(|| {
                                 Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
                             })),
+                            this_device: None,
                         },
                     )));
                     {

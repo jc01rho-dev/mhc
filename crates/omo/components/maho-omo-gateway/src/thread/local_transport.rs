@@ -31,6 +31,9 @@ pub struct OutboundDelivery {
     pub idempotency_key: Option<String>,
     pub collapse_key: Option<String>,
     pub root_id: Option<String>,
+    /// A sub-session notice (#15221 row 25): the outside send's delivery id, which both transports write into the
+    /// header.
+    pub notice: Option<String>,
 }
 
 impl OutboundDelivery {
@@ -51,6 +54,7 @@ impl OutboundDelivery {
             idempotency_key: None,
             collapse_key: None,
             root_id: None,
+            notice: None,
         }
     }
 }
@@ -127,6 +131,7 @@ impl LocalTransport {
             request.idempotency_key = delivery.idempotency_key;
             request.collapse_key = delivery.collapse_key;
             request.root_id = delivery.root_id;
+            request.notice = delivery.notice;
             let result = engine.deliver(request).await;
             match same_device_wake {
                 Some(wake) => wake.after_send(result),

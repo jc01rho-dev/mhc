@@ -91,6 +91,9 @@ pub struct InboxDrainOptions {
     pub notify: LogCallback,
     /// A delivery this drain started, steered or queued into the session.
     pub on_admitted: OnAdmittedCallback,
+    /// Forwards an admitted sub-session notice to the receiver's openers (#15221 row 25); absent, the notice
+    /// stops at this session.
+    pub on_notice_admitted: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     /// Asked once per sender device for intake rows from another device (omo#13037 5.6).
     pub admit_intake: Option<AdmitIntake>,
     /// True while a wake lease still guards this session's drain from racing an opening carrier.
@@ -530,6 +533,7 @@ mod tests {
                     },
                     endpoint_kind: None,
                     collapse_key: None,
+                    notice: None,
                 })
                 .expect("enqueue");
             assert!(matches!(outcome, EnqueueOutcome::Inserted { .. }));

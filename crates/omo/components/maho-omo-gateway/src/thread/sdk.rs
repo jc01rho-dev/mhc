@@ -138,6 +138,55 @@ impl ThreadSdk {
             .store
             .extension_session_await(name, op, args, caller, self.options.store.now())
     }
+
+    /// Hands `thread` to `to` as its new opener (#15221 row 25), recorded on this device's store.
+    pub fn hand_over(
+        &self,
+        thread: &str,
+        to: &str,
+        to_device: Option<&str>,
+    ) -> Result<super::store_ledger_ops::HandOverResult, super::store_ops::StoreError> {
+        self.options.store.hand_over_thread(
+            &super::store_ledger_ops::HandOverRequest {
+                created_durable_id: thread.to_owned(),
+                from_durable_id: self
+                    .options
+                    .store
+                    .thread_opener(thread)?
+                    .map(|opener| opener.creator_durable_id)
+                    .unwrap_or_default(),
+                to_durable_id: to.to_owned(),
+                to_device: to_device.map(str::to_owned),
+            },
+            self.options.store.now(),
+        )
+    }
+
+    /// Sets `thread`'s one JSON metadata value (at most 4 KB, refused `metadata_too_large` above, never
+    /// cut) on this device's store (#15221 row 25).
+    pub fn set_metadata(
+        &self,
+        thread: &str,
+        value: &Value,
+    ) -> Result<super::store_ledger_ops::SetMetadataResult, super::store_ops::StoreError> {
+        self.options
+            .store
+            .set_thread_metadata(thread, value, None, self.options.store.now())
+    }
+
+    /// The opener this device's store knows for `thread`, as `threads.list`'s `created_by` (#15221 row 25).
+    pub fn created_by(
+        &self,
+        thread: &str,
+    ) -> Result<Option<super::contracts_results::ThreadCreatedBy>, super::store_ops::StoreError>
+    {
+        Ok(self.options.store.thread_opener(thread)?.map(|opener| {
+            super::contracts_results::ThreadCreatedBy {
+                thread: opener.creator_durable_id,
+                device: opener.creator_device,
+            }
+        }))
+    }
 }
 
 #[cfg(test)]

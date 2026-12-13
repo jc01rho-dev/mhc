@@ -357,6 +357,13 @@ impl InboxDrain {
         {
             on_admitted(&row.delivery_id, kind_label(kind));
         }
+        // #15221 row 25: a sub-session notice admitted into this session goes on to its openers, once per
+        // delivery id; the header's `notice=` is the only marker code reads.
+        if row.envelope.notice.is_some()
+            && let Some(forward) = &self.options.on_notice_admitted
+        {
+            forward(&row.delivery_id);
+        }
         Ok(AdmitStep::Next)
     }
 }

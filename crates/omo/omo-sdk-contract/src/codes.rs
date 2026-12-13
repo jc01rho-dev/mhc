@@ -281,6 +281,14 @@ pub const OMO_CODE_REGISTRY: &[(&str, CodeEntry)] = &[
         },
     ),
     (
+        "metadata_too_large",
+        CodeEntry {
+            namespaces: &["threads"],
+            next_action: "Store a value of at most 4096 bytes as JSON (details.limit) and keep the rest in a file the thread can read; nothing was created or changed.",
+            retires_with: None,
+        },
+    ),
+    (
         "model_ambiguous",
         CodeEntry {
             namespaces: &["threads"],
@@ -309,6 +317,14 @@ pub const OMO_CODE_REGISTRY: &[(&str, CodeEntry)] = &[
         CodeEntry {
             namespaces: &["threads"],
             next_action: "Call deviceService.status to see why this device has no relay transport, then retry.",
+            retires_with: None,
+        },
+    ),
+    (
+        "not_creator",
+        CodeEntry {
+            namespaces: &["threads"],
+            next_action: "Only the thread's opener (its created_by in threads.list) can do this; act without mine, or from the thread that opened it.",
             retires_with: None,
         },
     ),
