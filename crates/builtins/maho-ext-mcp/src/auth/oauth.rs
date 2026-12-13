@@ -189,7 +189,8 @@ async fn configured_authorization_server(
         resource_metadata: json!({"resource": server_resource_url(server_url), "authorization_servers": [issuer]}),
     })
 }
-/// The server URL without its fragment (RFC 8707 section 2), as written.
+/// The server URL without its fragment (RFC 8707 section 2). `url::Url` normalises the text (a trailing slash on
+/// an empty path, percent-encoding and case), so this is the parsed form, not the bytes as configured.
 fn server_resource_url(server_url: &str) -> String {
     match url::Url::parse(server_url) {
         Ok(mut url) => {
@@ -233,24 +234,62 @@ pub async fn discover(
     provider: &McpOAuthProvider,
     client: &reqwest::Client,
 ) -> Result<OAuthServerInfo, OAuthRequestError> {
-    // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13). The document is cached under
-    // the server URL like a discovered one, so a later refresh and the callback's issuer check read the same record.
-    if let Some(metadata_url) = provider.auth_server_metadata_url.clone() {
-        let info = configured_authorization_server(
-            &provider.store.server_url,
-            &metadata_url,
-            client,
-            provider.require_https,
-        )
-        .await?;
-        locked(&DISCOVERY_CACHE).insert(
-            normalize_resource_url(&provider.store.server_url),
-            info.clone(),
-        );
-        return Ok(info);
-    }
     let server_url = provider.store.server_url.clone();
     let key = normalize_resource_url(&server_url);
+    // `oauth.authServerMetadataUrl` replaces both discovery lookups (senpi#7855 D-13). Its document is cached under
+    // the server URL and read back the same way a discovered one is, so a later refresh and the callback's issuer
+    // check reuse the document instead of fetching it again, and concurrent sign-ins share one fetch.
+    if let Some(metadata_url) = provider.auth_server_metadata_url.clone() {
+        if let Some(info) = locked(&DISCOVERY_CACHE).get(&key).cloned() {
+            if provider.require_https {
+                validate_info_https(&server_url, &info)?;
+            }
+            return Ok(info);
+        }
+        let shared = {
+            let mut inflight = locked(&DISCOVERY_INFLIGHT);
+            match inflight.get(&key) {
+                Some((_, existing)) => existing.clone(),
+                None => {
+                    let id = NEXT_FLIGHT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (fetch_url, http, flight_key, require_https) = (
+                        server_url.clone(),
+                        client.clone(),
+                        key.clone(),
+                        provider.require_https,
+                    );
+                    let shared: InfoFuture =
+                        futures::FutureExt::shared(futures::FutureExt::boxed(async move {
+                            let result = configured_authorization_server(
+                                &fetch_url,
+                                &metadata_url,
+                                &http,
+                                require_https,
+                            )
+                            .await;
+                            if let Ok(info) = &result {
+                                locked(&DISCOVERY_CACHE).insert(flight_key.clone(), info.clone());
+                            }
+                            let mut inflight = locked(&DISCOVERY_INFLIGHT);
+                            if inflight
+                                .get(&flight_key)
+                                .is_some_and(|(current, _)| *current == id)
+                            {
+                                inflight.remove(&flight_key);
+                            }
+                            result
+                        }));
+                    inflight.insert(key, (id, shared.clone()));
+                    shared
+                }
+            }
+        };
+        let info = shared.await?;
+        if provider.require_https {
+            validate_info_https(&server_url, &info)?;
+        }
+        return Ok(info);
+    }
     let cached = locked(&DISCOVERY_CACHE).get(&key).cloned();
     if let Some(info) = cached {
         if provider.require_https {
