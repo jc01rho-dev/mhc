@@ -317,9 +317,10 @@ async fn metadata_naming_another_service_is_refused_before_registering_or_author
     let mut provider = provider(root.path(), "mismatch", &format!("{}/mcp", fixture.base));
     provider.client_id = None;
 
-    let error = begin_authorization(&mut provider, &client)
-        .await
-        .expect_err("metadata naming another service must be refused");
+    let error = match begin_authorization(&mut provider, &client).await {
+        Err(error) => error,
+        Ok(_) => panic!("metadata naming another service must be refused"),
+    };
     assert_eq!(
         failure_kind(&error),
         Some(OAuthFailureKind::ResourceMismatch)
@@ -416,20 +417,17 @@ async fn the_metadata_scopes_are_requested_when_no_scope_is_configured() {
     let root = tempfile::tempdir().expect("test fixture");
     let client = reqwest::Client::new();
     // Each provider names a distinct server URL, so each discovers the metadata the fixture publishes right then.
-    let scope_of = |provider: &mut McpOAuthProvider| {
-        let client = client.clone();
-        async move {
-            let begin = begin_authorization(provider, &client)
-                .await
-                .expect("test fixture");
-            begin
-                .authorization_url
-                .expect("test fixture")
-                .query_pairs()
-                .find(|(key, _)| key == "scope")
-                .map(|(_, value)| value.into_owned())
-        }
-    };
+    async fn scope_of(provider: &mut McpOAuthProvider, client: &reqwest::Client) -> Option<String> {
+        let begin = begin_authorization(provider, client)
+            .await
+            .expect("test fixture");
+        begin
+            .authorization_url
+            .expect("test fixture")
+            .query_pairs()
+            .find(|(key, _)| key == "scope")
+            .map(|(_, value)| value.into_owned())
+    }
 
     // No `scopes_supported` in the metadata and no configured scope: no scope parameter.
     let mut unscoped = provider(
@@ -438,7 +436,7 @@ async fn the_metadata_scopes_are_requested_when_no_scope_is_configured() {
         &format!("{}/unscoped", fixture.base),
     );
     unscoped.scopes = None;
-    assert_eq!(scope_of(&mut unscoped).await, None);
+    assert_eq!(scope_of(&mut unscoped, &client).await, None);
 
     // `scopes_supported` names the resource's scopes: they are requested.
     fixture.set_scopes(Some(vec!["files:read".into(), "files:write".into()]));
@@ -449,7 +447,7 @@ async fn the_metadata_scopes_are_requested_when_no_scope_is_configured() {
     );
     supported.scopes = None;
     assert_eq!(
-        scope_of(&mut supported).await,
+        scope_of(&mut supported, &client).await,
         Some("files:read files:write".to_owned())
     );
 
@@ -461,7 +459,7 @@ async fn the_metadata_scopes_are_requested_when_no_scope_is_configured() {
     );
     configured.scopes = Some(vec!["configured:only".into()]);
     assert_eq!(
-        scope_of(&mut configured).await,
+        scope_of(&mut configured, &client).await,
         Some("configured:only".to_owned())
     );
 }
@@ -718,9 +716,10 @@ async fn a_configured_authorization_server_metadata_url_in_the_clear_is_refused(
     let mut provider = provider(root.path(), "cleartext-as", "https://mcp.example.test/mcp");
     provider.auth_server_metadata_url = Some("http://example.com/meta.json".into());
 
-    let error = begin_authorization(&mut provider, &client)
-        .await
-        .expect_err("a cleartext metadata URL off loopback is refused");
+    let error = match begin_authorization(&mut provider, &client).await {
+        Err(error) => error,
+        Ok(_) => panic!("a cleartext metadata URL off loopback is refused"),
+    };
     assert_eq!(failure_kind(&error), Some(OAuthFailureKind::NeedsAuth));
     assert!(
         error
@@ -746,9 +745,10 @@ async fn a_configured_authorization_server_metadata_without_an_issuer_is_refused
     let mut provider = provider(root.path(), "issuerless-as", &format!("{base}/mcp"));
     provider.auth_server_metadata_url = Some(format!("{base}/as-metadata"));
 
-    let error = begin_authorization(&mut provider, &client)
-        .await
-        .expect_err("a document without an issuer is refused");
+    let error = match begin_authorization(&mut provider, &client).await {
+        Err(error) => error,
+        Ok(_) => panic!("a document without an issuer is refused"),
+    };
     assert_eq!(failure_kind(&error), Some(OAuthFailureKind::NeedsAuth));
     assert!(
         error
