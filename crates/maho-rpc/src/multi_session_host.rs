@@ -26,9 +26,9 @@ pub fn session_memory(
         });
     serde_json::json!({"main_heap_bytes":0,"kernel_heap_bytes":bytes,"kernel_count":count})
 }
-/// senpi `createZeroSessionTrim` + the trim half of `startHostObservers`: a host that drops to zero sessions (or a
-/// 2 GB+ host whose count drops) reports one `host_trimmed` record. NATIVE-DIVERGENCE: a native process has no
-/// garbage collector to run, so `collect` answers `false` and the record reports `collected: false`.
+/// senpi `createZeroSessionTrim` + the trim half of `startHostObservers`: a host that drops to zero sessions (or one
+/// that grew 2 GiB past its last collection) reports one `host_trimmed` record. NATIVE-DIVERGENCE: a native process
+/// has no garbage collector to run, so `collect` answers `false` and the record reports `collected: false`.
 pub fn create_zero_session_trim(
     emit: impl FnMut(serde_json::Value) + Send + 'static,
     sessions: impl FnMut() -> usize + Send + 'static,
@@ -5796,34 +5796,6 @@ impl HostCore {
                     crate::connection_handler::now_ms() as u64,
                 )
             };
-            let publish = move |sample: HostMonitorSample| match sample {
-                HostMonitorSample::Lag(sample) => {
-                    if let Some(record) = sample.record {
-                        publisher.broadcast_record(&record);
-                    }
-                    if let Some(log) = sample.log {
-                        eprint!("{log}");
-                    }
-                }
-                HostMonitorSample::Memory(sample) => {
-                    if let Some(pressure) = sample.pressure_change {
-                        publisher
-                            .memory_pressure
-                            .store(pressure, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    if let Some(rss_mb) = sample.idle_pressure {
-                        eprintln!(
-                            "senpi rpc host: memory pressure with no sessions: rssMb={rss_mb}"
-                        );
-                    }
-                    if let Some(record) = sample.record {
-                        publisher.broadcast_record(&record);
-                    }
-                    if let Some(log) = sample.log {
-                        eprint!("{log}");
-                    }
-                }
-            };
             // senpi `createZeroSessionTrim` + `onSessionCountChange: (size) => trim.observe(size)`.
             let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(
                 core.session_count().await,
@@ -5864,6 +5836,46 @@ impl HostCore {
                 Some(workers) => workers.set_on_size_change(hook),
                 None => core.registry.lock().await.on_size_change = Some(hook),
             }
+            // senpi `onFootprint`: every memory reading feeds the busy-host trim, whatever the threshold says
+            // (senpi#8168). It is read the way the trimmer reads its baseline, and a collection it starts owes its
+            // record a tick, so the one-shot timer is woken.
+            let (sampled_trim, sampled_wake) = (
+                std::sync::Arc::clone(&trimmer),
+                std::sync::Arc::clone(&trim_wake),
+            );
+            let publish = move |sample: HostMonitorSample| match sample {
+                HostMonitorSample::Lag(sample) => {
+                    if let Some(record) = sample.record {
+                        publisher.broadcast_record(&record);
+                    }
+                    if let Some(log) = sample.log {
+                        eprint!("{log}");
+                    }
+                }
+                HostMonitorSample::Memory(sample) => {
+                    sampled_trim
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .sampled(maho_core::process_footprint::read_own_footprint().bytes);
+                    sampled_wake.notify_one();
+                    if let Some(pressure) = sample.pressure_change {
+                        publisher
+                            .memory_pressure
+                            .store(pressure, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if let Some(rss_mb) = sample.idle_pressure {
+                        eprintln!(
+                            "senpi rpc host: memory pressure with no sessions: rssMb={rss_mb}"
+                        );
+                    }
+                    if let Some(record) = sample.record {
+                        publisher.broadcast_record(&record);
+                    }
+                    if let Some(log) = sample.log {
+                        eprint!("{log}");
+                    }
+                }
+            };
             let trim = crate::host_zero_session_trim::run_zero_session_trimmer(
                 std::sync::Arc::clone(&trimmer),
                 trim_wake,

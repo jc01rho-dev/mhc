@@ -1,4 +1,6 @@
-use crate::extension_owner::{ExtensionOwner, ExtensionOwnerIdentity, ExtensionTransportOwner};
+use crate::extension_owner::{
+    BindingGeneration, ExtensionOwner, ExtensionOwnerIdentity, ExtensionTransportOwner,
+};
 use std::{cell::RefCell, sync::Arc};
 
 #[derive(Clone)]
@@ -104,7 +106,7 @@ impl SessionConnectionContext {
         CURRENT_CAPTURE.with(|cell| cell.borrow().as_ref().and_then(|c| c.binding.clone()))
     }
 
-    pub fn with_binding<T>(&self, generation: &str, task: impl FnOnce() -> T) -> T {
+    pub fn with_binding<T>(&self, generation: &BindingGeneration, task: impl FnOnce() -> T) -> T {
         let captured = CURRENT_CAPTURE.with(|cell| cell.borrow().clone());
         let Some(mut captured) = captured else {
             return task();
