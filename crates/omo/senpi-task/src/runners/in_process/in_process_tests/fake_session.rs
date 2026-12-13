@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::host::HostError;
 use crate::manager::child_handle::{InputIdentity, Unsubscribe};
+use crate::runners::async_work_hold::{HoldTiming, PendingAsyncWork};
 use crate::runners::in_process::child_handle::{
     ChildSession, ChildSessionListener, WorkpoolChildIdentity,
 };
@@ -28,6 +29,10 @@ struct FakeState {
     workpool_identity: Option<WorkpoolChildIdentity>,
     /// `kind:clientMessageId` for each identified input.
     identities: Vec<String>,
+    pending_work: Option<PendingAsyncWork>,
+    idle: Option<bool>,
+    hold_timing: Option<HoldTiming>,
+    pending_polls: usize,
 }
 
 pub(super) type OnPrompt = Box<dyn Fn() + Send + Sync>;
@@ -76,6 +81,23 @@ impl FakeSession {
     pub(super) fn resolve_prompt(&self) {
         self.lock().releases += 1;
         self.changed.notify_all();
+    }
+
+    pub(super) fn set_pending_work(&self, work: Option<PendingAsyncWork>) {
+        self.lock().pending_work = work;
+    }
+
+    /// How often the hold asked the session for its pending work.
+    pub(super) fn pending_polls(&self) -> usize {
+        self.lock().pending_polls
+    }
+
+    pub(super) fn set_idle(&self, idle: Option<bool>) {
+        self.lock().idle = idle;
+    }
+
+    pub(super) fn set_hold_timing(&self, timing: HoldTiming) {
+        self.lock().hold_timing = Some(timing);
     }
 
     pub(super) fn set_last_text(&self, text: &str) {
@@ -163,6 +185,20 @@ impl ChildSession for FakeSession {
             }),
             None => Ok(()),
         }
+    }
+
+    fn pending_async_work(&self) -> Option<PendingAsyncWork> {
+        let mut state = self.lock();
+        state.pending_polls += 1;
+        state.pending_work.clone()
+    }
+
+    fn is_idle(&self) -> Option<bool> {
+        self.lock().idle
+    }
+
+    fn async_work_hold_timing(&self) -> HoldTiming {
+        self.lock().hold_timing.unwrap_or_default()
     }
 
     fn steer(&self, text: &str) -> Result<(), HostError> {
