@@ -4912,6 +4912,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-ext-stop"
+version = "0.0.0"
+dependencies = [
+ "maho-ext-api",
+ "serde_json",
+]
+
+[[package]]
 name = "maho-ext-terminal"
 version = "0.0.0"
 dependencies = [
@@ -4939,14 +4947,6 @@ dependencies = [
  "tokio",
  "vt100",
  "winsafe",
-]
-
-[[package]]
-name = "maho-ext-stop"
-version = "0.0.0"
-dependencies = [
- "maho-ext-api",
- "serde_json",
 ]
 
 [[package]]
