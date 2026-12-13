@@ -2147,6 +2147,9 @@ struct ResumedTakeover {
     store: Arc<DagFileStore>,
     manager: Arc<TaskManager>,
     task_id: String,
+    // The task state dir: task records are durable across a session-down, so the takeover keeps it
+    // alive (dropping it deletes every record the manager would read).
+    _project: crate::manager::manager_tests::fakes::Project,
 }
 
 fn resumed_takeover(
@@ -2241,6 +2244,7 @@ fn resumed_takeover(
         store,
         manager,
         task_id: task.task_id,
+        _project: harness.project,
     }
 }
 
