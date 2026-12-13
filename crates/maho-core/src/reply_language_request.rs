@@ -213,17 +213,17 @@ pub fn read_reply_language_request(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn english_directive() -> &'static str {
+    fn korean_form() -> &'static str {
         "영어로 답해줘"
     }
 
-    fn korean_directive() -> &'static str {
+    fn english_form() -> &'static str {
         "reply in English"
     }
 
     #[test]
     fn a_one_line_directive_counts_and_surrounding_blank_lines_do_not_matter() {
-        for directive in [english_directive(), korean_directive()] {
+        for directive in [korean_form(), english_form()] {
             assert_eq!(
                 read_reply_language_request(directive),
                 Some("English".to_owned())
@@ -247,7 +247,7 @@ mod tests {
             |text| format!("«{text}»"),
             |text| format!("`{text}`"),
         ];
-        for directive in [english_directive(), korean_directive()] {
+        for directive in [korean_form(), english_form()] {
             for quote in quote_styles {
                 let quoted = quote(directive);
                 assert_eq!(read_reply_language_request(&quoted), None, "{quoted}");
@@ -272,7 +272,7 @@ mod tests {
             |directive| format!("> {directive}"),
             |directive| format!("```\n{directive}\n```"),
         ];
-        for directive in [english_directive(), korean_directive()] {
+        for directive in [korean_form(), english_form()] {
             for form in forms {
                 let text = format!("이거 봐줘\n{}", form(directive));
                 assert_eq!(read_reply_language_request(&text), None, "{text}");
@@ -288,7 +288,7 @@ mod tests {
                 .repeat(12)
                 .trim_end()
         );
-        for directive in [english_directive(), korean_directive()] {
+        for directive in [korean_form(), english_form()] {
             for text in [
                 format!("이거 봐줘\n{directive}"),
                 format!("{directive}\n빌드는 왜 실패했어?"),

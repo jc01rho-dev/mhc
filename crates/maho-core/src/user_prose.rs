@@ -2,13 +2,13 @@
 //!
 //! The parts of a user message the user wrote to the agent themselves (omo#11527). Every pass is
 //! linear in the text length, since a message can be a large paste; `ProseScan` counts the
-//! characters the tag pass visits so a test can bound it without timing.
+//! characters the tag and link passes visit so a test can bound them without timing.
 
 use std::{collections::HashMap, sync::LazyLock};
 
 use regex::Regex;
 
-/// Counts the characters the tag pass visits.
+/// Counts the characters the tag and link passes visit.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ProseScan {
     pub steps: usize,
@@ -155,12 +155,13 @@ fn without_fenced_code(text: &str) -> String {
 
 /// senpi `/\bhttps?:\/\/\S+/g`: every `http://` or `https://` that starts a word and is followed
 /// by at least one non-space character, up to the next whitespace.
-fn strip_urls(text: &str) -> String {
+fn strip_urls(text: &str, scan: &mut ProseScan) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0usize;
     let mut search = 0usize;
     while let Some(found) = text[search..].find("http") {
         let start = search + found;
+        scan.steps += found + 4;
         let rest = &text[start..];
         let scheme_len = if rest.starts_with("https://") {
             8
@@ -173,10 +174,17 @@ fn strip_urls(text: &str) -> String {
             .chars()
             .next_back()
             .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_'));
-        let url_len = rest[scheme_len..]
-            .find(char::is_whitespace)
-            .unwrap_or(rest.len() - scheme_len);
-        if scheme_len > 0 && at_word_start && url_len > 0 {
+        // Only a scheme at a word start is scanned to the next space; scanning every `http` that way
+        // revisits the rest of an unspaced line each time (minified JSON with `"httpStatus"` keys).
+        let url_len = if scheme_len > 0 && at_word_start {
+            rest[scheme_len..]
+                .find(char::is_whitespace)
+                .unwrap_or(rest.len() - scheme_len)
+        } else {
+            0
+        };
+        scan.steps += url_len;
+        if url_len > 0 {
             let end = start + scheme_len + url_len;
             out.push_str(&text[copied..start]);
             out.push(' ');
@@ -186,6 +194,7 @@ fn strip_urls(text: &str) -> String {
             search = start + 4;
         }
     }
+    scan.steps += text.len() - search;
     out.push_str(&text[copied..]);
     out
 }
@@ -194,7 +203,7 @@ fn strip_urls(text: &str) -> String {
 fn user_prose(text: &str, scan: &mut ProseScan) -> String {
     let text = without_fenced_code(&without_tagged_blocks(text, scan));
     let text = INLINE_CODE.replace_all(&text, " ");
-    strip_urls(&text)
+    strip_urls(&text, scan)
 }
 
 /// A line that is not the user's own words: a `>` quote or pasted log or error output.
@@ -297,13 +306,14 @@ mod tests {
         assert!(lines("```\n빌드 실패\n```").is_empty());
         assert!(lines("`빌드 실패` https://example.com/한국어").is_empty());
         assert_eq!(lines("```\n빌드 실패"), vec!["빌드 실패"]);
+        let unlinked = |text: &str| strip_urls(text, &mut ProseScan::default());
         assert_eq!(
-            strip_urls("check https://example.com/로그 now"),
+            unlinked("check https://example.com/로그 now"),
             "check   now"
         );
-        assert_eq!(strip_urls("see http://a.b"), "see  ");
-        assert_eq!(strip_urls("xhttps://a b"), "xhttps://a b");
-        assert_eq!(strip_urls("see http:// now"), "see http:// now");
+        assert_eq!(unlinked("see http://a.b"), "see  ");
+        assert_eq!(unlinked("xhttps://a b"), "xhttps://a b");
+        assert_eq!(unlinked("see http:// now"), "see http:// now");
     }
 
     #[test]
@@ -354,5 +364,23 @@ mod tests {
             assert!(scan.steps > 0, "{case}");
             assert!(scan.steps <= 3 * text.len(), "{case}: {} steps", scan.steps);
         }
+    }
+
+    #[test]
+    fn url_stripping_visits_each_character_of_an_unspaced_paste_a_bounded_number_of_times() {
+        let minified_json = "{\"httpStatus\":1,".repeat(8_000);
+        assert!(minified_json.len() > 100_000);
+        let mut scan = ProseScan::default();
+
+        let unlinked = strip_urls(&minified_json, &mut scan);
+
+        // A strip that scans to the next space at every `http` visits the rest of the line each time.
+        assert_eq!(unlinked, minified_json);
+        assert!(scan.steps > 0);
+        assert!(
+            scan.steps <= 3 * minified_json.len(),
+            "{} steps",
+            scan.steps
+        );
     }
 }
