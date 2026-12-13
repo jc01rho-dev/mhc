@@ -270,7 +270,7 @@ fn limited_until(slots: &[RunSlot], now: u64) -> Option<u64> {
 /// request if its block ends within [`COOLING_PROBE_HORIZON_MS`] (senpi#3771): a provider can lift a limit before its
 /// predicted expiry. A block ending further away is not probed; a limit lifted early is redeemed by the user's explicit
 /// `/account <provider> reset <id>`, which the refusal names.
-fn cooling_probe(slots: &[RunSlot], attempted: &[String], now: u64) -> Vec<RunSlot> {
+pub fn cooling_probe(slots: &[RunSlot], attempted: &[String], now: u64) -> Vec<RunSlot> {
     if !attempted.is_empty() {
         return Vec::new();
     }
@@ -278,6 +278,42 @@ fn cooling_probe(slots: &[RunSlot], attempted: &[String], now: u64) -> Vec<RunSl
         .cloned()
         .into_iter()
         .collect()
+}
+
+/// The slots a request's next attempt may pick from: the untried, unblocked ones, else the cooling probe. Empty means
+/// the request is refused. Shared by the rotation stream and by auxiliary callers that resolve the session's
+/// account outside it (senpi#3924), so both treat an all-blocked pool alike.
+pub fn attempt_candidates(slots: &[RunSlot], attempted: &[String], now: u64) -> Vec<RunSlot> {
+    let available: Vec<RunSlot> = slots
+        .iter()
+        .filter(|slot| !attempted.contains(&slot.name) && is_available(slot, now))
+        .cloned()
+        .collect();
+    if available.is_empty() {
+        return cooling_probe(slots, attempted, now);
+    }
+    available
+}
+
+/// The refusal a request gets when [`attempt_candidates`] held nothing before any attempt ran. A pool waiting only on
+/// rate limits names its reset as the retry-after marker the session's retry reads (senpi#5963, as senpi#6727).
+pub fn no_slots_error(
+    slots: &[RunSlot],
+    now: u64,
+    provider_id: Option<&str>,
+) -> CredentialFailoverError {
+    let message = no_slots_message(slots, now, provider_id);
+    let detail = match limited_until(slots, now) {
+        Some(limited) => {
+            maho_ai::utils::retry_hint::append_retry_after_ms_marker(&message, limited - now)
+        }
+        None => message,
+    };
+    CredentialFailoverError {
+        action: CredentialAction::FailRequest,
+        detail,
+        retry_at: soonest_retry_at(slots, now),
+    }
 }
 
 /// What the failover has listed and what became of each slot's reserved lease, so every way out of the request hands

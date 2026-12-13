@@ -47,6 +47,27 @@ async fn answers_without_polluting_session_history() {
     );
 }
 
+/// senpi#3924 (btw/index.ts): the side query authenticates as the account the calling session's
+/// turns use, so it resolves auth for that session and never through the session-less call.
+#[tokio::test]
+async fn side_query_authenticates_as_the_calling_session() {
+    let registry = Arc::new(support::BtwRegistry::new());
+    let ui = Arc::new(support::BtwUi::default());
+    let ctx = support::context(ExtensionMode::Print, false, registry.clone(), ui.clone());
+    let handler = support::command_handler();
+
+    handler("which account?", &ctx).await.expect("handler");
+
+    assert_eq!(
+        *registry
+            .auth_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![Some("session".to_owned())]
+    );
+    assert_eq!(registry.call_count(), 1);
+}
+
 #[tokio::test]
 async fn empty_question_shows_usage_without_calling_the_provider() {
     let registry = Arc::new(support::BtwRegistry::new());
