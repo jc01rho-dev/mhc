@@ -717,6 +717,75 @@ mod delivery_tests {
 }
 
 #[cfg(test)]
+mod admitted_tests {
+    use super::*;
+
+    /// senpi#7610: `external_message_admitted` fires once per delivery that enters the runtime, at admission and
+    /// before any turn takes it, and never for a refused delivery. It carries the id and the text only.
+    #[test]
+    fn an_admitted_delivery_is_announced_once_and_a_refusal_is_not() {
+        let admission = ExternalAdmission::default();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let recorded = Arc::clone(&seen);
+        let _subscription = admission.on_admitted(Arc::new(move |id: &str, text: &str| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((id.to_owned(), text.to_owned()));
+        }));
+        let input = json!({"delivery_id":"d","text":"hi","deliverAs":"followUp"});
+        assert_eq!(
+            admission
+                .admit(&input, &json!({}), false, |_, _| Ok(()))
+                .expect("admit")["kind"],
+            "started"
+        );
+        // A retry of an id the runtime already holds is not a new admission.
+        assert_eq!(
+            admission
+                .admit(&input, &json!({}), false, |_, _| panic!("duplicate"))
+                .expect("retry")["kind"],
+            "already_admitted"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("d".to_owned(), "hi".to_owned())]
+        );
+    }
+
+    /// A delivery refused for being past the held cap enters nothing, so it is never announced (senpi#7628/#7610).
+    #[test]
+    fn a_full_held_set_announces_nothing() {
+        let admission = ExternalAdmission::default();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&seen);
+        let _subscription = admission.on_admitted(Arc::new(move |id: &str, _: &str| {
+            recorded.lock().unwrap().push(id.to_owned());
+        }));
+        let held: Vec<String> = (0..crate::engine_turn_hold_notices::MAX_HELD_PEER_DELIVERIES)
+            .map(|n| format!("held-{n}"))
+            .collect();
+        let input = json!({"delivery_id":"d","text":"hi","deliverAs":"followUp"});
+        assert_eq!(
+            admission
+                .admit_with_position(
+                    &input,
+                    &json!({}),
+                    false,
+                    &[],
+                    None,
+                    &held,
+                    None,
+                    |_, _| panic!("refused")
+                )
+                .expect("admit")["kind"],
+            "held_deliveries_full"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod lane_tests {
     use super::*;
 
