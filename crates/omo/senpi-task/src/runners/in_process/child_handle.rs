@@ -521,7 +521,11 @@ impl InProcessChildHandle {
             // still the answer this window describes.
             if ends_turn {
                 state.answer_window = true;
-                state.latched = pending_at_end;
+                // The first end's evidence stands: a wake's own end (pending already drained)
+                // must not clear the work the held answer was given against.
+                if state.latched.is_none() {
+                    state.latched = pending_at_end;
+                }
             }
             // The start and end of a turn are recorded whether or not a hold is armed yet, so a
             // wake turn that started and ended before the hold looked is still adopted by it.
