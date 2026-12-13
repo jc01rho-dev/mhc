@@ -280,8 +280,13 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 )
             }
             super::args::SessionRuntime::InProcess => {
-                super::host_runtime::create_host_core(config, &cwd_text, parsed.listen.as_deref())
-                    .map_err(|error| error.to_string())?
+                super::host_runtime::create_host_core_refreshing_catalogs(
+                    config,
+                    &cwd_text,
+                    parsed.listen.as_deref(),
+                    !parsed.offline,
+                )
+                .map_err(|error| error.to_string())?
             }
         };
         // senpi v2026.10.27-2 main.ts hands `presenterBootstrapFd`/`mcpPresenterEnforcement` to

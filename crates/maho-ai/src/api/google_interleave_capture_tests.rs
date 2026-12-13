@@ -189,6 +189,12 @@ fn internal_kinds(records: &[AssistantRecord]) -> Vec<String> {
         .collect()
 }
 
+/// `publishedKinds`: consumers of the published stream read `event.contentIndex` directly, so it
+/// must match the capture index (#4288).
+fn published_kinds(records: &[AssistantRecord]) -> Vec<String> {
+    record_kinds(records)
+}
+
 // %s capture while native parts interleave #4272
 
 /// `it.each(Object.entries(scenarios))("keeps the open block's own index: %s")`, per adapter.
@@ -213,6 +219,7 @@ async fn keeps_the_open_blocks_own_index() {
                 "{case}"
             );
             assert_eq!(internal_kinds(&records), scenario.kinds, "{case}");
+            assert_eq!(published_kinds(&records), scenario.kinds, "{case}");
             assert_eq!(
                 records_on_foreign_blocks(&records, &done),
                 Vec::<String>::new(),

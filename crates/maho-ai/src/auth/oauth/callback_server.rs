@@ -1,5 +1,6 @@
 //! Port of senpi packages/ai/src/auth/oauth/callback-server.ts.
 
+use super::authorization_error::OAuthAuthorizationError;
 use super::loopback::{
     LoopbackFuture, LoopbackHandler, LoopbackListener, LoopbackRequest, LoopbackResponse,
     bind_loopback,
@@ -30,9 +31,25 @@ pub struct OAuthCallbackServerOptions<T> {
     pub timeout_ms: Option<u64>,
 }
 
+/// A failed login keeps the refusal the redirect carried, so a caller can downcast it.
+#[derive(Clone)]
+enum CallbackFailure {
+    Authorization(OAuthAuthorizationError),
+    Message(String),
+}
+
+impl CallbackFailure {
+    fn message(self) -> anyhow::Error {
+        match self {
+            Self::Authorization(error) => error.into(),
+            Self::Message(message) => anyhow::anyhow!(message),
+        }
+    }
+}
+
 struct State<T> {
     claimed: bool,
-    outcome: Option<Result<Option<T>, String>>,
+    outcome: Option<Result<Option<T>, CallbackFailure>>,
 }
 
 struct Shared<T> {
@@ -42,7 +59,7 @@ struct Shared<T> {
 }
 
 impl<T> Shared<T> {
-    fn finish(&self, outcome: Result<Option<T>, String>) {
+    fn finish(&self, outcome: Result<Option<T>, CallbackFailure>) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.outcome.is_none() {
             state.outcome = Some(outcome);
@@ -80,7 +97,7 @@ impl<T: Clone> OAuthCallbackServer<T> {
                 .outcome
                 .clone();
             if let Some(outcome) = outcome {
-                return outcome.map_err(anyhow::Error::msg);
+                return outcome.map_err(CallbackFailure::message);
             }
             changed
                 .changed()
@@ -101,8 +118,9 @@ impl<T: Clone> OAuthCallbackServer<T> {
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.abort();
         }
-        self.shared
-            .finish(Err("OAuth callback server closed".into()));
+        self.shared.finish(Err(CallbackFailure::Message(
+            "OAuth callback server closed".into(),
+        )));
         self.shared.close_listener();
     }
 }
@@ -257,20 +275,21 @@ pub async fn start_oauth_callback_server<T: Clone + Send + 'static>(
                         )
                         .no_store();
                     }
-                    if let Some(error) =
-                        request.query.get("error").filter(|error| !error.is_empty())
+                    if request
+                        .query
+                        .get("error")
+                        .is_some_and(|error| !error.is_empty())
                     {
-                        let description = request.query.get("error_description").unwrap_or(error);
-                        state.outcome = Some(Err(format!(
-                            "{} authorization failed: {description}",
-                            options.provider_name
-                        )));
+                        let refusal =
+                            OAuthAuthorizationError::new(&options.provider_name, &request.query);
+                        let message = refusal.to_string();
+                        state.outcome = Some(Err(CallbackFailure::Authorization(refusal)));
                         shared.changed.send_modify(|version| *version += 1);
                         return LoopbackResponse::html(
                             400,
                             oauth_error_html(
                                 &format!("{} authorization failed.", options.provider_name),
-                                Some(description),
+                                Some(&message),
                             ),
                         )
                         .no_store();
@@ -300,7 +319,7 @@ pub async fn start_oauth_callback_server<T: Clone + Send + 'static>(
                     }
                     Err(error) => {
                         let message = error.to_string();
-                        shared.finish(Err(message.clone()));
+                        shared.finish(Err(CallbackFailure::Message(message.clone())));
                         LoopbackResponse::html(
                             502,
                             oauth_error_html(
@@ -339,8 +358,11 @@ pub async fn start_oauth_callback_server<T: Clone + Send + 'static>(
                 }
             };
             tokio::select! {
-                _ = abort => shared.finish(Err("Login cancelled".into())),
-                _ = timeout => shared.finish(Err(format!("{} sign-in timed out", options.provider_name))),
+                _ = abort => shared.finish(Err(CallbackFailure::Message("Login cancelled".into()))),
+                _ = timeout => shared.finish(Err(CallbackFailure::Message(format!(
+                    "{} sign-in timed out",
+                    options.provider_name
+                )))),
             }
         }))
     } else {
@@ -416,6 +438,45 @@ mod tests {
         assert_eq!(
             client.get(&valid).send().await.unwrap().status().as_u16(),
             409
+        );
+    }
+
+    // senpi#8059: RFC 6749 section 4.1.2.1 error redirects reject with the provider's error,
+    // escaped on the page.
+    #[tokio::test]
+    async fn provider_error_redirect_rejects_with_a_typed_error() {
+        let server = server(Arc::new(|code| Box::pin(async move { Ok(code) }))).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = format!(
+            "{}?state=expected&error=access_denied&error_description={}&error_uri={}",
+            server.redirect_uri,
+            url::form_urlencoded::byte_serialize(b"account_on_hold <script>alert(1)</script>")
+                .collect::<String>(),
+            url::form_urlencoded::byte_serialize(b"https://example.com/restricted")
+                .collect::<String>(),
+        );
+        let response = client.get(url).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), 400);
+        let body = response.text().await.unwrap();
+        assert!(
+            body.contains("access_denied: account_on_hold &lt;script&gt;alert(1)&lt;/script&gt;")
+        );
+        assert!(!body.contains("<script>"));
+        let error = server.wait().await.expect_err("refused");
+        let refusal = error
+            .downcast_ref::<OAuthAuthorizationError>()
+            .unwrap_or_else(|| panic!("{error}"));
+        assert_eq!(refusal.error, "access_denied");
+        assert_eq!(
+            refusal.error_description.as_deref(),
+            Some("account_on_hold <script>alert(1)</script>")
+        );
+        assert_eq!(
+            refusal.error_uri.as_deref(),
+            Some("https://example.com/restricted")
         );
     }
 
