@@ -192,12 +192,22 @@ fn a_first_prompt_left_out_of_the_projection_is_never_pinned() {
 }
 
 #[test]
-fn a_session_whose_only_summarizable_content_is_the_pinned_brief_is_too_small_to_compact() {
-    let entries = vec![
-        user_entry("b0", None, BRIEF),
-        assistant_entry("a0", "b0", "answer"),
-    ];
+fn a_brief_alone_in_the_kept_window_beside_a_failed_turn_is_too_small_to_compact() {
+    let failed = json!({"type":"message","id":"a0","parentId":"b0","message":{"role":"assistant","content":[],"api":"faux","provider":"faux","model":"m","stopReason":"error","errorMessage":"refused","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":0}});
+    let entries = vec![user_entry("b0", None, BRIEF), failed];
     let mut settings = default_compaction_settings();
     settings.keep_recent_tokens = 1;
     assert!(prepare_compaction(&entries, &settings, false, false).is_none());
+}
+
+#[test]
+fn summarizing_only_the_brief_still_compacts_when_a_later_turn_is_kept() {
+    let entries = vec![
+        user_entry("b0", None, BRIEF),
+        user_entry("u1", Some("b0"), "kept request"),
+    ];
+    let mut settings = default_compaction_settings();
+    settings.keep_recent_tokens = 1;
+    let preparation = prepare_compaction(&entries, &settings, false, false).expect("preparation");
+    assert_eq!(preparation.first_kept_entry_id, "u1");
 }
