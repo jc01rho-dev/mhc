@@ -1131,6 +1131,10 @@ impl HostCore {
     }
     /// Routes one session record through the fanout (senpi `SessionEventWriter.enqueue`).
     fn route(&self, session_id: &str, owner: Option<&str>, record: serde_json::Value) {
+        // senpi#6545: a session's own answer counts as taken too, so a handler failing after it is not answered twice.
+        if record["type"] == "response" {
+            self.answered.taken(owner, record["id"].as_str());
+        }
         route_session_record(
             &self.fanout,
             &self.default_writer,
