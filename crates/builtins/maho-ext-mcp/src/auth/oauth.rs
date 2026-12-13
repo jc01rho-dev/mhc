@@ -510,7 +510,22 @@ async fn begin_authorization_inner(
             query.append_pair("redirect_uri", redirect);
         }
         if let Some(scopes) = provider.effective_scopes() {
-            query.append_pair("scope", &scopes.join(" "));
+            // senpi#7855 (D-10): an OpenID Connect style server issues a refresh token only with `offline_access`,
+            // and only when it lists the scope itself.
+            let scope = crate::auth::scope::select_authorization_scope(
+                &crate::auth::scope::AuthorizationScopeInput {
+                    configured_scopes: None,
+                    scopes_supported: Some(&scopes),
+                    authorization_server_scopes: crate::auth::scope::scopes_supported(
+                        &info.authorization_server_metadata,
+                    ),
+                    refresh_token_grant: true,
+                    ..Default::default()
+                },
+            );
+            if let Some(scope) = scope {
+                query.append_pair("scope", &scope);
+            }
         }
     }
     provider
