@@ -4,12 +4,12 @@ use super::{account_chain::AccountChain, verifier::OPS_RECORD};
 use crate::sync::{
     crypto::{
         build::{BuildBatchInput, build_batch, framed_record_bytes, sign_record},
-        entry::SyncRecordFields,
+        entry::{BatchEntry, SyncAuthor, SyncRecordFields},
         links::next_link,
         signatures::{decode_b64, sha256_b64},
         vendor::sync_format::object_types::{ObjectKind, SyncObjectRecord},
     },
-    engine::{error::EngineError, ports::*},
+    engine::{adapters::http_transport::b64url_of_hex, error::EngineError, ports::*},
     keyring_port::DeviceKeyring,
 };
 use std::rc::Rc;
@@ -149,6 +149,36 @@ impl Sealer for ChainSealer {
                 link,
                 record_sig,
             })
+        })
+    }
+
+    fn appended(&self, own: AppendedBatch) -> PortFuture<'_, ()> {
+        Box::pin(async move {
+            let keys = self.keyring.public_keys();
+            let principal = self.keyring.principal();
+            let mut chain = self.chain.lock().await;
+            let account = chain.account.clone();
+            chain
+                .accept_own(BatchEntry {
+                    seq: own.seq,
+                    fields: SyncRecordFields {
+                        account,
+                        base_seq: own.base_seq,
+                        // The engine keeps the digest as hex; the record carries base64url.
+                        digest: b64url_of_hex(&own.digest),
+                        epoch: own.epoch,
+                        link: own.link,
+                        keyring_link: None,
+                    },
+                    author: SyncAuthor::Device {
+                        id: principal.id,
+                        sealing_public_key: keys.sealing,
+                        signing_public_key: keys.signing,
+                    },
+                    record_sig: own.record_sig,
+                })
+                .await;
+            Ok(())
         })
     }
 }

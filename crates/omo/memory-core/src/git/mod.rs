@@ -73,3 +73,7 @@ mod repo_secret_tests;
 #[cfg(test)]
 #[path = "repo_maintenance_tests.rs"]
 mod repo_maintenance_tests;
+
+#[cfg(test)]
+#[path = "owner_only_store_tests.rs"]
+mod owner_only_store_tests;
