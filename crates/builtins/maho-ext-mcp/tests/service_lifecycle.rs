@@ -850,3 +850,36 @@ async fn await_connected_rejects_on_a_terminal_state() {
     assert!(message.contains("NeedsAuth"), "{message}");
     assert!(message.contains("synthetic auth refusal"), "{message}");
 }
+
+/// senpi#8310: a connection that was never attached settles the wait with an error instead of parking it.
+#[tokio::test]
+async fn await_connected_rejects_when_the_connection_is_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        service.await_connected("fx"),
+    )
+    .await
+    .expect("a missing connection settles the wait");
+    assert!(outcome.is_err(), "{outcome:?}");
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+/// senpi#8310: dispose drops every registered state listener sender, so a receiver parked before it
+/// observes the channel closing instead of waiting forever.
+#[tokio::test]
+async fn dispose_closes_subscribed_state_receivers() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let mut changes = service.on_server_state_changed();
+    service.dispose().await.unwrap();
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(15), changes.recv())
+        .await
+        .expect("dispose settles the receiver");
+    assert!(closed.is_none());
+    registry.dispose().await.unwrap();
+}

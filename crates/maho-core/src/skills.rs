@@ -237,6 +237,7 @@ fn load_skills_from_dir_internal(
         true,
     ) {
         Ok(c) => c,
+        // Both variants reach here: a real escape stays Blocked, a missing or unreadable directory is a Load.
         Err(error) => match &error {
             crate::skill_access::SkillAccessError::Blocked(blocked) => {
                 return LoadSkillsResult {

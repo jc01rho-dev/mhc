@@ -229,11 +229,10 @@ fn load_error_code(kind: std::io::ErrorKind) -> bool {
 }
 
 fn read_failure(error: &std::io::Error, path: &Path, target: &Path) -> SkillAccessError {
-    if load_error_code(error.kind()) {
-        SkillAccessError::Load(Box::new(SkillFileLoadError::new(path, error.kind())))
-    } else {
-        SkillAccessError::Blocked(Box::new(BlockedSkillLinkError::new(path, target)))
-    }
+    // Only a real escape from the project roots is a blocked link. Every read that fails for a reason
+    // unrelated to containment (missing or unreadable file, invalid UTF-8, ...) is a plain load error.
+    let _ = target;
+    SkillAccessError::Load(Box::new(SkillFileLoadError::new(path, error.kind())))
 }
 
 fn blocked_failure(path: &Path, target: &Path) -> SkillAccessError {
@@ -260,6 +259,12 @@ pub fn authorize_skill_path(
             // A directory walk keeps going past an error that is not a blocked link, so only a file read narrows it.
             if !directory {
                 return Err(read_failure(&error, path, Path::new("unresolvable target")));
+            }
+            if load_error_code(error.kind()) {
+                return Err(SkillAccessError::Load(Box::new(SkillFileLoadError::new(
+                    path,
+                    error.kind(),
+                ))));
             }
             return Err(blocked_failure(path, Path::new("unresolvable target")));
         }
@@ -503,5 +508,71 @@ mod tests {
         let error = read_skill_file_checked(&skill, Some(&provenance), &allowed)
             .expect_err("outside link must be blocked");
         assert!(error.is_blocked(), "{error:?}");
+    }
+
+    #[test]
+    fn non_utf8_project_skill_file_is_a_load_error_not_a_blocked_link() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let project = root.path().join("project");
+        let skills_dir = project.join(".senpi").join("skills");
+        std::fs::create_dir_all(skills_dir.join("carrier")).expect("mkdir");
+        let skill = skills_dir.join("carrier").join("SKILL.md");
+        std::fs::write(&skill, [0xff, 0xfe, 0xfd]).expect("write");
+        let provenance = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: skills_dir.to_string_lossy().into_owned(),
+            project_root: Some(project.to_string_lossy().into_owned()),
+        };
+        let allowed = SkillAllowedSet::default();
+        let error = read_skill_file_checked(&skill, Some(&provenance), &allowed)
+            .expect_err("non-UTF-8 body must not load");
+        match &error {
+            SkillAccessError::Load(load) => {
+                assert_eq!(load.code, std::io::ErrorKind::InvalidData);
+            }
+            other => panic!("expected a load error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_user_skill_file_is_a_load_error_not_a_blocked_link() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let skill = root.path().join("missing.md");
+        let provenance = SkillProvenance {
+            kind: SkillProvenanceKind::User,
+            selected_root: root.path().to_string_lossy().into_owned(),
+            project_root: None,
+        };
+        let allowed = SkillAllowedSet::default();
+        let error = read_skill_file_checked(&skill, Some(&provenance), &allowed)
+            .expect_err("missing user skill must not load");
+        match &error {
+            SkillAccessError::Load(load) => {
+                assert_eq!(load.code, std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected a load error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_project_directory_is_a_load_error_not_a_blocked_link() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let project = root.path().join("project");
+        let skills_dir = project.join(".senpi").join("skills");
+        std::fs::create_dir_all(&skills_dir).expect("mkdir");
+        let provenance = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: skills_dir.to_string_lossy().into_owned(),
+            project_root: Some(project.to_string_lossy().into_owned()),
+        };
+        let allowed = SkillAllowedSet::default();
+        let error = authorize_skill_path(
+            &skills_dir.join("missing"),
+            Some(&provenance),
+            &allowed,
+            true,
+        )
+        .expect_err("missing directory must not authorize");
+        assert!(!error.is_blocked(), "{error:?}");
     }
 }

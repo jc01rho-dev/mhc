@@ -137,6 +137,23 @@ type ServerStateListeners = Arc<
         >,
     >,
 >;
+
+fn reject_server_state_waiters(
+    listeners: &Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::mpsc::UnboundedSender<
+                    crate::connection::ServerConnectionStateChangedEvent,
+                >,
+            >,
+        >,
+    >,
+) {
+    listeners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
 /// Upstream `McpSessionBinding`: lifetime, presentation and declared sources of one session's binding.
 #[derive(Default)]
 pub struct McpSessionBinding {
@@ -586,6 +603,7 @@ impl McpService {
                 && (self.connections[&name].credentials_current)();
             drop(entry);
             if !retain && let Some(connection) = self.connections.remove(&name) {
+                reject_server_state_waiters(&self.server_state_listeners);
                 dispose_entry_connection(&connection, &self.registry, self.owner).await?;
             }
         }
@@ -1523,6 +1541,8 @@ impl McpService {
                         .unwrap_or_else(|| "no error".to_string());
                     return Err(format!("MCP server {name} ended {state:?}: {detail}"));
                 }
+            } else if !self.connections.contains_key(name) {
+                return Err(format!("MCP server {name} ended without a connection"));
             }
             if changes.recv().await.is_none() {
                 return Err(format!("MCP server {name} ended without a connection"));
@@ -1828,6 +1848,7 @@ impl McpService {
     }
     pub async fn dispose(&mut self) -> Result<(), McpServiceError> {
         self.binding.release();
+        reject_server_state_waiters(&self.server_state_listeners);
         let connections = std::mem::take(&mut self.connections);
         // Mirrors upstream `await Promise.all(entries.map(disposeEntryConnection))`: every dispose runs to completion, first error wins.
         let results =
