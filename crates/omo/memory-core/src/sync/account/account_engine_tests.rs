@@ -28,7 +28,7 @@ async fn engine_pauses_with_server_inconsistent_at_a_disagreeing_keyring()
 
     struct KeyringTransport;
     impl Transport for KeyringTransport {
-        fn pull(&self, after: u64, _: usize) -> PortFuture<'_, PullPage> {
+        fn pull(&self, after: u64, _: usize, _: Option<u64>) -> PortFuture<'_, PullPage> {
             Box::pin(async move {
                 let entries = if after < 2 {
                     vec![PulledEntry {
@@ -108,6 +108,7 @@ async fn engine_pauses_with_server_inconsistent_at_a_disagreeing_keyring()
                 None,
                 Rc::new(|| 0),
             )),
+            account: None,
             freeze: None,
         },
         machine_id: Some("fixed".into()),

@@ -73,7 +73,7 @@ fn list_markdown(root: &Path, prefix: &str) -> Vec<String> {
     files
 }
 
-pub fn check_repository(identity: &MemoryCommandIdentity) -> DoctorCheck {
+pub fn check_repository(deps: &MemoryCommandDeps, identity: &MemoryCommandIdentity) -> DoctorCheck {
     let repo = &identity.identity_paths.repo;
     if !repo.join(".git").exists() {
         return DoctorCheck {
@@ -85,10 +85,23 @@ pub fn check_repository(identity: &MemoryCommandIdentity) -> DoctorCheck {
             ),
         };
     }
+    let packs = run_git(deps, repo, &["count-objects", "-v"])
+        .ok()
+        .filter(|result| result.code == 0)
+        .and_then(|result| {
+            result.stdout.lines().find_map(|line| {
+                line.strip_prefix("packs: ")
+                    .and_then(|value| value.parse::<usize>().ok())
+            })
+        });
+    let detail = match packs {
+        Some(packs) => format!("{} (git packs: {packs})", repo.display()),
+        None => format!("{} (git pack count unavailable)", repo.display()),
+    };
     DoctorCheck {
         name: "repository".to_owned(),
         level: CheckLevel::Ok,
-        detail: repo.display().to_string(),
+        detail,
     }
 }
 
