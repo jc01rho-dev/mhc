@@ -189,6 +189,7 @@ pub fn register(
                         event: &event,
                         session_file: context.session_manager.session_file(),
                         js_runtime: options.js_runtime.clone(),
+                        project_trusted: context.is_project_trusted(),
                     },
                     &mut detector,
                 )

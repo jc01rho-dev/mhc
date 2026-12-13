@@ -1036,8 +1036,9 @@ impl AgentSessionRuntime {
     /// The project trust a replacement session starts with (senpi re-runs `createServices` for the
     /// target cwd). The same project keeps the live trust, except that a Full-access-only trust yields
     /// to a saved "do not trust" and stops being Full-access-only under a saved "trust". Another project
-    /// follows `cachedProjectTrust ?? projectTrustOverride ?? (fullAccessTrust || !needsTrust || saved
-    /// true)`; when none of those decides, the host's resolver does (extension `project_trust` event,
+    /// follows `cachedProjectTrust ?? projectTrustOverride ?? (fullAccessTrust || saved true)`, where a folder
+    /// with nothing gated stops (senpi 243828491f); for one that needs trust and none of those decides, the
+    /// host's resolver does (extension `project_trust` event,
     /// saved decision, `defaultProjectTrust`, then the prompt when it has a UI). Without a resolver the
     /// saved decision and `defaultProjectTrust: always` decide, and nothing is asked. A trust store that
     /// cannot be read fails closed: the replacement starts untrusted and no Full access trust is kept.
@@ -1109,18 +1110,18 @@ impl AgentSessionRuntime {
             global_preset.as_ref(),
         );
         let has_resources = crate::trust_manager::has_trust_requiring_project_resources(cwd, None);
-        if !has_resources && !full_access {
-            return (true, false);
-        }
         let Some(saved) = read_saved(&mut self.diagnostics) else {
             return (false, false);
         };
         let full_access_trust = full_access && saved != Some(false);
-        if full_access_trust || !has_resources {
-            return (
-                true,
-                full_access_trust && has_resources && saved != Some(true),
-            );
+        if full_access_trust {
+            // senpi 243828491f drops the gated-content conjunct here too.
+            return (true, saved != Some(true));
+        }
+        if !has_resources {
+            // senpi 243828491f (`fullAccessTrust || savedProjectTrust === true`): a folder with nothing gated trusts
+            // only on a saved "yes".
+            return (saved == Some(true), false);
         }
         if let Some(resolver) = self.project_trust_resolver.clone() {
             let preset = match &preset_flag {
@@ -2361,6 +2362,9 @@ mod tests {
             "---\nname: project-skill\ndescription: probe\n---\nbody\n",
         )
         .expect("skill");
+        // A bundled script makes the skill project code that waits for trust; one that is only instruction text
+        // loads in an untrusted project too (senpi#8324).
+        std::fs::write(skill.join("probe.sh"), "echo probe\n").expect("skill script");
         if let Some(decision) = saved {
             trust_store(&runtime)
                 .set(runtime.cwd(), Some(decision))
@@ -2749,6 +2753,8 @@ mod tests {
             "---\nname: other-skill\ndescription: probe\n---\nbody\n",
         )
         .expect("skill");
+        // Project code that waits for trust (a bundled script), not instruction text an untrusted project loads.
+        std::fs::write(skill.join("probe.sh"), "echo probe\n").expect("skill script");
         let mut stored = crate::session_manager::SessionManager::create(
             &cwd,
             other.path().join("sessions").to_str(),
@@ -2847,6 +2853,47 @@ mod tests {
             .set_permission_preset("full-access".to_owned())
             .await;
         assert!(!project_trusted(&runtime));
+    }
+
+    /// senpi 243828491f (`fullAccessTrust || savedProjectTrust === true`): a folder with nothing gated is no longer
+    /// trusted by default, so a "Do not trust" saved for it wins over Full access there too.
+    #[tokio::test]
+    async fn a_switch_under_full_access_into_a_clean_folder_saved_do_not_trust_goes_live_untrusted()
+    {
+        let (_dir, mut runtime) = saved_trust_fixture().await;
+        let (other_dir, other, path) = other_project_session();
+        std::fs::remove_dir_all(other_dir.path().join(crate::config::config_dir_name()))
+            .expect("clean folder");
+        trust_store(&runtime)
+            .set(&other, Some(false))
+            .expect("save do not trust");
+
+        switch_into(&mut runtime, &other, &path).await;
+
+        assert!(!project_trusted(&runtime));
+    }
+
+    /// senpi 243828491f drops the gated-content conjunct from `trustFromFullAccess`: Full access is all that trusts a
+    /// folder with nothing gated, so leaving the preset withdraws that trust.
+    #[tokio::test]
+    async fn a_clean_folder_trusted_only_by_full_access_is_untrusted_once_the_preset_goes() {
+        let (_dir, mut runtime) = saved_trust_fixture().await;
+        let (other_dir, other, path) = other_project_session();
+        std::fs::remove_dir_all(other_dir.path().join(crate::config::config_dir_name()))
+            .expect("clean folder");
+
+        switch_into(&mut runtime, &other, &path).await;
+        assert!(project_trusted(&runtime));
+        assert!(
+            runtime
+                .session()
+                .with_settings_manager(|settings| settings.is_trust_from_full_access())
+        );
+
+        runtime.set_permission_preset("ask".to_owned()).await;
+
+        assert!(!project_trusted(&runtime));
+        assert_eq!(trust_store(&runtime).get(&other), Ok(None));
     }
 
     #[tokio::test]

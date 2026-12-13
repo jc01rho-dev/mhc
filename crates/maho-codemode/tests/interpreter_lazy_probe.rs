@@ -65,6 +65,8 @@ async fn spawns_zero_interpreter_probe_processes_during_session_start() {
             environment: &Default::default(),
             event: &event,
             session_file: Some(&root.path().join("session.jsonl")),
+            // The project's codemode.json enables js, which an untrusted project would not read.
+            project_trusted: true,
             js_runtime: EvalRuntimeInfo {
                 name: "bun".into(),
                 version: "1.4.0".into(),
