@@ -12,6 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
+use serde_json::{Map, Value};
+
 /// The executable-naming settings, as the dotted paths a project's settings may set.
 pub const EXECUTABLE_SETTING_PATHS: [&str; 6] = [
     "shellPath",
@@ -47,44 +49,56 @@ pub fn executable_setting_paths_in(settings: &serde_json::Value) -> Vec<&'static
         .collect()
 }
 
+/// Removes one dotted path from `object`; a parent object emptied by the removal goes too.
+fn remove_path(object: &mut Map<String, Value>, keys: &[&str]) {
+    let Some((last, parents)) = keys.split_last() else {
+        return;
+    };
+    if !remove_leaf(object, parents, last) {
+        return;
+    }
+    if !parents.is_empty() && is_empty_object(object, parents) {
+        remove_leaf(
+            object,
+            &parents[..parents.len() - 1],
+            parents[parents.len() - 1],
+        );
+    }
+}
+
+/// Removes `last` from the object at `parents`, returning whether it was there.
+fn remove_leaf(object: &mut Map<String, Value>, parents: &[&str], last: &str) -> bool {
+    let mut node = object;
+    for key in parents {
+        match node.get_mut(*key).and_then(Value::as_object_mut) {
+            Some(next) => node = next,
+            None => return false,
+        }
+    }
+    node.remove(last).is_some()
+}
+
+/// Whether the object at `parents` exists and is empty.
+fn is_empty_object(object: &Map<String, Value>, parents: &[&str]) -> bool {
+    let mut node = object;
+    for key in parents {
+        match node.get(*key).and_then(Value::as_object) {
+            Some(next) => node = next,
+            None => return false,
+        }
+    }
+    node.is_empty()
+}
+
 /// `settings` without the given dotted paths; a parent object the removal empties is removed too.
 pub fn without_setting_paths(settings: &serde_json::Value, paths: &[&str]) -> serde_json::Value {
     let mut copy = settings.clone();
+    let Some(object) = copy.as_object_mut() else {
+        return copy;
+    };
     for path in paths {
         let keys: Vec<&str> = path.split('.').collect();
-        let Some((last, parents)) = keys.split_last() else {
-            continue;
-        };
-        let mut node = &mut copy;
-        let mut reached = true;
-        for key in parents {
-            match node.get_mut(*key) {
-                Some(next) => node = next,
-                None => {
-                    reached = false;
-                    break;
-                }
-            }
-        }
-        if !reached {
-            continue;
-        }
-        if let Some(object) = node.as_object_mut() {
-            object.remove(*last);
-            if object.is_empty() && !parents.is_empty() {
-                // The parent is emptied by this removal: drop it from its own parent.
-                let mut node = &mut copy;
-                for key in &parents[..parents.len() - 1] {
-                    match node.get_mut(*key) {
-                        Some(next) => node = next,
-                        None => break,
-                    }
-                }
-                if let Some(object) = node.as_object_mut() {
-                    object.remove(parents[parents.len() - 1]);
-                }
-            }
-        }
+        remove_path(object, &keys);
     }
     copy
 }
