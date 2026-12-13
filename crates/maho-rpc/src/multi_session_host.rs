@@ -2790,7 +2790,9 @@ impl HostCore {
                         // senpi#7577: only an explicit `retire: true` retires, and only when this close is the
                         // session's final one; a plain close still reopens from its file with a plain open. A
                         // session with no transcript file has nothing to retire and closes as usual.
-                        let mut retirement_failure = None;
+                        // senpi#7577: only an explicit `retire: true` retires, and only when this close is the
+                        // session's final one; a plain close still reopens from its file with a plain open. A
+                        // session with no transcript file has nothing to retire and closes as usual.
                         if retire {
                             let path = {
                                 let registry = self.registry.lock().await;
@@ -2804,91 +2806,34 @@ impl HostCore {
                             if let Some(path) = path
                                 && let Err(failure) = self.record_retirement(&path).await
                             {
-                                // Raw error text names host paths: the host log keeps it, the client reads the
-                                // typed fault (senpi#7622). The close still finalizes: only the retirement was
-                                // kept.
+                                // senpi#7626 `session-router-close.ts`: the close is finished FIRST, then the failed
+                                // retirement answers the typed fault. A client that retries `retire: true` finds the
+                                // session gone and its park cleared, so it repairs the store instead of retrying the
+                                // close. Raw error text names host paths: the host log keeps it, the client reads
+                                // the typed fault.
+                                if let Err(error) = self.finish_close(&session_id).await {
+                                    // The close itself failed too: the retirement fault is what the client acts on,
+                                    // but the close's own error must not be swallowed.
+                                    eprintln!(
+                                        "senpi rpc close_session {session_id} also failed to close: {error}"
+                                    );
+                                }
                                 eprintln!(
                                     "senpi rpc close_session {session_id} kept no retirement: {}",
                                     failure.host_log
                                 );
-                                retirement_failure = Some(failure);
+                                self.refuse(
+                                    connection,
+                                    command.id.clone(),
+                                    "close_session",
+                                    "retirement_failed",
+                                    failure.error_data,
+                                    Some(session_id),
+                                );
+                                return Ok(());
                             }
                         }
-                        if let Some(dir) = self.handover_parked_dir.get() {
-                            let paths = {
-                                let registry = self.registry.lock().await;
-                                registry
-                                    .get(&session_id)
-                                    .map(|entry| {
-                                        [
-                                            entry.session_path.clone(),
-                                            entry.profile.session_path.clone(),
-                                            entry.runtime.as_ref().and_then(|runtime| {
-                                                runtime.session().session_file()
-                                            }),
-                                        ]
-                                    })
-                                    .into_iter()
-                                    .flatten()
-                                    .flatten()
-                                    .collect::<std::collections::BTreeSet<_>>()
-                            };
-                            for path in &paths {
-                                crate::host_handover_parked::clear_handover_parked_session(
-                                    dir, path,
-                                )
-                                .await;
-                            }
-                        }
-                        if let Some(binding) = self.bindings.lock().await.remove(&session_id) {
-                            binding.dispose().await;
-                        }
-                        let completion = self
-                            .registry
-                            .lock()
-                            .await
-                            .close_marked(&session_id, self.options.close_grace_ms)
-                            .await;
-                        let result = match completion {
-                            Err(error) => Err(error.to_string()),
-                            Ok(Some(crate::session_teardown::RuntimeCloseCompletion::Settled(
-                                result,
-                            ))) => result
-                                .map_err(|error| error.to_string())
-                                .and_then(|result| result.map_err(|error| error.to_string())),
-                            Ok(Some(
-                                crate::session_teardown::RuntimeCloseCompletion::Draining(task),
-                            )) => task
-                                .await
-                                .map_err(|error| error.to_string())
-                                .and_then(|result| result.map_err(|error| error.to_string())),
-                            Ok(None) => Ok(()),
-                        };
-                        // The terminal record precedes the close answer, and follows the lifecycle
-                        // visibility rule (senpi `reply.complete(true,"client_close")`).
-                        if let Ok(value) = serde_json::to_value(
-                            crate::rpc_types::RpcSessionLifecycleEvent::SessionClosed {
-                                session_id: session_id.clone(),
-                                reason: Some("client_close".into()),
-                                session_path: None,
-                            },
-                        ) {
-                            self.route(&session_id, None, value);
-                        }
-                        self.forget_session(&session_id);
-                        // A close that could not record its retirement answers `retirement_failed` with the typed
-                        // fault, after the close itself has run (senpi#7622).
-                        if let Some(failure) = retirement_failure {
-                            self.refuse(
-                                connection,
-                                command.id.clone(),
-                                "close_session",
-                                "retirement_failed",
-                                failure.error_data,
-                                Some(session_id),
-                            );
-                            return Ok(());
-                        }
+                        let result = self.finish_close(&session_id).await;
                         match result {
                             Ok(()) => self.success(
                                 connection,
@@ -4756,7 +4701,7 @@ impl HostCore {
     }
     /// Records a session's retirement (senpi#7577 `close_session { retire: true }`): from the transcript's durable
     /// header alone, under the identity's own lock, so no host restores it again. The failure stays typed: a client's
-    /// answer carries the fault code and its relative detail, never this host's paths (senpi#7622).
+    /// answer carries the fault code and its relative detail, never this host's paths (senpi#7626).
     async fn record_retirement(
         &self,
         session_path: &str,
@@ -4772,10 +4717,14 @@ impl HostCore {
             maho_core::session_retirement::RetirementWriteError::Fault(fault) => {
                 maho_core::session_retirement::describe_retirement_failure(&fault)
             }
-            // Anything else a write can fail with: the detail says only which failure class it was.
-            maho_core::session_retirement::RetirementWriteError::NoTranscript => {
+            // The one other cause this host can meet: the transcript has no durable header to name a marker, so
+            // the code names that cause instead of the generic `retirement_write_failed` (senpi#7626).
+            error @ maho_core::session_retirement::RetirementWriteError::NoTranscript => {
                 maho_core::session_retirement::RetirementFailure {
-                    error_data: serde_json::json!({"detail": "retirement_write_failed"}),
+                    error_data: serde_json::json!({
+                        "detail": maho_core::session_retirement::RETIREMENT_TRANSCRIPT_UNAVAILABLE,
+                        "action": "repair_session_header",
+                    }),
                     host_log: error.to_string(),
                 }
             }
@@ -4836,24 +4785,51 @@ impl HostCore {
         // senpi#7577: only an explicit `retire: true` retires, and only when this close is the session's final
         // one (`claim.finalizer` above); a plain close still reopens from its file with a plain open. A session
         // with no transcript file has nothing to retire and closes as usual.
-        let mut retirement_failure = None;
         if retire {
             let path = workers.with_entry(&session_id, |entry| entry.session_path.clone());
             if let Some(Some(path)) = path
                 && let Err(failure) = self.record_retirement(&path).await
             {
-                // Raw error text names host paths: the host log keeps it, the client reads the typed fault
-                // (senpi#7622). The close still finalizes: only the retirement was kept.
+                // senpi#7626 `session-router-close.ts`: the close is finished FIRST, then the failed retirement
+                // answers the typed fault, so a retry finds the session closed instead of failing again. Raw error
+                // text names host paths: the host log keeps it, the client reads the typed fault.
+                let result = self.close_worker_marked(workers, &session_id).await;
+                if let Err(error) = &result {
+                    eprintln!("senpi rpc close_session {session_id} also failed to close: {error}");
+                }
                 eprintln!(
                     "senpi rpc close_session {session_id} kept no retirement: {}",
                     failure.host_log
                 );
-                retirement_failure = Some(failure);
+                self.refuse(
+                    connection,
+                    id,
+                    "close_session",
+                    "retirement_failed",
+                    failure.error_data,
+                    Some(session_id),
+                );
+                return;
             }
         }
+        let result = self.close_worker_marked(workers, &session_id).await;
+        match result {
+            Ok(()) => self.success(connection, id, "close_session", None, Some(session_id)),
+            Err(error) => self.error(connection, id, "close_session", error, Some(session_id)),
+        }
+    }
+    /// The rest of a close `close_worker_session` owns once its last attachment ended: clear the session's park
+    /// record, dispose its worker, complete the registry's teardown, emit the terminal record and forget the
+    /// session. BOTH a close that recorded its retirement and one that could not share it (senpi#7626
+    /// `finalizeClose`): the session ends either way, and only the answer differs.
+    async fn close_worker_marked(
+        &self,
+        workers: &std::sync::Arc<crate::worker_session_registry::WorkerSessionRegistry>,
+        session_id: &str,
+    ) -> Result<(), String> {
         if let Some(dir) = self.handover_parked_dir.get() {
             let paths = workers
-                .with_entry(&session_id, |entry| {
+                .with_entry(session_id, |entry| {
                     [
                         entry.session_path.clone(),
                         entry.profile.session_path.clone(),
@@ -4867,41 +4843,82 @@ impl HostCore {
                 crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
             }
         }
-        if let Some(worker) = workers.worker(&session_id) {
+        if let Some(worker) = workers.worker(session_id) {
             worker.dispose();
         }
-        let result = workers.close_marked(&session_id).await;
+        let result = workers.close_marked(session_id).await;
         if let Ok(value) =
             serde_json::to_value(crate::rpc_types::RpcSessionLifecycleEvent::SessionClosed {
-                session_id: session_id.clone(),
+                session_id: session_id.to_owned(),
                 reason: Some("client_close".into()),
                 session_path: None,
             })
         {
-            self.route(&session_id, None, value);
+            self.route(session_id, None, value);
         }
-        self.forget_session(&session_id);
-        if let Some(failure) = retirement_failure {
-            self.refuse(
-                connection,
-                id,
-                "close_session",
-                "retirement_failed",
-                failure.error_data,
-                Some(session_id),
-            );
-            return;
+        self.forget_session(session_id);
+        result.map_err(|error| error.to_string())
+    }
+    /// The rest of a registry close `handle`'s own path owns once its last attachment ended: the same steps as
+    /// [`Self::close_worker_marked`], for a session this host runs in process (senpi `finalizeClose`).
+    async fn finish_close(&self, session_id: &str) -> Result<(), String> {
+        if let Some(dir) = self.handover_parked_dir.get() {
+            let paths = {
+                let registry = self.registry.lock().await;
+                registry
+                    .get(session_id)
+                    .map(|entry| {
+                        [
+                            entry.session_path.clone(),
+                            entry.profile.session_path.clone(),
+                            entry
+                                .runtime
+                                .as_ref()
+                                .and_then(|runtime| runtime.session().session_file()),
+                        ]
+                    })
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            for path in &paths {
+                crate::host_handover_parked::clear_handover_parked_session(dir, path).await;
+            }
         }
-        match result {
-            Ok(()) => self.success(connection, id, "close_session", None, Some(session_id)),
-            Err(error) => self.error(
-                connection,
-                id,
-                "close_session",
-                error.to_string(),
-                Some(session_id),
-            ),
+        if let Some(binding) = self.bindings.lock().await.remove(session_id) {
+            binding.dispose().await;
         }
+        let completion = self
+            .registry
+            .lock()
+            .await
+            .close_marked(session_id, self.options.close_grace_ms)
+            .await;
+        let result = match completion {
+            Err(error) => Err(error.to_string()),
+            Ok(Some(crate::session_teardown::RuntimeCloseCompletion::Settled(result))) => result
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string())),
+            Ok(Some(crate::session_teardown::RuntimeCloseCompletion::Draining(task))) => task
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string())),
+            Ok(None) => Ok(()),
+        };
+        // The terminal record precedes the close answer, and follows the lifecycle visibility rule (senpi
+        // `reply.complete(true,"client_close")`).
+        if let Ok(value) =
+            serde_json::to_value(crate::rpc_types::RpcSessionLifecycleEvent::SessionClosed {
+                session_id: session_id.to_owned(),
+                reason: Some("client_close".into()),
+                session_path: None,
+            })
+        {
+            self.route(session_id, None, value);
+        }
+        self.forget_session(session_id);
+        result
     }
     /// Attaches one opening connection to a session (senpi `open`): ownership, the fanout target
     /// with its capabilities and late-joiner replay, the session's visibility class, and the shared
