@@ -108,16 +108,9 @@ impl CellResultBuilder {
         self.memory = result.get("memory").cloned();
         self.kernel_state = result.get("kernelState").cloned();
         self.restart_notice = result["notice"].as_str().map(str::to_owned);
-        self.lost_globals = result["lostGlobals"]
-            .as_array()
-            .map(|names| {
-                names
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        self.lost_globals =
+            crate::kernels::shared::kernel_death::non_empty_strings(&result["lostGlobals"])
+                .unwrap_or_default();
         let ok = result["ok"] == true;
         if ok {
             if let Some(value) = result["valueRepr"]

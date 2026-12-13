@@ -9,7 +9,7 @@
 use crate::kernels::js::kernel_tools_types::KERNEL_TOOLS_INVOKE_SCOPE;
 use crate::kernels::shared::kernel_death::{
     LostGlobals, append_loaded_path, has_lost_state, is_replaced_kernel_notice, lost_global_names,
-    restart_notice, unstarted_result,
+    non_empty_strings, restart_notice, unstarted_result,
 };
 use crate::tool::types::{
     EvalKernel, EvalKernelFuture, EvalKernelRunInput, EvalLanguage, KernelInterruptHandle,
@@ -123,19 +123,6 @@ fn language_name(language: EvalLanguage) -> &'static str {
     match language {
         EvalLanguage::Js => "js",
     }
-}
-
-/// A result's non-empty string names (`globalNames`, `lostGlobals`); `None` when the field is absent.
-fn string_list(value: &Value) -> Option<Vec<String>> {
-    Some(
-        value
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    )
 }
 
 /// Holds one unit of work on the kernel; dropping it re-arms the idle clock.
@@ -335,7 +322,7 @@ impl Inner {
         if result["kernelState"] == "restarted" {
             state.last_loaded_paths.clear();
         }
-        if let Some(names) = string_list(&result["globalNames"]) {
+        if let Some(names) = non_empty_strings(&result["globalNames"]) {
             let count = result["globalCount"]
                 .as_u64()
                 .map_or(names.len(), |count| count as usize);
@@ -370,7 +357,7 @@ impl Inner {
             Some(existing) => format!("{notice}\n{existing}"),
         };
         let lost = if lost.is_empty() {
-            string_list(&result["lostGlobals"]).unwrap_or_default()
+            non_empty_strings(&result["lostGlobals"]).unwrap_or_default()
         } else {
             lost
         };

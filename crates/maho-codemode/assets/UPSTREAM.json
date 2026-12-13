@@ -19,9 +19,10 @@
     },
     {
       "path": "kernels/js/image-payload-guard.js",
-      "status": "verbatim",
+      "status": "patched",
       "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
-      "sha256": "c69ea1c33be19e17ec8a9a0b82279883fff5c31ec0f3452e1dd78cc877d18836"
+      "sha256": "8622e8b2e316c131417d65659d834976a168f419def661e351f87befae29b431",
+      "change": "redactImageValue stops walking at MAX_REDACT_DEPTH (64) so a pathologically deep object logged with console.log cannot overflow the stack (senpi#8092)"
     },
     {
       "path": "kernels/js/handles.js",
@@ -104,9 +105,10 @@
     },
     {
       "path": "kernels/js/parallel-settle.js",
-      "status": "verbatim",
+      "status": "patched",
       "upstreamCommit": "e3d341c6e0cd70f3c504c39d7ec5f9f384eefbfe",
-      "sha256": "f34ae60f26e7515911c947a0f4469dbaccd0fd689c8f49dd349cdd0f536a6ac3"
+      "sha256": "5d840d93d0076ed61fecb6164cb62bded53b0b7d7e4734ee29544d26ca5e8e71",
+      "change": "upstream settleParallel with one change: upstream asks assertCellLive() whether the cell was released, but mhc never runs a cell inside runInCell, so a stop is recognised by the CellInterruptedError that worker-core rejects the cut-short thunks with, and that error is thrown instead of the aggregate (senpi#8037)"
     },
     {
       "path": "kernels/js/promise-tracker.js",
@@ -156,7 +158,7 @@
       "path": "kernels/js/worker-indirect-eval.js",
       "status": "patched",
       "upstreamCommit": "0eb6a7f5ac959c510f1059ccf739060b7e6aac2b",
-      "sha256": "d31520c565dd54689f0f10ea74e583bc8da2699ea3a4d1e9457114bddd5f9f46",
+      "sha256": "08e84d17cee254e811f5ddb557452e916a9d10aad169563c833b40c5cfd00f0f",
       "change": "use shared isKernelGlobal predicate; wrapUserCode returns { source, autoDisplay } so only the last expression the kernel returned on the cell's behalf counts as auto-displayed output, and a tail that is an assignment is not captured (assignment-expression.js, senpi#8077)",
       "reviewedThrough": "63bad86b4385e0938546d9d12b4ba0e7c0fb558a",
       "divergence": "port gap predating this release range: upstream's per-kernel user scope for cells that shadow a kernel global (d34a1867a3) is not ported; mhc refuses such a top-level declaration instead (pairs with worker-runtime.js). The lint comments from b621a01c25 are applied"

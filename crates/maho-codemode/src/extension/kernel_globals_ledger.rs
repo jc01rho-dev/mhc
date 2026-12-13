@@ -8,7 +8,7 @@
 //! names fewer globals, nothing else.
 
 use crate::kernels::shared::kernel_death::{
-    LostGlobals, MAX_LOST_LOADED_PATHS, append_loaded_path, has_lost_state,
+    LostGlobals, MAX_LOST_LOADED_PATHS, append_loaded_path, has_lost_state, non_empty_strings,
 };
 use crate::tool::types::EvalLanguage;
 use serde_json::{Value, json};
@@ -71,7 +71,7 @@ impl KernelGlobalsLedger {
 
     /// `loaded_path` counts only when the result succeeded.
     pub fn observe(&mut self, result: &Value, loaded_path: Option<&str>) {
-        let names = global_names(result);
+        let names = non_empty_strings(&result["globalNames"]);
         let loaded = (result["ok"] == true)
             .then_some(loaded_path)
             .flatten()
@@ -124,18 +124,6 @@ impl KernelGlobalsLedger {
     }
 }
 
-fn global_names(result: &Value) -> Option<Vec<String>> {
-    let names = result.get("globalNames")?.as_array()?;
-    Some(
-        names
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect(),
-    )
-}
-
 fn serialize(globals: &LostGlobals) -> String {
     let mut value = json!({"names": globals.names, "count": globals.count});
     if !globals.loaded_paths.is_empty() {
@@ -148,8 +136,14 @@ fn write_ledger(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    // pid alone collides between ledgers written by one process (two session managers on one artifacts dir).
+    static STAGING_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut staging = path.as_os_str().to_owned();
-    staging.push(format!(".{}.tmp", std::process::id()));
+    staging.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     std::fs::write(&staging, text)?;
     std::fs::rename(&staging, path)
 }
@@ -164,16 +158,7 @@ fn read_ledger(path: &Path) -> LostGlobals {
     if !parsed.is_object() {
         return LostGlobals::default();
     }
-    let strings = |key: &str| -> Vec<String> {
-        parsed[key].as_array().map_or_else(Vec::new, |items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|item| !item.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-    };
+    let strings = |key: &str| non_empty_strings(&parsed[key]).unwrap_or_default();
     let names = strings("names");
     let count = parsed["count"]
         .as_u64()

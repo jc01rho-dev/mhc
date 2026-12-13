@@ -127,6 +127,8 @@ mod output_meta;
 mod process_isolation;
 #[path = "process_tree_host.rs"]
 mod process_tree_host;
+#[path = "qa_inproc_latency_probe.rs"]
+mod qa_inproc_latency_probe;
 #[path = "render.rs"]
 mod render;
 #[path = "render_golden.rs"]

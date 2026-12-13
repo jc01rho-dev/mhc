@@ -1,5 +1,4 @@
 import { inspect } from "node:util";
-import { assertCellLive } from "./cell-run-context.js";
 
 // parallel() lets every thunk settle. When any failed, one ParallelError lists each item's outcome in input order and
 // keeps the settled results on `error.results`, so finished work is never lost to a sibling's failure (senpi#8026).
@@ -42,8 +41,11 @@ export async function settleParallel(thunks, width) {
 	};
 	await Promise.all(Array.from({ length: workerCount }, worker));
 	if (!results.some((result) => result.status === "rejected")) return results.map((result) => result.value);
-	// A stopped cell ends with its interruption, not with an aggregate of the thunks it cut short.
-	assertCellLive();
+	// A stopped cell ends with its interruption, not with an aggregate of the thunks it cut short. mhc never runs a
+	// cell inside `runInCell`, so upstream's `assertCellLive()` cannot see a stop here; worker-core marks the thunks it
+	// cut short with its own CellInterruptedError, which is what this looks for.
+	const stopped = results.find((result) => result.status === "rejected" && result.reason?.name === "CellInterruptedError");
+	if (stopped !== undefined) throw stopped.reason;
 	throw new ParallelError(results);
 }
 

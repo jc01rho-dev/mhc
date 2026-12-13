@@ -67,7 +67,9 @@ export async function probeInProcess(row, tool, schema, version) {
 /** Upstream test/bench/inproc-latency.test.ts contracts, runnable without an installed session. */
 async function selfTest() {
 	const failures = [];
+	let checks = 0;
 	const check = (name, ok) => {
+		checks++;
 		if (!ok) failures.push(name);
 	};
 
@@ -104,7 +106,7 @@ async function selfTest() {
 		console.error(`self-test failed: ${failures.join(", ")}`);
 		return 1;
 	}
-	console.log("self-test: 4/4 passed");
+	console.log(`self-test: ${checks}/${checks} passed`);
 	return 0;
 }
 

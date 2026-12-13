@@ -3,6 +3,9 @@ import { isPlausibleBmp, sniffImageMimeType } from "./display-image.js";
 const BASE64_IMAGE_PREFIX_RE = /^(?:data:(image\/[a-z0-9.+-]+);base64,|iVBORw0KGg|\/9j\/(?!9)|R0lGOD[dl]h|UklG.{8}RUJQ)/u;
 const MIN_OMIT_BASE64_CHARS = 64;
 const MIN_STANDALONE_BASE64_CHARS = 256;
+// mhc: a value nested deeper than this is left as it is instead of walked, so a pathological object cannot overflow the
+// stack from a console.log (inspect prints five levels; an image payload that deep is not worth the risk).
+const MAX_REDACT_DEPTH = 64;
 
 function formatKb(bytes) {
 	if (bytes < 1024) return `${bytes} B`;
@@ -67,7 +70,7 @@ function serializedBufferImage(value) {
 
 export function redactImageValue(root) {
 	const seen = new Map();
-	function walk(value) {
+	function walk(value, depth) {
 		if (typeof value === "string") {
 			if (value.length >= MIN_STANDALONE_BASE64_CHARS && BASE64_IMAGE_PREFIX_RE.test(value.slice(0, 64))) {
 				const mimeType = detectBase64Mime(value);
@@ -76,6 +79,7 @@ export function redactImageValue(root) {
 			return value;
 		}
 		if (value === null || typeof value !== "object") return value;
+		if (depth >= MAX_REDACT_DEPTH) return value;
 		if (seen.has(value)) return seen.get(value);
 		const rawBytes = rawBytesOf(value);
 		if (rawBytes !== undefined) {
@@ -90,7 +94,7 @@ export function redactImageValue(root) {
 			const copy = new Array(value.length);
 			seen.set(value, copy);
 			for (let index = 0; index < value.length; index += 1) {
-				const next = walk(value[index]);
+				const next = walk(value[index], depth + 1);
 				copy[index] = next;
 				if (next !== value[index]) changed = true;
 			}
@@ -119,12 +123,12 @@ export function redactImageValue(root) {
 				const mimeType = detectBase64Mime(original, value.mimeType);
 				next = omittedMarker(mimeType, estimateBase64Bytes(original), "base64");
 			} else {
-				next = walk(original);
+				next = walk(original, depth + 1);
 			}
 			copy[key] = next;
 			if (next !== original) changed = true;
 		}
 		return changed ? copy : value;
 	}
-	return walk(root);
+	return walk(root, 0);
 }

@@ -1,6 +1,11 @@
 //! Bounded spill artifact (senpi#8092 artifact-writer.ts): a spilled cell output keeps at most
 //! `max_bytes` on disk, as the first `head_bytes` of the stream, an omitted-bytes marker and the
 //! stream's tail, so a runaway cell cannot fill the disk with one artifact.
+//!
+//! Memory: once the head is full the writer keeps the stream's last `max_bytes - head - 512` bytes in a
+//! [`TailBuffer`] (about 13 MiB at the defaults) so an overflow can be closed out without rereading the
+//! file. The buffer holds only what was actually written, so a cell whose spilled output is smaller than
+//! that holds that much, not the full allowance. Upstream's `artifact-writer.ts` keeps the same tail.
 use super::{
     streaming_output::ARTIFACT_DEFAULT_HEAD_BYTES,
     streaming_output_buffer::{TailBuffer, truncate_head_bytes},

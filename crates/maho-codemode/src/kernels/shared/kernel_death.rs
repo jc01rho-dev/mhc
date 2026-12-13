@@ -32,6 +32,20 @@ pub fn append_loaded_path(existing: &[String], path: Option<&str>) -> Vec<String
     next
 }
 
+/// The non-empty strings of a JSON array (`globalNames`, `lostGlobals`, the ledger file's lists); `None`
+/// when `value` is not an array, so a caller can tell an absent field from an empty one.
+pub fn non_empty_strings(value: &Value) -> Option<Vec<String>> {
+    Some(
+        value
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
 pub fn lost_global_names(lost: Option<&LostGlobals>) -> Vec<String> {
     match lost {
         Some(lost) if lost.count > 0 => lost

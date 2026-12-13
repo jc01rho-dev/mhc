@@ -397,6 +397,53 @@ async fn parallel_reports_every_outcome_in_input_order_after_every_worker_settle
 }
 
 #[tokio::test]
+async fn an_interrupted_cell_ends_with_its_interruption_not_a_parallel_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let kernel = start(dir.path()).await;
+    let run = kernel.run_with_callbacks(
+        KernelRunInput {
+            cell_id: "parallel-stop".into(),
+            code: "await parallel([async () => { await tool.park({}); }, async () => 1]);".into(),
+            timeout_ms: Some(CELL_TIMEOUT_MS),
+        },
+        None,
+        None,
+    );
+    let stop = async {
+        tokio::time::timeout(EVENT_BOUND, kernel.next_tool_call())
+            .await
+            .expect("bounded tool call")
+            .expect("tool call");
+        kernel
+            .interrupt("test stop", Some("parallel-stop"))
+            .await
+            .expect("interrupt")
+    };
+    let (result, _) = tokio::join!(run, stop);
+    let result = result.expect("cell result");
+    kernel.close().await.expect("close");
+    assert_eq!(result["ok"], false, "{result}");
+    assert_ne!(result["error"]["name"], "ParallelError", "{result}");
+    let message = result["error"]["message"].as_str().unwrap_or_default();
+    assert!(!message.contains("parallel():"), "{message}");
+}
+
+#[tokio::test]
+async fn logging_a_pathologically_deep_object_does_not_overflow_the_stack() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let kernel = start(dir.path()).await;
+    let run = cell(
+        &kernel,
+        "deep-log",
+        "let deep = {}; let cur = deep; for (let i = 0; i < 100000; i++) { cur.n = {}; cur = cur.n; } console.log(deep); 'logged'",
+    )
+    .await;
+    assert_eq!(run.result["ok"], true, "{}", run.result);
+    assert!(run.value_repr().contains("logged"), "{}", run.result);
+    kernel.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn parallel_exposes_settled_results_and_returns_the_plain_list_when_all_succeed() {
     let dir = tempfile::tempdir().expect("temp dir");
     let kernel = start(dir.path()).await;

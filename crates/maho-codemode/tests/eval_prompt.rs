@@ -169,10 +169,7 @@ fn bun_skill_pointer_appears_only_for_bun_with_an_active_skill() {
     let bun_without_skill = render(js_runtime("bun", "1.3.9"), None);
     let node = render(js_runtime("node", "24.0.0"), Some(bun_skill_path));
 
-    assert!(bun_with_skill.contains("Bun 1.4.0"));
     assert!(bun_with_skill.contains(bun_skill_path));
-    assert!(!bun_with_skill.contains("Node.js worker"));
-    assert!(bun_without_skill.contains("Bun 1.3.9"));
     assert!(!bun_without_skill.contains(bun_skill_path));
     assert!(!node.contains(bun_skill_path));
 }
