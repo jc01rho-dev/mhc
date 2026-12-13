@@ -110,7 +110,7 @@ pub async fn settle_pending_claim(
     }
 }
 
-/// One entry's path and durable identity as its live runtime reports them (the fields `syncRuntimeMetadata`
+/// One entry's path and durable identity as its live runtime reports them (the fields `followRunningSession`
 /// reconciles).
 pub struct RuntimeMetadata<'a> {
     pub reservation_key: &'a mut Option<String>,
@@ -119,15 +119,17 @@ pub struct RuntimeMetadata<'a> {
     pub attachments: i64,
 }
 
-/// Reconcile path and durable identity after runtime replacement (senpi `syncRuntimeMetadata`, per entry):
-/// `current_path` and `current_id` are what the runtime's manager is writing now.
+/// senpi `followRunningSession` (senpi#6484): one entry's stored path, path claim and durable id follow the session its
+/// runtime runs; `current_path` and `current_id` are what the runtime's manager is writing now. The registry's sync
+/// runs it for every entry, and each in-place replacement for its own entry in the step that swaps the session, so a
+/// reader never finds the record naming a session the handle no longer runs.
 ///
 /// A moved path is not the only reason to reconcile: a session opened WITHOUT `sessionPath` lands its created
 /// file straight into `session_path` and never takes a reservation, so comparing paths alone leaves that file
 /// unclaimed forever and a later open of it builds a SECOND runtime over the same transcript. Reconcile whenever
 /// the canonical key held is not the key the runtime is actually writing. The originally canonicalized key is
 /// kept while the runtime still points at the same path.
-pub fn sync_runtime_metadata(
+pub fn follow_running_session(
     entry: RuntimeMetadata<'_>,
     current_path: Option<String>,
     current_id: String,
@@ -158,6 +160,43 @@ pub fn sync_runtime_metadata(
         *entry.session_path = current_path;
     }
     *entry.durable_session_id = Some(current_id);
+}
+
+/// senpi `reserveSwitchTarget` (senpi#6495): reserves the file a `switch_session` names before the runtime replaces
+/// anything. A file another handle of this host holds (open, opening or closing) is refused, so two handles never run
+/// one transcript. Answers the key reserved, `None` when the switch names the entry's own file (`entry_key`).
+pub fn reserve_switch_target(
+    entry_key: Option<&str>,
+    reservations: &mut HashSet<String>,
+    session_path: &str,
+) -> Result<Option<String>, RpcSessionRegistryError> {
+    let key = crate::session_path_key::canonical_session_path(std::path::Path::new(session_path))
+        .to_string_lossy()
+        .into_owned();
+    if entry_key == Some(key.as_str()) {
+        return Ok(None);
+    }
+    if reservations.contains(&key) {
+        return Err(RpcSessionRegistryError::new(
+            "session_path_in_use",
+            Some("another handle of this host holds the session file"),
+            Some(serde_json::json!({"reason": "held_by_another_handle"})),
+        ));
+    }
+    reservations.insert(key.clone());
+    Ok(Some(key))
+}
+
+/// `reserve_switch_target`'s give-back: drops the reservation unless the switch left the entry on that file
+/// (`entry_key`), whose record then owns the key.
+pub fn give_back_switch_target(
+    entry_key: Option<&str>,
+    reservations: &mut HashSet<String>,
+    key: &str,
+) {
+    if entry_key != Some(key) {
+        reservations.remove(key);
+    }
 }
 
 /// Waits out a teardown already in flight for this path before the open decides (senpi
@@ -271,7 +310,7 @@ mod tests {
             .into_owned();
         let (mut key, mut path, mut id) = (None, None, None);
         let mut reservations = HashSet::new();
-        sync_runtime_metadata(
+        follow_running_session(
             RuntimeMetadata {
                 reservation_key: &mut key,
                 session_path: &mut path,
@@ -305,7 +344,7 @@ mod tests {
         let new = canonical("new.jsonl");
         let (mut key, mut path, mut id) = (Some(old.clone()), Some(old.clone()), None);
         let mut reservations = HashSet::from([old.clone()]);
-        sync_runtime_metadata(
+        follow_running_session(
             RuntimeMetadata {
                 reservation_key: &mut key,
                 session_path: &mut path,
@@ -323,7 +362,7 @@ mod tests {
         // Unchanged spelling and key: nothing moves.
         let before = reservations.clone();
         let same_path = path.clone();
-        sync_runtime_metadata(
+        follow_running_session(
             RuntimeMetadata {
                 reservation_key: &mut key,
                 session_path: &mut path,
@@ -336,6 +375,50 @@ mod tests {
             None,
         );
         assert_eq!(reservations, before);
+    }
+
+    // senpi#6495 `reserveSwitchTarget`: a file another handle holds is refused, the entry's own file reserves nothing,
+    // and a free file stays reserved only if the switch left the entry on it.
+    #[test]
+    fn a_switch_target_another_handle_holds_is_refused_and_a_free_one_is_given_back_unless_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = |name: &str| {
+            crate::session_path_key::canonical_session_path(&dir.path().join(name))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (own, held, free) = (
+            canonical("own.jsonl"),
+            canonical("held.jsonl"),
+            canonical("free.jsonl"),
+        );
+        let mut reservations = HashSet::from([own.clone(), held.clone()]);
+
+        let refused =
+            reserve_switch_target(Some(own.as_str()), &mut reservations, &held).unwrap_err();
+        assert_eq!(refused.code, "session_path_in_use");
+        assert_eq!(
+            refused.detail,
+            Some(serde_json::json!({"reason": "held_by_another_handle"}))
+        );
+        assert_eq!(
+            reserve_switch_target(Some(own.as_str()), &mut reservations, &own).unwrap(),
+            None
+        );
+
+        let key = reserve_switch_target(Some(own.as_str()), &mut reservations, &free)
+            .unwrap()
+            .unwrap();
+        assert_eq!(key, free);
+        assert!(reservations.contains(&free));
+        give_back_switch_target(Some(own.as_str()), &mut reservations, &key);
+        assert!(!reservations.contains(&free));
+
+        let key = reserve_switch_target(Some(own.as_str()), &mut reservations, &free)
+            .unwrap()
+            .unwrap();
+        give_back_switch_target(Some(free.as_str()), &mut reservations, &key);
+        assert!(reservations.contains(&free));
     }
 
     #[tokio::test(start_paused = true)]

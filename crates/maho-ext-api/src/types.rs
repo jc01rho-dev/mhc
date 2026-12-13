@@ -1352,6 +1352,17 @@ pub trait ModelRegistry: Send + Sync {
     ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
         self.get_api_key_and_headers(model)
     }
+    /// senpi `getApiKeyAndHeaders(model, { sessionId })` (senpi#3924): auth for a provider call a session makes outside
+    /// its turns (compaction, /btw, look-at, cache keepalive, web search, image generation), resolved as the account
+    /// that session's turns use. The default resolves as for a session-less caller; the production registry overrides
+    /// it.
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        _session_id: &'a str,
+    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
+        self.get_api_key_and_headers(model)
+    }
     fn get_credential_accounts<'a>(
         &'a self,
         _provider: &'a str,
@@ -1975,6 +1986,11 @@ pub struct ExtensionUiDialogOptions {
     pub ephemeral: bool,
     pub signal: Option<AbortSignal>,
     pub timeout_ms: Option<u64>,
+    /// Stable ids for the choices of a `select`, in the same order as the labels (senpi `optionIds`, senpi#1783): a
+    /// login's provider ids travel with the display labels, so a client answers with either. Empty when the dialog
+    /// offers none, and never an RPC field then. Boxed as a slice: these options ride inside UI request enums, and
+    /// the collection inline would make every variant that large.
+    pub option_ids: Option<Box<[String]>>,
     /// The tool call this dialog is about (senpi `dialogCall`), absent for a dialog that is not a
     /// permission request.
     pub tool_call_id: Option<String>,
@@ -4323,6 +4339,8 @@ pub enum DeliverAs {
     Steer,
     FollowUp,
     NextTurn,
+    /// A delivery written without ever starting or adding a turn (senpi#7964).
+    Notice,
 }
 #[derive(Clone, Debug, Default)]
 pub struct SendMessageOptions {
