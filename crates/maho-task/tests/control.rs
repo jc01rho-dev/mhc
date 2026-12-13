@@ -554,12 +554,12 @@ async fn cancel_by_name_prefers_the_callers_own_task() {
     let mut fx = Fixture::new(0);
     let foreign = fx.start("Same", "hold foreign", "other-session");
     let own = fx.start("Same", "hold own", "s1");
-    let starts: std::collections::BTreeSet<&str> = [fx.next_start().await, fx.next_start().await]
+    let starts: std::collections::BTreeSet<String> = [fx.next_start().await, fx.next_start().await]
         .into_iter()
         .collect();
     assert_eq!(
         starts,
-        ["hold foreign", "hold own"]
+        ["hold foreign".to_string(), "hold own".to_string()]
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>(),
         "both runs started"
@@ -593,12 +593,12 @@ async fn send_by_name_prefers_the_callers_own_task() {
     let mut fx = Fixture::new(0);
     let foreign = fx.start("Same", "hold foreign", "other-session");
     let own = fx.start("Same", "finish", "s1");
-    let starts: std::collections::BTreeSet<&str> = [fx.next_start().await, fx.next_start().await]
+    let starts: std::collections::BTreeSet<String> = [fx.next_start().await, fx.next_start().await]
         .into_iter()
         .collect();
     assert_eq!(
         starts,
-        ["finish", "hold foreign"]
+        ["finish".to_string(), "hold foreign".to_string()]
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>(),
         "both runs started"
@@ -629,14 +629,17 @@ async fn cancel_by_name_prefers_the_callers_older_task_over_a_newer_foreign_one(
     let mut fx = Fixture::new(0);
     let own = fx.start("Same", "hold own older", "s1");
     let foreign = fx.start("Same", "hold foreign newer", "other-session");
-    let starts: std::collections::BTreeSet<&str> = [fx.next_start().await, fx.next_start().await]
+    let starts: std::collections::BTreeSet<String> = [fx.next_start().await, fx.next_start().await]
         .into_iter()
         .collect();
     assert_eq!(
         starts,
-        ["hold foreign newer", "hold own older"]
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>(),
+        [
+            "hold foreign newer".to_string(),
+            "hold own older".to_string()
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>(),
         "both runs started"
     );
     assert_eq!(own.id, "Same");
