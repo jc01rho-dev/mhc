@@ -613,13 +613,13 @@ fn given_a_wake_that_ran_in_the_gap_before_the_reply_thread_regained_the_lock_wh
     let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
     fake.wait_prompt_calls(1);
     fake.emit(&assistant_end("still watching the build", "stop", None));
-    fake.resolve_prompt();
-    // Before the reply thread can reacquire tracked, the drained work wakes the child and its
-    // turn runs to completion.
+    // The wake runs while prompt() is still gated: this is the gap the completion branch must not
+    // clear (its ordinal is recorded, its observation kept).
     fake.set_pending_work(None);
     fake.emit(&json!({ "type": "agent_start" }));
     fake.emit(&assistant_end("the build is green", "stop", None));
     fake.emit(&json!({ "type": "agent_end" }));
+    fake.resolve_prompt();
 
     assert_eq!(
         handle.wait_for_idle(),
@@ -639,9 +639,11 @@ fn given_a_wake_still_running_in_the_gap_before_the_reply_thread_regained_the_lo
     let handle = InProcessChildHandle::start("task-1", fake.clone(), "watch the build");
     fake.wait_prompt_calls(1);
     fake.emit(&assistant_end("still watching the build", "stop", None));
-    fake.resolve_prompt();
+    // The wake starts while prompt() is still gated, so it is already running when the reply
+    // thread arms the hold.
     fake.set_pending_work(None);
     fake.emit(&json!({ "type": "agent_start" }));
+    fake.resolve_prompt();
 
     // The hold is armed and following the running wake, not completed with the note.
     crate::manager::manager_tests::fakes::wait_until("the turn to be held", || handle.holding());
