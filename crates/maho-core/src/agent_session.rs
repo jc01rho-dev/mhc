@@ -332,6 +332,11 @@ impl KeptPersonPending {
         self.maybe_run();
     }
     fn maybe_run(&self) {
+        eprintln!(
+            "KEPTPROBE maybe_run ended={} released={}",
+            self.ended.load(std::sync::atomic::Ordering::SeqCst),
+            self.released.load(std::sync::atomic::Ordering::SeqCst)
+        );
         if !self.ended.load(std::sync::atomic::Ordering::SeqCst)
             || !self.released.load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -9542,6 +9547,14 @@ impl AgentSession {
     /// every other queued input stays out of it and is put back afterwards. The kept inputs run in arrival
     /// order (a person's steer with the follow-ups, not steers first).
     fn run_kept_person_queue(&self) {
+        eprintln!(
+            "KEPTPROBE streaming={} run_active={} other_hold={} human_cont={} queued={}",
+            self.is_streaming(),
+            self.agent_run_active.load(Ordering::SeqCst),
+            self.automatic_input_hold_live_after_stop(),
+            self.requires_human_continuation(),
+            self.agent.has_queued_messages()
+        );
         if !self.can_run_kept_person_queue() {
             return;
         }
