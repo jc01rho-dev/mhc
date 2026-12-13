@@ -1,4 +1,4 @@
-use maho_ext_mcp::auth::oauth::{OAuthRequestError, OAuthServerInfo, request_tokens};
+use maho_ext_mcp::auth::oauth::{OAuthServerInfo, request_tokens};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
@@ -381,6 +381,13 @@ async fn mock_authorization_server(document_supported: bool) -> MockAuthorizatio
                     Json(json!({"client_id": "registered", "token_endpoint_auth_method": "none"}))
                 }
             }),
+        )
+        // A loopback flow ends by redeeming its code, so the fixture's token endpoint answers tokens.
+        .route(
+            "/token",
+            post(|| async {
+                Json(json!({"access_token": "fixture-access", "refresh_token": "fixture-refresh", "token_type": "Bearer"}))
+            }),
         );
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
@@ -625,16 +632,12 @@ async fn assert_callback_url_is_the_redirect_and_the_listener(
         Ok(())
     })
     .await;
-    let Err(error) = result else {
-        panic!("the loopback flow completes after the callback listener accepts the answer");
-    };
-    // The token endpoint answers no tokens for the fixture code, so redeeming it fails -- but the failure is the
-    // token endpoint's answer, which proves the loopback flow ran to the exchange instead of hanging on a
-    // discarded foreign answer (senpi#7859).
-    assert!(matches!(
-        error,
-        OAuthRequestError::Flow(_) | OAuthRequestError::Invalid(_)
-    ));
+    // senpi#7859: the foreign answer was discarded and this sign-in's own answer completed the flow, so the code was
+    // redeemed at the token endpoint the fixture names.
+    assert!(
+        result.is_ok(),
+        "the sign-in's own answer completes the flow: {result:?}"
+    );
     drop(client);
     server.shutdown().await;
 }
