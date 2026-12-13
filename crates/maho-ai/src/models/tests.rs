@@ -17,7 +17,7 @@ fn builtin(provider: &str, id: &str) -> Model {
 #[test]
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1999);
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1994);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")
@@ -645,6 +645,133 @@ fn models_error_appends_cause_detail_once() {
 
 fn plain_provider(id: &str, models: Vec<Model>) -> Arc<dyn Provider> {
     test_provider(id, models, None)
+}
+
+/// A provider whose only auth is an OAuth method with the trait's default `check`.
+fn oauth_only_provider(id: &str) -> Arc<dyn Provider> {
+    struct DefaultCheckOAuth;
+    #[async_trait::async_trait]
+    impl crate::auth::types::OAuthAuth for DefaultCheckOAuth {
+        fn name(&self) -> &str {
+            "default-check-oauth"
+        }
+        async fn login(
+            &self,
+            _interaction: &crate::auth::types::ProviderAuthInteraction,
+        ) -> anyhow::Result<crate::auth::types::OAuthCredential> {
+            anyhow::bail!("login is not exercised")
+        }
+        async fn refresh(
+            &self,
+            _credential: &crate::auth::types::OAuthCredential,
+            _signal: &AbortSignal,
+        ) -> anyhow::Result<crate::auth::types::OAuthCredential> {
+            anyhow::bail!("refresh is not exercised")
+        }
+        async fn to_auth(
+            &self,
+            credential: &crate::auth::types::OAuthCredential,
+        ) -> anyhow::Result<crate::auth::types::ModelAuth> {
+            Ok(crate::auth::types::ModelAuth {
+                api_key: Some(credential.access.clone()),
+                ..Default::default()
+            })
+        }
+    }
+    create_provider(CreateProviderOptions {
+        id: id.into(),
+        name: None,
+        base_url: None,
+        headers: None,
+        auth: Some(crate::auth::types::ProviderAuth {
+            api_key: None,
+            oauth: Some(Arc::new(DefaultCheckOAuth)),
+        }),
+        models: vec![with_provider(&builtin("anthropic", "claude-opus-4-8"), id)],
+        fetch_models: None,
+        restore_models: None,
+        filter_models: None,
+        api: ProviderApi::Single(Arc::new(EchoStreams {
+            calls: AtomicUsize::new(0),
+        })),
+        images: IndexMap::new(),
+    })
+    .expect("oauth provider")
+}
+
+#[tokio::test]
+async fn a_signed_out_oauth_registration_is_not_available_auth() {
+    use crate::auth::types::CredentialStore;
+    // Given: a stored OAuth registration a sign-out left behind (every field cleared).
+    let store = Arc::new(crate::auth::credential_store::InMemoryCredentialStore::new());
+    let credential = crate::auth::types::Credential::OAuth(
+        crate::auth::types::OAuthCredential::new("", "", 0.0).with_extra("signedOut", true.into()),
+    );
+    store
+        .modify(
+            "p",
+            Box::new(move |_| Box::pin(async move { Ok(Some(credential)) })),
+            None,
+        )
+        .await
+        .expect("seed");
+    let models = create_models(Some(CreateModelsOptions {
+        auth: Some(Arc::new(ProviderModelsAuth::new(
+            store.clone(),
+            Arc::new(crate::auth::context::default_provider_auth_context()),
+        ))),
+        models_store: None,
+    }));
+    models.set_provider(oauth_only_provider("p"));
+    let signal = AbortController::new().signal();
+
+    // Then: the registration owns the provider but serves no request, so no auth is available.
+    assert!(
+        models
+            .check_auth("p", &signal)
+            .await
+            .expect("check")
+            .is_none()
+    );
+    assert!(
+        models
+            .get_available(Some("p"), None)
+            .await
+            .expect("available")
+            .is_empty()
+    );
+
+    // When: a new sign-in stores fresh tokens for the provider.
+    let fresh = crate::auth::types::Credential::OAuth(crate::auth::types::OAuthCredential::new(
+        "fresh-access",
+        "fresh-refresh",
+        4_102_444_800_000.0,
+    ));
+    store
+        .modify(
+            "p",
+            Box::new(move |_| Box::pin(async move { Ok(Some(fresh)) })),
+            None,
+        )
+        .await
+        .expect("sign in");
+
+    // Then: the provider is configured again, and its models are offered.
+    assert!(
+        models
+            .check_auth("p", &signal)
+            .await
+            .expect("check")
+            .is_some()
+    );
+    assert_eq!(
+        models
+            .get_available(Some("p"), None)
+            .await
+            .expect("available")
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

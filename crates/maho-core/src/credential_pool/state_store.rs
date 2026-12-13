@@ -514,6 +514,68 @@ pub async fn retire_login_slot_health(
     }
 }
 
+/// A slot a sign-out ended: gone, marked signed out, or left without access, refresh or key.
+fn slot_ended_by_sign_out(slot: &Value) -> bool {
+    let signed_out = slot
+        .get("signedOut")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (key, access, refresh) = slot_material_tuple(slot);
+    signed_out
+        || (access.is_none_or(str::is_empty)
+            && refresh.is_none_or(str::is_empty)
+            && key.is_none_or(str::is_empty))
+}
+
+/// The stored slots a sign-out ended. Pool health is keyed to the account that earned it, so a
+/// verdict must not outlive the sign-in it judged: a full provider logout drops the credential, and
+/// a one-account sign-out clears that account in place. A token that merely changed (a sibling
+/// refreshed during the sign-out) is the same sign-in and keeps its health. Like a login, the next
+/// sign-in under the same slot name starts with clean health (senpi#6644).
+pub fn slots_ended_by_sign_out(before: Option<&Value>, after: Option<&Value>) -> Vec<String> {
+    let remaining: BTreeMap<String, Value> = after
+        .map(crate::credential_accounts::stored_slots)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|slot| {
+            let name = slot.get("name").and_then(Value::as_str)?.to_owned();
+            Some((name, slot))
+        })
+        .collect();
+    before
+        .map(crate::credential_accounts::stored_slots)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|slot| {
+            let name = slot.get("name").and_then(Value::as_str)?.to_owned();
+            let ended = match remaining.get(&name) {
+                None => true,
+                Some(next) => slot_ended_by_sign_out(next),
+            };
+            ended.then_some(name)
+        })
+        .collect()
+}
+
+/// Retires the pool health of every account a sign-out ended (senpi#6644).
+pub async fn retire_signed_out_slot_health(
+    state_path: &str,
+    provider_id: &str,
+    before: Option<&Value>,
+    after: Option<&Value>,
+) {
+    let ended = slots_ended_by_sign_out(before, after);
+    if ended.is_empty() {
+        return;
+    }
+    let repository = CredentialSlotRepository::new(state_path);
+    for name in ended {
+        let _ = repository
+            .mutate_slot_state(provider_id, "stored", &name, |_| None)
+            .await;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HalfOpenLease {
     pub lease_id: String,
@@ -664,6 +726,68 @@ mod tests {
             ..blocked
         };
         assert_eq!(slot_health(Some(&disabled), 10_000), SlotHealth::Blocked);
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_retires_the_health_of_every_account_it_ended() {
+        // Given: a pooled credential of two accounts, with health on both.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp
+            .path()
+            .join(CREDENTIAL_POOL_STATE_FILENAME)
+            .to_string_lossy()
+            .into_owned();
+        let repository = CredentialSlotRepository::new(&path);
+        for name in ["work", "personal"] {
+            repository
+                .mutate_slot_state("chatgpt-subscription", "stored", name, |_| {
+                    Some(slot_state(
+                        Some(2_600_000_000_000),
+                        Some(BlockReason::RateLimit),
+                    ))
+                })
+                .await
+                .expect("seed health");
+        }
+        let before = serde_json::json!({
+            "type": "oauth",
+            "accounts": [
+                {"name": "work", "access": "w", "refresh": "w-r"},
+                {"name": "personal", "access": "p", "refresh": "p-r"}
+            ]
+        });
+        // When: a full sign-out clears one account and leaves the other signed in.
+        let after = serde_json::json!({
+            "type": "oauth",
+            "accounts": [
+                {"name": "work", "access": "", "refresh": "", "signedOut": true},
+                {"name": "personal", "access": "p-rotated", "refresh": "p-r"}
+            ]
+        });
+        assert_eq!(
+            slots_ended_by_sign_out(Some(&before), Some(&after)),
+            vec!["work".to_owned()]
+        );
+        retire_signed_out_slot_health(&path, "chatgpt-subscription", Some(&before), Some(&after))
+            .await;
+
+        // Then: only the ended account lost its verdict; the refreshed sibling kept its sign-in.
+        let health = repository
+            .list_slots("chatgpt-subscription", "stored")
+            .await
+            .expect("health");
+        assert!(!health.contains_key("work"));
+        assert!(health.contains_key("personal"));
+
+        // And: a full logout drops the credential, so every account it held is retired.
+        retire_signed_out_slot_health(&path, "chatgpt-subscription", Some(&after), None).await;
+        assert!(
+            repository
+                .list_slots("chatgpt-subscription", "stored")
+                .await
+                .expect("health")
+                .is_empty()
+        );
     }
 
     #[test]
