@@ -421,10 +421,14 @@ pub async fn create_agent_session(
                 .model
                 .as_ref()
                 .is_some_and(|(provider, id)| *provider == model.provider && *id == model.id);
+            // Entries written before thinking entries carried a model name no model at all, and a
+            // session whose history ends before any model_change has no saved model: in both cases
+            // the branch projection belongs to the session, so it is kept. A journal that does name
+            // models keeps its projection for the saved model only (senpi#3839).
             let untagged = entries
                 .iter()
                 .all(|entry| entry.get("provider").is_none() && entry.get("modelId").is_none());
-            if saved_model && has_thinking_entry && untagged {
+            if (saved_model || context.model.is_none()) && has_thinking_entry && untagged {
                 let level = ModelThinkingLevel::parse(&context.thinking_level)?;
                 return Some((level, context.thinking_selection.clone()));
             }

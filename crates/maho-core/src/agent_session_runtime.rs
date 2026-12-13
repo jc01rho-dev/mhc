@@ -1193,11 +1193,21 @@ impl AgentSessionRuntime {
             .or_else(|| Some(self.session.model()));
         let mut session_thinking = None;
         if let Some(ref m) = effective_model {
-            let levels = crate::session_thinking_memory::derive_session_model_thinking_levels(
-                &manager.current_branch_of_types(&["thinking_level_change"]),
-            );
+            let entries = manager.current_branch_of_types(&["thinking_level_change"]);
+            let levels =
+                crate::session_thinking_memory::derive_session_model_thinking_levels(&entries);
             if let Some(level_str) = levels.get(&format!("{}/{}", m.provider, m.id)) {
                 session_thinking = maho_ai::types::ModelThinkingLevel::parse(level_str);
+            } else if entries
+                .iter()
+                .all(|entry| entry.get("provider").is_none() && entry.get("modelId").is_none())
+            {
+                // An older journal wrote no model on its thinking entries: the branch projection is
+                // the session's saved level (senpi#3839 keeps it for the saved model, and a restored
+                // model is that saved model).
+                let context = manager.current_context();
+                session_thinking =
+                    maho_ai::types::ModelThinkingLevel::parse(&context.thinking_level);
             }
         }
         let thinking_selection = if manager.has_thinking_level_changes() {

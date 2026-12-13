@@ -5551,8 +5551,7 @@ mod tests {
         let repository = crate::credential_pool::state_store::CredentialSlotRepository::new(
             &dir.path()
                 .join(crate::credential_pool::state_store::CREDENTIAL_POOL_STATE_FILENAME)
-                .to_string_lossy()
-                .into_owned(),
+                .to_string_lossy(),
         );
         for name in ["work", "personal"] {
             repository
