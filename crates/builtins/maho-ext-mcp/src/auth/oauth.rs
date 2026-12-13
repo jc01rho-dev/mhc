@@ -617,14 +617,25 @@ pub async fn finish_authorization(
                     Some(issuer.as_str()),
                 )
                 .await?;
+            // The answer is redeemed: its verifier and flow record are spent, and a client it staged replaces the
+            // signed-in one (senpi#6339).
+            provider.promote_staged_client().await?;
+            provider
+                .invalidate_credentials_async(CredentialScope::Verifier)
+                .await?;
             Ok(())
         }
         Err(OAuthRequestError::Flow(error))
             if error.oauth_kind == OAuthFailureKind::InvalidGrant =>
         {
-            provider
-                .invalidate_credentials_async(CredentialScope::Tokens)
-                .await?;
+            // A refused code is spent; a refused client cannot sign in again. Stored tokens are another grant's.
+            if error.error.message.contains("invalid_client")
+                || error.error.message.contains("unauthorized_client")
+            {
+                provider
+                    .invalidate_credentials_async(CredentialScope::Client)
+                    .await?;
+            }
             provider
                 .invalidate_credentials_async(CredentialScope::Verifier)
                 .await?;

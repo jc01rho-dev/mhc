@@ -874,3 +874,91 @@ async fn a_spent_verifier_is_cleared_and_a_refused_code_drops_no_tokens() {
     assert!(refused.is_err(), "a spent sign-in cannot redeem a code");
     assert_eq!(token_hits(&fixture), 0);
 }
+
+/// senpi#6339 (`6327-oauth-registered-redirect.test.ts`): a sign-in that stages a new client for its own redirect URI
+/// keeps the signed-in client and its refresh token while the exchange is pending, and a refused exchange leaves them
+/// in place, so a background refresh still works.
+#[tokio::test]
+async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
+    let fixture = fixture().await;
+    sign_in(&fixture).await;
+    let signed_in = fixture.store().read().unwrap().unwrap();
+    assert!(signed_in.client_info.is_some());
+
+    // A sign-in command's provider registers a client of its own; that registration is staged, not promoted.
+    let mut flow = fixture.provider(Some("static-client"));
+    flow.require_registered_redirect = true;
+    flow.save_client_information(json!({"client_id": "static-client"}), Some(&fixture.issuer))
+        .await
+        .unwrap();
+    let record = fixture.store().read().unwrap().unwrap();
+    assert_eq!(record.client_info, signed_in.client_info);
+    assert!(
+        record.pending_client_info.is_none(),
+        "the same client is not a replacement"
+    );
+
+    let staged =
+        json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]});
+    flow.save_client_information(staged.clone(), Some(&fixture.issuer))
+        .await
+        .unwrap();
+    let record = fixture.store().read().unwrap().unwrap();
+    assert_eq!(record.pending_client_info.as_ref(), Some(&staged));
+    assert_eq!(
+        record.client_info, signed_in.client_info,
+        "the signed-in client keeps serving refreshes"
+    );
+    assert_eq!(record.refresh_token, signed_in.refresh_token);
+
+    // Clearing "all" for the staged flow drops the staged client only.
+    flow.invalidate_credentials(maho_ext_mcp::auth::oauth_provider::CredentialScope::All)
+        .unwrap();
+    let record = fixture.store().read().unwrap().unwrap();
+    assert!(record.pending_client_info.is_none());
+    assert_eq!(record.client_info, signed_in.client_info);
+    assert_eq!(record.refresh_token, signed_in.refresh_token);
+}
+
+/// senpi#6339: a completed exchange promotes the staged client and replaces the old grant with the flow's.
+#[tokio::test]
+async fn a_completed_exchange_promotes_the_staged_client() {
+    let fixture = fixture().await;
+    sign_in(&fixture).await;
+    let mut flow = fixture.provider(Some("static-client"));
+    flow.require_registered_redirect = true;
+    flow.save_client_information(
+        json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]}),
+        Some(&fixture.issuer),
+    )
+    .await
+    .unwrap();
+    let begin = begin_authorization(&mut flow, &fixture.client)
+        .await
+        .unwrap();
+    let state = begin
+        .authorization_url
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    complete_authorization(
+        &mut flow,
+        &format!("http://127.0.0.1:8123/callback?code=code&state={state}"),
+        &fixture.client,
+    )
+    .await
+    .unwrap();
+    let record = fixture.store().read().unwrap().unwrap();
+    assert!(record.pending_client_info.is_none());
+    assert_eq!(
+        record
+            .client_info
+            .as_ref()
+            .and_then(|info| info.get("client_id"))
+            .and_then(serde_json::Value::as_str),
+        Some("staged-client")
+    );
+}
