@@ -506,6 +506,14 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_entries_of_kinds(kinds)
     }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut CustomDataPick<'_>,
+    ) -> Option<JsonValue> {
+        self.active();
+        self.session.find_latest_custom_data(custom_type, pick)
+    }
     fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
         self.active();
         self.session.for_each_entry(visit)

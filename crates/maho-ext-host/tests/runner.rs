@@ -7813,6 +7813,10 @@ impl SessionManager for ForwardProbe {
         self.hit("get_entries_of_kinds");
         Vec::new()
     }
+    fn find_latest_custom_data(&self, _: &str, _: &mut CustomDataPick<'_>) -> Option<JsonValue> {
+        self.hit("find_latest_custom_data");
+        None
+    }
     fn for_each_entry(&self, _: &mut dyn FnMut(SessionEntry)) {
         self.hit("for_each_entry");
     }
@@ -7915,6 +7919,11 @@ fn context_session_manager_forwards_every_overridable_read() {
     assert!(session.get_session_dir().is_none());
     assert!(!session.is_spawned_child());
     assert!(session.get_entries_of_kinds(&["custom"]).is_empty());
+    assert!(
+        session
+            .find_latest_custom_data("x", &mut |_| None)
+            .is_none()
+    );
     session.for_each_entry(&mut |_| {});
     assert_eq!(session.build_context_messages(), Some(Vec::new()));
     assert!(session.has_entry("id"));
@@ -7952,6 +7961,7 @@ fn context_session_manager_forwards_every_overridable_read() {
             "get_session_dir",
             "is_spawned_child",
             "get_entries_of_kinds",
+            "find_latest_custom_data",
             "for_each_entry",
             "build_context_messages",
             "has_entry",
