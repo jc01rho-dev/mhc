@@ -160,12 +160,12 @@ pub(crate) fn when_unlocked(
     step: impl FnOnce(&mut RpcSessionRegistry) + Send + 'static,
 ) {
     if let Ok(mut locked) = registry.try_lock() {
-        step(&mut *locked);
+        step(&mut locked);
         return;
     }
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         runtime.spawn(async move {
-            step(&mut *registry.lock().await);
+            step(&mut registry.lock().await);
         });
     }
 }
