@@ -154,3 +154,73 @@ async fn recovery_is_ineligible_without_failed_start() {
     assert!(!result);
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn reload_shutdown_authorizes_one_recreation_with_the_reload_event() {
+    use maho_codemode::extension::start_recovery::RecoveryReason;
+    // Given a started session whose reload shut it down without a following session_start.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let reports = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recovery: Arc<StartRecovery<&'static str>> = Arc::new(StartRecovery::new(
+        Arc::new({
+            let events = events.clone();
+            move |event, context| {
+                events.lock().unwrap().push((event, context));
+                Box::pin(async { Ok(()) })
+            }
+        }),
+        Arc::new({
+            let reports = reports.clone();
+            move |line: &str| reports.lock().unwrap().push(line.to_owned())
+        }),
+    ));
+    recovery
+        .run_start(json!({"sessionId":"reloaded"}), "startup")
+        .await
+        .unwrap();
+    recovery.session_reload_shutdown(json!({"sessionId":"reloaded"}), "shut-down");
+    assert_eq!(
+        recovery.pending_reason(),
+        Some(RecoveryReason::ReloadShutdown)
+    );
+    assert_eq!(recovery.reload_context(), Some("shut-down"));
+    // When the next eval recovers.
+    assert!(recovery.recover("eval", "reloaded").await.unwrap());
+    // Then the runtime is re-created once with the reload's session, and named as a reload.
+    assert_eq!(
+        events.lock().unwrap().last().cloned(),
+        Some((json!({"sessionId":"reloaded"}), "eval"))
+    );
+    assert!(reports.lock().unwrap()[0].contains("an incomplete reload"));
+    assert_eq!(recovery.reload_context(), None);
+    assert!(!recovery.recover("eval", "reloaded").await.unwrap());
+    // A second incomplete reload is recovered again (the reset: true path re-enters here).
+    recovery.session_reload_shutdown(json!({"sessionId":"reloaded"}), "shut-down");
+    assert!(recovery.recover("eval", "reloaded").await.unwrap());
+    assert_eq!(events.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn reload_session_start_or_terminal_shutdown_cancels_reload_recovery() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let recovery = recovery(Arc::new({
+        let attempts = attempts.clone();
+        move |_, ()| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+    }));
+    // A reload that completes: its own session_start supersedes the pending recovery.
+    recovery.session_reload_shutdown(json!({"sessionId":"s"}), ());
+    recovery
+        .run_start(json!({"sessionId":"s"}), ())
+        .await
+        .unwrap();
+    assert_eq!(recovery.pending_reason(), None);
+    assert!(!recovery.recover((), "s").await.unwrap());
+    // A terminal shutdown after a reload shutdown leaves the runtime disposed.
+    recovery.session_reload_shutdown(json!({"sessionId":"s"}), ());
+    recovery.session_ended();
+    assert!(!recovery.recover((), "s").await.unwrap());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}

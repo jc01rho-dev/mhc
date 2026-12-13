@@ -724,12 +724,32 @@ impl Agent {
 
     /// Queue a message to be injected after the current assistant turn finishes.
     pub fn steer(&self, message: AgentMessage) {
-        lock(&self.inner.steering_queue).enqueue(message);
+        self.steer_with(message, false);
+    }
+
+    /// `steer`; `ahead` puts the message before the ones already queued (an answer the agent asked for, senpi#3785).
+    pub fn steer_with(&self, message: AgentMessage, ahead: bool) {
+        let mut queue = lock(&self.inner.steering_queue);
+        if ahead {
+            queue.prepend(vec![message]);
+        } else {
+            queue.enqueue(message);
+        }
     }
 
     /// Queue a message to run only after the agent would otherwise stop.
     pub fn follow_up(&self, message: AgentMessage) {
-        lock(&self.inner.follow_up_queue).enqueue(message);
+        self.follow_up_with(message, false);
+    }
+
+    /// `follow_up`; `ahead` as for `steer_with`.
+    pub fn follow_up_with(&self, message: AgentMessage, ahead: bool) {
+        let mut queue = lock(&self.inner.follow_up_queue);
+        if ahead {
+            queue.prepend(vec![message]);
+        } else {
+            queue.enqueue(message);
+        }
     }
 
     /// Remove all queued steering messages.

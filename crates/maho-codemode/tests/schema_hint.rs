@@ -166,6 +166,7 @@ mod cell_handler_failures {
             EvalOutputOptions {
                 artifact_path: None,
                 head_bytes: 20480,
+                tail_bytes: maho_codemode::output::streaming_output::DEFAULT_EVAL_TAIL_BYTES,
                 max_columns: 768,
                 provider: None,
                 api: None,

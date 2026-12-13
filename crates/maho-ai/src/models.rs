@@ -125,6 +125,8 @@ pub enum ModelsErrorCode {
     OAuth,
     /// Recorded risk consent is missing for an impersonating provider (mhc divergence SD-4).
     ConsentRequired,
+    /// A sign-out of a store linked from another account's agent dir: refused, nothing changed (senpi#7815).
+    LinkedSignIn,
 }
 
 impl ModelsErrorCode {
@@ -137,6 +139,7 @@ impl ModelsErrorCode {
             ModelsErrorCode::Auth => "auth",
             ModelsErrorCode::OAuth => "oauth",
             ModelsErrorCode::ConsentRequired => "provider_consent_required",
+            ModelsErrorCode::LinkedSignIn => "linked_signin",
         }
     }
 }
@@ -189,6 +192,7 @@ pub struct ProviderAuthResult {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AuthResolution {
     pub ambient: bool,
+    pub request_time_auth: bool,
     pub auth: ProviderAuthResult,
     pub env: Option<ProviderEnv>,
 }
@@ -333,6 +337,7 @@ impl ModelsAuth for EnvModelsAuth {
             // the `<authenticated>` marker means "configured" and is never a request key.
             Ok(api_key.map(|api_key| AuthResolution {
                 ambient: api_key == AMBIENT_AUTH_MARKER && overrides.api_key.is_none(),
+                request_time_auth: api_key == AMBIENT_AUTH_MARKER,
                 auth: ProviderAuthResult {
                     api_key: (api_key != AMBIENT_AUTH_MARKER).then_some(api_key),
                     ..ProviderAuthResult::default()
@@ -681,6 +686,7 @@ impl ModelsAuth for ProviderModelsAuth {
             .map_err(auth_models_error)?;
             Ok(result.map(|result| AuthResolution {
                 ambient: result.ambient,
+                request_time_auth: result.request_time_auth,
                 auth: ProviderAuthResult {
                     api_key: result.auth.api_key,
                     headers: result.auth.headers,
@@ -3163,6 +3169,7 @@ mod models_api_audit_tests {
             Box::pin(async {
                 Ok(Some(AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ProviderAuthResult {
                         api_key: Some("auth".into()),
                         base_url: Some("https://auth.example/v1".into()),

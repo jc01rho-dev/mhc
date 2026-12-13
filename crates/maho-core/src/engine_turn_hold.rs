@@ -183,6 +183,9 @@ impl ReleasableHold for SharedEngineTurnHold {
     fn reject_input(&mut self) {
         self.with(ReleasableHold::reject_input)
     }
+    fn abandon_release(&mut self) {
+        self.with(ReleasableHold::abandon_release)
+    }
     fn finish(&mut self) -> BTreeMap<String, usize> {
         self.with(ReleasableHold::finish)
     }
@@ -646,6 +649,9 @@ impl ReleasableHold for EngineTurnHold {
     }
     fn reject_input(&mut self) {
         EngineTurnHold::reject_input(self)
+    }
+    fn abandon_release(&mut self) {
+        EngineTurnHold::abandon_release(self)
     }
     fn finish(&mut self) -> BTreeMap<String, usize> {
         EngineTurnHold::finish(self)

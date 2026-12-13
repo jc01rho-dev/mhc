@@ -96,6 +96,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                 },
                 env: credential.env.clone(),
                 source: Some("stored credential".into()),
+                request_time_auth: false,
             }));
         }
 
@@ -114,6 +115,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                 },
                 env: None,
                 source: Some(ANTHROPIC_AUTH_TOKEN_ENV.into()),
+                request_time_auth: false,
             }));
         }
 
@@ -131,6 +133,7 @@ impl ApiKeyAuth for AnthropicApiKeyAuth {
                     },
                     env: None,
                     source: Some(env_var.into()),
+                    request_time_auth: false,
                 }));
             }
         }

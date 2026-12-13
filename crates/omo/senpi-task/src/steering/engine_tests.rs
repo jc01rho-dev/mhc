@@ -13,6 +13,7 @@ use crate::lifecycle::{
 };
 use crate::manager::{ManagedChildHandle, ManagedChildListener, Unsubscribe};
 use crate::runners::RunnerOutcome;
+use crate::runners::rpc_host::session_wire::is_host_session_unresponsive;
 use crate::state::{
     DeliverAs, PendingSteeringEntry, TaskRecord, TaskRecordInput, TaskStatus, TaskTransition,
     create_task_record,
@@ -55,6 +56,10 @@ struct FakeHandle {
     liveness: Shared<Option<crate::state::host_liveness::HostLivenessStatus>>,
     /// Refuse every input with `HostSessionUnresponsiveError` (nothing sent).
     unresponsive: Shared<bool>,
+    /// Refuse a follow-up with a plain host error: the child answered, and said no.
+    refuse_follow_up: Shared<bool>,
+    /// Runs inside `follow_up`, before the refusal: a step that lands while the prompt is in flight.
+    on_follow_up: Shared<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeHandle {
@@ -104,6 +109,18 @@ impl ManagedChildHandle for FakeHandle {
         Ok(())
     }
     fn follow_up(&self, text: &str) -> Result<(), HostError> {
+        let mid_flight = lock(&self.on_follow_up).clone();
+        if let Some(mid_flight) = mid_flight {
+            mid_flight();
+        }
+        if *lock(&self.refuse_follow_up) {
+            return Err(HostError {
+                message: "the child refused the revival prompt".to_string(),
+            });
+        }
+        if *lock(&self.unresponsive) {
+            return Err(crate::runners::rpc_host::session_wire::host_session_unresponsive_error());
+        }
         if let Some(gate) = &self.follow_up_gate {
             let (state, changed) = &**gate;
             let mut state = lock(state);
@@ -491,6 +508,130 @@ fn completed_resident_child_revives_on_the_same_instance_with_incremented_epoch(
         assert_eq!(revived.notification.run_epoch, 1);
         assert!(lock(&h.revive_calls).contains(&record.task_id));
     }
+}
+
+/// #12077: a refused warm revival prompt restores the finished run instead of stranding the record
+/// as `running` with nothing tracking it, and the epoch the refusal issued is burnt.
+#[test]
+fn a_refused_warm_revival_restores_the_finished_run_and_burns_its_epoch() {
+    for flavor in FLAVORS {
+        let h = harness();
+        let record = h.seed_record();
+        h.to_completed(&record);
+        let fake = FakeHandle::new(&record.task_id, flavor);
+        *lock(&fake.refuse_follow_up) = true;
+        h.set_live(&record.task_id, fake.clone());
+
+        let refused = h
+            .engine
+            .send_to_task(&SendInput::new(&record.task_id, "second pass"));
+
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(fake.follow_ups(), Vec::<String>::new());
+        let restored = h.load(&record.task_id);
+        assert_eq!(restored.status, TaskStatus::Completed);
+        assert_eq!(
+            restored.residency_state,
+            crate::state::ResidencyState::Resident
+        );
+        assert_eq!(restored.final_response.as_deref(), Some("first pass"));
+        assert_eq!(restored.notification.run_epoch, 0);
+        // The undone epoch was issued, so every later run starts above it.
+        assert_eq!(restored.burnt_epoch, Some(1.0));
+        assert!(lock(&h.revive_calls).is_empty());
+        // The strand this fixes: a later send no longer steers a child nobody tracks; it is a revive.
+        *lock(&fake.refuse_follow_up) = false;
+        let retried = send(&h, SendInput::new(&record.task_id, "second pass"));
+        let SendOutcome::Revived { run_epoch, .. } = retried else {
+            panic!("expected revived, got {retried:?}");
+        };
+        assert_eq!(run_epoch, 2);
+        assert_eq!(h.load(&record.task_id).status, TaskStatus::Running);
+    }
+}
+
+/// #12077: a host session that stops answering mid-prompt may have taken it, so the delivery is
+/// uncertain and the revived run stays: it is never put back as a finished run the child may be
+/// running again.
+#[test]
+fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_completed(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::InProcess);
+    *lock(&fake.unresponsive) = true;
+    h.set_live(&record.task_id, fake.clone());
+
+    let outcome = h
+        .engine
+        .send_to_task(&SendInput::new(&record.task_id, "second pass"));
+
+    assert!(
+        matches!(&outcome, Err(SteeringError::Host(error)) if is_host_session_unresponsive(error)),
+        "{outcome:?}"
+    );
+    let kept = h.load(&record.task_id);
+    assert_eq!(kept.status, TaskStatus::Running);
+    assert_eq!(kept.notification.run_epoch, 1);
+    assert_eq!(kept.burnt_epoch, None);
+}
+
+/// #12077: a stop accepted while the refused prompt was in flight owns the run's ending: the
+/// restore leaves that run alone, so it still ends cancelled instead of back at the finished status.
+#[test]
+fn a_refused_warm_revival_never_takes_back_a_run_whose_stop_was_accepted() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_completed(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::InProcess);
+    *lock(&fake.refuse_follow_up) = true;
+    // The accepted stop lands while the revival prompt is in flight, as a deferred cancel does.
+    let store = h.store.clone();
+    let task_id = record.task_id.clone();
+    let stopped_in_flight = task_id.clone();
+    let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        store
+            .mutate(&stopped_in_flight, |fresh| TaskRecord {
+                cancel_requested: Some(crate::state::CancelRequest {
+                    requested_at: now_iso(),
+                    reason: None,
+                }),
+                ..fresh.clone()
+            })
+            .expect("accepted stop");
+    });
+    *lock(&fake.on_follow_up) = Some(stop);
+    h.set_live(&record.task_id, fake.clone());
+
+    let refused = h
+        .engine
+        .send_to_task(&SendInput::new(&task_id, "second pass"));
+
+    assert!(refused.is_err(), "{refused:?}");
+    let after = h.load(&task_id);
+    assert_eq!(after.status, TaskStatus::Running);
+    assert!(after.cancel_requested.is_some());
+    assert_eq!(after.notification.run_epoch, 1);
+    // The ending belongs to the stop: the engine's own cancel finishes it, never back to completed,
+    // and nothing may revive the run meanwhile.
+    let nobody_revives = h
+        .engine
+        .send_to_task(&SendInput::new(&task_id, "too late"))
+        .expect("send");
+    assert!(
+        matches!(nobody_revives, SendOutcome::NotContinuable { .. }),
+        "{nobody_revives:?}"
+    );
+    let ended = h
+        .engine
+        .cancel_task(&task_id, None, CancelOptions::default())
+        .expect("cancel");
+    assert!(
+        matches!(ended, CancelOutcome::Cancelled { .. }),
+        "{ended:?}"
+    );
+    assert_eq!(h.load(&task_id).status, TaskStatus::Cancelled);
+    assert_eq!(h.load(&task_id).burnt_epoch, None);
 }
 
 #[test]

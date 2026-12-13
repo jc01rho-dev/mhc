@@ -3,6 +3,10 @@ use crate::types::{Goal, GoalStatus};
 pub const GOAL_CONTINUATION_CAP: u64 = 8;
 pub const GOAL_STALL_TOOLLESS_THRESHOLD: u64 = 3;
 pub const GOAL_REPETITION_HASH_STREAK: usize = 3;
+/// Unattended replies in a row that change nothing, whatever their wording, before the goal stops (#5160).
+/// Measured tool-less stretches that later recovered into tool use were p99 7 (omo#10280), so 8 sits just above
+/// them and still leaves the stall check (at 3) several answers.
+pub const GOAL_IDLE_REPLY_STREAK: u64 = 8;
 pub const GOAL_LENGTH_RECOVERY_LIMIT: u64 = 1;
 /// Consecutive automatic continuations without progress before the goal blocks (omo#10280).
 /// Progress is a new tool effect, a changed todo state, or new human input (direct, or a
@@ -32,6 +36,8 @@ pub struct GoalContinuationInput<'a> {
     pub consecutive_length_recoveries: u64,
     pub recent_normalized_output_hashes: &'a [String],
     pub toolless_continuation_streak: u64,
+    /// Unattended replies in a row that made no progress (#5160); see `is_idle_reply_loop`.
+    pub idle_reply_streak: u64,
     pub continuation_pending: bool,
     pub last_turn_stuck_on_context_overflow: bool,
 }
@@ -42,6 +48,7 @@ pub enum DenyReason {
     Cap,
     Stale,
     Repetition,
+    Idle,
     LengthExhausted,
     NoProgress,
     ContextOverflow,
@@ -184,6 +191,9 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     {
         return Deny(DenyReason::Repetition);
     }
+    if is_idle_reply_loop(input) {
+        return Deny(DenyReason::Idle);
+    }
     // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer.
     if input.path != GoalContinuationPath::MonitorDelayed
         && input
@@ -218,6 +228,31 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
         stall_notice: input.toolless_continuation_streak >= GOAL_STALL_TOOLLESS_THRESHOLD,
     }
 }
+/// Reworded "still waiting" replies hash differently, so the exact-hash streak never forms; a run of replies
+/// that make no progress is the same loop. Progress is the no-progress guard's definition (a new tool effect,
+/// a todo change, human input), so a re-check that repeats an earlier effect does not break the run. Only
+/// unattended paths: monitor-delayed waits are paced by their backstop timer (senpi#5160).
+fn is_idle_reply_loop(input: &GoalContinuationInput<'_>) -> bool {
+    if !matches!(
+        input.path,
+        GoalContinuationPath::Immediate | GoalContinuationPath::UserGrace
+    ) {
+        return false;
+    }
+    input.idle_reply_streak >= GOAL_IDLE_REPLY_STREAK
+}
+
+/// Whether a message is a monitor notification (any source).
+pub fn is_monitor_notification(message: &maho_agent::types::AgentMessage) -> bool {
+    let maho_agent::types::AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        custom,
+    )) = message
+    else {
+        return false;
+    };
+    custom.custom_type == MONITOR_NOTIFICATION_CUSTOM_TYPE
+}
+
 pub fn normalize_assistant_text(text: &str) -> String {
     text.to_lowercase()
         .split(crate::validation::js_whitespace)
@@ -416,10 +451,33 @@ mod tests {
             current_signature: None,
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
+            idle_reply_streak: 0,
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
         }
+    }
+    /// The streak the delivery owner reads from the monitor is the one the idle-reply guard judges: eight replies in
+    /// a row that made no progress end the run, and the count handed to the evaluation is the monitor's, not zero.
+    #[test]
+    fn the_monitors_idle_reply_streak_reaches_the_idle_guard() {
+        let goal = goal();
+        let mut monitor = crate::monitor_continuation::MonitorAwareGoalContinuation::default();
+        for _ in 0..GOAL_IDLE_REPLY_STREAK {
+            monitor.record_idle_reply(&[], false, false, false);
+        }
+        assert_eq!(monitor.idle_reply_streak(), GOAL_IDLE_REPLY_STREAK);
+        let mut input = input(&goal);
+        input.idle_reply_streak = monitor.idle_reply_streak();
+        assert_eq!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::Idle)
+        );
+        input.idle_reply_streak = 0;
+        assert_ne!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::Idle)
+        );
     }
     #[test]
     fn persisted_cap_applies_to_every_path() {

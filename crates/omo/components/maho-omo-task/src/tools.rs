@@ -33,7 +33,7 @@ use senpi_task::{
     tools::{
         control::{
             cancel::{
-                TASK_CANCEL_DESCRIPTION, TaskCancelInput, run_task_cancel,
+                TASK_CANCEL_DESCRIPTION, TaskCancelInput, run_task_cancel_as,
                 task_cancel_params_schema,
             },
             send::{TASK_SEND_DESCRIPTION, run_task_send},
@@ -306,7 +306,10 @@ pub fn register_task_tools_with_sync(
             let deps = cancel_deps.clone();
             Box::pin(async move {
                 let params: TaskCancelInput = serde_json::from_value(call.params)?;
-                native_result(run_task_cancel(deps.manager.as_ref(), &params))
+                let session = call
+                    .context
+                    .map(|context| context.session_manager().session_id());
+                native_result(run_task_cancel_as(deps.manager.as_ref(), &params, session))
             })
         }),
     );

@@ -20,12 +20,15 @@ pub mod phrase_hints;
 pub mod ports;
 pub mod recover;
 pub mod recover_join;
+pub mod recover_sync;
 pub mod recovery_handles;
 pub mod remove;
 pub mod salt_inputs;
 pub mod served_chain;
 pub mod write_hold;
 
+#[cfg(test)]
+mod recover_sync_tests;
 #[cfg(test)]
 mod recovery_guard_tests;
 #[cfg(test)]
@@ -41,6 +44,9 @@ pub use derive::{
 pub use enroll::{EnrollInput, EnrollOutcome, enroll_recovery_key};
 pub use join_notice::{JoinNotice, VETO_WINDOW_MS, classify_recovery_join};
 pub use recover::{RecoverInput, RecoverOutcome, recover_on_fresh_device};
+pub use recover_sync::{
+    RecoverSync, RecoverSyncInput, RecoverSyncOutcome, recover_and_turn_on_sync,
+};
 pub use remove::{RemoveInput, RemoveOutcome, remove_recovery_key};
 
 #[derive(Debug)]

@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
-use maho_ext_anthropic_subscription::session_stream::{ResidentInput, SessionRegistry};
+use maho_ext_anthropic_subscription::{
+    continuity_turn_cost::ContinuityTurnCost,
+    session_stream::{ResidentInput, SessionRegistry},
+};
 use serde_json::json;
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
@@ -41,6 +44,7 @@ async fn registry_reuses_process_for_delta_and_resumes_on_prompt_drift() {
                     signal: None,
                     credential_digest: None,
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |message| delivered.push(message),
             ),
@@ -148,6 +152,7 @@ async fn persisted_binding_reattaches_only_with_verified_transcript() {
                     signal: None,
                     credential_digest: None,
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |_| {},
             ),
@@ -214,6 +219,7 @@ async fn interrupt_receipt_controls_keep_or_close_without_taint() {
                     signal: Some(&signal),
                     credential_digest: None,
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |message| {
                     if message["type"] == "stream_event" {
@@ -303,6 +309,7 @@ async fn incomplete_interrupt_completion_expires_grace_and_closes_child() {
                     signal: Some(&signal),
                     credential_digest: None,
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |message| {
                     if message["type"] == "stream_event" {
@@ -364,6 +371,7 @@ async fn abort_from_stream_callback_wins_over_already_queued_result() {
                 signal: Some(&signal),
                 credential_digest: None,
                 context_window: 0,
+                verify_initialization: false,
             },
             |message| {
                 if message["type"] == "stream_event" {
@@ -426,6 +434,7 @@ async fn a_refreshed_credential_reattaches_instead_of_reusing_the_old_process() 
                     signal: None,
                     credential_digest: Some(digest),
                     context_window: 0,
+                    verify_initialization: false,
                 },
                 |message| delivered.push(message),
             ),
@@ -473,6 +482,7 @@ async fn a_cold_seed_over_the_window_is_refused_before_dispatch() {
                 executable: &executable,
                 environment: &environment,
                 auth_lane: "ambient",
+                verify_initialization: false,
                 custom: &custom,
                 tool_note: None,
                 now: 1,
@@ -536,6 +546,7 @@ async fn a_turn_that_fails_before_dispatch_drops_the_previous_dispatch_shape() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                verify_initialization: false,
             },
             |_| {},
         ),
@@ -544,6 +555,203 @@ async fn a_turn_that_fails_before_dispatch_drops_the_previous_dispatch_shape() {
     .expect("bounded turn");
     assert!(result.is_err());
     assert!(!registry.dispatch_shapes.contains_key("session"));
+}
+
+#[tokio::test]
+async fn a_successful_turn_carries_its_cache_bill_on_the_continuity_observation() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'assistant','uuid':'assistant-'+f['uuid'],'parent_tool_use_id':None}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid'],'num_turns':2,'usage':{'input_tokens':12,'output_tokens':40,'cache_read_input_tokens':0,'cache_creation_input_tokens':397299}}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    let context = json!({"messages":[{"role":"user","content":"hello"}]});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 0,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("resident turn");
+    let observation = &registry.last_decisions["session"];
+    assert_eq!(observation.kind, "bootstrap");
+    assert_eq!(observation.cost.cache_read, Some(0));
+    assert_eq!(observation.cost.cache_write, Some(397_299));
+    assert_eq!(observation.cost.input_tokens, Some(12));
+    assert_eq!(observation.cost.num_turns, Some(2));
+    let encoded = serde_json::to_value(observation).expect("observation");
+    assert_eq!(encoded["cacheRead"], 0);
+    assert_eq!(encoded["cacheWrite"], 397_299);
+    assert_eq!(encoded["inputTokens"], 12);
+    assert_eq!(encoded["numTurns"], 2);
+    assert!(encoded.get("expectedRebuild").is_none());
+    registry.close_all().await.expect("reaped");
+}
+
+#[tokio::test]
+async fn each_completed_turn_emits_its_own_staged_decision_with_its_own_cache_bill() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nturns=0\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  turns+=1\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'assistant','uuid':'assistant-'+f['uuid'],'parent_tool_use_id':None}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid'],'num_turns':turns,'usage':{'input_tokens':turns,'cache_read_input_tokens':1000*turns,'cache_creation_input_tokens':10*turns}}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    for (index, kind) in ["bootstrap", "delta"].into_iter().enumerate() {
+        let messages: Vec<_> = (0..=index)
+            .map(|i| json!({"role":"user","content":format!("turn {i}")}))
+            .collect();
+        let context = json!({"messages":messages});
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registry.turn(
+                ResidentInput {
+                    session: "session",
+                    account: "default",
+                    model: "model",
+                    context: &context,
+                    options: &options,
+                    executable: &executable,
+                    environment: &environment,
+                    auth_lane: "ambient",
+                    verify_initialization: false,
+                    custom: &custom,
+                    tool_note: None,
+                    now: index as u64,
+                    transcript_available: true,
+                    signal: None,
+                    credential_digest: None,
+                    context_window: 0,
+                },
+                |_| {},
+            ),
+        )
+        .await
+        .expect("bounded turn")
+        .expect("resident turn");
+        let turns = index as u64 + 1;
+        let observation = &registry.last_decisions["session"];
+        assert_eq!(observation.kind, kind);
+        assert_eq!(
+            observation.cost,
+            ContinuityTurnCost {
+                cache_read: Some(1000 * turns),
+                cache_write: Some(10 * turns),
+                input_tokens: Some(turns),
+                num_turns: Some(turns),
+            }
+        );
+    }
+    registry.close_all().await.expect("reaped");
+}
+
+#[tokio::test]
+async fn a_restored_binding_for_another_model_is_observed_as_an_expected_rebuild() {
+    use maho_ext_anthropic_subscription::{session_continuity::Snapshot, session_sync};
+    let directory = tempfile::tempdir().expect("directory");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request': print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid']}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let options = json!({"cwd":directory.path(),"systemPrompt":"original"});
+    let previous = json!({"messages":[{"role":"user","content":"previous"}]});
+    let hashes = session_sync::sent_message_hashes(&session_sync::sent_messages(&previous));
+    let fingerprint = session_sync::config_fingerprint(&options, &previous, "ambient", "default");
+    let sdk = "00000000-0000-0000-0000-000000000001";
+    let config = directory.path().join("config");
+    let project = config.join("projects").join("fixture-project");
+    std::fs::create_dir_all(&project).expect("project");
+    let transcript = format!(
+        "{{\"type\":\"assistant\",\"uuid\":\"anchor\",\"sessionId\":\"{sdk}\",\"message\":{{\"content\":[]}}}}\n"
+    );
+    std::fs::write(project.join(format!("{sdk}.jsonl")), transcript).expect("transcript");
+    let environment = BTreeMap::from([
+        (
+            "CLAUDE_CONFIG_DIR".into(),
+            config.to_string_lossy().into_owned(),
+        ),
+        (
+            "CLAUDE_CODE_PROJECT_DIR_NAME".into(),
+            "fixture-project".into(),
+        ),
+    ]);
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    registry.bindings.remember(
+        "session",
+        &Snapshot {
+            sdk_session_id: sdk.into(),
+            account_name: "default".into(),
+            model_id: "previous-model".into(),
+            system_prompt_hash: fingerprint.system_prompt_hash,
+            toolset_hash: fingerprint.toolset_hash,
+            sent_count: 1,
+            sent_hashes: Vec::new(),
+            sent_prefix_hash: Some(session_sync::sent_hash_prefix_digest(&hashes, 1)),
+            last_assistant_uuid: Some("anchor".into()),
+            sdk_session_id_confirmed: Some(true),
+            ..Default::default()
+        },
+    );
+    let context =
+        json!({"messages":[{"role":"user","content":"previous"},{"role":"user","content":"next"}]});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        registry.turn(
+            ResidentInput {
+                session: "session",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 1,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("turn");
+    let observation = &registry.last_decisions["session"];
+    assert_eq!(observation.kind, "flatten");
+    assert_eq!(observation.reason, "model_changed");
+    assert_eq!(observation.expected_rebuild, Some(true));
+    registry.close_all().await.expect("cleanup");
 }
 
 #[tokio::test]
@@ -577,6 +785,7 @@ async fn a_failed_attempt_is_observed_as_failed_not_flatten() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                verify_initialization: false,
             },
             |_| {},
         ),
@@ -584,7 +793,10 @@ async fn a_failed_attempt_is_observed_as_failed_not_flatten() {
     .await
     .expect("bounded turn");
     assert!(result.is_err());
-    assert_eq!(registry.last_decisions["session"].kind, "failed");
+    let observation = &registry.last_decisions["session"];
+    assert_eq!(observation.kind, "failed");
+    assert_eq!(observation.cost, ContinuityTurnCost::default());
+    assert_eq!(observation.expected_rebuild, None);
 }
 
 #[tokio::test]
@@ -662,6 +874,7 @@ async fn a_rejected_fork_point_recovers_at_an_earlier_verified_boundary() {
                 signal: None,
                 credential_digest: None,
                 context_window: 0,
+                verify_initialization: false,
             },
             |_| {},
         ),
@@ -678,4 +891,113 @@ async fn a_rejected_fork_point_recovers_at_an_earlier_verified_boundary() {
         "{spawned}"
     );
     registry.close_all().await.expect("cleanup");
+}
+
+/// The idle-resident cap holds when a turn settles, not only when the next entry is admitted: with a cap of one, the
+/// second session's finished turn retires the first session's idle process and keeps its own.
+#[tokio::test]
+async fn a_settled_turn_trims_idle_residents_beyond_the_cap() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid']}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    registry.set_max_idle_entries(1);
+    for (index, session) in ["first", "second"].into_iter().enumerate() {
+        let context = json!({"messages":[{"role":"user","content":"turn"}]});
+        let options = json!({"cwd":directory.path(),"systemPrompt":"original"});
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registry.turn(
+                ResidentInput {
+                    session,
+                    account: "default",
+                    model: "model",
+                    context: &context,
+                    options: &options,
+                    executable: &executable,
+                    environment: &environment,
+                    auth_lane: "ambient",
+                    verify_initialization: false,
+                    custom: &custom,
+                    tool_note: None,
+                    now: index as u64,
+                    transcript_available: true,
+                    signal: None,
+                    credential_digest: None,
+                    context_window: 0,
+                },
+                |_| {},
+            ),
+        )
+        .await
+        .expect("bounded turn")
+        .expect("resident turn");
+    }
+    assert_eq!(
+        registry.entries.keys().collect::<Vec<_>>(),
+        ["second"],
+        "the settled turn keeps itself and retires the older idle resident"
+    );
+    registry.close_all().await.expect("reaped");
+}
+
+/// A settled child's release closes its idle resident process now, without waiting out the interactive idle TTL
+/// (senpi#5689), and a session that is not there is a no-op.
+#[tokio::test]
+async fn a_settled_childs_idle_resident_is_released_now() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid']}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let context = json!({"messages":[{"role":"user","content":"turn"}]});
+    let options = json!({"cwd":directory.path(),"systemPrompt":"original"});
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        registry.turn(
+            ResidentInput {
+                session: "child",
+                account: "default",
+                model: "model",
+                context: &context,
+                options: &options,
+                executable: &executable,
+                environment: &environment,
+                auth_lane: "ambient",
+                verify_initialization: false,
+                custom: &custom,
+                tool_note: None,
+                now: 0,
+                transcript_available: true,
+                signal: None,
+                credential_digest: None,
+                context_window: 0,
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("resident turn");
+    assert!(registry.entries.contains_key("child"));
+    registry
+        .release_when_idle("missing", "child_settled")
+        .await
+        .expect("a session that is not resident is a no-op");
+    assert!(registry.entries.contains_key("child"));
+    registry
+        .release_when_idle("child", "child_settled")
+        .await
+        .expect("release");
+    assert!(
+        registry.entries.is_empty(),
+        "the idle child's process is retired now"
+    );
 }

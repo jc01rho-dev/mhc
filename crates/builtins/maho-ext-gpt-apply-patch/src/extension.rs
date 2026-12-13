@@ -56,15 +56,30 @@ pub fn restored_edit_swap(branch: &[maho_ext_api::SessionEntry]) -> Vec<String> 
 /// The session surface a model switch changes the tool selection through.
 pub trait ToolsetHost {
     fn active_tools(&self) -> Result<Vec<String>, maho_ext_api::ExtensionFailure>;
-    fn activate(&mut self, names: Vec<String>) -> Result<(), maho_ext_api::ExtensionFailure>;
+    /// `respect_default_tools`: the host applies its tool-selection policy, so a built-in tool outside the session's
+    /// default selection is not enabled (senpi `setActiveTools(names, { respectDefaultTools: true })`).
+    fn activate(
+        &mut self,
+        names: Vec<String>,
+        respect_default_tools: bool,
+    ) -> Result<(), maho_ext_api::ExtensionFailure>;
     fn record_swap(&mut self, replaced: &[String]) -> Result<(), maho_ext_api::ExtensionFailure>;
 }
 impl ToolsetHost for maho_ext_api::ExtensionApi {
     fn active_tools(&self) -> Result<Vec<String>, maho_ext_api::ExtensionFailure> {
         self.get_active_tools()
     }
-    fn activate(&mut self, names: Vec<String>) -> Result<(), maho_ext_api::ExtensionFailure> {
-        self.set_active_tools(names)
+    fn activate(
+        &mut self,
+        names: Vec<String>,
+        respect_default_tools: bool,
+    ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        self.set_active_tools_with_options(
+            names,
+            maho_ext_api::SetActiveToolsOptions {
+                respect_default_tools,
+            },
+        )
     }
     fn record_swap(&mut self, replaced: &[String]) -> Result<(), maho_ext_api::ExtensionFailure> {
         self.append_entry(EDIT_TOOL_SWAP_ENTRY, Some(serde_json::json!(replaced)))
@@ -88,7 +103,7 @@ pub fn sync_toolset(
     {
         let mut requested = current.to_vec();
         requested.push("apply_patch".into());
-        host.activate(requested)?;
+        host.activate(requested, true)?;
         if !host
             .active_tools()?
             .iter()
@@ -99,7 +114,8 @@ pub fn sync_toolset(
     }
     let swapped_before = removed_edit_tools.clone();
     if let Some(names) = sync_tool_names(mode, current, registered, removed_edit_tools) {
-        host.activate(names)?;
+        // Restoring tools after leaving GPT is an activation no person asked for; the swap itself is not.
+        host.activate(names, mode == ApplyPatchWireMode::None)?;
     }
     if *removed_edit_tools != swapped_before {
         host.record_swap(removed_edit_tools)?;
@@ -293,7 +309,18 @@ pub fn register_apply_patch_extension(api: &mut maho_ext_api::ExtensionApi) {
             return false;
         }
         names.push("apply_patch".into());
-        actions.set_active_tools(names).is_ok()
+        let options = maho_ext_api::SetActiveToolsOptions {
+            respect_default_tools: true,
+        };
+        if actions
+            .set_active_tools_with_options(names, options)
+            .is_err()
+        {
+            return false;
+        }
+        actions
+            .get_active_tools()
+            .is_ok_and(|active| active.iter().any(|name| name == "apply_patch"))
     }));
     for kind in [EventKind::SessionStart, EventKind::ModelSelect] {
         let live = live.clone();
@@ -402,6 +429,7 @@ mod tests {
         allows_apply_patch: bool,
         fails: bool,
         activations: Vec<Vec<String>>,
+        respected: Vec<bool>,
         records: Vec<Vec<String>>,
     }
     impl FakeHost {
@@ -411,6 +439,7 @@ mod tests {
                 allows_apply_patch,
                 fails: false,
                 activations: Vec::new(),
+                respected: Vec::new(),
                 records: Vec::new(),
             }
         }
@@ -419,10 +448,15 @@ mod tests {
         fn active_tools(&self) -> Result<Vec<String>, maho_ext_api::ExtensionFailure> {
             Ok(self.active.clone())
         }
-        fn activate(&mut self, names: Vec<String>) -> Result<(), maho_ext_api::ExtensionFailure> {
+        fn activate(
+            &mut self,
+            names: Vec<String>,
+            respect_default_tools: bool,
+        ) -> Result<(), maho_ext_api::ExtensionFailure> {
             if self.fails {
                 return Err(maho_ext_api::ExtensionFailure::new("host refused"));
             }
+            self.respected.push(respect_default_tools);
             self.activations.push(names.clone());
             self.active = names
                 .into_iter()
@@ -479,6 +513,7 @@ mod tests {
         assert_eq!(host.active, ["read", "apply_patch"]);
         assert_eq!(removed, ["edit", "write"]);
         assert_eq!(host.records, [["edit", "write"]]);
+        assert_eq!(host.respected, [true, false]);
     }
     #[test]
     fn leaving_gpt_restores_the_recorded_tools_and_clears_the_record() {
@@ -496,6 +531,7 @@ mod tests {
         assert_eq!(host.active, ["read", "edit"]);
         assert!(removed.is_empty());
         assert_eq!(host.records, [Vec::<String>::new()]);
+        assert_eq!(host.respected, [true]);
     }
     #[test]
     fn a_host_error_reaches_the_caller_and_leaves_the_record_alone() {

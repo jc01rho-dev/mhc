@@ -48,7 +48,7 @@ fn test_install_hooks_when_installed_twice_then_both_hooks_stay_executable_and_i
                 .permissions()
                 .mode()
                 & 0o777,
-            0o755
+            0o700
         );
         assert_eq!(
             std::fs::metadata(&commit_msg_path)
@@ -56,7 +56,7 @@ fn test_install_hooks_when_installed_twice_then_both_hooks_stay_executable_and_i
                 .permissions()
                 .mode()
                 & 0o777,
-            0o755
+            0o700
         );
         assert_eq!(
             std::fs::metadata(&post_commit_path)
@@ -64,7 +64,7 @@ fn test_install_hooks_when_installed_twice_then_both_hooks_stay_executable_and_i
                 .permissions()
                 .mode()
                 & 0o777,
-            0o755
+            0o700
         );
     }
 
@@ -95,7 +95,7 @@ fn test_install_hooks_when_installed_twice_then_both_hooks_stay_executable_and_i
                 .permissions()
                 .mode()
                 & 0o777,
-            0o755
+            0o700
         );
     }
 }

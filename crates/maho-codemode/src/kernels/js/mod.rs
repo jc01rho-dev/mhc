@@ -2,6 +2,7 @@ pub mod context_manager;
 pub mod host_entries;
 pub mod inline_worker;
 pub mod interrupt_bounds;
+pub mod js_globals_lifecycle;
 pub mod kernel_contract;
 pub mod kernel_memory_bridge;
 pub mod kernel_tools_errors;

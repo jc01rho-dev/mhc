@@ -71,6 +71,8 @@ impl Default for CodemodeTaskTools {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct CodemodeOutputSink {
     pub head_bytes: f64,
+    /// Inline tail budget (senpi#8092): head + tail is the inline eval cell cap (36,864 B by default).
+    pub tail_bytes: f64,
     pub max_columns: f64,
 }
 
@@ -78,6 +80,7 @@ impl Default for CodemodeOutputSink {
     fn default() -> Self {
         Self {
             head_bytes: 20_480.0,
+            tail_bytes: 16_384.0,
             max_columns: 768.0,
         }
     }
@@ -135,15 +138,21 @@ pub struct LoadedCodemodeSettings {
     pub warnings: Vec<String>,
 }
 
-pub async fn load_codemode_settings(
+/// The session's codemode settings (senpi `loadCodemodeSettingsFromDisk`) under the caller's decided project trust for
+/// 243828491f: the project's `codemode.json` is project content, so an untrusted project does not read it and
+/// falls back to the user's own file.
+pub async fn load_codemode_settings_for_project(
     cwd: &Path,
     home_dir: &Path,
+    project_trusted: bool,
 ) -> Result<LoadedCodemodeSettings, std::io::Error> {
     // The native user configuration home is .omo; project artifacts remain .omo.
-    let candidates = [
-        cwd.join(".omo/codemode.json"),
-        home_dir.join(".omo/agent/codemode.json"),
-    ];
+    let user_file = home_dir.join(".omo/agent/codemode.json");
+    let candidates = if project_trusted {
+        vec![cwd.join(".omo/codemode.json"), user_file]
+    } else {
+        vec![user_file]
+    };
     for candidate in candidates {
         if tokio::fs::metadata(&candidate).await.is_err() {
             continue;
@@ -227,6 +236,7 @@ fn valid_settings(settings: &CodemodeSettings) -> bool {
     .all(|value| value.is_finite() && *value >= 1.0)
         && [
             settings.output_sink.head_bytes,
+            settings.output_sink.tail_bytes,
             settings.output_sink.max_columns,
         ]
         .iter()

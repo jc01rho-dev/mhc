@@ -5,6 +5,7 @@
 //! refused and the sender may safely take its session back. Every writer and the import's final rename share
 //! one lock per move.
 
+use super::landing_target::{FoldingProbe, probe_name_folding, same_landing_target};
 use super::move_landing::{
     Landing, LandingOutcome, held_elsewhere, landed_elsewhere, lands_at, move_folder,
     parse_landing, settled_at, settled_landing,
@@ -224,6 +225,7 @@ fn parse_record(value: &Value) -> Option<MoveRecord> {
 }
 
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+type SameTarget = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 fn system_now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -233,14 +235,34 @@ pub struct MoveLedger {
     dir: PathBuf,
     now: Clock,
     locks: MoveRecordLocks,
+    /// Two spellings of one landing target are one target: the record keeps the first, a retry may spell it
+    /// otherwise (senpi#4016).
+    same_target: SameTarget,
 }
 
 impl MoveLedger {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self::with_options(dir, None, None)
+    }
+
+    /// How a landing folder's file system folds names (senpi#4016); asked of the folder itself unless a
+    /// test says otherwise.
+    fn with_options(
+        dir: impl Into<PathBuf>,
+        now: Option<Clock>,
+        probe: Option<FoldingProbe>,
+    ) -> Self {
+        let probe: FoldingProbe = match probe {
+            Some(probe) => probe,
+            None => Box::new(probe_name_folding),
+        };
         Self {
             dir: dir.into(),
-            now: Arc::new(system_now_ms),
+            now: now.unwrap_or_else(|| Arc::new(system_now_ms)),
             locks: MoveRecordLocks::default(),
+            same_target: Arc::new(move |recorded, asked| {
+                same_landing_target(recorded, asked, probe.as_ref())
+            }),
         }
     }
 
@@ -249,11 +271,7 @@ impl MoveLedger {
         dir: impl Into<PathBuf>,
         now: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            dir: dir.into(),
-            now: Arc::new(now),
-            locks: MoveRecordLocks::default(),
-        }
+        Self::with_options(dir, Some(Arc::new(now)), None)
     }
 
     pub fn dir(&self) -> &Path {
@@ -351,7 +369,7 @@ impl MoveLedger {
         self.locked(move_id, || {
             let record = self.current(move_id)?;
             let landing = self.landing(move_id)?;
-            let receiving = lands_at(record.as_ref(), &landing, target);
+            let receiving = lands_at(record.as_ref(), &landing, target, self.same_target.as_ref());
             if (matches!(record, Some(MoveRecord::Ready { .. })) || receiving)
                 && let Some(stored_cwd) = landing.cwd.as_deref()
                 && cwd.as_deref() != Some(stored_cwd)
@@ -507,12 +525,14 @@ impl MoveLedger {
         self.locked_async(move_id, async {
             let record = self.read(move_id)?;
             let landing = self.landing(move_id)?;
-            if !lands_at(record.as_ref(), &landing, target) {
+            if !lands_at(record.as_ref(), &landing, target, self.same_target.as_ref()) {
                 return Err(self.fenced(move_id, record));
             }
             // `prepare` runs before the stamp: whatever it does or refuses lands nothing.
             prepare.await.map_err(MoveLedgerError::Failed)?;
-            let mut committing_landing = settled_at(&landing, target);
+            // The rename lands at `target`, one file with the recorded target however it is spelled: the record keeps its own.
+            let recorded = landing.target.clone().unwrap_or_else(|| target.to_owned());
+            let mut committing_landing = settled_at(&landing, &recorded);
             committing_landing.committing = true;
             self.write_landing(
                 move_id,
@@ -525,7 +545,7 @@ impl MoveLedger {
             self.write_landing(
                 move_id,
                 &MoveRecord::Status(MoveStatus::Accepted),
-                &settled_at(&landing, target),
+                &settled_at(&landing, &recorded),
             )?;
             Ok(result)
         })
@@ -551,7 +571,7 @@ impl MoveLedger {
             }) || landing
                 .target
                 .as_deref()
-                .is_some_and(|stored| stored != target)
+                .is_some_and(|stored| !(self.same_target)(stored, target))
             {
                 return Err(self.fenced(move_id, record));
             }
@@ -568,7 +588,7 @@ impl MoveLedger {
                 } else {
                     MoveStatus::Accepted
                 }),
-                &settled_at(&landing, target),
+                &settled_at(&landing, landing.target.as_deref().unwrap_or(target)),
             )
         })
         .await

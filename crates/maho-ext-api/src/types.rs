@@ -865,6 +865,7 @@ pub enum EventKind {
     SessionBeforeFork,
     SessionBeforeReload,
     SessionBeforeCompact,
+    SessionCompactRequested,
     SessionCompact,
     SessionCompactFailed,
     SessionShutdown,
@@ -908,7 +909,7 @@ pub enum EventKind {
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -919,6 +920,7 @@ impl EventKind {
         Self::SessionBeforeFork,
         Self::SessionBeforeReload,
         Self::SessionBeforeCompact,
+        Self::SessionCompactRequested,
         Self::SessionCompact,
         Self::SessionCompactFailed,
         Self::SessionShutdown,
@@ -973,6 +975,7 @@ impl EventKind {
             Self::SessionBeforeFork => "session_before_fork",
             Self::SessionBeforeReload => "session_before_reload",
             Self::SessionBeforeCompact => "session_before_compact",
+            Self::SessionCompactRequested => "session_compact_requested",
             Self::SessionCompact => "session_compact",
             Self::SessionCompactFailed => "session_compact_failed",
             Self::SessionShutdown => "session_shutdown",
@@ -1229,6 +1232,7 @@ pub struct CredentialAccountBlockedModel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedRequestAuth {
     pub ambient: bool,
+    pub request_time_auth: bool,
     pub auth: maho_ai::models::ProviderAuthResult,
     pub extra_body: Option<serde_json::Map<String, JsonValue>>,
     pub upstream_model_id: Option<String>,
@@ -1434,6 +1438,11 @@ pub struct ForkProvenance {
 pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
+    }
+    /// Whether this session is a task/delegate child: its header carries execution ancestry (`spawnedBy`), which is
+    /// not fork provenance. A child is done once its run settles.
+    fn is_spawned_child(&self) -> bool {
+        false
     }
     fn get_entries(&self) -> Vec<SessionEntry>;
     /// The entries of `get_entries()` whose type is one of `kinds`, in the same order. Hosts that
@@ -3232,6 +3241,11 @@ pub struct InputEvent {
     pub source: InputSource,
     pub streaming_behavior: Option<StreamingBehavior>,
 }
+/// Options of `set_active_tools_with_options` (senpi `setActiveTools(names, { respectDefaultTools })`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetActiveToolsOptions {
+    pub respect_default_tools: bool,
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionHandlerOptions {
     pub preview_safe: bool,
@@ -3443,6 +3457,20 @@ pub struct ResourcesDiscoverEvent {
     pub reason: SessionReason,
     pub scoped_entries: bool,
 }
+/// Fired by manual compaction (`/compact`, RPC, `ctx.compact()`) when native preparation finds nothing to
+/// summarize, so `session_before_compact` cannot fire. An extension that owns compaction returns a `compaction`
+/// to serve the request; with no result the native "Already compacted" / "Nothing to compact" refusal stands.
+/// Additive: `session_before_compact` is unchanged (senpi#3354).
+#[derive(Clone, Debug)]
+pub struct SessionCompactRequestedEvent {
+    /// Always `"manual"`: only a manual `/compact` asks an owner (senpi#3354).
+    pub reason: &'static str,
+    /// Why native preparation produced nothing: `"already-compacted"` or `"too-small"`.
+    pub native_outcome: &'static str,
+    pub branch_entries: Vec<SessionEntry>,
+    pub custom_instructions: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionBeforeCompactEvent {
     pub reason: CompactionReason,
@@ -3500,6 +3528,7 @@ pub enum ExtensionEvent {
     },
     SessionBeforeReload,
     SessionBeforeCompact(SessionBeforeCompactEvent),
+    SessionCompactRequested(SessionCompactRequestedEvent),
     SessionCompact(SessionCompactEvent),
     SessionCompactFailed {
         reason: CompactionReason,
@@ -3680,6 +3709,7 @@ impl ExtensionEvent {
             Self::SessionBeforeFork { .. } => EventKind::SessionBeforeFork,
             Self::SessionBeforeReload => EventKind::SessionBeforeReload,
             Self::SessionBeforeCompact(_) => EventKind::SessionBeforeCompact,
+            Self::SessionCompactRequested(_) => EventKind::SessionCompactRequested,
             Self::SessionCompact(_) => EventKind::SessionCompact,
             Self::SessionCompactFailed { .. } => EventKind::SessionCompactFailed,
             Self::SessionShutdown(_) => EventKind::SessionShutdown,
@@ -4439,6 +4469,9 @@ impl Drop for MessageDeliveryGuard {
 pub struct SendUserMessageOptions {
     pub deliver_as: Option<StreamingBehavior>,
     pub expand_prompt_templates: bool,
+    /// If the message is queued, it goes ahead of the input already waiting, as an answer the agent asked for does
+    /// (senpi#3785).
+    pub ahead: bool,
 }
 #[derive(Clone, Debug)]
 pub enum UserMessageContent {
@@ -4692,6 +4725,19 @@ pub trait ExtensionSessionActions: Send + Sync {
     ) -> ExecuteToolFuture<'a>;
     fn get_active_tools(&self) -> Result<Vec<String>, ExtensionFailure>;
     fn set_active_tools(&self, names: Vec<String>) -> Result<(), ExtensionFailure>;
+    /// With `respect_default_tools` the host applies its tool-selection policy: a built-in tool that is neither
+    /// already active nor in the session's default selection is not enabled.
+    ///
+    /// The default implementation ignores the option and behaves as `set_active_tools`: it is for hosts that have
+    /// no tool-selection policy (the test doubles). The production `AgentSession` host overrides it and applies the
+    /// policy, so a host that does have one must override this method too.
+    fn set_active_tools_with_options(
+        &self,
+        names: Vec<String>,
+        _options: SetActiveToolsOptions,
+    ) -> Result<(), ExtensionFailure> {
+        self.set_active_tools(names)
+    }
     fn refresh_tools(&self) -> Result<(), ExtensionFailure>;
     fn install_registered_tool(&self, _tool: RegisteredTool) -> Result<(), ExtensionFailure> {
         self.refresh_tools()
@@ -7139,6 +7185,15 @@ impl ExtensionApi {
     }
     pub fn set_active_tools(&self, names: Vec<String>) -> Result<(), ExtensionFailure> {
         self.runtime.session_actions()?.set_active_tools(names)
+    }
+    pub fn set_active_tools_with_options(
+        &self,
+        names: Vec<String>,
+        options: SetActiveToolsOptions,
+    ) -> Result<(), ExtensionFailure> {
+        self.runtime
+            .session_actions()?
+            .set_active_tools_with_options(names, options)
     }
     pub fn refresh_tools(&self) -> Result<(), ExtensionFailure> {
         self.runtime.session_actions()?.refresh_tools()

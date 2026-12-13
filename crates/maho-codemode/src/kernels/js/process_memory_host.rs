@@ -24,16 +24,16 @@ pub async fn read_process_footprint(pid: Option<u32>) -> Option<u64> {
     }
 }
 
+// senpi#8106: a crashed child's restart notice moved to `JsGlobalsLifecycle`, which also names the
+// globals it took with it; this host only applies the footprint notice and ceiling.
 pub struct JavaScriptProcessMemoryHost {
     policy: KernelMemoryPolicy,
-    restarted: Option<String>,
 }
 
 impl JavaScriptProcessMemoryHost {
     pub fn new(thresholds: KernelMemoryThresholds) -> Self {
         Self {
             policy: KernelMemoryPolicy::process(thresholds),
-            restarted: None,
         }
     }
 
@@ -49,10 +49,6 @@ impl JavaScriptProcessMemoryHost {
                 }
             }
         }
-        if let Some(notice) = self.restarted.take() {
-            message["notice"] = Value::String(notice);
-            message["kernelState"] = Value::String("restarted".into());
-        }
         message
     }
 
@@ -61,10 +57,5 @@ impl JavaScriptProcessMemoryHost {
     }
     pub fn worker_lost(&mut self) {
         self.policy.kernel_retired();
-    }
-    pub fn mark_restarted(&mut self, reason: &str) {
-        self.restarted = Some(format!(
-            "[js kernel was restarted after {reason}; every global is lost]"
-        ));
     }
 }

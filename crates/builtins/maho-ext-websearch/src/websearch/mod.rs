@@ -1,6 +1,7 @@
 pub mod config;
 pub mod hosted_routes;
 pub mod html_document;
+pub mod keyless_admission;
 pub mod native;
 pub mod project_config_trust;
 pub mod provider_endpoints;

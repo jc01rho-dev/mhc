@@ -1,3 +1,5 @@
+pub use super::keyless_admission::{ENGINE_COOLDOWN_BASE_MS, EngineCooldown};
+use super::keyless_admission::{KeylessAdmission, KeylessOutcome};
 use super::providers::{
     DomainFilters, build_context, build_search_request, normalize_search_response,
     shared::{BuiltSearchRequest, FetchedPage, SearchResultItem, filter_result_domains},
@@ -10,11 +12,8 @@ use super::types::{
 };
 use maho_tools::definition::{AbortSignal, ToolError};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::time::Instant;
-/// First cooldown after a keyless engine blocks a search; each consecutive block doubles it up to the cap.
-pub const ENGINE_COOLDOWN_BASE_MS: f64 = 60_000.;
-pub const ENGINE_COOLDOWN_MAX_MS: f64 = 15. * 60_000.;
 /// Engines that need no key or account; a block on any of them puts it on a per-session cooldown.
 pub fn is_keyless_provider(provider: SearchProvider) -> bool {
     matches!(
@@ -51,12 +50,6 @@ const fn block_description(reason: SearchBlockReason) -> &'static str {
         SearchBlockReason::Network => "a network error",
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EngineCooldown {
-    pub failures: u32,
-    pub until: f64,
-    pub reason: SearchBlockReason,
-}
 /// Wall-clock milliseconds; tests replace it so cooldown expiry is deterministic.
 pub type Clock = std::sync::Arc<dyn Fn() -> f64 + Send + Sync>;
 pub fn system_clock() -> Clock {
@@ -66,8 +59,8 @@ pub fn system_clock() -> Clock {
 pub struct SearchRoutingState {
     pub round_robin_cursor: usize,
     pub success_counts: Vec<usize>,
-    /// Keyed by provider entry label; carried over when the provider list changes so a block outlives it.
-    pub cooldowns: HashMap<String, EngineCooldown>,
+    /// Shared per-realm cooldown and in-flight bound for keyless engines; every tool's state uses one instance.
+    pub admission: std::sync::Arc<KeylessAdmission>,
     pub clock: Clock,
 }
 impl std::fmt::Debug for SearchRoutingState {
@@ -75,22 +68,26 @@ impl std::fmt::Debug for SearchRoutingState {
         f.debug_struct("SearchRoutingState")
             .field("round_robin_cursor", &self.round_robin_cursor)
             .field("success_counts", &self.success_counts)
-            .field("cooldowns", &self.cooldowns)
+            .field("admission", &"shared")
             .finish_non_exhaustive()
     }
 }
 pub fn create_search_routing_state(provider_count: usize) -> SearchRoutingState {
-    create_search_routing_state_with(provider_count, HashMap::new(), system_clock())
+    create_search_routing_state_with(
+        provider_count,
+        super::keyless_admission::shared_keyless_admission(),
+        system_clock(),
+    )
 }
 pub fn create_search_routing_state_with(
     provider_count: usize,
-    cooldowns: HashMap<String, EngineCooldown>,
+    admission: std::sync::Arc<KeylessAdmission>,
     clock: Clock,
 ) -> SearchRoutingState {
     SearchRoutingState {
         round_robin_cursor: 0,
         success_counts: vec![0; provider_count],
-        cooldowns,
+        admission,
         clock,
     }
 }
@@ -109,11 +106,7 @@ fn active_cooldown(
     if !is_keyless_provider(provider.config.provider) {
         return None;
     }
-    state
-        .cooldowns
-        .get(&entry_label(provider))
-        .copied()
-        .filter(|cooldown| cooldown.until > now)
+    state.admission.cooldown(&entry_label(provider), now)
 }
 fn skipped_attempt(
     provider: &SearchProviderEntry,
@@ -133,40 +126,31 @@ fn skipped_attempt(
         ..Default::default()
     }
 }
-/// Exponential backoff per keyless engine: a block starts or doubles its cooldown, a success clears it.
+fn keyless_outcome(details: &SearchDetails) -> KeylessOutcome {
+    if details.error.is_none() {
+        KeylessOutcome::Success
+    } else if let Some(reason) = details.blocked {
+        KeylessOutcome::Blocked {
+            reason,
+            retry_after_seconds: details.retry_after_seconds,
+        }
+    } else {
+        KeylessOutcome::Failed
+    }
+}
+
 fn record_engine_outcome(
     state: &mut SearchRoutingState,
     provider: &SearchProviderEntry,
     details: &SearchDetails,
 ) {
-    if !is_keyless_provider(provider.config.provider) {
-        return;
+    if is_keyless_provider(provider.config.provider) {
+        state.admission.record(
+            &entry_label(provider),
+            keyless_outcome(details),
+            (state.clock)(),
+        );
     }
-    let key = entry_label(provider);
-    if details.error.is_none() {
-        state.cooldowns.remove(&key);
-        return;
-    }
-    let Some(reason) = details.blocked else {
-        return;
-    };
-    let failures = state
-        .cooldowns
-        .get(&key)
-        .map_or(0, |cooldown| cooldown.failures)
-        + 1;
-    let backoff = ENGINE_COOLDOWN_MAX_MS
-        .min(ENGINE_COOLDOWN_BASE_MS * 2f64.powi(i32::try_from(failures - 1).unwrap_or(i32::MAX)));
-    let requested = ENGINE_COOLDOWN_MAX_MS.min(details.retry_after_seconds.unwrap_or(0.) * 1000.);
-    let until = (state.clock)() + backoff.max(requested);
-    state.cooldowns.insert(
-        key,
-        EngineCooldown {
-            failures,
-            until,
-            reason,
-        },
-    );
 }
 fn block_for_status(status: u16) -> Option<SearchBlockReason> {
     match status {
@@ -839,6 +823,23 @@ pub async fn perform_search(
             }
             continue;
         }
+        // One in-flight slot per engine across every caller sharing the admission (senpi#4178).
+        let _release = if is_keyless_provider(provider.config.provider) {
+            match state
+                .admission
+                .acquire(&entry_label(provider), signal)
+                .await
+            {
+                Some(release) => Some(release),
+                None => {
+                    return Err(ToolError::Message(
+                        "Search aborted while waiting for a keyless engine".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let mut details = search_route(
             provider,
             request,

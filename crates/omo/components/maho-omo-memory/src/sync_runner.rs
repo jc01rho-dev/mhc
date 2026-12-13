@@ -765,7 +765,7 @@ mod tests {
 
     struct Never;
     impl Transport for Never {
-        fn pull(&self, _: u64, _: usize) -> PortFuture<'_, PullPage> {
+        fn pull(&self, _: u64, _: usize, _: Option<u64>) -> PortFuture<'_, PullPage> {
             Box::pin(async { Err(EngineError::Other("offline".into())) })
         }
         fn download<'a>(&'a self, _: &'a str) -> PortFuture<'a, Vec<u8>> {
@@ -814,6 +814,7 @@ mod tests {
                 transport: never.clone(),
                 verifier: never.clone(),
                 sealer: never,
+                account: None,
                 freeze: None,
             },
             on_ended: None,
@@ -1011,6 +1012,7 @@ mod tests {
                 transport: never.clone(),
                 verifier: never.clone(),
                 sealer: never,
+                account: None,
                 freeze: None,
             },
             machine_id: Some("fixed".into()),

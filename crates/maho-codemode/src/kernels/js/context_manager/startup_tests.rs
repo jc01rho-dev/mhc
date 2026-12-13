@@ -81,6 +81,7 @@ impl StartingActor {
                     Box::new(|| Ok("1".into())),
                     None,
                     response,
+                    None,
                 ))
                 .is_ok()
         );

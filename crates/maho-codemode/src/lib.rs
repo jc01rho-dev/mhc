@@ -189,6 +189,7 @@ pub fn register(
                         event: &event,
                         session_file: context.session_manager.session_file(),
                         js_runtime: options.js_runtime.clone(),
+                        project_trusted: context.is_project_trusted(),
                     },
                     &mut detector,
                 )
@@ -333,11 +334,21 @@ pub fn register(
         let recovery = recovery.clone();
         api.on(
             event,
-            Arc::new(move |_, _| {
+            Arc::new(move |event, context| {
                 let state = state.clone();
                 let proxy = proxy.clone();
                 let ticker = ticker.clone();
-                recovery.session_ended();
+                // senpi#8095: a reload whose session_start never arrives leaves eval re-creatable;
+                // every other shutdown (quit, new, resume, fork, switch) stays disposed.
+                if matches!(event, maho_ext_api::ExtensionEvent::SessionShutdown(shutdown) if shutdown.reason == maho_ext_api::SessionReason::Reload)
+                {
+                    recovery.session_reload_shutdown(
+                        serde_json::json!({"sessionId": context.session_manager.session_id()}),
+                        context.clone(),
+                    );
+                } else {
+                    recovery.session_ended();
+                }
                 Box::pin(async move {
                     let cells = {
                         let mut state = state.lock().expect("extension state");
@@ -760,7 +771,17 @@ fn install_eval(
                     ) => {}
                 _ => return result,
             }
-            let context = state.lock().expect("extension state").context.clone();
+            // A reload's shutdown cleared the live context; its recovery kept the one it shut down.
+            let context = state
+                .lock()
+                .expect("extension state")
+                .context
+                .clone()
+                .or_else(|| {
+                    recovery
+                        .as_ref()
+                        .and_then(|recovery| recovery.reload_context())
+                });
             let (Some(recovery), Some(mut context)) = (recovery, context) else {
                 return result;
             };

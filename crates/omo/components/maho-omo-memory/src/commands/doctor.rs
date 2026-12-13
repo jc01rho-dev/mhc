@@ -166,7 +166,7 @@ pub async fn handle_doctor(
         }
     }
 
-    let repository = check_repository(&identity);
+    let repository = check_repository(deps, &identity);
     let mut checks = vec![repository];
     let mut receipts_summary: Option<super::doctor_receipts::ReceiptSummaries> = None;
     let mut quarantined_runs: Vec<super::doctor_receipts::QuarantinedRun> = Vec::new();
@@ -379,6 +379,11 @@ mod tests {
         let response = handle_doctor(&fake.deps, &context.ctx, "").await;
 
         assert!(response.text.contains("[ok] repository"));
+        assert!(
+            response.text.contains("git packs: "),
+            "the repository check reports the pack count: {}",
+            response.text
+        );
         assert!(response.text.contains("[ok] frontmatter"));
         assert!(response.text.contains("[ok] locks"));
         assert!(response.text.contains("[ok] worktrees"));

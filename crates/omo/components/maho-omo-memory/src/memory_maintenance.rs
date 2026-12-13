@@ -418,8 +418,21 @@ fn maintain_locked(
     )
     .map_err(|e| e.to_string())?
     {
-        memory_core::git::GitMaintenanceResult::Skipped { .. }
-        | memory_core::git::GitMaintenanceResult::IntervalSuppressed => {}
+        memory_core::git::GitMaintenanceResult::Skipped {
+            packs_before,
+            packs_after,
+            ..
+        } => {
+            // The pack fold ran (#15139): a long-lived sync repo's transfer packs are gone.
+            if packs_before != packs_after
+                && let Some(logger) = &options.logger
+            {
+                logger.info(&format!(
+                    "omo-senpi memory repo packs folded: packsBefore={packs_before} packsAfter={packs_after}"
+                ));
+            }
+        }
+        memory_core::git::GitMaintenanceResult::IntervalSuppressed => {}
         memory_core::git::GitMaintenanceResult::Packed { .. } => {
             if let Some(logger) = &options.logger {
                 logger.info("omo-senpi memory repo packed");
