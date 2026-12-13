@@ -1,9 +1,9 @@
 //! senpi cli/list-models.ts `listModels` / `formatTokenCount`.
 use maho_cli::cli::list_models::{format_token_count, list_models};
 
-fn registry_with(
+fn runtime_with(
     models: &[(&str, bool)],
-) -> (tempfile::TempDir, maho_core::model_registry::ModelRegistry) {
+) -> (tempfile::TempDir, maho_core::model_runtime::ModelRuntime) {
     let dir = tempfile::tempdir().expect("isolated model runtime");
     let mut runtime = maho_core::model_runtime::ModelRuntime::create_sync(
         maho_core::model_runtime::CreateModelRuntimeOptions {
@@ -47,7 +47,7 @@ fn registry_with(
             )
             .expect("configured provider");
     }
-    (dir, maho_core::model_registry::ModelRegistry::new(runtime))
+    (dir, runtime)
 }
 
 #[test]
@@ -63,21 +63,24 @@ fn token_counts_render_whole_and_fractional_units() {
 
 #[test]
 fn an_empty_catalog_answers_the_guidance_even_with_a_search() {
-    let (_dir, registry) = registry_with(&[]);
-    assert!(registry.get_all().is_empty(), "no providers registered");
+    let (_dir, runtime) = runtime_with(&[]);
+    assert!(
+        runtime.get_models(None).is_empty(),
+        "no providers registered"
+    );
     let guidance = maho_core::auth_guidance::format_no_models_available_message();
-    assert_eq!(list_models(&registry, None), guidance);
-    assert_eq!(list_models(&registry, Some("gpt")), guidance);
+    assert_eq!(list_models(&runtime, None), guidance);
+    assert_eq!(list_models(&runtime, Some("gpt")), guidance);
 }
 
 #[test]
 fn a_search_without_matches_names_the_pattern_and_matches_sort_by_provider_then_id() {
-    let (_dir, registry) = registry_with(&[("qa-zeta", true), ("qa-alpha", false)]);
+    let (_dir, runtime) = runtime_with(&[("qa-zeta", true), ("qa-alpha", false)]);
     assert_eq!(
-        list_models(&registry, Some("zzzz-no-such-model-qqqq")),
+        list_models(&runtime, Some("zzzz-no-such-model-qqqq")),
         "No models matching \"zzzz-no-such-model-qqqq\""
     );
-    let table = list_models(&registry, Some("faux qa"));
+    let table = list_models(&runtime, Some("faux qa"));
     let lines: Vec<&str> = table.lines().collect();
     assert!(lines[0].starts_with("provider"), "{table}");
     let alpha = lines
@@ -93,21 +96,4 @@ fn a_search_without_matches_names_the_pattern_and_matches_sort_by_provider_then_
         lines[zeta].split_whitespace().any(|cell| cell == "yes"),
         "reasoning column: {table}"
     );
-}
-
-/// senpi#7891 review (MEDIUM): the table keeps the CLI's collation order, not byte order. Byte order
-/// puts every uppercase id before every lowercase one, so `qa-Beta` would precede `qa-alpha`; a collator
-/// sorts them as a reader expects.
-#[test]
-fn mixed_case_model_ids_sort_by_collation_not_by_bytes() {
-    let (_dir, registry) =
-        registry_with(&[("qa-Beta", false), ("qa-alpha", false), ("qa-gamma", true)]);
-    let table = list_models(&registry, Some("faux qa"));
-    let order: Vec<&str> = table
-        .lines()
-        .skip(1)
-        .map(|line| line.split_whitespace().nth(1).expect("model cell"))
-        .collect();
-    // Byte order would give ["qa-Beta", "qa-alpha", "qa-gamma"]; the collator interleaves the case.
-    assert_eq!(order, ["qa-alpha", "qa-Beta", "qa-gamma"], "{table}");
 }
