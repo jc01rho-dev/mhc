@@ -225,31 +225,21 @@ mod tests {
             listing(vec!["lead", "child-here", "child-there"]),
             None,
         );
-        let rows: Vec<(String, Option<(String, Option<String>)>)> = listed
+        let lead = Some(ThreadCreatedBy {
+            thread: "lead".into(),
+            device: Some("dev-a".into()),
+        });
+        let rows: Vec<(&str, Option<ThreadCreatedBy>)> = listed
             .threads
             .iter()
-            .map(|thread| {
-                (
-                    thread.thread.clone(),
-                    thread
-                        .created_by
-                        .as_ref()
-                        .map(|by| (by.thread.clone(), by.device.clone())),
-                )
-            })
+            .map(|thread| (thread.thread.as_str(), thread.created_by.clone()))
             .collect();
         assert_eq!(
             rows,
             vec![
-                ("lead".into(), None),
-                (
-                    "child-here".into(),
-                    Some(("lead".into(), Some("dev-a".into())))
-                ),
-                (
-                    "child-there".into(),
-                    Some(("lead".into(), Some("dev-a".into())))
-                ),
+                ("lead", None),
+                ("child-here", lead.clone()),
+                ("child-there", lead),
             ]
         );
         assert_eq!(listed.parentage_error, None);
