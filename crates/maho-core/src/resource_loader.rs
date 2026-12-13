@@ -220,6 +220,12 @@ pub fn load_project_context_files(
     let mut ancestor_context_files: Vec<ContextFile> = Vec::new();
     let shadowed_context_file = find_shadowed_context_file(&resolved_cwd);
     let mut current_dir = resolved_cwd;
+    // senpi `contextFiles.stopAt` (#7561): the ancestor walk stops at this directory instead of `/`.
+    let stop_at = limits
+        .as_ref()
+        .and_then(|limits| limits.stop_at.clone())
+        .map(|stop_at| resolve_path(&stop_at, &process_cwd, &PathInputOptions::default()));
+    let agent_dir_only = limits.as_ref().is_some_and(|limits| limits.agent_dir_only);
 
     loop {
         let context_file = load_context_file_from_dir(&current_dir);
@@ -234,11 +240,15 @@ pub fn load_project_context_files(
         if let Some(context_file) = context_file
             && !is_shadowed
             && !seen_paths.contains(&context_file.path)
+            && !file_comes_from_home_dir(&context_file.path, agent_dir_only)
         {
             seen_paths.push(context_file.path.clone());
             ancestor_context_files.insert(0, context_file);
         }
 
+        if stop_at.as_deref() == Some(current_dir.as_str()) {
+            break;
+        }
         let parent = Path::new(&current_dir)
             .parent()
             .map(|parent| parent.to_string_lossy().into_owned());
@@ -250,6 +260,16 @@ pub fn load_project_context_files(
 
     context_files.extend(ancestor_context_files);
     crate::context_files::apply_context_file_limits(context_files, limits.unwrap_or_default())
+}
+
+/// senpi `contextFiles.agentDirOnly` (#7561): with the flag on, an instruction file under the person's
+/// home directory is kept out, so a run that brings its own agent dir reads only that host's files.
+fn file_comes_from_home_dir(path: &str, agent_dir_only: bool) -> bool {
+    if !agent_dir_only {
+        return false;
+    }
+    let home = crate::config::home_dir();
+    !home.is_empty() && Path::new(path).starts_with(&home)
 }
 
 /// The CLI inputs senpi `DefaultResourceLoader` keeps across reloads: `-e` sources
