@@ -6419,6 +6419,47 @@ async fn aborting_idle_compaction_emits_session_abort() {
     );
 }
 
+/// senpi#7985: a person's kept input runs once - however its Stop's release and the run's end race - and only for
+/// the run that Stop ended: a later abort of the same session finds no kept input to run.
+#[tokio::test]
+async fn a_kept_person_input_runs_once_and_never_on_a_later_abort() {
+    let session = test_session_with_stream_function(false);
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    let pending = Arc::new(KeptPersonPending {
+        ended: std::sync::atomic::AtomicBool::new(false),
+        released: std::sync::atomic::AtomicBool::new(false),
+        fired: std::sync::atomic::AtomicBool::new(false),
+        session: Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }),
+    });
+    *lock(&session.stop_kept_person_input) = Some(Arc::clone(&pending));
+    pending.release();
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "released before the run ended"
+    );
+    session.finish_user_abort(true).await;
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the stopped run ended"
+    );
+    assert!(lock(&session.stop_kept_person_input).is_none());
+    pending.release();
+    pending.run_ended();
+    session.finish_user_abort(true).await;
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a later abort runs nothing"
+    );
+    session.dispose().await;
+}
+
 /// senpi#7861 rpc-abort-keep-queued.test.ts: `abort { keepQueued }` ends a hung run exactly as a plain abort, and
 /// the follow_up queued behind it starts the next turn by itself; without it the follow_up waits and no turn starts.
 #[tokio::test]
