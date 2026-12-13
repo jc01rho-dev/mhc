@@ -352,3 +352,75 @@ fn an_invalid_schema_keeps_its_siblings_in_the_catalogue() {
     assert!(!has_supported_modern_tool_schemas(&tools[1]));
     assert!(compile_modern_schema(&tools[1]["inputSchema"]).is_err());
 }
+
+/// senpi#7229 (review MEDIUM 3): one tool with an unsupported schema does not hide its sibling at catalog build or
+/// exposure time: both are offered, the good one executes, and the bad one is refused on its first use.
+#[tokio::test]
+async fn a_bad_schema_keeps_its_sibling_offered_and_refuses_the_bad_tool_on_first_use() {
+    let tools = vec![
+        json!({"name":"good_tool","inputSchema":{"type":"object","properties":{"a":{"type":"string"}}}}),
+        // A tuple `items` is only legal under a draft that declares it; 2020-12 replaced it with `prefixItems`.
+        json!({"name":"bad_tool","inputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"array","items":[{"type":"number"}]}}),
+    ];
+    let peer = connect(Vec::new(), tools).await;
+    let client = peer.connection.client().expect("client");
+    let entries = collect_tool_catalog("fixture", client, TIMEOUT)
+        .await
+        .expect("collectToolCatalog");
+    assert_eq!(
+        entries.len(),
+        2,
+        "both tools are in the catalogue: {entries:?}"
+    );
+    let definitions = build_mcp_tool_definitions(
+        &entries,
+        peer.root.path().into(),
+        Arc::new(McpOutputArtifacts::default()),
+        None,
+    );
+    let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["good_tool", "bad_tool"], "both tools are offered");
+
+    // First use of the good tool reaches the server.
+    let good = definitions
+        .iter()
+        .find(|tool| tool.name == "good_tool")
+        .expect("good");
+    let args = validate_tool_arguments(good, &json!({"a": "hello"})).expect("valid arguments");
+    let result = (good.execute)(ToolCall {
+        id: "call-good",
+        params: args,
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("execute good tool");
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert!(peer.requests.lock().unwrap().iter().any(|request| {
+        request["method"] == "tools/call" && request["params"]["name"] == "good_tool"
+    }));
+
+    // First use of the bad tool is refused before anything reaches the server.
+    let bad = definitions
+        .iter()
+        .find(|tool| tool.name == "bad_tool")
+        .expect("bad");
+    let refused = (bad.execute)(ToolCall {
+        id: "call-bad",
+        params: json!({"anything": true}),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
+    .expect("execute bad tool refuses");
+    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    assert!(
+        !peer.requests.lock().unwrap().iter().any(|request| {
+            request["method"] == "tools/call" && request["params"]["name"] == "bad_tool"
+        }),
+        "a tool whose schema does not compile never reaches the server"
+    );
+    peer.close().await;
+}

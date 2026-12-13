@@ -227,6 +227,35 @@ pub async fn connect_and_refresh_mcp_catalog_unlocked(
 }
 pub const MCP_STARTUP_TIMEOUT_ENV: &str = "SENPI_MCP_STARTUP_TIMEOUT_MS";
 pub const MCP_ATTACH_SETTLE_TIMEOUT_MS: u64 = 5000;
+/// How long disposal waits for a startup continuation still in flight (`SENPI_MCP_DEFERRED_DISPOSE_TIMEOUT_MS`).
+pub const MCP_DEFERRED_DISPOSE_TIMEOUT_ENV: &str = "SENPI_MCP_DEFERRED_DISPOSE_TIMEOUT_MS";
+/// The default disposal deadline for deferred startup continuations (senpi#7271).
+pub const MCP_DEFERRED_DISPOSE_TIMEOUT_MS: u64 = 15_000;
+
+/// Resolves the disposal deadline from the session environment, falling back to the default.
+pub fn resolve_mcp_deferred_dispose_timeout_ms(environment: Option<&str>) -> u64 {
+    let parsed = environment
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| {
+            let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"));
+            let binary = raw.strip_prefix("0b").or_else(|| raw.strip_prefix("0B"));
+            let octal = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O"));
+            if let Some(hex) = hex {
+                u64::from_str_radix(hex, 16).ok()
+            } else if let Some(binary) = binary {
+                u64::from_str_radix(binary, 2).ok()
+            } else if let Some(octal) = octal {
+                u64::from_str_radix(octal, 8).ok()
+            } else {
+                raw.parse::<f64>().ok().map(|value| value as u64)
+            }
+        });
+    match parsed {
+        Some(value) => value,
+        None => MCP_DEFERRED_DISPOSE_TIMEOUT_MS,
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpStartupRaceResult {
     Settled,

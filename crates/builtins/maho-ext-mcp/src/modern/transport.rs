@@ -100,7 +100,8 @@ pub struct ModernHttpTransport {
     client_info: ModernClientInfo,
     client_capabilities: Value,
     pub protocol_version: String,
-    /// The configured log level, carried on requests to a server that declares `logging` (senpi#7883).
+    /// The configured log level, carried on requests to a server that declares `logging` (senpi#7883). Set at
+    /// construction from the discovered capabilities: a server that does not declare `logging` gets `None` here.
     log_level: Option<String>,
     parameter_headers: ModernParameterHeaders,
     auth: Option<Arc<crate::auth::oauth_refresh::McpRefreshManager>>,

@@ -69,6 +69,24 @@ pub fn bound_server_text(text: &str, limit: usize) -> Option<String> {
     )
 }
 
+/// The suppressed form of a server log message.
+fn suppressed_message(method: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": {"level": "info", "data": "MCP server diagnostic suppressed."},
+    })
+}
+
+/// Serializes structured log data, cutting the text at `limit` characters so a hostile payload is never copied whole
+/// before the bound applies. A payload that cannot be serialized is nothing to show.
+fn bounded_json_text(value: &Value, limit: usize) -> String {
+    match serde_json::to_string(value) {
+        Ok(serialized) => serialized.chars().take(limit.saturating_mul(2)).collect(),
+        Err(_) => String::new(),
+    }
+}
+
 /// The params key the MRTR engine sets on a request of an operation that already sent a private answer
 /// (`inputResponses`); the transports remove it before the request is serialized (upstream
 /// `modernOperationPrivacy`, a symbol that is never serialized).
@@ -146,19 +164,20 @@ pub fn sanitize_modern_message(
         let text = if private {
             None
         } else {
+            // An absent `data` is nothing to show (upstream: `boundServerText(logText(undefined))` is undefined),
+            // never the literal text "null".
             let data = params.and_then(|params| params.get("data"));
             let serialized = match data {
                 Some(Value::String(text)) => text.clone(),
-                _ => serde_json::to_string(data.unwrap_or(&Value::Null)).unwrap_or_default(),
+                // Structured data is serialized, never forwarded as an object; a payload already larger than the
+                // bound is cut before it is copied, and the text is redacted by `bound_server_text`.
+                Some(structured) => bounded_json_text(structured, SERVER_LOG_TEXT_LIMIT),
+                None => return Ok(Some(suppressed_message(method))),
             };
             bound_server_text(&serialized, SERVER_LOG_TEXT_LIMIT)
         };
         let Some(text) = text else {
-            return Ok(Some(json!({
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": {"level": "info", "data": "MCP server diagnostic suppressed."},
-            })));
+            return Ok(Some(suppressed_message(method)));
         };
         let mut safe_params = Map::new();
         let level = params

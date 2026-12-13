@@ -186,7 +186,12 @@ where
                     mcp_client_info(),
                     json!({}),
                     version.clone(),
-                    inputs.log_level.clone(),
+                    // senpi#7883: only a server that declares `logging` is asked for its messages.
+                    discovery
+                        .get("capabilities")
+                        .and_then(|capabilities| capabilities.get("logging"))
+                        .filter(|logging| logging.is_object() || logging.as_bool() == Some(true))
+                        .and_then(|_| inputs.log_level.clone()),
                     inputs.auth.clone(),
                     Arc::new(move |message: &str| {
                         let _ = warn_logger

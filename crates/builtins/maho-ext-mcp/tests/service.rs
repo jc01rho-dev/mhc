@@ -641,3 +641,103 @@ async fn reconnect_of_a_removed_server_names_the_removal() {
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }
+
+/// senpi#7271 (review MEDIUM 2): `dispose()` itself waits for a startup continuation still in flight — it is not
+/// reported as settled — and returns only once the continuation has settled.
+#[tokio::test]
+async fn dispose_waits_for_a_pending_startup_continuation_before_it_returns() {
+    use maho_ext_mcp::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    service
+        .attach_session(
+            cwd.path(),
+            root.path(),
+            &BTreeMap::from([(
+                MCP_DEFERRED_DISPOSE_TIMEOUT_ENV.to_owned(),
+                "5000".to_owned(),
+            )]),
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+    let pending = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (released, entered, done) = (pending.clone(), started.clone(), finished.clone());
+    service.deferred_attach().track(async move {
+        entered.notify_one();
+        released.notified().await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    // Wait for the continuation to actually start, then dispose: the assertions are event-driven, not timed.
+    started.notified().await;
+    let dispose = tokio::spawn(async move {
+        service.dispose().await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !dispose.is_finished(),
+        "disposal returned while a startup continuation was still pending"
+    );
+    assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+    pending.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), dispose)
+        .await
+        .expect("disposal returns once the continuation settles")
+        .expect("dispose task");
+    assert!(
+        finished.load(std::sync::atomic::Ordering::SeqCst),
+        "the continuation was awaited, not abandoned"
+    );
+    registry.dispose().await.unwrap();
+}
+
+/// senpi#7650/#7663 (review MEDIUM 4): a re-key landing while a reconnect is in flight retires the connection it
+/// acted on; the reconnect follows the connection that is current and refreshes the live one, byte-identifiably.
+#[tokio::test]
+async fn reconnect_after_a_rekey_acts_on_the_live_connection() {
+    let stub = crate::reference_support::HeaderStub::start().await;
+    let agent = tempfile::tempdir().unwrap();
+    let key = agent.path().join("key");
+    std::fs::write(&key, "synthetic/7655 reconnect?+alpha").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::write(
+        agent.path().join("mcp.json"),
+        serde_json::json!({"mcpServers":{"fx":{
+            "type":"http","url":stub.url,"auth":false,
+            "headers":{"Authorization":{"$file":key}},
+            "exposure":"direct","lifecycle":"eager","connectTimeoutMs":5000
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 7655);
+    service
+        .attach_session(agent.path(), agent.path(), &BTreeMap::new(), true, &[])
+        .await
+        .unwrap();
+    service.connect_server("fx").await.unwrap();
+    // Rotate the credential: the connection the service holds was admitted under the old identity and is now retired.
+    std::fs::write(&key, "synthetic/7655 reconnect?+beta").unwrap();
+    service.resync_current_config().await.unwrap();
+    // A reconnect must act on the connection that is current now, which opens a transport with the rotated bytes.
+    service.reconnect_server("fx").await.unwrap();
+    let seen = stub.authorizations();
+    assert!(
+        seen.iter()
+            .any(|value| value.as_deref() == Some("synthetic/7655 reconnect?+beta")),
+        "the reconnect acted on the live connection: {seen:?}"
+    );
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+    stub.close().await;
+}

@@ -1395,7 +1395,23 @@ impl McpService {
         for hop in 1..=MAX_RECONNECT_REKEY_HOPS {
             if !connection.credentials_current() {
                 self.resync_current_config().await?;
-                connection = self.current_connection(name)?;
+                let current = self.current_connection(name)?;
+                // Still the retired connection: a resync that did not land a current one is treated as a re-key
+                // hop, not as a connection to attempt on (senpi#7663).
+                if !Arc::ptr_eq(&current.entry, &connection.entry)
+                    || !(current.credentials_current)()
+                {
+                    if hop == MAX_RECONNECT_REKEY_HOPS {
+                        return Err(crate::errors::McpError::new(
+                            crate::errors::McpErrorKind::Connect,
+                            format!("MCP server {name} kept re-keying its credentials during the reconnect ({hop} times in a row); run /mcp reconnect {name} again."),
+                        )
+                        .into());
+                    }
+                    connection = current;
+                    continue;
+                }
+                connection = current;
             }
             let result = if let Some(shared) = &connection.shared {
                 shared.renew().await
@@ -1808,6 +1824,17 @@ impl McpService {
         for result in results {
             result?;
         }
+        // senpi#7271: disposal waits for a startup continuation still in flight, within the disposal deadline; the
+        // wait is abandoned, not skipped, when the deadline passes.
+        let deadline = std::time::Duration::from_millis(
+            crate::startup_race::resolve_mcp_deferred_dispose_timeout_ms(
+                self.session_env
+                    .get(crate::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV)
+                    .map(String::as_str),
+            ),
+        );
+        self.deferred.wait(deadline).await;
+        self.deferred_registration.wait(deadline).await;
         self.output_artifacts.cleanup()?;
         self.config = None;
         self.agent_dir = None;

@@ -1701,12 +1701,13 @@ impl McpClient {
             client_info: mcp_client_info(),
             client_capabilities: json!({}),
             http,
+            // `logging: false`/`null` is not a declaration (upstream `capabilities.logging !== undefined` is
+            // narrowed here to a shape that can carry messages at all, senpi#7883).
             log_level: discovery
                 .get("capabilities")
                 .and_then(|capabilities| capabilities.get("logging"))
-                .is_some()
-                .then_some(log_level)
-                .flatten(),
+                .filter(|logging| logging.is_object() || logging.as_bool() == Some(true))
+                .and_then(|_| log_level),
             subscriptions: crate::modern::subscriptions::ModernSubscriptions::new(
                 send,
                 capabilities,
