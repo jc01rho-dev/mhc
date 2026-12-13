@@ -221,6 +221,119 @@ fn host_restart_continuation_resumes_engine_runs_and_stops_crash_loops() {
     assert_eq!(restart_hold_data(true, &limit_branch), None);
 }
 
+/// senpi test/suite/regressions/7449-restart-no-replay-provider-error.test.ts (ledger row 61): a run whose newest
+/// model response ended in a provider error was not cut by the restart, so the restart holds it, naming why.
+#[test]
+fn a_run_that_ended_on_a_provider_error_stays_held_after_a_restart() {
+    let rate_limited = json!({ "type": "message", "message": { "role": "assistant", "stopReason": "error", "errorMessage": "429 rate_limit_error" } });
+    let engine = json!({ "type": "custom", "customType": "engine-turn-start", "data": { "customType": "goal-continuation" } });
+    // Ended on its first request.
+    let first_request = vec![engine.clone(), rate_limited.clone()];
+    assert!(engine_started_last_run(&first_request));
+    assert_eq!(
+        restart_hold_data(true, &first_request),
+        Some(json!({ "reason": RestartHoldReason::EndedOnProviderError.as_str() }))
+    );
+    assert_eq!(
+        restart_release(
+            &[
+                hold(HoldKind::Unattended, HOST_DRAIN_HOLD_KEY),
+                hold(HoldKind::SessionHold, INTERRUPTED_RUN_HOLD_KEY)
+            ],
+            &first_request
+        ),
+        Some(RestartRelease::Release {
+            keys: vec![HOST_DRAIN_HOLD_KEY.to_owned()]
+        })
+    );
+    // Ended on a request after a completed tool step.
+    let after_tool = vec![
+        engine.clone(),
+        json!({ "type": "message", "message": { "role": "assistant", "stopReason": "toolUse" } }),
+        json!({ "type": "message", "message": { "role": "toolResult", "toolName": "read", "content": [], "isError": false } }),
+        rate_limited,
+    ];
+    assert_eq!(
+        restart_hold_data(true, &after_tool),
+        Some(json!({ "reason": RestartHoldReason::EndedOnProviderError.as_str() }))
+    );
+}
+
+/// The same test's second half: a restart that genuinely cut the run still continues it - aborted by the host's
+/// shutdown, or cut mid-tool after a 429 a retry already answered.
+#[test]
+fn a_run_the_restart_cut_still_continues() {
+    let engine = json!({ "type": "custom", "customType": "engine-turn-start", "data": { "customType": "goal-continuation" } });
+    let holds = [
+        hold(HoldKind::Unattended, HOST_DRAIN_HOLD_KEY),
+        hold(HoldKind::SessionHold, INTERRUPTED_RUN_HOLD_KEY),
+    ];
+    let aborted = vec![
+        engine.clone(),
+        json!({ "type": "message", "message": { "role": "assistant", "stopReason": "aborted" } }),
+    ];
+    assert_eq!(restart_hold_data(true, &aborted), None);
+    assert_eq!(
+        restart_release(&holds, &aborted),
+        Some(RestartRelease::Resume {
+            interrupted_run: true
+        })
+    );
+    let cut_mid_tool = vec![
+        engine,
+        json!({ "type": "message", "message": { "role": "assistant", "stopReason": "error", "errorMessage": "429" } }),
+        json!({ "type": "message", "message": { "role": "assistant", "stopReason": "toolUse" } }),
+        json!({ "type": "message", "message": { "role": "toolResult", "toolName": "read", "content": [], "isError": false } }),
+    ];
+    assert_eq!(restart_hold_data(true, &cut_mid_tool), None);
+    assert_eq!(
+        restart_release(&holds, &cut_mid_tool),
+        Some(RestartRelease::Resume {
+            interrupted_run: true
+        })
+    );
+}
+
+/// senpi test/suite/regressions/7020-host-restart-resumes-engine-run.test.ts (ledger row 160, senpi#7768): a delivery
+/// a person sent through session control starts a person's run, so a restart holds it for them; another agent's
+/// delivery starts an engine run, which the restart continues.
+#[test]
+fn a_person_delivery_starts_a_run_the_restart_leaves_held() {
+    let engine = json!({ "type": "custom", "customType": "engine-turn-start", "data": { "customType": "goal-continuation" } });
+    let delivery = |sender: Value| {
+        vec![
+            engine.clone(),
+            json!({ "type": "custom_message", "customType": SESSION_CONTROL_DELIVERY_TYPE, "details": { "delivery_id": "lead-1", "source": "session_control", "deliverAs": "followUp", "sender": sender } }),
+        ]
+    };
+    let holds = [
+        hold(HoldKind::Unattended, HOST_DRAIN_HOLD_KEY),
+        hold(HoldKind::SessionHold, INTERRUPTED_RUN_HOLD_KEY),
+    ];
+    for sender in [
+        json!({ "kind": "command_line", "user": "owner" }),
+        json!({ "kind": "external", "platform": "chat" }),
+    ] {
+        let branch = delivery(sender);
+        assert!(!engine_started_last_run(&branch));
+        assert_eq!(
+            restart_release(&holds, &branch),
+            Some(RestartRelease::Release {
+                keys: vec![HOST_DRAIN_HOLD_KEY.to_owned()]
+            })
+        );
+    }
+    // A delivery another agent sent starts an engine run, continued as before.
+    let peer = delivery(json!({ "kind": "agent", "session_id": "lead" }));
+    assert!(engine_started_last_run(&peer));
+    assert_eq!(
+        restart_release(&holds, &peer),
+        Some(RestartRelease::Resume {
+            interrupted_run: true
+        })
+    );
+}
+
 #[test]
 fn user_message_client_message_id_and_nested_is_error_and_legacy_turn_id_are_preserved() {
     let user = maho_ai::types::UserMessage {
