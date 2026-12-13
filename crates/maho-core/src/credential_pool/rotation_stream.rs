@@ -386,12 +386,10 @@ pub fn block_patch(
         state_version: current.map(|state| state.state_version).unwrap_or(0),
         blocked_until: None,
         block_reason: None,
-        refused_grant: false,
         failure_count: Some(failure_count),
         last_success_at: current.and_then(|state| state.last_success_at),
         credential_revision: credential_revision.map(str::to_owned),
         lease: None,
-        refused_grant: false,
         refused_grant: false,
     };
     match block {

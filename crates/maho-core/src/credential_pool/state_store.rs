@@ -651,7 +651,6 @@ mod tests {
             credential_revision: None,
             lease: None,
             refused_grant: false,
-            refused_grant: false,
         }
     }
 
