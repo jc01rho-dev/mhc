@@ -13,7 +13,6 @@ use crate::lifecycle::{
 };
 use crate::manager::{ManagedChildHandle, ManagedChildListener, Unsubscribe};
 use crate::runners::RunnerOutcome;
-use crate::runners::rpc_host::session_wire::is_host_session_unresponsive;
 use crate::state::{
     DeliverAs, PendingSteeringEntry, TaskRecord, TaskRecordInput, TaskStatus, TaskTransition,
     create_task_record,

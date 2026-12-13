@@ -551,6 +551,7 @@ impl SendResultDetails {
             Self::Unresponsive { .. } => "unresponsive",
             Self::Steered { .. } => "steered",
             Self::Revived { .. } => "revived",
+            Self::Uncertain { .. } => "uncertain",
             Self::Stale { .. } => "stale",
             Self::Held { .. } => "held",
             Self::Queued { .. } => "queued",
