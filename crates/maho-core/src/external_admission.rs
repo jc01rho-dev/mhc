@@ -877,7 +877,7 @@ mod restored_tests {
                     Ok(())
                 })
                 .expect("first held"),
-            json!({"kind": "held", "holds": ["session_hold"], "turn_epoch": 0})
+            json!({"kind": "held", "holds": ["session_hold"], "turn_epoch": 0, "queue_position": 1})
         );
         assert_eq!(
             admission
@@ -894,7 +894,7 @@ mod restored_tests {
                     Ok(())
                 })
                 .expect("second held"),
-            json!({"kind": "held", "holds": ["session_hold"], "turn_epoch": 0})
+            json!({"kind": "held", "holds": ["session_hold"], "turn_epoch": 0, "queue_position": 2})
         );
     }
 
