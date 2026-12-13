@@ -87,7 +87,20 @@ pub fn read_trailing_provider_failure(
     let mut failure: Option<maho_ai::types::AssistantMessage> = None;
     let mut attempts = 0u32;
     let mut newest_of_run: Option<maho_ai::types::AssistantMessage> = None;
-    for entry in entries.iter().rev() {
+    // One step past the oldest entry, like senpi's `index >= -1` loop: a branch that opens on a failed answer still
+    // counts that run.
+    let mut index = entries.len() as i64 - 1;
+    while index >= -1 {
+        let Some(entry) = usize::try_from(index).ok().map(|index| &entries[index]) else {
+            // The sentinel: no entry before the oldest one, so the walk ends after this step.
+            if let Some(newest) = newest_of_run
+                && newest.stop_reason == maho_ai::types::StopReason::Error
+            {
+                failure.get_or_insert(newest);
+                attempts = attempts.saturating_add(1);
+            }
+            break;
+        };
         let role = entry
             .data
             .get("message")
@@ -100,6 +113,7 @@ pub fn read_trailing_provider_failure(
                     .get("message")
                     .and_then(|message| serde_json::from_value(message.clone()).ok());
             }
+            index -= 1;
             continue;
         }
         let user_message = entry.kind == "message" && role == Some("user");
@@ -110,6 +124,7 @@ pub fn read_trailing_provider_failure(
                 .and_then(serde_json::Value::as_str)
                 == Some(crate::lifecycle_helpers::GOAL_CONTINUATION_MESSAGE_TYPE);
         if !user_message && !continuation {
+            index -= 1;
             continue;
         }
         // A run that produced an answer, or none at all, ends the walk: the failures before it are older runs.
@@ -124,6 +139,7 @@ pub fn read_trailing_provider_failure(
         if !continuation {
             break;
         }
+        index -= 1;
     }
     failure.map(|failure| TrailingProviderFailure { failure, attempts })
 }

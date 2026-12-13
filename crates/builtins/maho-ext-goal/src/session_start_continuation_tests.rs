@@ -197,3 +197,14 @@ fn an_older_failure_behind_a_served_turn_arms_no_retry() {
     );
     assert_eq!(read_trailing_provider_failure(&[]), None);
 }
+
+/// A branch that opens on a failed answer still counts that run: the walk reaches one step past the oldest entry,
+/// so the oldest run is not silently dropped (senpi#7449).
+#[test]
+fn the_oldest_run_of_a_branch_counts_too() {
+    // No leading user message: the run starts at the branch's first entry.
+    let entries = wakes(2, &[Answer::RateLimit]);
+    let trailing = read_trailing_provider_failure(&entries).expect("a failed branch");
+    assert_eq!(trailing.attempts, 2);
+    assert_eq!(trailing.failure.stop_reason, StopReason::Error);
+}
