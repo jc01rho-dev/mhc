@@ -262,43 +262,6 @@ mod tests {
         callback_params: Mutex<Vec<(String, String)>>,
     }
 
-    impl Clone for Drive {
-        fn clone(&self) -> Self {
-            Self {
-                authorize_url: Mutex::new(
-                    self.authorize_url
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                ),
-                callback_status: Mutex::new(
-                    self.callback_status
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                ),
-                forged_statuses: Mutex::new(
-                    self.forged_statuses
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                ),
-                forged: Mutex::new(
-                    self.forged
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                ),
-                callback_params: Mutex::new(
-                    self.callback_params
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                ),
-            }
-        }
-    }
-
     async fn wait_for_statuses(slot: &Mutex<Vec<u16>>) -> Vec<u16> {
         for _ in 0..2000 {
             let statuses = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -326,7 +289,7 @@ mod tests {
 
     struct DriveInteraction {
         signal: AbortSignal,
-        drive: Drive,
+        drive: Arc<Drive>,
         state_override: Option<String>,
     }
 
