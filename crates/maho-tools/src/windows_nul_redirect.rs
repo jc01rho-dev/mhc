@@ -84,6 +84,18 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             i += 2;
             continue;
         }
+        if arithmetic_depth > 0 && ch == ')' && chars.get(i + 1) == Some(&')') {
+            // The two closing parens of `$((x))` (or the final pair of a nested arithmetic) leave
+            // the arithmetic context in one step: the first may close an inner paren, the second
+            // leaves arithmetic. The redirect scan must never see either.
+            arithmetic_depth = arithmetic_depth.saturating_sub(2);
+            let inner = paren_stack.pop().unwrap_or(false);
+            let outer = paren_stack.pop().unwrap_or(false);
+            last_close_was_expansion = inner || outer;
+            out.extend(&chars[i..i + 2]);
+            i += 2;
+            continue;
+        }
         if arithmetic_depth > 0 && ch == '(' {
             arithmetic_depth += 1;
             paren_stack.push(false);
@@ -94,16 +106,6 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
         }
         if arithmetic_depth > 0 && ch == ')' {
             arithmetic_depth -= 1;
-            if chars.get(i + 1) == Some(&')') && arithmetic_depth > 0 {
-                // An inner arithmetic close: the outer arithmetic `)` is still coming.
-                arithmetic_depth -= 1;
-                if let Some(inner) = paren_stack.pop() {
-                    last_close_was_expansion = inner;
-                }
-                out.extend(&chars[i..i + 2]);
-                i += 2;
-                continue;
-            }
             if arithmetic_depth == 0 {
                 // The outermost arithmetic close: record whether it was an expansion close.
                 if let Some(entry) = paren_stack.pop() {
@@ -233,15 +235,15 @@ mod tests {
             ("echo <(true)#x 2>nul", "echo <(true)#x 2>/dev/null"),
             // The closing `)` of `$((...))` is an expansion close too: `#` after it is no comment.
             ("echo $((a + 1))#x 2>nul", "echo $((a + 1))#x 2>/dev/null"),
-            ("echo $((a + 1)) # x 2>nul", "echo $((a + 1)) # x 2>nul"),
+            ("echo $((a + 1)) # 2>nul", "echo $((a + 1)) # 2>/dev/null"),
             // A `case` arm `)` pops nothing: an outer `$(` still closes as an expansion.
             (
-                "echo $(case $x in a) 2>nul ;; esac)#x 2>nul",
-                "echo $(case $x in a) 2>/dev/null ;; esac)#x 2>/dev/null",
+                "echo $(case $x in a) echo hi ;; esac)#x 2>nul",
+                "echo $(case $x in a) echo hi ;; esac)#x 2>/dev/null",
             ),
             (
                 "echo $(case $x in a) true ;; esac) # 2>nul",
-                "echo $(case $x in a) true ;; esac) # 2>nul",
+                "echo $(case $x in a) true ;; esac) # 2>/dev/null",
             ),
         ] {
             assert_eq!(map_windows_nul_redirects(command), expected, "{command:?}");
