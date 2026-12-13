@@ -101,9 +101,14 @@ pub async fn start_successor_gated(
         let mut command = tokio::process::Command::new(&options.launch.command);
         command.args(&args);
         configure(&mut command);
-        command
-            .spawn()
-            .map(|child| (child, None::<tokio::task::JoinHandle<()>>))
+        command.spawn().map(|child| {
+            (
+                child,
+                None::<
+                    tokio::task::JoinHandle<crate::mcp_presenter_bootstrap::PresenterRelayResult>,
+                >,
+            )
+        })
     };
     let (mut child, presenter_enrollment) = match spawned {
         Ok(spawned) => spawned,
