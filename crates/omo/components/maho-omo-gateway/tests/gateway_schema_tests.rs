@@ -39,6 +39,8 @@ const DELIVERIES_SINCE_V14: usize = 2;
 /// The `session_meta` columns the steps after v10 add (v17 `turn_epoch_issued`, #15871): a v10 row gains one NULL
 /// for each.
 const SESSION_META_SINCE_V10: usize = 1;
+/// The columns v18 added to `thread_creations` (creator_device, created_device, handed_over_from), NULL on older rows.
+const THREAD_CREATIONS_SINCE_V10: usize = 3;
 
 const V13_V14_TABLES: [&str; 5] = [
     "intake_commands",
@@ -289,6 +291,10 @@ fn a_v10_store_migrates_to_the_current_schema_and_keeps_every_row() {
     for row in &mut expected_others[2] {
         row.resize(row.len() + SESSION_META_SINCE_V10, SqlValue::Null);
     }
+    // `thread_creations` is the sixth; its rows gain the sub-session ledger's device columns (v18).
+    for row in &mut expected_others[5] {
+        row.resize(row.len() + THREAD_CREATIONS_SINCE_V10, SqlValue::Null);
+    }
     assert_eq!(thread_state_tables(&db), expected_others);
     let mut expected_registry = registry_before;
     expected_registry.extend(
@@ -502,6 +508,7 @@ fn send_to_b(delivery_id: &str, now: i64) -> EnqueueRequest {
         },
         endpoint_kind: None,
         collapse_key: None,
+        notice: None,
     }
 }
 

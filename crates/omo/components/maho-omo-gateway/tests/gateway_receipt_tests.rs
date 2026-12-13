@@ -604,6 +604,7 @@ fn send(delivery_id: &str, target: &str, now: i64) -> EnqueueRequest {
         },
         endpoint_kind: None,
         collapse_key: None,
+        notice: None,
     }
 }
 
