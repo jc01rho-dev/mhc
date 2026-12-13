@@ -311,6 +311,21 @@ impl LeaseLedger {
             self.released.push(listed.name);
         }
     }
+
+    /// A listing reserves every slot it returns, one this request already attempted included. When no candidate is
+    /// left none of them is used, so every reservation of the latest listing goes back (senpi#5894).
+    async fn release_listed<H: FailoverHost>(&mut self, host: &mut H) {
+        let pending: Vec<RunSlot> = self
+            .listed
+            .iter()
+            .filter(|listed| !self.released.contains(&listed.name))
+            .cloned()
+            .collect();
+        for listed in pending {
+            host.release_slot(&listed).await;
+            self.released.push(listed.name);
+        }
+    }
 }
 
 /// Generic in-lane credential failover. Runs at most one failover attempt per slot per request,
@@ -378,6 +393,7 @@ async fn drive_credential_failover<H: FailoverHost>(
             available
         };
         if candidates.is_empty() {
+            leases.release_listed(host).await;
             // Only a refusal that is itself a limit is the pool's rate limit: a probe refused for auth, billing or a
             // missing model keeps its own classification, which the goal's auth block reads (senpi#3975).
             let limited_retry_at = if last_error
@@ -1127,6 +1143,42 @@ mod tests {
             error.detail
         );
         assert_eq!(error.retry_at, Some(100 + 5 * HOUR_MS));
+    }
+
+    /// senpi#5894: a pass that finds no candidate hands back every reservation of its listing, a slot this request
+    /// already attempted included, which the end-of-request sweep for never-tried slots leaves to expire.
+    #[tokio::test]
+    async fn every_listed_slot_is_released_when_a_later_pass_finds_no_candidate() {
+        let mut single = FakeHost {
+            slots: vec![slot("a")],
+            attempts: vec![vec![failed(
+                json!({ "status": 429, "message": "rate limit reached" }),
+            )]],
+            ..FakeHost::default()
+        };
+        run_credential_failover(&mut single)
+            .await
+            .expect_err("no slot left");
+        assert_eq!(single.attempted_slots, vec!["a"]);
+        assert_eq!(single.released, vec!["a"]);
+
+        let mut pair = FakeHost {
+            slots: vec![slot("a"), slot("b")],
+            attempts: vec![
+                vec![failed(
+                    json!({ "status": 401, "message": "invalid api key" }),
+                )],
+                vec![failed(
+                    json!({ "status": 401, "message": "invalid api key" }),
+                )],
+            ],
+            ..FakeHost::default()
+        };
+        run_credential_failover(&mut pair)
+            .await
+            .expect_err("no slot left");
+        assert_eq!(pair.attempted_slots, vec!["a", "b"]);
+        assert_eq!(pair.released, vec!["a", "b"]);
     }
 
     /// senpi#5894: a slot a listing reserved but the request did not select is handed back.
