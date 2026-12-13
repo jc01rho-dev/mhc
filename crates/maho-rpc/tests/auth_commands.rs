@@ -679,6 +679,43 @@ impl maho_ai::auth::types::ApiKeyAuth for RegionApiKeyAuth {
     }
 }
 
+/// The faux provider with its own api-key auth swapped for `RegionApiKeyAuth`.
+struct RegionProvider {
+    inner: Arc<dyn maho_ai::models::Provider>,
+    auth: maho_ai::auth::types::ProviderAuth,
+}
+
+impl maho_ai::models::Provider for RegionProvider {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn auth(&self) -> Option<&maho_ai::auth::types::ProviderAuth> {
+        Some(&self.auth)
+    }
+    fn get_models(&self) -> Vec<maho_ai::types::Model> {
+        self.inner.get_models()
+    }
+    fn stream(
+        &self,
+        model: &maho_ai::types::Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::StreamOptions>,
+    ) -> maho_ai::types::AssistantMessageEventStream {
+        self.inner.stream(model, context, options)
+    }
+    fn stream_simple(
+        &self,
+        model: &maho_ai::types::Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::SimpleStreamOptions>,
+    ) -> maho_ai::types::AssistantMessageEventStream {
+        self.inner.stream_simple(model, context, options)
+    }
+}
+
 /// senpi#5649 (review LOW): `verify_api_key` over RPC resolves a region through the provider's own login and
 /// probes that host; the default region stays on the catalog host, and an unknown region fails the command
 /// before any probe.
@@ -690,25 +727,24 @@ async fn verify_api_key_with_a_region_probes_that_regions_host() {
     let model = provider
         .get_model(Some("faux-1"))
         .expect("the faux provider registers faux-1");
-    let mut runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+    // `verify_api_key` reads the registered provider's own api-key auth, so the faux provider is registered with
+    // `RegionApiKeyAuth` as that auth: the region the login answers is the host the probe targets. The catalog
+    // host is the faux model's own (unreachable in-process), so a region-tagged verify that reaches the regional
+    // host is observable only through its outcome shape below.
+    let regional: Arc<dyn maho_ai::models::Provider> = Arc::new(RegionProvider {
+        inner: provider.provider.clone(),
+        auth: maho_ai::auth::types::ProviderAuth {
+            api_key: Some(Arc::new(RegionApiKeyAuth)),
+            oauth: None,
+        },
+    });
+    let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
         models_path: Some(temp.path().join("models.json")),
         auth_path: Some(temp.path().join("auth.json")),
-        providers: Some(vec![provider.provider.clone()]),
+        providers: Some(vec![regional]),
         ..Default::default()
     })
     .expect("valid model runtime");
-    // The composed auth delegates login/resolve to this ambient auth, so the region the login answers is the
-    // host the probe targets. The catalog host is the faux model's own (unreachable in-process), so a
-    // region-tagged verify that reaches the regional host is observable only through its outcome shape below.
-    runtime
-        .register_provider(
-            &model.provider,
-            maho_core::provider_composer::ProviderConfigInput {
-                ambient_auth: Some(Arc::new(RegionApiKeyAuth)),
-                ..Default::default()
-            },
-        )
-        .expect("configured faux provider");
     let cwd = temp.path().to_string_lossy().into_owned();
     let session = create_agent_session(CreateAgentSessionOptions {
         cwd: Some(cwd.clone()),

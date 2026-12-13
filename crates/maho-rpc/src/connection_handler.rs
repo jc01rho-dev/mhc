@@ -984,6 +984,15 @@ fn session_switch_failure(
         },
     }
 }
+/// The `account_remove` success data for an already-committed removal: `{ next }` when the next account could be
+/// named, and no data when `next` is unnamed or its lookup failed (senpi#7912 review: the lookup is best-effort).
+fn account_remove_data(
+    next: Result<Option<serde_json::Value>, String>,
+) -> Option<serde_json::Value> {
+    next.ok()
+        .flatten()
+        .map(|next| serde_json::json!({ "next": next }))
+}
 /// senpi#7912 `nextAccountAfterRemoval`: what `account_remove` names as taking over the session's next turn on
 /// `provider`: `Some({ name })`, `Some(null)` when no remaining account could serve it, or `None` when the provider's
 /// own lane picks among several accounts per request, so nothing can be named ahead of it.
@@ -1766,7 +1775,7 @@ async fn handle_session_command_with_sink(
             match session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await {
                 // senpi#7912: the removal already committed, so a failure to name the next account must not
                 // flip a successful removal into a failure — `next` is simply omitted (senpi#7912 review).
-                Ok(())=>("account_remove",Ok(account_remove_next(session,provider).await.ok().flatten().map(|next|serde_json::json!({"next":next})))),
+                Ok(())=>("account_remove",Ok(account_remove_data(account_remove_next(session,provider).await))),
                 // Refused before anything was removed; the code lets a client tell why without reading the message
                 // (senpi#7900).
                 Err(error)=>match account_remove_refusal_code(&error) {
@@ -5094,6 +5103,24 @@ mod new_session_tests {
             Some("env_account")
         );
         assert_eq!(account_remove_refusal_code("disk full"), None);
+    }
+    /// senpi#7912 (review MEDIUM): a failed `next` lookup leaves the committed removal successful with `next`
+    /// omitted; a named or null `next` is carried as-is.
+    #[test]
+    fn account_remove_data_omits_next_when_its_lookup_fails() {
+        assert_eq!(
+            account_remove_data(Err("Is a directory (os error 21)".into())),
+            None
+        );
+        assert_eq!(account_remove_data(Ok(None)), None);
+        assert_eq!(
+            account_remove_data(Ok(Some(serde_json::Value::Null))),
+            Some(serde_json::json!({"next": null}))
+        );
+        assert_eq!(
+            account_remove_data(Ok(Some(serde_json::json!({"name":"b"})))),
+            Some(serde_json::json!({"next": {"name":"b"}}))
+        );
     }
     #[tokio::test]
     async fn account_reset_unblocks_named_account_and_validates_selectors() {
