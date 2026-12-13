@@ -105,7 +105,13 @@ impl RetirementFault {
     }
     /// The typed error data a single refusal carries (senpi `errorData`): the relative files and the repair action.
     pub fn detail(&self) -> serde_json::Value {
-        let mut detail = self.relative_files().unwrap_or_default();
+        // A `Retired` fault's detail is the marker record itself (`{ retiredAt, reason }`), which is no file name.
+        if let Self::Retired(retirement) = self {
+            return serde_json::to_value(retirement).unwrap_or_else(|_| serde_json::json!({}));
+        }
+        let mut detail = self
+            .relative_files()
+            .unwrap_or_else(|| serde_json::json!({}));
         if let Some(object) = detail.as_object_mut() {
             object.insert("action".into(), self.repair_action().into());
         }

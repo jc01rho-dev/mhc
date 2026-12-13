@@ -225,114 +225,39 @@ async fn a_damaged_marker_is_named_relative_to_the_agent_dir_in_a_failed_close()
     }
 }
 
-/// senpi#7626: a close whose retirement has no transcript to record against answers the cause, never the generic
-/// write failure. The close itself still ends the session.
+/// senpi#7626: a close whose retirement has no transcript header to record against answers the cause, never the
+/// generic write failure. The close itself still ends the session.
 #[tokio::test]
 async fn a_close_without_a_transcript_names_the_missing_header_and_still_closes() {
-    use maho_core::{
-        model_runtime::{CreateModelRuntimeOptions, ModelRuntime},
-        sdk::{CreateAgentSessionOptions, NoToolsMode, create_agent_session},
-        session_manager::SessionManager,
-        settings_manager::{InMemorySettingsStorage, SettingsManager},
-    };
     let temp = tempfile::tempdir().unwrap();
     let agent_dir = temp.path().to_path_buf();
-    // An in-memory session: no transcript file, so `close_session { retire: true }` has nothing to retire.
-    let runtime_agent_dir = agent_dir.clone();
-    let create_runtime: HostRuntimeFactory = Arc::new(
-        move |profile: RpcSessionLaunchProfile| -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<AgentSessionRuntime, String>> + Send>,
-        > {
-            let agent_dir = runtime_agent_dir.clone();
-            Box::pin(async move {
-                let cwd = profile.runtime.cwd.clone();
-                let provider = maho_ai::providers::faux::faux_provider(Default::default())
-                    .map_err(|error| error.to_string())?;
-                let model = provider
-                    .get_model(Some("faux-1"))
-                    .ok_or_else(|| "the faux provider registers faux-1".to_owned())?;
-                let model_runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
-                    providers: Some(vec![provider.provider]),
-                    ..Default::default()
-                })
-                .map_err(|error| error.to_string())?;
-                let session = create_agent_session(CreateAgentSessionOptions {
-                    cwd: Some(cwd.clone()),
-                    agent_dir: Some(agent_dir.to_string_lossy().into_owned()),
-                    model_runtime: Some(model_runtime),
-                    model: Some(model),
-                    // A path is reserved but its header is never written, so the session HAS a transcript path
-                    // with no durable id: the one cause `retirement_transcript_unavailable` names.
-                    session_manager: Some(SessionManager::create(&cwd, None, None)),
-                    settings_manager: Some(SettingsManager::from_storage(
-                        Box::new(InMemorySettingsStorage::default()),
-                        false,
-                    )),
-                    no_tools: Some(NoToolsMode::All),
-                    auto_title_sessions: Some(false),
-                    ..Default::default()
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .session;
-                let models = session.model_registry().clone();
-                let services = maho_core::agent_session_services::AgentSessionServices {
-                    cwd: cwd.clone(),
-                    agent_dir: agent_dir.to_string_lossy().into_owned(),
-                    auth_storage: Arc::clone(&models.auth_storage),
-                    model_registry: models,
-                    settings_manager: SettingsManager::from_storage(
-                        Box::new(InMemorySettingsStorage::default()),
-                        false,
-                    ),
-                    diagnostics: vec![],
-                };
-                Ok(AgentSessionRuntime::new(
-                    session,
-                    services,
-                    vec![],
-                    None,
-                    None,
-                ))
-            })
-        },
-    );
-    let core = Arc::new(HostCore::new(
-        HostCoreOptions {
-            agent_dir: agent_dir.clone(),
-            cwd: agent_dir.to_string_lossy().into_owned(),
-            create_runtime,
-            capabilities: Vec::new(),
-            close_grace_ms: 10_000,
-            on_telemetry_containment_lost: None,
-        },
-        Arc::new(SessionWriterActor::new(tokio::io::sink())),
-    ));
+    let core = persistent_core(&agent_dir);
     let mut client = peer(&core, "c");
+    let cwd = agent_dir.to_string_lossy().into_owned();
+
     core.handle(
         Some("c"),
-        &json!({
-            "id":"o",
-            "type":"open_session",
-            "cwd": agent_dir.to_string_lossy()
-        })
-        .to_string(),
+        &json!({"id":"o","type":"open_session","cwd":cwd}).to_string(),
     )
     .await
     .unwrap();
     let opened = reply_to(&mut client, "o").await;
     assert_eq!(opened["success"], true, "{opened}");
     let session_id = opened["data"]["sessionId"].as_str().unwrap().to_owned();
-    // The transcript path exists but names no durable id.
     let path = opened["data"]["state"]["sessionFile"]
         .as_str()
         .expect("a transcript path")
         .to_owned();
     assert!(
-        maho_core::session_retirement::session_id_from_file(&path).is_none(),
-        "the fixture transcript has no durable header: {path}"
+        maho_core::session_retirement::session_id_from_file(&path).is_some(),
+        "the fixture transcript had a durable header: {path}"
     );
-    let _ = std::fs::write(&path, "");
+    // Strip the durable header: the transcript exists, but it names no identity a marker could be written under.
+    std::fs::write(&path, "").unwrap();
+    assert!(
+        maho_core::session_retirement::session_id_from_file(&path).is_none(),
+        "the fixture transcript still names an identity: {path}"
+    );
 
     core.handle(
         Some("c"),
@@ -350,7 +275,7 @@ async fn a_close_without_a_transcript_names_the_missing_header_and_still_closes(
             "action": "repair_session_header",
         })
     );
-    // The close itself still ended the session: only the retirement was refused, and it did not wait on a retry.
+    // The close itself still ended the session, so a retry finds nothing to close.
     core.handle(
         Some("c"),
         &json!({"id":"s","type":"list_sessions"}).to_string(),

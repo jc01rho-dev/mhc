@@ -154,16 +154,9 @@ pub async fn reopen_handover_parked_sessions(
 ) -> () {
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(HANDOVER_PARKED_REOPEN_BUDGET_MS);
-    let mut attempts = HashMap::new();
-    let mut held_polls = HashMap::new();
-    let mut unreadable = HashSet::new();
-    // The repair hints already logged for a park with a damaged marker: the read is retried every pass, the line is
-    // not repeated (`(session path, marker)`).
-    let mut logged_markers = HashSet::new();
+    let mut watch = WatchState::default();
     let mut empty_streak = 0u32;
     let mut saw_any_park = false;
-    // A park whose retirement read found the store itself broken ends this watch (`retirement_store_unavailable`).
-    let mut stopped = false;
     let mut waited_on_predecessor = false;
     let mut final_pass = false;
     let report = |pending: usize| {
@@ -199,21 +192,10 @@ pub async fn reopen_handover_parked_sessions(
         report(parked.len());
         for entry in parked {
             saw_any_park = true;
-            reopen_one(
-                store,
-                open,
-                entry,
-                &mut attempts,
-                &mut held_polls,
-                &mut unreadable,
-                &mut logged_markers,
-                &mut stopped,
-                holder,
-            )
-            .await;
+            reopen_one(store, open, entry, &mut watch, holder).await;
         }
         // A park whose store read proved the store broken ends the whole restore: nothing else can be proven either.
-        if stopped {
+        if watch.stopped {
             done();
             return;
         }
@@ -222,7 +204,7 @@ pub async fn reopen_handover_parked_sessions(
         let remaining = inherited_parks(store, holder)
             .await
             .iter()
-            .filter(|entry| !unreadable.contains(&entry.session_path))
+            .filter(|entry| !watch.unreadable.contains(&entry.session_path))
             .count();
         report(remaining);
         if holder.is_some_and(ReopenHolder::reopening_stopped) {
@@ -254,15 +236,25 @@ pub async fn reopen_handover_parked_sessions(
         return;
     }
 }
+/// One watch's own state: what it already tried, what it must not reopen, and the proofs it already logged.
+#[derive(Default)]
+struct WatchState {
+    attempts: HashMap<String, u32>,
+    held_polls: HashMap<String, u32>,
+    /// Parked session paths kept shut for this watch (an identity that names no marker, a refusal for the park alone).
+    unreadable: HashSet<String>,
+    /// The repair hints already logged for a park with a damaged marker: the read is retried every pass, the line is
+    /// not repeated (`(session path, marker)`).
+    logged_markers: HashSet<(String, std::path::PathBuf)>,
+    /// A park whose retirement read found the store itself broken ends this watch (`retirement_store_unavailable`).
+    stopped: bool,
+}
+
 async fn reopen_one(
     store: &dyn HandoverParkedStore,
     open: ParkedSessionOpener<'_>,
     entry: HandoverParkedEntry,
-    attempts: &mut HashMap<String, u32>,
-    held_polls: &mut HashMap<String, u32>,
-    unreadable: &mut HashSet<String>,
-    logged_markers: &mut HashSet<(String, std::path::PathBuf)>,
-    stopped: &mut bool,
+    watch: &mut WatchState,
     holder: Option<&ReopenHolder<'_>>,
 ) {
     if let Some(status) = terminal_task_status(&entry) {
@@ -284,11 +276,11 @@ async fn reopen_one(
     // senpi#7626: an identity that is not a session id is refused for that park alone: it is kept, never reopened
     // unproven, logged once per watch, and the other parks are still reopened. It stays recorded, so the loop
     // excludes it from its completion count instead of waiting out the budget.
-    if unreadable.contains(&entry.session_path) {
+    if watch.unreadable.contains(&entry.session_path) {
         return;
     }
     if let Some(id) = unreadable_parked_identity(&entry) {
-        unreadable.insert(entry.session_path.clone());
+        watch.unreadable.insert(entry.session_path.clone());
         eprintln!(
             "senpi rpc successor kept parked session {} closed: its session id {id:?} is not a valid session id",
             entry.session_path
@@ -317,14 +309,17 @@ async fn reopen_one(
                     "senpi rpc successor stopped reopening parked sessions: {}",
                     why.host_log
                 );
-                *stopped = true;
+                watch.stopped = true;
                 return;
             }
             // A damaged marker is this poll's refusal only: the operator's repair (`repair_retirement_marker`) is
             // read again on the next pass, so a transient read failure never shuts a park for the whole watch. It
             // is logged once, not once per poll.
             Err(maho_core::session_retirement::RetirementFault::MarkerUnavailable { marker }) => {
-                if logged_markers.insert((entry.session_path.clone(), marker.clone())) {
+                if watch
+                    .logged_markers
+                    .insert((entry.session_path.clone(), marker.clone()))
+                {
                     let why = maho_core::session_retirement::describe_retirement_failure(
                         &maho_core::session_retirement::RetirementFault::MarkerUnavailable {
                             marker: marker.clone(),
@@ -345,7 +340,7 @@ async fn reopen_one(
                     "senpi rpc successor kept parked session {} closed: {}",
                     entry.session_path, why.host_log
                 );
-                unreadable.insert(entry.session_path.clone());
+                watch.unreadable.insert(entry.session_path.clone());
                 return;
             }
         }
@@ -374,7 +369,7 @@ async fn reopen_one(
             // failing, so it is retried and NOT counted toward the attempt cap.
             if cause.code.as_deref() == Some("session_path_in_use") {
                 store.restore(&entry).await;
-                let polls = held_polls.entry(path.clone()).or_insert(0);
+                let polls = watch.held_polls.entry(path.clone()).or_insert(0);
                 *polls += 1;
                 if *polls == 1 || (*polls).is_multiple_of(40) {
                     eprintln!(
@@ -383,7 +378,7 @@ async fn reopen_one(
                 }
                 return;
             }
-            let tried = attempts.entry(path.clone()).or_insert(0);
+            let tried = watch.attempts.entry(path.clone()).or_insert(0);
             *tried += 1;
             if *tried >= HANDOVER_PARKED_REOPEN_MAX_ATTEMPTS {
                 eprintln!(
@@ -740,7 +735,7 @@ mod tests {
         let holder = ReopenHolder {
             host_instance: "successor".into(),
             host_socket: None,
-            should_reopen: Some(&should),
+            should_reopen: Some(&should as &(dyn Fn() -> bool + Send + Sync)),
             paths: None,
             on_progress: Some(&on_progress),
             agent_dir: Some(&agent_dir),
@@ -912,7 +907,7 @@ mod tests {
         let holder = ReopenHolder {
             host_instance: "successor".into(),
             host_socket: None,
-            should_reopen: Some(&should),
+            should_reopen: Some(&should as &(dyn Fn() -> bool + Send + Sync)),
             paths: None,
             on_progress: Some(&on_progress),
             agent_dir: None,
@@ -997,7 +992,7 @@ mod tests {
         let holder = ReopenHolder {
             host_instance: "me".into(),
             host_socket: None,
-            should_reopen: Some(&check),
+            should_reopen: Some(&check as &(dyn Fn() -> bool + Send + Sync)),
             paths: None,
             on_progress: None,
             agent_dir: None,
