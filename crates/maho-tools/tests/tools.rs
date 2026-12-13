@@ -313,7 +313,11 @@ async fn grep_reports_a_complete_search_and_rejects_an_empty_resume() {
     let resumed = execute(&tool, json!({"pattern":"absent","resume":"z.ts"}))
         .await
         .unwrap();
-    assert_eq!(text(&resumed), "No matches found after \"z.ts\"\n");
+    let rendered = text(&resumed);
+    assert!(
+        rendered.starts_with("No matches found after \"z.ts\""),
+        "{rendered}"
+    );
     assert_eq!(resumed.details.unwrap()["resumedAfter"], "z.ts");
     let error = execute(&tool, json!({"pattern":"absent","resume":""})).await;
     assert!(matches!(

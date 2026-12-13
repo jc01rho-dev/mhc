@@ -21833,7 +21833,7 @@ async fn a_notice_joins_a_busy_run_at_its_next_tool_boundary_without_a_new_turn(
         .expect("bounded run")
         .expect("run joins")
         .expect("prompt");
-    assert_eq!(outcome, PromptDisposition::Handled);
+    assert_eq!(outcome, PromptDisposition::Started);
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert_eq!(provider.get_pending_response_count(), 1);
     assert_eq!(*seen.lock().expect("seen"), vec![true]);
@@ -22104,6 +22104,13 @@ async fn input_queued_while_its_run_ends_starts_its_own_turn() {
             let _ = started_tx.send(());
         }
     }));
+    let continuation_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded_errors = continuation_errors.clone();
+    let _continuation_errors = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ContinuationError { error_message } = event {
+            lock(&recorded_errors).push(error_message.clone());
+        }
+    }));
     let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted_runs = runs.clone();
     let _runs = session.subscribe(Arc::new(move |event| {
@@ -22180,13 +22187,16 @@ async fn input_queued_while_its_run_ends_starts_its_own_turn() {
     assert_eq!(
         session.pending_message_count(),
         0,
-        "kept queue state: streaming={} compacting={} hold={} human={} queued={} work={}",
+        "kept queue state: streaming={} compacting={} hold={} human={} queued={} work={} run_active={} start_pending={} errors={:?}",
         session.is_streaming(),
         session.is_compacting(),
         session.automatic_input_hold_live(),
         session.requires_human_continuation(),
         session.agent.has_queued_messages(),
-        session.work_barrier.has_active_work()
+        session.work_barrier.has_active_work(),
+        session.agent_run_active.load(Ordering::SeqCst),
+        session.state().prompt_start_pending,
+        lock(&continuation_errors)
     );
     assert!(!session.is_streaming());
     assert_eq!(

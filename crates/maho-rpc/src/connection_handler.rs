@@ -2296,8 +2296,8 @@ impl maho_ext_api::ExtensionUi for RpcExtensionUi {
     ) -> maho_ext_api::UiFuture<'a, Option<String>> {
         // senpi#1783: a login's stable option ids ride beside the labels, in the same order, and only when given.
         let mut frame = serde_json::json!({"method":"select","title":title,"options":options,"timeout":opts.timeout_ms});
-        if !opts.option_ids.is_empty() {
-            frame["optionIds"] = serde_json::json!(opts.option_ids);
+        if let Some(option_ids) = opts.option_ids.as_deref().filter(|ids| !ids.is_empty()) {
+            frame["optionIds"] = serde_json::json!(option_ids);
         }
         self.ask(&opts, None, frame, |response| {
             if response["cancelled"].as_bool() == Some(true) {

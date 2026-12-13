@@ -173,7 +173,7 @@ pub async fn on_select(
             ExtensionUiDialogOptions {
                 signal: Some(dialog.signal.clone()),
                 timeout_ms: None,
-                option_ids,
+                option_ids: (!option_ids.is_empty()).then(|| Box::new(option_ids)),
                 ..Default::default()
             },
         )
@@ -296,7 +296,8 @@ mod tests {
             assert_eq!(chosen.as_deref(), Some("b"), "answered {answer}");
             let seen = ui.seen.lock().expect("seen");
             assert_eq!(
-                seen.first().map(|opts| opts.option_ids.clone()),
+                seen.first()
+                    .and_then(|opts| opts.option_ids.as_deref().cloned()),
                 Some(vec!["a".to_owned(), "b".to_owned()])
             );
         }
