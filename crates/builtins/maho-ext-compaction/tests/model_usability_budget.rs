@@ -129,7 +129,7 @@ fn pending_switch_targets_its_own_keep_recent_geometry() {
 #[test]
 fn resume_slice_fits_without_mutating_transcript() {
     let p = project("faux", "small", 64000, 8000, 25000.);
-    let entries:Vec<_>=(0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {None} else {Some(format!("e{}",i-1))},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"x".repeat(6000),"timestamp":i}})).collect();
+    let entries:Vec<_>=(0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {None} else {Some(format!("e{}",i-1))},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":if i==0 {"brief".to_owned()} else {"x".repeat(6000)},"timestamp":i}})).collect();
     let before = entries.clone();
     let slice = maho_ext_compaction::resume_slice::plan_resume_slice(&entries, &p).expect("slice");
     let overhead = p.required_tokens - p.live_context_tokens;
@@ -145,7 +145,12 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
     let path = directory.path().to_str().unwrap();
     let mut session = SessionManager::create(path, Some(path), None);
     for index in 0..20 {
-        session.append_message(json!({"role":"user","content":"x".repeat(6000),"timestamp":index}));
+        let content = if index == 0 {
+            "brief".to_owned()
+        } else {
+            "x".repeat(6000)
+        };
+        session.append_message(json!({"role":"user","content":content,"timestamp":index}));
     }
     session.append_message(json!({"role":"assistant","content":[{"type":"text","text":"recorded"}],"api":"faux-completion","provider":"faux","model":"small","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":20}));
     let file = session.session_file().unwrap().to_owned();

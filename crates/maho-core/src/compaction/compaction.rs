@@ -1758,6 +1758,19 @@ pub struct CompactionPreparation {
     pub settings: CompactionSettings,
 }
 
+/// Whether `[start_index, end_index)` holds a cut point a turn actually kept: a failed assistant
+/// turn is never sent, so a window holding only that is no window to keep (the same rule
+/// `find_cut_point` applies to its keep budget).
+fn has_counted_cut_point(entries: &[Value], start_index: usize, end_index: usize) -> bool {
+    let flat: Vec<Value> = (start_index..end_index.min(entries.len()))
+        .flat_map(|index| context_messages_for_compaction_entry(&entries[index]))
+        .collect();
+    let counted = counted_message_mask(&flat);
+    flat.iter()
+        .zip(counted)
+        .any(|(message, counted)| counted && is_cut_point_message(message))
+}
+
 pub fn find_cut_point_with_pinned_brief(
     entries: &[Value],
     start_index: usize,
@@ -1791,7 +1804,7 @@ pub fn find_cut_point_with_pinned_brief(
     } else {
         start_index
     };
-    if brief_in_window && find_valid_cut_points(entries, window_start, end_index).is_empty() {
+    if brief_in_window && !has_counted_cut_point(entries, window_start, end_index) {
         return cut_point;
     }
     let charged = find_cut_point(

@@ -207,9 +207,25 @@ fn create_switch_mode() -> (InteractiveMode, tempfile::TempDir, Arc<AgentSession
             },
         )
         .into(),
+        faux_assistant_message(
+            "seeded",
+            FauxAssistantMessageOptions {
+                timestamp: Some(0),
+                ..Default::default()
+            },
+        )
+        .into(),
         seed2.into(),
         faux_assistant_message(
             "compact summary",
+            FauxAssistantMessageOptions {
+                timestamp: Some(2),
+                ..Default::default()
+            },
+        )
+        .into(),
+        faux_assistant_message(
+            "compact turn prefix summary",
             FauxAssistantMessageOptions {
                 timestamp: Some(2),
                 ..Default::default()

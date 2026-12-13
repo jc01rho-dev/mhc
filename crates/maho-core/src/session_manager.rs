@@ -2653,6 +2653,9 @@ impl SessionManager {
         if let Some(brief) = self.brief_before_kept_window(first_kept_entry_id) {
             entry.insert("firstUserMessage".to_owned(), brief);
         }
+        // senpi compactionReplyLanguageFields(from.messages) (senpi#3519): read the reply language
+        // from the whole context this compaction replaces, before the resident mirror is trimmed
+        // to the new window, so chained checkpoints keep it.
         for (field, value) in crate::compaction_reply_language::compaction_reply_language_fields(
             &self.current_context().messages,
         ) {
