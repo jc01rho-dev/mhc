@@ -325,3 +325,39 @@ async fn account_remove_refusals_carry_their_error_code() {
     assert_eq!(response["error"], "Provider account not found: ghost");
     handler.dispose().await;
 }
+
+/// senpi#7912 (host-session-accounts.test.ts, account-remove-next.test.ts): `account_remove` names the account that
+/// takes over the session's next turn - the pin while several remain, the one account left once the stream no
+/// longer rotates - and `null` after the last one is gone.
+#[tokio::test]
+async fn account_remove_names_the_account_that_takes_over() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    session
+        .model_registry()
+        .auth_storage
+        .set(
+            "faux",
+            Some(json!({
+                "type":"api_key","key":"sk-pool-a","pinned":"a",
+                "accounts":[
+                    {"name":"a","key":"sk-pool-a","source":"login"},
+                    {"name":"b","key":"sk-pool-b","source":"login"},
+                    {"name":"c","key":"sk-pool-c","source":"login"}
+                ]
+            })),
+        )
+        .expect("seed the pool");
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    let remove = |name: &str| json!({"id":format!("remove-{name}"),"type":"account_remove","provider":"faux","name":name});
+    let removed_b = send(&handler, remove("b")).await;
+    assert_eq!(removed_b["success"], true);
+    assert_eq!(removed_b["data"]["next"], json!({"name":"a"}));
+    let removed_a = send(&handler, remove("a")).await;
+    assert_eq!(removed_a["success"], true);
+    assert_eq!(removed_a["data"]["next"], json!({"name":"c"}));
+    let removed_c = send(&handler, remove("c")).await;
+    assert_eq!(removed_c["success"], true);
+    assert_eq!(removed_c["data"], json!({"next":null}));
+    handler.dispose().await;
+}

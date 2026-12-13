@@ -984,6 +984,58 @@ fn session_switch_failure(
         },
     }
 }
+/// senpi#7912 `nextAccountAfterRemoval`: what `account_remove` names as taking over the session's next turn on
+/// `provider`: `Some({ name })`, `Some(null)` when no remaining account could serve it, or `None` when the provider's
+/// own lane picks among several accounts per request, so nothing can be named ahead of it.
+async fn account_remove_next(
+    session: &AgentSession,
+    provider: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    use maho_core::model_runtime::SessionNextAccount;
+    let registry = session.model_registry();
+    let repository = maho_core::credential_pool::state_store::CredentialSlotRepository::new(
+        &maho_core::credential_pool::state_store::credential_pool_state_path(&session.agent_dir()),
+    );
+    let remaining = maho_core::credential_accounts::get_credential_accounts(
+        &registry.auth_storage,
+        provider,
+        &|key| std::env::var(key).ok(),
+        &repository,
+        maho_ai::utils::diagnostics::now_ms().max(0) as u64,
+    )
+    .await?;
+    if remaining.is_empty() {
+        return Ok(Some(serde_json::Value::Null));
+    }
+    // A single stored account is what the request authenticates as when the stream no longer rotates.
+    let only = match remaining.as_slice() {
+        [account] if !account.blocked => Some(serde_json::json!({"name":account.name})),
+        _ => None,
+    };
+    let current = session.model();
+    let model = if current.provider == provider {
+        Some(current)
+    } else {
+        registry
+            .get_all()
+            .into_iter()
+            .find(|model| model.provider == provider)
+    };
+    let Some(model) = model else {
+        return Ok(only);
+    };
+    Ok(
+        match session
+            .model_runtime()
+            .session_next_account(&model, &session.session_id())
+            .await?
+        {
+            SessionNextAccount::Account(name) => Some(serde_json::json!({"name":name})),
+            SessionNextAccount::NoAccount => Some(serde_json::Value::Null),
+            SessionNextAccount::NotRotated => only,
+        },
+    )
+}
 fn coded_error(command: &RpcCommand, kind: &str, error: String, code: &str) -> RpcResponse {
     RpcResponse {
         id: command.id.clone(),
@@ -1673,7 +1725,7 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::AccountRemove{provider,name}=>{
             match session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await {
-                Ok(())=>("account_remove",Ok(None)),
+                Ok(())=>("account_remove",account_remove_next(session,provider).await.map(|next|next.map(|next|serde_json::json!({"next":next})))),
                 // Refused before anything was removed; the code lets a client tell why without reading the message
                 // (senpi#7900).
                 Err(error)=>match account_remove_refusal_code(&error) {
