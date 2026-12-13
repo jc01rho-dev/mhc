@@ -75,6 +75,19 @@ pub fn create_chat_viewport(options: ChatViewportOptions) -> ChatViewport {
         dock_children,
         StackOptions::default(),
     )));
+    // A dock taller than the screen (a long ask-user question, senpi#4331) scrolls instead of clipping its rows; it
+    // follows its end so the editor stays in view, and a wheel it cannot use chains on to the transcript. No scrollbar:
+    // an overlay bar would cover the last column and cut a wide glyph there, and a reserved one would narrow the editor.
+    let dock_scroll: Rc<RefCell<dyn Component>> = ScrollView::new(
+        dock,
+        ScrollViewOptions {
+            follow: ScrollViewFollow::End,
+            primary: false,
+            overscroll: Overscroll::Chain,
+            scrollbar: ScrollViewScrollbar::Hidden,
+            ..Default::default()
+        },
+    ) as Rc<RefCell<dyn Component>>;
     let root = Rc::new(RefCell::new(VStack::new(
         vec![
             StackChild::Entry {
@@ -88,7 +101,7 @@ pub fn create_chat_viewport(options: ChatViewportOptions) -> ChatViewport {
                 },
             },
             StackChild::Entry {
-                component: dock,
+                component: dock_scroll,
                 options: StackEntryOptions {
                     basis: Some(StackBasis::Auto),
                     grow: Some(0),

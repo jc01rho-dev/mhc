@@ -263,7 +263,11 @@ pub async fn linked_owner_access_token(
 ) -> anyhow::Result<String> {
     let engine = owner_account_dir(owner, dir_id)?;
     let mut login = read_owner_login(&engine, boundary).await;
-    let mut refresh_failure: Option<anyhow::Error> = None;
+    // Shared, not moved: the refresh closure must stay `Fn` because the lock retry can hold this read of the
+    // login up to twice.
+    let refresh_failure: std::sync::Arc<std::sync::Mutex<Option<anyhow::Error>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let recorded_failure = std::sync::Arc::clone(&refresh_failure);
     if matches!(login.read, ClaudeCliLoginRead::Stale) && is_account_dir(&engine.resolved) {
         let stale_login = login.clone();
         let engine_ref = &engine;
@@ -278,6 +282,7 @@ pub async fn linked_owner_access_token(
             Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
         > {
             let config_dir = stale_login.config_dir.clone();
+            let recorded_failure = std::sync::Arc::clone(&recorded_failure);
             Box::pin(async move {
                 match run_owner_refresh(&config_dir, run_ref, signal.clone()).await {
                     Ok(()) => Ok(()),
@@ -289,7 +294,9 @@ pub async fn linked_owner_access_token(
                         } else {
                             // The login read after the refresh decides; a failed refresh only explains a
                             // login still stale.
-                            refresh_failure = Some(error);
+                            *recorded_failure
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
                             Ok(())
                         }
                     }
@@ -324,7 +331,11 @@ pub async fn linked_owner_access_token(
         ClaudeCliLoginRead::Token(access) => Ok(access.clone()),
         _ => {
             let mut error = linked_login_error(&login, None);
-            if let Some(cause) = refresh_failure {
+            let cause = refresh_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(cause) = cause {
                 error = error.context(cause.to_string());
             }
             Err(error)
