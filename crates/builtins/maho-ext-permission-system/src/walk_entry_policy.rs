@@ -67,18 +67,32 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 }
 
 /// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
+///
+/// senpi#7796: a path whose identity cannot be resolved (the identity worker could not start, or the
+/// entry is gone) fails closed - a deny - rather than matching by spelling alone, so a link into a
+/// denied directory is refused instead of walking through on its name.
 pub fn excludes(
     service: &PermissionService,
     walked: &Path,
     cwd: Option<&Path>,
     tool: &str,
 ) -> bool {
-    // A missing or unreadable entry is judged as walked.
-    let resolved = std::fs::canonicalize(walked).ok();
-    let spellings = walk_entry_spellings(walked, resolved.as_deref(), cwd);
-    let canonical = resolved.as_deref().map(canonical_identity);
+    let resolved = match std::fs::canonicalize(walked) {
+        Ok(resolved) => resolved,
+        // An entry that does not exist is judged as walked: there is nothing to enter.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let spellings = walk_entry_spellings(walked, None, cwd);
+            return walk_permissions(tool).iter().any(|permission| {
+                service.decide_walked(permission, &spellings, None) == Action::Deny
+            });
+        }
+        // Any other failure is an unknown identity: fail closed.
+        Err(_) => return true,
+    };
+    let spellings = walk_entry_spellings(walked, Some(&resolved), cwd);
+    let canonical = canonical_identity(&resolved);
     walk_permissions(tool).iter().any(|permission| {
-        service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
+        service.decide_walked(permission, &spellings, Some(&canonical)) == Action::Deny
     })
 }
 

@@ -583,7 +583,15 @@ fn scan_entry(
         Err(error) if is_not_found(absolute, &error) => return Ok(()),
         Err(error) => return Err(error),
     };
+    // senpi#7796: a symlinked `models.json`/`settings.json[c]`/`keybindings.json` in the agent dir is
+    // followed to its regular-file target and watched there, so a changed target (or a replaced link)
+    // reloads like the file itself would. Only a file target is followed: a link to a directory or a
+    // dangling link stays unwatched, as before.
     if entry.is_symlink() {
+        let target_is_file = std::fs::metadata(absolute).is_ok_and(|target| target.is_file());
+        if target_is_file {
+            result.hashes.insert(absolute.into(), hash_file(absolute)?);
+        }
         return Ok(());
     }
     if entry.is_file() {
