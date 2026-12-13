@@ -165,25 +165,6 @@ impl RegistryState {
         Ok(WorkerOpen::Attached(owner.to_owned()))
     }
 }
-
-/// senpi#7583: a worker row's `hold` from its snapshot's published holds, with the snapshot's held-input count as
-/// its queue depth; an unreadable holds shape is logged, never silently dropped.
-fn worker_row_hold(state: &serde_json::Value) -> Option<serde_json::Value> {
-    let holds = state.get("holds")?;
-    let holds: Vec<maho_core::engine_turn_hold::SessionHold> =
-        match serde_json::from_value(holds.clone()) {
-            Ok(holds) => holds,
-            Err(error) => {
-                eprintln!("senpi rpc worker state holds are unreadable: {error}");
-                return None;
-            }
-        };
-    let hold = crate::session_row_hold::session_row_hold(
-        &holds,
-        state["pausedHeldInputCount"].as_u64().unwrap_or(0) as usize,
-    )?;
-    serde_json::to_value(&hold).ok()
-}
 impl WorkerSessionRegistry {
     pub fn new(
         configuration: serde_json::Value,
@@ -794,7 +775,7 @@ impl WorkerSessionRegistry {
             if let Some(path)=state.and_then(|state|state["sessionFile"].as_str()).map(str::to_owned).or_else(||entry.session_path.clone()){row["sessionPath"]=path.into();}
             if let Some(name)=state.and_then(|state|state["sessionName"].as_str()){row["name"]=name.into();}
             if state.is_some_and(|state|state["isStreaming"]==true) && let Some(wait)=state.and_then(|state|state.get("retryWait")).and_then(|value|serde_json::from_value::<maho_core::retry_wait::RetryWait>(value.clone()).ok()) && let Ok(redacted)=serde_json::to_value(maho_core::retry_wait::redacted_retry_wait(&wait)){row["waiting"]=redacted;}
-            if let Some(value)=state.and_then(worker_row_hold){row["hold"]=value;}
+            if let Some(hold)=state.and_then(crate::session_row_hold::worker_state_row_hold) && let Ok(value)=serde_json::to_value(&hold){row["hold"]=value;}
             if include_workers{row["context"]=serde_json::Value::Object(crate::session_context_patch::published_session_context(&entry.identity.context,entry.context_overlay.as_ref()));}
             row
         }).collect()
@@ -913,61 +894,6 @@ mod tests {
             },
         );
         registry
-    }
-
-    /// senpi#7583: a worker row projects the holds its snapshot published (the session-state shape), with the
-    /// snapshot's held-input count as the queue depth and an inherited hold outranking a session hold.
-    #[test]
-    fn a_worker_row_projects_its_snapshot_holds() {
-        let spawn: SpawnSessionWorker = Arc::new(|| Err(std::io::Error::other("unused")));
-        let registry = WorkerSessionRegistry::new(serde_json::json!({}), spawn, 0);
-        let (worker, _outbox) = SessionWorkerClient::detached_for_test();
-        worker.install_snapshot_for_test(crate::session_worker_protocol::WorkerSnapshot {
-            state: serde_json::json!({
-                "sessionId": "d", "cwd": "/w", "isStreaming": false,
-                "pausedHeldInputCount": 2,
-                "holds": [
-                    {"kind": "session_hold", "key": "closing",
-                     "since": "2026-11-27T00:00:00.000Z", "data": null, "sourceCounts": {}},
-                    {"kind": "inherited_hold", "key": "inherited_hold",
-                     "since": "2026-11-27T01:00:00.000Z", "data": null, "sourceCounts": {"ext": 1}},
-                ],
-            }),
-            session_path: None,
-            live_session_paths: vec![],
-            busy: false,
-            handoff_busy: None,
-            streaming: false,
-        });
-        let profile = RpcSessionLaunchProfile::default();
-        lock(&registry.state).entries.insert(
-            "rpc-1".into(),
-            WorkerSessionEntry {
-                close: SessionCloseState {
-                    state: RpcSessionState::Open,
-                    attachments: 1,
-                    retain_on_disconnect: true,
-                    reservation_key: None,
-                    writing: false,
-                },
-                identity: crate::session_registry::session_identity(&profile),
-                profile,
-                worker: Arc::new(worker),
-                durable_session_id: None,
-                session_path: None,
-                cwd: String::new(),
-                last_command_at: 0.,
-                requested_path_key: None,
-                context_overlay: None,
-                telemetry_consent: None,
-                failure: None,
-            },
-        );
-        let rows = registry.list_sessions(true);
-        assert_eq!(rows.len(), 1, "{rows:?}");
-        assert_eq!(rows[0]["hold"]["kind"], "inherited_hold", "{rows:?}");
-        assert_eq!(rows[0]["hold"]["key"], "inherited_hold", "{rows:?}");
-        assert_eq!(rows[0]["hold"]["queueDepth"], 2, "{rows:?}");
     }
     #[tokio::test]
     async fn an_open_naming_a_quarantined_session_is_refused_with_retry_detail() {

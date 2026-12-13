@@ -399,16 +399,6 @@ impl ExternalAdmission {
         }
     }
 
-    /// How many deliveries wait to be admitted (pending plus restored), without building the listing JSON.
-    pub fn pending_count(&self) -> usize {
-        self.release_restored();
-        let l = self
-            .ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        l.pending.len() + l.restored.len()
-    }
-
     pub fn list(&self) -> Value {
         self.release_restored();
         let l = self

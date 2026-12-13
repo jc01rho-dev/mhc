@@ -61,6 +61,34 @@ pub fn session_row_hold(holds: &[SessionHold], pending: usize) -> Option<Session
     })
 }
 
+/// A worker's row hold from its last published state (`holds` with `pausedHeldInputCount` as the queue depth). An
+/// absent or `null` `holds` is no hold; an unreadable one is no hold too, logged once per worker session so a
+/// repeated state publication does not flood stderr.
+pub fn worker_state_row_hold(state: &serde_json::Value) -> Option<SessionRowHold> {
+    let holds = state.get("holds").filter(|holds| !holds.is_null())?;
+    let holds = match serde_json::from_value::<Vec<SessionHold>>(holds.clone()) {
+        Ok(holds) => holds,
+        Err(error) => {
+            static LOGGED: std::sync::LazyLock<
+                std::sync::Mutex<std::collections::HashSet<String>>,
+            > = std::sync::LazyLock::new(Default::default);
+            let session = state["sessionId"].as_str().unwrap_or_default().to_owned();
+            if LOGGED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session.clone())
+            {
+                eprintln!("senpi rpc worker session {session} published unreadable holds: {error}");
+            }
+            return None;
+        }
+    };
+    session_row_hold(
+        &holds,
+        state["pausedHeldInputCount"].as_u64().unwrap_or(0) as usize,
+    )
+}
+
 /// `since` a row reports only when it parses back to itself, as senpi does.
 fn valid_since(since: &str) -> Option<String> {
     if since.len() > 27 {
