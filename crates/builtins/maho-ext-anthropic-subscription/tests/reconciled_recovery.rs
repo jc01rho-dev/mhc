@@ -272,6 +272,7 @@ fn provider_extension(
         watch: Arc::new(std::sync::Mutex::new(
             maho_ext_anthropic_subscription::tool_watch::ToolWatch::default(),
         )),
+        project_trusted: Default::default(),
     }
 }
 

@@ -130,6 +130,132 @@ fn set_packages(settings: &mut SettingsManager, scope: SettingsScope, packages: 
     settings.set(scope, &values).expect("settings");
 }
 
+fn skill_file(dir: &Path, name: &str, frontmatter: &str, files: &[(&str, &str)]) {
+    put(
+        &dir.join(name).join("SKILL.md"),
+        &format!("---\nname: {name}\ndescription: fixture\n{frontmatter}---\nbody\n"),
+    );
+    for (relative, text) in files {
+        put(&dir.join(name).join(relative), text);
+    }
+}
+
+#[tokio::test]
+async fn untrusted_project_loads_only_plain_text_project_skills() {
+    // Given
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut settings = settings(false);
+    let config_skills = dir
+        .path()
+        .join(crate::config::config_dir_name())
+        .join("skills");
+    let agents_skills = dir.path().join(".agents/skills");
+    skill_file(
+        &config_skills,
+        "plain-project",
+        "",
+        &[("reference.md", "text")],
+    );
+    skill_file(
+        &config_skills,
+        "with-script",
+        "",
+        &[("scripts/run.sh", "echo hi")],
+    );
+    skill_file(&agents_skills, "plain-agents", "", &[]);
+    skill_file(
+        &agents_skills,
+        "with-mcp",
+        "mcp:\n  x:\n    command: node\n",
+        &[],
+    );
+    let manager = manager(&dir, &mut settings, Arc::new(FakeRunner::default()));
+    // When
+    let paths = manager.resolve(None).await.expect("resolve");
+    // Then
+    let loaded: Vec<&str> = paths
+        .skills
+        .iter()
+        .map(|resource| resource.path.as_str())
+        .collect();
+    assert!(
+        loaded.iter().any(|path| path.contains("plain-project")),
+        "{loaded:?}"
+    );
+    assert!(
+        loaded.iter().any(|path| path.contains("plain-agents")),
+        "{loaded:?}"
+    );
+    assert!(
+        !loaded.iter().any(|path| path.contains("with-script")),
+        "{loaded:?}"
+    );
+    assert!(
+        !loaded.iter().any(|path| path.contains("with-mcp")),
+        "{loaded:?}"
+    );
+    let untrusted: Vec<(String, Vec<String>)> = paths
+        .untrusted_skills
+        .iter()
+        .map(|skill| (skill.path.clone(), skill.reasons.clone()))
+        .collect();
+    let blocked = |name: &str| {
+        untrusted
+            .iter()
+            .find(|(path, _)| path.contains(name))
+            .map(|(_, reasons)| reasons.clone())
+    };
+    assert_eq!(untrusted.len(), 2, "{untrusted:?}");
+    assert_eq!(
+        blocked("with-script"),
+        Some(vec!["bundled file scripts/run.sh".to_owned()])
+    );
+    assert_eq!(
+        blocked("with-mcp"),
+        Some(vec!["mcp frontmatter".to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn a_trusted_project_loads_every_project_skill_and_reports_no_untrusted_ones() {
+    // Given
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut settings = settings(true);
+    let config_skills = dir
+        .path()
+        .join(crate::config::config_dir_name())
+        .join("skills");
+    skill_file(&config_skills, "plain-project", "", &[]);
+    skill_file(
+        &config_skills,
+        "with-script",
+        "",
+        &[("scripts/run.sh", "echo hi")],
+    );
+    skill_file(
+        &dir.path().join(".agents/skills"),
+        "with-allowed-tools",
+        "allowed-tools: Bash\n",
+        &[],
+    );
+    let manager = manager(&dir, &mut settings, Arc::new(FakeRunner::default()));
+    // When
+    let paths = manager.resolve(None).await.expect("resolve");
+    // Then
+    let loaded: Vec<&str> = paths
+        .skills
+        .iter()
+        .map(|resource| resource.path.as_str())
+        .collect();
+    for name in ["plain-project", "with-script", "with-allowed-tools"] {
+        assert!(
+            loaded.iter().any(|path| path.contains(name)),
+            "{name}: {loaded:?}"
+        );
+    }
+    assert!(paths.untrusted_skills.is_empty());
+}
+
 #[tokio::test]
 async fn builtin_rows_when_global_overrides_ignore_plain_entries_and_prioritize_exclusions() {
     // Given
