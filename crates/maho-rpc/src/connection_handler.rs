@@ -1735,7 +1735,6 @@ async fn handle_session_command_with_sink(
                 Err(error)=>("logout",Err(error)),
             }
         },
-        },
         RpcCommandBody::GetProviderAccounts{provider}=>{
             // senpi `listCredentialAccounts`: every summary field the account carries, plus whether a user order applies.
             let repository=maho_core::credential_pool::state_store::CredentialSlotRepository::new(&maho_core::credential_pool::state_store::credential_pool_state_path(&session.agent_dir()));
