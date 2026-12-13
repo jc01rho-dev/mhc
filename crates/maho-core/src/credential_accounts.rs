@@ -540,13 +540,16 @@ pub const CREDENTIAL_ACCOUNT_NOT_FOUND_CODE: &str = "account_not_found";
 pub const ENV_ACCOUNT_REMOVE_PREFIX: &str = "Environment provider account cannot be removed: ";
 pub const ENV_ACCOUNT_CODE: &str = "env_account";
 
-/// senpi#7900 `CredentialAccountRemoveError.code`: the code of a removal refused before anything changed - the
-/// account is not stored, or the environment owns it. `None` for any other failure.
+/// senpi#7900 `CredentialAccountRemoveError.code` (and senpi#7815 `linked_signin`): the code of a refusal made
+/// before anything changed — the account is not stored, the environment owns it, or the sign-in store is linked
+/// from another account's agent dir. `None` for any other failure.
 pub fn account_remove_refusal_code(error: &str) -> Option<&'static str> {
     if error.starts_with(CREDENTIAL_ACCOUNT_NOT_FOUND_PREFIX) {
         Some(CREDENTIAL_ACCOUNT_NOT_FOUND_CODE)
     } else if error.starts_with(ENV_ACCOUNT_REMOVE_PREFIX) {
         Some(ENV_ACCOUNT_CODE)
+    } else if crate::linked_sign_in::is_linked_sign_in_refusal(error) {
+        Some(crate::linked_sign_in::LINKED_SIGN_IN_CODE)
     } else {
         None
     }

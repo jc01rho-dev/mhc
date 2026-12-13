@@ -1387,6 +1387,9 @@ impl AuthStorage {
     /// senpi#7407 `deleteLogin`: removes the provider's credential only while it still carries `login_id`, compared
     /// under the store's write lock. `false` when the stored sign-in is another one (or none): nothing changed.
     pub fn delete_login(&self, provider_id: &str, login_id: &str) -> Result<bool, String> {
+        // senpi#7815: a linked store is the owner's — `logout` refuses it, and so must this path, or a sign-out
+        // confirmed against the owner's sign-in would delete the owner's credential.
+        self.refuse_linked()?;
         let mut cached = self
             .data
             .lock()
@@ -1782,8 +1785,10 @@ impl AuthStorage {
             .login(&interaction)
             .await
             .map_err(|err| err.to_string())?;
-        let val =
-            serde_json::to_value(Credential::OAuth(credential)).map_err(|err| err.to_string())?;
+        // senpi#7407: every sign-in stores a fresh `loginId`, as `login_api_key` does, so `get_auth_providers`
+        // carries one on OAuth rows too and `logout { expectedLoginId }` can confirm it.
+        let credential = maho_ai::auth::pool::login_id::stamp_login(Credential::OAuth(credential));
+        let val = serde_json::to_value(credential).map_err(|err| err.to_string())?;
         self.set(provider_id, Some(val))?;
         if let Some(auth_path) = self.auth_path.as_deref()
             && let Some(parent) = Path::new(auth_path).parent()

@@ -1592,13 +1592,20 @@ impl RpcClient {
         .await
     }
     /// Removes one account; an engine refusal (`account_not_found`, ...) is a typed [`RpcCommandError`] (senpi#7900).
-    pub async fn remove_provider_account(&self, provider: &str, name: &str) -> RpcClientResult<()> {
-        self.request_value(
-            serde_json::json!({"type": "account_remove", "provider": provider, "name": name}),
-            true,
-        )
-        .await
-        .map(|_| ())
+    /// Removes one account slot and answers the account that takes over (`data.next`, senpi#7912): `{name}`,
+    /// `null` when none remains, or `None` when the engine named none.
+    pub async fn remove_provider_account(
+        &self,
+        provider: &str,
+        name: &str,
+    ) -> RpcClientResult<Option<serde_json::Value>> {
+        let answer = self
+            .request_value(
+                serde_json::json!({"type": "account_remove", "provider": provider, "name": name}),
+                true,
+            )
+            .await?;
+        Ok(answer.and_then(|answer| answer.get("next").cloned()))
     }
 
     /// Reset one account's local health on a host advertising `account_reset`; rejects with RpcCommandError on failure.
