@@ -20,9 +20,47 @@ pub struct CredentialSlotRef {
 pub struct ModelsJsonCredentialPolicy {
     pub rotation: Option<bool>,
     pub affinity: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::credential_pool::selection_order::deserialize_account_strategy"
+    )]
+    pub account_strategy: Option<crate::credential_pool::selection_order::AccountStrategy>,
     pub cooldown_base_ms: Option<f64>,
     pub cooldown_cap_ms: Option<f64>,
     pub slots: Option<IndexMap<String, CredentialSlotRef>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::credential_pool::selection_order::AccountStrategy;
+
+    #[test]
+    fn each_strategy_loads_and_an_unknown_one_names_the_field() {
+        for (raw, strategy) in [
+            ("cache-affine", AccountStrategy::CacheAffine),
+            ("fill-first", AccountStrategy::FillFirst),
+            ("round-robin", AccountStrategy::RoundRobin),
+        ] {
+            let parsed: ModelsJsonCredentialPolicy =
+                serde_json::from_value(serde_json::json!({ "accountStrategy": raw }))
+                    .expect("named strategy");
+            assert_eq!(parsed.account_strategy, Some(strategy));
+        }
+        let absent: ModelsJsonCredentialPolicy =
+            serde_json::from_value(serde_json::json!({})).expect("no strategy");
+        assert_eq!(absent.account_strategy, None);
+        for invalid in [
+            serde_json::json!({ "accountStrategy": "random" }),
+            serde_json::json!({ "accountStrategy": null }),
+            serde_json::json!({ "accountStrategy": 7 }),
+        ] {
+            let error = serde_json::from_value::<ModelsJsonCredentialPolicy>(invalid)
+                .expect_err("unnamed strategy");
+            assert!(error.to_string().contains("accountStrategy"), "{error}");
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

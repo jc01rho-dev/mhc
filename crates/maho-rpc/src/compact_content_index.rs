@@ -11,6 +11,7 @@ use crate::compact_index_traversal::{IndexPageRead, read_index_entries, read_ind
 use crate::compact_index_tree::{CompactIndexTree, IndexRoot};
 use crate::compact_paged_tree::{CompactPagedTree, PagedRoot};
 use crate::compact_read_lease::{CompactError, CompactReadLease, CompactReadReason, lock};
+use crate::compact_ready_keys::CompactReadyKeys;
 use crate::compact_storage_io::CompactStorageOperation;
 use crate::compact_values::{CompactValues, ValueRef};
 use serde::de::DeserializeOwned;
@@ -85,8 +86,8 @@ pub(crate) struct IndexState {
     pub(crate) overrides: IndexRoot<Override>,
     pub(crate) pages: Vec<IndexPage>,
     pub(crate) pending: CompactCommitDependencies<String>,
-    /// Overlay keys with no pending reference, oldest first: the compactor selects only from these (senpi#4575).
-    pub(crate) ready: Vec<String>,
+    /// Overlay keys with no pending reference: the compactor selects only from these, in key order (senpi#4575).
+    pub(crate) ready: CompactReadyKeys,
     tombstones: i64,
     mask_units: i64,
 }
@@ -165,7 +166,7 @@ where
                 overrides: None,
                 pages: Vec::new(),
                 pending: CompactCommitDependencies::default(),
-                ready: Vec::new(),
+                ready: CompactReadyKeys::default(),
                 tombstones: 0,
                 mask_units: 0,
             }),
@@ -183,9 +184,7 @@ where
                     let mut state = lock(&inner.state);
                     let keys = state.pending.committed(id);
                     for key in &keys {
-                        if !state.ready.iter().any(|existing| existing == key) {
-                            state.ready.push(key.clone());
-                        }
+                        state.ready.add(key);
                     }
                     !keys.is_empty()
                 };
@@ -412,7 +411,7 @@ where
         self.0.overlays.adjust(&state.overrides, -1, 0)?;
         state.overrides = next;
         state.pending.delete(&key.to_owned());
-        state.ready.retain(|existing| existing != key);
+        state.ready.delete(key);
         Ok(())
     }
 
@@ -457,9 +456,8 @@ where
                 .collect();
             let owned_key = key.to_owned();
             state.pending.set(owned_key.clone(), uncommitted);
-            if !state.pending.has(&owned_key) && !state.ready.iter().any(|existing| existing == key)
-            {
-                state.ready.push(owned_key);
+            if !state.pending.has(&owned_key) {
+                state.ready.add(key);
             }
         }
         self.0.store.adjust(owner, -1, 0)?;

@@ -71,6 +71,36 @@ pub fn rendezvous_order<T: SelectableSlot>(key: &str, slots: &[T], hasher: SlotH
     scored.into_iter().map(|(slot, _)| slot).collect()
 }
 
+/// An entry an account order can name (upstream `{ readonly name: string }`).
+pub trait NamedSlot {
+    fn slot_name(&self) -> &str;
+}
+
+/// Moves the accounts a user order names to the front, in that order; the rest keep their ranked order behind them.
+/// Names missing from `ranked` are skipped, so a stale order (a removed account) never blocks selection.
+pub fn apply_account_order<T: NamedSlot + Clone>(order: Option<&[String]>, ranked: &[T]) -> Vec<T> {
+    let mut front: Vec<T> = Vec::new();
+    for name in order.into_iter().flatten() {
+        if front.iter().any(|slot| slot.slot_name() == name.as_str()) {
+            continue;
+        }
+        if let Some(slot) = ranked.iter().find(|slot| slot.slot_name() == name.as_str()) {
+            front.push(slot.clone());
+        }
+    }
+    let rest: Vec<T> = ranked
+        .iter()
+        .filter(|slot| {
+            !front
+                .iter()
+                .any(|taken| taken.slot_name() == slot.slot_name())
+        })
+        .cloned()
+        .collect();
+    front.extend(rest);
+    front
+}
+
 /// Auth blocks persist until re-login; other blocks only persist to their deadline.
 pub fn is_slot_blocked<T: SelectableSlot>(slot: &T, now: f64) -> bool {
     slot.block_reason() == Some("auth_error")
@@ -308,6 +338,32 @@ mod tests {
         assert_eq!(
             err.message,
             "All credential slots are blocked until re-login. Sign in again or add a new API key for this provider, or choose another model."
+        );
+    }
+
+    impl NamedSlot for TestSlot {
+        fn slot_name(&self) -> &str {
+            &self.name
+        }
+    }
+
+    fn names(slots: &[TestSlot]) -> Vec<&str> {
+        slots.iter().map(|slot| slot.name.as_str()).collect()
+    }
+
+    #[test]
+    fn an_account_order_leads_and_unknown_or_repeated_names_are_skipped() {
+        let ranked = vec![slot("a"), slot("b"), slot("c")];
+        let order: Vec<String> = ["c", "gone", "c", "a"].map(String::from).into();
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(
+            names(&apply_account_order(Some(order.as_slice()), &ranked)),
+            ["c", "a", "b"]
+        );
+        assert_eq!(names(&apply_account_order(None, &ranked)), ["a", "b", "c"]);
+        assert_eq!(
+            names(&apply_account_order(Some(empty.as_slice()), &ranked)),
+            ["a", "b", "c"]
         );
     }
 

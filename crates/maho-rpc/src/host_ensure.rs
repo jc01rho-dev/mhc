@@ -17,6 +17,9 @@ pub struct StartedHost {
     pub instance_id: String,
     /// The start's completed phases, in ms after the spawn (senpi#7818).
     pub startup: Vec<crate::host_startup_timeline::StartupMark>,
+    /// How the presenter exchange ended, present only when the caller supplied a presenter channel for this launch
+    /// (senpi#4532).
+    pub presenter_enrollment: Option<crate::mcp_presenter_bootstrap::PresenterRelayResult>,
 }
 pub struct HostStartOptions {
     pub env: HashMap<String, String>,
@@ -39,6 +42,11 @@ pub enum EnsuredHost {
     Stopping {
         detail: String,
         retry_after_ms: u64,
+    },
+    /// `endpoint_occupied`: something no registration names accepts at the public path; `detail` names the process
+    /// holding it and the remedy (oh-my-openagent#14251).
+    EndpointOccupied {
+        detail: String,
     },
 }
 /// How long an ensure waits for a stopping generation to exit before it refuses with `host_stopping` (senpi#7811).
@@ -226,7 +234,9 @@ pub async fn ensure_prepared_host(
         // Something no registration names still ACCEPTS at the public path and did not answer the probe: a
         // start could only lose the bind, and the holder is not ours to remove (I1).
         if crate::host_ensure_liveness::unregistered_endpoint_held(socket).await {
-            return Ok(EnsuredHost::Refused("endpoint_occupied"));
+            return Ok(EnsuredHost::EndpointOccupied {
+                detail: crate::host_ensure_liveness::describe_unregistered_holder(socket).await,
+            });
         }
         if prepared.registration.as_ref().is_some_and(|owner| {
             owner
@@ -411,7 +421,10 @@ pub fn start_host(
             let mut command = tokio::process::Command::new(&launch.command);
             command.args(&args);
             configure(&mut command);
-            (command.spawn()?, None::<tokio::task::JoinHandle<()>>)
+            (
+                command.spawn()?,
+                None::<tokio::task::JoinHandle<crate::mcp_presenter_bootstrap::PresenterRelayResult>>,
+            )
         };
         let spawned_at = tokio::time::Instant::now();
         let pid = child
@@ -463,10 +476,15 @@ pub fn start_host(
         .await;
         match result {
             Ok(protocol) => {
-                // senpi `await presenterEnrollment` once the host is ready.
-                if let Some(enrollment) = presenter_enrollment {
-                    let _ = enrollment.await;
-                }
+                // senpi `await presenterEnrollment` once the host is ready: its outcome is reported, never a silent
+                // success (senpi#4532). A relay task that failed gave no answer, which is a closed channel.
+                let presenter_enrollment =
+                    match presenter_enrollment {
+                        Some(enrollment) => Some(enrollment.await.unwrap_or(
+                            crate::mcp_presenter_bootstrap::PresenterRelayResult::Closed,
+                        )),
+                        None => None,
+                    };
                 Ok(StartedHost {
                     child,
                     protocol,
@@ -475,6 +493,7 @@ pub fn start_host(
                         phase: crate::host_startup_timeline::PUBLIC_VERIFIED,
                         at_ms: spawned_at.elapsed().as_secs_f64() * 1000.0,
                     }],
+                    presenter_enrollment,
                 })
             }
             Err(error) => {
@@ -799,6 +818,9 @@ pub enum EnsureHostError {
     /// stop budget, so the caller asks again then or sooner instead of being told only the bare code.
     #[error("host ensure refused: host_stopping: {detail} (retry after {retry_after_ms} ms)")]
     Stopping { detail: String, retry_after_ms: u64 },
+    /// `endpoint_occupied`, naming the process in the way and what to do about it (oh-my-openagent#14251).
+    #[error("host ensure refused: endpoint_occupied: {detail}")]
+    EndpointOccupied { detail: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -808,6 +830,7 @@ impl EnsureHostError {
         match self {
             Self::Refused(reason) => reason,
             Self::Stopping { .. } => "host_stopping",
+            Self::EndpointOccupied { .. } => "endpoint_occupied",
             Self::Io(_) => "host_error",
         }
     }
@@ -976,20 +999,26 @@ async fn ensure_host_in_key_root(
             detail,
             retry_after_ms,
         }),
+        EnsuredHost::EndpointOccupied { detail } => {
+            Err(EnsureHostError::EndpointOccupied { detail })
+        }
         EnsuredHost::Reused { pid } => Ok(EnsuredHostInfo {
             pid,
             socket,
             reused: true,
+            presenter_enrollment: None,
         }),
         EnsuredHost::Started(host) => Ok(EnsuredHostInfo {
             pid: host.child.id().unwrap_or_default(),
             socket,
             reused: false,
+            presenter_enrollment: host.presenter_enrollment,
         }),
         EnsuredHost::HandedOff(host) => Ok(EnsuredHostInfo {
             pid: host.child.id().unwrap_or_default(),
             socket,
             reused: false,
+            presenter_enrollment: None,
         }),
     }
 }

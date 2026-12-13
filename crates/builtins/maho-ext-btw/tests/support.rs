@@ -39,6 +39,9 @@ impl SessionManager for BtwSession {
 
 pub struct BtwRegistry {
     pub calls: Mutex<Vec<(Context, SimpleStreamOptions)>>,
+    /// Each auth resolution: `Some(session id)` for the session-scoped call, `None` for the
+    /// session-less one.
+    pub auth_sessions: Mutex<Vec<Option<String>>>,
     pub entered: tokio::sync::watch::Sender<Option<AbortSignal>>,
     pub blocked: bool,
 }
@@ -54,6 +57,7 @@ impl BtwRegistry {
         let (entered, _receiver) = tokio::sync::watch::channel(None);
         Self {
             calls: Mutex::new(Vec::new()),
+            auth_sessions: Mutex::new(Vec::new()),
             entered,
             blocked: false,
         }
@@ -62,6 +66,7 @@ impl BtwRegistry {
         let (entered, _receiver) = tokio::sync::watch::channel(None);
         Self {
             calls: Mutex::new(Vec::new()),
+            auth_sessions: Mutex::new(Vec::new()),
             entered,
             blocked: true,
         }
@@ -71,6 +76,21 @@ impl BtwRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .len()
+    }
+}
+
+fn side_auth() -> ResolvedRequestAuth {
+    ResolvedRequestAuth {
+        ambient: false,
+        request_time_auth: false,
+        auth: maho_ai::models::ProviderAuthResult {
+            api_key: Some("side-secret".into()),
+            ..Default::default()
+        },
+        extra_body: None,
+        upstream_model_id: None,
+        service_tier: None,
+        env: None,
     }
 }
 
@@ -98,20 +118,22 @@ impl ModelRegistry for BtwRegistry {
         &'a self,
         _: &'a Model,
     ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
-        Box::pin(async {
-            Ok(ResolvedRequestAuth {
-                ambient: false,
-                request_time_auth: false,
-                auth: maho_ai::models::ProviderAuthResult {
-                    api_key: Some("side-secret".into()),
-                    ..Default::default()
-                },
-                extra_body: None,
-                upstream_model_id: None,
-                service_tier: None,
-                env: None,
-            })
-        })
+        self.auth_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(None);
+        Box::pin(async { Ok(side_auth()) })
+    }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        _: &'a Model,
+        session_id: &'a str,
+    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
+        self.auth_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Some(session_id.to_owned()));
+        Box::pin(async { Ok(side_auth()) })
     }
     fn stream_simple(
         &self,
