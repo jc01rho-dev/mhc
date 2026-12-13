@@ -889,7 +889,6 @@ async fn await_connected_rejects_when_the_connection_is_missing() {
 /// observes the channel closing instead of waiting forever.
 #[tokio::test]
 async fn dispose_closes_subscribed_state_receivers() {
-    let root = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
     let mut service = McpService::new(registry.clone(), 1);
     let mut changes = service.on_server_state_changed();

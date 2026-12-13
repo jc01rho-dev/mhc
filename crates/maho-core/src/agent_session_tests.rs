@@ -21608,21 +21608,21 @@ fn gated_tool_end_session() -> (
         Default::default(),
     );
     let marker_session = session.weak_accessor();
-    let mut started = Some(started_tx);
-    let mut release = Some(release_rx);
-    let fired = Some(fired_tx);
+    let started = std::sync::Arc::new(std::sync::Mutex::new(Some(started_tx)));
+    let release = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let fired = std::sync::Arc::new(std::sync::Mutex::new(Some(fired_tx)));
     extension.handlers.insert(
         maho_ext_api::EventKind::ToolExecutionEnd,
         vec![Arc::new(move |_, _| {
-            let started = started.take();
-            let mut release = release.take();
-            let fired = fired.take();
+            let started = started.lock().expect("started").take();
+            let release = release.lock().expect("release").take();
+            let fired = fired.lock().expect("fired").take();
             let session = marker_session.clone();
             Box::pin(async move {
                 if let Some(started) = started {
                     let _ = started.send(());
                 }
-                if let Some(release) = release.take() {
+                if let Some(release) = release {
                     let _ = release.await;
                 }
                 if let Some(session) = session() {
