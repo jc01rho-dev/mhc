@@ -338,19 +338,23 @@ async fn abort(
     }
     let keep_person = stop && command["keepQueued"] == true;
     let session = context.session.clone();
-    // The kept ids are decided before the dispatch runs, so the answer can name them (senpi#7985).
-    let kept_input = std::sync::Arc::new(std::sync::Mutex::new(
-        None::<maho_core::agent_session::KeptPersonInput>,
-    ));
-    let kept_for_stop = kept_input.clone();
+    // The dispatch decides the kept inputs; the answer waits for that decision (senpi#7985).
+    let (kept_tx, kept_rx) =
+        tokio::sync::oneshot::channel::<maho_core::agent_session::KeptPersonInput>();
+    let kept_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(kept_tx)));
+    let kept_tx_for_stop = kept_cell.clone();
     let dispatch: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
         // The abort completes on its own; a host reports a failure out of band and never waits on it.
         if stop {
             if keep_person {
                 let input = session.keep_person_queued_through_stop();
-                *kept_for_stop
+                if let Some(tx) = kept_tx_for_stop
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(input);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let _sent = tx.send(input);
+                }
             }
             session.stop().await;
         } else {
@@ -367,35 +371,55 @@ async fn abort(
         }
         tokio::spawn(dispatch);
         let data = if keep_person {
-            let ids = kept_input
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            let input = kept_rx.await.ok();
+            let ids = input
                 .as_ref()
                 .map(|input| input.client_message_ids.clone())
                 .unwrap_or_default();
+            if let Some(input) = input {
+                (input.release)();
+            }
             Some(json!({"keptClientMessageIds": ids}))
         } else {
             None
         };
         return success(command.get("id"), "abort", data);
     };
-    let kept_for_fields = kept_input.clone();
+    let mut kept_rx = Some(kept_rx);
+    let release_cell = std::sync::Arc::new(std::sync::Mutex::new(
+        None::<maho_core::agent_session::KeptPersonInput>,
+    ));
+    let release_for_decided = release_cell.clone();
     let decided: Box<dyn FnOnce() -> Value + Send> = Box::new(move || {
-        let ids = kept_for_fields
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        // Blocking recv is safe: run_abort_dispatched evaluates this only after the dispatch ran.
+        let input = match kept_rx.take() {
+            Some(rx) => rx.blocking_recv().ok(),
+            None => None,
+        };
+        let ids = input
             .as_ref()
             .map(|input| input.client_message_ids.clone())
             .unwrap_or_default();
+        *release_for_decided
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = input;
         json!({"keptClientMessageIds": ids})
     });
-    maho_rpc::effect_commands::run_abort_dispatched(
+    let answer = maho_rpc::effect_commands::run_abort_dispatched(
         &effects,
         command,
         dispatch,
         keep_person.then_some(decided),
     )
-    .await
+    .await;
+    if let Some(input) = release_cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        (input.release)();
+    }
+    answer
 }
 
 /// `get_effect_status`: the host's ledger read, served once this session has an effect ledger.

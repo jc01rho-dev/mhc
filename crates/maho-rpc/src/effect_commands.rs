@@ -218,7 +218,8 @@ pub async fn run_abort_dispatched(
     dispatch: BoxFuture<'static, ()>,
     dispatched: Option<Box<dyn FnOnce() -> Value + Send>>,
 ) -> Value {
-    let decided = dispatched.map(|decided| decided());
+    // Evaluated at each answer below, never before the dispatch runs: the kept ids are decided by the dispatch.
+    let mut dispatched = dispatched;
     if let Some(invalid) = invalid_grace(command) {
         return invalid;
     }
@@ -231,8 +232,8 @@ pub async fn run_abort_dispatched(
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(status))) => {
             let mut data = object(effect_answer(&status, ctx.session_id.as_deref(), true));
-            if let Some(decided) = &decided {
-                data.extend(object(decided.clone()));
+            if let Some(decided) = dispatched.take() {
+                data.extend(object(decided()));
             }
             return respond(id, "abort", Some(Value::Object(data)));
         }
@@ -278,14 +279,17 @@ pub async fn run_abort_dispatched(
         )
     };
     if !quiesced {
-        let data = match (&status, &decided) {
-            (Some(status), Some(decided)) => {
+        let data = match (&status, &dispatched) {
+            (Some(status), Some(_)) => {
                 let mut data = object(effect_answer(status, ctx.session_id.as_deref(), false));
-                data.extend(object(decided.clone()));
+                data.extend(object(dispatched.take().expect("dispatched raced")()));
                 Some(Value::Object(data))
             }
             (Some(status), None) => Some(effect_answer(status, ctx.session_id.as_deref(), false)),
-            (None, Some(decided)) => object(decided.clone()).into(),
+            (None, Some(_)) => Some(Value::Object(object(dispatched
+                .take()
+                .expect("dispatched raced")(
+            )))),
             (None, None) => None,
         };
         return respond(id, "abort", data);
@@ -310,8 +314,8 @@ pub async fn run_abort_dispatched(
     data.insert("stopped".into(), idle.into());
     data.insert("idle".into(), idle.into());
     data.insert("cleared".into(), cleared.into());
-    if let Some(decided) = &decided {
-        data.extend(object(decided.clone()));
+    if let Some(decided) = dispatched.take() {
+        data.extend(object(decided()));
     }
     respond(id, "abort", Some(Value::Object(data)))
 }
