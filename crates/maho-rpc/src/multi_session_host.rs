@@ -1910,6 +1910,11 @@ impl HostCore {
         connection: Option<&str>,
         line: &str,
     ) -> Result<(), String> {
+        let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+        let _answer_watch = self.answered.watch(
+            connection,
+            parsed.as_ref().and_then(|value| value["id"].as_str()),
+        );
         match self.handle_line(connection, line).await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -2204,9 +2209,6 @@ impl HostCore {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             SessionlessGuard(&self.sessionless_requests)
         });
-        // senpi#6545 `answerLine`: the watch runs to the end of this line; an answer taken under the request's id
-        // while it ran keeps a later handler failure from answering it a second time.
-        let _answer_watch = self.answered.watch(connection, command.id.as_deref());
         // senpi router `handle`: every routed request counts against its session until it answers, so a
         // release can tell other work from itself.
         let _request = self.begin_request(command.session_id.as_deref());
@@ -11697,6 +11699,81 @@ mod tests {
         assert_eq!(first["errorData"]["detail"], "the handler failed");
         drop(lines);
         drop(client_read);
+    }
+    /// senpi#6545 `answerLine` through the real `handle` wrapper: the watch the wrapper takes for the line covers
+    /// the routed handler, so the handler's own answer is the one answer for its id — no `internal_error` follows
+    /// it — and the watch is released when the line is done.
+    #[tokio::test]
+    async fn handle_takes_the_handlers_answer_once_through_its_own_watch() {
+        use tokio::io::AsyncBufReadExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        async fn read_line(client: &mut tokio::io::BufReader<tokio::io::DuplexStream>) -> String {
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.read_line(&mut line),
+            )
+            .await
+            .expect("a record in time")
+            .unwrap();
+            line
+        }
+        async fn answer(
+            client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+            id: &str,
+        ) -> serde_json::Value {
+            loop {
+                let record: serde_json::Value =
+                    serde_json::from_str(&read_line(client).await).unwrap();
+                if record["id"] == id {
+                    return record;
+                }
+            }
+        }
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy()})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = answer(&mut client, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        assert!(
+            lock(&core.answered.watching).is_empty(),
+            "the watch is released with the line"
+        );
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"s","type":"get_state","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let state = answer(&mut client, "s").await;
+        assert_eq!(state["success"], true, "{state}");
+        assert_ne!(state["errorCode"], "internal_error", "{state}");
+        assert!(
+            lock(&core.answered.watching).is_empty(),
+            "the watch is released with the line"
+        );
+        // No second answer for the same id follows the handler's own: anything a duplicate would have written was
+        // enqueued during `handle`, so a short bounded read sees it if it exists.
+        let mut extra = String::new();
+        let late = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_line(&mut extra),
+        )
+        .await;
+        if late.is_ok() {
+            let duplicate: serde_json::Value = serde_json::from_str(&extra).unwrap_or_default();
+            assert_ne!(
+                duplicate["id"], "s",
+                "a duplicate answer follows: {duplicate}"
+            );
+        }
     }
 
     #[tokio::test]
