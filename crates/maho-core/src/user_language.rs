@@ -119,22 +119,24 @@ fn advance(state: ReplyLanguageState, content: &Value) -> ReplyLanguageState {
 }
 
 fn summary_state(message: &Value) -> ReplyLanguageState {
-    let Some(language) = message.get("userLanguage").and_then(Value::as_str) else {
+    let recorded = recorded_reply_language(
+        message.get("userLanguage").and_then(Value::as_str),
+        message
+            .get("userLanguageRequested")
+            .and_then(Value::as_bool),
+    );
+    let Some(recorded) = recorded else {
         return ReplyLanguageState::default();
     };
-    if message
-        .get("userLanguageRequested")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
+    if recorded.requested {
         ReplyLanguageState {
-            requested: Some(language.to_owned()),
+            requested: Some(recorded.language),
             written: None,
         }
     } else {
         ReplyLanguageState {
             requested: None,
-            written: Some(language.to_owned()),
+            written: Some(recorded.language),
         }
     }
 }
