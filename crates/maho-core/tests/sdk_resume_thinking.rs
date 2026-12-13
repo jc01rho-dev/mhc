@@ -18,13 +18,6 @@ fn faux_model(id: &str) -> Model {
 async fn resumed_level(
     stored_for_target: Option<&str>,
 ) -> (ModelThinkingLevel, Option<(ModelThinkingLevel, bool)>) {
-    resumed_level_saved(stored_for_target, false).await
-}
-
-async fn resumed_level_saved(
-    stored_for_target: Option<&str>,
-    saved_is_target: bool,
-) -> (ModelThinkingLevel, Option<(ModelThinkingLevel, bool)>) {
     let dir = tempfile::tempdir().expect("isolated session");
     let cwd = dir.path().to_string_lossy().into_owned();
     let agent_dir = dir.path().join("agent");
@@ -38,20 +31,12 @@ async fn resumed_level_saved(
     let mut manager = SessionManager::in_memory(&cwd, None, None);
     manager.append_message(serde_json::json!({"role":"user","content":"resume","timestamp":1}));
     if let Some(level) = stored_for_target {
-        if saved_is_target {
-            manager.append_model_change("faux", "target", None, None);
-            manager.append_thinking_level_change(
-                level,
-                Some(serde_json::json!({"level":level,"source":"explicit"})),
-            );
-        } else {
-            manager.append_thinking_level_change_with_context(
-                level,
-                Some(serde_json::json!({"level":level,"source":"explicit"})),
-                None,
-                Some(&target),
-            );
-        }
+        manager.append_thinking_level_change_with_context(
+            level,
+            Some(serde_json::json!({"level":level,"source":"explicit"})),
+            None,
+            Some(&target),
+        );
     }
     manager.append_model_change("faux", "last", None, None);
     manager.append_thinking_level_change_with_context(
@@ -82,6 +67,49 @@ async fn resumed_level_saved(
     (level, selection)
 }
 
+/// A journal written before thinking entries carried a model: one untagged "high" entry after the
+/// saved model's model_change. The resumed session asks for faux/target, configured at medium.
+async fn resumed_untagged_level(
+    saved_model: &str,
+) -> (ModelThinkingLevel, Option<(ModelThinkingLevel, bool)>) {
+    let dir = tempfile::tempdir().expect("isolated session");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir(&agent_dir).expect("agent directory");
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        r#"{"modelThinkingLevels":{"faux/target":"medium"}}"#,
+    )
+    .expect("settings");
+    let mut manager = SessionManager::in_memory(&cwd, None, None);
+    manager.append_message(serde_json::json!({"role":"user","content":"resume","timestamp":1}));
+    manager.append_model_change("faux", saved_model, None, None);
+    manager.append_thinking_level_change(
+        "high",
+        Some(serde_json::json!({"level":"high","source":"explicit"})),
+    );
+    let session = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd),
+        agent_dir: Some(agent_dir.to_string_lossy().into_owned()),
+        model: Some(faux_model("target")),
+        session_manager: Some(manager),
+        tools: Some(Vec::new()),
+        ..Default::default()
+    })
+    .await
+    .expect("session")
+    .session;
+    let level = session.thinking_level();
+    let selection = session.thinking_selection().map(|selection| {
+        (
+            selection.level,
+            matches!(selection.source, ThinkingSelectionSource::Explicit),
+        )
+    });
+    session.dispose().await;
+    (level, selection)
+}
+
 #[tokio::test]
 async fn resume_restores_the_selected_models_own_level_even_though_the_branch_last_ran_at_low() {
     let (level, selection) = resumed_level(Some("high")).await;
@@ -93,14 +121,14 @@ async fn resume_restores_the_selected_models_own_level_even_though_the_branch_la
 async fn resume_keeps_an_untagged_level_written_for_the_saved_model() {
     // senpi#3839: entries written before thinking entries carried a model keep their projection for
     // the saved model only.
-    let (level, selection) = resumed_level_saved(Some("high"), true).await;
+    let (level, selection) = resumed_untagged_level("target").await;
     assert_eq!(level, ModelThinkingLevel::High);
     assert_eq!(selection, Some((ModelThinkingLevel::High, true)));
 }
 
 #[tokio::test]
 async fn resume_ignores_an_untagged_level_when_another_model_was_saved_last() {
-    let (level, selection) = resumed_level_saved(Some("high"), false).await;
+    let (level, selection) = resumed_untagged_level("last").await;
     assert_eq!(level, ModelThinkingLevel::Medium);
     assert_eq!(selection, Some((ModelThinkingLevel::Medium, true)));
 }

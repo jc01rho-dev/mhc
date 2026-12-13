@@ -8296,24 +8296,39 @@ async fn a_failed_reload_restarts_the_surviving_runner_with_a_reload_session_sta
             Box::pin(async { Ok(maho_ext_api::EventResult::None) })
         })],
     );
-    session
-        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
-            vec![extension],
-            Default::default(),
-            Default::default(),
-            test_extension_context(&session),
-        ))
-        .await;
+    // A bound runtime factory lets reload get past the recreation check and reach the resource load.
+    let retained = extension.clone();
+    let mut runner = maho_ext_host::ExtensionRunner::new(
+        vec![extension],
+        Default::default(),
+        Default::default(),
+        test_extension_context(&session),
+    );
+    runner.set_runtime_factory(Arc::new(move |context| {
+        let extension = retained.clone();
+        Box::pin(async move {
+            Ok(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                context,
+            ))
+        })
+    }));
+    session.set_extension_runner(runner).await;
 
-    // The failing extension source makes the resource load fail before the runner swap, so reload
+    // An npm source whose name climbs out of the package install root is refused while its path is
+    // computed (no network, no npm), so the resource load fails before the runner swap and reload
     // takes the Err branch: the surviving runner starts again and the error is returned.
     session.set_resource_loader_inputs(crate::resource_loader::ResourceLoaderInputs {
-        additional_extension_paths: vec!["npm:../outside".to_owned()],
+        additional_extension_paths: vec!["npm:../../outside".to_owned()],
         ..Default::default()
     });
     let error = session.reload().await.expect_err("resource load fails");
 
     assert!(!error.is_empty());
+    // Only the resource-load Err branch emits this start: an earlier refusal (no factory) emits none,
+    // and a load that succeeded would have returned Ok.
     assert_eq!(*lock(&reasons), vec![maho_ext_api::SessionReason::Reload]);
     // The surviving runner was never invalidated: its runtime is still active.
     let runner = session.extension_runner.lock().await.clone();
