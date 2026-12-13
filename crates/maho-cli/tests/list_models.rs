@@ -1,9 +1,9 @@
 //! senpi cli/list-models.ts `listModels` / `formatTokenCount`.
 use maho_cli::cli::list_models::{format_token_count, list_models};
 
-fn runtime_with(
+fn registry_with(
     models: &[(&str, bool)],
-) -> (tempfile::TempDir, maho_core::model_runtime::ModelRuntime) {
+) -> (tempfile::TempDir, maho_core::model_registry::ModelRegistry) {
     let dir = tempfile::tempdir().expect("isolated model runtime");
     let mut runtime = maho_core::model_runtime::ModelRuntime::create_sync(
         maho_core::model_runtime::CreateModelRuntimeOptions {
@@ -47,7 +47,7 @@ fn runtime_with(
             )
             .expect("configured provider");
     }
-    (dir, runtime)
+    (dir, maho_core::model_registry::ModelRegistry::new(runtime))
 }
 
 #[test]
@@ -63,24 +63,21 @@ fn token_counts_render_whole_and_fractional_units() {
 
 #[test]
 fn an_empty_catalog_answers_the_guidance_even_with_a_search() {
-    let (_dir, runtime) = runtime_with(&[]);
-    assert!(
-        runtime.get_models(None).is_empty(),
-        "no providers registered"
-    );
+    let (_dir, registry) = registry_with(&[]);
+    assert!(registry.get_all().is_empty(), "no providers registered");
     let guidance = maho_core::auth_guidance::format_no_models_available_message();
-    assert_eq!(list_models(&runtime, None), guidance);
-    assert_eq!(list_models(&runtime, Some("gpt")), guidance);
+    assert_eq!(list_models(&registry, None), guidance);
+    assert_eq!(list_models(&registry, Some("gpt")), guidance);
 }
 
 #[test]
 fn a_search_without_matches_names_the_pattern_and_matches_sort_by_provider_then_id() {
-    let (_dir, runtime) = runtime_with(&[("qa-zeta", true), ("qa-alpha", false)]);
+    let (_dir, registry) = registry_with(&[("qa-zeta", true), ("qa-alpha", false)]);
     assert_eq!(
-        list_models(&runtime, Some("zzzz-no-such-model-qqqq")),
+        list_models(&registry, Some("zzzz-no-such-model-qqqq")),
         "No models matching \"zzzz-no-such-model-qqqq\""
     );
-    let table = list_models(&runtime, Some("faux qa"));
+    let table = list_models(&registry, Some("faux qa"));
     let lines: Vec<&str> = table.lines().collect();
     assert!(lines[0].starts_with("provider"), "{table}");
     let alpha = lines

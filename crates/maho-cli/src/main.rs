@@ -1035,7 +1035,10 @@ fn run() -> Result<i32, String> {
         }
         output(&format!(
             "{}\n",
-            maho_cli::cli::list_models::list_models(&runtime, Some(search))
+            maho_cli::cli::list_models::list_models(
+                &maho_core::model_registry::ModelRegistry::new(runtime),
+                Some(search),
+            )
         ))?;
         return Ok(0);
     }
