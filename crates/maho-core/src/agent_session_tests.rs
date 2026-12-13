@@ -19997,7 +19997,7 @@ async fn guarded_notice_only_resume_reports_final_admission_refusal_not_a_starte
     assert!(session.automatic_input_hold_live());
     assert!(
         !session.messages().iter().any(|m| {
-            matches!(m, AgentMessage::Custom(c) if c.custom.custom_type == "session-resumed")
+            matches!(m, AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(c)) if c.custom_type == "session-resumed")
         }),
         "no session-resumed message"
     );
