@@ -616,7 +616,6 @@ impl SessionPendingInputs {
                 Ok::<Vec<String>, PendingInputError>(settled)
             })
             .await?;
-        let _ = settled;
         self.unrestored_requeued
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
