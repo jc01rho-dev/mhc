@@ -54,6 +54,9 @@ pub struct JsonlStorage {
     path: String,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     header: JsonlStorageHeader,
+    /// senpi#7445: where each line of the file sits, so one entry's body can be fetched by byte range
+    /// instead of the session holding every long string resident.
+    line_ranges: super::line_byte_ranges::LineByteRanges,
     backing: std::sync::Mutex<JsonlBacking>,
     state: std::sync::Mutex<InMemoryStorageState>,
     lifecycle: std::sync::Mutex<StorageLifecycle>,
@@ -63,6 +66,12 @@ pub struct JsonlStorage {
 impl JsonlStorage {
     fn now(&self) -> i64 {
         (self.now)()
+    }
+
+    /// senpi#7445: where each line of the file sits, so a caller can fetch one entry's body by byte
+    /// range from the file instead of the session holding every long string resident.
+    pub fn line_byte_ranges(&self) -> &super::line_byte_ranges::LineByteRanges {
+        &self.line_ranges
     }
 
     fn is_open(&self) -> bool {
@@ -95,6 +104,7 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header: header.clone(),
+            line_ranges: super::line_byte_ranges::LineByteRanges::default(),
             backing: std::sync::Mutex::new(JsonlBacking::V4),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
@@ -167,6 +177,7 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header,
+            line_ranges: super::line_byte_ranges::LineByteRanges::default(),
             backing: std::sync::Mutex::new(JsonlBacking::V3(source.clone())),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
@@ -191,6 +202,9 @@ impl JsonlStorage {
             &format!("Failed to read JSONL storage {}", options.path),
         )?;
         let (lines, torn) = split_complete_lines(&content);
+        // senpi#7445: record where each line sits, so a later read can fetch one entry's body by byte
+        // range instead of the session holding every long string resident.
+        let line_ranges = super::line_byte_ranges::LineByteRanges::of(&content);
         if header.storage_version != JSONL_STORAGE_VERSION {
             return Err(SessionError::new(
                 SessionErrorKind::Io,
@@ -205,6 +219,7 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header: header.clone(),
+            line_ranges,
             backing: std::sync::Mutex::new(JsonlBacking::V4),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
