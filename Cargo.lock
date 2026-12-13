@@ -4946,7 +4946,6 @@ name = "maho-ext-stop"
 version = "0.0.0"
 dependencies = [
  "maho-ext-api",
- "maho-tools",
  "serde_json",
 ]
 

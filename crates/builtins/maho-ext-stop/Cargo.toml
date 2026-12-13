@@ -8,7 +8,6 @@ autotests = false
 
 [dependencies]
 maho-ext-api = { path = "../../maho-ext-api" }
-maho-tools = { path = "../../maho-tools" }
 serde_json.workspace = true
 
 [lints]
