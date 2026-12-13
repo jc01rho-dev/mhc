@@ -5,7 +5,6 @@
 //! and stale.
 
 use maho_ai::model::Model;
-use maho_ai::models::Provider as _;
 use maho_ai::models_store::ModelsStoreEntry;
 use maho_ai::types::AnyModel;
 
@@ -518,8 +517,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_stored_catalog_keeps_remote_only_ids_and_bundled_capabilities() {
+        use maho_ai::models::Provider as _;
         use maho_ai::models::{CreateModelsOptions, ModelsRefreshOptions, create_models};
-        use maho_ai::models_store::InMemoryModelsStore;
+        use maho_ai::models_store::{InMemoryModelsStore, ModelsStore};
         let local_generated_at = 1_800_000_000_000;
         let base = maho_ai::providers::faux::faux_provider(
             maho_ai::providers::faux::RegisterFauxProviderOptions {

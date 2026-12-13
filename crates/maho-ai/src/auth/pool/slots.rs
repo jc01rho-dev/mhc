@@ -1490,6 +1490,7 @@ mod tests {
             .and_then(|accounts| accounts.first_mut())
         {
             account.access = Some("access".into());
+            account.extra.remove("signedOut");
         }
         assert!(!is_signed_out_registration(Some(&pooled)));
         assert!(!is_signed_out_registration(Some(&oauth_pool(

@@ -159,7 +159,7 @@ pub fn classify_sdk_error(error: &Value) -> SdkErrorClassification {
     }
     // A refused prompt names a limit, so this runs before the rate-limit wording below can claim it (senpi#8071).
     if matches(
-        r"(?-u)\bprompt (?:is )?too long\b|\bcontext[_ ]length[_ ]exceeded\b|fixed request overhead\b.*compaction cannot reduce it",
+        r"(?-u)\bprompt (?:is )?too long\b|\bcontext[_ ]length[_ ]exceeded\b|fixed request overhead\b(?u:.*)compaction cannot reduce it",
         &text,
     ) {
         return result(ContextOverflow, false);
