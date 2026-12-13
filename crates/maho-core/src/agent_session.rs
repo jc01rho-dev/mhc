@@ -861,6 +861,9 @@ struct AgentSessionState {
     pending_bash_messages: Vec<maho_agent::harness::messages::BashExecutionMessage>,
     pending_next_turn_messages: Vec<AgentMessage>,
     pending_custom_messages: Vec<maho_agent::harness::messages::CustomMessage>,
+    /// senpi `_modelSwitchMarkers`: the fallback switch notes waiting for the next request boundary
+    /// (senpi#6524). Written right before a request starts, so the answering model reads them.
+    model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers,
     extension_event_signal: Option<maho_ext_api::AbortSignal>,
     compaction_extension_signal: Option<maho_ext_api::AbortSignal>,
     branch_summary_abort_controller: Option<maho_ai::utils::abort::AbortController>,
@@ -4159,6 +4162,14 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
         Box::pin(async move {
             let inner = self.0.upgrade().ok_or("Session disposed")?;
             let session = AgentSession { inner };
+            // senpi#6524: the note names the model in force before the switch, so the answering model
+            // reads which model it is.
+            let from = Some(format!(
+                "{}/{}",
+                session.model().provider,
+                session.model().id
+            ));
+            let to = format!("{}/{}", model.provider, model.id);
             session
                 .switch_model_with_thinking(
                     model,
@@ -4173,6 +4184,17 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
                     None,
                 )
                 .await?;
+            session.record_model_switch_marker(
+                crate::model_switch_marker::ModelSwitchMarkerDetails {
+                    from,
+                    to,
+                    reason: if revert {
+                        crate::model_switch_marker::ModelSwitchReason::FallbackRevert
+                    } else {
+                        crate::model_switch_marker::ModelSwitchReason::Fallback
+                    },
+                },
+            );
             Ok(())
         })
     }
@@ -4913,6 +4935,7 @@ impl AgentSession {
             pending_bash_messages: Vec::new(),
             pending_next_turn_messages: Vec::new(),
             pending_custom_messages: Vec::new(),
+            model_switch_markers: crate::model_switch_marker::PendingModelSwitchMarkers::default(),
             extension_event_signal: None,
             compaction_extension_signal: None,
             branch_summary_abort_controller: None,
@@ -8410,22 +8433,25 @@ impl AgentSession {
         {
             let model = self.model();
             let resolved = self.get_compaction_settings(Some(&model))?;
-            if self
-                .get_context_usage()
-                .and_then(|usage| usage.tokens)
-                .is_some_and(|tokens| {
-                    tokens.saturating_add(text.len().div_ceil(4) as u64)
-                        > model
-                            .context_window
-                            .saturating_sub(if resolved.reserve_scaling_enabled {
-                                crate::compaction::compaction::resolve_reserve_tokens(
-                                    model.context_window as f64,
-                                    resolved.reserve_tokens as f64,
-                                ) as u64
-                            } else {
-                                resolved.reserve_tokens as u64
-                            })
-                })
+            // senpi#3159: admission measures the context without trusted usage plus the request prefix,
+            // so a large system prompt or tool schema set cannot slip past the provider window. An
+            // undeclared window is unknown and admits the turn, as senpi's pre-prompt check does. A
+            // transcript message that cannot be serialized fails the prompt here, as it fails the final
+            // provider admission.
+            if model.context_window > 0
+                && self
+                    .estimate_pre_prompt_context_tokens()?
+                    .saturating_add(text.len().div_ceil(4) as u64)
+                    > model
+                        .context_window
+                        .saturating_sub(if resolved.reserve_scaling_enabled {
+                            crate::compaction::compaction::resolve_reserve_tokens(
+                                model.context_window as f64,
+                                resolved.reserve_tokens as f64,
+                            ) as u64
+                        } else {
+                            resolved.reserve_tokens as u64
+                        })
             {
                 let Some(result) = race_prep_abort(
                     &prep_signal,
@@ -8689,6 +8715,11 @@ impl AgentSession {
         // allows it and a configured fallback chain can take over.
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        // senpi#6524: a switch recorded at this turn's start (or while idle) is written before the
+        // request it answers.
+        if !self.is_streaming() {
+            self.flush_model_switch_markers();
+        }
         self.state().required_compaction_admission_error = None;
         let title_prompt = match options.session_title_prompt {
             Some(SessionTitlePrompt::Disabled) => None,
@@ -8838,26 +8869,13 @@ impl AgentSession {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| error.to_string())?;
             let messages = crate::messages::filter_context_excluded_messages(messages);
-            let estimate = crate::compaction::estimate_context_tokens(&messages);
-            let compacted = self.with_session_manager(|manager| {
-                manager
-                    .latest_current_branch_entry_id("compaction", None)
-                    .is_some()
-            });
-            let tokens = if compacted {
-                messages
-                    .iter()
-                    .map(crate::compaction::estimate_tokens)
-                    .sum()
-            } else {
-                estimate.tokens
-            };
-            // The token comparison below is byte-for-byte the old verdict (it saturates where
-            // `should_compact` subtracts in f64, which matters on a window smaller than the
-            // reserve). The second term is the media safety bound from the compaction policy,
-            // consulted only when there is media at all, so it can only turn false into true.
+            let (tokens, media_bytes) = self.final_admission_measure(&messages);
+            // The token comparison saturates where `should_compact` subtracts in f64, which matters on a
+            // window smaller than the reserve. The second term is the media safety bound from the
+            // compaction policy, consulted only when there is media at all, so it can only turn false into
+            // true.
             Ok(tokens > model.context_window.saturating_sub(reserve)
-                || estimate.media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
+                || media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
         };
         if !oversized()? {
             return Ok(());
@@ -10930,6 +10948,114 @@ impl AgentSession {
         ))
     }
 
+    /// The system prompt and tool schemas the next provider request carries ahead of the transcript
+    /// (senpi#3159).
+    pub fn request_prefix(&self) -> crate::compaction::RequestPrefix {
+        crate::compaction::RequestPrefix {
+            system_prompt: self.system_prompt(),
+            tools: self
+                .agent
+                .state()
+                .tools()
+                .iter()
+                .map(|tool| tool.tool.clone())
+                .collect(),
+        }
+    }
+
+    /// The request prefix's token estimate (senpi#3159), taken only when a figure needs it.
+    fn request_prefix_tokens(&self) -> u64 {
+        self.request_prefix().estimate_tokens()
+    }
+
+    /// Whether the newest provider usage in `messages`, at `last_usage_index`, still measures the next
+    /// request (senpi#3159): no compaction or context edit on the branch came after it. A usage the
+    /// session file does not hold is trusted only while the branch has neither, as senpi's branch walk
+    /// decides. Trusted usage already includes the request prefix, so it must not be counted a second
+    /// time.
+    fn prefix_included_in_usage(
+        &self,
+        messages: &[Value],
+        last_usage_index: Option<usize>,
+    ) -> bool {
+        let Some(usage_message) = last_usage_index.and_then(|index| messages.get(index)) else {
+            return false;
+        };
+        self.with_session_manager(|manager| {
+            let usage_order = manager
+                .message_entry_position(usage_message)
+                .map(|(_, order)| order);
+            !["compaction", "context_edit"].iter().any(|kind| {
+                manager
+                    .latest_current_branch_entry_id(kind, None)
+                    .and_then(|id| manager.entry_order(&id))
+                    .is_some_and(|order| usage_order.is_none_or(|usage| order > usage))
+            })
+        })
+    }
+
+    /// senpi `_estimatePrePromptContextTokens`: the context size admission measures before a request.
+    /// Trusted usage stands; without it the counted messages are summed with the request prefix, which
+    /// is counted exactly once (senpi#3159).
+    fn estimate_pre_prompt_context_tokens(&self) -> Result<u64, String> {
+        let messages = self.context_message_values()?;
+        let estimate = crate::compaction::estimate_context_tokens(&messages);
+        if self.prefix_included_in_usage(&messages, estimate.last_usage_index) {
+            return Ok(estimate.tokens);
+        }
+        Ok(crate::compaction::estimate_unmeasured_context_tokens(
+            &messages,
+            self.request_prefix_tokens(),
+        ))
+    }
+
+    /// What the final provider admission measures over `messages` (the transcript, this turn's
+    /// additions and the late queued input). Once a compaction is on the branch it counts the messages,
+    /// trusting no provider usage past one (the fork's rule, kept from before senpi#3159); otherwise the
+    /// trailing estimate over the newest usage. A figure no usage measured gains the request prefix once
+    /// (senpi#3159). Returns `(tokens, media_bytes)`.
+    fn final_admission_measure(&self, messages: &[Value]) -> (u64, usize) {
+        let estimate = crate::compaction::estimate_context_tokens(messages);
+        let compacted = self.with_session_manager(|manager| {
+            manager
+                .latest_current_branch_entry_id("compaction", None)
+                .is_some()
+        });
+        let tokens = if compacted {
+            messages
+                .iter()
+                .map(crate::compaction::estimate_tokens)
+                .sum()
+        } else {
+            estimate.tokens
+        };
+        if compacted || estimate.last_usage_index.is_none() {
+            (
+                tokens.saturating_add(self.request_prefix_tokens()),
+                estimate.media_bytes,
+            )
+        } else {
+            (tokens, estimate.media_bytes)
+        }
+    }
+
+    /// What the recheck right before a retry continuation measures over the persisted context: the
+    /// trailing estimate over the newest usage, which stands here even when a compaction came after it
+    /// (the fork's rule, kept from before senpi#3159; senpi re-projects such a usage). A figure no usage
+    /// measured gains the request prefix once (senpi#3159).
+    fn pre_retry_context_tokens(&self) -> u64 {
+        let estimate = crate::compaction::estimate_context_tokens(
+            &crate::messages::filter_context_excluded_messages(
+                self.with_session_manager(|manager| manager.current_context().messages),
+            ),
+        );
+        if estimate.last_usage_index.is_none() {
+            estimate.tokens.saturating_add(self.request_prefix_tokens())
+        } else {
+            estimate.tokens
+        }
+    }
+
     fn threshold_compaction_settings(
         &self,
         model: &Model,
@@ -11196,6 +11322,7 @@ impl AgentSession {
                 && self.agent.signal().is_none()
                 && self.agent.has_queued_messages()
             {
+                self.flush_model_switch_markers();
                 if let Err(error) =
                     heap_future(|| self.agent.continue_with_queued_messages(Default::default()))
                         .await
@@ -11234,6 +11361,7 @@ impl AgentSession {
                     }),
                 }).await?;
                 if should_continue && can_continue && !self.state().user_aborted {
+                    self.flush_model_switch_markers();
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
                         self.settle_refused_continuation(error);
                         return Ok(());
@@ -11262,6 +11390,7 @@ impl AgentSession {
                 }
                 return Ok(());
             }
+            self.flush_model_switch_markers();
             if let Err(error) =
                 heap_future(|| self.agent.continue_with_queued_messages(Default::default())).await
             {
@@ -11339,6 +11468,7 @@ impl AgentSession {
                     let has_deferred = self.flush_post_compaction_deferred_messages();
                     if has_deferred && !self.state().user_aborted {
                         if let Err(error) = heap_future(|| {
+                            self.flush_model_switch_markers();
                             self.agent.continue_with_queued_messages(Default::default())
                         })
                         .await
@@ -11570,6 +11700,7 @@ impl AgentSession {
                         self.agent.set_messages(messages);
                         self.state().message_revision += 1;
                     }
+                    self.flush_model_switch_markers();
                     if let Err(error) =
                         heap_future(|| self.agent.continue_with_queued_messages(Default::default()))
                             .await
@@ -11676,6 +11807,7 @@ impl AgentSession {
                 {
                     if self.flush_post_compaction_deferred_messages() {
                         if let Err(error) = heap_future(|| {
+                            self.flush_model_switch_markers();
                             self.agent.continue_with_queued_messages(Default::default())
                         })
                         .await
@@ -12080,12 +12212,7 @@ impl AgentSession {
                 },
                 ..crate::compaction::settings::default_compaction_settings()
             };
-            let context_tokens = crate::compaction::estimate_context_tokens(
-                &crate::messages::filter_context_excluded_messages(
-                    self.with_session_manager(|manager| manager.current_context().messages),
-                ),
-            )
-            .tokens;
+            let context_tokens = self.pre_retry_context_tokens();
             if compaction_settings.enabled
                 && crate::compaction::should_compact(
                     context_tokens as f64,
@@ -12150,6 +12277,9 @@ impl AgentSession {
                 },
             );
             deferred_by_retry = plan.options.defer_queued_messages == Some(true);
+            // senpi `_continueAgentAfterCurrentRun` (senpi#6524): the fallback switch this retry made is
+            // written before the request the fallback model answers.
+            self.flush_model_switch_markers();
             // Match the primary prompt's heap boundary: retry continuations also embed the
             // large agent loop future. Keep ownership here so the watchdog still aborts and
             // awaits this same run rather than dropping it or detaching its completion.
@@ -12956,6 +13086,17 @@ impl AgentSession {
             })?;
         }
         self.state().pending_model_switch = None;
+        // A model the retry engine did not pick (the person's, an extension's or a restored one) now
+        // answers, so a pending switch note would name the wrong model.
+        if !models_are_equal(Some(&previous), Some(&model))
+            && !matches!(
+                source,
+                maho_ext_api::ModelSelectSource::Fallback
+                    | maho_ext_api::ModelSelectSource::FallbackRevert
+            )
+        {
+            self.drop_model_switch_markers();
+        }
         self.state().current_service_tier = resolve_service_tier(
             &model,
             self.scoped_models()
@@ -18638,6 +18779,9 @@ impl AgentSession {
     }
 
     fn run_before_session_replace(&self) {
+        // senpi builds a new AgentSession for the next session, so the replaced one's pending switch
+        // notes never reach it; the fork keeps this one, so it drops them here.
+        self.drop_model_switch_markers();
         let listeners: Vec<_> = lock(&self.before_session_replace)
             .iter()
             .map(|(_, listener)| listener.clone())
@@ -19460,6 +19604,7 @@ impl AgentSession {
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        self.flush_model_switch_markers();
         if let Err(error) = self
             .agent
             .continue_with_queued_messages(Default::default())
@@ -19530,7 +19675,7 @@ impl AgentSession {
                 };
                 crate::compaction::get_last_assistant_usage(&branch[boundary + 1..]).is_none()
             });
-        let tokens = if stale_usage {
+        let mut tokens = if stale_usage {
             messages
                 .iter()
                 .map(crate::compaction::estimate_tokens)
@@ -19538,6 +19683,11 @@ impl AgentSession {
         } else {
             estimate.tokens
         };
+        // senpi#3159: a figure no provider usage measured lacks the request prefix, which the
+        // continuation's request still carries; usage already includes it.
+        if stale_usage || estimate.last_usage_index.is_none() {
+            tokens = tokens.saturating_add(self.request_prefix_tokens());
+        }
         // Media the token estimate cannot see: an image is charged ~1,200 tokens whatever its payload,
         // so a screenshot-heavy context stays under the window while holding hundreds of megabytes of
         // base64. This gate must still try to compact it before another request copies that payload.
@@ -21577,6 +21727,11 @@ impl AgentSession {
         self.hydrate_runtime_messages_for_run_offloaded().await;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
+        // senpi `_promptAgent` (senpi#6524): a switch noted while idle is written before the request
+        // an extension message starts.
+        if !self.is_streaming() {
+            self.flush_model_switch_markers();
+        }
         // Boxed: the agent run and its retry/compaction recovery futures are large enough that
         // holding them inline in this frame overflows a 2 MiB runtime thread stack.
         Box::pin(
@@ -22723,6 +22878,38 @@ impl AgentSession {
             }
         }
         Ok(())
+    }
+
+    /// senpi#6524: queue the fallback switch note for the next request-start flush.
+    pub fn record_model_switch_marker(
+        &self,
+        details: crate::model_switch_marker::ModelSwitchMarkerDetails,
+    ) {
+        let mut state = self.state();
+        state
+            .model_switch_markers
+            .record(&details, maho_ai::utils::diagnostics::now_ms());
+    }
+
+    /// senpi `_flushModelSwitchMarkers`: writes the fallback switch notes before a request starts, so
+    /// the answering model reads which model it is. A note that cannot be appended is reported on
+    /// stderr rather than dropped silently.
+    pub fn flush_model_switch_markers(&self) {
+        let mut pending = std::mem::take(&mut self.state().model_switch_markers);
+        pending.flush(|message| {
+            if let Err(error) = self.append_extension_custom_message(message) {
+                crate::output_guard::maho_write_stderr(&format!(
+                    "model switch note was not written: {error}\n"
+                ));
+            }
+        });
+    }
+
+    /// Drops the switch notes still waiting for a request: the session they describe was replaced, or a
+    /// model the retry engine did not pick now answers, so a note would tell the next model the wrong
+    /// thing.
+    fn drop_model_switch_markers(&self) {
+        self.state().model_switch_markers = Default::default();
     }
 
     fn append_extension_custom_message(
