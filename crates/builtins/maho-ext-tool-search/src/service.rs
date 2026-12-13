@@ -262,7 +262,7 @@ impl ToolSearchService {
             crate::activation_history::activation_markers_add,
         );
         let markers = crate::activation_history::activation_markers_of(&state);
-        Ok(self.rehydrate_markers(&markers, &catalog)?)
+        self.rehydrate_markers(&markers, &catalog)
     }
     fn rehydrate_markers(
         &mut self,

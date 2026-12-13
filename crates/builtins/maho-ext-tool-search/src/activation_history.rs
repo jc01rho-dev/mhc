@@ -14,8 +14,10 @@ const PROMOTIONS_KEY: &str = "promotions";
 /// The fold's `'static` address keys its state in the session's history memo (upstream: the exported reducer object).
 /// Nothing is read from it; it exists to be stable, and it is not a zero-sized type so the linker cannot fold its
 /// address onto another static's.
-pub struct ActivationMarkers(u8);
-pub static ACTIVATION_MARKERS: ActivationMarkers = ActivationMarkers(0);
+pub struct ActivationMarkers {
+    pub identity: u8,
+}
+pub static ACTIVATION_MARKERS: ActivationMarkers = ActivationMarkers { identity: 0 };
 
 /// The key the fold's state lives under: its own address, like a `'static` reducer's.
 pub fn activation_markers_key() -> usize {
