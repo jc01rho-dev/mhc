@@ -1,6 +1,9 @@
 #![cfg(unix)]
 
-use maho_ext_anthropic_subscription::session_stream::{ResidentInput, SessionRegistry};
+use maho_ext_anthropic_subscription::{
+    continuity_turn_cost::ContinuityTurnCost,
+    session_stream::{ResidentInput, SessionRegistry},
+};
 use serde_json::json;
 use std::{collections::BTreeMap, os::unix::fs::PermissionsExt};
 
@@ -600,6 +603,64 @@ async fn a_successful_turn_carries_its_cache_bill_on_the_continuity_observation(
 }
 
 #[tokio::test]
+async fn each_completed_turn_emits_its_own_staged_decision_with_its_own_cache_bill() {
+    let directory = tempfile::tempdir().expect("dir");
+    let executable = directory.path().join("claude");
+    std::fs::write(&executable, "#!/usr/bin/python3\nimport json,sys\nturns=0\nfor line in sys.stdin:\n f=json.loads(line)\n if f['type']=='control_request':\n  print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':f['request_id'],'response':{}}}),flush=True)\n else:\n  turns+=1\n  print(json.dumps({'type':'user','isReplay':True,'uuid':f['uuid']}),flush=True)\n  print(json.dumps({'type':'assistant','uuid':'assistant-'+f['uuid'],'parent_tool_use_id':None}),flush=True)\n  print(json.dumps({'type':'result','subtype':'success','user_message_uuid':f['uuid'],'num_turns':turns,'usage':{'input_tokens':turns,'cache_read_input_tokens':1000*turns,'cache_creation_input_tokens':10*turns}}),flush=True)\n").expect("script");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("permissions");
+    let environment = BTreeMap::new();
+    let custom = BTreeMap::new();
+    let mut registry = SessionRegistry::default();
+    let options = json!({"cwd":directory.path()});
+    for (index, kind) in ["bootstrap", "delta"].into_iter().enumerate() {
+        let messages: Vec<_> = (0..=index)
+            .map(|i| json!({"role":"user","content":format!("turn {i}")}))
+            .collect();
+        let context = json!({"messages":messages});
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            registry.turn(
+                ResidentInput {
+                    session: "session",
+                    account: "default",
+                    model: "model",
+                    context: &context,
+                    options: &options,
+                    executable: &executable,
+                    environment: &environment,
+                    auth_lane: "ambient",
+                    custom: &custom,
+                    tool_note: None,
+                    now: index as u64,
+                    transcript_available: true,
+                    signal: None,
+                    credential_digest: None,
+                    context_window: 0,
+                },
+                |_| {},
+            ),
+        )
+        .await
+        .expect("bounded turn")
+        .expect("resident turn");
+        let turns = index as u64 + 1;
+        let observation = &registry.last_decisions["session"];
+        assert_eq!(observation.kind, kind);
+        assert_eq!(
+            observation.cost,
+            ContinuityTurnCost {
+                cache_read: Some(1000 * turns),
+                cache_write: Some(10 * turns),
+                input_tokens: Some(turns),
+                num_turns: Some(turns),
+            }
+        );
+    }
+    registry.close_all().await.expect("reaped");
+}
+
+#[tokio::test]
 async fn a_restored_binding_for_another_model_is_observed_as_an_expected_rebuild() {
     use maho_ext_anthropic_subscription::{session_continuity::Snapshot, session_sync};
     let directory = tempfile::tempdir().expect("directory");
@@ -720,7 +781,10 @@ async fn a_failed_attempt_is_observed_as_failed_not_flatten() {
     .await
     .expect("bounded turn");
     assert!(result.is_err());
-    assert_eq!(registry.last_decisions["session"].kind, "failed");
+    let observation = &registry.last_decisions["session"];
+    assert_eq!(observation.kind, "failed");
+    assert_eq!(observation.cost, ContinuityTurnCost::default());
+    assert_eq!(observation.expected_rebuild, None);
 }
 
 #[tokio::test]

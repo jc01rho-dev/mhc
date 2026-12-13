@@ -1,5 +1,6 @@
 use crate::{
     session_continuity::{ContinuityInput, Decision},
+    session_observability::StagedDecision,
     session_reattach::BindingStore,
     session_registry::{CreateEntry, SESSION_REGISTRY_MAX_ENTRIES, SessionEntry},
 };
@@ -498,38 +499,48 @@ impl SessionRegistry {
         let diverged_path = (result.is_ok() && kind != "delta" && reason == "assistant_rewritten")
             .then_some(pending_diverged_path)
             .flatten();
-        // senpi#1976: a flatten the session asked for is labelled, and the turn's cache bill rides on the observation.
+        // senpi#1976: a flatten the session asked for is labelled.
         let expected_rebuild = (result.is_ok()
             && kind == "flatten"
             && crate::session_observability::is_expected_rebuild(reason))
         .then_some(true);
-        let cost = result
-            .as_ref()
-            .map(|turn| crate::continuity_turn_cost::continuity_turn_cost(&turn.messages))
-            .unwrap_or_default();
-        self.last_decisions.insert(
-            input.session.into(),
-            crate::session_observability::Observation {
-                // Every attempt failed: the terminal observation is `failed`, not `flatten`; nothing was re-sent and the
-                // retry checkpoint still resumes the lineage.
-                kind: if result.is_err() { "failed" } else { kind }.into(),
-                reason: result.as_ref().err().map_or_else(
-                    || reason.into(),
-                    |error| crate::session_continuity::sanitize_reason(&error.to_string()),
-                ),
-                delta_messages: delta,
-                payload_bytes: cold
-                    .then(|| crate::prompt_directive_dedupe::serialized_payload_bytes(&blocks)),
-                collapsed_directives: None,
-                session_id: Some(input.session.into()),
-                settings_source: None,
-                seat: Some(seat.clone()),
-                seat_changed,
-                diverged_path,
-                expected_rebuild,
-                cost,
-            },
-        );
+        let observation = crate::session_observability::Observation {
+            // Every attempt failed: the terminal observation is `failed`, not `flatten`; nothing was re-sent and the
+            // retry checkpoint still resumes the lineage.
+            kind: if result.is_err() { "failed" } else { kind }.into(),
+            reason: result.as_ref().err().map_or_else(
+                || reason.into(),
+                |error| crate::session_continuity::sanitize_reason(&error.to_string()),
+            ),
+            delta_messages: delta,
+            payload_bytes: cold
+                .then(|| crate::prompt_directive_dedupe::serialized_payload_bytes(&blocks)),
+            collapsed_directives: None,
+            session_id: Some(input.session.into()),
+            settings_source: None,
+            seat: Some(seat.clone()),
+            seat_changed,
+            diverged_path,
+            expected_rebuild,
+            ..Default::default()
+        };
+        match &result {
+            // A completed attempt emits its staged decision once, carrying the turn's cache bill (senpi#1976); an attempt
+            // that failed staged nothing, so its terminal observation carries no bill.
+            Ok(turn) => StagedDecision::new(observation).emit(
+                crate::continuity_turn_cost::continuity_turn_cost(&turn.messages),
+                || {},
+                |decided| {
+                    self.last_decisions
+                        .insert(input.session.into(), decided.clone());
+                },
+                |_| {},
+            ),
+            Err(_) => {
+                self.last_decisions
+                    .insert(input.session.into(), observation);
+            }
+        }
         if result.is_err()
             || self.entries.get(input.session).is_some_and(|entry| {
                 entry.pump.state == crate::session_registry_state::SessionState::Closed
