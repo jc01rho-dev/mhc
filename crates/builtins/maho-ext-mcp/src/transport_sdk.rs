@@ -1039,7 +1039,7 @@ impl McpClient {
             message
                 .get("id")
                 .is_some()
-                .then(|| route.log_level.as_deref())
+                .then_some(route.log_level.as_deref())
                 .flatten(),
         );
         if message.get("id").is_none()
