@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::reply_language_request::read_reply_language_request;
 use crate::tool_result_user_words::{follower_message, tool_result_user_words};
 
 /// Harness text (tool output, notices, summaries) since the user's last message that earns a note.
@@ -200,6 +201,14 @@ const REPLY_LANGUAGE_NAMES: &[&str] = &[
     "Cyrillic script",
     "Arabic script",
     "Devanagari script",
+    "English",
+    "French",
+    "German",
+    "Spanish",
+    "Russian",
+    "Portuguese",
+    "Italian",
+    "Vietnamese",
 ];
 
 /// senpi `advance`: a noted message replaces one side of the state; a plain message advances

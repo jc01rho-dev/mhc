@@ -2707,7 +2707,10 @@ impl SessionManager {
         }
         if let Some(fields) = &reply_language {
             if let Some(user_language) = &fields.user_language {
-                entry.insert("userLanguage".to_owned(), Value::from(user_language));
+                entry.insert(
+                    "userLanguage".to_owned(),
+                    Value::from(user_language.as_str()),
+                );
             }
             if let Some(requested) = fields.user_language_requested {
                 entry.insert("userLanguageRequested".to_owned(), Value::from(requested));

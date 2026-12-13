@@ -211,7 +211,6 @@ fn truncate_request_to_budget(messages: &[Value], target: u64) -> Option<Vec<Val
     if estimate_wire_tokens(request) <= target {
         return None;
     }
-    let full = full.as_str();
     let mut text = full.as_str();
     let mut already_cut = 0;
     if let Some((prefix, suffix)) = full.rsplit_once("\n\n[... ")
