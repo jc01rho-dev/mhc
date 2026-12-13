@@ -20,7 +20,7 @@ tokio = { version = "=1.52.3", features = ["time", "sync", "rt", "macros", "proc
 nix = { version = "=0.28.0", features = ["signal"] }
 
 [dev-dependencies]
-tokio = { version = "=1.52.3", features = ["test-util"] }
+tokio = { version = "=1.52.3", features = ["test-util", "net"] }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 maho-core = { path = "../maho-core" }
 serde_json = "=1.0.157"
