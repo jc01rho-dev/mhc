@@ -3555,9 +3555,21 @@ pub async fn report_tool_result_with(
         usage: None,
     };
     let mut failures: Vec<maho_ext_api::ReportedToolResultFailure> = Vec::new();
+    // The inner dispatch returns `Err` only for a stale runtime or a handler that replaced the event kind. A reported
+    // result must still answer (senpi#7232: the call never rejects for it), so the failure is listed and `result` stays
+    // `None` rather than fabricating a change.
     let result = {
-        let sink = |failure: maho_ext_api::ReportedToolResultFailure| failures.push(failure);
-        runner.emit_tool_result_inner(event, Some(&sink)).await
+        let mut sink = |failure: maho_ext_api::ReportedToolResultFailure| failures.push(failure);
+        match runner.emit_tool_result_inner(event, Some(&mut sink)).await {
+            Ok(result) => result,
+            Err(error) => {
+                failures.push(maho_ext_api::ReportedToolResultFailure {
+                    extension_path: String::new(),
+                    error: error.message.clone(),
+                });
+                None
+            }
+        }
     };
     maho_ext_api::ReportedToolResultOutcome {
         tool_call_id,
