@@ -360,11 +360,12 @@ async fn skills_from_a_second_root_keep_their_own_provenance_and_first_seen_orde
         });
     assert_eq!(order, expected, "first-seen order of the skills themselves");
     assert_eq!(order.len(), 2, "exactly one entry per root: {roots:?}");
-    // Every entry keeps the kind its own root resolved with, and a project root. The explicitly listed root is
-    // `ProjectSelected`; the `.agents` root the manager found by itself is `ProjectAuto`.
+    // Every entry keeps the kind its own root resolved with, and a project root. Both roots here sit under the
+    // temp dir, so the explicitly listed one resolves as a user root and the auto-discovered `.agents` one as a
+    // project root — and the two kinds differ, which is exactly why the key carries the kind.
     for root in roots {
         let expected_kind = if root.selected_root == selected {
-            crate::skill_access::SkillProvenanceKind::ProjectSelected
+            crate::skill_access::SkillProvenanceKind::User
         } else {
             crate::skill_access::SkillProvenanceKind::ProjectAuto
         };

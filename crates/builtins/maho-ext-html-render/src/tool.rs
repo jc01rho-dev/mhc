@@ -180,6 +180,9 @@ pub async fn write_page_exclusively(
                 file.write_all(prepared.as_bytes())
                     .await
                     .map_err(|error| error.to_string())?;
+                // The path must not be handed back before its body is durable: a caller that reads it at once
+                // (the `show_html_page` result text, a test) would otherwise race this write and see an empty page.
+                file.flush().await.map_err(|error| error.to_string())?;
                 return Ok(path);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
