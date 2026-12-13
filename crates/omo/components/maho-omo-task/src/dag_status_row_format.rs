@@ -164,6 +164,12 @@ pub fn run_rows_with_options(
     if failed > 0 {
         counts.push(format!("{failed} failed"));
     }
+    if let Some(owed) = &run.outstanding_stop {
+        counts.push(format!(
+            "stop owed ({} live; cancel again)",
+            owed.live_task_ids.len()
+        ));
+    }
     let paused = run.status.as_str() == "paused";
     let is_alive = |pid| {
         options
