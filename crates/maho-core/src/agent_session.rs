@@ -7413,6 +7413,7 @@ impl AgentSession {
         // the first wake takes the sender out; dropping the cell drops whatever remains and closes
         // the caller's admission wait instead of leaving it hanging.
         let first_admission = Arc::new(std::sync::Mutex::new(first_admission));
+        let admission_cell = Arc::clone(&first_admission);
         let resume_result = self
             .engine_turn_release
             .resume(
@@ -7421,7 +7422,7 @@ impl AgentSession {
                     let session = sender.clone();
                     let guard = admitted.clone();
                     let fired = Arc::clone(&fired);
-                    let first_admission = Arc::clone(&first_admission);
+                    let first_admission = Arc::clone(&admission_cell);
                     async move {
                         let delivered = session
                             .send_released_wake(message, source, notice_ids, guard)
