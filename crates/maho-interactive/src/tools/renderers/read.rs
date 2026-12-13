@@ -171,7 +171,7 @@ pub fn get_compact_read_classification(
 }
 
 /// Transcript projection asks on every frame, so each directory is probed at most once per cwd
-/// and temp root (`core/tools/renderers/skill-read-path.ts`, senpi#4405).
+/// and temp root (senpi#4405).
 static SKILL_ROOT_CACHE: LazyLock<Mutex<HashMap<(PathBuf, PathBuf, PathBuf), Option<PathBuf>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const SKILL_ROOT_CACHE_LIMIT: usize = 2048;
@@ -386,9 +386,9 @@ impl ToolRenderers for ReadRenderers {
     }
 }
 
-/// senpi#4405 (`4405-skill-root-temp-ancestor.test.ts`): the skill-root walk must not adopt a
-/// SKILL.md that sits at or above the temp root, and must not reuse a root found under an earlier
-/// temp root. The third case keeps labelling a file inside a genuine skill under the temp root.
+/// senpi#4405: the skill-root walk must not adopt a SKILL.md that sits at or above the temp
+/// root, and must not reuse a root found under an earlier temp root. The fourth case keeps
+/// labelling a file inside a genuine skill under the temp root.
 #[cfg(test)]
 mod skill_root_tests {
     use super::*;
