@@ -5,9 +5,7 @@ use crate::walk::Candidate;
 use crate::{GrepMatch, GrepMode, GrepOptions};
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcher;
-use grep_searcher::{
-    BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch,
-};
+use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
@@ -40,7 +38,6 @@ struct Collector<'a> {
     matching: u32,
     budget: u32,
     overflow: bool,
-    binary: bool,
 }
 
 impl Collector<'_> {
@@ -124,13 +121,6 @@ impl Sink for Collector<'_> {
         Ok(true)
     }
 
-    fn finish(&mut self, _: &Searcher, finish: &SinkFinish) -> io::Result<()> {
-        // The searcher reports the first binary byte here, whatever mode stopped it first. A NUL anywhere makes
-        // the file binary, so matches collected before it are discarded by the caller.
-        self.binary = finish.binary_byte_offset().is_some();
-        Ok(())
-    }
-
     fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> io::Result<bool> {
         self.matcher.cancel.check(Checkpoint::Sink)?;
         let line = context.line_number().unwrap() as u32;
@@ -146,6 +136,35 @@ impl Sink for Collector<'_> {
         }
         Ok(true)
     }
+}
+
+/// Every byte the searcher reads passes through here, so a NUL is seen in the same single pass as the search.
+struct NulTracking<R> {
+    inner: R,
+    nul: bool,
+}
+
+impl<R: Read> Read for NulTracking<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        if !self.nul && memchr::memchr(0, &buffer[..read]).is_some() {
+            self.nul = true;
+        }
+        Ok(read)
+    }
+}
+
+/// The rest of a file a search stopped early on (a Files-mode hit, a full budget), read through a fixed buffer
+/// only to find a NUL: a NUL anywhere makes the whole file binary, even past where the search stopped.
+fn drain_for_nul<R: Read>(reader: &mut NulTracking<R>, cancel: &CancelToken) -> io::Result<()> {
+    let mut buffer = vec![0_u8; 64 * 1024];
+    while !reader.nul {
+        cancel.check(Checkpoint::Read)?;
+        if reader.read(&mut buffer)? == 0 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Streams the file through grep-searcher's fixed line buffer, so memory stays
@@ -176,9 +195,12 @@ pub(super) fn search_reader(
         matching: 0,
         budget,
         overflow: false,
-        binary: false,
     };
     let content = options.mode() == GrepMode::Content;
+    let mut reader = NulTracking {
+        inner: reader,
+        nul: false,
+    };
     SearcherBuilder::new()
         .line_number(true)
         .before_context(if content {
@@ -197,7 +219,14 @@ pub(super) fn search_reader(
         .memory_map(MmapChoice::never())
         .bom_sniffing(false)
         .build()
-        .search_reader(CheckedMatcher { inner: regex, cancel }, reader, &mut collector)?;
+        .search_reader(
+            CheckedMatcher { inner: regex, cancel },
+            &mut reader,
+            &mut collector,
+        )?;
+    // One pass: a search that stopped before EOF reads on only to look for a NUL, never to search again. Any
+    // matches collected before a NUL are dropped below, so a NUL anywhere skips the whole file in every mode.
+    drain_for_nul(&mut reader, cancel)?;
     cancel.check(Checkpoint::Finish)?;
     collector.rows.retain(|&line, row| {
         !row.is_context
@@ -208,7 +237,7 @@ pub(super) fn search_reader(
                 options.context_after.unwrap_or(0),
             )
     });
-    if collector.binary {
+    if reader.nul {
         return Ok(FileResult {
             binary: true,
             ..FileResult::default()
