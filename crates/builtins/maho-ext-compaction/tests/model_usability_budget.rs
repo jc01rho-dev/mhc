@@ -173,9 +173,13 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
         &restored.entries()[..transcript.len()],
         transcript.as_slice()
     );
-    let measured: u64 = restored
-        .build_context(None)
-        .messages
+    let restored_messages = restored.build_context(None).messages;
+    // The persisted checkpoint pins the first message, and the preview counted that same pin.
+    assert!(restored_messages.iter().any(|message| {
+        message.get("role").and_then(serde_json::Value::as_str) == Some("user")
+            && message.get("content").and_then(serde_json::Value::as_str) == Some("brief")
+    }));
+    let measured: u64 = restored_messages
         .iter()
         .map(maho_core::compaction::compaction::estimate_tokens)
         .sum();

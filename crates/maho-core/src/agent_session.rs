@@ -518,6 +518,10 @@ pub struct PendingModelSwitch {
 pub struct SwitchFitCharge {
     pub downswitch: bool,
     pub live_context_tokens: u64,
+    /// The ratio a held switch was admitted on (senpi `_pendingSwitchTokenScale`): the transcript
+    /// compaction leaves has no reported usage yet, so it is charged at this ratio. `None` derives
+    /// the ratio from `live_context_tokens`.
+    pub token_scale: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -9085,6 +9089,9 @@ impl AgentSession {
                 SwitchFitCharge {
                     downswitch: true,
                     live_context_tokens: measured,
+                    // The compacted transcript has no reported usage yet: charge it at the ratio
+                    // the switch was admitted on (senpi#3447).
+                    token_scale: Some(pending.switch_token_scale),
                 },
             )?;
             self.assert_model_usable_for_switch(&pending.model, admitted)?;
@@ -13360,6 +13367,12 @@ impl AgentSession {
         ))
     }
 
+    fn switch_charge_scale(&self, charge: SwitchFitCharge) -> f64 {
+        charge
+            .token_scale
+            .unwrap_or_else(|| self.switch_token_scale(charge.live_context_tokens))
+    }
+
     fn switch_token_scale(&self, live_context_tokens: u64) -> f64 {
         let messages = self.context_message_values().unwrap_or_default();
         let (summary_tokens, other_tokens) = context_token_parts(&messages);
@@ -13401,7 +13414,7 @@ impl AgentSession {
 
     fn switch_kept_first_message_tokens(&self, charge: SwitchFitCharge) -> u64 {
         if charge.downswitch {
-            self.kept_first_message_tokens(self.switch_token_scale(charge.live_context_tokens))
+            self.kept_first_message_tokens(self.switch_charge_scale(charge))
         } else {
             0
         }
@@ -13436,6 +13449,7 @@ impl AgentSession {
         .tokens;
         Ok(SwitchFitCharge {
             downswitch: true,
+            token_scale: None,
             live_context_tokens: self
                 .get_context_usage()
                 .and_then(|usage| usage.tokens)
@@ -13531,6 +13545,7 @@ impl AgentSession {
     ) -> Result<SwitchFitCharge, String> {
         let charged = |tokens: u64| SwitchFitCharge {
             downswitch: charge.downswitch,
+            token_scale: charge.token_scale,
             live_context_tokens: if charge.downswitch {
                 tokens
             } else {
@@ -13545,7 +13560,7 @@ impl AgentSession {
             .map(crate::compaction::compaction::estimate_tokens)
             .sum();
         let token_scale = if charge.downswitch {
-            self.switch_token_scale(charge.live_context_tokens)
+            self.switch_charge_scale(charge)
         } else {
             1.0
         };
@@ -14382,6 +14397,7 @@ impl AgentSession {
             SwitchFitCharge {
                 downswitch: resumed,
                 live_context_tokens: live,
+                token_scale: None,
             },
         )?;
         if after.live_context_tokens == live {

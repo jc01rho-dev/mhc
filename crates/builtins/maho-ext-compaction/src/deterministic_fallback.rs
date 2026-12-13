@@ -471,6 +471,10 @@ pub fn create_required_compaction_fallback(
     let brief_tokens = brief
         .as_ref()
         .map_or(0, |located| estimate_tokens(&located.brief.message));
+    // Only a brief that is still a plain message entry can sit in the retained suffix: the
+    // projection above keeps just the latest (synthetic) checkpoint and drops every earlier
+    // compaction entry, so a brief an earlier compaction pinned is never in the suffix and the new
+    // checkpoint always has to pin it again.
     let retained_brief_position = brief.as_ref().and_then(|located| {
         if located
             .holder

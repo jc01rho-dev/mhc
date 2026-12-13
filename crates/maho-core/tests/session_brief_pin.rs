@@ -1,6 +1,8 @@
 use maho_core::compaction::compaction::{estimate_tokens, find_cut_point, prepare_compaction};
 use maho_core::compaction::settings::default_compaction_settings;
-use maho_core::session_manager::SessionManager;
+use maho_core::session_manager::{
+    SessionManager, build_session_context, session_entry_to_context_messages,
+};
 use serde_json::{Value, json};
 
 const BRIEF: &str = "Task brief: map the command queue publication path and cite every move.";
@@ -168,25 +170,46 @@ fn keeps_an_oversized_brief_verbatim_and_shrinks_to_the_newest_turn() {
 
 #[test]
 fn a_first_prompt_left_out_of_the_projection_is_never_pinned() {
-    let mut manager = SessionManager::in_memory("", None, None);
-    manager.append_message(json!({"role":"user","content":"refused first prompt","timestamp":0}));
-    let kept =
-        manager.append_message(json!({"role":"user","content":"kept request","timestamp":1}));
-    let compaction = manager.append_compaction(
-        "summary",
-        kept["id"].as_str().expect("kept id"),
-        100,
-        None,
-        None,
-        None,
-    );
-    assert!(compaction.get("firstUserMessage").is_some());
-    let texts: Vec<String> = manager
-        .current_context()
+    let refused = user_entry("r0", None, "refused first prompt");
+    let kept = user_entry("k1", Some("r0"), "kept request");
+    let kept_messages = [json!({"role":"user","content":"kept request","timestamp":0})];
+    // The projection carries nothing for the first entry, so the brief is the next user message the
+    // model still sees, never the left-out prompt.
+    let rows: Vec<(&Value, &[Value])> = vec![(&refused, &[]), (&kept, &kept_messages)];
+    let located = maho_core::session_brief::find_session_brief(&rows).expect("brief");
+    assert_eq!(located.brief.entry_id, "k1");
+    assert_eq!(located.holder["id"], "k1");
+    // With every user message left out there is nothing to pin.
+    let only_refused: Vec<(&Value, &[Value])> = vec![(&refused, &[])];
+    assert!(maho_core::session_brief::find_session_brief(&only_refused).is_none());
+}
+
+#[test]
+fn a_compaction_projects_its_system_message_pin_and_summary_once_in_that_order() {
+    let entries = vec![
+        user_entry("b0", None, BRIEF),
+        assistant_entry("a0", "b0", "answer one"),
+        user_entry("u1", Some("a0"), "latest request"),
+        json!({"type":"compaction","id":"c1","parentId":"u1","timestamp":"2025-01-01T00:00:00.000Z",
+            "summary":"summary","firstKeptEntryId":"u1","tokensBefore":10,
+            "systemMessage":{"role":"custom","customType":"note","content":"system note","display":false},
+            "firstUserMessage":{"entryId":"b0","message":{"role":"user","content":BRIEF,"timestamp":0}}}),
+    ];
+    let compaction = entries.last().expect("compaction");
+    let roles: Vec<String> = session_entry_to_context_messages(compaction)
+        .iter()
+        .map(|message| message["role"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert_eq!(roles, ["custom", "user", "compactionSummary"]);
+    let context = build_session_context(&entries, None);
+    let context_roles: Vec<&str> = context
         .messages
         .iter()
-        .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-        .map(|message| message["content"].to_string())
+        .map(|message| message["role"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(texts.len(), 2);
+    assert_eq!(
+        context_roles,
+        ["custom", "user", "compactionSummary", "user"]
+    );
+    assert_eq!(brief_count(&context.messages), 1);
 }

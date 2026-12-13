@@ -17346,6 +17346,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
             crate::agent_session::SwitchFitCharge {
                 downswitch: true,
                 live_context_tokens: measured,
+                token_scale: None,
             },
         )
         .expect("fallback reduction");
@@ -21903,20 +21904,57 @@ mod request_prefix_admission {
     #[tokio::test]
     async fn switch_charges_the_kept_first_message_even_at_zero_live_tokens() {
         let session = keyed_test_session();
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text": "session brief ".repeat(2_000)}],
+                "timestamp":0
+            }));
+            let mut response = maho_ai::providers::faux::faux_assistant_message(
+                "earlier response",
+                Default::default(),
+            );
+            response.provider = "faux".to_owned();
+            response.model = "faux-1".to_owned();
+            manager.append_message(serde_json::to_value(response).expect("assistant"));
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text":"continue"}],
+                "timestamp":2
+            }));
+        });
+        session.rebuild_session_context().expect("seed context");
         let zero_charge = SwitchFitCharge {
             downswitch: true,
             live_context_tokens: 0,
+            token_scale: None,
         };
-        assert!(zero_charge.downswitch);
         let mut target = test_model();
         target.context_window = 272_000;
         let kept = session.switch_kept_first_message_tokens(zero_charge);
-        let no_charge = SwitchFitCharge::default();
-        assert_eq!(session.switch_kept_first_message_tokens(no_charge), 0);
+        assert!(
+            kept > 0,
+            "a downswitch charges the brief at zero live tokens"
+        );
+        assert_eq!(
+            session.switch_kept_first_message_tokens(SwitchFitCharge::default()),
+            0,
+            "an upswitch carries no first-message charge"
+        );
         let (budget, _) = session
             .model_budget_charged(&target, 0, false, kept)
             .expect("budget");
         assert_eq!(budget.kept_first_message_tokens, kept);
+        // A held switch charges the transcript compaction leaves at the ratio it was admitted on.
+        let admitted = SwitchFitCharge {
+            token_scale: Some(2.0),
+            ..zero_charge
+        };
+        assert_eq!(
+            session.switch_kept_first_message_tokens(admitted),
+            session.kept_first_message_tokens(2.0)
+        );
+        assert!(session.kept_first_message_tokens(2.0) > session.kept_first_message_tokens(1.0));
     }
 }
 
