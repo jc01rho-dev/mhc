@@ -923,6 +923,8 @@ impl RpcSessionBinding {
                 return Ok(());
             }
         }
+        let admitted = crate::prompt_answerer::without_answer_key(command);
+        let command: &serde_json::Value = &admitted;
         let line = serde_json::to_string(command).map_err(|error| error.to_string())?;
         if command["type"] == "extension_ui_response"
             && let Some(connection) = &connection

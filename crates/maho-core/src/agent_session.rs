@@ -319,6 +319,8 @@ pub enum PromptDisposition {
 pub struct KeptPersonPending {
     ended: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
+    /// Set by the one call that runs the kept input: a release and a run end racing on two tasks run it once.
+    fired: std::sync::atomic::AtomicBool,
     session: Arc<dyn Fn() -> Option<AgentSession> + Send + Sync>,
 }
 impl KeptPersonPending {
@@ -334,6 +336,18 @@ impl KeptPersonPending {
     fn maybe_run(&self) {
         if !self.ended.load(std::sync::atomic::Ordering::SeqCst)
             || !self.released.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        if self
+            .fired
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
         {
             return;
         }
@@ -9511,6 +9525,7 @@ impl AgentSession {
         let pending = Arc::new(KeptPersonPending {
             ended: std::sync::atomic::AtomicBool::new(false),
             released: std::sync::atomic::AtomicBool::new(false),
+            fired: std::sync::atomic::AtomicBool::new(false),
             session: self.weak_accessor(),
         });
         *lock(&self.stop_kept_person_input) = Some(Arc::clone(&pending));
@@ -10037,7 +10052,8 @@ impl AgentSession {
         }
         self.release_queued_deliveries(&self.queued_delivery_tickets(), "aborted");
         // senpi#7985: a kept person input of a person's Stop runs once this run ended and the Stop released it.
-        if let Some(pending) = lock(&self.stop_kept_person_input).clone() {
+        // Taken, not read: only the run this Stop ended counts, never a later abort of the same session.
+        if let Some(pending) = lock(&self.stop_kept_person_input).take() {
             pending.run_ended();
         }
     }
@@ -23203,6 +23219,7 @@ impl AgentSession {
         state
             .queued_messages
             .retain(|(queued_id, _)| *queued_id != delivered.queued_id);
+        state.person_queued_ids.remove(&delivered.queued_id);
         state.delivered_queued_ids.push_back(delivered.queued_id);
         if state.delivered_queued_ids.len() > 256 {
             state.delivered_queued_ids.pop_front();
@@ -23472,6 +23489,7 @@ impl AgentSession {
                     }
                     state.queued_input_order.remove(index);
                     state.queued_messages.retain(|(id, _)| id != queued_id);
+                    state.person_queued_ids.remove(queued_id);
                     QueuedInputChange::Removed
                 }
             }

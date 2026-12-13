@@ -1038,6 +1038,8 @@ async fn account_remove_next(
     // A single stored account is what the request authenticates as when the stream no longer rotates.
     let only = match remaining.as_slice() {
         [account] if !account.blocked => Some(serde_json::json!({"name":account.name})),
+        // A single blocked account leaves the request nothing to authenticate as.
+        [_] => Some(serde_json::Value::Null),
         _ => None,
     };
     let current = session.model();
@@ -1621,7 +1623,7 @@ async fn handle_session_command_with_sink(
                     }
                 }
             }).await;
-            if is_stop&&!outcome.interrupted{session.stop().await;}
+            // A stale or idle interrupt does nothing (it answers `interrupted: false`), a Stop intent included.
             let kept_ids=kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|input|input.client_message_ids.clone()).unwrap_or_default();
             let mut value=serde_json::to_value(outcome).map_err(|error|error.to_string());
             if let Ok(value)=&mut value&&is_stop{value["keptClientMessageIds"]=kept_ids.clone().into();}
@@ -2928,21 +2930,10 @@ impl RpcConnectionHandler {
         connection: Option<&str>,
         command: Option<&serde_json::Value>,
     ) -> bool {
-        let roles = self
-            .connection_roles
+        self.connection_roles
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if roles.has(
-            connection,
-            crate::custom_capability::INTERACTIVE_USER_CAPABILITY,
-        ) {
-            return true;
-        }
-        command.is_some_and(|command| command["origin"] == "person")
-            && roles.has(
-                connection,
-                crate::custom_capability::PERSON_INPUTS_CAPABILITY,
-            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .person_input(connection, command)
     }
     pub async fn handle_input_line_for_connection(
         &self,

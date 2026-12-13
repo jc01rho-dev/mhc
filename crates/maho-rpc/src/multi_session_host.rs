@@ -1016,21 +1016,10 @@ impl HostCore {
         connection: Option<&str>,
         command: &serde_json::Value,
     ) -> bool {
-        let roles = self
-            .connection_roles
+        self.connection_roles
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if roles.has(
-            connection,
-            crate::custom_capability::INTERACTIVE_USER_CAPABILITY,
-        ) {
-            return true;
-        }
-        command["origin"] == "person"
-            && roles.has(
-                connection,
-                crate::custom_capability::PERSON_INPUTS_CAPABILITY,
-            )
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .person_input(connection, Some(command))
     }
 
     /// Advertises `generation_handoff` only once a SIGUSR1 handler is actually installed (senpi
@@ -1079,7 +1068,6 @@ impl HostCore {
             crate::rpc_types::SESSION_MODEL_SCOPE_CAPABILITY,
             SESSION_HELD_CAPABILITY,
             RESUME_SESSION_CAPABILITY,
-            STOP_KEEP_PERSON_QUEUED_CAPABILITY,
             crate::prompt_answerer::PROMPT_ANSWERER_CAPABILITY,
             STREAM_START_TIMEOUT_STATE_CAPABILITY,
             ATTENDED_CAPABILITY,
@@ -1132,6 +1120,15 @@ impl HostCore {
         {
             capabilities.push(crate::custom_capability::PARK_CLAIM_CAPABILITY.into());
         }
+        // senpi#7985: a person's input is marked only on the in-process binding (`CURRENT_PERSON_INPUT`); a worker
+        // session never learns which of its queued inputs are a person's, so a worker host cannot keep them.
+        if self.workers.is_none()
+            && !capabilities
+                .iter()
+                .any(|capability| capability == STOP_KEEP_PERSON_QUEUED_CAPABILITY)
+        {
+            capabilities.push(STOP_KEEP_PERSON_QUEUED_CAPABILITY.into());
+        }
         if self.handover.get().is_some() {
             capabilities
                 .push(crate::host_handover_request::RUNTIME_IDENTITY_HANDOVER_CAPABILITY.into());
@@ -1173,6 +1170,10 @@ impl HostCore {
     }
     /// Routes one session record through the fanout (senpi `SessionEventWriter.enqueue`).
     fn route(&self, session_id: &str, owner: Option<&str>, record: serde_json::Value) {
+        // senpi#6545: a session's own answer counts as taken too, so a handler failing after it is not answered twice.
+        if record["type"] == "response" {
+            self.answered.taken(owner, record["id"].as_str());
+        }
         route_session_record(
             &self.fanout,
             &self.default_writer,
@@ -1338,6 +1339,7 @@ impl HostCore {
             hub.stream.forget(session_id);
         }
         self.presenters.dispose_session(session_id);
+        self.answerers.forget_session(session_id);
         self.fanout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3171,7 +3173,7 @@ impl HostCore {
                                     job: None,
                                 },
                                 worker.command(
-                                    value.clone(),
+                                    crate::prompt_answerer::without_answer_key(&value).into_owned(),
                                     connection.map(str::to_owned),
                                     self.declared_roles(connection),
                                 ),
@@ -4748,6 +4750,7 @@ impl HostCore {
         attach_only: bool,
     ) -> Result<serde_json::Value, OpenRefusal> {
         let requested = profile.clone();
+        let designated_answerer = profile.designated_answerer;
         let opened = workers
             .open_session(
                 profile,
@@ -4908,10 +4911,21 @@ impl HostCore {
         let state = worker
             .snapshot()
             .map_or_else(|| serde_json::json!({}), |snapshot| snapshot.state);
+        // senpi#7572: a worker run's opener becomes its answerer exactly as an in-process run's does, so the
+        // answerer gate in front of the worker has a run to admit against; the reply carries the key once.
+        if !attached {
+            self.answerers.open(
+                &handle,
+                connection,
+                designated_answerer
+                    .unwrap_or(crate::prompt_answerer::DESIGNATED_ANSWERER_BY_DEFAULT),
+            );
+        }
         let mut data = serde_json::json!({"sessionId":handle,"state":state});
         if attached {
             data["attached"] = true.into();
         }
+        self.extend_answerer_reply(&mut data, &handle, connection, None);
         self.publish_status(
             &handle,
             if attached { "attach" } else { "open" },

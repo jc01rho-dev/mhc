@@ -1387,6 +1387,8 @@ impl AuthStorage {
     /// senpi#7407 `deleteLogin`: removes the provider's credential only while it still carries `login_id`, compared
     /// under the store's write lock. `false` when the stored sign-in is another one (or none): nothing changed.
     pub fn delete_login(&self, provider_id: &str, login_id: &str) -> Result<bool, String> {
+        // senpi#7815: a linked store is the owner's, whichever sign-in a sign-out names.
+        self.refuse_linked()?;
         let mut cached = self
             .data
             .lock()

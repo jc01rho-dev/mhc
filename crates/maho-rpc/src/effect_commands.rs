@@ -207,17 +207,6 @@ pub async fn run_abort(
     command: &Value,
     dispatch: BoxFuture<'static, ()>,
 ) -> Value {
-    run_abort_dispatched(ctx, command, dispatch, None).await
-}
-
-/// [`run_abort`] with `dispatched`: fields the dispatch decided (a Stop's kept inputs, senpi#7985) added to the
-/// answer.
-pub async fn run_abort_dispatched(
-    ctx: &EffectCommandContext,
-    command: &Value,
-    dispatch: BoxFuture<'static, ()>,
-    dispatched: Option<Box<dyn FnOnce() -> Value + Send>>,
-) -> Value {
     if let Some(invalid) = invalid_grace(command) {
         return invalid;
     }
@@ -276,25 +265,14 @@ pub async fn run_abort_dispatched(
             },
         )
     };
-    let decided = dispatched.map(|decided| decided());
     if !quiesced {
-        let data = match (&status, &decided) {
-            (Some(status), Some(decided)) => {
-                let mut data = object(effect_answer(status, ctx.session_id.as_deref(), false));
-                data.extend(object(decided.clone()));
-                data
-            }
-            (Some(status), None) => {
-                return respond(
-                    id,
-                    "abort",
-                    Some(effect_answer(status, ctx.session_id.as_deref(), false)),
-                );
-            }
-            (None, Some(decided)) => object(decided.clone()),
-            (None, None) => return respond(id, "abort", None),
-        };
-        return respond(id, "abort", Some(Value::Object(data)));
+        return respond(
+            id,
+            "abort",
+            status
+                .as_ref()
+                .map(|status| effect_answer(status, ctx.session_id.as_deref(), false)),
+        );
     }
     let idle = if await_idle {
         let grace = command["graceMs"]
@@ -316,9 +294,6 @@ pub async fn run_abort_dispatched(
     data.insert("stopped".into(), idle.into());
     data.insert("idle".into(), idle.into());
     data.insert("cleared".into(), cleared.into());
-    if let Some(decided) = &decided {
-        data.extend(object(decided.clone()));
-    }
     respond(id, "abort", Some(Value::Object(data)))
 }
 

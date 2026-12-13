@@ -208,9 +208,40 @@ fn base64_url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// senpi#7572: an admitted answer reaches its run without the `answerKey` it carried, so the key never travels to a
+/// worker process or into the session's own records. Every other command passes through untouched.
+pub fn without_answer_key(command: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
+    let gated = matches!(
+        command["type"].as_str(),
+        Some("extension_ui_response" | "extension_ui_progress")
+    );
+    if !gated || command.get("answerKey").is_none() {
+        return std::borrow::Cow::Borrowed(command);
+    }
+    let mut stripped = command.clone();
+    if let Some(object) = stripped.as_object_mut() {
+        object.remove("answerKey");
+    }
+    std::borrow::Cow::Owned(stripped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_admitted_answer_loses_its_answer_key_and_other_commands_pass_untouched() {
+        let answer = serde_json::json!({"type":"extension_ui_response","id":"r","answerKey":"k","value":"yes"});
+        assert_eq!(
+            super::without_answer_key(&answer).into_owned(),
+            serde_json::json!({"type":"extension_ui_response","id":"r","value":"yes"})
+        );
+        let attach = serde_json::json!({"type":"attach_session","answerKey":"k"});
+        assert!(matches!(
+            super::without_answer_key(&attach),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     /// senpi#7572 (7572-prompt-answerer.test.ts): only the opener answers; another connection needs the key.
     #[tokio::test]

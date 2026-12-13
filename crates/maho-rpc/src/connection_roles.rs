@@ -47,6 +47,22 @@ impl ConnectionRoles {
             .entry(connection_id.to_owned())
             .or_insert_with(|| roles.to_vec());
     }
+    /// senpi#7985: whether a command's input is a person's - the connection declared `interactive_user`, or it
+    /// sent `origin: "person"` from a `person_inputs` connection.
+    pub fn person_input(
+        &self,
+        connection_id: Option<&str>,
+        command: Option<&serde_json::Value>,
+    ) -> bool {
+        self.has(
+            connection_id,
+            crate::custom_capability::INTERACTIVE_USER_CAPABILITY,
+        ) || (command.is_some_and(|command| command["origin"] == "person")
+            && self.has(
+                connection_id,
+                crate::custom_capability::PERSON_INPUTS_CAPABILITY,
+            ))
+    }
     pub fn has(&self, connection_id: Option<&str>, role: &str) -> bool {
         self.declared
             .get(role_connection(connection_id))

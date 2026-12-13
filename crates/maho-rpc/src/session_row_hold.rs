@@ -24,9 +24,11 @@ pub struct SessionRowHold {
 pub fn session_row_hold(holds: &[SessionHold], pending: usize) -> Option<SessionRowHold> {
     let hold = holds
         .iter()
-        .find(|hold| {
-            hold.kind == HoldKind::InheritedHold
-                || (hold.kind == HoldKind::SessionHold && hold.key != "interrupted-run")
+        .find(|hold| hold.kind == HoldKind::InheritedHold)
+        .or_else(|| {
+            holds
+                .iter()
+                .find(|hold| hold.kind == HoldKind::SessionHold && hold.key != "interrupted-run")
         })
         .or_else(|| holds.iter().find(|hold| hold.kind == HoldKind::SessionHold))
         .or_else(|| holds.iter().find(|hold| hold.kind == HoldKind::Unattended))?;
@@ -80,6 +82,35 @@ mod tests {
             data: None,
             source_counts: Default::default(),
         }
+    }
+
+    #[test]
+    fn an_inherited_hold_wins_over_an_earlier_session_hold() {
+        let holds = [
+            hold(
+                HoldKind::SessionHold,
+                "session_hold:3",
+                "2026-11-27T00:00:00.000Z",
+            ),
+            hold(HoldKind::InheritedHold, "inherited_hold", "junk"),
+        ];
+        assert_eq!(
+            session_row_hold(&holds, 0).map(|hold| hold.kind),
+            Some("inherited_hold".into())
+        );
+    }
+
+    /// A worker's state names its holds without the counts only the engine keeps; they still report.
+    #[test]
+    fn a_worker_hold_without_source_counts_still_reports() {
+        let holds: Vec<SessionHold> = serde_json::from_value(serde_json::json!([
+            {"kind":"session_hold","key":"session_hold:2","since":"2026-11-27T00:00:00.000Z"}
+        ]))
+        .expect("worker holds parse");
+        assert_eq!(
+            session_row_hold(&holds, 1).map(|hold| (hold.kind, hold.key, hold.queue_depth)),
+            Some(("session_hold".into(), "session_hold".into(), 1))
+        );
     }
 
     #[test]

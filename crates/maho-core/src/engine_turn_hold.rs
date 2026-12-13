@@ -79,7 +79,9 @@ pub struct SessionHold {
     pub kind: HoldKind,
     pub key: String,
     pub since: String,
+    #[serde(default)]
     pub data: Option<Value>,
+    #[serde(default)]
     pub source_counts: BTreeMap<String, usize>,
 }
 
