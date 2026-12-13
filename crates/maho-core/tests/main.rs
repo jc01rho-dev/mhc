@@ -47,6 +47,8 @@ mod sdk_permission_admission;
 mod sdk_prompt_selection;
 #[path = "sdk_recommended_models.rs"]
 mod sdk_recommended_models;
+#[path = "sdk_resume_thinking.rs"]
+mod sdk_resume_thinking;
 #[path = "sdk_rpc_options.rs"]
 mod sdk_rpc_options;
 #[path = "sdk_services.rs"]

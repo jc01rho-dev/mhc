@@ -1,6 +1,7 @@
 //! Module directory for senpi packages/ai/src/auth/oauth/.
 // ported by todo 13
 
+pub mod authorization_error;
 pub mod callback_server;
 mod chatgpt_authorization_input;
 pub mod chatgpt_subscription;

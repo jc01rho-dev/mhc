@@ -47,6 +47,14 @@ static WEBSOCKET_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| ci(r"^WebSock
 static WEBSOCKET_CONNECT_TIMEOUT_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| ci(r"^WebSocket connect timeout after (\d+)ms"));
 
+/// The fixed-overhead refusal already states its cause and what can help, so it is shown as written.
+static FIXED_OVERHEAD_OVERFLOW_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| ci(r"Fixed request overhead\b.*compaction cannot reduce it"));
+/// Only the bare refusal is described here: a provider that names its token counts ("prompt is too
+/// long: 213462 tokens > 200000 maximum") keeps that detail on the message itself.
+static BARE_PROMPT_TOO_LONG_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| ci(r"^\s*prompt (?:is )?too long(?:\s*\([^)]*\))?\s*[.!]?\s*$"));
+
 fn recovery_sentence(recovery: StallRecovery) -> &'static str {
     match recovery {
         StallRecovery::NoFallbackConfigured => {
@@ -97,6 +105,14 @@ pub fn describe_provider_failure_for_user(
                 .and_then(|model| model.split('/').next()),
         ));
     }
+    if FIXED_OVERHEAD_OVERFLOW_PATTERN.is_match(message) {
+        return Some(message.to_owned());
+    }
+    if BARE_PROMPT_TOO_LONG_PATTERN.is_match(message) {
+        return Some(format!(
+            "The request exceeded the model's context window ({message}). Compact the conversation, disable unused tools or connectors, start a new session, or switch to a model with a larger context window."
+        ));
+    }
     // The sentinel stays on the message for the classifiers that key on it; the reader gets the step
     // (senpi#4329).
     if let Some(provider) = message.strip_prefix(PROVIDER_NOT_CONFIGURED_PREFIX) {
@@ -127,6 +143,48 @@ mod tests {
     use super::*;
 
     const MARKER: &str = "senpi:no-turn-retry:";
+
+    /// "preserves detailed provider token counts on prompt-too-long errors while describing bare
+    /// Prompt is too long" (senpi#8071): only the bare wording gets the context-window step.
+    #[test]
+    fn describes_a_bare_prompt_too_long_but_leaves_a_counted_one_to_the_provider() {
+        let options = ProviderStallDescriptionOptions::default();
+        assert_eq!(
+            describe_provider_failure_for_user(
+                Some("prompt is too long: 213462 tokens > 200000 maximum"),
+                &options
+            ),
+            None
+        );
+        assert_eq!(
+            describe_provider_failure_for_user(
+                Some("prompt too long; exceeded max context length by 1234 tokens"),
+                &options
+            ),
+            None
+        );
+        let bare = describe_provider_failure_for_user(
+            Some("Prompt is too long (invalid_request)"),
+            &options,
+        )
+        .expect("bare prompt-too-long description");
+        assert!(bare.contains("Prompt is too long (invalid_request)"));
+        assert!(bare.contains("context window"));
+    }
+
+    /// The fixed-overhead refusal already names its cause and remedy, so it is shown as written.
+    #[test]
+    fn passes_a_fixed_overhead_refusal_through_as_written() {
+        let message = "senpi:no-turn-retry:Fixed request overhead (system prompt ~3000 tokens + tool schemas ~15000 tokens = about 18000 tokens) exceeds the model context window (10000 tokens); compaction cannot reduce it. Disable unused tools or connectors, reduce the system prompt, or switch to a model with a larger context window.";
+        let described = describe_provider_failure_for_user(
+            Some(message),
+            &ProviderStallDescriptionOptions::default(),
+        )
+        .expect("fixed overhead description");
+        assert!(described.contains("Fixed request overhead"));
+        assert!(described.contains("compaction cannot reduce it"));
+        assert!(!described.contains(MARKER));
+    }
 
     /// "removes the session-internal replay marker wherever it appears"
     #[test]
