@@ -540,20 +540,28 @@ fn expire_soon(fixture: &Fixture, change: impl FnOnce(&mut McpStoredAuth)) {
         .store()
         .update(|current| {
             let mut record = current.unwrap();
-            record.expires_at = Some(now_ms() + 60_000.0);
+            mark_near_expiry(&mut record);
             change(&mut record);
             Some(record)
         })
         .unwrap();
 }
+/// A stored sign-in whose access token is about to expire: a one-hour token with 10 s left, inside the refresh
+/// leeway (a tenth of the lifetime, at most a minute), so the next use refreshes it (senpi#7859 `nearExpiry`).
+fn mark_near_expiry(record: &mut McpStoredAuth) {
+    let now = now_ms();
+    record.expires_at = Some(now + 10_000.0);
+    record.obtained_at = Some(now - 3_590_000.0);
+}
 fn unattributed_grant(fixture: &Fixture) -> McpStoredAuth {
-    McpStoredAuth {
+    let mut grant = McpStoredAuth {
         access_token: Some("AT_older".into()),
         refresh_token: Some("RT_older".into()),
-        expires_at: Some(now_ms() + 60_000.0),
         resource: Some(fixture.resource.clone()),
         ..Default::default()
-    }
+    };
+    mark_near_expiry(&mut grant);
+    grant
 }
 fn terminal_needs_auth<T>(result: Result<T, OAuthRequestError>) {
     match result {
