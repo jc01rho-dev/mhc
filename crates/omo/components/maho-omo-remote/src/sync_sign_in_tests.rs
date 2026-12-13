@@ -495,7 +495,7 @@ async fn given_an_unreadable_store_when_a_call_captures_it_then_every_effect_rep
     let store = Unreadable;
     let sign_in = SyncSignIn::capture(&store).await;
     assert_eq!(
-        sign_in.check(store.as_ref()).await.admit(|| "published"),
+        sign_in.check(&store).await.admit(|| "published"),
         Err(SignInCheck::Unreadable("locked".into()))
     );
 }

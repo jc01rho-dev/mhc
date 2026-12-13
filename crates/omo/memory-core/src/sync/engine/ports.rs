@@ -90,8 +90,11 @@ pub struct StreamHandlers {
     /// The stream connected (true), or it is down (false): it dropped, or a connect attempt
     /// failed, `cause` naming why (the HTTP status and code, or the error). Sent again on every
     /// failed retry; while down the engine polls.
-    pub on_connected: Rc<dyn Fn(bool, Option<&str>)>,
+    pub on_connected: ConnectedHandler,
 }
+
+/// Told whether the account event stream is up, and why it is down when it is not.
+pub type ConnectedHandler = Rc<dyn Fn(bool, Option<&str>)>;
 
 pub type Unsubscribe = Box<dyn FnOnce()>;
 

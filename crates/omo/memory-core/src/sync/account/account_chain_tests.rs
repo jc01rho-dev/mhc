@@ -158,11 +158,16 @@ async fn an_unreadable_row_remains_a_pending_sequence_gap() {
 
 #[tokio::test]
 async fn the_own_appended_batch_is_taken_without_reading_it_back() {
+    use super::tests::Service;
     use crate::sync::crypto::{
         build::sign_record,
         entry::{BatchEntry, SyncAuthor, SyncRecordFields},
         links::next_link,
         signatures::sha256_b64,
+    };
+    use crate::sync::engine::{
+        adapters::http_transport::{HttpClient, HttpRequest, HttpResponse, StreamResponse},
+        ports::PortFuture,
     };
     struct Counting(Rc<Service>, Rc<Cell<usize>>);
     impl HttpClient for Counting {

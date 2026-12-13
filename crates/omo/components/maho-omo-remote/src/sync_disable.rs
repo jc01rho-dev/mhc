@@ -94,6 +94,7 @@ mod tests {
     use std::sync::Arc;
 
     use memory_core::sync::{
+        account::device_keyring::device_keyring_from_material,
         engine::{
             adapters::http_transport::{
                 HttpClient, HttpRequest, HttpResponse, HttpTransportOptions, StreamResponse,
@@ -101,9 +102,7 @@ mod tests {
             error::EngineError,
             ports::PortFuture,
         },
-        keyring_port::{
-            DeviceKeyMaterial, device_keyring_from_material, generate_device_key_material,
-        },
+        keyring_port::{DeviceKeyMaterial, generate_device_key_material},
     };
     use serde_json::{Value, json};
 

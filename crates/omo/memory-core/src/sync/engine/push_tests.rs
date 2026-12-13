@@ -15,8 +15,8 @@ use crate::sync::engine::{
     journal::SyncJournal,
     ports::{
         AppendRequest, AppendResult, AppendedBatch, BatchPayload, Cancel, Clock, ItemStore,
-        PortFuture, PullPage, PulledEntry, SealedBatch, Sealer, SnapshotRef, StreamHandlers,
-        Transport, Unsubscribe, Verdict, Verifier, WriterLock,
+        PortFuture, PullPage, PulledEntry, RefusalCode, SealedBatch, Sealer, SnapshotRef,
+        StreamHandlers, Transport, Unsubscribe, Verdict, Verifier, WriterLock,
     },
 };
 
