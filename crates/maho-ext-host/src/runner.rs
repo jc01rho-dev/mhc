@@ -3562,23 +3562,31 @@ pub async fn report_tool_result_with(
         is_error: report.is_error,
         usage: None,
     };
-    let mut failures: Vec<maho_ext_api::ReportedToolResultFailure> = Vec::new();
+    let failures_sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     // The inner dispatch returns `Err` only for a stale runtime or a handler that replaced the event kind. A reported
     // result must still answer (senpi#7232: the call never rejects for it), so the failure is listed and `result` stays
     // `None` rather than fabricating a change.
-    let result = {
-        let mut sink = |failure: maho_ext_api::ReportedToolResultFailure| failures.push(failure);
-        match runner.emit_tool_result_inner(event, Some(&mut sink)).await {
-            Ok(result) => result,
-            Err(error) => {
-                failures.push(maho_ext_api::ReportedToolResultFailure {
+    let result = match runner
+        .emit_tool_result_inner(event, Some(&failures_sink))
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            failures_sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(maho_ext_api::ReportedToolResultFailure {
                     extension_path: String::new(),
                     error: error.message.clone(),
                 });
-                None
-            }
+            None
         }
     };
+    let failures = std::mem::take(
+        &mut *failures_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     maho_ext_api::ReportedToolResultOutcome {
         tool_call_id,
         result,
