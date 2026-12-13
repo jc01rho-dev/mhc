@@ -104,13 +104,13 @@ impl WorkerOwnerGates {
             }
         }
         // Forget a retired gate's generation, so its identity is never reissued: a late notice for that connection
-        // must land on an empty record, not on the next gate. `detached` covers the case where the caller knows
-        // the connection is gone for good.
+        // must land on an empty record, not on the next gate. A successor gate still kept shares that generation, so
+        // it stays until the successor leaves too; forgetting it would issue the successor a second gate. `detached`
+        // covers the case where the caller knows the connection is gone for good.
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !kept.is_empty() {
             state.issued.insert(connection.to_owned(), kept);
-        }
-        if !retired.is_empty() {
+        } else if !retired.is_empty() {
             state.forget(connection);
         }
         retired
@@ -291,5 +291,44 @@ mod tests {
                 .is_empty()
         );
         assert!(gates.detached("client").is_empty());
+    }
+
+    // senpi rpc-owner-gate (#4788): a late detach notice for a closed incarnation leaves the successor's generation in
+    // place, so the successor's next request reuses its live gate instead of being issued a second one.
+    #[test]
+    fn a_late_detach_notice_keeps_the_generation_a_live_successor_gate_shares() {
+        let first = ExtensionTransportOwner::new();
+        let successor = ExtensionTransportOwner::new();
+        let registered = Arc::new(Mutex::new(first.clone()));
+        let context = context_of(Arc::clone(&registered));
+        let gates = WorkerOwnerGates::new();
+        let request = json!({"type": "extension_request"});
+        context
+            .run("client", || {
+                gates.capture(&context, Some("client"), &request)
+            })
+            .expect("the first transport's gate");
+        first.retire();
+        *registered.lock().unwrap_or_else(PoisonError::into_inner) = successor.clone();
+        let live = context
+            .run("client", || {
+                gates.capture(&context, Some("client"), &request)
+            })
+            .expect("the successor's gate");
+        gates.detach(&context, "client", Some(first.owner_id()));
+        let again = context
+            .run("client", || {
+                gates.capture(&context, Some("client"), &request)
+            })
+            .expect("the successor's next gate");
+        assert_eq!(again.binding_generation, live.binding_generation);
+        let issued = gates
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .issued
+            .get("client")
+            .map(Vec::len);
+        assert_eq!(issued, Some(1));
     }
 }

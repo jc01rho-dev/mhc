@@ -97,11 +97,11 @@ async fn describe_holders(pids: Option<Vec<u32>>) -> String {
     let holders = futures::future::join_all(pids.iter().map(|pid| describe_process(*pid))).await;
     let remedy = pids
         .iter()
-        .map(|pid| format!("end pid {pid}"))
+        .map(|pid| format!("end pid {pid} (kill {pid})"))
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{unanswered}; held by {}. If it serves no sessions, {remedy} (kill <pid>), then ensure again",
+        "{unanswered}; held by {}. If it serves no sessions, {remedy}, then ensure again",
         holders.join("; ")
     )
 }
@@ -151,7 +151,7 @@ async fn read_process_command(pid: u32) -> Option<String> {
     Some(command)
 }
 
-/// `45s`, `12m`, `31h 4m`, `2d 3h`.
+/// `45s`, `12m`, `4h 4m`, `1d 7h`: past a day, upstream's `31h 4m` reads in days and hours.
 fn format_age(ms: f64) -> String {
     let seconds = (ms / 1000.0).floor().max(0.0) as u64;
     if seconds < 60 {
@@ -203,7 +203,10 @@ mod tests {
         let binary = std::env::current_exe().expect("test binary");
         let name = binary.file_name().expect("binary name").to_string_lossy();
         assert!(detail.contains(&*name), "{detail}");
-        assert!(detail.contains(&format!("end pid {pid}")), "{detail}");
+        assert!(
+            detail.contains(&format!("end pid {pid} (kill {pid})")),
+            "{detail}"
+        );
         let age = detail
             .split_once("running for ")
             .map(|(_, rest)| rest)
