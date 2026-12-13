@@ -12,6 +12,9 @@ pub enum SdkErrorKind {
     Billing,
     OrgNotAllowed,
     Entitlement,
+    /// The request itself does not fit the model's context window (senpi#8071): no account is at fault and a retry on
+    /// another account cannot help.
+    ContextOverflow,
     LongContextUnavailable,
     Other,
 }
@@ -153,6 +156,13 @@ pub fn classify_sdk_error(error: &Value) -> SdkErrorClassification {
         &text,
     ) {
         return result(Other, true);
+    }
+    // A refused prompt names a limit, so this runs before the rate-limit wording below can claim it (senpi#8071).
+    if matches(
+        r"(?-u)\bprompt (?:is )?too long\b|\bcontext[_ ]length[_ ]exceeded\b|fixed request overhead\b(?u:.*)compaction cannot reduce it",
+        &text,
+    ) {
+        return result(ContextOverflow, false);
     }
     for (code, kind, retryable) in [
         ("authentication_failed", AuthError, true),
@@ -364,6 +374,24 @@ mod tests {
                     kind: SdkErrorKind::Entitlement,
                     retryable: false
                 }
+            );
+        }
+    }
+    #[test]
+    fn a_refused_prompt_is_a_context_overflow_and_never_a_rate_limit() {
+        for text in [
+            "Prompt is too long (invalid_request)",
+            "prompt is too long: the request exceeded the limit",
+            "context_length_exceeded",
+            "Fixed request overhead (system prompt ~1 tokens + tool schemas ~2 tokens = about 3 tokens) exceeds the model context window (2 tokens); compaction cannot reduce it.",
+        ] {
+            assert_eq!(
+                classify_sdk_error(&json!(text)),
+                SdkErrorClassification {
+                    kind: SdkErrorKind::ContextOverflow,
+                    retryable: false
+                },
+                "{text}"
             );
         }
     }

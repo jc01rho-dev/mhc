@@ -6,6 +6,7 @@
 
 use maho_ai::model::Model;
 use maho_ai::models_store::ModelsStoreEntry;
+use maho_ai::types::AnyModel;
 
 use crate::remote_catalog_merge::{RemoteCatalogConflict, merge_remote_catalog_models};
 
@@ -22,20 +23,50 @@ pub fn remote_catalog_serves_provider(provider_id: &str, catalog_base_url: Optio
     catalog_base_url.is_some() || !FORK_ONLY_BUILTIN_PROVIDERS.contains(&provider_id)
 }
 
-/// The stored overlay models a refresh may publish, honoring the local generated-at cutoff.
+/// The stored overlay models a refresh may publish, filtered per model: ids the bundled catalog
+/// lacks always survive, while rows it also ships are kept only when the remote body is newer
+/// than the bundled data (senpi#4314).
 pub fn remote_models(
     entry: Option<&ModelsStoreEntry>,
     local_generated_at: Option<i64>,
+    provider_id: &str,
+    bundled: &[AnyModel],
 ) -> Vec<Model> {
     let Some(entry) = entry else {
         return Vec::new();
     };
-    if let Some(local) = local_generated_at
-        && (entry.last_modified.is_none() || entry.last_modified.unwrap_or(0) <= local)
+    let own = |models: &[Model]| -> Vec<Model> {
+        models
+            .iter()
+            .filter(|model| model.provider == provider_id)
+            .cloned()
+            .collect()
+    };
+    let Some(local) = local_generated_at else {
+        return own(&entry.models);
+    };
+    if entry
+        .last_modified
+        .is_some_and(|last_modified| last_modified > local)
     {
-        return Vec::new();
+        return own(&entry.models);
     }
-    entry.models.clone()
+    // Adaptation: the store holds chat models only, so upstream's (type, id) key reduces to the id
+    // shared with the bundled chat catalog.
+    let bundled_ids: std::collections::HashSet<&str> = bundled
+        .iter()
+        .filter_map(|model| match model {
+            AnyModel::Chat(chat) => Some(chat.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    entry
+        .models
+        .iter()
+        .filter(|model| model.provider == provider_id)
+        .filter(|model| !bundled_ids.contains(model.id.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Whether a refresh must hit the network: forced, unchecked, or past the freshness window.
@@ -273,10 +304,15 @@ impl maho_ai::models::Provider for RemoteCatalogProvider {
         use maho_ai::models::{ModelsError, ModelsErrorCode, ModelsPublication};
         Box::pin(async move {
             let stored = context.stored.clone();
-            let restored: Vec<Model> = remote_models(stored.as_ref(), self.local_generated_at)
-                .into_iter()
-                .filter(|model| model.provider == self.base.id())
-                .collect();
+            let restored: Vec<Model> = remote_models(
+                stored.as_ref(),
+                self.local_generated_at,
+                self.base.id(),
+                &self.base.get_all_models(),
+            )
+            .into_iter()
+            .filter(|model| model.provider == self.base.id())
+            .collect();
             if !context
                 .publish(ModelsPublication {
                     persist: None,
@@ -370,7 +406,12 @@ impl maho_ai::models::Provider for RemoteCatalogProvider {
                         last_modified: Some(last_modified),
                         etag,
                     };
-                    let published = remote_models(Some(&entry), self.local_generated_at);
+                    let published = remote_models(
+                        Some(&entry),
+                        self.local_generated_at,
+                        self.base.id(),
+                        &self.base.get_all_models(),
+                    );
                     let _ = context
                         .publish(ModelsPublication {
                             persist: Some(Some(entry)),
@@ -450,21 +491,112 @@ mod tests {
         assert!(remote_catalog_serves_provider("anthropic", None));
     }
 
+    fn stored_model(id: &str, context_window: u64) -> Model {
+        let mut model = model(id, context_window);
+        model.provider = "test-provider".to_owned();
+        model
+    }
+
+    fn bundled(ids: &[&str]) -> Vec<AnyModel> {
+        ids.iter()
+            .map(|id| AnyModel::Chat(model(id, 1000)))
+            .collect()
+    }
+
     #[test]
-    fn the_overlay_skips_models_older_than_the_local_generated_at() {
+    fn an_older_remote_body_keeps_only_the_models_the_bundled_catalog_lacks() {
         let entry = ModelsStoreEntry {
-            models: vec![model("a", 1000)],
+            models: vec![model("a", 1000), model("b", 1000)],
             last_modified: Some(100),
             ..Default::default()
         };
-        assert!(remote_models(Some(&entry), Some(200)).is_empty());
-        assert_eq!(remote_models(Some(&entry), Some(50)).len(), 1);
-        assert_eq!(remote_models(Some(&entry), None).len(), 1);
+        // The bundled catalog ships "a": its stored row is dropped so the bundled capabilities win.
+        let overlay = remote_models(Some(&entry), Some(200), "p", &bundled(&["a"]));
+        assert_eq!(
+            overlay
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["b"]
+        );
+        // A newer remote body (or no local timestamp) is published whole.
+        assert_eq!(
+            remote_models(Some(&entry), Some(50), "p", &bundled(&["a"])).len(),
+            2
+        );
+        assert_eq!(
+            remote_models(Some(&entry), None, "p", &bundled(&["a"])).len(),
+            2
+        );
     }
 
     #[test]
     fn a_missing_entry_has_no_overlay_models() {
-        assert!(remote_models(None, None).is_empty());
+        assert!(remote_models(None, None, "p", &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stale_stored_catalog_keeps_remote_only_ids_and_bundled_capabilities() {
+        use maho_ai::models::{CreateModelsOptions, ModelsRefreshOptions, create_models};
+        use maho_ai::models_store::{InMemoryModelsStore, ModelsStore};
+        let local_generated_at = 1_800_000_000_000;
+        let base = maho_ai::providers::faux::faux_provider(
+            maho_ai::providers::faux::RegisterFauxProviderOptions {
+                provider: Some("test-provider".into()),
+                models: Some(vec![maho_ai::providers::faux::FauxModelDefinition {
+                    id: "static".into(),
+                    context_window: Some(1000),
+                    reasoning: Some(false),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+        )
+        .expect("faux provider")
+        .provider;
+        let provider = with_remote_catalog(base, Some("https://pi.dev"), Some(local_generated_at));
+        let store = std::sync::Arc::new(InMemoryModelsStore::new());
+        store
+            .write(
+                provider.id(),
+                &ModelsStoreEntry {
+                    models: vec![
+                        stored_model("remote-only", 1000),
+                        stored_model("static", 999_999),
+                    ],
+                    checked_at: Some(local_generated_at),
+                    last_modified: Some(local_generated_at - 60_000),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect("stored catalog");
+        let models = create_models(Some(CreateModelsOptions {
+            models_store: Some(store),
+            ..Default::default()
+        }));
+        models.set_provider(provider.clone());
+        models
+            .refresh(ModelsRefreshOptions {
+                allow_network: Some(false),
+                ..Default::default()
+            })
+            .await;
+        let listed = provider.get_models();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["static", "remote-only"]
+        );
+        let static_model = listed
+            .iter()
+            .find(|model| model.id == "static")
+            .expect("bundled static model");
+        assert_eq!(static_model.context_window, 1000);
+        assert!(!static_model.reasoning);
     }
 
     #[test]
