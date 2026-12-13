@@ -290,7 +290,10 @@ async fn a_walk_from_home_never_enters_a_macos_privacy_protected_folder() {
         })
         .collect();
     globbed.sort();
-    assert_eq!(globbed, ["dir/a.ts".to_owned(), "projects/match.ts".to_owned()]);
+    assert_eq!(
+        globbed,
+        ["dir/a.ts".to_owned(), "projects/match.ts".to_owned()]
+    );
 
     let grepped = maho_machine_ops::files::grep::local_grep_guarded(
         &f.root, "needle", None, READ_LIMIT, &signal, &protected,

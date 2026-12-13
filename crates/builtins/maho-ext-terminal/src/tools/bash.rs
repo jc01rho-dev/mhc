@@ -1133,6 +1133,21 @@ mod tests {
             );
         }
     }
+    /// Whether the pid the command recorded is gone: `kill(pid, 0)` failing with `ESRCH` means the whole tree
+    /// the stop signalled took it (senpi#7863). A pid that is still alive is reported so a leak never hides.
+    #[cfg(target_os = "linux")]
+    fn escaped_is_gone(pid_file: &std::path::Path) -> bool {
+        let Some(pid) = std::fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+        else {
+            return true;
+        };
+        matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        )
+    }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn abort_releases_while_an_escaped_descendant_holds_the_pty_open() {
@@ -1172,9 +1187,13 @@ mod tests {
         })
         .await
         .expect("abort releases the tool while the PTY is held open");
-        kill_escaped(&pid_file);
         assert_eq!(result.is_error, Some(true));
         assert!(text_of(&result).contains("Command aborted"));
+        assert!(
+            escaped_is_gone(&pid_file),
+            "the abort must kill the escaped descendant too (senpi#7863)"
+        );
+        kill_escaped(&pid_file);
         crate::manager::teardown_shared(&manager).await.unwrap();
     }
     #[cfg(target_os = "linux")]
@@ -1193,13 +1212,17 @@ mod tests {
         .await
         .expect("timeout releases the tool while the PTY is held open")
         .unwrap();
-        kill_escaped(&pid_file);
         assert_eq!(result.is_error, Some(true));
         assert!(
             text_of(&result).contains("Command timed out after 1 seconds"),
             "{}",
             text_of(&result)
         );
+        assert!(
+            escaped_is_gone(&pid_file),
+            "the timeout must kill the escaped descendant too (senpi#7863)"
+        );
+        kill_escaped(&pid_file);
         crate::manager::teardown_shared(&manager).await.unwrap();
     }
     #[tokio::test]

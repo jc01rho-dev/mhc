@@ -428,6 +428,8 @@ pub struct TerminalRuntimeSession {
     screen: Arc<Mutex<Option<crate::screen::TerminalScreen>>>,
     final_screen: Arc<Mutex<Option<TerminalScreenSnapshot>>>,
     redaction: Option<Redaction>,
+    /// The descendants the last tree kill signalled, kept so an escalation still reaches those reparented since.
+    signalled_descendants: Option<crate::process_descendants::DescendantSnapshot>,
 }
 
 impl TerminalRuntimeSession {
@@ -581,6 +583,7 @@ impl TerminalRuntimeSession {
             screen,
             final_screen,
             redaction,
+            signalled_descendants: None,
         })
     }
 
@@ -782,12 +785,45 @@ impl TerminalRuntimeSession {
         Ok(())
     }
     /// session.ts `stop()`: the default SIGTERM (registry-session.ts `DEFAULT_SIGNAL`), letting the
-    /// process tree clean up before a caller escalates to `kill`.
+    /// process tree clean up before a caller escalates to `kill`. The whole descendant tree is signalled,
+    /// not only the process group (senpi#7863).
     pub fn stop(&mut self) -> Result<(), RuntimeError> {
-        self.signal("SIGTERM")
+        self.signal_tree("SIGTERM")
     }
     pub fn kill(&mut self) -> Result<(), RuntimeError> {
-        self.signal("SIGKILL")
+        self.signal_tree("SIGKILL")
+    }
+    /// `kill` plus every descendant of the running command, found by the parent chain rather than the
+    /// process group: a child that left the group (`timeout` calls setpgid, `setsid`, daemons) is signalled
+    /// too (senpi#7863). The snapshot is taken right before the signals and bounded in time; when it cannot
+    /// be read the group kill still goes out. Pids from an earlier tree kill are signalled again only while
+    /// they are provably the same processes.
+    fn signal_tree(&mut self, signal: &str) -> Result<(), RuntimeError> {
+        // Only an unsettled root is still unreaped, so only then does its pid still name the command's shell.
+        let snapshot = match (self.exited(), self.pid()) {
+            (Ok(false), Some(pid)) if !cfg!(windows) => {
+                crate::process_descendants::snapshot_descendants(
+                    pid,
+                    crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+                )
+            }
+            _ => None,
+        };
+        let result = self.signal(signal);
+        if let Some(snapshot) = &snapshot {
+            crate::process_descendants::signal_descendants(snapshot, signal);
+        }
+        if let Some(earlier) = self.signalled_descendants.take()
+            && Some(&earlier) != snapshot.as_ref()
+        {
+            crate::process_descendants::signal_surviving_descendants(
+                &earlier,
+                signal,
+                crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+            );
+        }
+        self.signalled_descendants = snapshot;
+        result
     }
     fn signal(&mut self, signal: &str) -> Result<(), RuntimeError> {
         self.kill_requested.store(true, Ordering::SeqCst);
