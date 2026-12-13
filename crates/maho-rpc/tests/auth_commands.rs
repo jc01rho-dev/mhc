@@ -519,6 +519,10 @@ async fn login_start_supplies_this_installations_device_id() {
 #[tokio::test]
 async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
     eprintln!("stop-test: entered");
+    {
+        let probe = 0u8;
+        eprintln!("STACKPROBE entry sp={:p}", &probe);
+    }
     use std::sync::atomic::AtomicUsize;
 
     // The first provider call hangs (publishes nothing); later calls answer at once. Each call's last user text is
@@ -615,6 +619,14 @@ async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
         json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
             .to_string();
     let prompt = handler.handle_input_line(&prompt_line);
+    {
+        let probe = 0u8;
+        eprintln!(
+            "STACKPROBE prompt_future_size={} sp={:p}",
+            std::mem::size_of_val(&prompt),
+            &probe
+        );
+    }
     let control = async {
         tokio::time::timeout(std::time::Duration::from_secs(10), first_started.notified())
             .await
