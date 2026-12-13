@@ -78,10 +78,16 @@ struct SilenceState {
     expiry_handle: Option<tokio::task::AbortHandle>,
     on_expire: ExpireListener,
     on_status: Option<TransportSilenceListener>,
+    /// senpi `Agent.onTransportActivity` (senpi#5018): called on every received byte, keep-alives included, so a
+    /// caller bounding the request's wait reads them as liveness.
+    activity_listeners: Vec<TransportActivityListener>,
     /// Test-only gate: the notice task waits on it before deciding to show, forcing the race.
     #[cfg(test)]
     notice_gate: Option<Arc<NoticeGate>>,
 }
+
+/// senpi `onTransportActivity` listener: one byte or frame of the active provider request arrived.
+pub type TransportActivityListener = Arc<dyn Fn() + Send + Sync>;
 
 /// Test-only gate that lets a test hold the notice task at its decision point.
 #[cfg(test)]
@@ -214,6 +220,7 @@ impl TransportSilenceWatch {
             expiry_handle: None,
             on_expire: Arc::new(on_expire),
             on_status: on_status.map(|listener| Arc::new(listener) as TransportSilenceListener),
+            activity_listeners: Vec::new(),
             #[cfg(test)]
             notice_gate: None,
         }));
@@ -241,27 +248,37 @@ impl TransportSilenceWatch {
         watch
     }
 
+    /// Add a listener called on every received byte, keep-alives included (senpi#5018).
+    pub fn add_activity_listener(&self, listener: TransportActivityListener) {
+        lock(&self.state).activity_listeners.push(listener);
+    }
+
     /// Record a received byte: re-arms both timers (lazily) and clears a shown wait. The clear is
     /// delivered under the lock, so notices and clears arrive in transition order.
     pub fn activity(&self) {
-        let cleared = {
+        let (cleared, listeners) = {
             let mut guard = lock(&self.state);
             if guard.disposed {
                 return;
             }
             guard.last_activity = Instant::now();
             guard.last_activity_ms = now_ms();
+            let listeners = guard.activity_listeners.clone();
             if guard.wait_shown {
                 guard.wait_shown = false;
                 let listener = guard.on_status.clone();
                 if let Some(listener) = &listener {
                     listener(TransportSilenceStatus { silent_since: None });
                 }
-                listener
+                (listener, listeners)
             } else {
-                None
+                (None, listeners)
             }
         };
+        // Outside the lock: a listener may itself subscribe or read the wait's state.
+        for listener in &listeners {
+            listener();
+        }
         if cleared.is_some() {
             spawn_notice(Arc::clone(&self.state), TRANSPORT_SILENCE_NOTICE_MS);
         }
@@ -433,5 +450,28 @@ mod tests {
         assert_eq!(seen(&statuses), vec![true, false, true]);
         drop(watch);
         assert_eq!(seen(&statuses), vec![true, false, true, false]);
+    }
+
+    /// senpi#5018: every received byte, keep-alives included, reaches the activity listeners, so a caller bounding
+    /// the request's wait reads them as liveness.
+    #[tokio::test(start_paused = true)]
+    async fn every_received_byte_reaches_the_activity_listeners() {
+        let watch = TransportSilenceWatch::new(
+            None,
+            |_error: StreamTransportSilentError| {},
+            None::<fn(TransportSilenceStatus)>,
+        );
+        let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = Arc::clone(&ticks);
+        watch.add_activity_listener(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        watch.activity();
+        watch.activity();
+        assert_eq!(ticks.load(Ordering::SeqCst), 2);
+        // A disposed watch records nothing: the request it bounded is over.
+        watch.dispose();
+        watch.activity();
+        assert_eq!(ticks.load(Ordering::SeqCst), 2);
     }
 }

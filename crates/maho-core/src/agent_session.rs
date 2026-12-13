@@ -13053,15 +13053,55 @@ impl AgentSession {
             // awaits this same run rather than dropping it or detaching its completion.
             let mut continuation = heap_future(|| self.agent.continue_run(plan.options));
             let started = if let Some(timeout) = plan.watchdog_timeout_ms {
-                tokio::select! {
+                // senpi#5018: on a route that sends keep-alives, a retried request still receiving bytes is alive,
+                // so every byte restarts the bound from that byte; `streamKeepAliveTimeoutMs` caps how long
+                // keep-alives alone may hold it.
+                let activity = std::sync::Arc::new(tokio::sync::Notify::new());
+                let subscription = self.agent.on_transport_activity(std::sync::Arc::new({
+                    let activity = std::sync::Arc::clone(&activity);
+                    move || activity.notify_one()
+                }));
+                let keep_alive_deadline = self
+                    .agent
+                    .stream_keep_alive_timeout_ms()
+                    .filter(|cap| *cap > 0)
+                    .map(|cap| std::time::Instant::now() + std::time::Duration::from_millis(cap));
+                let aborted = {
+                    let activity = std::sync::Arc::clone(&activity);
+                    let stream_start_timeout_ms = self.agent.stream_start_timeout_ms();
+                    async move {
+                        loop {
+                            let until_keep_alive_cap = keep_alive_deadline.map_or(
+                                std::time::Duration::from_millis(timeout),
+                                |deadline| {
+                                    deadline
+                                        .saturating_duration_since(std::time::Instant::now())
+                                        .min(std::time::Duration::from_millis(timeout))
+                                },
+                            );
+                            tokio::select! {
+                                () = activity.notified() => continue,
+                                () = tokio::time::sleep(until_keep_alive_cap) => {
+                                    return provider_retry_watchdog_abort_message(
+                                        Some(timeout),
+                                        stream_start_timeout_ms,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                };
+                let result = tokio::select! {
                     started = &mut continuation => started,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(timeout)) => {
+                    message = aborted => {
                         self.agent.abort(Some(maho_agent::ProviderRetryWatchdogAbortError::new(
-                            provider_retry_watchdog_abort_message(Some(timeout), self.agent.stream_start_timeout_ms()),
+                            message,
                         ).into_abort_reason()));
                         continuation.await
                     }
-                }
+                };
+                self.agent.remove_transport_activity_listener(&subscription);
+                result
             } else {
                 continuation.await
             };

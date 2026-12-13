@@ -1112,6 +1112,7 @@ async fn stream_assistant_response(
                     None
                 };
             let on_status = config.on_transport_silence.clone();
+            let on_activity = config.on_transport_activity.clone();
             let watch = crate::transport_silence::TransportSilenceWatch::new(
                 timeout_ms,
                 move |error: crate::transport_silence::StreamTransportSilentError| {
@@ -1119,6 +1120,10 @@ async fn stream_assistant_response(
                 },
                 on_status.map(|listener| move |status| listener(status)),
             );
+            // senpi#5018: every received byte, keep-alives included, is liveness for whatever bounds this request.
+            if let Some(listener) = on_activity {
+                watch.add_activity_listener(listener);
+            }
             *silence_watch
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(watch);
