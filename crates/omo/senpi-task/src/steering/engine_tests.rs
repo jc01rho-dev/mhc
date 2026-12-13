@@ -607,25 +607,94 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
         "{again:?}"
     );
     assert_eq!(fake.follow_ups(), Vec::<String>::new());
-    // A distinct message is not a replay: it queues behind the owed batch instead of steering
-    // past it, and the marker stays until the fenced payload itself is acknowledged.
-    *lock(&fake.unresponsive) = false;
-    let distinct = send(&h, SendInput::new(&record.task_id, "a different note"));
+    // A distinct message is not a replay. While the session still refuses input it queues, and the
+    // queue is delivered to the live child once the session answers again.
+    let queued = send(&h, SendInput::new(&record.task_id, "a queued note"));
     assert!(
         matches!(
-            distinct,
+            queued,
             SendOutcome::Queued {
                 queue_position: 1,
                 ..
             }
         ),
-        "{distinct:?}"
+        "{queued:?}"
     );
     assert_eq!(fake.follow_ups(), Vec::<String>::new());
-    // Only the revival prompt's own acknowledgment resolves the marker; a queued distinct note
-    // proves nothing about it, so the marker survives the distinct send.
+    *lock(&fake.unresponsive) = false;
+    h.engine
+        .notify_started(&record.task_id)
+        .expect("drain on recovery");
+    assert_eq!(fake.follow_ups(), vec!["a queued note".to_string()]);
+    assert_eq!(h.load(&record.task_id).pending_steering, None);
+    // Once the session answers, a distinct message goes straight to the live child instead of
+    // queueing behind an owed batch nothing would ever drain.
+    let live = send(&h, SendInput::new(&record.task_id, "a live note"));
+    assert!(
+        matches!(
+            live,
+            SendOutcome::Steered {
+                delivered: DeliverAs::FollowUp,
+                ..
+            }
+        ),
+        "{live:?}"
+    );
+    assert_eq!(
+        fake.follow_ups(),
+        vec!["a queued note".to_string(), "a live note".to_string()]
+    );
+    assert_eq!(h.load(&record.task_id).pending_steering, None);
+    // Only the revival prompt's own acknowledgment resolves the marker; delivering other messages
+    // proves nothing about it, so the marker survives them and the owed message stays fenced.
     revived = h.load(&record.task_id);
     assert_eq!(revived.revive_delivery_uncertain, Some(marker));
+    let owed_again = send(&h, SendInput::new(&record.task_id, "second pass"));
+    assert!(
+        matches!(owed_again, SendOutcome::Uncertain { run_epoch: 1, .. }),
+        "{owed_again:?}"
+    );
+}
+
+/// A stop or cancel that ends the revived run while its prompt is in flight leaves no run to fence,
+/// but the prompt may have reached the child: the send still answers Uncertain, never a store error.
+#[test]
+fn an_unconfirmed_revival_prompt_on_a_run_that_just_ended_still_answers_uncertain() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_completed(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.unresponsive) = true;
+    let store = h.store.clone();
+    let task_id = record.task_id.clone();
+    let cancelled_in_flight = task_id.clone();
+    let cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        store
+            .transition(
+                &cancelled_in_flight,
+                &TaskTransition::Cancel {
+                    timestamp: now_iso(),
+                    error_message: None,
+                    run_stats: None,
+                },
+            )
+            .expect("cancel lands while the prompt is in flight");
+    });
+    *lock(&fake.on_follow_up) = Some(cancel);
+    h.set_live(&task_id, fake.clone());
+
+    let outcome = h
+        .engine
+        .send_to_task(&SendInput::new(&task_id, "second pass"))
+        .expect("uncertain outcome");
+
+    assert!(
+        matches!(&outcome, SendOutcome::Uncertain { run_epoch: 1, .. }),
+        "{outcome:?}"
+    );
+    let ended = h.load(&task_id);
+    assert_eq!(ended.status, TaskStatus::Cancelled);
+    assert_eq!(ended.revive_delivery_uncertain, None);
 }
 
 /// #12077: a stale marker from an ended epoch never blocks a fresh revival: completing the run

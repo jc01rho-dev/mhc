@@ -555,11 +555,13 @@ async fn cancel_by_name_prefers_the_callers_own_task() {
     let foreign = fx.start("Same", "hold foreign", "other-session");
     let own = fx.start("Same", "hold own", "s1");
     let starts = [fx.next_start().await, fx.next_start().await];
-    assert_eq!(
-        starts,
-        ["hold foreign".to_string(), "hold own".to_string()],
-        "both runs started, foreign first"
-    );
+    // The runs start on a multi-thread runtime, so only the set of starts is guaranteed.
+    for expected in ["hold foreign", "hold own"] {
+        assert!(
+            starts.iter().any(|started| started.as_str() == expected),
+            "{expected} started; got {starts:?}"
+        );
+    }
     assert_eq!(own.id, "Same-2");
     assert_eq!(
         foreign.id, "Same",

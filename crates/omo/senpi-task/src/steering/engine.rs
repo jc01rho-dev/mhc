@@ -31,7 +31,7 @@ use crate::store::PersistedTaskEvent;
 
 const TASK_OUTPUT_SUGGESTION: &str = "Use task_output to read the final result.";
 /// Shown when a revival prompt's delivery could not be confirmed (senpi `deliveryUncertain`).
-const UNCERTAIN_DELIVERY_REASON: &str = "Message delivery could not be confirmed durably; inspect task_output before continuing. Do not resend automatically; either resend the exact same message (it is answered Uncertain until the child acknowledges it), send a different message (it queues behind the owed batch), or cancel the task to resolve the recorded delivery.";
+const UNCERTAIN_DELIVERY_REASON: &str = "Message delivery could not be confirmed durably; inspect task_output before continuing. Do not resend automatically; resending the exact same message is answered Uncertain while this run lasts (the child may already be running it), a different message is steered into the live session or, while the session is unresponsive, queued until it answers again, or cancel the task to resolve the recorded delivery.";
 const NOT_FOUND_SUGGESTION: &str =
     "Use /tasks to see available tasks, or task_output to read a known task.";
 
@@ -231,13 +231,13 @@ impl SteeringEngine {
         let deliver_as = input.deliver_as.unwrap_or(DEFAULT_SEND_DELIVERY);
         // A retained uncertain revival batch is never replayed implicitly. Only a resend of the
         // SAME message on the SAME epoch is blocked: the child may already be running it, so
-        // replaying it would run it twice. A different message is not a replay: on a running
-        // record it queues behind the owed batch instead of being refused, and on any other
-        // record it follows the ordinary pending/steer/revive paths below, none of which touch
-        // the owed prompt. The marker leaves only when the fenced payload itself is acknowledged
-        // (`clear_uncertainty_after_ack` on the warm-revival ack and on the batch drain in
-        // `notify_started`), when a new epoch's `build_revived` replaces it, or when the task is
-        // cancelled.
+        // replaying it would run it twice. A different message is not a replay: it follows the
+        // ordinary pending/steer/revive paths below, none of which touch the owed prompt (on a
+        // running record that is a live steer, or the durable queue `notify_started` drains when
+        // an unresponsive session answers again). The marker leaves only when the fenced payload
+        // itself is acknowledged (`clear_uncertainty_after_ack` on the warm-revival ack and on the
+        // batch drain in `notify_started`), when a new epoch's `build_revived` replaces it, or when
+        // the task is cancelled.
         if let Some(uncertain) = &record.revive_delivery_uncertain {
             let owed_epoch = uncertain.run_epoch as i64 == record.notification.run_epoch;
             let is_replay =
@@ -248,9 +248,6 @@ impl SteeringEngine {
                     run_epoch: uncertain.run_epoch as i64,
                     reason: UNCERTAIN_DELIVERY_REASON.to_string(),
                 });
-            }
-            if owed_epoch && record.status == TaskStatus::Running {
-                return self.enqueue_pending(&record, &input.message, deliver_as);
             }
         }
         if record.status == TaskStatus::Pending {
@@ -964,8 +961,10 @@ impl SteeringEngine {
         message: &str,
     ) -> Result<(), SteeringError> {
         let sha = message_sha256(message);
+        let mut run_moved_on = false;
         self.port.store.mutate(task_id, |fresh| {
             if fresh.status != TaskStatus::Running || fresh.notification.run_epoch != run_epoch {
+                run_moved_on = true;
                 return fresh.clone();
             }
             TaskRecord {
@@ -976,6 +975,16 @@ impl SteeringEngine {
                 ..fresh.clone()
             }
         })?;
+        // A stop or cancel that ended this run while the prompt was in flight leaves nothing to
+        // fence: the prompt may still have reached the child, so the delivery stays uncertain and
+        // is reported as such, only without a marker.
+        if run_moved_on {
+            return self.event(
+                task_id,
+                "revive_delivery_uncertain",
+                json!({ "run_epoch": run_epoch, "message_sha256": sha, "marker": false }),
+            );
+        }
         let durable = self
             .try_load(task_id)
             .and_then(|record| record.revive_delivery_uncertain)
