@@ -1,4 +1,5 @@
 //! Sender finalization, including receiver revocation and stable-id input recovery.
+use super::bundle::parse_plain_id;
 use super::move_ledger::MoveStatus;
 use super::move_steps::{MoveStep, move_step};
 use super::ownership::*;

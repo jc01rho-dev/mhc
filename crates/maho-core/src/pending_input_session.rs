@@ -199,10 +199,10 @@ pub struct SessionPendingInputs {
     port: Mutex<Option<Arc<dyn QueuedInputPort>>>,
     attempts: Arc<AtomicU64>,
     /// Bumped synchronously by every clear, so a change can tell a clear it raced from a real divergence.
-    clears: AtomicU64,
+    clears: Arc<AtomicU64>,
     /// Moved inputs the store did not restore because a clear ran while it was opening: they never reached the
     /// native queue, so that clear retires them in the journal instead (senpi#6481).
-    unrestored_requeued: Mutex<Vec<String>>,
+    unrestored_requeued: Arc<Mutex<Vec<String>>>,
 }
 
 type EnqueueSlot = Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>;
@@ -220,8 +220,8 @@ impl SessionPendingInputs {
             opened_store: Arc::new(Mutex::new(None)),
             port: Mutex::new(None),
             attempts: Arc::new(AtomicU64::new(0)),
-            clears: AtomicU64::new(0),
-            unrestored_requeued: Mutex::new(Vec::new()),
+            clears: Arc::new(AtomicU64::new(0)),
+            unrestored_requeued: Arc::new(Mutex::new(Vec::new())),
         });
         let journaled = inputs
             .options
@@ -625,30 +625,6 @@ impl SessionPendingInputs {
         })
     }
 
-    fn requeued_inputs(store: &PendingInputStore) -> Vec<RequeuedInput> {
-        store
-            .snapshot()
-            .iter()
-            .filter(|projection| {
-                projection
-                    .client_message_id
-                    .starts_with(MOVE_REQUEUE_ID_PREFIX)
-            })
-            .filter_map(|projection| {
-                let input = store.current(&projection.client_message_id)?;
-                if input.phase != PendingInputPhase::Queued {
-                    return None;
-                }
-                Some(RequeuedInput {
-                    client_message_id: input.client_message_id,
-                    text: input.text,
-                    mode: input.requested_mode,
-                    queued_id: input.handle.queued_id,
-                })
-            })
-            .collect()
-    }
-
     /// The agent's queue port. Before the store opens nothing identified is queued, so it drains natively.
     pub fn queued_input_port(self: &Arc<Self>) -> Arc<dyn QueuedInputPort> {
         Arc::new(SessionPort {
@@ -770,6 +746,30 @@ impl SessionPendingInputs {
 
 struct SessionPort {
     inputs: Arc<SessionPendingInputs>,
+}
+
+fn requeued_inputs(store: &PendingInputStore) -> Vec<RequeuedInput> {
+    store
+        .snapshot()
+        .iter()
+        .filter(|projection| {
+            projection
+                .client_message_id
+                .starts_with(MOVE_REQUEUE_ID_PREFIX)
+        })
+        .filter_map(|projection| {
+            let input = store.current(&projection.client_message_id)?;
+            if input.phase != PendingInputPhase::Queued {
+                return None;
+            }
+            Some(RequeuedInput {
+                client_message_id: input.client_message_id,
+                text: input.text,
+                mode: input.requested_mode,
+                queued_id: input.handle.queued_id,
+            })
+        })
+        .collect()
 }
 
 impl QueuedInputPort for SessionPort {
