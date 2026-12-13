@@ -81,17 +81,50 @@ pub struct TaskCancelDeps {
     pub manager: Arc<dyn CancelManager>,
 }
 
+/// `task_cancel` from a trusted host call (the RPC bridge, the engine's own tool shell): it names
+/// no calling session and reaches every task. A model-facing call goes through `run_task_cancel_as`.
 pub fn run_task_cancel(manager: &dyn CancelManager, params: &TaskCancelInput) -> CancelToolResult {
     let Some(id_or_name) = params.task_id.as_deref().or(params.name.as_deref()) else {
-        return tool_result(
-            MISSING_TARGET_REASON,
-            CancelResultDetails::InvalidArguments {
-                reason: MISSING_TARGET_REASON.to_string(),
-            },
-        );
+        return missing_target_result();
+    };
+    let outcome = manager.cancel_task(id_or_name, params.reason.as_deref());
+    cancel_result(manager, outcome)
+}
+
+/// `task_cancel` for the calling session: only that session's own tasks are cancelled (the rule
+/// `task_send` uses); a task outside it reads as not found. A call that names no session cancels
+/// nothing: there is no session to scope it to.
+pub fn run_task_cancel_as(
+    manager: &dyn CancelManager,
+    params: &TaskCancelInput,
+    caller_session_id: Option<&str>,
+) -> CancelToolResult {
+    let Some(id_or_name) = params.task_id.as_deref().or(params.name.as_deref()) else {
+        return missing_target_result();
     };
 
-    match manager.cancel_task(id_or_name, params.reason.as_deref()) {
+    let outcome = match caller_session_id {
+        Some(caller) => manager.cancel_task_as(caller, id_or_name, params.reason.as_deref()),
+        None => CancelOutcome::NotFound {
+            reason: format!(
+                "Task \"{id_or_name}\" was not cancelled: task_cancel needs the calling session to scope the cancel."
+            ),
+        },
+    };
+    cancel_result(manager, outcome)
+}
+
+fn missing_target_result() -> CancelToolResult {
+    tool_result(
+        MISSING_TARGET_REASON,
+        CancelResultDetails::InvalidArguments {
+            reason: MISSING_TARGET_REASON.to_string(),
+        },
+    )
+}
+
+fn cancel_result(manager: &dyn CancelManager, outcome: CancelOutcome) -> CancelToolResult {
+    match outcome {
         CancelOutcome::Cancelled {
             task_id,
             previous_status,

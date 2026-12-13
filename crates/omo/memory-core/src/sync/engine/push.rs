@@ -14,7 +14,7 @@ use super::journal::{
     OutgoingBatch, OutgoingStage, PendingOps, SyncJournal, WireItem, from_base64, to_base64,
 };
 use super::ports::{
-    AppendRequest, AppendResult, BatchPayload, EntryKind, PayloadItem, PulledEntry,
+    AppendRequest, AppendResult, AppendedBatch, BatchPayload, EntryKind, PayloadItem, PulledEntry,
 };
 use crate::support::sha256::sha256_hex;
 
@@ -129,7 +129,11 @@ async fn push_one(
         }
     };
     let bytes = from_base64(&out.bytes)?;
-    if out.stage == OutgoingStage::Sealed {
+    // A batch the service takes inline skips the reservation and the upload (#14476): one request,
+    // and a crash before its answer leaves the batch sealed, so the repost is the service's replay
+    // of the same batch id.
+    let inline = out.stage == OutgoingStage::Sealed && bytes.len() <= deps.transport.inline_bytes();
+    if out.stage == OutgoingStage::Sealed && !inline {
         let upload_id = deps.transport.reserve(bytes.len(), &out.digest).await?;
         out.upload_id = Some(upload_id);
         out.stage = OutgoingStage::Reserved;
@@ -160,6 +164,7 @@ async fn push_one(
             epoch: out.epoch,
             link: out.link.clone(),
             record_sig: out.record_sig.clone(),
+            inline: inline.then(|| bytes.clone()),
         })
         .await?;
     let seq = match result {
@@ -173,6 +178,18 @@ async fn push_one(
         AppendResult::Ok { seq } => seq,
     };
     deps.fault_at("append-landed")?;
+    // The next seal on this base needs its link: the chain takes the own batch instead of reading
+    // it back (#14476).
+    deps.sealer
+        .appended(AppendedBatch {
+            seq,
+            base_seq: out.base_seq,
+            digest: out.digest.clone(),
+            epoch: out.epoch,
+            link: out.link.clone(),
+            record_sig: out.record_sig.clone(),
+        })
+        .await?;
     journal.record_applied(&[PulledEntry {
         seq,
         kind: EntryKind::Batch,

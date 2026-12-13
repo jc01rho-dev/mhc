@@ -141,6 +141,8 @@ pub struct StreamDeps {
     pub registry: Arc<tokio::sync::Mutex<crate::session_stream::SessionRegistry>>,
     pub watch: Arc<std::sync::Mutex<crate::tool_watch::ToolWatch>>,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// The lane boundary for a linked slot (senpi `activeBoundary`): clock, Keychain read, renewal deadline.
+    pub linked_boundary: crate::claude_cli_linked_login::LinkedBoundary,
 }
 
 /// A turn that fails before any SDK work (senpi `stream.ts` catch path): one error event carrying
@@ -229,10 +231,11 @@ pub fn stream_anthropic_subscription(
             .get("resumeMode")
             .and_then(serde_json::Value::as_str)
             != Some("off");
+        // A summary (or any other non-main request) belongs to the same session: prefer the live session's
+        // account, or a restored binding's, exactly like the resident path does (senpi#2987).
         let preferred_account = match options
             .as_ref()
             .and_then(|options| options.stream.session_id.as_deref())
-            .filter(|_| resident_lane)
         {
             Some(session) => {
                 let registry = deps.registry.lock().await;
@@ -263,6 +266,11 @@ pub fn stream_anthropic_subscription(
         {
             pool_error = Some(error);
         }
+        let (warm_account, turn_key) = crate::cold_seat_budget::cold_seat_identity(
+            resident_lane,
+            preferred_account.as_deref(),
+            &serde_json::to_value(&context).unwrap_or_default(),
+        );
         let mut failover = pool.as_ref().map(|pool| {
             crate::failover::FailoverTurn::new(
                 &pool.accounts,
@@ -271,10 +279,14 @@ pub fn stream_anthropic_subscription(
                     provider: crate::auth_lane::PROVIDER_ID,
                     model: Some(&model.id),
                     session_key: session,
+                    warm_account,
+                    turn_key: turn_key.as_deref(),
                     account_fallback: Some(account_fallback),
                     base_block_ms: crate::failover::DEFAULT_RATE_LIMIT_BLOCK_MS,
                     now: (deps.now)() as f64,
-                    persist_blocks: true,
+                    persist_blocks: !maho_core::linked_sign_in::is_linked_sign_in_store(
+                        deps.agent_dir.join("auth.json"),
+                    ),
                     agent_dir: Some(&deps.agent_dir),
                     rechecked_accounts,
                 },
@@ -331,7 +343,7 @@ pub fn stream_anthropic_subscription(
             crate::session_cwd::require_anthropic_subscription_cwd(Some(&deps.cwd))?;
             if let Some(signal) = &signal { signal.throw_if_aborted()?; }
             started_at = (deps.now)() as f64;
-            let (lane, environment, account, credential_digest) = match pool.as_ref() {
+            let (lane, environment, account, credential_digest, verify_initialization) = match pool.as_ref() {
                 Some(pool) => {
                     let failover = failover.as_mut().expect("managed failover");
                     let rotation_consented = maho_core::provider_consent::rotation_consented_in_agent_dir(
@@ -351,21 +363,24 @@ pub fn stream_anthropic_subscription(
                         failover.select((deps.now)() as f64, select)?
                     };
                     selected = Some(slot.clone());
+                    // The one cold seat this turn may use (oh-my-openagent#10304): the same admission run_failover
+                    // makes, so a stream turn cannot seed seat after seat.
+                    failover.admit_cold_seat(&slot, (deps.now)() as f64)?;
                     pool.refresh_for_attempt(deps.store.as_ref(), &mut slot, (deps.now)() as f64, signal.clone().unwrap_or_else(|| maho_ai::utils::abort::AbortController::new().signal()), deps.refresh.clone()).await?;
                     // The failover verdict compares the token this attempt sent, so it carries the refreshed material.
                     selected = Some(slot.clone());
-                    let prepared = crate::auth_lane::prepared_environment(&pool.environment, pool.lane, &slot, &deps.agent_dir, (deps.now)() as u64)?;
+                    let prepared = crate::auth_lane::prepared_environment(&pool.environment, pool.lane, &slot, &deps.agent_dir, (deps.now)() as u64, &deps.linked_boundary, &crate::auth_lane::LinkedRunInput { executable: Some(deps.executable.clone()), model: Some(model.id.clone()), signal: signal.clone() }).await?;
                     // auth-lane.ts: `pinSource: input.pinnedAccount !== undefined ? "cli" : pool.pinSource`.
                     let attempt = crate::account_context::AttemptAccount { account_name: &slot.name, accounts: &failover.accounts, auth_lane: prepared.lane, pin_source: if cli_pin.is_some() { Some(crate::affinity::PinSource::Cli) } else { pool.pin_source } };
                     attempt_account = Some(crate::account_context::attempt_account_context(&attempt));
                     crate::account_context::log_attempt_account(&attempt, options.as_ref().and_then(|options| options.stream.session_id.as_deref()), &deps.agent_dir);
-                    (prepared.lane, prepared.env, slot.name, Some(prepared.credential_digest))
+                    (prepared.lane, prepared.env, slot.name, Some(prepared.credential_digest), prepared.verify_initialization)
                 },
                 None => {
                     let attempt = crate::account_context::AttemptAccount { account_name: "ambient", accounts: &[], auth_lane: crate::auth_lane::TokenInjection::Ambient, pin_source: None };
                     attempt_account = Some(crate::account_context::attempt_account_context(&attempt));
                     crate::account_context::log_attempt_account(&attempt, options.as_ref().and_then(|options| options.stream.session_id.as_deref()), &deps.agent_dir);
-                    (crate::auth_lane::TokenInjection::Ambient, crate::auth_lane::ambient_environment(&deps.environment, request), "ambient".into(), None)
+                    (crate::auth_lane::TokenInjection::Ambient, crate::auth_lane::ambient_environment(&deps.environment, request), "ambient".into(), None, false)
                 },
             };
             let model_json = serde_json::to_value(&model)?; let context_json = serde_json::to_value(&context)?;
@@ -386,7 +401,7 @@ pub fn stream_anthropic_subscription(
                     mapper.output.diagnostics.get_or_insert_with(Vec::new).push(maho_ai::utils::diagnostics::create_assistant_message_diagnostic("claude_sdk_oauth_deprecation",&maho_ai::utils::diagnostics::Thrown::Value(json!(guidance)),None));
                 }
             }
-            let mut configuration = crate::options::build_query_configuration(crate::options::QueryOptionsInput { model: &model_json, context: &context_json, stream_options: &options_json, settings: &deps.settings, lane, cwd: &deps.cwd, agent_dir: &deps.agent_dir, config_directory: ".omo", tools: Some(&resolved.sdk_tools), executable: deps.executable.to_str() })?;
+            let mut configuration = crate::options::build_query_configuration(crate::options::QueryOptionsInput { model: &model_json, context: &context_json, stream_options: &options_json, settings: &deps.settings, lane, cwd: &deps.cwd, agent_dir: &deps.agent_dir, config_directory: ".omo", tools: Some(&resolved.sdk_tools), executable: deps.executable.to_str(), session_id: options.as_ref().and_then(|options|options.stream.session_id.as_deref()) })?;
             asked_legacy_long_context = crate::context_window::asks_legacy_long_context(configuration["model"].as_str());
             if options.as_ref().is_none_or(|options| options.tool_choice != Some(maho_ai::types::ToolChoice::None)) && !resolved.custom_tools.is_empty() { configuration["customTools"] = json!(resolved.custom_tools); }
             let resident = options.as_ref().filter(|_| resident_lane).and_then(|options| options.stream.session_id.as_deref());
@@ -408,7 +423,7 @@ pub fn stream_anthropic_subscription(
                 // senpi checks `compact_boundary` in the loop both lanes share; the resident turn delivers through a
                 // callback, so the boundary is recorded here and the turn is stopped once the registry returns it.
                 let mut native_compaction = false;
-                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window }, |message| {
+                let result = registry.turn(crate::session_stream::ResidentInput { session, account: &account, model: &model.id, context: &context_json, options: &configuration, executable: &deps.executable, environment: &environment, auth_lane: lane_name, custom: &resolved.to_sdk, tool_note: tool_note.as_deref(), now: (deps.now)() as u64, transcript_available: true, signal: signal.as_ref(), credential_digest: credential_digest.as_deref(), context_window, verify_initialization }, |message| {
                     crate::auth_attempt::record_limit_windows(&message, &account);
                     if native_compaction { return; }
                     if senpi_owns_compaction && message["type"] == "system" && message["subtype"] == "compact_boundary" { native_compaction = true; return; }
@@ -467,7 +482,7 @@ pub fn stream_anthropic_subscription(
                 None => spawn.await?,
             };
             // auth-lane.ts `claudeCliInitializationCheck`: fails the attempt closed on an inherited credential.
-            if lane == crate::auth_lane::TokenInjection::ClaudeCli
+            if verify_initialization
                 && let Err(leak) = crate::claude_cli_token_source::verify_claude_cli_initialization(&handle.initialization)
             {
                 handle.close().await?;
@@ -597,7 +612,17 @@ pub fn stream_anthropic_subscription(
                 crate::failover::FailureStep::Rotate {
                     blocked,
                     classification,
-                } => (blocked, classification, None),
+                } => {
+                    // A failed cold attempt stops the turn with the cold-seat limit instead of seeding a
+                    // further seat (oh-my-openagent#10304): only a rotation verdict reaches this point, so a
+                    // transient same-account retry or a non-retryable auth/400 failure keeps its own path.
+                    if !visible
+                        && let Some(cold_stop) = failover.cold_stop(&blocked, (deps.now)() as f64)
+                    {
+                        break Err(cold_stop);
+                    }
+                    (blocked, classification, None)
+                }
                 crate::failover::FailureStep::Stop {
                     blocked,
                     classification,

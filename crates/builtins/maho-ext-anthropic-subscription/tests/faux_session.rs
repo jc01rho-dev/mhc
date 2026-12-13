@@ -293,6 +293,7 @@ async fn native_builtin_command_pins_and_removes_accounts_through_bound_session(
                 registry: Arc::new(tokio::sync::Mutex::new(Default::default())),
                 watch: Arc::new(std::sync::Mutex::new(Default::default())),
                 stream: Arc::new(|_, _, _| panic!("account command must not stream")),
+                project_trusted: Default::default(),
             }),
         });
         let result = tokio::time::timeout(std::time::Duration::from_secs(10), session.run_native())

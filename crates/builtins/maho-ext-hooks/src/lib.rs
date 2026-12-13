@@ -13,6 +13,7 @@ pub mod stop_lifecycle;
 pub mod tool_adapter;
 pub use index::HooksExtension;
 pub mod handler;
+pub mod hook_state_cache;
 pub mod matcher;
 pub mod output_bounds;
 pub mod output_parser;

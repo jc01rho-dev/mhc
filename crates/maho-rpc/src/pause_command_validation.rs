@@ -26,9 +26,17 @@ pub fn validate_pause_command(value: &Value) -> Option<&'static str> {
             return Some("expectedSeq must be a non-negative integer.");
         }
         if value.get("mode").is_some()
-            && !matches!(value["mode"].as_str(), Some("continue" | "release"))
+            && !matches!(
+                value["mode"].as_str(),
+                Some("continue" | "release" | "interrupted")
+            )
         {
-            return Some("mode must be \"continue\" or \"release\".");
+            return Some("mode must be \"continue\", \"release\" or \"interrupted\".");
+        }
+        if value["mode"] == "interrupted"
+            && !(value["unlessStopped"] == true && seq(&value["expectedSeq"]))
+        {
+            return Some("mode \"interrupted\" requires expectedSeq and unlessStopped: true.");
         }
         if value.get("message").is_some() && !value["message"].is_string() {
             return Some("message must be a string.");
@@ -93,6 +101,30 @@ mod tests {
             );
         }
         assert!(validate_pause_command(&json!({"type":"abort","background":"keep"})).is_none());
+    }
+    #[test]
+    fn interrupted_mode_requires_expected_seq_and_unless_stopped() {
+        assert!(validate_pause_command(&json!({"type":"resume_session","mode":"interrupted","expectedSeq":1,"unlessStopped":true})).is_none());
+        for value in [
+            json!({"type":"resume_session","mode":"interrupted","expectedSeq":1}),
+            json!({"type":"resume_session","mode":"interrupted","unlessStopped":true}),
+        ] {
+            assert_eq!(
+                validate_pause_command(&value),
+                Some("mode \"interrupted\" requires expectedSeq and unlessStopped: true.")
+            );
+        }
+        // The malformed-seq check runs first, as upstream orders it.
+        assert_eq!(
+            validate_pause_command(
+                &json!({"type":"resume_session","mode":"interrupted","expectedSeq":-1,"unlessStopped":true})
+            ),
+            Some("expectedSeq must be a non-negative integer.")
+        );
+        assert_eq!(
+            validate_pause_command(&json!({"type":"resume_session","mode":"bogus"})),
+            Some("mode must be \"continue\", \"release\" or \"interrupted\".")
+        );
     }
     #[test]
     fn validates_run_and_input_sequences() {

@@ -177,11 +177,16 @@ pub struct SessionPendingInputs {
     pub lifetime_id: String,
     options: SessionPendingInputsOptions,
     store_opening: Mutex<Option<StoreOpening>>,
+    /// The store once its open finished; the synchronous guard in `AgentSession` reads it.
+    opened_store: Arc<Mutex<Option<Arc<PendingInputStore>>>>,
     port: Mutex<Option<Arc<dyn QueuedInputPort>>>,
     attempts: Arc<AtomicU64>,
     /// Bumped synchronously by every clear, so a change can tell a clear it raced from a real divergence.
     clears: AtomicU64,
 }
+
+type EnqueueSlot = Arc<Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>>;
+type NativeSlot = Arc<Mutex<Option<Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>>>>;
 
 impl SessionPendingInputs {
     /// A session file that already holds pending inputs is recovered now: the agent's first drain must see
@@ -192,6 +197,7 @@ impl SessionPendingInputs {
             lifetime_id: uuid::Uuid::new_v4().to_string(),
             options,
             store_opening: Mutex::new(None),
+            opened_store: Arc::new(Mutex::new(None)),
             port: Mutex::new(None),
             attempts: Arc::new(AtomicU64::new(0)),
             clears: AtomicU64::new(0),
@@ -215,6 +221,15 @@ impl SessionPendingInputs {
             }
         }
         inputs
+    }
+
+    /// Whether the store already opened and holds this input: only then does its record own the copy (senpi#4087).
+    pub fn has_admitted(&self, client_message_id: &str) -> bool {
+        self.opened_store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|store| store.current(client_message_id).is_some())
     }
 
     /// How a restored input re-enters the native queue: under the store's rebound queue id while it is still
@@ -241,97 +256,239 @@ impl SessionPendingInputs {
     /// Admits an identified input and, only when it is newly admitted, puts its native copy in the agent queue
     /// inside the same gated step. A repeated submit is answered from the record and enqueues nothing.
     pub async fn admit(
-        &self,
+        self: &Arc<Self>,
         input: IdentifiedInput,
-        enqueue: impl FnOnce(&str) + Send,
+        enqueue: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<Option<PendingInputOperationResult>, SessionPendingInputError> {
         let store = self.store().await?;
-        store
-            .transaction(move |tx| async move {
-                let request = SubmitRequest {
-                    client_message_id: input.client_message_id.clone(),
-                    fingerprint: admission_fingerprint(&input),
-                    text: input.text.clone(),
-                    attachments: input.images.iter().map(attachment_fingerprint).collect(),
-                    requested_mode: input.mode,
-                };
-                let result = tx.submit(request).await?;
-                let outcome = result.as_ref().map(|result| result.outcome);
-                if outcome == Some(OperationOutcome::ClientMessageIdConflict) {
+        let clears_at_start = self.clears.load(Ordering::SeqCst);
+        let enqueue_slot: EnqueueSlot = Arc::new(Mutex::new(Some(
+            Arc::new(enqueue) as Arc<dyn Fn(&str) + Send + Sync>
+        )));
+        let result: Result<
+            Result<Option<PendingInputOperationResult>, PendingInputError>,
+            PendingInputError,
+        > = store
+            .transaction({
+                let enqueue_slot = enqueue_slot.clone();
+                let self_for_recovery = self.clone();
+                move |tx| async move {
+                    let request = SubmitRequest {
+                        client_message_id: input.client_message_id.clone(),
+                        fingerprint: admission_fingerprint(&input),
+                        text: input.text.clone(),
+                        attachments: input.images.iter().map(attachment_fingerprint).collect(),
+                        requested_mode: input.mode,
+                    };
+                    // Arm the native finish under the gate, before the submit append: only an uncertain
+                    // append keeps it armed (the transaction drops settled finishes), so a replayed submit
+                    // or an ordinary journal error never leaves a stale finish for a later recovery.
+                    {
+                        let inputs = self_for_recovery.clone();
+                        let finish_id = input.client_message_id.clone();
+                        let enqueue_slot = enqueue_slot.clone();
+                        tx.arm_recovery_finish(Arc::new(move |recovered| {
+                            let admitted = recovered
+                                .iter()
+                                .find(|entry| entry.client_message_id == finish_id);
+                            if admitted
+                                .is_some_and(|entry| entry.phase == PendingInputPhase::Queued)
+                                && inputs.clears.load(Ordering::SeqCst) == clears_at_start
+                                && let Some(admitted) = admitted
+                            {
+                                let enqueue = enqueue_slot
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .take();
+                                if let Some(enqueue) = enqueue {
+                                    enqueue(&admitted.handle.queued_id);
+                                }
+                            }
+                        }));
+                    }
+                    let result = match tx.submit(request).await {
+                        Ok(result) => result,
+                        Err(error) => return Err(error),
+                    };
+                    let outcome = result.as_ref().map(|result| result.outcome);
+                    if outcome == Some(OperationOutcome::ClientMessageIdConflict) {
+                        return Err(PendingInputError::ClientMessageIdConflict {
+                            client_message_id: input.client_message_id.clone(),
+                        });
+                    }
+                    if outcome == Some(OperationOutcome::Admitted)
+                        && let Some(admitted) = tx.current(&input.client_message_id)
+                    {
+                        let enqueue = enqueue_slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take();
+                        if let Some(enqueue) = enqueue {
+                            enqueue(&admitted.handle.queued_id);
+                        }
+                    }
+                    Ok::<_, PendingInputError>(result)
+                }
+            })
+            .await;
+        let result = result.and_then(|inner| inner);
+        match result {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                if let PendingInputError::ClientMessageIdConflict { client_message_id } = &error {
                     return Err(SessionPendingInputError::ClientMessageIdConflict {
-                        client_message_id: input.client_message_id,
+                        client_message_id: client_message_id.clone(),
                     });
                 }
-                if outcome == Some(OperationOutcome::Admitted)
-                    && let Some(admitted) = tx.current(&input.client_message_id)
-                {
-                    enqueue(&admitted.handle.queued_id);
-                }
-                Ok::<_, SessionPendingInputError>(result)
-            })
-            .await?
+                Err(SessionPendingInputError::Store(error))
+            }
+        }
     }
 
     /// Edits or removes an identified input: the store transition is journaled first, and only when it answers
     /// `edited`/`removed` does `apply_native` change the native queue, inside the same gated step. Returns
     /// `None` when the store never admitted this input.
     pub async fn change(
-        &self,
+        self: &Arc<Self>,
         request: QueuedInputChangeRequest,
-        apply_native: impl FnOnce() -> QueuedInputChangeOutcome + Send,
+        apply_native: impl Fn() -> QueuedInputChangeOutcome + Send + Sync + 'static,
     ) -> Result<Option<QueuedInputChangeOutcome>, SessionPendingInputError> {
         let Some(opening) = self.opening() else {
             return Ok(None);
         };
         let clears_at_start = self.clears.load(Ordering::SeqCst);
         let store = opening.await?;
-        store
-            .transaction(move |tx| async move {
-                let Some(current) = tx.current(&request.client_message_id) else {
-                    return Ok::<_, SessionPendingInputError>(None);
-                };
-                let target = MutationTarget {
-                    effect_id: request
-                        .effect_id
-                        .clone()
-                        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-                    handle: current.handle.clone(),
-                    expected_revision: request.expected_revision.unwrap_or(current.revision),
-                };
-                let event = match request.text {
-                    None => PendingInputEvent::Remove { target },
-                    Some(text) => PendingInputEvent::Edit {
-                        target,
-                        text,
-                        attachments: current.attachments.clone(),
-                    },
-                };
-                let result = tx.apply(&request.client_message_id, event).await?;
-                let outcome = legacy_outcome(result.map(|result| result.outcome));
-                if !matches!(
-                    outcome,
-                    QueuedInputChangeOutcome::Edited | QueuedInputChangeOutcome::Removed
-                ) {
-                    return Ok(Some(outcome));
+        let native_slot: NativeSlot = Arc::new(Mutex::new(Some(
+            Arc::new(apply_native) as Arc<dyn Fn() -> QueuedInputChangeOutcome + Send + Sync>
+        )));
+        let client_message_id = request.client_message_id.clone();
+        let divergence: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+        let effect_id = request
+            .effect_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let result = store
+            .transaction({
+                let native_slot = native_slot.clone();
+                let effect_id = effect_id.clone();
+                let inputs = self.clone();
+                let divergence = divergence.clone();
+                let recovery_inputs = self.clone();
+                let recovery_id = request.client_message_id.clone();
+                let recovery_effect = effect_id.clone();
+                let recovery_native_slot = native_slot.clone();
+                move |tx| async move {
+                    // Arm the native check under the gate before the journal append: only an uncertain
+                    // append keeps it armed, so a settled change (whose native slot was already taken)
+                    // cannot leave a stale finish that later reports a false divergence.
+                    {
+                        let inputs = recovery_inputs.clone();
+                        let client_message_id = recovery_id.clone();
+                        let effect_id = recovery_effect.clone();
+                        let native_slot = recovery_native_slot.clone();
+                        tx.arm_recovery_finish(Arc::new(move |recovered| {
+                            let input = recovered
+                                .iter()
+                                .find(|entry| entry.client_message_id == client_message_id);
+                            let outcome = input.and_then(|input| {
+                                input
+                                    .operations
+                                    .get(&effect_id)
+                                    .map(|recorded| legacy_outcome(Some(recorded.result.outcome)))
+                            });
+                            if inputs.clears.load(Ordering::SeqCst) != clears_at_start
+                                || !matches!(
+                                    outcome,
+                                    Some(QueuedInputChangeOutcome::Edited)
+                                        | Some(QueuedInputChangeOutcome::Removed)
+                                )
+                            {
+                                return;
+                            }
+                            let outcome = outcome.expect("edited or removed");
+                            let native = native_slot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .take()
+                                .map_or(QueuedInputChangeOutcome::NotFound, |apply| apply());
+                            if native != outcome {
+                                crate::output_guard::maho_write_stderr(&format!(
+                                    "pending_input_recovery_failed {} pending_input_divergence",
+                                    client_message_id
+                                ));
+                            }
+                        }));
+                    }
+                    let Some(current) = tx.current(&request.client_message_id) else {
+                        return Ok::<_, PendingInputError>(None);
+                    };
+                    let target = MutationTarget {
+                        effect_id: effect_id.clone(),
+                        handle: current.handle.clone(),
+                        expected_revision: request.expected_revision.unwrap_or(current.revision),
+                    };
+                    let event = match request.text {
+                        None => PendingInputEvent::Remove { target },
+                        Some(text) => PendingInputEvent::Edit {
+                            target,
+                            text,
+                            attachments: current.attachments.clone(),
+                        },
+                    };
+                    let result = tx.apply(&request.client_message_id, event).await?;
+                    let outcome = legacy_outcome(result.map(|result| result.outcome));
+                    if !matches!(
+                        outcome,
+                        QueuedInputChangeOutcome::Edited | QueuedInputChangeOutcome::Removed
+                    ) {
+                        return Ok(Some(outcome));
+                    }
+                    let native = native_slot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                        .map_or(QueuedInputChangeOutcome::NotFound, |apply| apply());
+                    // A synchronous clear can empty the queue while the change is being journaled; its own record of
+                    // the clear is queued behind this step and retires the input, so the change simply found nothing.
+                    if native == QueuedInputChangeOutcome::NotFound
+                        && inputs.clears.load(Ordering::SeqCst) != clears_at_start
+                    {
+                        return Ok(Some(QueuedInputChangeOutcome::NotFound));
+                    }
+                    if native != outcome {
+                        *divergence
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some((outcome.as_str().to_owned(), native.as_str().to_owned()));
+                        return Err(PendingInputError::Journal(
+                            "pending_input_divergence".to_owned(),
+                        ));
+                    }
+                    Ok(Some(outcome))
                 }
-                let native = apply_native();
-                // A synchronous clear can empty the queue while the change is being journaled; its own record of
-                // the clear is queued behind this step and retires the input, so the change simply found nothing.
-                if native == QueuedInputChangeOutcome::NotFound
-                    && self.clears.load(Ordering::SeqCst) != clears_at_start
-                {
-                    return Ok(Some(QueuedInputChangeOutcome::NotFound));
+            })
+            .await;
+        let result = result.and_then(|inner| inner);
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                if matches!(error, PendingInputError::AppendUncertain { .. }) {
+                    return Err(SessionPendingInputError::Store(error));
                 }
-                if native != outcome {
+                let observed = divergence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some((recorded, native)) = observed {
                     return Err(SessionPendingInputError::Divergence {
-                        client_message_id: request.client_message_id,
-                        recorded: outcome.as_str().to_owned(),
-                        native: native.as_str().to_owned(),
+                        client_message_id,
+                        recorded,
+                        native,
                     });
                 }
-                Ok(Some(outcome))
-            })
-            .await?
+                Err(SessionPendingInputError::Store(error))
+            }
+        }
     }
 
     /// Bumps the clear counter synchronously; call it when the native queue is emptied, before awaiting
@@ -350,17 +507,21 @@ impl SessionPendingInputs {
         let Some(opening) = self.opening() else {
             return Ok(());
         };
-        if client_message_ids.is_empty() {
+        let ids = client_message_ids;
+        if ids.is_empty() {
             return Ok(());
         }
         let store = opening.await?;
         // One record for the whole clear: it lands or not as a unit, never split around a later entry.
         store
             .transaction(move |tx| async move {
-                let queued: Vec<PendingInputChange> = client_message_ids
+                let queued: Vec<PendingInputChange> = ids
                     .into_iter()
-                    .filter(|id| {
-                        tx.current(id).map(|input| input.phase) == Some(PendingInputPhase::Queued)
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .filter(|client_message_id| {
+                        tx.current(client_message_id).map(|input| input.phase)
+                            == Some(PendingInputPhase::Queued)
                     })
                     .map(|client_message_id| PendingInputChange {
                         client_message_id,
@@ -369,6 +530,8 @@ impl SessionPendingInputs {
                             consumer_fenced: true,
                         },
                     })
+                    .collect::<Vec<_>>()
+                    .into_iter()
                     .collect();
                 if !queued.is_empty() {
                     tx.apply_all(queued).await?;
@@ -441,7 +604,7 @@ impl SessionPendingInputs {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn store(&self) -> StoreOpening {
+    fn store(self: &Arc<Self>) -> StoreOpening {
         let mut slot = self.opening_slot();
         if let Some(opening) = slot.as_ref() {
             return opening.clone();
@@ -458,6 +621,7 @@ impl SessionPendingInputs {
             next_queued_id: self.options.next_queued_id.clone(),
             dispatch: None,
             restore_to_draft: None,
+            on_recovered: None,
             // The agent port commits consumption before any provider sees an input, so an attempt left `sending`
             // by a crash was never sent and returns to the queue under its id (T28).
             uncommitted_attempts_are_unsent: true,
@@ -465,8 +629,12 @@ impl SessionPendingInputs {
         };
         let on_change = self.options.on_change.clone();
         let lifetime_id = self.lifetime_id.clone();
+        let opened_store = self.opened_store.clone();
         let opening = async move {
             let store = PendingInputStore::open(options).await?;
+            *opened_store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(store.clone());
             if let Some(on_change) = on_change {
                 store.subscribe(Arc::new(
                     move |projections: &[PendingInputProjection], cursor: u64| {
@@ -613,7 +781,7 @@ mod tests {
     use super::*;
     use crate::pending_input_journal::JournalSession;
     use crate::pending_input_session_port::test_support::{id_by_text, queued_user};
-    use crate::pending_input_store::test_support::MemoryJournal;
+    use crate::pending_input_store::{PendingInputJournalRecord, test_support::MemoryJournal};
 
     /// An in-memory session (upstream `SessionManager.inMemory()`).
     #[derive(Default)]
@@ -688,6 +856,234 @@ mod tests {
         }
     }
 
+    /// A journal that lands the append and then reports it uncertain once, then records normally: the shape
+    /// senpi#4045's recovery is built for.
+    struct UncertainOnceJournal {
+        inner: Arc<MemoryJournal>,
+        fired: AtomicU64,
+        fail_from: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl PendingInputJournal for UncertainOnceJournal {
+        async fn append(
+            &self,
+            record: &PendingInputJournalRecord,
+        ) -> Result<(), PendingInputError> {
+            let seen = self.fired.fetch_add(1, Ordering::SeqCst) + 1;
+            if seen == self.fail_from {
+                self.inner.append(record).await?;
+                return Err(PendingInputError::AppendUncertain {
+                    cursor: record.cursor,
+                    message: "EIO".into(),
+                });
+            }
+            self.inner.append(record).await
+        }
+
+        async fn read(&self) -> Result<Vec<PendingInputJournalRecord>, PendingInputError> {
+            self.inner.read().await
+        }
+    }
+
+    /// senpi#4045: an uncertain admit arms its native finish under the gate, so the next command's recovery
+    /// enqueues the native copy even though the first caller was told the append failed.
+    #[tokio::test]
+    async fn an_uncertain_admit_finishes_its_native_half_on_the_next_recovery() {
+        let journal = Arc::new(UncertainOnceJournal {
+            inner: Arc::new(MemoryJournal::default()),
+            fired: AtomicU64::new(0),
+            fail_from: 1,
+        });
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        let enqueued = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tracked = enqueued.clone();
+        let result = inputs
+            .admit(identified("c-1", "draft"), move |queued_id: &str| {
+                if let Ok(mut queue) = tracked.lock() {
+                    queue.push(queued_id.to_owned());
+                }
+            })
+            .await;
+        assert_eq!(
+            result.err().map(|error| error.code()),
+            Some("pending_input_append_uncertain")
+        );
+        assert!(
+            enqueued
+                .lock()
+                .map(|queue| queue.is_empty())
+                .unwrap_or(false),
+            "the failed admit enqueued nothing natively"
+        );
+        // The next command recovers under the gate: the armed finish runs, so the journalled input gets its
+        // native copy instead of being stranded in the journal alone.
+        assert!(
+            inputs
+                .admit(identified("c-2", "second"), |_| {})
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            enqueued
+                .lock()
+                .map(|queue| queue.clone())
+                .unwrap_or_default(),
+            vec!["q_1".to_owned()]
+        );
+        assert!(inputs.has_admitted("c-1"));
+    }
+
+    /// A settled admit drops the finish it armed: replaying the same client id enqueues nothing, and a later
+    /// uncertain append on another input must not resurrect that stale finish into a duplicate enqueue.
+    #[tokio::test]
+    async fn a_settled_replayed_admit_drops_its_armed_finish_before_a_later_uncertain_append() {
+        // Appends: 1 = first admit lands, 2 = the uncertain third admit lands but reports uncertain,
+        // 3 = the recovery checkpoint. The replay between them appends nothing.
+        let journal = Arc::new(UncertainOnceJournal {
+            inner: Arc::new(MemoryJournal::default()),
+            fired: AtomicU64::new(0),
+            fail_from: 2,
+        });
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        let enqueued = Arc::new(Mutex::new(Vec::<String>::new()));
+        let first_tracked = enqueued.clone();
+        assert!(
+            inputs
+                .admit(identified("c-1", "draft"), move |queued_id: &str| {
+                    if let Ok(mut queue) = first_tracked.lock() {
+                        queue.push(queued_id.to_owned());
+                    }
+                })
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            enqueued
+                .lock()
+                .map(|queue| queue.clone())
+                .unwrap_or_default(),
+            vec!["q_1".to_owned()]
+        );
+        // Replay: same id, same payload. It answers from the record and must take no native copy.
+        let replay_tracked = enqueued.clone();
+        let replay = inputs
+            .admit(identified("c-1", "draft"), move |queued_id: &str| {
+                if let Ok(mut queue) = replay_tracked.lock() {
+                    queue.push(queued_id.to_owned());
+                }
+            })
+            .await;
+        assert_eq!(
+            replay.expect("replay answers").map(|result| result.outcome),
+            Some(OperationOutcome::Replayed)
+        );
+        assert_eq!(
+            enqueued
+                .lock()
+                .map(|queue| queue.clone())
+                .unwrap_or_default(),
+            vec!["q_1".to_owned()],
+            "the replay took no native copy"
+        );
+        // A later uncertain append (another input) triggers a recovery: only its own finish may run.
+        let second_tracked = enqueued.clone();
+        let uncertain = inputs
+            .admit(identified("c-2", "second"), move |queued_id: &str| {
+                if let Ok(mut queue) = second_tracked.lock() {
+                    queue.push(queued_id.to_owned());
+                }
+            })
+            .await;
+        assert_eq!(
+            uncertain.err().map(|error| error.code()),
+            Some("pending_input_append_uncertain")
+        );
+        let recovery_tracked = enqueued.clone();
+        assert!(
+            inputs
+                .admit(identified("c-3", "third"), move |queued_id: &str| {
+                    if let Ok(mut queue) = recovery_tracked.lock() {
+                        queue.push(queued_id.to_owned());
+                    }
+                })
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            enqueued
+                .lock()
+                .map(|queue| queue.clone())
+                .unwrap_or_default(),
+            vec!["q_1".to_owned(), "q_2".to_owned(), "q_3".to_owned()],
+            "recovery enqueued only the uncertain input, never the replayed one again"
+        );
+    }
+
+    /// A settled change drops the finish it armed: its native slot was already taken, so a later recovery
+    /// must not run the stale finish and report a false divergence for the already-applied edit.
+    #[tokio::test]
+    async fn a_settled_change_drops_its_armed_finish_before_a_later_recovery() {
+        // Appends: 1 = admit, 2 = settled edit, 3 = uncertain admit of another input, 4 = recovery checkpoint.
+        let journal = Arc::new(UncertainOnceJournal {
+            inner: Arc::new(MemoryJournal::default()),
+            fired: AtomicU64::new(0),
+            fail_from: 3,
+        });
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        assert!(
+            inputs
+                .admit(identified("c-1", "draft"), |_| {})
+                .await
+                .is_ok()
+        );
+        let applied = Arc::new(AtomicU64::new(0));
+        let counted = applied.clone();
+        let changed = inputs
+            .change(edit_request("final"), move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                QueuedInputChangeOutcome::Edited
+            })
+            .await;
+        assert_eq!(changed, Ok(Some(QueuedInputChangeOutcome::Edited)));
+        assert_eq!(applied.load(Ordering::SeqCst), 1);
+        // The later uncertain admit + next-command recovery runs only that admit's own finish.
+        assert_eq!(
+            inputs
+                .admit(identified("c-9", "later"), |_| {})
+                .await
+                .err()
+                .map(|error| error.code()),
+            Some("pending_input_append_uncertain")
+        );
+        assert!(
+            inputs
+                .admit(identified("c-10", "trigger"), |_| {})
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            applied.load(Ordering::SeqCst),
+            1,
+            "the settled change's stale finish never ran again"
+        );
+    }
+
+    /// senpi#4087: only an input the opened store holds is in durable custody.
+    #[tokio::test]
+    async fn an_input_is_admitted_only_once_the_store_holds_it() {
+        let inputs = inputs_over(Arc::default(), Some(Arc::new(MemoryJournal::default())));
+        assert!(!inputs.has_admitted("c-1"));
+        assert!(
+            inputs
+                .admit(identified("c-1", "draft"), |_| {})
+                .await
+                .is_ok()
+        );
+        assert!(inputs.has_admitted("c-1"));
+        assert!(!inputs.has_admitted("c-2"));
+    }
+
     #[tokio::test]
     async fn leaves_the_native_queue_alone_when_the_record_of_the_change_cannot_be_saved() {
         let journal = Arc::new(MemoryJournal::default());
@@ -699,10 +1095,11 @@ mod tests {
                 .is_ok()
         );
         journal.fail_when(|_| true);
-        let native_changed = AtomicU64::new(0);
+        let native_changed = Arc::new(AtomicU64::new(0));
+        let counted = native_changed.clone();
         let result = inputs
-            .change(edit_request("final"), || {
-                native_changed.fetch_add(1, Ordering::SeqCst);
+            .change(edit_request("final"), move || {
+                counted.fetch_add(1, Ordering::SeqCst);
                 QueuedInputChangeOutcome::Edited
             })
             .await;
@@ -733,9 +1130,10 @@ mod tests {
             clearing.note_cleared();
             false
         });
+        let still_queued = native_queued.clone();
         let outcome = inputs
-            .change(edit_request("final"), || {
-                if native_queued.lock().map(|queued| *queued).unwrap_or(false) {
+            .change(edit_request("final"), move || {
+                if still_queued.lock().map(|queued| *queued).unwrap_or(false) {
                     QueuedInputChangeOutcome::Edited
                 } else {
                     QueuedInputChangeOutcome::NotFound
@@ -773,14 +1171,21 @@ mod tests {
     #[tokio::test]
     async fn queues_a_repeated_identical_submit_once_and_refuses_a_reused_id() {
         let inputs = inputs_over(Arc::default(), Some(Arc::new(MemoryJournal::default())));
-        let enqueued = Mutex::new(Vec::<String>::new());
-        let enqueue = |id: &str| {
-            if let Ok(mut enqueued) = enqueued.lock() {
-                enqueued.push(id.to_owned());
+        let enqueued = Arc::new(Mutex::new(Vec::<String>::new()));
+        let enqueue = {
+            let enqueued = enqueued.clone();
+            move |id: &str| {
+                if let Ok(mut enqueued) = enqueued.lock() {
+                    enqueued.push(id.to_owned());
+                }
             }
         };
-        let first = inputs.admit(identified("c-1", "draft"), enqueue).await;
-        let again = inputs.admit(identified("c-1", "draft"), enqueue).await;
+        let first = inputs
+            .admit(identified("c-1", "draft"), enqueue.clone())
+            .await;
+        let again = inputs
+            .admit(identified("c-1", "draft"), enqueue.clone())
+            .await;
         assert_eq!(
             first.ok().flatten().map(|r| r.outcome),
             Some(OperationOutcome::Admitted)

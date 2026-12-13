@@ -110,6 +110,15 @@ impl CredentialStore for AuthStorageCredentialStore {
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned())
             .or_else(|| self.credentials.storage_path().map(str::to_owned));
+        // senpi#7815: refused before the lock and the exchange — a refresh on a linked store would rotate the
+        // owner's refresh token. One check covers both sources of the path; `RefreshError::Store` carries it.
+        if let Some(path) = auth_path.as_deref()
+            && crate::linked_sign_in::is_linked_sign_in_store(path)
+        {
+            return Err(RefreshError::Store(
+                crate::linked_sign_in::LinkedSignInError::new(path).to_string(),
+            ));
+        }
         let Some(auth_path) = auth_path else {
             let lock = self.credentials.refresh_lock(provider_id, slot_name);
             let _guard = maho_ai::utils::abort::race_with_abort_signal(lock.lock(), &signal)
@@ -536,6 +545,7 @@ impl ModelsAuth for RuntimeAuth {
             .map_err(models_error)?;
             Ok(result.map(|result| AuthResolution {
                 ambient: result.ambient,
+                request_time_auth: result.request_time_auth,
                 auth: crate::provider_api_key_auth::model_auth_to_result(result.auth),
                 env: result.env,
             }))
@@ -1768,6 +1778,15 @@ impl ModelRuntime {
     ) -> Result<(), ModelsError> {
         use maho_ai::auth::pool::slots::{PooledCredentialType, remove_slot};
         let id = normalize_provider_id(provider_id);
+        // senpi#7815: refused before anything is signed out — on a linked store this would act on the owner's own
+        // login. The refusal travels as the `linked_signin` ModelsError code; the RPC handler answers it as its own
+        // error code (senpi `connection-handler.ts` logout).
+        if self.credentials.is_linked_sign_in_store() {
+            return Err(ModelsError::new(
+                ModelsErrorCode::LinkedSignIn,
+                format!("Cannot sign out of {id}: this sign-in is shared from another account"),
+            ));
+        }
         let signal = maho_ai::utils::abort::operation_signal(options.signal);
         signal
             .throw_if_aborted()
@@ -2974,6 +2993,54 @@ mod tests {
             .expect("logout");
         assert!(work.signal.as_ref().is_some_and(AbortSignal::aborted));
         assert!(home.signal.as_ref().is_some_and(|signal| !signal.aborted()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_store_refuses_the_refresh_lock_before_any_exchange_from_either_path_source() {
+        // senpi#7815: a token exchange on a linked store would rotate the owner's refresh token. The refusal
+        // comes before the lock and the operation, whether the path is the store's own or the runtime's.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner = dir.path().join("owner");
+        let dori = dir.path().join("dori");
+        std::fs::create_dir_all(&owner).expect("owner");
+        std::fs::create_dir_all(&dori).expect("dori");
+        std::fs::write(owner.join("auth.json"), "{}").expect("owner store");
+        let linked = dori.join("auth.json");
+        std::os::unix::fs::symlink(owner.join("auth.json"), &linked).expect("link");
+        for auth_path in [Some(linked.clone()), None] {
+            let store = AuthStorageCredentialStore {
+                credentials: Arc::new(crate::auth_storage::AuthStorage::create(
+                    &linked.to_string_lossy(),
+                )),
+                auth_path,
+            };
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let operation_ran = ran.clone();
+            let refused = store
+                .with_refresh_lock(
+                    "kimi-coding",
+                    "default",
+                    Box::new(move |_| {
+                        operation_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Box::pin(async { Ok(None) })
+                    }),
+                    None,
+                )
+                .await
+                .expect_err("linked refresh refused");
+            match refused {
+                maho_ai::auth::oauth_refresh::RefreshError::Store(message) => assert!(
+                    crate::linked_sign_in::is_linked_sign_in_refusal(&message),
+                    "{message}"
+                ),
+                other => panic!("expected a linked_signin store refusal, got {other:?}"),
+            }
+            assert!(
+                !ran.load(std::sync::atomic::Ordering::SeqCst),
+                "no exchange may run"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4489,6 +4556,7 @@ mod tests {
                 auth: Default::default(),
                 env: None,
                 source: Some("cloud chain".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -4561,6 +4629,7 @@ mod tests {
                     ),
                 ])),
                 source: Some("adc".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -4654,6 +4723,7 @@ mod tests {
                 },
                 env: None,
                 source: Some("ambient CLI".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -5164,6 +5234,48 @@ mod tests {
             .await
             .expect("last slot logout");
         assert!(runtime.credentials.get("p").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_store_refuses_sign_out_with_the_linked_signin_code() {
+        // senpi#7815: a sign-out of a linked store is refused before anything is signed out, with the
+        // `linked_signin` code; the owner's bytes and the link itself survive.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner_dir = dir.path().join("owner");
+        let dori_dir = dir.path().join("dori");
+        std::fs::create_dir_all(&owner_dir).expect("owner dir");
+        std::fs::create_dir_all(&dori_dir).expect("dori dir");
+        let owner_auth = owner_dir.join("auth.json");
+        std::fs::write(
+            &owner_auth,
+            "{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-owner\"}}",
+        )
+        .expect("owner store");
+        let dori_auth = dori_dir.join("auth.json");
+        std::os::unix::fs::symlink(&owner_auth, &dori_auth).expect("link");
+        let before = std::fs::read(&owner_auth).expect("owner bytes");
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: None,
+            auth_path: Some(dori_auth.clone()),
+            providers: Some(Vec::new()),
+            allow_model_network: Some(false),
+            ..Default::default()
+        })
+        .expect("model runtime");
+        let refused = runtime
+            .logout("openai", None, Default::default())
+            .await
+            .expect_err("linked sign-out refused");
+        assert_eq!(refused.code, ModelsErrorCode::LinkedSignIn);
+        assert_eq!(refused.code.as_str(), "linked_signin");
+        assert_eq!(std::fs::read(&owner_auth).expect("owner bytes"), before);
+        assert!(
+            std::fs::symlink_metadata(&dori_auth)
+                .expect("link statted")
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

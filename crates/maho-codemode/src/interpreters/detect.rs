@@ -1,5 +1,6 @@
+use super::probe_cache::{DEFAULT_INTERPRETER_PROBE_CACHE, InterpreterProbeCache};
 use crate::tool::types::EvalLanguage;
-use std::time::Duration;
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InterpreterDetection {
@@ -9,11 +10,6 @@ pub enum InterpreterDetection {
         resolved_path: Option<std::path::PathBuf>,
     },
     Unavailable,
-}
-
-pub struct InterpreterDetector {
-    detected: Option<bool>,
-    probe: InterpreterProbe,
 }
 
 pub type InterpreterProbe = std::sync::Arc<
@@ -27,9 +23,27 @@ pub type InterpreterProbe = std::sync::Arc<
         + Sync,
 >;
 
+/// Resolves a command name to the executable it runs, without spawning it.
+pub type CommandResolver = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
+const PROBE_TIMEOUT_MS: u64 = 3000;
+/// The command the bun/js kernel runs (`SubprocessProcess::spawn("bun", ..)`).
+const JS_COMMAND: &str = "bun";
+
+/// senpi#8110: session start only peeks (resolves the command on PATH, reads a cached version);
+/// the `--version` probe runs on [`Self::detect`] and is cached per host process by `(path, mtime)`.
+pub struct InterpreterDetector {
+    detected: Option<InterpreterDetection>,
+    probe: InterpreterProbe,
+    resolve: CommandResolver,
+    cache: Arc<InterpreterProbeCache>,
+    /// A probe the caller supplied answers for commands the resolver cannot find (upstream `customExec`).
+    custom_probe: bool,
+}
+
 impl InterpreterDetector {
-    pub fn new(_node_version: String, _windows: bool) -> Self {
-        Self::with_probe(std::sync::Arc::new(|command, args, timeout_ms| {
+    pub fn new(_node_version: String, windows: bool) -> Self {
+        let mut detector = Self::with_probe(Arc::new(|command, args, timeout_ms| {
             Box::pin(async move {
                 let mut process = tokio::process::Command::new(command);
                 process.args(args).kill_on_drop(true);
@@ -46,38 +60,109 @@ impl InterpreterDetector {
                     String::from_utf8_lossy(&output.stderr).into_owned(),
                 ))
             })
-        }))
+        }));
+        detector.resolve = default_resolver(windows);
+        detector.cache = DEFAULT_INTERPRETER_PROBE_CACHE.clone();
+        detector.custom_probe = false;
+        detector
     }
 
+    /// A detector with its own probe and its own cache (upstream: a custom `execFile` never shares
+    /// the host-process cache).
     pub fn with_probe(probe: InterpreterProbe) -> Self {
         Self {
             detected: None,
             probe,
+            resolve: default_resolver(cfg!(windows)),
+            cache: Arc::new(InterpreterProbeCache::new()),
+            custom_probe: true,
         }
     }
 
-    pub async fn detect(&mut self, language: EvalLanguage) -> InterpreterDetection {
-        if language != EvalLanguage::Js {
-            return InterpreterDetection::Unavailable;
-        }
-        let available = match self.detected {
-            Some(available) => available,
-            None => {
-                let available = (self.probe)("bun".into(), vec!["--version".into()], 3000)
-                    .await
-                    .is_ok();
-                self.detected = Some(available);
-                available
-            }
-        };
-        if available {
-            InterpreterDetection::Detected {
-                path: "bun".into(),
-                version: String::new(),
-                resolved_path: None,
-            }
-        } else {
-            InterpreterDetection::Unavailable
+    /// Every part injectable: the probe, the PATH resolver and the cache shared across detectors.
+    pub fn with_options(
+        probe: InterpreterProbe,
+        resolve: CommandResolver,
+        cache: Arc<InterpreterProbeCache>,
+    ) -> Self {
+        Self {
+            detected: None,
+            probe,
+            resolve,
+            cache,
+            custom_probe: true,
         }
     }
+
+    /// What is known without spawning anything: the command resolves on PATH, with the version a
+    /// previous probe of this exact executable cached (empty until one ran). Like upstream's `peek`,
+    /// it never consults an injected probe (that answers [`Self::detect`] only), and the session cwd
+    /// does not enter: the kernel command is the bare `bun`, which the resolver finds on PATH alone.
+    pub fn peek(&self, language: EvalLanguage) -> InterpreterDetection {
+        if let Some(detected) = &self.detected {
+            return detected.clone();
+        }
+        let command = command_for(language);
+        match (self.resolve)(command) {
+            Some(resolved) => InterpreterDetection::Detected {
+                path: command.into(),
+                version: self.cache.peek(&resolved, &[]).unwrap_or_default(),
+                resolved_path: Some(resolved),
+            },
+            None => InterpreterDetection::Unavailable,
+        }
+    }
+
+    /// Probes `--version` at most once per `(path, mtime)` in this host process; a failed probe is
+    /// not remembered, so a later call retries it.
+    pub async fn detect(&mut self, language: EvalLanguage) -> InterpreterDetection {
+        if let Some(detected) = &self.detected {
+            return detected.clone();
+        }
+        let command = command_for(language);
+        let resolved = (self.resolve)(command);
+        if resolved.is_none() && !self.custom_probe {
+            return InterpreterDetection::Unavailable;
+        }
+        let probe = self.probe.clone();
+        let run = move || async move {
+            probe(command.into(), vec!["--version".into()], PROBE_TIMEOUT_MS)
+                .await
+                .map(|(stdout, _)| parse_version(&stdout))
+        };
+        let outcome = match &resolved {
+            Some(resolved) => self.cache.get_or_probe(resolved, &[], run).await,
+            None => run().await,
+        };
+        match outcome {
+            Ok(version) => {
+                let detected = InterpreterDetection::Detected {
+                    path: command.into(),
+                    version,
+                    resolved_path: resolved,
+                };
+                self.detected = Some(detected.clone());
+                detected
+            }
+            Err(_) => InterpreterDetection::Unavailable,
+        }
+    }
+}
+
+fn command_for(language: EvalLanguage) -> &'static str {
+    match language {
+        EvalLanguage::Js => JS_COMMAND,
+    }
+}
+
+fn parse_version(stdout: &str) -> String {
+    stdout.trim().trim_start_matches('v').to_owned()
+}
+
+fn default_resolver(windows: bool) -> CommandResolver {
+    Arc::new(move |command: &str| {
+        let env = maho_ext_api::process_env::vars().into_iter().collect();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        super::resolve_command::resolve_command_path(command, &env, &cwd, windows)
+    })
 }

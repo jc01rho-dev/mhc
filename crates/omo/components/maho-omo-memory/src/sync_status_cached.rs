@@ -17,6 +17,9 @@ pub struct SyncFailure {
     pub kind: String,
     pub reason: String,
     pub action: String,
+    /// The service refusal code a client can act on (#12123); `None` unless the code was on the
+    /// contract's closed list.
+    pub code: Option<&'static str>,
 }
 
 /// What a repository's sync reader reports: the engine's status, a shown failure, or one of the two
@@ -140,6 +143,7 @@ mod tests {
             kind: kind.into(),
             reason: reason.into(),
             action: action.into(),
+            code: None,
         }))
     }
 
@@ -253,6 +257,7 @@ mod rpc_tests {
                     paths: vec!["/repo/.git/index.lock".into()],
                     reason: "locked".into(),
                     action: "unlock".into(),
+                    code: None,
                 },
                 since: 0,
                 attempts: 3,
@@ -261,6 +266,46 @@ mod rpc_tests {
         assert_eq!(
             value,
             serde_json::json!({"state":"failing","failure":{"kind":"stranded_lock","reason":"locked","action":"unlock","sinceISO":"1970-01-01T00:00:00.000Z","attempts":3,"paths":["/repo/.git/index.lock"]}})
+        );
+        let refused = rpc_status(&crate::sync_runner::SyncRepoStatus::Engine(
+            EngineStatus::Failing {
+                failure: EngineFailure {
+                    kind: SyncFailureKind::ServiceRefused,
+                    paths: vec![],
+                    reason: "This device was removed from your account. Sign in again to sync."
+                        .into(),
+                    action: "Sign in to OmO again on this device to sync memory.".into(),
+                    code: Some("device_revoked"),
+                },
+                since: 0,
+                attempts: 1,
+            },
+        ));
+        assert_eq!(
+            refused["failure"]["code"],
+            serde_json::json!("device_revoked")
+        );
+        assert_eq!(
+            refused["failure"]["kind"],
+            serde_json::json!("service_refused")
+        );
+        let floored = rpc_status(&crate::sync_runner::SyncRepoStatus::Engine(
+            EngineStatus::Failing {
+                failure: EngineFailure {
+                    kind: SyncFailureKind::ClientUpdateRequired,
+                    paths: vec![],
+                    reason: "Update OmO to keep syncing.".into(),
+                    action: "Update OmO on this device to keep syncing; sync is paused until then."
+                        .into(),
+                    code: Some("client_update_required"),
+                },
+                since: 0,
+                attempts: 1,
+            },
+        ));
+        assert_eq!(
+            floored["failure"],
+            serde_json::json!({"kind":"client_update_required","reason":"Update OmO to keep syncing.","action":"Update OmO on this device to keep syncing; sync is paused until then.","sinceISO":"1970-01-01T00:00:00.000Z","attempts":1,"code":"client_update_required"})
         );
         assert_eq!(
             rpc_status(&crate::sync_runner::SyncRepoStatus::Engine(
@@ -282,6 +327,7 @@ pub fn report(status: crate::sync_runner::SyncRepoStatus) -> SyncStatusReport {
             kind: failure_kind(failure.kind).into(),
             reason: failure.reason,
             action: failure.action,
+            code: failure.code,
         }),
         other => SyncStatusReport::Status(other),
     }
@@ -292,6 +338,8 @@ pub fn failure_kind(kind: memory_core::sync::engine::failure::SyncFailureKind) -
         StrandedLock => "stranded_lock",
         AuthExpired => "auth_expired",
         Offline => "offline",
+        ServiceRefused => "service_refused",
+        ClientUpdateRequired => "client_update_required",
         Unknown => "unknown",
     }
 }
@@ -323,6 +371,9 @@ pub fn rpc_status(status: &crate::sync_runner::SyncRepoStatus) -> serde_json::Va
                 if failure.kind == memory_core::sync::engine::failure::SyncFailureKind::StrandedLock
                 {
                     value["failure"]["paths"] = serde_json::json!(failure.paths);
+                }
+                if let Some(code) = failure.code {
+                    value["failure"]["code"] = serde_json::json!(code);
                 }
                 value
             }

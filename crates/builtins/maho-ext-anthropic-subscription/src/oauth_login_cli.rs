@@ -166,6 +166,8 @@ async fn sign_in(
                 ClaudeCliLoginFailure::ProviderNotAllowed =>
                     "your organization does not allow this provider",
                 ClaudeCliLoginFailure::OAuthFailed => "OAuth login failed",
+                ClaudeCliLoginFailure::NoAuthorizationCode =>
+                    "Claude refused the sign-in without a code. The claude.ai account signed in to your browser may be restricted; sign out of claude.ai in the browser or use copy-code login, then try again.",
                 ClaudeCliLoginFailure::UnexpectedExit => "the Claude Code CLI exited unexpectedly",
                 ClaudeCliLoginFailure::SpawnFailed { .. } => "the Claude Code CLI could not start",
                 ClaudeCliLoginFailure::IoFailed { .. } => "the Claude Code CLI I/O failed",

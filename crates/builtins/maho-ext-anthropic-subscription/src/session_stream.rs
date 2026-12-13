@@ -1,5 +1,6 @@
 use crate::{
     session_continuity::{ContinuityInput, Decision},
+    session_observability::StagedDecision,
     session_reattach::BindingStore,
     session_registry::{CreateEntry, SESSION_REGISTRY_MAX_ENTRIES, SessionEntry},
 };
@@ -17,6 +18,8 @@ pub struct SessionRegistry {
     pub dispatch_shapes: BTreeMap<String, DispatchShape>,
     /// `claude_sdk_oauth_checkpoint_recovered`: the rejected and the recovered boundary of the last recovery.
     pub checkpoint_recoveries: BTreeMap<String, (usize, usize)>,
+    /// The idle-resident cap in place of the process environment's (`SENPI_CLAUDE_SDK_OAUTH_MAX_IDLE_SESSIONS`).
+    max_idle_entries: Option<usize>,
     generation: u64,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,6 +46,9 @@ pub struct ResidentInput<'a> {
     pub credential_digest: Option<&'a str>,
     /// The model's window; a cold-seed re-send that cannot fit it is refused before dispatch. 0 disables the check.
     pub context_window: u64,
+    /// Whether the CLI's initialized account is leak-checked (senpi `verifyInitialization`): absent on a linked
+    /// slot, whose token this engine chose from the owner's own login.
+    pub verify_initialization: bool,
 }
 impl SessionRegistry {
     pub async fn close(&mut self, session: &str) -> anyhow::Result<()> {
@@ -58,6 +64,66 @@ impl SessionRegistry {
             entry.close().await?;
         }
         Ok(())
+    }
+    /// Retire the entry's resident process as soon as it is idle: now when it already is, otherwise
+    /// through the reaper right after its in-flight turn goes idle. Never cuts a turn (senpi#5689).
+    pub async fn release_when_idle(&mut self, session: &str, reason: &str) -> anyhow::Result<()> {
+        let Some(entry) = self.entries.get_mut(session) else {
+            return Ok(());
+        };
+        entry.release_on_idle = Some(reason.to_owned());
+        if entry.evictable() {
+            self.close(session).await?;
+        }
+        Ok(())
+    }
+    /// Caps the idle residents at `max` for this registry, in place of the process environment's.
+    pub fn set_max_idle_entries(&mut self, max: usize) {
+        self.max_idle_entries = Some(max);
+    }
+    /// The idle-resident cap: this registry's own, else the process environment's.
+    fn max_idle(&self) -> usize {
+        self.max_idle_entries.unwrap_or_else(|| {
+            crate::session_registry::resolve_max_idle_entries(&maho_ext_api::process_env::vars())
+        })
+    }
+    /// Closes least-recently-used idle entries beyond the idle cap; in-use entries are never candidates. `settling` is
+    /// the entry whose turn just cleared: it counts as idle here but is never the victim (senpi `trimIdle`).
+    pub async fn trim_idle(&mut self, max_idle: usize, settling: Option<&str>) {
+        let (idle, settling_counts): (Vec<String>, usize) = {
+            let mut entries: Vec<_> = self
+                .entries
+                .values()
+                .filter(|entry| entry.evictable() && Some(entry.session_id.as_str()) != settling)
+                .collect();
+            entries.sort_by_key(|entry| entry.last_used_at);
+            let counted = settling
+                .and_then(|session| self.entries.get(session))
+                .is_some_and(|entry| entry.evictable());
+            (
+                entries
+                    .iter()
+                    .map(|entry| entry.session_id.clone())
+                    .collect(),
+                usize::from(counted),
+            )
+        };
+        let excess = (idle.len() + settling_counts).saturating_sub(max_idle);
+        for session in idle.into_iter().take(excess) {
+            let _ = self.close(&session).await;
+        }
+    }
+    /// Closes every idle-expired entry (including zero-TTL releases) (senpi#5689).
+    pub async fn evict_expired(&mut self, now: u64) {
+        let expired: Vec<String> = self
+            .entries
+            .values()
+            .filter(|entry| entry.evictable() && entry.idle_expired(now))
+            .map(|entry| entry.session_id.clone())
+            .collect();
+        for session in expired {
+            let _ = self.close(&session).await;
+        }
     }
     pub async fn close_all(&mut self) -> anyhow::Result<()> {
         let sessions: Vec<_> = self.entries.keys().cloned().collect();
@@ -170,6 +236,8 @@ impl SessionRegistry {
         };
         if !matches!(decision, Decision::Delta { .. }) {
             self.close(input.session).await?;
+            self.evict_expired(input.now).await;
+            self.trim_idle(self.max_idle(), None).await;
             if self.entries.len() >= SESSION_REGISTRY_MAX_ENTRIES {
                 let oldest = self
                     .entries
@@ -203,7 +271,7 @@ impl SessionRegistry {
                         generation,
                         now: input.now,
                         resume_at: None,
-                        verify_initialization: input.auth_lane == "claude-cli",
+                        verify_initialization: input.verify_initialization,
                     })
                     .await
                     .map(|entry| (entry, from));
@@ -247,7 +315,7 @@ impl SessionRegistry {
                         let (system_prompt_hash, toolset_hash) =
                             (&fingerprint.system_prompt_hash, &fingerprint.toolset_hash);
                         let now = input.now;
-                        let verify_initialization = input.auth_lane == "claude-cli";
+                        let verify_initialization = input.verify_initialization;
                         async move {
                             SessionEntry::create(CreateEntry {
                                 session_id: session,
@@ -329,6 +397,7 @@ impl SessionRegistry {
                             seat: Some(seat.clone()),
                             seat_changed,
                             diverged_path: None,
+                            ..Default::default()
                         },
                     );
                     return Err(error);
@@ -401,6 +470,7 @@ impl SessionRegistry {
                     seat: Some(seat.clone()),
                     seat_changed,
                     diverged_path: None,
+                    ..Default::default()
                 },
             );
             return Err(overflow.into());
@@ -432,27 +502,48 @@ impl SessionRegistry {
         let diverged_path = (result.is_ok() && kind != "delta" && reason == "assistant_rewritten")
             .then_some(pending_diverged_path)
             .flatten();
-        self.last_decisions.insert(
-            input.session.into(),
-            crate::session_observability::Observation {
-                // Every attempt failed: the terminal observation is `failed`, not `flatten`; nothing was re-sent and the
-                // retry checkpoint still resumes the lineage.
-                kind: if result.is_err() { "failed" } else { kind }.into(),
-                reason: result.as_ref().err().map_or_else(
-                    || reason.into(),
-                    |error| crate::session_continuity::sanitize_reason(&error.to_string()),
-                ),
-                delta_messages: delta,
-                payload_bytes: cold
-                    .then(|| crate::prompt_directive_dedupe::serialized_payload_bytes(&blocks)),
-                collapsed_directives: None,
-                session_id: Some(input.session.into()),
-                settings_source: None,
-                seat: Some(seat.clone()),
-                seat_changed,
-                diverged_path,
-            },
-        );
+        // senpi#1976: a flatten the session asked for is labelled.
+        let expected_rebuild = (result.is_ok()
+            && kind == "flatten"
+            && crate::session_observability::is_expected_rebuild(reason))
+        .then_some(true);
+        let observation = crate::session_observability::Observation {
+            // Every attempt failed: the terminal observation is `failed`, not `flatten`; nothing was re-sent and the
+            // retry checkpoint still resumes the lineage.
+            kind: if result.is_err() { "failed" } else { kind }.into(),
+            reason: result.as_ref().err().map_or_else(
+                || reason.into(),
+                |error| crate::session_continuity::sanitize_reason(&error.to_string()),
+            ),
+            delta_messages: delta,
+            payload_bytes: cold
+                .then(|| crate::prompt_directive_dedupe::serialized_payload_bytes(&blocks)),
+            collapsed_directives: None,
+            session_id: Some(input.session.into()),
+            settings_source: None,
+            seat: Some(seat.clone()),
+            seat_changed,
+            diverged_path,
+            expected_rebuild,
+            ..Default::default()
+        };
+        match &result {
+            // A completed attempt emits its staged decision once, carrying the turn's cache bill (senpi#1976); an attempt
+            // that failed staged nothing, so its terminal observation carries no bill.
+            Ok(turn) => StagedDecision::new(observation).emit(
+                crate::continuity_turn_cost::continuity_turn_cost(&turn.messages),
+                || {},
+                |decided| {
+                    self.last_decisions
+                        .insert(input.session.into(), decided.clone());
+                },
+                |_| {},
+            ),
+            Err(_) => {
+                self.last_decisions
+                    .insert(input.session.into(), observation);
+            }
+        }
         if result.is_err()
             || self.entries.get(input.session).is_some_and(|entry| {
                 entry.pump.state == crate::session_registry_state::SessionState::Closed
@@ -498,6 +589,13 @@ impl SessionRegistry {
                 };
                 self.bindings.remember(input.session, &binding);
             }
+        }
+        // The turn has settled: the idle cap holds here too, not only when the next entry is admitted, so a burst of
+        // sessions that each finish a turn cannot leave more than the cap resident until another one starts.
+        if result.is_ok() {
+            // A release asked for while this turn was in flight (zero idle TTL) is carried out now that it is idle.
+            self.evict_expired(input.now).await;
+            self.trim_idle(self.max_idle(), Some(input.session)).await;
         }
         result
     }

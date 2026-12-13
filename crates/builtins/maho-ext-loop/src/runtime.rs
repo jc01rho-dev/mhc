@@ -132,6 +132,7 @@ impl LoopRuntime {
                 match crate::loopfile::resolve_loop_file(
                     &ctx.cwd.to_string_lossy(),
                     home,
+                    ctx.is_project_trusted(),
                     &crate::loopfile::NodeFs,
                 )
                 .ok()
@@ -168,6 +169,7 @@ impl LoopRuntime {
             maho_ext_api::SendUserMessageOptions {
                 expand_prompt_templates: true,
                 deliver_as: busy.then_some(tick.deliver_as),
+                ..Default::default()
             },
         )?;
         self.persist(reference)

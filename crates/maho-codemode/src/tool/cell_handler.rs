@@ -285,36 +285,58 @@ impl CellHandler {
                 Err(error)=>Err(error),
             }
             } else {
-                runtime
-                    .executor
-                    .execute_tool(name, message["args"].clone(), options)
-                    .await
-                    .map(|result| {
-                        let ok = !tool_result_is_error(&result);
-                        let preview = ok.then(|| tool_call_result_preview(&result)).flatten();
-                        let error = (!ok)
-                            .then(|| {
-                                result.content.iter().find_map(|part| match part {
-                                    maho_ext_api::ContentBlock::Text(content) => {
-                                        Some(cap_code_points(
-                                            &crate::host_sdk::sanitize_terminal_label(
-                                                &content.text,
-                                            ),
-                                            512,
-                                        ))
-                                    }
-                                    _ => None,
+                // senpi#8099: a host tool settles by its own deadline even when the tool never does.
+                let executor = runtime.executor.clone();
+                let args = message["args"].clone();
+                match super::nested_tool_deadline::with_nested_tool_deadline(
+                    name,
+                    &message["args"],
+                    &runtime.signal,
+                    move |signal| async move {
+                        let options = ExecuteToolOptions {
+                            signal: Some(signal),
+                            ..options
+                        };
+                        executor.execute_tool(name, args, options).await
+                    },
+                    super::nested_tool_deadline::DEFAULT_NESTED_TOOL_TIMEOUT_MS,
+                )
+                .await
+                {
+                    Err(timeout) => {
+                        error_code =
+                            Some(super::nested_tool_deadline::NestedToolTimeoutError::CODE);
+                        Err(timeout.to_string())
+                    }
+                    Ok(outcome) => outcome
+                        .map(|result| {
+                            let ok = !tool_result_is_error(&result);
+                            let preview = ok.then(|| tool_call_result_preview(&result)).flatten();
+                            let error = (!ok)
+                                .then(|| {
+                                    result.content.iter().find_map(|part| match part {
+                                        maho_ext_api::ContentBlock::Text(content) => {
+                                            Some(cap_code_points(
+                                                &crate::host_sdk::sanitize_terminal_label(
+                                                    &content.text,
+                                                ),
+                                                512,
+                                            ))
+                                        }
+                                        _ => None,
+                                    })
                                 })
-                            })
-                            .flatten();
-                        (marshal_tool_result(&result), ok, preview, error)
-                    })
-                    .map_err(|error| {
-                        error_code = Some(
-                            crate::bridges::reserved_dispatch::execute_tool_error_code(&error.code),
-                        );
-                        error.to_string()
-                    })
+                                .flatten();
+                            (marshal_tool_result(&result), ok, preview, error)
+                        })
+                        .map_err(|error| {
+                            error_code =
+                                Some(crate::bridges::reserved_dispatch::execute_tool_error_code(
+                                    &error.code,
+                                ));
+                            error.to_string()
+                        }),
+                }
             };
             PendingCellToolResult {
                 message,
@@ -364,7 +386,11 @@ impl CellHandler {
                     .and_then(|tools| tools.iter().find(|tool| tool.name == name))
                     .and_then(|tool| tool.parameters.as_ref());
                 // A blocked call (a permission denial or another hook's veto) is not an argument problem.
-                let error = if name == "eval" || error_code == Some("blocked") {
+                // A host tool's own deadline (senpi#8099) is not an argument problem either.
+                let error = if name == "eval"
+                    || error_code == Some("blocked")
+                    || error_code == Some(super::nested_tool_deadline::NestedToolTimeoutError::CODE)
+                {
                     error
                 } else {
                     parameters.map_or_else(

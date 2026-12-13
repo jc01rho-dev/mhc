@@ -97,7 +97,11 @@ pub fn settle_tool_call_metric(metric: &mut EvalToolCallMetric, ok: bool, comple
 
 pub fn tool_call_result_preview(result: &maho_ext_api::AgentToolResult) -> Option<String> {
     for part in &result.content {
-        if let maho_ext_api::ContentBlock::Text(content) = part {
+        // A preview is a UI line: model-only parts (placeholders, notices, injected context) stay out of it
+        // (senpi#7209).
+        if let maho_ext_api::ContentBlock::Text(content) = part
+            && content.audience != Some(maho_ai::types::TextAudience::Model)
+        {
             let preview = crate::host_sdk::sanitize_terminal_label(&content.text);
             return if preview.is_empty() {
                 None

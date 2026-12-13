@@ -127,6 +127,7 @@ async fn runtime_preparation_loads_project_settings_applies_language_overrides_a
             environment: &environment,
             event: &event,
             session_file: Some(&session_file),
+            project_trusted: true,
             js_runtime: EvalRuntimeInfo {
                 name: "bun".into(),
                 version: "1.4.0".into(),
@@ -187,7 +188,8 @@ async fn runtime_preparation_loads_project_settings_applies_language_overrides_a
     assert_eq!(session.session_id, "runtime-session");
     assert_eq!(session.parallel_pool_width, 3);
     assert_eq!(session.artifacts_dir, root.path().join("session-artifacts"));
-    let port = session.manager.bridge_endpoint().unwrap().0;
+    assert!(session.manager.bridge_endpoint().is_none());
+    let port = session.manager.ensure_bridge_endpoint().await.unwrap().0;
     session.manager.dispose().await.unwrap();
     assert!(
         tokio::net::TcpStream::connect(("127.0.0.1", port))

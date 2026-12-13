@@ -869,6 +869,72 @@ async fn a_saved_trust_under_full_access_is_not_withdrawn_with_the_preset() {
     assert!(!trust.trust_from_full_access);
 }
 
+/// A project folder holding nothing that asks for a trust decision.
+fn clean_trust_fixture() -> (tempfile::TempDir, String, String) {
+    let dir = tempfile::tempdir().expect("trust fixture");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).expect("project dir");
+    let agent = dir.path().join("agent");
+    std::fs::create_dir_all(&agent).expect("agent dir");
+    let project = project.to_string_lossy().into_owned();
+    let agent = agent.to_string_lossy().into_owned();
+    (dir, project, agent)
+}
+
+fn rpc_config(project: &str, agent: &str) -> CliRuntimeConfiguration {
+    CliRuntimeConfiguration {
+        cwd: project.to_owned(),
+        agent_dir: agent.to_owned(),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    }
+}
+
+/// senpi 243828491f: a folder with nothing gated launches untrusted unless a "yes" is saved, and nothing is left to
+/// decide, so no prompt or warning follows.
+#[tokio::test]
+async fn a_clean_folder_without_a_saved_decision_launches_untrusted_and_decided() {
+    let (_dir, project, agent) = clean_trust_fixture();
+    let trust = launch_trust(&rpc_config(&project, &agent), &project, "ask").await;
+    assert!(!trust.trusted);
+    assert!(!trust.trust_from_full_access);
+    assert!(trust.decided);
+    assert!(trust.warnings.is_empty(), "{:?}", trust.warnings);
+}
+
+#[tokio::test]
+async fn full_access_alone_trusts_a_clean_folder_and_marks_it() {
+    let (_dir, project, agent) = clean_trust_fixture();
+    let trust = launch_trust(&rpc_config(&project, &agent), &project, "full-access").await;
+    assert!(trust.trusted);
+    assert!(trust.trust_from_full_access);
+    assert!(trust.decided);
+}
+
+#[tokio::test]
+async fn a_saved_do_not_trust_wins_over_full_access_in_a_clean_folder() {
+    let (_dir, project, agent) = clean_trust_fixture();
+    maho_core::trust_manager::ProjectTrustStore::new(&agent)
+        .set(&project, Some(false))
+        .expect("saved decision");
+    let trust = launch_trust(&rpc_config(&project, &agent), &project, "full-access").await;
+    assert!(!trust.trusted);
+    assert!(!trust.trust_from_full_access);
+    assert!(trust.decided);
+}
+
+#[tokio::test]
+async fn a_saved_trust_trusts_a_clean_folder_at_launch() {
+    let (_dir, project, agent) = clean_trust_fixture();
+    maho_core::trust_manager::ProjectTrustStore::new(&agent)
+        .set(&project, Some(true))
+        .expect("saved decision");
+    let trust = launch_trust(&rpc_config(&project, &agent), &project, "ask").await;
+    assert!(trust.trusted);
+    assert!(!trust.trust_from_full_access);
+    assert!(trust.decided);
+}
+
 #[tokio::test]
 async fn the_global_full_access_preset_counts_when_the_session_names_none() {
     let (_dir, project, agent) = trust_fixture();

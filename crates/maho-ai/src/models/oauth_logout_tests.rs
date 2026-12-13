@@ -54,6 +54,7 @@ impl ModelsAuth for PausedLogout {
         Box::pin(async {
             Ok(Some(AuthResolution {
                 ambient: false,
+                request_time_auth: false,
                 auth: ProviderAuthResult {
                     api_key: Some("synthetic-session".into()),
                     ..Default::default()

@@ -133,17 +133,24 @@ pub fn resolve_loop_file_at(
 pub fn resolve_loop_file(
     cwd: &str,
     home_dir: &str,
+    project_trusted: bool,
     fs: &dyn LoopFileFs,
 ) -> Result<Option<LoopFileResult>, LoopFileError> {
-    resolve_loop_file_at(
-        &[
+    let user_file =
+        Path::new(&maho_core::config::resolve_agent_dir(cwd, home_dir, None)).join("loop.md");
+    // senpi loopfile.ts after 243828491f: the project's loop file is project content, so it is read only once the
+    // project is trusted; an untrusted project still gets the user's own loop file.
+    let candidates: Vec<PathBuf> = if project_trusted {
+        vec![
             Path::new(cwd)
                 .join(maho_core::config::config_dir_name())
                 .join("loop.md"),
-            Path::new(&maho_core::config::resolve_agent_dir(cwd, home_dir, None)).join("loop.md"),
-        ],
-        fs,
-    )
+            user_file,
+        ]
+    } else {
+        vec![user_file]
+    };
+    resolve_loop_file_at(&candidates, fs)
 }
 #[cfg(test)]
 mod tests {
@@ -283,5 +290,38 @@ mod tests {
             .unwrap();
         assert_eq!(result.content, "tasks");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_untrusted_project_skips_the_project_loop_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let cwd = dir.path().join("proj");
+        std::fs::create_dir_all(cwd.join(".omo")).expect("mkdir");
+        std::fs::write(cwd.join(".omo/loop.md"), "project tasks").expect("write");
+        let cwd = cwd.to_string_lossy().into_owned();
+        let home = home.to_string_lossy().into_owned();
+
+        // No user loop file: an untrusted project reads nothing at all.
+        assert!(
+            resolve_loop_file(&cwd, &home, false, &NodeFs)
+                .expect("resolve")
+                .is_none()
+        );
+        let trusted = resolve_loop_file(&cwd, &home, true, &NodeFs)
+            .expect("resolve")
+            .expect("project file");
+        assert_eq!(trusted.content, "project tasks");
+
+        // The user's own loop file still resolves while the project is untrusted.
+        let user_path =
+            Path::new(&maho_core::config::resolve_agent_dir(&cwd, &home, None)).join("loop.md");
+        std::fs::create_dir_all(user_path.parent().expect("agent dir")).expect("mkdir");
+        std::fs::write(&user_path, "user tasks").expect("write");
+        let untrusted = resolve_loop_file(&cwd, &home, false, &NodeFs)
+            .expect("resolve")
+            .expect("user file");
+        assert_eq!(untrusted.path, user_path);
+        assert_eq!(untrusted.content, "user tasks");
     }
 }

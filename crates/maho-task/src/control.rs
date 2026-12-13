@@ -106,20 +106,35 @@ impl Outcome {
     }
 }
 
-/// `to` as task id, then as task name (most recent first).
-pub fn resolve(manager: &TaskManager, to: &str) -> Option<TaskRecord> {
+/// `to` as task id, then as task name. A name is looked up among `caller`'s own tasks first: a task
+/// of another session that shares the name (and holds the bare id, or is newer) does not shadow it.
+pub fn resolve(manager: &TaskManager, caller: &Caller, to: &str) -> Option<TaskRecord> {
     let to = to.trim();
     if to.is_empty() {
         return None;
     }
-    if let Some(record) = manager.get(to) {
-        return Some(record);
+    let by_id = manager.get(to);
+    if let Some(record) = &by_id
+        && in_scope(record, caller)
+    {
+        return Some(record.clone());
     }
-    manager
+    let named: Vec<TaskRecord> = manager
         .list()
         .into_iter()
         .rev()
-        .find(|record| record.name.as_deref() == Some(to))
+        .filter(|record| record.name.as_deref() == Some(to))
+        .collect();
+    // Neither reading is the caller's own: an id match keeps its task so `all_sessions` still
+    // reaches it, and the most recent name match keeps `scope_denied` naming its owner.
+    let mut fallback = by_id;
+    for record in named {
+        if in_scope(&record, caller) {
+            return Some(record);
+        }
+        fallback.get_or_insert(record);
+    }
+    fallback
 }
 
 fn owned_by(record: &TaskRecord, session: &str) -> bool {
@@ -170,6 +185,11 @@ fn scope_check(record: &TaskRecord, caller: &Caller, all_sessions: bool) -> Opti
         ),
         json!({"id": record.id, "owner_session": owner}),
     ))
+}
+
+/// Whether `record` is one of `caller`'s tasks (spec §1): its owner or that owner's root session.
+fn in_scope(record: &TaskRecord, caller: &Caller) -> bool {
+    scope_check(record, caller, false).is_none()
 }
 
 /// Validates a `task_send` message (spec §1 "Limits").
@@ -245,7 +265,7 @@ pub fn send(
     if let Err(outcome) = check_message(message) {
         return outcome;
     }
-    let Some(record) = resolve(manager, to) else {
+    let Some(record) = resolve(manager, caller, to) else {
         return not_found(manager, caller, to);
     };
     if let Some(denied) = scope_check(&record, caller, all_sessions) {
@@ -387,16 +407,21 @@ fn queue(manager: &TaskManager, id: &str, message: &str) -> Option<Outcome> {
     })
 }
 
-/// `task_cancel` (spec §2): `cancelled`, `noop` or `not_found`.
+/// `task_cancel` (spec §2): `cancelled`, `noop` or `not_found`. As `task_send`, it reaches only the
+/// caller's own tasks (its session or that session's root); a task outside reads as not found.
 pub async fn cancel(
     manager: &Arc<TaskManager>,
     caller: &Caller,
     id_or_name: &str,
     reason: Option<&str>,
 ) -> Outcome {
-    let Some(record) = resolve(manager, id_or_name) else {
+    let Some(record) = resolve(manager, caller, id_or_name) else {
         return not_found(manager, caller, id_or_name);
     };
+    if !in_scope(&record, caller) {
+        // `task_cancel` has no `all_sessions`, so the task simply does not exist for this caller.
+        return not_found(manager, caller, id_or_name);
+    }
     let id = record.id.clone();
     let reason = reason
         .map(str::trim)

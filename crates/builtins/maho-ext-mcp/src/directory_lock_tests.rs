@@ -80,6 +80,37 @@ fn a_replaced_directory_is_no_longer_owned() {
     );
 }
 
+/// senpi#6431: a holder takes its lock directory away only while the owner token beside it is still its own.
+#[test]
+fn a_holder_whose_token_was_replaced_removes_nothing_of_the_next_writers() {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("state.json.lock");
+    let owner = root.path().join("state.json.lock.owner");
+    let lock = DirectoryLock::acquire(&path, &NO_WAIT).expect("lock");
+    assert!(
+        owner.is_file(),
+        "the holder leaves its token beside the lock"
+    );
+    // The next writer took the lock over after a stale break and left its own token.
+    std::fs::write(&owner, "next-writer").expect("foreign token");
+    drop(lock);
+    assert!(path.is_dir(), "the next writer's directory stays");
+    assert_eq!(
+        std::fs::read_to_string(&owner).expect("token"),
+        "next-writer"
+    );
+}
+
+#[test]
+fn releasing_a_lock_removes_its_own_token_with_the_directory() {
+    let root = tempfile::tempdir().expect("root");
+    let path = root.path().join("state.json.lock");
+    let lock = DirectoryLock::acquire(&path, &NO_WAIT).expect("lock");
+    drop(lock);
+    assert!(!path.exists());
+    assert!(!root.path().join("state.json.lock.owner").exists());
+}
+
 fn filetime_in_past(path: &std::path::Path) {
     let past = std::time::SystemTime::now() - Duration::from_secs(5);
     super::open_directory(path)

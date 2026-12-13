@@ -64,8 +64,13 @@ impl DirectoryLockOptions {
 }
 
 /// A held lock. Dropping it stops the heartbeat and removes the directory if it is still ours.
+///
+/// Each holder also puts a random owner token in `<lock>.owner` right after taking the directory, and removes the
+/// directory only while that token is still its own: a holder that stalled past the stale bound and was taken over
+/// would otherwise delete the next holder's lock on release (senpi#6431). Before the token exists, removal is plain.
 pub struct DirectoryLock {
     path: PathBuf,
+    token: Option<String>,
     mtime: Arc<Mutex<SystemTime>>,
     lost: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -170,6 +175,26 @@ fn held_error(path: &Path, retries: u32) -> std::io::Error {
     )
 }
 
+/// The owner token file beside a lock directory.
+fn owner_path(lock: &Path) -> PathBuf {
+    let mut owner = lock.as_os_str().to_owned();
+    owner.push(".owner");
+    PathBuf::from(owner)
+}
+
+/// A token no other holder of the same path shares: process, time and a counter.
+fn new_owner_token() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Removes a lock directory whose mtime is older than `stale`. `Ok(false)` leaves a live one and
 /// `Ok(true)` means the path is free again, so the create is retried without spending an attempt.
 fn break_stale_directory(path: &Path, stale: Duration) -> std::io::Result<bool> {
@@ -180,6 +205,8 @@ fn break_stale_directory(path: &Path, stale: Duration) -> std::io::Result<bool> 
     if modified(path).ok() != Some(seen) {
         return Ok(false);
     }
+    // The stale holder's token goes with its directory.
+    let _ = fs::remove_file(owner_path(path));
     match fs::remove_dir(path) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
@@ -266,8 +293,35 @@ impl DirectoryLock {
                 }
             }
         });
+        // A holder stalled past the stale bound between the directory create and the token write must not write
+        // into the next holder's directory (senpi#6431 residual): ownership is checked under the mtime lock before
+        // the write and again after it. A holder that lost the directory gives the lock up and removes the token
+        // file only while it still holds this holder's own token.
+        let owns_directory = || {
+            let expected = mtime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+                && modified(path).is_ok_and(|current| current == *expected)
+        };
+        let candidate = new_owner_token();
+        let token = (owns_directory() && fs::write(owner_path(path), &candidate).is_ok())
+            .then(|| candidate.clone());
+        if !owns_directory() {
+            stop.store(true, Ordering::Release);
+            heartbeat.thread().unpark();
+            let _joined = heartbeat.join();
+            if fs::read_to_string(owner_path(path)).is_ok_and(|current| current == candidate) {
+                let _ = fs::remove_file(owner_path(path));
+            }
+            return Err(std::io::Error::other(format!(
+                "Lock {} was taken over before its token was written",
+                path.display()
+            )));
+        }
         Ok(Self {
             path: path.to_path_buf(),
+            token,
             mtime,
             lost,
             stop,
@@ -309,7 +363,21 @@ impl Drop for DirectoryLock {
             heartbeat.thread().unpark();
             let _joined = heartbeat.join();
         }
-        if self.ensure_owned().is_ok()
+        let owned = self.ensure_owned().is_ok();
+        let owner = owner_path(&self.path);
+        if let Some(token) = &self.token {
+            // Only a token that is still ours lets anything beside it go; a replaced or missing one means another
+            // writer took the lock over, so nothing of theirs is removed and the lock reads as lost.
+            if fs::read_to_string(&owner).is_ok_and(|current| current == *token) {
+                let _ = fs::remove_file(&owner);
+            } else {
+                self.lost.store(true, Ordering::Release);
+                return;
+            }
+        } else if owned {
+            let _ = fs::remove_file(&owner);
+        }
+        if owned
             && let Err(error) = fs::remove_dir(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {

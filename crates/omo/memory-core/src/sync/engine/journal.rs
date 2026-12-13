@@ -17,6 +17,7 @@ use super::error::{EngineError, EngineResult};
 use super::ports::{PulledEntry, RefusalCode};
 use crate::fs::resilient;
 use crate::support::random::random_id;
+use crate::support::sha256::sha256_hex;
 use crate::support::time::now_millis;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +104,9 @@ pub struct EngineState {
     pub updated_while_offline: u64,
     /// The device peer this journal was created under.
     pub peer: Option<String>,
+    /// The account whose chain this journal synced (#14481); `None` in a journal an older build
+    /// wrote, so a state file without it still loads.
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,8 +177,69 @@ impl SyncJournal {
         Ok(next)
     }
 
+    /// Where `account`'s parked pending ops live: one file per account, tagged like the parked
+    /// journal directory upstream (`accountTag`), so a switch never mixes two accounts' ops.
+    fn pending_of_account(&self, account: &str) -> PathBuf {
+        let tag: String = sha256_hex(account.as_bytes()).chars().take(16).collect();
+        self.dir.join(format!("pending.account-{tag}.json"))
+    }
+
+    /// Gives this journal to `account` (#14481). Each account keeps its own sync state: on a switch
+    /// the previous account's pending ops are parked under its tag and the new account's parked ops
+    /// come back, because the memory space and the device peer are the same across accounts. A
+    /// sealed outgoing batch is parked with them: it was sealed on the other account's chain, so
+    /// resuming it here would fail every push with an unverified base.
+    pub fn claim_account(&self, account: Option<&str>) -> EngineResult<()> {
+        let Some(account) = account else {
+            return Ok(());
+        };
+        let owner = self.state()?.account;
+        if owner.as_deref() != Some(account) {
+            // The previous owner's work is set aside and the pending slot emptied BEFORE the stamp
+            // moves, so a crash anywhere below never hands one account's ops to the other.
+            let pending = self.pending()?;
+            let aside = match &owner {
+                Some(owner) => Some(self.pending_of_account(owner)),
+                // A journal from before accounts were recorded: a sealed batch was sealed on some
+                // account's chain, which is not known, so it is quarantined rather than pushed
+                // under this one. Unsealed ops are the device's own edits and stay.
+                None if pending.outgoing.is_some() => Some(self.pending_unowned()),
+                None => None,
+            };
+            if let Some(aside) = aside
+                && (pending.outgoing.is_some() || !pending.items.is_empty())
+            {
+                write_json(&aside, &pending)?;
+                self.set_pending(&PendingOps::default())?;
+            }
+            self.update_state(|s| s.account = Some(account.to_string()))?;
+        }
+        // This account's parked ops come back; this also finishes a switch a crash cut short.
+        let mine = self.pending_of_account(account);
+        if resilient::exists(&mine) {
+            let kept: PendingOps = read_json(&mine, PendingOps::default())?;
+            let current = self.pending()?;
+            if current == PendingOps::default() {
+                self.set_pending(&kept)?;
+                remove_atomic(&mine)?;
+            } else if current == kept {
+                // Restored before a crash, not yet removed.
+                remove_atomic(&mine)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a sealed batch of a journal that recorded no account is quarantined.
+    fn pending_unowned(&self) -> PathBuf {
+        self.dir.join("pending.unowned.json")
+    }
+
     /// Moves the whole journal aside (another device's, carried by a copied repo); a fresh one starts empty.
     pub fn retire(&self) -> EngineResult<()> {
+        // The account stamp is the device's sign-in, not the retired journal's content: a fresh
+        // journal keeps it, or an offline restart would ask whose memory this is (5a49231841).
+        let account = self.state()?.account;
         let suffix: String = random_id().chars().take(8).collect();
         let aside = PathBuf::from(format!(
             "{}.retired-{}-{suffix}",
@@ -182,7 +247,12 @@ impl SyncJournal {
             now_millis()
         ));
         match resilient::rename(&self.dir, &aside) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Some(account) = account {
+                    self.update_state(|s| s.account = Some(account))?;
+                }
+                Ok(())
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
         }

@@ -65,10 +65,20 @@ pub fn settled_landing(
         _ => None,
     }
 }
-pub fn lands_at(record: Option<&MoveRecord>, landing: &Landing, target: &str) -> bool {
+/// Whether an import into `target` may proceed: only a receiving move whose commit has not begun, into its
+/// target as `same_target` compares two spellings of it (senpi#4016).
+pub fn lands_at(
+    record: Option<&MoveRecord>,
+    landing: &Landing,
+    target: &str,
+    same_target: &dyn Fn(&str, &str) -> bool,
+) -> bool {
     matches!(record, Some(MoveRecord::Status(MoveStatus::Receiving)))
         && !landing.committing
-        && landing.target.as_deref() == Some(target)
+        && landing
+            .target
+            .as_ref()
+            .is_some_and(|recorded| same_target(recorded, target))
 }
 pub fn landed_elsewhere(record: Option<&MoveRecord>, landing: &Landing) -> String {
     if matches!(

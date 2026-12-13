@@ -1647,8 +1647,13 @@ async fn handle_session_command_with_sink(
             ("login_api_key",result)
         },
         RpcCommandBody::Logout{provider}=>{
-            let result=session.model_registry().auth_storage.logout(provider).map(|()|{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});None});
-            ("logout",result)
+            // senpi#7815: a sign-out of a linked store is refused with the `linked_signin` error code, so the
+            // client re-reads and asks again elsewhere; other failures travel uncoded, as before.
+            match session.model_registry().auth_storage.logout(provider) {
+                Ok(())=>{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
+                Err(error) if maho_core::linked_sign_in::is_linked_sign_in_refusal(&error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"logout".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error,error_code:Some(maho_core::linked_sign_in::LINKED_SIGN_IN_CODE.into()),error_data:default_error_data(session,"logout")}}),
+                Err(error)=>("logout",Err(error)),
+            }
         },
         RpcCommandBody::GetProviderAccounts{provider}=>{
             // senpi `listCredentialAccounts`: every summary field the account carries, plus whether a user order applies.
@@ -4700,6 +4705,93 @@ mod new_session_tests {
         assert_eq!(response["success"], true);
         assert!(response.get("data").is_none());
         assert_eq!(session.model_registry().auth_storage.get("fixture"), None);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn logout_of_a_linked_store_is_refused_with_the_linked_signin_code() {
+        // senpi#7815: the rpc logout of a linked store answers `linked_signin` and changes nothing.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let owner_dir = dir.path().join("owner");
+        let dori_dir = dir.path().join("dori");
+        std::fs::create_dir_all(&owner_dir).expect("owner dir");
+        std::fs::create_dir_all(&dori_dir).expect("dori dir");
+        let owner_auth = owner_dir.join("auth.json");
+        std::fs::write(
+            &owner_auth,
+            "{\"fixture\":{\"type\":\"api_key\",\"key\":\"secret\"}}",
+        )
+        .expect("owner store");
+        let dori_auth = dori_dir.join("auth.json");
+        std::os::unix::fs::symlink(&owner_auth, &dori_auth).expect("link");
+        let before = std::fs::read(&owner_auth).expect("owner bytes");
+        let auth_storage = std::sync::Arc::new(maho_core::auth_storage::AuthStorage::create(
+            &dori_auth.to_string_lossy(),
+        ));
+        let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+            maho_core::model_runtime::CreateModelRuntimeOptions {
+                credentials: Some(auth_storage),
+                allow_model_network: Some(false),
+                refresh_on_create: Some(false),
+                auth_path: Some(dori_auth.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("model runtime");
+        let sess = AgentSession::new(maho_core::agent_session::AgentSessionConfig {
+            agent: maho_agent::Agent::new(maho_agent::AgentOptions {
+                stream_fn: Some(std::sync::Arc::new(|_, _, _| {
+                    maho_ai::types::AssistantMessageEventStream::assistant()
+                })),
+                ..Default::default()
+            }),
+            session_manager: maho_core::session_manager::SessionManager::in_memory(
+                "/tmp", None, None,
+            ),
+            settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
+                Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
+                false,
+            ),
+            cwd: "/tmp".into(),
+            agent_dir: Some(dir.path().to_string_lossy().into_owned()),
+            fallback_now: None,
+            retry_random: None,
+            scoped_models: vec![],
+            favorite_models: vec![],
+            flag_values: Default::default(),
+            custom_tools: vec![],
+            model_runtime: Some(runtime),
+            model_registry: None,
+            uses_default_stream_function: Some(false),
+            initial_active_tool_names: None,
+            default_tool_names: None,
+            eval_only_tool_names: None,
+            allowed_tool_names: None,
+            excluded_tool_names: None,
+            base_tools_override: None,
+            session_start_event: None,
+            auto_title_sessions: Some(false),
+        })
+        .expect("session");
+        let response = serde_json::to_value(
+            handle_session_command(
+                &sess,
+                &serde_json::from_value(serde_json::json!({"type":"logout","provider":"fixture"}))
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(response["command"], "logout");
+        assert_eq!(response["success"], false);
+        assert_eq!(response["errorCode"], "linked_signin");
+        assert_eq!(std::fs::read(&owner_auth).expect("owner bytes"), before);
+        assert!(
+            std::fs::symlink_metadata(&dori_auth)
+                .expect("link statted")
+                .file_type()
+                .is_symlink()
+        );
     }
     #[tokio::test]
     async fn bash_dispatches_success() {

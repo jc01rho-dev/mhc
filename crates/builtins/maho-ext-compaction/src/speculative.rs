@@ -173,13 +173,16 @@ pub fn summary_request_failure(
     }
 }
 
-/// senpi `authenticated`: a resolved key, a credential request header, or ambient request-time auth.
+/// senpi `authenticated`: a resolved key, a credential request header, ambient auth, or auth the client
+/// applies at request time (a stored or ambient AWS profile, ADC, a bearer token env; senpi#3840).
 fn is_authenticated(
     api_key: Option<&str>,
     ambient: bool,
+    request_time_auth: bool,
     headers: Option<&maho_ai::types::ProviderHeaders>,
 ) -> bool {
     ambient
+        || request_time_auth
         || api_key.is_some_and(|key| !key.is_empty())
         || headers.is_some_and(|headers| {
             headers.iter().any(|(key, value)| {
@@ -233,10 +236,12 @@ pub fn summary_failure(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_extension_compaction(
     snapshot: &SpeculativeCompactionSnapshot,
     api_key: Option<String>,
     ambient: bool,
+    request_time_auth: bool,
     headers: Option<maho_ai::types::ProviderHeaders>,
     signal: Option<&maho_ai::utils::abort::AbortSignal>,
     stream_runner: Option<&crate::speculative_summary::SummaryStreamRunner>,
@@ -246,6 +251,7 @@ pub async fn run_extension_compaction(
         snapshot,
         api_key,
         ambient,
+        request_time_auth,
         headers,
         None,
         None,
@@ -292,6 +298,7 @@ pub async fn run_extension_compaction_for_context(
             is_authenticated(
                 auth.auth.api_key.as_deref(),
                 auth.ambient,
+                auth.request_time_auth,
                 auth.auth.headers.as_ref(),
             )
         })
@@ -356,6 +363,7 @@ pub async fn run_extension_compaction_for_context(
         &request_snapshot,
         auth.auth.api_key,
         auth.ambient,
+        auth.request_time_auth,
         headers,
         auth.extra_body,
         // senpi `SpeculativeCompactionContext.cwd`: the absolute session directory rides every summary
@@ -380,6 +388,7 @@ async fn run_extension_compaction_with_body(
     snapshot: &SpeculativeCompactionSnapshot,
     api_key: Option<String>,
     ambient: bool,
+    request_time_auth: bool,
     headers: Option<maho_ai::types::ProviderHeaders>,
     extra_body: Option<serde_json::Map<String, Value>>,
     cwd: Option<String>,
@@ -392,7 +401,12 @@ async fn run_extension_compaction_with_body(
     if signal.is_some_and(maho_ai::utils::abort::AbortSignal::aborted) {
         return Ok(None);
     }
-    if !is_authenticated(api_key.as_deref(), ambient, headers.as_ref()) {
+    if !is_authenticated(
+        api_key.as_deref(),
+        ambient,
+        request_time_auth,
+        headers.as_ref(),
+    ) {
         return Err(SummaryGenerationError::Auth(format!(
             "summarization credentials unavailable: no credentials resolved for provider \"{}\"",
             snapshot.model.provider

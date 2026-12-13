@@ -219,6 +219,7 @@ pub async fn run_eval_cell(
                 .as_ref()
                 .map(|root| root.join(format!("eval-{}.log", uuid::Uuid::new_v4()))),
             head_bytes: options.settings.output_sink.head_bytes as usize,
+            tail_bytes: options.settings.output_sink.tail_bytes as usize,
             max_columns: options.settings.output_sink.max_columns as usize,
             provider: invocation
                 .model
@@ -351,6 +352,15 @@ pub async fn run_eval_cell(
             })
                 as Arc<dyn Fn() -> Result<Option<std::path::PathBuf>, String> + Send + Sync>
         }),
+        // senpi#8167: a succeeded `%load` in the kernel is listed by a later loss notice.
+        loaded_path: match super::magic_cells::parse_magic_cell(&invocation.input.code) {
+            Ok(Some(super::magic_cells::MagicCell::Load(target)))
+                if invocation.input.isolate != Some(true) =>
+            {
+                Some(target)
+            }
+            _ => None,
+        },
     };
     let mut deadline = cell.lock().expect("managed cell lock").deadlines.signal();
     let (result_tx, mut result_rx) = tokio::sync::oneshot::channel();
@@ -367,6 +377,9 @@ pub async fn run_eval_cell(
     };
     let steering_active = active.clone();
     let outer_kernel_tools = kernel_tools.clone();
+    // The invocation this cell belongs to: the spawned worker re-installs it so the tools the cell calls are
+    // attributed to it (senpi#8086).
+    let outer_parent = maho_ext_api::current_parent_invocation();
     let failed_execution = execution.clone();
     let failed_manager = manager.clone();
     let failed_cell = cell.clone();
@@ -619,6 +632,12 @@ pub async fn run_eval_cell(
         final_result
     };
     let worker = tokio::spawn(async move {
+        let run_bound = async move {
+            match outer_parent {
+                Some(parent) => maho_ext_api::with_parent_invocation(parent, run_bound).await,
+                None => run_bound.await,
+            }
+        };
         match outer_kernel_tools {
             Some(tools) => {
                 maho_ext_host::kernel_tools_context::with_kernel_tools(tools, run_bound).await

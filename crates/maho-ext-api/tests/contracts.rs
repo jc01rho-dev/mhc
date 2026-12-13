@@ -82,7 +82,7 @@ fn every_event_kind_roundtrips_without_duplicate_names() {
         EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
     // senpi-tip packages/coding-agent/src/core/extensions/types.ts includes
     // ui_prompt_start, ui_prompt_end, and input_disposition as well as the wake events.
-    assert_eq!(names.len(), 51);
+    assert_eq!(names.len(), 52);
     for kind in EventKind::ALL {
         assert_eq!(EventKind::parse(kind.as_str()), Some(kind));
     }
@@ -984,6 +984,10 @@ fn typed_result_round_trip_preserves_nested_calls() {
             arguments_bytes: Some(2),
             status: maho_ai::types::NestedToolCallStatus::Ok,
             duration_ms: Some(3),
+            preflight_ms: None,
+            execute_ms: None,
+            after_ms: None,
+            slowest_handlers: None,
             error: None,
         }],
         complete: true,

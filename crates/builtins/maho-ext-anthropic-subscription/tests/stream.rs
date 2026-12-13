@@ -655,6 +655,7 @@ for line in sys.stdin: pass
                 registry: Default::default(),
                 watch: Default::default(),
                 now: Arc::new(|| 1_700_000_000_000),
+                linked_boundary: maho_ext_anthropic_subscription::claude_cli_linked_login::LinkedBoundary::default(),
             };
             let stream = maho_ext_anthropic_subscription::stream::stream_anthropic_subscription(
                 model.clone(),

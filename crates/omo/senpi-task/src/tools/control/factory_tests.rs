@@ -46,6 +46,17 @@ impl CancelManager for UnusedCancelManager {
         }
     }
 
+    fn cancel_task_as(
+        &self,
+        _caller_session_id: &str,
+        _id_or_name: &str,
+        _reason: Option<&str>,
+    ) -> CancelOutcome {
+        CancelOutcome::NotFound {
+            reason: "unused".to_string(),
+        }
+    }
+
     fn get_status(&self, _task_id: &str) -> Option<crate::state::TaskStatus> {
         None
     }

@@ -51,6 +51,7 @@ pub mod frontmatter;
 pub mod high_reasoning_warning;
 pub mod keybindings;
 pub mod kill_guard;
+pub mod linked_sign_in;
 pub mod lockfile_policy;
 pub mod messages;
 pub mod model_config;
@@ -59,6 +60,7 @@ pub mod model_reference_origins;
 pub mod model_registry;
 pub mod model_resolver;
 pub mod model_runtime;
+pub mod model_switch_marker;
 pub mod models_json_migration;
 pub mod nearest_parent_config;
 pub mod output_guard;
@@ -83,6 +85,7 @@ pub mod session_title_generator;
 pub mod settings_manager;
 pub mod skill_discovery;
 pub mod skill_invocation;
+pub mod skill_read_paths;
 pub mod skill_source_cache;
 #[cfg(test)]
 #[path = "skill_stat_once_tests.rs"]
@@ -95,6 +98,7 @@ pub mod text;
 pub mod tool_child_host_calls;
 pub mod tool_dispatch;
 pub mod trust_manager;
+pub mod untrusted_project_skills;
 pub mod utils;
 
 pub mod agent_abort_provenance;

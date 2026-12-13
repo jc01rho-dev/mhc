@@ -172,6 +172,23 @@ pub fn create_webfetch_tool() -> maho_tools::definition::ToolDefinition {
                 } else {
                     raw.to_owned()
                 };
+                // senpi#7359: a blocked, bot-challenged, failed or empty fetch is a failed source with its HTTP
+                // status, not the challenge page handed back as content.
+                let content_type = fetched.content_type.to_lowercase();
+                let is_html = content_type.contains("text/html")
+                    || content_type.contains("application/xhtml+xml");
+                super::source_denial::assert_source_retrieved(
+                    &super::source_denial::FetchedSource {
+                        url,
+                        final_url: &fetched.url,
+                        status: fetched.status,
+                        raw,
+                        is_html,
+                        text: &text,
+                        empty_explained: false,
+                    },
+                )
+                .map_err(|error| ToolError::Message(error.to_string()))?;
                 let capped = cap_webfetch_output(&text);
                 let details = json!({"url":url,"finalUrl":fetched.url,"format":format_name,"status":fetched.status,"statusText":fetched.status_text,"contentType":fetched.content_type,"bytes":fetched.bytes,"timeoutSeconds":timeout,"converted":converted,"truncated":fetched.truncated,"outputTruncated":capped.truncated,"outputBytes":capped.output_bytes,"outputTotalBytes":capped.total_bytes});
                 let mut content = vec![ToolContent::text(if capped.notice.is_some() {
