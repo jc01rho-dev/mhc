@@ -9,7 +9,7 @@ use super::{
 };
 use super::{
     oauth_errors::{OAuthFailureKind, OAuthFlowError},
-    oauth_provider::REFRESH_LEEWAY_MS,
+    oauth_provider::{MAX_REFRESH_LEEWAY_MS, UNKNOWN_LIFETIME_LEEWAY_MS},
     token_store::McpStoredAuth,
 };
 use futures::FutureExt;
@@ -191,6 +191,14 @@ impl McpRefreshManager {
         }.boxed()
     }
 }
+pub fn refresh_leeway_ms(record: &McpStoredAuth) -> f64 {
+    match (record.expires_at, record.obtained_at) {
+        (Some(expires_at), Some(obtained_at)) => {
+            MAX_REFRESH_LEEWAY_MS.min(0.1 * (expires_at - obtained_at))
+        }
+        _ => UNKNOWN_LIFETIME_LEEWAY_MS,
+    }
+}
 pub fn is_token_stale(record: Option<&McpStoredAuth>, now: f64) -> bool {
     let Some(record) = record else {
         return true;
@@ -200,7 +208,7 @@ pub fn is_token_stale(record: Option<&McpStoredAuth>, now: f64) -> bool {
     }
     record
         .expires_at
-        .is_some_and(|expires| expires - now <= REFRESH_LEEWAY_MS)
+        .is_some_and(|expires| expires - now <= refresh_leeway_ms(record))
 }
 pub fn assert_s256_supported(
     metadata: Option<&Value>,
