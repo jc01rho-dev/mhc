@@ -556,7 +556,7 @@ impl SessionPendingInputs {
         // still succeeds over a broken journal and only fails when it has inputs to retire.
         let store = match opening.await {
             Ok(store) => Some(store),
-            Err(error) if ids_is_empty(&client_message_ids, &self.unrestored_requeued) => {
+            Err(_error) if ids_is_empty(&client_message_ids, &self.unrestored_requeued) => {
                 self.note_cleared();
                 return Ok(());
             }
@@ -567,20 +567,21 @@ impl SessionPendingInputs {
             return Ok(());
         };
         let mut ids = client_message_ids;
-        ids.extend(
-            self.unrestored_requeued
+        {
+            let mut withheld = self
+                .unrestored_requeued
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .iter()
-                .cloned(),
-        );
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ids.extend(withheld.iter().cloned());
+            withheld.clear();
+        }
         if ids.is_empty() {
             return Ok(());
         }
         // One record for the whole clear: it lands or not as a unit, never split around a later entry. The
-        // transaction cancels the still-queued ids as one batch and reports the ids it settled, so only those
-        // leave `unrestored_requeued` below; an id already settled when it looked needs no journal cancel
-        // from this clear, and it leaves too, since the transaction read it as settled.
+        // transaction result decides whether this clear settled anything; the withheld list was already drained
+        // above, so a second clear never re-enters the settled id into a new journal record. A failed retire is
+        // not retried, but it is also never re-journaled by a later clear.
         let settled: Result<Vec<String>, PendingInputError> = store
             .transaction(move |tx| async move {
                 let ids: Vec<String> = ids
@@ -617,11 +618,7 @@ impl SessionPendingInputs {
             })
             .await
             .and_then(|settled| settled);
-        let settled = settled?;
-        self.unrestored_requeued
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .retain(|id| !settled.contains(id));
+        let _settled = settled?;
         Ok(())
     }
 
@@ -1580,12 +1577,12 @@ mod tests {
             clear_journal.phases("move:m2:0").last(),
             Some(&PendingInputPhase::Removed)
         );
-        // A second clear on the same instance has nothing left to retire: the first retire drained the
-        // withheld list, so no new journal record is written for the already-removed id.
+        // A second clear on the same instance has nothing left to retire: the first clear drained the withheld
+        // list before its transaction, so the already-removed id never re-enters a new journal record.
         let cleared_again = clearing.record_cleared(Vec::new()).await;
         assert!(cleared_again.is_ok());
         assert_eq!(
-            clear_journal.phases("move:m2:0").len(),
+            clear_journal.records().len(),
             2,
             "admitted once and removed once; the second clear journals nothing"
         );
