@@ -8305,9 +8305,23 @@ async fn a_failed_reload_restarts_the_surviving_runner_with_a_reload_session_sta
         ))
         .await;
 
-    session.emit_reload_session_start().await;
+    // The failing extension source makes the resource load fail before the runner swap, so reload
+    // takes the Err branch: the surviving runner starts again and the error is returned.
+    session.set_resource_loader_inputs(crate::resource_loader::ResourceLoaderInputs {
+        additional_extension_paths: vec!["npm:../outside".to_owned()],
+        ..Default::default()
+    });
+    let error = session.reload().await.expect_err("resource load fails");
 
+    assert!(!error.is_empty());
     assert_eq!(*lock(&reasons), vec![maho_ext_api::SessionReason::Reload]);
+    // The surviving runner was never invalidated: its runtime is still active.
+    let runner = session.extension_runner.lock().await.clone();
+    let runner = runner.expect("the surviving runner is still installed");
+    assert!(
+        runner.runtime.assert_active().is_ok(),
+        "the surviving runtime must not be stale"
+    );
     session.dispose().await;
 }
 

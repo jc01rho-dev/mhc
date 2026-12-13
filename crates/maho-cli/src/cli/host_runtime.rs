@@ -53,6 +53,9 @@ pub struct CliRuntimeConfiguration {
     pub additional_hook_paths: Vec<PathBuf>,
     /// senpi `parsed.projectTrustOverride` (`--approve` / `--no-approve`).
     pub project_trust_override: Option<bool>,
+    /// senpi parsed.offline (--offline): travels in to_worker_json like the tool runtime, so a worker
+    /// isolate never starts its background catalog refresh while the CLI is offline.
+    pub offline: bool,
     /// senpi `projectTrustByCwd`: one decision per cwd for every runtime this factory creates.
     pub project_trust_by_cwd: Arc<std::sync::Mutex<BTreeMap<String, bool>>>,
     /// senpi `parsed.unknownFlags`: extension flag values every mounted session applies.
@@ -85,6 +88,7 @@ impl Default for CliRuntimeConfiguration {
             hooks: Vec::new(),
             additional_hook_paths: Vec::new(),
             project_trust_override: None,
+            offline: false,
             project_trust_by_cwd: Arc::default(),
             extension_flag_values: None,
             tool_runtime: None,
@@ -115,6 +119,7 @@ impl CliRuntimeConfiguration {
             hooks: Vec::new(),
             additional_hook_paths: Vec::new(),
             project_trust_override: parsed.project_trust_override,
+            offline: parsed.offline,
             project_trust_by_cwd: Arc::default(),
             tool_runtime: parsed.tool_runtime,
             extension_flag_values: (!parsed.unknown_flags.is_empty()).then(|| {
@@ -150,7 +155,7 @@ impl CliRuntimeConfiguration {
             "sessionDir": self.session_dir, "extensions": self.extensions, "noExtensions": self.no_extensions,
             "skills": self.skills, "promptTemplates": self.prompt_templates, "themes": self.themes, "hooks": self.hooks,
             "additionalHookPaths": self.additional_hook_paths.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
-            "projectTrustOverride": self.project_trust_override,
+            "projectTrustOverride": self.project_trust_override, "offline": self.offline,
             "toolRuntime": self.tool_runtime.map(|kind| kind.as_str()),
             "extensionFlagValues": self.extension_flag_values.as_ref().map(|flags| flags.iter().map(|(name, value)| (name.clone(), match value {
                 FlagValue::Boolean(value) => serde_json::json!(value),
@@ -219,6 +224,7 @@ impl CliRuntimeConfiguration {
             project_trust_override: value
                 .get("projectTrustOverride")
                 .and_then(serde_json::Value::as_bool),
+            offline: flag("offline"),
             project_trust_by_cwd: Arc::default(),
             tool_runtime: text("toolRuntime")
                 .as_deref()
@@ -1365,6 +1371,7 @@ fn host_model_runtime(
     ModelRuntime::create_sync(maho_core::model_runtime::CreateModelRuntimeOptions {
         models_path: Some(Path::new(&config.agent_dir).join("models.json")),
         auth_path: Some(Path::new(&config.agent_dir).join("auth.json")),
+        allow_model_network: Some(!config.offline),
         ..Default::default()
     })
 }

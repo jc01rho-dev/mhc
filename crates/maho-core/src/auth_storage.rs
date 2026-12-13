@@ -762,6 +762,7 @@ fn clear_tokens(credential: &mut Map<String, Value>) {
     credential.insert("refresh".to_owned(), Value::String(String::new()));
     credential.insert("expires".to_owned(), Value::from(0.0));
     credential.remove("idToken");
+    credential.remove("key");
     credential.insert("signedOut".to_owned(), Value::Bool(true));
 }
 
@@ -770,8 +771,39 @@ fn newly_signed_out_accounts(current: Option<&Value>, next: &Value) -> Vec<Strin
     if next.get("type").and_then(Value::as_str) != Some("oauth") {
         return Vec::new();
     }
+    // An account the write removed entirely ended its sign-in too, like the slot-health side
+    // (senpi#6644): its shadow copy must lose the token as well.
+    let next_names: Vec<&str> = next
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(|accounts| {
+            accounts
+                .iter()
+                .filter_map(|account| account.get("name").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ended: Vec<String> = current
+        .filter(|current| current.get("type").and_then(Value::as_str) == Some("oauth"))
+        .and_then(|current| current.get("accounts"))
+        .and_then(Value::as_array)
+        .map(|accounts| {
+            accounts
+                .iter()
+                .filter_map(|account| account.get("name").and_then(Value::as_str))
+                .filter(|name| !next_names.contains(name))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     let Some(accounts) = next.get("accounts").and_then(Value::as_array) else {
-        return Vec::new();
+        let mut seen = Vec::new();
+        for name in ended {
+            if !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
+        return seen;
     };
     let signed_out_before = |name: &str| {
         current
@@ -785,14 +817,16 @@ fn newly_signed_out_accounts(current: Option<&Value>, next: &Value) -> Vec<Strin
                 })
             })
     };
-    accounts
-        .iter()
-        .filter_map(|account| {
-            let name = account.get("name").and_then(Value::as_str)?;
-            let signed_out = account.get("signedOut").and_then(Value::as_bool) == Some(true);
-            (signed_out && !signed_out_before(name)).then_some(name.to_owned())
-        })
-        .collect()
+    for account in accounts {
+        let Some(name) = account.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let signed_out = account.get("signedOut").and_then(Value::as_bool) == Some(true);
+        if signed_out && !signed_out_before(name) && !ended.iter().any(|ended| ended == name) {
+            ended.push(name.to_owned());
+        }
+    }
+    ended
 }
 
 /// A shadowed duplicate after a sign-out: an OAuth registration keeps its non-secret metadata signed
@@ -1511,8 +1545,10 @@ impl AuthStorage {
             let mut replacement = None;
             match &credential {
                 Some(value) => {
+                    let previous = read_by_provider_id(&data, provider_id);
                     replacement =
                         self.note_replacement(provider_id, data.get(provider_id), value, current);
+                    clear_shadowed_provider_keys(&mut data, provider_id, previous.as_ref(), value);
                     data.insert(provider_id.to_owned(), value.clone());
                 }
                 None => {

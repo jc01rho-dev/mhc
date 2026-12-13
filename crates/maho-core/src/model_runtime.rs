@@ -918,7 +918,9 @@ impl ModelRuntime {
         &self,
         env: &HashMap<String, String>,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if crate::brand::env_value("OFFLINE", env).is_some() {
+        // The runtime's own network permission travels with it (a worker isolate never re-reads the
+        // CLI's --offline): a runtime built without network permission never starts the refresh.
+        if !self.model_network_enabled || crate::brand::env_value("OFFLINE", env).is_some() {
             return None;
         }
         let handle = tokio::runtime::Handle::try_current().ok()?;
@@ -5003,6 +5005,17 @@ mod tests {
         assert!(
             runtime
                 .start_background_catalog_refresh_in(&offline)
+                .is_none()
+        );
+        // A runtime built without network permission never starts either, even online.
+        let denied = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            allow_model_network: Some(false),
+            ..Default::default()
+        })
+        .expect("model runtime");
+        assert!(
+            denied
+                .start_background_catalog_refresh_in(&HashMap::new())
                 .is_none()
         );
     }

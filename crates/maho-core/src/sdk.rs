@@ -428,7 +428,11 @@ pub async fn create_agent_session(
             let untagged = entries
                 .iter()
                 .all(|entry| entry.get("provider").is_none() && entry.get("modelId").is_none());
-            if (saved_model || context.model.is_none()) && has_thinking_entry && untagged {
+            if (saved_model || context.model.is_none())
+                && has_thinking_entry
+                && !entries.is_empty()
+                && untagged
+            {
                 let level = ModelThinkingLevel::parse(&context.thinking_level)?;
                 return Some((level, context.thinking_selection.clone()));
             }

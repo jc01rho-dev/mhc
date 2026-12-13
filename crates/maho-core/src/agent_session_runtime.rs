@@ -1198,16 +1198,24 @@ impl AgentSessionRuntime {
                 crate::session_thinking_memory::derive_session_model_thinking_levels(&entries);
             if let Some(level_str) = levels.get(&format!("{}/{}", m.provider, m.id)) {
                 session_thinking = maho_ai::types::ModelThinkingLevel::parse(level_str);
-            } else if entries
-                .iter()
-                .all(|entry| entry.get("provider").is_none() && entry.get("modelId").is_none())
+            } else if manager.has_thinking_level_changes()
+                && !entries.is_empty()
+                && entries
+                    .iter()
+                    .all(|entry| entry.get("provider").is_none() && entry.get("modelId").is_none())
             {
                 // An older journal wrote no model on its thinking entries: the branch projection is
-                // the session's saved level (senpi#3839 keeps it for the saved model, and a restored
-                // model is that saved model).
+                // the session's saved level, kept only for the saved model (senpi#3839) - the same
+                // guard sdk.rs applies.
                 let context = manager.current_context();
-                session_thinking =
-                    maho_ai::types::ModelThinkingLevel::parse(&context.thinking_level);
+                let saved_model = context
+                    .model
+                    .as_ref()
+                    .is_some_and(|(provider, id)| *provider == m.provider && *id == m.id);
+                if saved_model || context.model.is_none() {
+                    session_thinking =
+                        maho_ai::types::ModelThinkingLevel::parse(&context.thinking_level);
+                }
             }
         }
         let thinking_selection = if manager.has_thinking_level_changes() {
