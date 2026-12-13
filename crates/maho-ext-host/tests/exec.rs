@@ -104,7 +104,7 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
         .open_receiver(&hold)
         .expect("open the hold fifo for reading");
     let script = format!(
-        "exec 3>{}; sh -c 'while :; do :; done' & echo $! > {}; wait",
+        "exec 3>{}; sh -c 'exec 4>&3; trap \\'\\' TERM; while :; do :; done' & echo $! > {}; wait",
         hold.display(),
         marker.display()
     );

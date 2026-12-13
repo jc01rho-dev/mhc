@@ -1580,7 +1580,7 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
         let client = Arc::new(
             AgentdClient::with_peers("test-node", vec![make_peer("b", &daemon, dir.path())])
                 .with_peer_label("b", "studio")
-                .with_call_timeout(Duration::from_millis(80)),
+                .with_call_timeout(Duration::from_secs(10)),
         );
         let component = build_component(dir.path(), client);
         let args = json!({

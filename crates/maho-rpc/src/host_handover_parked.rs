@@ -288,9 +288,17 @@ pub async fn read_handover_parked_sessions(daemon_dir: &Path) -> Vec<HandoverPar
 /// flight) goes with the plain one, so an explicit close that lands during the reopen is never undone by a restore.
 pub async fn clear_handover_parked_session(daemon_dir: &Path, session_path: &str) {
     let _guard = MUTATIONS.lock().await;
-    let file = entry_file(daemon_dir, session_path);
-    let _ = std::fs::remove_file(&file);
-    let _ = std::fs::remove_file(claimed_file(&file));
+    let mut files = vec![entry_file(daemon_dir, session_path)];
+    let resolved = crate::session_registry::canonical_path(Path::new(session_path))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| session_path.to_owned());
+    if resolved != session_path {
+        files.push(entry_file(daemon_dir, &resolved));
+    }
+    for file in files {
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(claimed_file(&file));
+    }
 }
 
 /// Sets one park aside for its reopen only while it is still the park read: the stored record, read back through
