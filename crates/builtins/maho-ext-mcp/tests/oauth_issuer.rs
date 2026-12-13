@@ -63,7 +63,7 @@ async fn handle(State(idp): State<Shared>, uri: Uri, body: String) -> Response {
     }
     let mut tokens =
         json!({"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer"});
-    if let Some(issuer) = idp.lock().unwrap().token_issuer.clone() {
+    if let Some(issuer) = idp.token_issuer.clone() {
         tokens["issuer"] = json!(issuer);
     }
     Json(tokens).into_response()

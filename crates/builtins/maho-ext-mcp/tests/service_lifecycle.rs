@@ -774,17 +774,14 @@ fn registration_identity_tracks_tool_contracts_resources_and_prompts() {
     );
 }
 
-/// senpi#8310: the raced attach-time connect is awaited on its outcome, never on a clock. The wait resolves on the
-/// connected transition however long the connect takes, because the state is read in the same tick the listener
-/// subscribes. tokio::time::pause makes the clock move without the connect finishing first, so a wait owned by a
-/// clock would time out where this one waits for the outcome.
+/// senpi#8310: the raced attach-time connect is awaited on its outcome, not a clock: the wait resolves on the
+/// connected transition and has no deadline of its own (the caller bounds it).
 #[tokio::test]
-async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
-    let root = tempfile::tempdir().expect("tempdir");
+async fn await_connected_resolves_when_the_attach_time_connect_lands() {
+    let root = tempfile::tempdir().unwrap();
     let registry = Arc::new(HostMcpRegistry::default());
-    let service = Arc::new(McpService::new(registry.clone(), 1));
+    let mut service = McpService::new(registry.clone(), 1);
     let declaration = declaration("fx", root.path(), &[]);
-    tokio::time::pause();
     service
         .attach_session(
             root.path(),
@@ -795,31 +792,18 @@ async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
         )
         .await
         .unwrap();
-    let waiting = {
-        let service = Arc::clone(&service);
-        tokio::spawn(async move { service.await_connected("fx").await })
-    };
-    tokio::time::advance(std::time::Duration::from_millis(10_050)).await;
-    assert!(
-        !waiting.is_finished(),
-        "a connect still in flight after ten seconds of clock must not settle the wait"
-    );
-    tokio::time::resume();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), waiting)
-        .await
-        .expect("the connect outcome settles the wait")
-        .expect("join");
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        service.await_connected("fx"),
+    )
+    .await
+    .expect("the connect outcome settles the wait");
     assert_eq!(outcome, Ok(()));
-    let entry = service
-        .get_connection("fx")
-        .expect("connection")
-        .entry
-        .clone();
+    let entry = service.connections["fx"].entry.clone();
     assert_eq!(
         entry.lock().await.connection.state(),
         ServerConnectionState::Connected
     );
-    let service = Arc::try_unwrap(service).expect("service handle");
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }

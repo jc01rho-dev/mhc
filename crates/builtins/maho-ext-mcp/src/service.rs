@@ -126,16 +126,17 @@ pub struct McpService {
     /// the input/read reveal hooks without taking this service's mutex.
     skill_reveal_access: crate::skill_reveal::SkillRevealHandle,
     /// Upstream `#serverStateListeners`: every server connection's state transitions (senpi#8310).
-    server_state_listeners: Arc<
-        std::sync::Mutex<
-            std::collections::BTreeSet<
-                tokio::sync::mpsc::UnboundedSender<
-                    crate::connection::ServerConnectionStateChangedEvent,
-                >,
+    server_state_listeners: ServerStateListeners,
+}
+type ServerStateListeners = Arc<
+    std::sync::Mutex<
+        Vec<
+            tokio::sync::mpsc::UnboundedSender<
+                crate::connection::ServerConnectionStateChangedEvent,
             >,
         >,
     >,
-}
+>;
 /// Upstream `McpSessionBinding`: lifetime, presentation and declared sources of one session's binding.
 #[derive(Default)]
 pub struct McpSessionBinding {
@@ -1068,7 +1069,12 @@ impl McpService {
         let mut state_changes = entry.connection.on_state_change();
         let listeners = Arc::clone(&self.server_state_listeners);
         let forwarder = tokio::spawn(async move {
-            while let Ok(event) = state_changes.recv().await {
+            loop {
+                let event = match state_changes.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 let mut listeners = listeners
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1484,7 +1490,7 @@ impl McpService {
         self.server_state_listeners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(sender);
+            .push(sender);
         receiver
     }
     /// The raced attach-time connect's outcome (senpi#8310): resolves once the connection is
@@ -1514,12 +1520,8 @@ impl McpService {
                     return Err(format!("MCP server {name} ended {state:?}: {detail}"));
                 }
             }
-            match changes.recv().await {
-                Some(event) if event.server_name == name => {}
-                Some(_) => {}
-                None => {
-                    return Err(format!("MCP server {name} ended without a connection"));
-                }
+            if changes.recv().await.is_none() {
+                return Err(format!("MCP server {name} ended without a connection"));
             }
         }
     }
