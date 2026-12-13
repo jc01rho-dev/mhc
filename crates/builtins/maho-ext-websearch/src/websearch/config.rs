@@ -268,6 +268,17 @@ pub fn project_websearch_config_paths(cwd: &Path) -> [PathBuf; 2] {
         cwd.join(".pi/websearch.json"),
     ]
 }
+/// Every location the loader can read, in order (senpi#4178: the exhaustion guidance names exactly these): the
+/// project's files, then the home ones. Whether the project's are read at all depends on its trust.
+pub fn websearch_config_paths(cwd: &Path, home: &Path) -> Vec<PathBuf> {
+    let mut paths = project_websearch_config_paths(cwd).to_vec();
+    paths.extend([
+        home.join("websearch.json"),
+        home.join(".senpi/websearch.json"),
+        home.join(".pi/websearch.json"),
+    ]);
+    paths
+}
 /// Every location the loader reads, in order; the project's files only once the project is trusted.
 pub async fn load_websearch_config_for(
     cwd: &Path,

@@ -1,12 +1,14 @@
 use super::{
+    artifact_writer::BoundedArtifactWriter,
     output_meta::format_middle_elision_marker,
     streaming_output_buffer::{TailBuffer, truncate_head_bytes},
 };
 pub use crate::host_sdk::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncationOptions, truncate_tail};
 use std::{path::PathBuf, sync::Arc};
-use tokio::io::AsyncWriteExt;
 
 pub const ARTIFACT_DEFAULT_HEAD_BYTES: usize = 3 * 1024 * 1024;
+/// Inline eval tail budget (senpi#8092): with the 20,480 B head the inline cell cap is 36,864 B.
+pub const DEFAULT_EVAL_TAIL_BYTES: usize = 16_384;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutputSummary {
@@ -27,6 +29,10 @@ pub type ChunkCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct OutputSinkOptions {
     pub artifact_path: Option<PathBuf>,
+    /// Spilled artifact cap; `None` keeps the 16 MiB default.
+    pub artifact_max_bytes: Option<usize>,
+    /// Head kept when the artifact overflows its cap; `None` keeps the 3 MiB default.
+    pub artifact_head_bytes: Option<usize>,
     pub spill_threshold: usize,
     pub head_bytes: usize,
     pub max_columns: usize,
@@ -38,6 +44,8 @@ impl Default for OutputSinkOptions {
     fn default() -> Self {
         Self {
             artifact_path: None,
+            artifact_max_bytes: None,
+            artifact_head_bytes: None,
             spill_threshold: DEFAULT_MAX_BYTES,
             head_bytes: 0,
             max_columns: 0,
@@ -70,7 +78,7 @@ pub struct OutputSink {
     last_chunk_time: u64,
     pending_chunk: String,
     before_spill: String,
-    file: Option<tokio::fs::File>,
+    file: Option<BoundedArtifactWriter>,
     summary: Option<OutputSummary>,
 }
 
@@ -149,19 +157,21 @@ impl OutputSink {
             return Ok(());
         };
         if let Some(file) = &mut self.file {
-            return file.write_all(chunk.as_bytes()).await;
+            return file.write(chunk).await;
         }
         if !column_cap_dropped && self.total_bytes <= self.options.spill_threshold {
             self.before_spill.push_str(chunk);
             return Ok(());
         }
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut file = tokio::fs::File::create(path).await?;
-        file.write_all(self.before_spill.as_bytes()).await?;
+        let mut file = BoundedArtifactWriter::create(
+            path.clone(),
+            self.options.artifact_max_bytes,
+            self.options.artifact_head_bytes,
+        )
+        .await?;
+        file.write(&self.before_spill).await?;
         self.before_spill.clear();
-        file.write_all(chunk.as_bytes()).await?;
+        file.write(chunk).await?;
         self.file = Some(file);
         Ok(())
     }
@@ -224,9 +234,8 @@ impl OutputSink {
             callback(&self.pending_chunk);
             self.pending_chunk.clear();
         }
-        let artifact_id = if let Some(mut file) = self.file.take() {
-            file.flush().await?;
-            file.shutdown().await?;
+        let artifact_id = if let Some(file) = self.file.take() {
+            file.close().await?;
             self.options.artifact_path.clone()
         } else {
             None

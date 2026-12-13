@@ -124,6 +124,7 @@ impl ApiKeyAuth for TestKey {
                 api_key: Some(key),
                 ..Default::default()
             },
+            request_time_auth: false,
             ..Default::default()
         }))
     }
@@ -162,6 +163,7 @@ impl ApiKeyAuth for FixedAuth {
             env: Some(env),
             source: None,
             ambient: false,
+            request_time_auth: false,
         }))
     }
 }

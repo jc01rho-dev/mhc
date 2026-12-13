@@ -24,6 +24,7 @@ pub fn queue_hidden_goal_prompt(
         },
     )
 }
+pub const GOAL_IDLE_STOP_NOTICE: &str = "Goal paused: 8 replies in a row made no progress. Send a message or run /goal resume when ready.";
 pub const GOAL_STALE_STOP_NOTICE: &str = "Goal auto-continuation stopped because progress is stale. Send a message or run /goal resume to continue.";
 /// Persisted outcome of one admission: the current goal, the verdict and, for a denial, whether this
 /// call durably recorded the stop (`recordGoalContinuationStopped(...).recorded`).
@@ -216,7 +217,10 @@ pub fn blocked_reason_for_continuation_guard(reason: DenyReason) -> Option<&'sta
         DenyReason::Repetition => Some(REPETITION_BLOCKED_REASON),
         DenyReason::LengthExhausted => Some(LENGTH_EXHAUSTED_BLOCKED_REASON),
         DenyReason::ContextOverflow => Some(CONTEXT_OVERFLOW_BLOCKED_REASON),
-        DenyReason::NotEligible | DenyReason::SingleFlight | DenyReason::Stale => None,
+        DenyReason::NotEligible
+        | DenyReason::SingleFlight
+        | DenyReason::Stale
+        | DenyReason::Idle => None,
     }
 }
 fn deny_reason_name(reason: DenyReason) -> &'static str {
@@ -227,6 +231,7 @@ fn deny_reason_name(reason: DenyReason) -> &'static str {
         DenyReason::Stale => "stale",
         DenyReason::NoProgress => "no-progress",
         DenyReason::Repetition => "repetition",
+        DenyReason::Idle => "idle",
         DenyReason::LengthExhausted => "length-exhausted",
         DenyReason::ContextOverflow => "context-overflow",
     }
@@ -268,7 +273,14 @@ pub fn report_denied_continuation(
         }
     };
     if let Err(error)=api.append_entry("goal-continuation-stopped",Some(serde_json::json!({"goalId":goal.id,"reason":name,"consecutiveContinuations":input.consecutive_continuations,"unattendedContinuations":unattended,"noProgressContinuations":no_progress,"at":at}))) { warn("goal-continuation-stopped",error); }
-    if matches!(reason, DenyReason::Stale | DenyReason::Repetition) {
+    if reason == DenyReason::Idle && ctx.has_ui {
+        ctx.ui
+            .notify(GOAL_IDLE_STOP_NOTICE, maho_ext_api::NotificationType::Info);
+    }
+    if matches!(
+        reason,
+        DenyReason::Stale | DenyReason::Repetition | DenyReason::Idle
+    ) {
         let branch: Vec<serde_json::Value> = ctx
             .session_manager
             .get_branch()
@@ -404,6 +416,7 @@ mod tests {
             current_signature: Some("sig"),
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
+            idle_reply_streak: 0,
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
@@ -735,6 +748,7 @@ mod tests {
             current_signature: Some("same"),
             consecutive_length_recoveries: 0,
             recent_normalized_output_hashes: &[],
+            idle_reply_streak: 0,
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,

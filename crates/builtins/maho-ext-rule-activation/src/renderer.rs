@@ -94,6 +94,10 @@ pub fn render_rule_activation_entry(
                 theme,
                 "dim",
                 match remediation {
+                    // repetitive-turns judges a completed reply and never cuts it off (senpi#4537).
+                    Remediation::Nudge if owner.as_str() == "repetitive-turns" => {
+                        "Reply repeated the previous one; a corrective nudge was queued."
+                    }
                     Remediation::Nudge => "Output interrupted; a corrective nudge was queued.",
                     Remediation::ProviderError => {
                         "Corrupted generation discarded; bounded provider retry started."
