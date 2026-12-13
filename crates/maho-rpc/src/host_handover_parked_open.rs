@@ -87,7 +87,123 @@ pub fn parked_entry_from_profile(
             .clone()
             .or_else(|| profile.and_then(|profile| profile.retry_fallback.clone())),
         session_env: profile.and_then(|profile| profile.session_env.clone()),
+        telemetry_consent: profile.and_then(|profile| profile.telemetry_consent),
+        persona: profile.and_then(|profile| profile.persona.clone()),
         parked_by: None,
+    }
+}
+
+/// The launch choices a live session runs under (senpi#7380 `liveChoices`): its model, its thinking level and the
+/// permission preset it was moved to since its open (`set_permission_preset`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveLaunchChoices {
+    pub model: Option<ParkedModel>,
+    pub thinking_level: Option<String>,
+    pub permission_preset: Option<String>,
+}
+
+impl LiveLaunchChoices {
+    /// An in-process session's choices, read off its runtime.
+    pub fn from_runtime(runtime: &maho_core::agent_session_runtime::AgentSessionRuntime) -> Self {
+        let model = runtime.session().model();
+        Self {
+            model: (!model.provider.is_empty() && !model.id.is_empty()).then(|| ParkedModel {
+                provider: model.provider.clone(),
+                model_id: model.id.clone(),
+            }),
+            thinking_level: Some(runtime.session().thinking_level().as_str().to_owned()),
+            permission_preset: runtime
+                .launch_profile()
+                .and_then(|profile| profile.permission_preset.clone()),
+        }
+    }
+
+    /// A worker session's choices, read off its last snapshot's state; its preset is the profile's.
+    pub fn from_state(state: &Value, permission_preset: Option<String>) -> Self {
+        let model = state.get("model");
+        let field = |key: &str| {
+            model
+                .and_then(|model| model.get(key))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            model: field("provider")
+                .zip(field("id"))
+                .map(|(provider, model_id)| ParkedModel { provider, model_id }),
+            thinking_level: state
+                .get("thinkingLevel")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            permission_preset,
+        }
+    }
+}
+
+/// `entry` with every launch choice it lacks taken from the live session; a live preset wins over the profile's
+/// (senpi#7380 `completeParkedEntry`).
+pub fn complete_parked_entry(
+    mut entry: HandoverParkedEntry,
+    live: Option<&LiveLaunchChoices>,
+) -> HandoverParkedEntry {
+    if let Some(live) = live {
+        if entry.model.is_none() {
+            entry.model = live.model.clone();
+        }
+        if entry.thinking_level.is_none() {
+            entry.thinking_level = live.thinking_level.clone();
+        }
+        if live.permission_preset.is_some() {
+            entry.permission_preset = live.permission_preset.clone();
+        }
+    }
+    entry
+}
+
+/// What the completed park record still lacks (senpi#7380 `missingLaunchChoices`): judged on the entry AFTER
+/// completion, because a live session that could not name its model or thinking level supplies neither, and the
+/// record then lacks them just the same.
+pub fn missing_launch_choices(entry: &HandoverParkedEntry) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if entry.model.is_none() {
+        missing.push("model");
+    }
+    if entry.thinking_level.is_none() {
+        missing.push("thinkingLevel");
+    }
+    missing
+}
+
+/// A client's `open_session` of a parked path takes the park record's model, thinking level and permission preset
+/// wherever the request names none; a choice the request names wins (senpi#7380 `withParkedChoices`).
+pub fn with_parked_choices(command: &mut Value, parks: &[HandoverParkedEntry]) {
+    let Some(session_path) = command.get("sessionPath").and_then(Value::as_str) else {
+        return;
+    };
+    let key = crate::session_path_key::canonical_session_path(std::path::Path::new(session_path));
+    let Some(entry) = parks.iter().find(|candidate| {
+        crate::session_path_key::canonical_session_path(std::path::Path::new(
+            &candidate.session_path,
+        )) == key
+    }) else {
+        return;
+    };
+    let recorded = parked_open_command(entry);
+    let absent = |command: &Value, key: &str| command.get(key).is_none_or(Value::is_null);
+    if absent(&*command, "provider")
+        && absent(&*command, "modelId")
+        && recorded.get("provider").is_some()
+    {
+        command["provider"] = recorded["provider"].clone();
+        command["modelId"] = recorded["modelId"].clone();
+    }
+    for key in ["thinkingLevel", "permissionPreset"] {
+        if absent(&*command, key)
+            && let Some(value) = recorded.get(key)
+        {
+            command[key] = value.clone();
+        }
     }
 }
 
@@ -144,6 +260,17 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
     put("auto_title", entry.auto_title.map(|title| json!(title)));
     put("retryFallback", entry.retry_fallback.clone());
     put("env", entry.session_env.as_ref().map(|env| json!(env)));
+    put(
+        "telemetry",
+        entry.telemetry_consent.map(|consent| {
+            serde_json::to_value(maho_core::telemetry_consent::TelemetryDeclaration { consent })
+                .unwrap_or_default()
+        }),
+    );
+    put(
+        "persona",
+        entry.persona.as_ref().map(|persona| json!(persona)),
+    );
     command.insert(
         "retain_on_disconnect".into(),
         json!(entry.retain_on_disconnect),
@@ -164,6 +291,8 @@ mod tests {
                 creation_model: Some(("anthropic".into(), "m".into())),
                 initial_thinking_level: Some("high".into()),
                 auto_title: Some(false),
+                telemetry_consent: None,
+                telemetry_callers: None,
                 prompt_size_inventory: None,
             },
             session_path: None,
@@ -182,7 +311,10 @@ mod tests {
             holder_endpoint: None,
             spawned_by: None,
             session_start_reason: None,
+            persona: None,
+            memory_only: false,
             speculative: false,
+            telemetry_consent: None,
         }
     }
 
@@ -290,5 +422,134 @@ mod tests {
         );
         assert_eq!(entry.context_overlay, Some(overlay));
         assert_eq!(entry.cwd, None);
+    }
+
+    // senpi#7380: a session opened without launch choices is parked with the ones it runs under; a live preset (moved
+    // to `ask` since the open) wins over the profile's, and a choice the profile names is kept.
+    #[test]
+    fn a_park_record_carries_the_live_sessions_model_thinking_level_and_preset() {
+        let bare = HandoverParkedEntry {
+            session_path: "/s.jsonl".into(),
+            ..Default::default()
+        };
+        let live = LiveLaunchChoices::from_state(
+            &json!({"model":{"provider":"faux","id":"faux-1"},"thinkingLevel":"medium"}),
+            Some("ask".into()),
+        );
+        let completed = complete_parked_entry(bare.clone(), Some(&live));
+        assert_eq!(
+            completed.model,
+            Some(ParkedModel {
+                provider: "faux".into(),
+                model_id: "faux-1".into()
+            })
+        );
+        assert_eq!(completed.thinking_level.as_deref(), Some("medium"));
+        assert_eq!(completed.permission_preset.as_deref(), Some("ask"));
+        assert!(missing_launch_choices(&completed).is_empty());
+        let mut named = bare.clone();
+        named.model = Some(ParkedModel {
+            provider: "anthropic".into(),
+            model_id: "m".into(),
+        });
+        named.thinking_level = Some("high".into());
+        named.permission_preset = Some("full-access".into());
+        let kept = complete_parked_entry(named, Some(&live));
+        assert_eq!(kept.model.map(|model| model.model_id).as_deref(), Some("m"));
+        assert_eq!(kept.thinking_level.as_deref(), Some("high"));
+        assert_eq!(kept.permission_preset.as_deref(), Some("ask"));
+        // A live session that cannot be read leaves what the profile lacks missing: the idle sweep keeps it resident.
+        assert_eq!(
+            missing_launch_choices(&bare),
+            vec!["model", "thinkingLevel"]
+        );
+        assert_eq!(complete_parked_entry(bare, None).model, None);
+    }
+
+    // Review LOW 4: a live snapshot that cannot name its model or thinking level supplies neither, so the
+    // completed record is still incomplete.
+    #[test]
+    fn a_partial_snapshot_leaves_the_record_incomplete() {
+        let bare = HandoverParkedEntry {
+            session_path: "/s.jsonl".into(),
+            ..Default::default()
+        };
+        let empty = LiveLaunchChoices::from_state(&serde_json::json!({}), None);
+        let completed = complete_parked_entry(bare.clone(), Some(&empty));
+        assert_eq!(
+            missing_launch_choices(&completed),
+            vec!["model", "thinkingLevel"]
+        );
+        let partial =
+            LiveLaunchChoices::from_state(&serde_json::json!({"thinkingLevel":"low"}), None);
+        let completed = complete_parked_entry(bare.clone(), Some(&partial));
+        assert_eq!(missing_launch_choices(&completed), vec!["model"]);
+        let named = HandoverParkedEntry {
+            model: Some(ParkedModel {
+                provider: "faux".into(),
+                model_id: "faux-1".into(),
+            }),
+            thinking_level: Some("low".into()),
+            ..bare
+        };
+        assert!(missing_launch_choices(&named).is_empty());
+    }
+
+    // senpi#7380: a client's open of a parked path takes the recorded choices it omits; a choice it names wins.
+    #[test]
+    fn a_client_open_of_a_parked_path_takes_the_recorded_choices_it_omits() {
+        let parks = [HandoverParkedEntry {
+            session_path: "/w/s.jsonl".into(),
+            model: Some(ParkedModel {
+                provider: "faux".into(),
+                model_id: "faux-1".into(),
+            }),
+            thinking_level: Some("low".into()),
+            permission_preset: Some("ask".into()),
+            ..Default::default()
+        }];
+        let mut omitted = json!({"type":"open_session","sessionPath":"/w/s.jsonl"});
+        with_parked_choices(&mut omitted, &parks);
+        assert_eq!(omitted["provider"], "faux");
+        assert_eq!(omitted["modelId"], "faux-1");
+        assert_eq!(omitted["thinkingLevel"], "low");
+        assert_eq!(omitted["permissionPreset"], "ask");
+        let mut named = json!({"type":"open_session","sessionPath":"/w/s.jsonl","provider":"anthropic","modelId":"m","permissionPreset":"full-access"});
+        with_parked_choices(&mut named, &parks);
+        assert_eq!(named["modelId"], "m");
+        assert_eq!(named["permissionPreset"], "full-access");
+        assert_eq!(named["thinkingLevel"], "low");
+        let mut other = json!({"type":"open_session","sessionPath":"/w/other.jsonl"});
+        with_parked_choices(&mut other, &parks);
+        assert!(other.get("permissionPreset").is_none());
+    }
+
+    // senpi#7570: the park records the persona and the reopen replays it; a malformed persona makes no reopenable entry.
+    #[test]
+    fn the_park_records_the_persona_and_the_reopen_replays_it() {
+        let persona = crate::session_persona::SessionPersona {
+            append_system_prompt: Some("SYNTHETIC-PERSONA".into()),
+            tools: Some(vec!["read".into()]),
+            exclude_tools: Some(vec!["write".into()]),
+        };
+        let mut with_persona = profile();
+        with_persona.persona = Some(persona.clone());
+        let entry = parked_entry_from_profile(
+            &ParkedSession {
+                session_path: "/s.jsonl",
+                ..Default::default()
+            },
+            Some(&with_persona),
+            &ParkedLaunchExtras::default(),
+            &[],
+        );
+        let stored = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            crate::host_handover_parked::parse_entry(&stored).and_then(|entry| entry.persona),
+            Some(persona.clone())
+        );
+        assert_eq!(parked_open_command(&entry)["persona"], json!(persona));
+        let malformed = json!({"sessionPath":"/tmp/s.jsonl","retainOnDisconnect":true,"persona":{"tools":"read"}});
+        assert!(crate::host_handover_parked::parse_entry(&malformed).is_none());
     }
 }

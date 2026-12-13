@@ -9,3 +9,5 @@ mod golden;
 mod native_render;
 #[path = "reader_mode.rs"]
 mod reader_mode;
+#[path = "webfetch_failed_sources.rs"]
+mod webfetch_failed_sources;

@@ -3,6 +3,8 @@
 
 #[path = "arity.rs"]
 mod arity;
+#[path = "ask_user_rule.rs"]
+mod ask_user_rule;
 #[path = "bash_command_segments.rs"]
 mod bash_command_segments;
 #[path = "canonical_identity.rs"]

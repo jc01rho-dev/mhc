@@ -78,16 +78,23 @@ fn valid_discovery(result: &Value) -> Option<DiscoveryResult> {
             .as_array()
             .is_some_and(|values| values.iter().all(Value::is_string))
     };
-    let server_info = result
-        .get("_meta")?
-        .as_object()?
-        .get("io.modelcontextprotocol/serverInfo")?
-        .as_object()?;
+    // serverInfo is a server-side SHOULD: absent is fine, present but malformed is not.
+    let meta_ok = match result.get("_meta") {
+        None => true,
+        Some(Value::Object(meta)) => match meta.get("io.modelcontextprotocol/serverInfo") {
+            None => true,
+            Some(Value::Object(info)) => {
+                info.get("name").is_some_and(Value::is_string)
+                    && info.get("version").is_some_and(Value::is_string)
+            }
+            Some(_) => false,
+        },
+        Some(_) => false,
+    };
     let valid = result.get("resultType").and_then(Value::as_str) == Some("complete")
         && result.get("supportedVersions").is_some_and(strings)
         && result.get("capabilities").is_some_and(Value::is_object)
-        && server_info.get("name").is_some_and(Value::is_string)
-        && server_info.get("version").is_some_and(Value::is_string)
+        && meta_ok
         && result.get("instructions").is_none_or(Value::is_string)
         && result
             .get("ttlMs")

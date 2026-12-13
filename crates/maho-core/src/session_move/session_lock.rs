@@ -77,6 +77,22 @@ pub async fn move_lock_key(file: &Path) -> String {
     lock_key(&ordered_real_path(file).await)
 }
 
+/// The `ESESSIONHELD` detail when every live holder is this host's own process: its runtime has not finished
+/// stopping after the release (senpi#6593).
+pub const HELD_HERE_STILL_STOPPING: &str = "This session has not finished stopping on this host, so the export was not made. Send the same request again in a moment.";
+
+/// The refusal for the live holders of a session file, or `None` when nothing holds it. A holder that is another
+/// process is named; holders that are all `own` say the truth instead of naming "another process" (senpi#6593).
+fn held_refusal(file: &Path, live_holders: &[u32], own: u32) -> Option<String> {
+    if live_holders.is_empty() {
+        return None;
+    }
+    Some(match live_holders.iter().find(|pid| **pid != own) {
+        Some(foreign) => format!("ESESSIONHELD: {} is held by {foreign}", file.display()),
+        None => format!("ESESSIONHELD: {HELD_HERE_STILL_STOPPING}"),
+    })
+}
+
 struct AdmissionFence(PathBuf);
 impl Drop for AdmissionFence {
     fn drop(&mut self) {
@@ -132,6 +148,7 @@ pub async fn with_session_move_lock<T>(
         let mut records = tokio::fs::read_dir(&directory)
             .await
             .map_err(|e| e.to_string())?;
+        let mut live_holders = Vec::new();
         while let Some(record) = records.next_entry().await.map_err(|e| e.to_string())? {
             let name = record.file_name().to_string_lossy().into_owned();
             if let Some(pid) = name
@@ -139,8 +156,11 @@ pub async fn with_session_move_lock<T>(
                 .and_then(|name| name.parse::<u32>().ok())
                 && crate::schedule::runner_lease::native_pid_alive(pid)
             {
-                return Err(format!("ESESSIONHELD: {} is held by {pid}", file.display()));
+                live_holders.push(pid);
             }
+        }
+        if let Some(refusal) = held_refusal(file, &live_holders, std::process::id()) {
+            return Err(refusal);
         }
         let result = step.await;
         drop(_fence);
@@ -198,5 +218,25 @@ mod tests {
         };
         tokio::join!(first, second);
         assert_eq!(*order.lock().expect("order"), vec![1, 2]);
+    }
+
+    #[test]
+    fn a_session_nobody_holds_is_not_refused() {
+        assert_eq!(held_refusal(Path::new("/s/a.jsonl"), &[], 7), None);
+    }
+
+    #[test]
+    fn a_session_held_only_by_this_process_says_it_is_still_stopping() {
+        let refusal = Some(format!("ESESSIONHELD: {HELD_HERE_STILL_STOPPING}"));
+        assert_eq!(held_refusal(Path::new("/s/a.jsonl"), &[7], 7), refusal);
+        assert_eq!(held_refusal(Path::new("/s/a.jsonl"), &[7, 7], 7), refusal);
+    }
+
+    #[test]
+    fn a_session_held_by_another_process_names_that_process() {
+        let file = Path::new("/s/a.jsonl");
+        let named = Some(format!("ESESSIONHELD: {} is held by 9", file.display()));
+        assert_eq!(held_refusal(file, &[9], 7), named);
+        assert_eq!(held_refusal(file, &[7, 9], 7), named);
     }
 }

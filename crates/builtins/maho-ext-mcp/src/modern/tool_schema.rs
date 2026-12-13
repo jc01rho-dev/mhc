@@ -1,4 +1,5 @@
-//! Port of senpi mcp/modern/tool-schema.ts: modern tool schemas are raw JSON Schema 2020-12.
+//! Port of senpi mcp/modern/tool-schema.ts: modern tool schemas are raw JSON Schema (2020-12 by default; 2019-09,
+//! draft-07 and draft-06 when declared).
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +34,22 @@ impl McpToolSchemaError {
     }
 }
 
-const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+/// `$schema` URIs (without a trailing `#`) of the supported dialects; an absent `$schema` means 2020-12. One
+/// engine validates all four: it reads both the draft-07 (`dependencies`, array `items`/`additionalItems`) and the
+/// 2019-09/2020-12 (`dependentRequired`, `dependentSchemas`, `prefixItems`) keywords, but tuple `items` compile
+/// only under a 2019-09, draft-07 or draft-06 declaration and `dependencies` only under draft-07 or draft-06.
+const DIALECTS: [&str; 4] = [
+    "https://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft-07/schema",
+    "http://json-schema.org/draft-06/schema",
+];
+/// The draft-specific keyword shapes the declared `$schema` allows; an absent `$schema` (2020-12) allows neither.
+#[derive(Clone, Copy)]
+struct Dialect {
+    tuple_items: bool,
+    dependencies: bool,
+}
 const TYPE_NAMES: [&str; 7] = [
     "array", "boolean", "integer", "null", "number", "object", "string",
 ];
@@ -66,13 +82,13 @@ impl ModernSchemaValidator {
 pub fn compile_modern_schema(schema: &Value) -> Result<ModernSchemaValidator, McpToolSchemaError> {
     check_bounds(schema)?;
     if let Some(declared) = schema.get("$schema")
-        && !declared
-            .as_str()
-            .is_some_and(|declared| declared == DIALECT || declared == format!("{DIALECT}#"))
+        && !declared.as_str().is_some_and(|declared| {
+            DIALECTS.contains(&declared.strip_suffix('#').unwrap_or(declared))
+        })
     {
         return Err(McpToolSchemaError::new(
             SchemaErrorCode::UnsupportedDialect,
-            "Modern MCP supports JSON Schema 2020-12.",
+            "Modern MCP supports JSON Schema 2020-12, 2019-09, draft-07 and draft-06.",
         ));
     }
     if schema.get("$async").is_some() {
@@ -81,7 +97,18 @@ pub fn compile_modern_schema(schema: &Value) -> Result<ModernSchemaValidator, Mc
             "Async schemas are unsupported.",
         ));
     }
-    if !schema.is_boolean() && !schema.is_object() || !well_formed(schema, schema) {
+    let declared = schema
+        .get("$schema")
+        .and_then(Value::as_str)
+        .map(|declared| declared.strip_suffix('#').unwrap_or(declared));
+    let dialect = Dialect {
+        // 2019-09, draft-07 and draft-06 read `items` as a schema or an array of schemas (and `additionalItems`);
+        // 2020-12 replaced the array form with `prefixItems`.
+        tuple_items: declared.is_some_and(|declared| DIALECTS[1..].contains(&declared)),
+        // `dependencies` is draft-07/06; 2019-09 split it into `dependentRequired`/`dependentSchemas`.
+        dependencies: declared.is_some_and(|declared| DIALECTS[2..].contains(&declared)),
+    };
+    if !schema.is_boolean() && !schema.is_object() || !well_formed(schema, schema, dialect) {
         return Err(McpToolSchemaError::new(
             SchemaErrorCode::Invalid,
             "Invalid MCP schema or unresolved schema reference.",
@@ -168,12 +195,11 @@ const SCHEMA_MAPS: [&str; 5] = [
     "dependentSchemas",
 ];
 const SCHEMA_LISTS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
-const SCHEMA_VALUES: [&str; 11] = [
+const SCHEMA_VALUES: [&str; 10] = [
     "not",
     "if",
     "then",
     "else",
-    "items",
     "contains",
     "additionalProperties",
     "propertyNames",
@@ -183,7 +209,8 @@ const SCHEMA_VALUES: [&str; 11] = [
 ];
 
 /// Keyword shapes ajv's meta-schema validation rejects at compile time, plus unresolved local references.
-fn well_formed(root: &Value, schema: &Value) -> bool {
+/// `dialect`: the draft-specific keyword shapes the declared `$schema` allows.
+fn well_formed(root: &Value, schema: &Value, dialect: Dialect) -> bool {
     let Some(entries) = schema.as_object() else {
         return schema.is_boolean();
     };
@@ -224,7 +251,7 @@ fn well_formed(root: &Value, schema: &Value) -> bool {
             let Some(map) = map.as_object() else {
                 return false;
             };
-            if !map.values().all(|child| well_formed(root, child)) {
+            if !map.values().all(|child| well_formed(root, child, dialect)) {
                 return false;
             }
         }
@@ -234,13 +261,37 @@ fn well_formed(root: &Value, schema: &Value) -> bool {
             let Some(list) = list.as_array().filter(|list| !list.is_empty()) else {
                 return false;
             };
-            if !list.iter().all(|child| well_formed(root, child)) {
+            if !list.iter().all(|child| well_formed(root, child, dialect)) {
                 return false;
             }
+        }
+    }
+    // 2019-09 and draft-07/06 `items` may be a tuple of schemas; in 2020-12 `items` is one schema.
+    if let Some(items) = entries.get("items") {
+        let valid = match items {
+            Value::Array(list) => {
+                dialect.tuple_items && list.iter().all(|child| well_formed(root, child, dialect))
+            }
+            other => well_formed(root, other, dialect),
+        };
+        if !valid {
+            return false;
+        }
+    }
+    // draft-07/06 `dependencies` maps a property to required names or to a schema.
+    if let Some(dependencies) = entries.get("dependencies") {
+        let Some(dependencies) = dependencies.as_object().filter(|_| dialect.dependencies) else {
+            return false;
+        };
+        if !dependencies.values().all(|dependency| match dependency {
+            Value::Array(names) => names.iter().all(Value::is_string),
+            other => well_formed(root, other, dialect),
+        }) {
+            return false;
         }
     }
     SCHEMA_VALUES
         .iter()
         .filter_map(|key| entries.get(*key))
-        .all(|child| well_formed(root, child))
+        .all(|child| well_formed(root, child, dialect))
 }

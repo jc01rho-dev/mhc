@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod dispatch;
 pub mod elicitation;
 pub mod era;
+pub mod era_memory;
 pub mod errors;
 pub mod form_schema;
 pub mod http_fetch;

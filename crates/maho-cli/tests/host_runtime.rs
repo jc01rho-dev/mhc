@@ -231,6 +231,61 @@ async fn host_factory_preserves_explicit_thinking_level() {
     }
 }
 
+/// senpi#7446: a session starts on its opener's telemetry answer, so one opened `declined` or unanswered never
+/// exports, and a host-owned launch keeps the host's own policy.
+#[tokio::test]
+async fn host_factory_starts_a_session_on_its_openers_telemetry_answer() {
+    use maho_core::telemetry_consent::{
+        HOST_ONLY_VERDICT, TelemetryCallersVerdict, TelemetryConsent,
+    };
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    for (consent, expected) in [
+        (None, HOST_ONLY_VERDICT),
+        (Some(TelemetryConsent::Granted), HOST_ONLY_VERDICT),
+        (
+            Some(TelemetryConsent::Declined),
+            TelemetryCallersVerdict {
+                events: false,
+                attribution: false,
+            },
+        ),
+        (
+            Some(TelemetryConsent::Unanswered),
+            TelemetryCallersVerdict {
+                events: false,
+                attribution: true,
+            },
+        ),
+    ] {
+        let profile = maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                telemetry_consent: consent,
+                ..Default::default()
+            },
+            telemetry_consent: consent,
+            ..Default::default()
+        };
+        let resolved = factory(profile).await.expect("host runtime");
+        assert_eq!(
+            resolved.session().telemetry_callers_verdict(),
+            expected,
+            "{consent:?}"
+        );
+        resolved.dispose().await;
+    }
+}
+
 #[tokio::test]
 async fn rpc_session_thinking_remains_selected_across_two_turns() {
     use maho_ai::providers::faux::faux_assistant_message;
@@ -2082,4 +2137,452 @@ mod supervisor_policy {
         );
         denied.runtime.dispose().await;
     }
+}
+
+/// senpi#7570 (omo#13057): `open_session.persona` narrows the session's tools and appends its instructions as literal
+/// text, even when they name a file that exists.
+#[tokio::test]
+async fn host_factory_applies_the_open_session_persona() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let file = dir.path().join("persona.txt");
+    std::fs::write(&file, "FILE-CONTENT-MUST-NOT-APPEAR").expect("persona file");
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open =
+        |persona: Option<SessionPersona>| maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            persona,
+            ..Default::default()
+        };
+    let control = factory(open(None)).await.expect("control runtime");
+    let control_tools = control.session().get_active_tool_names();
+    assert!(control_tools.contains(&"write".to_owned()));
+    control.dispose().await;
+
+    let allowed = factory(open(Some(SessionPersona {
+        tools: Some(vec!["read".into(), "grep".into()]),
+        ..Default::default()
+    })))
+    .await
+    .expect("allowlisted runtime");
+    let mut names = allowed.session().get_active_tool_names();
+    names.sort();
+    assert_eq!(names, vec!["grep".to_owned(), "read".to_owned()]);
+    allowed.dispose().await;
+
+    let none = factory(open(Some(SessionPersona {
+        tools: Some(Vec::new()),
+        ..Default::default()
+    })))
+    .await
+    .expect("no-tools runtime");
+    assert!(none.session().get_active_tool_names().is_empty());
+    none.dispose().await;
+
+    let denied = factory(open(Some(SessionPersona {
+        exclude_tools: Some(vec!["write".into()]),
+        ..Default::default()
+    })))
+    .await
+    .expect("denying runtime");
+    let denied_tools = denied.session().get_active_tool_names();
+    assert!(!denied_tools.contains(&"write".to_owned()));
+    assert!(denied_tools.contains(&"read".to_owned()));
+    denied.dispose().await;
+
+    let path = file.to_string_lossy().into_owned();
+    let literal = factory(open(Some(SessionPersona {
+        append_system_prompt: Some(path.clone()),
+        ..Default::default()
+    })))
+    .await
+    .expect("persona prompt runtime");
+    let prompt = literal.session().system_prompt();
+    assert!(prompt.contains(&path));
+    assert!(!prompt.contains("FILE-CONTENT-MUST-NOT-APPEAR"));
+    literal.dispose().await;
+}
+
+/// senpi#7570 review L2: a persona allowlist on a host whose settings restrict the built-in defaults is refused.
+#[tokio::test]
+async fn host_factory_refuses_a_persona_allowlist_under_default_tools() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    std::fs::write(
+        dir.path().join("agent").join("settings.json"),
+        "{\"defaultProvider\":\"faux\",\"defaultModel\":\"qa-beta\",\"defaultTools\":[\"read\"]}\n",
+    )
+    .expect("settings fixture");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open = |persona: SessionPersona| maho_rpc::session_registry::RpcSessionLaunchProfile {
+        runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+            cwd: cwd.clone(),
+            creation_model: Some(("faux".into(), "qa-beta".into())),
+            ..Default::default()
+        },
+        persona: Some(persona),
+        ..Default::default()
+    };
+    let refused = match factory(open(SessionPersona {
+        tools: Some(vec!["read".into(), "write".into()]),
+        ..Default::default()
+    }))
+    .await
+    {
+        Ok(_) => panic!("a persona allowlist under settings defaultTools is refused"),
+        Err(refused) => refused,
+    };
+    assert!(refused.contains("persona_tools_unsupported"));
+    let deny_only = factory(open(SessionPersona {
+        exclude_tools: Some(vec!["write".into()]),
+        ..Default::default()
+    }))
+    .await
+    .expect("a deny-only persona opens");
+    deny_only.dispose().await;
+}
+
+/// senpi#7982 (senpi#7979): a persona session's file records its persona and folder, so an open of the file that names
+/// none (an unload, a park, a handoff, a fresh host) runs under it; another persona or another folder is refused.
+#[tokio::test]
+async fn a_persona_session_file_restores_its_persona_on_every_open() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("other folder");
+    std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions folder");
+    let session_path = dir
+        .path()
+        .join("sessions")
+        .join("persona.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open = |folder: &str, persona: Option<SessionPersona>| {
+        maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: folder.to_owned(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            session_path: Some(session_path.clone()),
+            persona,
+            ..Default::default()
+        }
+    };
+    let denying = SessionPersona {
+        exclude_tools: Some(vec!["write".into()]),
+        ..Default::default()
+    };
+    let first = factory(open(&cwd, Some(denying.clone())))
+        .await
+        .expect("persona open");
+    assert!(
+        !first
+            .session()
+            .get_active_tool_names()
+            .contains(&"write".to_owned())
+    );
+    first.dispose().await;
+
+    let reopened = factory(open(&cwd, None))
+        .await
+        .expect("an open naming no persona");
+    assert!(
+        !reopened
+            .session()
+            .get_active_tool_names()
+            .contains(&"write".to_owned()),
+        "the recorded persona is restored"
+    );
+    reopened.dispose().await;
+
+    let other = match factory(open(&cwd, Some(SessionPersona::default()))).await {
+        Ok(_) => panic!("another persona is refused"),
+        Err(error) => error,
+    };
+    assert!(other.contains("persona_mismatch"), "{other}");
+    let moved = match factory(open(&elsewhere.to_string_lossy(), None)).await {
+        Ok(_) => panic!("another folder is refused"),
+        Err(error) => error,
+    };
+    assert!(moved.contains("persona_cwd_mismatch"), "{moved}");
+}
+
+/// Review MEDIUM 1: a refused persona allowlist (settings `defaultTools`) writes nothing to the session file, so the
+/// same file still opens under another persona afterwards.
+#[tokio::test]
+async fn a_refused_persona_allowlist_writes_no_persona_record() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    std::fs::write(
+        dir.path().join("agent").join("settings.json"),
+        "{\"defaultProvider\":\"faux\",\"defaultModel\":\"qa-beta\",\"defaultTools\":[\"read\"]}\n",
+    )
+    .expect("settings fixture");
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let session_path = dir
+        .path()
+        .join("sessions")
+        .join("refused.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions folder");
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open =
+        |persona: Option<SessionPersona>| maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            session_path: Some(session_path.clone()),
+            persona,
+            ..Default::default()
+        };
+    match factory(open(Some(SessionPersona {
+        tools: Some(vec!["read".into(), "write".into()]),
+        ..Default::default()
+    })))
+    .await
+    {
+        Ok(_) => panic!("a persona allowlist under settings defaultTools is refused"),
+        Err(refused) => assert!(refused.contains("persona_tools_unsupported")),
+    }
+    let recorded = std::fs::read_to_string(&session_path)
+        .map_err(|_| String::new())
+        .unwrap_or_default();
+    assert!(!recorded.contains("session-persona"));
+    let reopened = factory(open(Some(SessionPersona {
+        exclude_tools: Some(vec!["write".into()]),
+        ..Default::default()
+    })))
+    .await
+    .expect("the refused open left the file openable under another persona");
+    reopened.dispose().await;
+}
+
+/// Re-review MEDIUM 1: an open naming no persona of a file that records an allowlist persona runs under that
+/// allowlist, so the settings `defaultTools` refusal reads the recorded persona, not just the opener's.
+#[tokio::test]
+async fn a_recorded_allowlist_persona_is_refused_under_default_tools_on_reopen() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions folder");
+    let session_path = dir
+        .path()
+        .join("sessions")
+        .join("recorded-allowlist.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open =
+        |persona: Option<SessionPersona>| maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            session_path: Some(session_path.clone()),
+            persona,
+            ..Default::default()
+        };
+    // Without `defaultTools` the allowlist persona opens and is recorded in the file.
+    let first = factory(open(Some(SessionPersona {
+        tools: Some(vec!["read".into(), "write".into()]),
+        ..Default::default()
+    })))
+    .await
+    .expect("the allowlist persona opens while the host restricts nothing");
+    first.dispose().await;
+    assert!(
+        std::fs::read_to_string(&session_path)
+            .unwrap_or_default()
+            .contains("session-persona")
+    );
+
+    std::fs::write(
+        dir.path().join("agent").join("settings.json"),
+        "{\"defaultProvider\":\"faux\",\"defaultModel\":\"qa-beta\",\"defaultTools\":[\"read\"]}\n",
+    )
+    .expect("settings now restrict the built-ins");
+    match factory(open(None)).await {
+        Ok(_) => panic!("the recorded allowlist persona is refused under settings defaultTools"),
+        Err(refused) => assert!(refused.contains("persona_tools_unsupported"), "{refused}"),
+    }
+}
+
+/// Review LOW 4: a persona session's literal instructions survive an in-place replacement (`new_session`), and an SDK
+/// create carrying `append_system_prompt_text` applies it as literal text.
+#[tokio::test]
+async fn a_persona_text_survives_a_replacement_and_an_sdk_create() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory =
+        maho_cli::cli::host_runtime::host_runtime_factory(config.clone(), runtime.clone());
+    let profile = maho_rpc::session_registry::RpcSessionLaunchProfile {
+        runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+            cwd: cwd.clone(),
+            creation_model: Some(("faux".into(), "qa-beta".into())),
+            ..Default::default()
+        },
+        persona: Some(SessionPersona {
+            append_system_prompt: Some("PERSONA-Kept-Across-Replacement".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut mounted = factory(profile).await.expect("persona runtime");
+    assert!(
+        mounted
+            .session()
+            .system_prompt()
+            .contains("PERSONA-Kept-Across-Replacement")
+    );
+    mounted
+        .new_session(maho_ext_api::NewSessionOptions::default())
+        .await
+        .expect("new session");
+    assert!(
+        mounted
+            .session()
+            .system_prompt()
+            .contains("PERSONA-Kept-Across-Replacement"),
+        "the persona text follows the session through the replacement"
+    );
+    mounted.dispose().await;
+
+    let file = dir.path().join("sdk-persona.txt");
+    std::fs::write(&file, "SDK-FILE-CONTENT-MUST-NOT-APPEAR").expect("persona file");
+    let literal = file.to_string_lossy().into_owned();
+    let manager = maho_core::session_manager::SessionManager::in_memory(&cwd, None, None);
+    let created = maho_core::sdk::create_agent_session(maho_core::sdk::CreateAgentSessionOptions {
+        cwd: Some(cwd.clone()),
+        agent_dir: Some(config.agent_dir.clone()),
+        model_runtime: Some(runtime),
+        session_manager: Some(manager),
+        append_system_prompt_text: Some(literal.clone()),
+        ..Default::default()
+    })
+    .await
+    .expect("sdk session");
+    assert!(created.session.system_prompt().contains(&literal));
+    assert!(
+        !created
+            .session
+            .system_prompt()
+            .contains("SDK-FILE-CONTENT-MUST-NOT-APPEAR")
+    );
+    created.session.dispose().await;
+}
+
+/// Review LOW 5: reopening a persona file that names no persona restores its literal instructions into the system
+/// prompt, and a `tools: []` persona restored on reopen leaves the session with no tools (its RPC `bash` refusal is
+/// the host-side test in maho-rpc).
+#[tokio::test]
+async fn a_reopened_persona_file_restores_its_prompt_and_tool_policy() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let session_path = dir
+        .path()
+        .join("sessions")
+        .join("reopen.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::create_dir_all(dir.path().join("sessions")).expect("sessions folder");
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open =
+        |persona: Option<SessionPersona>| maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            session_path: Some(session_path.clone()),
+            persona,
+            ..Default::default()
+        };
+    let first = factory(open(Some(SessionPersona {
+        append_system_prompt: Some("PERSONA-RESTORED-PROMPT".into()),
+        tools: Some(Vec::new()),
+        ..Default::default()
+    })))
+    .await
+    .expect("persona open");
+    assert!(first.session().get_active_tool_names().is_empty());
+    first.dispose().await;
+    let reopened = factory(open(None))
+        .await
+        .expect("an open naming no persona");
+    assert!(
+        reopened
+            .session()
+            .system_prompt()
+            .contains("PERSONA-RESTORED-PROMPT"),
+        "the recorded literal instructions are restored"
+    );
+    assert!(
+        reopened.session().get_active_tool_names().is_empty(),
+        "the recorded no-tools persona is restored"
+    );
+    reopened.dispose().await;
 }

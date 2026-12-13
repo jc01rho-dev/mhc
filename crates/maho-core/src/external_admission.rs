@@ -310,6 +310,51 @@ impl ExternalAdmission {
             Ok(result(kind, epoch))
         }
     }
+    /// Whether a queued (not started) delivery is still held: neither written, handled, nor cleared.
+    pub fn holds_queued(&self, delivery_id: &str) -> bool {
+        let l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(
+            l.pending.get(delivery_id).map(String::as_str),
+            Some("steer" | "followUp")
+        )
+    }
+    /// An `input` handler took a queued delivery (it answered a waiting question, senpi#3786): it never gets its own
+    /// transcript entry, so it is settled as emitted now and its sender learns it was delivered.
+    pub fn observe_handled(&self, delivery_id: &str) {
+        let taken = {
+            let mut l = self
+                .ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if l.pending.shift_remove(delivery_id).is_some() {
+                l.emitted.insert(delivery_id.to_owned());
+                true
+            } else {
+                false
+            }
+        };
+        if taken {
+            for (_, listener) in self
+                .emitted_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+            {
+                listener(delivery_id);
+            }
+        }
+    }
+    /// Restores a queued delivery's pending lane after an unhandled offer took it out of the queue (senpi#3786).
+    pub fn restore_queued_lane(&self, delivery_id: &str, lane: &str) {
+        let mut l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        l.pending.insert(delivery_id.to_owned(), lane.to_owned());
+    }
     /// Atomically reserve `delivery_id` in the ledger when `accept` approves it (senpi#6074):
     /// the moved-away check and the reservation happen under one ledger lock, so a seal that
     /// lands between the caller's ownership read and this reservation refuses the input
@@ -471,6 +516,16 @@ pub fn delivery_id_of(message: &Value) -> Option<&str> {
     .then(|| message["details"]["delivery_id"].as_str())
     .flatten()
 }
+/// The ledger lane an admission result's `kind` left a delivery in: a steered one waits in the steer lane, any
+/// other queued one in the follow-up lane. `kind` is not a lane name, so it must not reach the ledger as one.
+pub fn ledger_lane_for_kind(kind: &str) -> &'static str {
+    if kind == "steered" {
+        "steer"
+    } else {
+        "followUp"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,6 +594,33 @@ mod delivery_tests {
         admission.observe_persisted(&delivery_message(&other));
         assert_eq!(admission.list()["emitted"], json!(["d", "e"]));
         assert_eq!(*seen.lock().unwrap(), vec!["d".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    #[test]
+    fn an_unhandled_delivery_goes_back_under_the_lane_the_ledger_knows() {
+        let admission = ExternalAdmission::default();
+        admission.begin_turn();
+        let input = json!({"delivery_id":"d","text":"hi","deliverAs":"steer","expected_turn_id":1});
+        let admitted = admission
+            .admit(&input, &json!({}), true, |_, _| Ok(()))
+            .expect("admit");
+        let kind = admitted["kind"].as_str().expect("kind");
+        assert_eq!(kind, "steered");
+        assert_eq!(ledger_lane_for_kind(kind), "steer");
+        assert_eq!(ledger_lane_for_kind("queued"), "followUp");
+        assert!(admission.holds_queued("d"));
+
+        admission.restore_queued_lane("d", ledger_lane_for_kind(kind));
+
+        assert!(admission.holds_queued("d"));
+        admission.observe_handled("d");
+        assert!(!admission.holds_queued("d"));
+        assert_eq!(admission.list()["emitted"], json!(["d"]));
     }
 }
 

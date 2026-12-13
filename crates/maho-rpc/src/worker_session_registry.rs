@@ -37,6 +37,8 @@ pub struct WorkerSessionEntry {
     pub requested_path_key: Option<String>,
     /// Patches `set_session_context` applied over the frozen open-time context (senpi `contextOverlay`).
     pub context_overlay: Option<crate::session_context_patch::SessionContextOverlay>,
+    /// The opener's telemetry answer (senpi#7446 `profile.telemetryConsent`).
+    pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
     failure: Option<String>,
 }
 #[derive(Default)]
@@ -128,9 +130,20 @@ impl RegistryState {
         &mut self,
         owner: &str,
         path: &str,
+        persona: Option<&crate::session_persona::SessionPersona>,
         retain: bool,
         now: f64,
     ) -> Result<WorkerOpen, RpcSessionRegistryError> {
+        // A different persona is refused with its reason first, whatever state the worker is in (senpi#7570).
+        if self.entries.get(owner).is_some_and(|entry| {
+            crate::session_persona::attach_persona_mismatch(persona, entry.profile.persona.as_ref())
+        }) {
+            return Err(RpcSessionRegistryError::new(
+                "session_path_in_use",
+                Some("the session runs under another persona"),
+                Some(crate::session_persona::persona_mismatch_detail()),
+            ));
+        }
         let entry = self
             .entries
             .get_mut(owner)
@@ -187,6 +200,86 @@ impl WorkerSessionRegistry {
     pub fn set_worker_admission(&self, _refusal: Option<(u64, u64)>) {}
     pub fn reservation_count(&self, handle: &str) -> usize {
         lock(&self.state).ownership.reservations.count(handle)
+    }
+    /// Test-only entry insertion (review MEDIUM 2): a worker entry whose profile was built without a persona.
+    #[cfg(test)]
+    pub fn insert_worker_entry_for_test(
+        &self,
+        handle: &str,
+        profile: &RpcSessionLaunchProfile,
+        persona: bool,
+    ) {
+        let (worker, _outbox) =
+            crate::session_worker_client::SessionWorkerClient::detached_for_test();
+        let mut profile = profile.clone();
+        if !persona {
+            profile.persona = None;
+        }
+        lock(&self.state).entries.insert(
+            handle.to_owned(),
+            WorkerSessionEntry {
+                close: SessionCloseState {
+                    state: RpcSessionState::Open,
+                    attachments: 1,
+                    retain_on_disconnect: false,
+                    reservation_key: profile.session_path.clone(),
+                    writing: false,
+                },
+                identity: crate::session_registry::session_identity(&profile),
+                profile,
+                worker: std::sync::Arc::new(worker),
+                durable_session_id: None,
+                session_path: None,
+                cwd: String::new(),
+                last_command_at: 0.,
+                requested_path_key: None,
+                context_overlay: None,
+                telemetry_consent: None,
+                failure: None,
+            },
+        );
+    }
+    /// senpi#7979 `adoptRuntimePersona`, worker side: the persona the session's file records, recovered by the host
+    /// at admit, is the profile the entry carries, so the attach check and the host-side `bash` refusal see the
+    /// persona the worker session actually runs under even when the open named none of it. The file and folder are
+    /// the ones the open settled on (`entry.session_path`, `entry.cwd`: a durable-id reopen names no path and a moved
+    /// folder is reopened from its own), falling back to the requested profile's only before the open recorded them.
+    pub fn adopt_recorded_persona(&self, handle: &str, profile: &RpcSessionLaunchProfile) {
+        let (session_path, cwd) = {
+            let state = lock(&self.state);
+            let Some(entry) = state.entries.get(handle) else {
+                return;
+            };
+            if entry.profile.persona.is_some() {
+                return;
+            }
+            let Some(session_path) = entry
+                .session_path
+                .clone()
+                .or_else(|| profile.session_path.clone())
+            else {
+                return;
+            };
+            let cwd = if entry.cwd.is_empty() {
+                profile.runtime.cwd.clone()
+            } else {
+                entry.cwd.clone()
+            };
+            (session_path, cwd)
+        };
+        let Some(Ok((persona, recorded_cwd))) =
+            crate::session_persona::recorded_session_persona_entries(&session_path)
+        else {
+            return;
+        };
+        if !crate::session_persona::same_folder(&cwd, &recorded_cwd) {
+            return;
+        }
+        if let Some(entry) = lock(&self.state).entries.get_mut(handle)
+            && entry.profile.persona.is_none()
+        {
+            entry.profile.persona = Some(persona);
+        }
     }
     pub fn with_entry<R>(
         &self,
@@ -266,14 +359,10 @@ impl WorkerSessionRegistry {
             let Some(entry) = state.entries.get_mut(handle) else {
                 return Ok(());
             };
-            let surface = requested
-                .prompt_surface
-                .clone()
-                .filter(|surface| entry.profile.prompt_surface.as_ref() != Some(surface));
-            let engine = requested
-                .browser_engine
-                .clone()
-                .filter(|engine| entry.profile.browser_engine.as_ref() != Some(engine));
+            // Same rule as RpcSessionRegistry and the preset below: an attach that names a surface or engine sends it
+            // even when the record already names it, since only the worker sees its live session (senpi#2852).
+            let surface = requested.prompt_surface.clone();
+            let engine = requested.browser_engine.clone();
             let preset = requested.runtime.permission_preset.clone();
             if let Some(surface) = &surface {
                 entry.profile.prompt_surface = Some(surface.clone());
@@ -369,7 +458,7 @@ impl WorkerSessionRegistry {
             if let Some(key) = known_key
                 && let Some(owner) = state.ownership.reservations.owner(&key).map(str::to_owned)
             {
-                return state.attach(&owner, &key, retain, now);
+                return state.attach(&owner, &key, profile.persona.as_ref(), retain, now);
             }
             if attach_only {
                 return Err(RpcSessionRegistryError::new(
@@ -418,6 +507,7 @@ impl WorkerSessionRegistry {
                     last_command_at: now,
                     requested_path_key: None,
                     context_overlay: None,
+                    telemetry_consent: profile.telemetry_consent,
                     failure: None,
                 },
             );
@@ -486,7 +576,7 @@ impl WorkerSessionRegistry {
         {
             let mut state = lock(&self.state);
             if let Some(owner) = state.ownership.reservations.owner(&path).map(str::to_owned) {
-                let attached = state.attach(&owner, &path, retain, now);
+                let attached = state.attach(&owner, &path, profile.persona.as_ref(), retain, now);
                 set_state(&mut state, handle, RpcSessionState::Quarantined);
                 drop(state);
                 worker.quarantine();
@@ -679,6 +769,8 @@ impl WorkerSessionRegistry {
             row["idleMs"]=(now-entry.last_command_at).max(0.0).into();
             // senpi: a worker isolate's session has no tool child of its own yet (senpi#3566 todo 4 serves the in-process host), so the row stays `none`.
             row["retain_on_disconnect"]=entry.close.retain_on_disconnect.into();
+            // senpi#7580: a memory-only session's row says so; it still counts as a live session.
+            if entry.profile.memory_only{row["persistence"]="none".into();}
             if let Some(id)=state.and_then(|state|state["sessionId"].as_str()).map(str::to_owned).or_else(||entry.durable_session_id.clone()){row["durableSessionId"]=id.into();}
             if let Some(path)=state.and_then(|state|state["sessionFile"].as_str()).map(str::to_owned).or_else(||entry.session_path.clone()){row["sessionPath"]=path.into();}
             if let Some(name)=state.and_then(|state|state["sessionName"].as_str()){row["name"]=name.into();}
@@ -796,6 +888,7 @@ mod tests {
                 last_command_at: 0.,
                 requested_path_key: None,
                 context_overlay: None,
+                telemetry_consent: None,
                 failure: None,
             },
         );
@@ -913,7 +1006,7 @@ mod tests {
         let registry = registry_with_entry(RpcSessionState::Open, 1);
         assert_eq!(
             lock(&registry.state)
-                .attach("rpc-1", "/p", false, 1.)
+                .attach("rpc-1", "/p", None, false, 1.)
                 .err()
                 .map(|error| error.code),
             Some("session_path_in_use".to_owned())

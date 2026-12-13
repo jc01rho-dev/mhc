@@ -99,11 +99,20 @@ impl maho_ext_api::Extension for WebsearchExtension {
                         } else {
                             state
                         };
-                        // Upstream senpi `searchableConfig`: the project's own config serves a search only
-                        // while the session's live trust read says trusted.
-                        let state =
-                            searchable_config(state, &ctx.cwd, &home, ctx.is_project_trusted())
-                                .await?;
+                        // senpi `state = await searchableConfig(state, ...)`: a search on the project's own config
+                        // reads the trust fresh first, and the config it settles on stays the extension's state.
+                        let loaded = crate::websearch::project_config_trust::searchable_config(
+                            state(),
+                            &ctx.cwd,
+                            &home,
+                            ctx.refresh_project_trust(),
+                        )
+                        .await?;
+                        *config_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = loaded.clone();
+                        let state = std::sync::Arc::new(move || loaded.clone())
+                            as std::sync::Arc<dyn Fn() -> ConfigLoadResult + Send + Sync>;
                         let tool = crate::websearch::tool::create_web_search_tool_with_registry(
                             state,
                             ctx.model.clone(),
@@ -428,40 +437,6 @@ fn clear_ui(ctx: &maho_ext_api::ExtensionContext) {
         ctx.ui.set_widget("pi-websearch", None, Default::default());
     }
 }
-type ConfigProvider = std::sync::Arc<dyn Fn() -> ConfigLoadResult + Send + Sync>;
-/// senpi `searchableConfig` (`8e1723e7af`, `29e148b912`): a search is a gated action. A config loaded from the
-/// project's own websearch.json runs only while a fresh trust read says trusted; otherwise the search uses the
-/// user's own config, so the project's key never reaches the project's endpoint after trust is gone. This port
-/// has no `refreshProjectTrust` surface, so the read is `ctx.is_project_trusted()`: the session's own trust decision
-/// as the settings manager holds it. It is read on every search, so a trust this session withdraws (a reload, /trust)
-/// takes effect at once, but it is not a re-read of trust.json: a trust another process withdrew reaches a running
-/// session only through a reload (a known gap against upstream). Like
-/// upstream's final form (`refreshProjectTrust?.() === true`), only a read that says trusted keeps the project's
-/// config: the trust is a required decision here, never assumed.
-async fn searchable_config(
-    loaded: ConfigProvider,
-    cwd: &std::path::Path,
-    home: &std::path::Path,
-    project_trusted: bool,
-) -> Result<ConfigProvider, maho_ext_api::ExtensionFailure> {
-    let source = match loaded() {
-        ConfigLoadResult::Ok { source, .. } => Some(source),
-        ConfigLoadResult::Err { source, .. } => source,
-    };
-    let from_project = source.is_some_and(|source| {
-        crate::websearch::config::project_websearch_config_paths(cwd)
-            .iter()
-            .any(|path| path.to_string_lossy() == source.as_str())
-    });
-    if !from_project || project_trusted {
-        return Ok(loaded);
-    }
-    let own = crate::websearch::config::load_websearch_config_for(cwd, home, false)
-        .await
-        .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
-    let own: ConfigProvider = std::sync::Arc::new(move || own.clone());
-    Ok(own)
-}
 async fn refresh_state(
     cwd: &std::path::Path,
     home: &std::path::Path,
@@ -651,39 +626,6 @@ pub fn status_message_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[tokio::test]
-    async fn a_search_on_the_projects_config_uses_the_users_own_once_trust_is_gone() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let cwd = temp.path().join("project");
-        let home = temp.path().join("home");
-        tokio::fs::create_dir_all(cwd.join(".senpi"))
-            .await
-            .expect("mkdir");
-        tokio::fs::create_dir_all(&home).await.expect("mkdir");
-        let config = serde_json::json!({"provider":"duckduckgo-html"}).to_string();
-        tokio::fs::write(cwd.join(".senpi/websearch.json"), &config)
-            .await
-            .expect("write");
-        tokio::fs::write(home.join("websearch.json"), &config)
-            .await
-            .expect("write");
-        let loaded = refresh_state(&cwd, &home, false, true).await.expect("load");
-        let provider: ConfigProvider = std::sync::Arc::new(move || loaded.clone());
-
-        let kept = searchable_config(provider.clone(), &cwd, &home, true)
-            .await
-            .expect("trusted");
-        assert!(
-            matches!(kept(), ConfigLoadResult::Ok { source, .. } if source == cwd.join(".senpi/websearch.json").to_string_lossy())
-        );
-
-        let own = searchable_config(provider, &cwd, &home, false)
-            .await
-            .expect("untrusted");
-        assert!(
-            matches!(own(), ConfigLoadResult::Ok { source, .. } if source == home.join("websearch.json").to_string_lossy())
-        );
-    }
     #[tokio::test]
     async fn lifecycle_refresh_bypass_precedes_config_and_registration_is_lazy() {
         let temp = tempfile::tempdir().unwrap();

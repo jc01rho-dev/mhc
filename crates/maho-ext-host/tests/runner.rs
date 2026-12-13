@@ -408,6 +408,7 @@ fn preview_unsafe_handlers_are_reported_by_extension_path() {
         vec![ExtensionHandlerOptions {
             preview_safe: true,
             mutates_messages: None,
+            tools: None,
         }],
     );
     let unsafe_ext = extension("unsafe", EventKind::BeforeAgentStart, none());
@@ -1446,6 +1447,7 @@ fn context_with_mutation_option(
         vec![ExtensionHandlerOptions {
             preview_safe: false,
             mutates_messages,
+            tools: None,
         }],
     );
     ext
@@ -6535,4 +6537,62 @@ async fn an_abort_left_over_from_an_earlier_turn_does_not_skip_the_hooks_of_an_i
         .unwrap()
         .unwrap();
     assert_eq!(result.content, Some(vec![ToolContent::text("hooked")]));
+}
+#[tokio::test]
+async fn tool_hook_targets_skip_unrelated_calls_without_context_or_lifecycle_events() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&calls);
+    let handler: ExtensionHandler = Arc::new(move |event, _| {
+        let seen = Arc::clone(&seen);
+        Box::pin(async move {
+            let ExtensionEvent::ToolCall(event) = event else {
+                panic!("tool_call only")
+            };
+            seen.lock().unwrap().push(event.tool_name.clone());
+            Ok(EventResult::None)
+        })
+    });
+    let mut targeted = extension("targeted", EventKind::ToolCall, Arc::clone(&handler));
+    targeted.handler_options.insert(
+        EventKind::ToolCall,
+        vec![ExtensionHandlerOptions {
+            tools: Some(&["write"]),
+            ..Default::default()
+        }],
+    );
+    let mut runner = runner(vec![
+        targeted,
+        extension("open", EventKind::ToolCall, handler),
+    ]);
+    let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let capture = Arc::clone(&paths);
+    runner.set_tool_hook_lifecycle_observer(Some(Arc::new(move |event| {
+        capture.lock().unwrap().push(event.extension_path.clone())
+    })));
+    let mut read = ToolCallEvent {
+        tool_call_id: "call-read".into(),
+        tool_name: "read".into(),
+        input: JsonValue::Null,
+        parent_tool_call_id: None,
+    };
+    runner.emit_tool_call(&mut read).await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), vec!["read"]);
+    assert!(paths.lock().unwrap().iter().all(|path| path == "open"));
+    let mut write = ToolCallEvent {
+        tool_call_id: "call-write".into(),
+        tool_name: "write".into(),
+        input: JsonValue::Null,
+        parent_tool_call_id: None,
+    };
+    runner.emit_tool_call(&mut write).await.unwrap();
+    assert_eq!(*calls.lock().unwrap(), vec!["read", "write", "write"]);
+    assert_eq!(
+        paths
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| *path == "targeted")
+            .count(),
+        2
+    );
 }

@@ -109,7 +109,10 @@ fn handle(
         ExtensionEvent::SessionStart(_) | ExtensionEvent::SessionShutdown(_) => {
             state.reset(&api.events)
         }
-        ExtensionEvent::Input(input) if input.source != InputSource::Extension => {
+        ExtensionEvent::Input(input)
+            if input.source != InputSource::Extension
+                && input.source != InputSource::SessionControl =>
+        {
             state.reset(&api.events)
         }
         ExtensionEvent::ToolExecutionStart {

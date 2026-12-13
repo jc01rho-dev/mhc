@@ -37,7 +37,8 @@ pub fn modern_initialize_result(
     let mut result = json!({
         "protocolVersion": LATEST_PROTOCOL_VERSION,
         "capabilities": capabilities,
-        "serverInfo": discovery.get("_meta").and_then(|meta| meta.get("io.modelcontextprotocol/serverInfo")).cloned().unwrap_or(Value::Null),
+        // A server that reports no identity keeps none: the configured name is never shown as its self-reported name.
+        "serverInfo": discovery.get("_meta").and_then(|meta| meta.get("io.modelcontextprotocol/serverInfo")).cloned().unwrap_or_else(|| json!({"name": "", "version": ""})),
     });
     if let Some(instructions) = discovery.get("instructions") {
         result["instructions"] = instructions.clone();

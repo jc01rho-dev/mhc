@@ -641,6 +641,14 @@ impl ExtensionContextActions for ContextSessionManager {
         self.active();
         self.actions.is_project_trusted()
     }
+    fn refresh_project_trust(&self) -> ExtensionFuture<'_, bool> {
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            let trusted = self.actions.refresh_project_trust().await?;
+            self.runtime.assert_active()?;
+            Ok(trusted)
+        })
+    }
     fn get_signal(&self) -> Option<AbortSignal> {
         self.active();
         self.actions.get_signal()
@@ -680,8 +688,17 @@ impl ExtensionContextActions for ContextSessionManager {
     fn get_browser_engine(&self) -> Option<&'static str> {
         self.actions.get_browser_engine()
     }
+    fn get_telemetry_permitted(&self) -> bool {
+        self.actions.get_telemetry_permitted()
+    }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.actions.get_session_env()
+    }
+    fn get_kill_guard_session_env(
+        &self,
+        base: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        self.actions.get_kill_guard_session_env(base)
     }
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision> {
         Box::pin(async move {
@@ -1847,8 +1864,50 @@ impl ExtensionRunner {
             .collect()
     }
     fn handlers(&self, kind: EventKind) -> Vec<(String, ExtensionHandler)> {
-        self.raw_handlers(kind)
-            .into_iter()
+        self.own_handlers(self.raw_handlers(kind))
+    }
+    /// The handlers that serve a call to `tool_name`: a `tool_call`/`tool_result` handler registered with
+    /// `tools` is skipped for every other tool, so an unrelated call builds no context and no hook events for it.
+    fn tool_handlers(&self, kind: EventKind, tool_name: &str) -> Vec<(String, ExtensionHandler)> {
+        let accepts = |options: Option<&ExtensionHandlerOptions>| {
+            options
+                .and_then(|options| options.tools)
+                .is_none_or(|tools| tools.contains(&tool_name))
+        };
+        let mut out: Vec<(String, ExtensionHandler)> = Vec::new();
+        for e in self.extensions.iter() {
+            let loaded = e.handlers.get(&kind).map_or(&[][..], Vec::as_slice);
+            let loaded_options = e.handler_options.get(&kind).map_or(&[][..], Vec::as_slice);
+            let (live, live_options) = self
+                .runtime
+                .live_handlers_with_options(&e.identity.path, kind)
+                .unwrap_or_default();
+            if loaded.is_empty() && live.is_empty() {
+                continue;
+            }
+            let start = out.len();
+            for (index, handler) in loaded.iter().enumerate() {
+                if accepts(loaded_options.get(index)) {
+                    out.push((e.identity.path.clone(), handler.clone()));
+                }
+            }
+            for (index, handler) in live.into_iter().enumerate() {
+                let ptr = Arc::as_ptr(&handler) as *const ();
+                let seen = out[start..]
+                    .iter()
+                    .any(|(_, seen)| Arc::as_ptr(seen) as *const () == ptr);
+                if !seen && accepts(live_options.get(index)) {
+                    out.push((e.identity.path.clone(), handler));
+                }
+            }
+        }
+        self.own_handlers(out)
+    }
+    fn own_handlers(
+        &self,
+        raw: Vec<(String, ExtensionHandler)>,
+    ) -> Vec<(String, ExtensionHandler)> {
+        raw.into_iter()
             .map(|(path, handler)| {
                 let handler = crate::extension_handle_ledger::owned_by(
                     self.handle_ledgers.ledger_for(&path),
@@ -2358,6 +2417,12 @@ impl ExtensionRunner {
                         if cancel {
                             return Ok(result);
                         }
+                    } else if kind == EventKind::SessionCompactRequested
+                        && let EventResult::SessionBefore(before) = &next
+                        && before.compaction.is_some()
+                    {
+                        result = next;
+                        break;
                     }
                 }
                 Err(error) => self.report(&path, kind, error),
@@ -3205,7 +3270,7 @@ impl ExtensionRunner {
         self.runtime.assert_active()?;
         let mut current = ExtensionEvent::ToolCall(event.clone());
         let mut combined = None;
-        for (path, handler) in self.handlers(EventKind::ToolCall) {
+        for (path, handler) in self.tool_handlers(EventKind::ToolCall, &event.tool_name) {
             let mut context = self.create_context_for_extension(Some(&path))?;
             let hook = self.begin_hook(
                 &path,
@@ -3269,7 +3334,7 @@ impl ExtensionRunner {
         let tool_call_id = event.tool_call_id.clone();
         let mut current = ExtensionEvent::ToolResult(event);
         let mut modified = false;
-        for (path, handler) in self.handlers(EventKind::ToolResult) {
+        for (path, handler) in self.tool_handlers(EventKind::ToolResult, &tool_name) {
             let mut context = self.create_context_for_extension(Some(&path))?;
             let hook = self.begin_hook(
                 &path,

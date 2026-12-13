@@ -370,51 +370,155 @@ pub fn release_kill_guard_runtime(holder: KillGuardHolder) {
     registry.holders.retain(|(h, _)| *h != holder);
 }
 
-/// Shim directories this process already reported it could not restore, so the warning is said once
-/// per directory.
+/// Shim directories this copy already reported it could not restore, so the warning is said once per directory.
 static UNRESTORED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Agent directories whose refused runtime layer was already reported.
+static REFUSED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Counts finished restore checks, so a caller can await one instead of polling the file system.
+static RESTORE_SETTLED: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::channel(0).0);
+/// A receiver that sees a change each time a shim-directory restore check finishes (it restored the directory,
+/// found nothing missing, or reported that it could not). Subscribe before the hand-out that starts the check.
+pub fn subscribe_restore_settled() -> tokio::sync::watch::Receiver<u64> {
+    RESTORE_SETTLED.subscribe()
+}
+/// The restore check running per shim directory: at most one at a time.
+static RESTORING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
 fn report_unrestored(dir: &Path, why: &str) {
-    let first_report = UNRESTORED
+    let mut unrestored = UNRESTORED
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(dir.to_path_buf());
-    if first_report {
-        eprintln!(
-            "[senpi:kill-guard] shim directory {} is missing and was not restored ({why}); the runtime kill check is off for new commands",
-            dir.display()
-        );
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if unrestored.contains(dir) {
+        return;
     }
+    unrestored.insert(dir.to_path_buf());
+    eprintln!(
+        "[senpi:kill-guard] shim directory {} is missing and was not restored ({why}); the runtime kill check is off for new commands",
+        dir.display()
+    );
 }
-
-/// The active record with its shim directory present (senpi#5364): a directory deleted while the
-/// agent runs (a cache clean, a manual `rm`) is reinstalled, staged and renamed into place, before
-/// its environment reaches a new command. One that cannot be restored here (another engine
-/// version's record, a failed write) is reported once on stderr, because the runtime check is off
-/// for commands started until it is back.
-fn with_shims_present(runtime: KillGuardRuntime) -> KillGuardRuntime {
-    if runtime.dir.join(KILL_GUARD_SHIM_MARKER).exists() && runtime.bash_env.exists() {
-        return runtime;
+async fn restore_shims(runtime: &KillGuardRuntime) {
+    async fn present(path: &Path) -> bool {
+        tokio::fs::try_exists(path).await.unwrap_or(false)
     }
-    let Some(root) = runtime.dir.parent() else {
-        return runtime;
+    if present(&runtime.dir.join(KILL_GUARD_SHIM_MARKER)).await && present(&runtime.bash_env).await
+    {
+        return;
+    }
+    let Some(root) = runtime.dir.parent().map(Path::to_path_buf) else {
+        return;
     };
     let version = runtime_version();
-    if shim_directory(root, &version) != runtime.dir {
+    if shim_directory(&root, &version) != runtime.dir {
         report_unrestored(
             &runtime.dir,
-            &format!("it belongs to another version than {version}"),
+            &format!("it belongs to another mhc version than {version}"),
         );
-        return runtime;
+        return;
     }
-    match install_kill_guard_shims(root, &version, None) {
-        Ok(_) => {
+    async fn create_unique_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+        loop {
+            let candidate = unique_temp_path_in(parent, prefix);
+            match tokio::fs::create_dir(&candidate).await {
+                Ok(()) => return Ok(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    let restored: std::io::Result<()> = async {
+        tokio::fs::create_dir_all(&root).await?;
+        let staged = create_unique_dir(&root, ".staging-").await?;
+        let dir_str = runtime.dir.to_string_lossy().into_owned();
+        let files = render_kill_guard_shims(&dir_str, None);
+        let write_res: std::io::Result<()> = async {
+            for (name, content) in files.entries() {
+                tokio::fs::write(staged.join(name), content).await?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = if name.ends_with(".sh") { 0o644 } else { 0o755 };
+                    tokio::fs::set_permissions(
+                        staged.join(name),
+                        std::fs::Permissions::from_mode(mode),
+                    )
+                    .await?;
+                }
+            }
+            tokio::fs::write(staged.join(KILL_GUARD_SHIM_MARKER), "").await
+        }
+        .await;
+        if let Err(error) = &write_res {
+            let _ = tokio::fs::remove_dir_all(&staged).await;
+            return Err(std::io::Error::new(error.kind(), error.to_string()));
+        }
+        let placed = place_restored(&staged, &runtime.dir).await;
+        let _ = tokio::fs::remove_dir_all(&staged).await;
+        placed
+    }
+    .await;
+    match restored {
+        Ok(()) => {
             UNRESTORED
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&runtime.dir);
         }
         Err(error) => report_unrestored(&runtime.dir, &error.to_string()),
+    }
+}
+async fn place_restored(staged: &Path, dir: &Path) -> std::io::Result<()> {
+    if !tokio::fs::try_exists(dir).await.unwrap_or(false) {
+        return tokio::fs::rename(staged, dir).await;
+    }
+    let Some(parent) = dir.parent() else {
+        return tokio::fs::rename(staged, dir).await;
+    };
+    let stale = unique_temp_path_in(parent, ".stale-");
+    let _ = tokio::fs::remove_dir_all(&stale).await;
+    tokio::fs::rename(dir, &stale).await?;
+    let placed = tokio::fs::rename(staged, dir).await;
+    let _ = tokio::fs::remove_dir_all(&stale).await;
+    placed
+}
+struct RestoringGuard(PathBuf);
+impl Drop for RestoringGuard {
+    fn drop(&mut self) {
+        RESTORING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+/// Starts a check that the record's shim directory is present (senpi#5364), off the hand-out path: building a spawn
+/// environment stays synchronous and touches no file (no-sync-in-session-path), so each hand-out starts at most one
+/// asynchronous check when a runtime is available; without one the check is skipped and the record is handed out.
+fn with_shims_present(runtime: KillGuardRuntime) -> KillGuardRuntime {
+    let should_restore = {
+        let mut restoring = RESTORING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if restoring.contains(&runtime.dir) {
+            false
+        } else {
+            restoring.insert(runtime.dir.clone());
+            true
+        }
+    };
+    if should_restore && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let dir = runtime.dir.clone();
+        let restore_runtime = runtime.clone();
+        handle.spawn(async move {
+            let _guard = RestoringGuard(dir);
+            restore_shims(&restore_runtime).await;
+            RESTORE_SETTLED.send_modify(|settled| *settled += 1);
+        });
+    } else if should_restore {
+        RESTORING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&runtime.dir);
     }
     runtime
 }
@@ -429,18 +533,43 @@ pub fn active_kill_guard_runtime() -> Option<KillGuardRuntime> {
     Some(with_shims_present(active))
 }
 
-/// The newest held record installed under `agent_dir` (senpi#5369).
-fn held_kill_guard_runtime(agent_dir: &Path) -> Option<KillGuardRuntime> {
-    let root = agent_dir.join("kill-guard");
+/// The record a live holder holds for `agent_dir` (senpi#5369); `None` only when no holder holds one for that dir.
+/// Fails closed: when this copy holds records but none for `agent_dir`, it says why on stderr and returns `Err`,
+/// never handing out another session's layer (senpi#7311).
+pub fn held_kill_guard_runtime(agent_dir: &Path) -> Result<Option<KillGuardRuntime>, String> {
     let registry = REGISTRY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    registry
-        .holders
-        .iter()
-        .rev()
-        .find(|(_, runtime)| runtime.dir.starts_with(&root))
-        .map(|(_, runtime)| runtime.clone())
+    if registry.holders.is_empty() {
+        return Ok(None);
+    }
+    let root = agent_dir.join("kill-guard");
+    let mut own: Option<KillGuardRuntime> = None;
+    for (_, record) in &registry.holders {
+        if record.dir.starts_with(&root) {
+            own = Some(record.clone());
+        }
+    }
+    if let Some(own) = own {
+        return Ok(Some(with_shims_present(own)));
+    }
+    let installed = registry.installed.get(agent_dir).cloned();
+    if let Some(installed) = installed {
+        return Ok(Some(with_shims_present(installed)));
+    }
+    let message = format!(
+        "[senpi:kill-guard] refusing the runtime layer for {}: this copy holds no runtime for it; another session's layer is never used in its place",
+        agent_dir.display()
+    );
+    // Said once per directory: the same refusal comes back on every hand-out.
+    let first_refusal = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(agent_dir.to_path_buf());
+    if first_refusal {
+        eprintln!("{message}");
+    }
+    Err(message)
 }
 
 pub fn with_kill_guard_runtime(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -454,23 +583,41 @@ pub fn with_kill_guard_runtime(mut env: BTreeMap<String, String>) -> BTreeMap<St
 
 /// The runtime layer's variables for a kernel session environment built on `base`; empty when none is active.
 pub fn active_kill_guard_environment(base: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    active_kill_guard_environment_in(base, None)
-}
-
-/// Like [`active_kill_guard_environment`]; with `agent_dir`, the session's own layer when a holder
-/// holds one for that dir, else the active one (senpi#5369).
-pub fn active_kill_guard_environment_in(
-    base: &BTreeMap<String, String>,
-    agent_dir: Option<&Path>,
-) -> BTreeMap<String, String> {
-    let Some(active) = agent_dir
-        .and_then(held_kill_guard_runtime)
-        .map(with_shims_present)
-        .or_else(active_kill_guard_runtime)
-    else {
+    let Some(active) = active_kill_guard_runtime() else {
         return BTreeMap::new();
     };
     kill_guard_environment(base, &active)
+}
+
+/// The runtime layer's variables for a kernel session environment built on `base`, scoped to `agent_dir`
+/// (senpi#5369): the session's own layer when a holder holds one for that dir, else the active one when no holder
+/// does; fails closed (`Err`) when a held layer for that dir cannot be resolved (senpi#7311).
+pub fn active_kill_guard_environment_for(
+    base: &BTreeMap<String, String>,
+    agent_dir: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    let held = held_kill_guard_runtime(agent_dir)?;
+    let active = match held {
+        Some(runtime) => Some(runtime),
+        None => active_kill_guard_runtime(),
+    };
+    Ok(match active {
+        Some(active) => kill_guard_environment(base, &active),
+        None => BTreeMap::new(),
+    })
+}
+
+/// `base` with the kill-guard layer of `agent_dir` applied on top: the full shell environment a kernel child of
+/// that session gets, not the layer's variables alone. With no layer for the session `base` is returned unchanged,
+/// so a session without kill-guard keeps the environment it had; `Err` is the fail-closed refusal of
+/// [`active_kill_guard_environment_for`].
+pub fn kill_guard_session_environment_for(
+    base: &BTreeMap<String, String>,
+    agent_dir: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut merged = base.clone();
+    merged.extend(active_kill_guard_environment_for(base, agent_dir)?);
+    Ok(merged)
 }
 
 #[cfg(test)]

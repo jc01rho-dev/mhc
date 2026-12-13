@@ -99,7 +99,9 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                     for name in server.keys() {
                         if ![
                             "type",
+                            "protocol",
                             "command",
+                            "description",
                             "args",
                             "cwd",
                             "env",
@@ -127,8 +129,10 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                     }
                     for field in [
                         "type",
+                        "protocol",
                         "url",
                         "command",
+                        "description",
                         "args",
                         "env",
                         "cwd",
@@ -153,7 +157,7 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                         };
                         let path = format!("{path}.{field}");
                         match field {
-                            "command" | "cwd" | "url" | "bearerTokenEnv" => {
+                            "command" | "description" | "cwd" | "url" | "bearerTokenEnv" => {
                                 check_type(value, &path, "string")?
                             }
                             "enabled" => check_type(value, &path, "boolean")?,
@@ -178,6 +182,9 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                                 }
                             }
                             "type" => check_literals(value, &path, &["stdio", "http", "sse"])?,
+                            "protocol" => {
+                                check_literals(value, &path, &["auto", "legacy", "2026-07-28"])?
+                            }
                             "lifecycle" => {
                                 check_literals(value, &path, &["lazy", "eager", "keep-alive"])?
                             }
@@ -215,35 +222,29 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
                                     .as_object()
                                     .ok_or_else(|| schema_error(&path, "must be object"))?;
                                 for name in oauth.keys() {
-                                    if ![
-                                        "clientId",
-                                        "callbackPort",
-                                        "scopes",
-                                        "clientMetadataUrl",
-                                        "flow",
-                                    ]
-                                    .contains(&name.as_str())
-                                    {
+                                    if !MCP_OAUTH_KEYS.contains(&name.as_str()) {
                                         return Err(schema_error(
                                             &format!("{path}.{name}"),
                                             "schema is false",
                                         ));
                                     }
                                 }
-                                for name in [
-                                    "clientId",
-                                    "callbackPort",
-                                    "scopes",
-                                    "clientMetadataUrl",
-                                    "flow",
-                                ] {
+                                for name in MCP_OAUTH_KEYS {
                                     let Some(value) = oauth.get(name) else {
                                         continue;
                                     };
                                     let path = format!("{path}.{name}");
                                     match name {
-                                        "clientId" | "clientMetadataUrl" => {
+                                        "clientId"
+                                        | "clientMetadataUrl"
+                                        | "callbackUrl"
+                                        | "clientName"
+                                        | "authServerMetadataUrl" => {
                                             check_type(value, &path, "string")?
+                                        }
+                                        "clientSecret" => check_config_value(value, &path)?,
+                                        "clientRegistration" => {
+                                            check_literals(value, &path, &["auto", "cimd", "dcr"])?
                                         }
                                         "scopes" => check_strings(value, &path)?,
                                         "flow" => check_literals(
@@ -361,6 +362,62 @@ fn validate_schema_value(raw: &Value, path: &str) -> Result<(), McpConfigValidat
     }
     Ok(())
 }
+/// The keys of a server entry, in schema order (upstream `MCP_SERVER_KEYS`).
+pub const MCP_SERVER_KEYS: [&str; 23] = [
+    "type",
+    "protocol",
+    "url",
+    "command",
+    "description",
+    "args",
+    "env",
+    "cwd",
+    "headers",
+    "auth",
+    "bearerTokenEnv",
+    "oauth",
+    "enabled",
+    "lifecycle",
+    "idleTimeoutMin",
+    "requestTimeoutMs",
+    "connectTimeoutMs",
+    "startupTimeoutMs",
+    "includeTools",
+    "excludeTools",
+    "directTools",
+    "exposure",
+    "logLevel",
+];
+/// The keys of an `oauth` block, in schema order (upstream `MCP_OAUTH_KEYS`).
+pub const MCP_OAUTH_KEYS: [&str; 10] = [
+    "clientId",
+    "clientSecret",
+    "clientRegistration",
+    "callbackUrl",
+    "clientName",
+    "callbackPort",
+    "scopes",
+    "clientMetadataUrl",
+    "authServerMetadataUrl",
+    "flow",
+];
+const MCP_SETTINGS_KEYS: [&str; 7] = [
+    "toolPrefix",
+    "searchThreshold",
+    "outputGuard",
+    "importConfigs",
+    "oauthCallbackUrl",
+    "stubSwap",
+    "nativeToolSearch",
+];
+/// The fields a project entry without `command`, `url` and `type` may override on a server defined above it (D-56).
+pub const MCP_OVERRIDE_KEYS: [&str; 5] = [
+    "enabled",
+    "exposure",
+    "directTools",
+    "includeTools",
+    "excludeTools",
+];
 fn check_type(value: &Value, path: &str, kind: &str) -> Result<(), McpConfigValidationError> {
     let valid = match kind {
         "string" => value.is_string(),
@@ -426,6 +483,8 @@ pub fn validate_mcp_server_declaration(name: &str, raw: Value) -> Option<String>
         )
     })
 }
+/// The request timeout of a server that sets none (upstream `normalizeServer`, the SDK default).
+pub const MCP_DEFAULT_REQUEST_TIMEOUT_MS: f64 = 60_000.0;
 pub fn normalize_server(mut server: ServerConfigWire) -> McpServerConfig {
     server
         .transport
@@ -441,7 +500,9 @@ pub fn normalize_server(mut server: ServerConfigWire) -> McpServerConfig {
     server.idle_timeout_min.get_or_insert(10.0);
     server.lifecycle.get_or_insert(Lifecycle::Lazy);
     server.log_level.get_or_insert(LogLevel::Info);
-    server.request_timeout_ms.get_or_insert(30000.0);
+    server
+        .request_timeout_ms
+        .get_or_insert(MCP_DEFAULT_REQUEST_TIMEOUT_MS);
     server.startup_timeout_ms.get_or_insert(250.0);
     server
 }
@@ -511,6 +572,45 @@ fn stable_stringify(value: &Value) -> String {
     }
 }
 // config-interpolation.ts
+/// pi runs a whole `!command` value of an env variable or header; this client never runs one, and sending it as
+/// literal text (an Authorization header holding a command line) would fail silently. Everywhere else `!` and `$(`
+/// are plain text.
+///
+/// The path is dot-joined, so a server name or a key may itself contain dots (`my.server`, `X.Trace`): any `env`
+/// or `headers` segment after the server name, followed by a non-empty key, marks an env or header value.
+fn is_command_value_path(path: &str) -> bool {
+    let path = path.strip_prefix("mcp.").unwrap_or(path);
+    let (field, first) = match path.strip_prefix("mcpServers.") {
+        Some(rest) => (rest, 1),
+        None => (path, 0),
+    };
+    let segments: Vec<&str> = field.split('.').collect();
+    segments
+        .iter()
+        .enumerate()
+        .skip(first)
+        .any(|(index, segment)| {
+            matches!(*segment, "env" | "headers")
+                && segments[index + 1..].iter().any(|part| !part.is_empty())
+        })
+}
+/// Whether the whole value is a single `${VAR}` or `${VAR:-default}` interpolation (the same
+/// grammar `interpolate_value` recognizes).
+fn is_single_env_reference(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("${") else {
+        return false;
+    };
+    let Some((inner, tail)) = rest.split_once('}') else {
+        return false;
+    };
+    if !tail.is_empty() {
+        return false;
+    }
+    let name = inner.split(":-").next().unwrap_or(inner);
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.as_bytes()[0].is_ascii_digit()
+}
 /// A reference is one opaque leaf, including its literal concat parts and path.
 pub fn interpolate_value(
     value: &Value,
@@ -522,9 +622,9 @@ pub fn interpolate_value(
     }
     match value {
         Value::String(s) => {
-            if s.trim_start().starts_with('!') || s.contains("$(") {
+            if is_command_value_path(path) && s.trim_start().starts_with('!') {
                 return Err(McpConfigValidationError(format!(
-                    "MCP config interpolation rejected command substitution at {}: config values may reference only environment variables for security; shell commands are never executed.",
+                    "{}: a value starting with \"!\" would run a command, which is never done; use ${{VAR}}, {{\"$env\": \"VAR\"}} or {{\"$file\": \"path\"}}.",
                     path.strip_prefix("mcp.").unwrap_or(path)
                 )));
             }
@@ -618,6 +718,404 @@ fn trusted_config(
     })
     .transpose()
 }
+// config-normalize.ts `applyPiServerAliases`
+/// Rewrites pi's server keys into this client's (the D-55 table). Values with no equivalent are dropped with a
+/// diagnostic; a value of the wrong type is carried into the native field so the schema check names it.
+pub fn apply_pi_server_aliases(
+    name: &str,
+    mut server: serde_json::Map<String, Value>,
+    diagnostics: &mut Vec<String>,
+) -> serde_json::Map<String, Value> {
+    let at = |key: &str| format!("mcpServers.{name}.{key}");
+    if let Some(timeout) = server.remove("timeout") {
+        if server.contains_key("requestTimeoutMs") {
+            diagnostics.push(format!(
+                "{}: ignored; requestTimeoutMs is set",
+                at("timeout")
+            ));
+        } else {
+            let value = timeout
+                .as_f64()
+                .map_or(timeout.clone(), |seconds| Value::from(seconds * 1000.0));
+            server.insert("requestTimeoutMs".into(), value);
+        }
+    }
+    if server.get("type").and_then(Value::as_str) == Some("streamable-http") {
+        server.insert("type".into(), "http".into());
+    }
+    match server.get("exposure").and_then(Value::as_str) {
+        Some("deferred") => {
+            server.insert("exposure".into(), "search".into());
+        }
+        Some(kind @ ("codemode" | "hidden")) => {
+            diagnostics.push(format!(
+                "{}: \"{kind}\" has no equivalent here; using the default (auto)",
+                at("exposure")
+            ));
+            server.remove("exposure");
+        }
+        _ => {}
+    }
+    if server.remove("toolExposure").is_some() {
+        diagnostics.push(format!(
+            "{}: no equivalent here; ignored",
+            at("toolExposure")
+        ));
+    }
+    if server.get("auth").is_some_and(Value::is_object) {
+        diagnostics.push(format!(
+            "{}: provider sign-in has no equivalent here; ignored",
+            at("auth")
+        ));
+        server.remove("auth");
+    }
+    if let Some(oauth) = server.get_mut("oauth").and_then(Value::as_object_mut)
+        && let Some(scope) = oauth.remove("scope")
+    {
+        if oauth.contains_key("scopes") {
+            diagnostics.push(format!(
+                "{}: ignored; oauth.scopes is set",
+                at("oauth.scope")
+            ));
+        } else {
+            let scopes = scope.as_str().map_or(scope.clone(), |scope| {
+                Value::from(scope.split_whitespace().collect::<Vec<_>>())
+            });
+            oauth.insert("scopes".into(), scopes);
+        }
+    }
+    server
+}
+
+/// One entry of a trusted file (upstream `ParsedMcpEntry`).
+enum ParsedMcpEntry {
+    /// A valid declaration, as written (before interpolation).
+    Server(Value),
+    /// D-56: an endpoint-less entry of a project or import file that changes only exposure fields.
+    Override(serde_json::Map<String, Value>),
+    Invalid(String),
+    IgnoredOverride(String),
+}
+
+/// A trusted file validated entry by entry (D-54): only a file that is not an object, or whose `settings` or
+/// `mcpServers` is not an object, fails as a whole.
+struct TrustedMcpFile {
+    config: RawConfig,
+    entries: Vec<(String, ParsedMcpEntry)>,
+    /// Ignored fields and settings; an invalid entry's problem is reported by the loader.
+    diagnostics: Vec<String>,
+}
+
+fn without_prefix(error: McpConfigValidationError) -> String {
+    error
+        .0
+        .strip_prefix("Invalid MCP config at ")
+        .map_or_else(|| error.0.clone(), str::to_owned)
+}
+
+/// http on localhost, 127.0.0.1 or [::1] (upstream `isLoopbackCallbackUrl`).
+fn loopback_http(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+    })
+}
+
+/// Why a resolved entry can never connect, or none (upstream `connectionProblem`).
+fn connection_problem(server: &Value) -> Option<String> {
+    if server.get("type").and_then(Value::as_str) == Some("sse") {
+        return Some(MCP_SSE_UNSUPPORTED_PROBLEM.into());
+    }
+    let oauth = server.get("oauth");
+    if let Some(callback) = oauth
+        .and_then(|oauth| oauth.get("callbackUrl"))
+        .and_then(Value::as_str)
+        && !loopback_http(callback)
+    {
+        return Some(
+            "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1 or [::1]".into(),
+        );
+    }
+    if let Some(metadata) = oauth
+        .and_then(|oauth| oauth.get("authServerMetadataUrl"))
+        .and_then(Value::as_str)
+        && !(url::Url::parse(metadata).is_ok_and(|url| url.scheme() == "https")
+            || loopback_http(metadata))
+    {
+        return Some(
+            "oauth.authServerMetadataUrl must be https, or http on localhost, 127.0.0.1 or [::1]"
+                .into(),
+        );
+    }
+    None
+}
+
+fn parse_mcp_entry(
+    name: &str,
+    raw: &Value,
+    source: McpServerSource,
+    env: &BTreeMap<String, String>,
+    diagnostics: &mut Vec<String>,
+) -> ParsedMcpEntry {
+    let Some(object) = raw.as_object() else {
+        return ParsedMcpEntry::Invalid(format!("mcpServers.{name}: Expected object"));
+    };
+    let aliased = apply_pi_server_aliases(name, object.clone(), diagnostics);
+    let mut server = serde_json::Map::new();
+    for (key, value) in aliased {
+        if MCP_SERVER_KEYS.contains(&key.as_str()) {
+            server.insert(key, value);
+        } else {
+            diagnostics.push(format!("mcpServers.{name}.{key}: unknown field ignored"));
+        }
+    }
+    if let Some(oauth) = server.get_mut("oauth").and_then(Value::as_object_mut) {
+        oauth.retain(|key, _| {
+            let known = MCP_OAUTH_KEYS.contains(&key.as_str());
+            if !known {
+                diagnostics.push(format!(
+                    "mcpServers.{name}.oauth.{key}: unknown field ignored"
+                ));
+            }
+            known
+        });
+        // DIVERGENCE: the URL is validated (see `connection_problem`) but discovery still starts from the server URL.
+        if oauth.contains_key("authServerMetadataUrl") {
+            diagnostics.push(format!(
+                "mcpServers.{name}.oauth.authServerMetadataUrl: not used yet; authorization server discovery starts from the server URL"
+            ));
+        }
+    }
+    let wrapped = serde_json::json!({"mcpServers": {name: server}});
+    if source != McpServerSource::Global
+        && !["command", "url", "type"]
+            .iter()
+            .any(|key| server.contains_key(*key))
+    {
+        let extra: Vec<&str> = server
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !MCP_OVERRIDE_KEYS.contains(key))
+            .collect();
+        if !extra.is_empty() {
+            return ParsedMcpEntry::IgnoredOverride(format!(
+                "mcpServers.{name}: an entry without command, url or type only overrides {}; it also sets {}",
+                MCP_OVERRIDE_KEYS.join(", "),
+                extra.join(", ")
+            ));
+        }
+        return match validate_schema_value(&wrapped, "$") {
+            Ok(()) => ParsedMcpEntry::Override(server),
+            Err(error) => ParsedMcpEntry::IgnoredOverride(without_prefix(error)),
+        };
+    }
+    if let Err(error) = validate_schema_value(&wrapped, "$") {
+        return ParsedMcpEntry::Invalid(without_prefix(error));
+    }
+    // A repository file (project, Claude import) must not carry a secret: checked on the value as written.
+    // Only a whole-value single `${VAR}` (or `${VAR:-default}`) interpolation counts as a reference;
+    // a secret merely containing `${` among literal text is still a literal secret.
+    if source != McpServerSource::Global
+        && server
+            .get("oauth")
+            .and_then(|oauth| oauth.get("clientSecret"))
+            .and_then(Value::as_str)
+            .is_some_and(|secret| !is_single_env_reference(secret))
+    {
+        return ParsedMcpEntry::Invalid(format!(
+            "mcpServers.{name}.oauth.clientSecret is a literal secret in a {source} config; use {{\"$env\": \"NAME\"}} or {{\"$file\": \"path\"}}"
+        ));
+    }
+    let resolved = match interpolate_value(&wrapped, "mcp", env) {
+        Ok(resolved) => resolved,
+        Err(error) => return ParsedMcpEntry::Invalid(error.0),
+    };
+    if let Some(problem) = connection_problem(&resolved["mcpServers"][name]) {
+        return ParsedMcpEntry::Invalid(problem);
+    }
+    if let Err(error) = validate_raw(resolved) {
+        return ParsedMcpEntry::Invalid(without_prefix(error));
+    }
+    ParsedMcpEntry::Server(Value::Object(server))
+}
+
+fn expect_object<'a>(
+    value: &'a Value,
+    path: &str,
+) -> Result<&'a serde_json::Map<String, Value>, McpConfigValidationError> {
+    value
+        .as_object()
+        .ok_or_else(|| schema_error(path, "Expected object"))
+}
+
+/// Upstream `parseMcpConfigFile` + `readTrustedFile` for one trusted file.
+fn trusted_file(
+    raw: Option<Value>,
+    env: &BTreeMap<String, String>,
+    path: &Path,
+    source: McpServerSource,
+) -> Result<Option<TrustedMcpFile>, McpConfigValidationError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let file = expect_object(&raw, "$")?;
+    let mut diagnostics = Vec::new();
+    for key in file.keys() {
+        if !["settings", "mcpServers"].contains(&key.as_str()) {
+            diagnostics.push(format!("{key}: unknown field ignored"));
+        }
+    }
+    let mut clean = serde_json::Map::new();
+    if let Some(settings) = file.get("settings") {
+        let mut kept = serde_json::Map::new();
+        for (key, value) in expect_object(settings, "settings")? {
+            if !MCP_SETTINGS_KEYS.contains(&key.as_str()) {
+                diagnostics.push(format!("settings.{key}: unknown field ignored"));
+                continue;
+            }
+            match validate_raw(serde_json::json!({"settings": {key: value}})) {
+                Ok(_) => {
+                    kept.insert(key.clone(), value.clone());
+                }
+                Err(error) => diagnostics.push(format!(
+                    "settings.{key}: {}; using the default",
+                    without_prefix(error)
+                )),
+            }
+        }
+        clean.insert("settings".into(), Value::Object(kept));
+    }
+    let mut entries = Vec::new();
+    let mut servers = serde_json::Map::new();
+    if let Some(declared) = file.get("mcpServers") {
+        for (name, entry) in expect_object(declared, "mcpServers")? {
+            let parsed = parse_mcp_entry(name, entry, source, env, &mut diagnostics);
+            if let ParsedMcpEntry::Server(server) = &parsed {
+                servers.insert(name.clone(), server.clone());
+            }
+            entries.push((name.clone(), parsed));
+        }
+        clean.insert("mcpServers".into(), Value::Object(servers));
+    }
+    let config = trusted_config(Some(Value::Object(clean)), env, path)?.unwrap_or_default();
+    Ok(Some(TrustedMcpFile {
+        config,
+        entries,
+        diagnostics,
+    }))
+}
+
+/// Adds one trusted file's servers, invalid entries and overrides (upstream `addTrustedServers`).
+fn add_trusted_servers(
+    result: &mut ResolvedMcpConfig,
+    file: TrustedMcpFile,
+    source: McpServerSource,
+    source_path: &Path,
+    agent_dir: &Path,
+) -> Result<(), McpConfigValidationError> {
+    for diagnostic in file.diagnostics {
+        result.diagnostics.push(format!(
+            "MCP config {}: {diagnostic}",
+            source_path.display()
+        ));
+    }
+    let mut servers = file.config.mcp_servers.unwrap_or_default();
+    for (name, entry) in file.entries {
+        match entry {
+            ParsedMcpEntry::Server(_) => {
+                let Some(declaration) = servers.remove(&name) else {
+                    continue;
+                };
+                let config = normalize_server(declaration);
+                result.servers.insert(
+                    name.clone(),
+                    resolved_server(name, source, source_path.into(), config, Some(agent_dir))?,
+                );
+            }
+            ParsedMcpEntry::Invalid(problem) => {
+                result.diagnostics.push(format!(
+                    "MCP server '{name}' in {} is invalid: {problem}",
+                    source_path.display()
+                ));
+                result.servers.insert(
+                    name.clone(),
+                    ResolvedMcpServer {
+                        name,
+                        source,
+                        source_path: source_path.into(),
+                        state: McpServerState::Invalid,
+                        problem: Some(problem),
+                        transport: None,
+                        config_hash: None,
+                        config: None,
+                    },
+                );
+            }
+            ParsedMcpEntry::IgnoredOverride(problem) => result.diagnostics.push(format!(
+                "MCP server '{name}' in {}: {problem}; override ignored",
+                source_path.display()
+            )),
+            ParsedMcpEntry::Override(fields) => {
+                apply_override(result, &name, fields, source_path, agent_dir)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// D-56: an endpoint-less project entry changes only exposure fields; source and credentials stay the base entry's.
+fn apply_override(
+    result: &mut ResolvedMcpConfig,
+    name: &str,
+    fields: serde_json::Map<String, Value>,
+    source_path: &Path,
+    agent_dir: &Path,
+) -> Result<(), McpConfigValidationError> {
+    let Some(base) = result
+        .servers
+        .get(name)
+        .filter(|base| base.config.is_some())
+    else {
+        result.diagnostics.push(format!(
+            "MCP server '{name}' in {}: overrides a server no other trusted file defines; ignored",
+            source_path.display()
+        ));
+        return Ok(());
+    };
+    let mut config = base.config.clone().unwrap_or_default();
+    let parsed: ServerConfigWire = serde_json::from_value(Value::Object(fields))
+        .map_err(|error| McpConfigValidationError(error.to_string()))?;
+    if parsed.enabled.is_some() {
+        config.enabled = parsed.enabled;
+    }
+    if parsed.exposure.is_some() {
+        config.exposure = parsed.exposure;
+    }
+    if parsed.direct_tools.is_some() {
+        config.direct_tools = parsed.direct_tools;
+    }
+    if parsed.include_tools.is_some() {
+        config.include_tools = parsed.include_tools;
+    }
+    if parsed.exclude_tools.is_some() {
+        config.exclude_tools = parsed.exclude_tools;
+    }
+    let base = base.clone();
+    result.servers.insert(
+        name.into(),
+        ResolvedMcpServer {
+            state: if config.enabled == Some(false) {
+                McpServerState::Disabled
+            } else {
+                McpServerState::Enabled
+            },
+            config_hash: Some(hash_config(&config, Some(agent_dir))?),
+            config: Some(config),
+            ..base
+        },
+    );
+    Ok(())
+}
 pub fn load_mcp_config(
     options: LoadMcpConfigOptions<'_>,
 ) -> Result<ResolvedMcpConfig, McpConfigValidationError> {
@@ -654,20 +1152,26 @@ pub fn load_mcp_config(
     let claude_project_path = options.cwd.join(".mcp.json");
     let claude_local_path = options.cwd.join(".claude/.mcp.json");
     let mut diagnostics = Vec::new();
-    let global = trusted_config(
+    let global = trusted_file(
         read_config(&global_path, true, &mut diagnostics)?,
         options.env,
         &global_path,
+        McpServerSource::Global,
     )?;
     let project_raw = read_config(&project_path, options.project_trusted, &mut diagnostics)?;
     let project = if options.project_trusted {
-        trusted_config(project_raw.clone(), options.env, &project_path)?
+        trusted_file(
+            project_raw.clone(),
+            options.env,
+            &project_path,
+            McpServerSource::Project,
+        )?
     } else {
         None
     };
     let preliminary = merge_settings(
-        global.as_ref().and_then(|c| c.settings.as_ref()),
-        project.as_ref().and_then(|c| c.settings.as_ref()),
+        global.as_ref().and_then(|c| c.config.settings.as_ref()),
+        project.as_ref().and_then(|c| c.config.settings.as_ref()),
     )?;
     let import = preliminary
         .import_configs
@@ -690,8 +1194,15 @@ pub fn load_mcp_config(
             } else {
                 raw
             };
+            // A user-level Claude file is the user's own (literal secrets allowed, no overrides); a project one is a
+            // repository file.
+            let rules = if state_file || Some(path) == claude_config_path.as_ref() {
+                McpServerSource::Global
+            } else {
+                McpServerSource::Claude
+            };
             let config = if trusted {
-                trusted_config(raw.clone(), options.env, path)?
+                trusted_file(raw.clone(), options.env, path, rules)?
             } else {
                 None
             };
@@ -700,49 +1211,41 @@ pub fn load_mcp_config(
     }
     let claude_settings = claude_configs
         .iter()
-        .filter_map(|(config, _, _, _)| config.as_ref().and_then(|c| c.settings.as_ref()))
+        .filter_map(|(config, _, _, _)| config.as_ref().and_then(|c| c.config.settings.as_ref()))
         .try_fold(None, |settings, next| {
             merge_settings(settings.as_ref(), Some(next)).map(Some)
         })?;
     let settings = merge_settings(
         Some(&merge_settings(
-            global.as_ref().and_then(|c| c.settings.as_ref()),
+            global.as_ref().and_then(|c| c.config.settings.as_ref()),
             claude_settings.as_ref(),
         )?),
-        project.as_ref().and_then(|c| c.settings.as_ref()),
+        project.as_ref().and_then(|c| c.config.settings.as_ref()),
     )?;
     let mut result = ResolvedMcpConfig {
         settings,
         servers: BTreeMap::new(),
         diagnostics,
     };
-    for (name, declaration) in global.and_then(|c| c.mcp_servers).unwrap_or_default() {
-        let config = normalize_server(declaration);
-        result.servers.insert(
-            name.clone(),
-            resolved_server(
-                name,
-                McpServerSource::Global,
-                global_path.clone(),
-                config,
-                Some(options.agent_dir),
-            )?,
-        );
+    if let Some(file) = global {
+        add_trusted_servers(
+            &mut result,
+            file,
+            McpServerSource::Global,
+            &global_path,
+            options.agent_dir,
+        )?;
     }
     for (config, raw, path, trusted) in claude_configs {
         if trusted {
-            for (name, declaration) in config.and_then(|c| c.mcp_servers).unwrap_or_default() {
-                let config = normalize_server(declaration);
-                result.servers.insert(
-                    name.clone(),
-                    resolved_server(
-                        name,
-                        McpServerSource::Claude,
-                        path.clone(),
-                        config,
-                        Some(options.agent_dir),
-                    )?,
-                );
+            if let Some(file) = config {
+                add_trusted_servers(
+                    &mut result,
+                    file,
+                    McpServerSource::Claude,
+                    &path,
+                    options.agent_dir,
+                )?;
             }
         } else if let Some(servers) = raw
             .as_ref()
@@ -765,6 +1268,7 @@ pub fn load_mcp_config(
                         source: McpServerSource::Claude,
                         source_path: path.clone(),
                         state: McpServerState::Untrusted,
+                        problem: None,
                         transport: None,
                         config_hash: None,
                         config: None,
@@ -774,18 +1278,14 @@ pub fn load_mcp_config(
         }
     }
     if options.project_trusted {
-        for (name, declaration) in project.and_then(|c| c.mcp_servers).unwrap_or_default() {
-            let config = normalize_server(declaration);
-            result.servers.insert(
-                name.clone(),
-                resolved_server(
-                    name,
-                    McpServerSource::Project,
-                    project_path.clone(),
-                    config,
-                    Some(options.agent_dir),
-                )?,
-            );
+        if let Some(file) = project {
+            add_trusted_servers(
+                &mut result,
+                file,
+                McpServerSource::Project,
+                &project_path,
+                options.agent_dir,
+            )?;
         }
     } else if let Some(servers) = project_raw
         .as_ref()
@@ -808,6 +1308,7 @@ pub fn load_mcp_config(
                     source: McpServerSource::Project,
                     source_path: project_path.clone(),
                     state: McpServerState::Untrusted,
+                    problem: None,
                     transport: None,
                     config_hash: None,
                     config: None,
@@ -858,6 +1359,7 @@ fn resolved_server(
         name,
         source,
         source_path,
+        problem: None,
         state: if config.enabled == Some(false) {
             McpServerState::Disabled
         } else {

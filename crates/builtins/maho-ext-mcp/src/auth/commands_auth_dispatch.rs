@@ -72,7 +72,8 @@ pub async fn handle_mcp_auth_command(
         client: reqwest::Client::new(),
     };
     let result = match subcommand {
-        "auth" => run_auth(&deps).await,
+        // `login` is pi's name for the same flow.
+        "auth" | "login" => run_auth(&deps).await,
         "auth-start" => run_auth_start_command(&deps).await.map(|_| ()),
         "auth-complete" => {
             let redirect = args.get(1).map_or("", String::as_str);

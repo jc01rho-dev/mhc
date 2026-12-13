@@ -28,15 +28,16 @@
 use crate::handoff_activity::is_handoff_busy;
 use crate::rpc_types::{
     RPC_ERROR_ATTACHED, RPC_ERROR_HOST_DRAINING, RPC_ERROR_INVALID_RELEASE_REASON,
-    RPC_ERROR_RELEASE_FAILED, RPC_ERROR_RELEASE_UNSUPPORTED, RPC_ERROR_SESSION_BUSY,
-    RPC_ERROR_SESSION_CLOSING, RPC_ERROR_TURN_ACTIVE,
+    RPC_ERROR_INVALID_SESSION_ID, RPC_ERROR_RELEASE_FAILED, RPC_ERROR_RELEASE_UNSUPPORTED,
+    RPC_ERROR_SESSION_BUSY, RPC_ERROR_SESSION_CLOSING, RPC_ERROR_SESSION_MISMATCH,
+    RPC_ERROR_TURN_ACTIVE,
 };
 use crate::session_release_interrupt::{
     ReleasableSession, ReleaseDropped, ReleaseSettlePort, ReleaseWriteError, abort_and_settle,
     take_queued_input_aborting as take_queued_input,
 };
 use async_trait::async_trait;
-use maho_core::session_manager::load_entries_from_file;
+use maho_core::session_manager::{is_valid_session_id, load_entries_from_file};
 use maho_core::session_move::bundle::{is_move_id, is_plain_id_str};
 use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
@@ -173,6 +174,19 @@ pub struct ReleaseSessionCommand {
     pub target: Option<String>,
     pub force: Option<bool>,
     pub interrupt: Option<bool>,
+    /// The durable id of the session the caller means (senpi#6484), never the handle `session_id`. Kept as a JSON value
+    /// so a malformed one is refused `invalid_session_id`; only an absent field means no expectation.
+    pub expect_session_id: Option<Value>,
+}
+
+/// `RPC_INBOUND_LIMITS.identifierCharacters`: the longest id a command may carry.
+const IDENTIFIER_CHARACTERS: usize = 512;
+
+/// Whether `value` is the durable id of a session: a string within the identifier limit that is a valid session id.
+fn is_durable_id(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|id| id.chars().count() <= IDENTIFIER_CHARACTERS && is_valid_session_id(id))
 }
 
 impl ReleaseSessionCommand {
@@ -197,6 +211,7 @@ impl ReleaseSessionCommand {
                 .map(str::to_owned),
             force: object.get("force").and_then(Value::as_bool),
             interrupt: object.get("interrupt").and_then(Value::as_bool),
+            expect_session_id: object.get("expectSessionId").cloned(),
         })
     }
 
@@ -395,6 +410,17 @@ async fn releasable(
             Some(object(vec![("detail", json!("worker_runtime"))])),
         ));
     };
+    // Compared at both lookups: before anything is taken out of the session, and again in the step that seals. After an
+    // interrupt, what was taken came out of the expected session, which the handle no longer names (senpi#6484).
+    if let Some(expected) = &command.expect_session_id
+        && expected.as_str() != Some(session.session_id().as_str())
+    {
+        let mut data = object(vec![("expected", expected.clone())]);
+        if taken.is_some() {
+            data.insert("taken_from".into(), expected.clone());
+        }
+        return Err(refuse(RPC_ERROR_SESSION_MISMATCH, Some(data)));
+    }
     let Some(session_path) = entry.session_path else {
         return Err(refuse(
             RPC_ERROR_RELEASE_UNSUPPORTED,
@@ -449,6 +475,20 @@ pub async fn release_session(
     let valid_move = command.reason_str() == Some("move") && is_move_id(&command.move_id);
     if command.reason_str() != Some("takeover") && !valid_move {
         return refusal(id, RPC_ERROR_INVALID_RELEASE_REASON, None);
+    }
+    if let Some(expected) = &command.expect_session_id
+        && !is_durable_id(expected)
+    {
+        return refusal(
+            id,
+            RPC_ERROR_INVALID_SESSION_ID,
+            Some(object(vec![(
+                "detail",
+                json!(
+                    "expectSessionId is the durable id of the session (get_state's sessionId); an absent field means no expectation"
+                ),
+            )])),
+        );
     }
     if port.draining() {
         return refusal(id, RPC_ERROR_HOST_DRAINING, None);
@@ -785,6 +825,8 @@ mod tests {
         tear_down_wins: bool,
         staged: Mutex<Vec<String>>,
         discarded: Mutex<Vec<String>>,
+        /// A replacement that lands while the move's state is staged: the session behind the route takes this id.
+        replace_on_prepare: Option<String>,
     }
 
     fn port(fake: &Arc<Fake>) -> Port {
@@ -801,6 +843,7 @@ mod tests {
             tear_down_wins: true,
             staged: Mutex::new(Vec::new()),
             discarded: Mutex::new(Vec::new()),
+            replace_on_prepare: None,
         }
     }
 
@@ -845,6 +888,9 @@ mod tests {
             move_id: &str,
         ) -> Result<StagedState, ReleaseWriteError> {
             self.staged.lock().unwrap().push(move_id.to_owned());
+            if let Some(replacement) = &self.replace_on_prepare {
+                *self.fake.id.lock().unwrap() = replacement.clone();
+            }
             Ok(StagedState {
                 attempt: format!("attempt-{move_id}"),
                 dir: format!("/staged/{move_id}"),
@@ -1211,6 +1257,128 @@ mod tests {
         assert_eq!(fake.reopened.load(Ordering::SeqCst), 1);
     }
 
+    fn expecting(expected: Value) -> ReleaseSessionCommand {
+        ReleaseSessionCommand {
+            expect_session_id: Some(expected),
+            ..takeover()
+        }
+    }
+
+    /// senpi#6484: nothing was sealed, closed, torn down or interrupted.
+    fn assert_nothing_released(fake: &Fake, port: &Port) {
+        assert!(fake.appended.lock().unwrap().is_empty());
+        assert_eq!(fake.closed.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.aborts.load(Ordering::SeqCst), 0);
+        assert_eq!(port.torn_down.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn another_session_behind_the_route_is_refused_session_mismatch_naming_only_the_expected_id()
+     {
+        let fake = fake();
+        let port = port(&fake);
+        let answer = release_session(&port, &expecting(json!("old-session"))).await;
+        assert_eq!(code(&answer), RPC_ERROR_SESSION_MISMATCH);
+        assert_eq!(answer["errorCode"], json!(RPC_ERROR_SESSION_MISMATCH));
+        assert_eq!(answer["errorData"], json!({"expected": "old-session"}));
+        assert!(!answer.to_string().contains("sess-1"));
+        assert_nothing_released(&fake, &port);
+    }
+
+    #[tokio::test]
+    async fn an_interrupting_release_refused_at_the_first_compare_takes_nothing_out_of_the_session()
+    {
+        let fake = fake();
+        fake.activity.lock().unwrap().is_streaming = true;
+        *fake.queued.lock().unwrap() = vec!["owed".into()];
+        let port = port(&fake);
+        let command = ReleaseSessionCommand {
+            interrupt: Some(true),
+            ..expecting(json!("old-session"))
+        };
+        let answer = release_session(&port, &command).await;
+        assert_eq!(code(&answer), RPC_ERROR_SESSION_MISMATCH);
+        assert!(answer["errorData"].get("interrupted").is_none());
+        assert!(answer["errorData"].get("dropped").is_none());
+        assert!(answer["errorData"].get("taken_from").is_none());
+        assert_eq!(*fake.queued.lock().unwrap(), vec!["owed".to_owned()]);
+        assert!(fake.activity.lock().unwrap().is_streaming);
+        assert_nothing_released(&fake, &port);
+    }
+
+    #[tokio::test]
+    async fn the_expected_session_releases_as_before() {
+        let fake = fake();
+        let answer = release_session(&port(&fake), &expecting(json!("sess-1"))).await;
+        assert_eq!(answer["success"], json!(true));
+        assert_eq!(answer["data"]["session_path"], json!("/s.jsonl"));
+        assert_eq!(fake.appended.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_expected_id_is_refused_invalid_session_id_and_releases_nothing() {
+        for malformed in [
+            json!(""),
+            json!("a".repeat(513)),
+            json!("../s1"),
+            json!(42),
+            Value::Null,
+        ] {
+            let fake = fake();
+            let port = port(&fake);
+            let answer = release_session(&port, &expecting(malformed.clone())).await;
+            assert_eq!(code(&answer), RPC_ERROR_INVALID_SESSION_ID, "{malformed}");
+            assert_nothing_released(&fake, &port);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replacement_landing_during_the_export_is_refused_at_the_second_compare_with_the_staging_gone()
+     {
+        let fake = fake();
+        let mut port = port(&fake);
+        port.replace_on_prepare = Some("new-session".into());
+        let command = ReleaseSessionCommand {
+            expect_session_id: Some(json!("sess-1")),
+            ..mover(json!("m-1"))
+        };
+        let answer = release_session(&port, &command).await;
+        assert_eq!(code(&answer), RPC_ERROR_SESSION_MISMATCH);
+        assert_eq!(answer["errorData"]["expected"], json!("sess-1"));
+        assert!(!answer.to_string().contains("new-session"));
+        assert!(fake.appended.lock().unwrap().is_empty());
+        assert_eq!(port.torn_down.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *port.discarded.lock().unwrap(),
+            vec!["/staged/m-1".to_owned()]
+        );
+        assert_eq!(fake.reopened.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_mismatch_after_an_interrupt_says_which_session_the_taken_input_came_from() {
+        let fake = fake();
+        fake.activity.lock().unwrap().is_streaming = true;
+        *fake.queued.lock().unwrap() = vec!["owed".into()];
+        let mut port = port(&fake);
+        port.replace_on_prepare = Some("new-session".into());
+        let command = ReleaseSessionCommand {
+            interrupt: Some(true),
+            expect_session_id: Some(json!("sess-1")),
+            ..mover(json!("m-1"))
+        };
+        let answer = release_session(&port, &command).await;
+        assert_eq!(code(&answer), RPC_ERROR_SESSION_MISMATCH);
+        assert_eq!(answer["errorData"]["expected"], json!("sess-1"));
+        assert_eq!(answer["errorData"]["taken_from"], json!("sess-1"));
+        assert_eq!(answer["errorData"]["interrupted"], json!(true));
+        assert_eq!(
+            answer["errorData"]["dropped"]["user_messages"],
+            json!(["owed"])
+        );
+        assert!(fake.appended.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn parses_the_wire_command() {
         let command = ReleaseSessionCommand::from_wire(&json!({
@@ -1220,6 +1388,12 @@ mod tests {
         assert_eq!(command.session_id, "h1");
         assert_eq!(command.force, Some(true));
         assert_eq!(command.interrupt, Some(false));
+        assert_eq!(command.expect_session_id, None);
+        let expecting = ReleaseSessionCommand::from_wire(&json!({
+            "type":"release_session","sessionId":"h1","reason":"takeover","expectSessionId":"s-1"
+        }))
+        .unwrap();
+        assert_eq!(expecting.expect_session_id, Some(json!("s-1")));
         assert!(ReleaseSessionCommand::from_wire(&json!({"type":"prompt"})).is_none());
     }
 

@@ -7,9 +7,11 @@
 //! reopened and nothing else: a predecessor that parks another session concurrently cannot be clobbered by that
 //! removal, across processes. There is no shared list file to read-merge-write, so there is no lost update to
 //! lock against. The predecessor appends an entry (awaited, in-process mutex so two parks in one host keep both);
-//! the successor reopens each entry with the same durable id and `retain_on_disconnect` and deletes ONLY that
-//! entry's file after success (crash-safe, at most once, never lost). An entry whose session file is gone is
-//! dropped, never retried.
+//! the successor claims each entry by renaming its file to `<sha>.claimed` (still a park: a host that dies before
+//! the reopen ends leaves it for the next one, which reads it as a park again), reopens it with the same durable
+//! id and `retain_on_disconnect`, and deletes ONLY that claimed file after success (crash-safe, at most once,
+//! never lost). A failed reopen renames the claimed file back and an explicit close removes it. An entry whose
+//! session file is gone is dropped, never retried.
 use crate::host_handover_reopen::{BoxFuture, HandoverParkedStore};
 use crate::rpc_input_validation::{
     browser_engine_error, prompt_surface_error, retry_fallback_error, session_auto_title_error,
@@ -72,6 +74,14 @@ pub struct HandoverParkedEntry {
     pub retry_fallback: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_env: Option<std::collections::BTreeMap<String, String>>,
+    /// The session's standing telemetry answer (senpi#7446): a parked session keeps it across a handover, so a
+    /// revocation that ended its worker is still in effect when the successor reopens it, with nobody answering
+    /// again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_consent: Option<maho_core::telemetry_consent::TelemetryConsent>,
+    /// The session's instructions and tool policy (senpi#7570): a successor never reopens it with a wider tool surface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<crate::session_persona::SessionPersona>,
     /// The host instance that wrote the park. Its own reopen watch skips it: the park is for the NEXT
     /// generation (senpi#3485). Absent on entries an older generation wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,6 +109,11 @@ fn entry_file(daemon_dir: &Path, session_path: &str) -> PathBuf {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     record_dir(daemon_dir).join(format!("{name}.json"))
+}
+
+/// The name a park is set aside under while its reopen runs.
+fn claimed_file(file: &Path) -> PathBuf {
+    file.with_extension("claimed")
 }
 
 /// Mutations of one host run one at a time, so two parks in one host keep both.
@@ -139,6 +154,8 @@ pub fn parse_entry(value: &Value) -> Option<HandoverParkedEntry> {
         && session_auto_title_error(record.get("autoTitle")).is_none()
         && retry_fallback_error(record.get("retryFallback")).is_none()
         && crate::session_caller_env::session_env_shape_error(record.get("sessionEnv")).is_none()
+        // A park whose persona is malformed is not reopenable: the session never comes back without it (senpi#7570).
+        && crate::session_persona::session_persona_error(record.get("persona")).is_none()
         && absent_or(record, "model", |model| {
             model.as_object().is_some_and(|model| {
                 model.get("provider").is_some_and(Value::is_string)
@@ -149,6 +166,14 @@ pub fn parse_entry(value: &Value) -> Option<HandoverParkedEntry> {
         return None;
     }
     serde_json::from_value(value.clone()).ok()
+}
+
+/// The park a file holds, read back through the same typed parse as [`read_handover_parked_sessions`]: `None`
+/// when the file is absent, unreadable, corrupt or not a park this version understands.
+fn stored_entry(file: &Path) -> Option<HandoverParkedEntry> {
+    let bytes = std::fs::read(file).ok()?;
+    let value = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes)).ok()?;
+    parse_entry(&value)
 }
 
 fn write_entry_file(daemon_dir: &Path, entry: &HandoverParkedEntry) -> io::Result<()> {
@@ -200,50 +225,108 @@ pub async fn record_handover_parked_session(
     write_entry_file(daemon_dir, entry)
 }
 
-/// `readHandoverParkedSessions`. Only a genuinely corrupt payload (a JSON syntax error) is dropped: a
-/// well-formed value that fails the shape check may be an entry a different-version generation wrote (a
-/// rollback handover) and is left alone, and a read error (a race with a concurrent clear, EMFILE, EACCES) skips
-/// the entry for the next read.
+/// One park file's entry. Only a genuinely corrupt payload (a JSON syntax error) is dropped: a well-formed value
+/// that fails the shape check may be an entry a different-version generation wrote (a rollback handover) and is
+/// left alone, and a read error (a race with a concurrent clear, EMFILE, EACCES) skips the entry for the next read.
+fn read_park_file(file: &Path) -> Option<HandoverParkedEntry> {
+    let bytes = std::fs::read(file).ok()?;
+    match serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes)) {
+        Ok(parsed) => parse_entry(&parsed),
+        Err(_) => {
+            let name = file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            maho_core::output_guard::maho_write_stderr(&format!(
+                "senpi rpc handover-parked entry {} is corrupt; dropping it\n",
+                name.unwrap_or_default()
+            ));
+            let _ = std::fs::remove_file(file);
+            None
+        }
+    }
+}
+
+/// `readHandoverParkedSessions`. A claimed park (`<sha>.claimed`) that a host which died mid-reopen left behind is
+/// a park again: it is read after the plain ones, and a plain park for the same path (written again since) wins.
 pub async fn read_handover_parked_sessions(daemon_dir: &Path) -> Vec<HandoverParkedEntry> {
     let Ok(listing) = std::fs::read_dir(record_dir(daemon_dir)) else {
         return Vec::new();
     };
-    let mut names: Vec<PathBuf> = listing
-        .filter_map(Result::ok)
-        .map(|item| item.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect();
-    names.sort();
-    let mut entries = Vec::new();
-    for file in names {
-        let Ok(bytes) = std::fs::read(&file) else {
-            continue;
+    let mut parked: Vec<PathBuf> = Vec::new();
+    let mut claimed: Vec<PathBuf> = Vec::new();
+    for path in listing.filter_map(Result::ok).map(|item| item.path()) {
+        let is_claimed = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("json") => false,
+            Some("claimed") => true,
+            _ => continue,
         };
-        match serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes)) {
-            Ok(parsed) => {
-                if let Some(entry) = parse_entry(&parsed) {
-                    entries.push(entry);
-                }
-            }
-            Err(_) => {
-                let name = file
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned());
-                maho_core::output_guard::maho_write_stderr(&format!(
-                    "senpi rpc handover-parked entry {} is corrupt; dropping it\n",
-                    name.unwrap_or_default()
-                ));
-                let _ = std::fs::remove_file(&file);
-            }
+        if is_claimed {
+            claimed.push(path);
+        } else {
+            parked.push(path);
+        }
+    }
+    parked.sort();
+    claimed.sort();
+    let mut entries: Vec<HandoverParkedEntry> = Vec::new();
+    for file in &parked {
+        entries.extend(read_park_file(file));
+    }
+    for file in &claimed {
+        if let Some(entry) = read_park_file(file)
+            && entries
+                .iter()
+                .all(|park| park.session_path != entry.session_path)
+        {
+            entries.push(entry);
         }
     }
     entries
 }
 
-/// `clearHandoverParkedSession`: ENOENT is a normal race with a concurrent clear.
+/// `clearHandoverParkedSession`: ENOENT is a normal race with a concurrent clear. A claimed park (its reopen in
+/// flight) goes with the plain one, so an explicit close that lands during the reopen is never undone by a restore.
 pub async fn clear_handover_parked_session(daemon_dir: &Path, session_path: &str) {
     let _guard = MUTATIONS.lock().await;
-    let _ = std::fs::remove_file(entry_file(daemon_dir, session_path));
+    let file = entry_file(daemon_dir, session_path);
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_file(claimed_file(&file));
+}
+
+/// Sets one park aside for its reopen only while it is still the park read: the stored record, read back through
+/// the same typed parse as the read, must equal it, under the mutation lock (senpi#4791), so a park an explicit
+/// close cleared, or one written again with different launch choices since the read, is never reopened from that
+/// stale read. Comparing typed records keeps a field this version does not know from making the same park differ.
+/// The park is renamed to `<sha>.claimed`, not deleted: a host that dies before the reopen ends leaves it for the
+/// next one, which reads it as a park again and claims it, and an explicit close removes it.
+pub async fn claim_handover_parked_session(daemon_dir: &Path, read: &HandoverParkedEntry) -> bool {
+    let _guard = MUTATIONS.lock().await;
+    let file = entry_file(daemon_dir, &read.session_path);
+    let claimed = claimed_file(&file);
+    if stored_entry(&file).as_ref() == Some(read) {
+        return std::fs::rename(&file, &claimed).is_ok();
+    }
+    !file.exists() && stored_entry(&claimed).as_ref() == Some(read)
+}
+
+/// Ends the claim of a park whose reopen finished or was given up: the claimed park is gone for good, and a park
+/// written again meanwhile stays.
+pub async fn finish_handover_parked_claim(daemon_dir: &Path, session_path: &str) {
+    let _guard = MUTATIONS.lock().await;
+    let _ = std::fs::remove_file(claimed_file(&entry_file(daemon_dir, session_path)));
+}
+
+/// Puts a claimed park back as a park (a reopen that failed or was deferred). A claim an explicit close removed
+/// meanwhile stays removed, and a park written again meanwhile replaces the claimed one.
+pub async fn restore_handover_parked_claim(daemon_dir: &Path, session_path: &str) {
+    let _guard = MUTATIONS.lock().await;
+    let file = entry_file(daemon_dir, session_path);
+    let claimed = claimed_file(&file);
+    if file.exists() {
+        let _ = std::fs::remove_file(&claimed);
+    } else {
+        let _ = std::fs::rename(&claimed, &file);
+    }
 }
 
 /// `dropHandoverParkedSessionIfFileGone`.
@@ -254,7 +337,7 @@ pub async fn drop_handover_parked_session_if_file_gone(daemon_dir: &Path, sessio
     clear_handover_parked_session(daemon_dir, session_path).await;
 }
 
-/// The file-backed [`HandoverParkedStore`] over `<daemonDir>/handover-parked/*.json`.
+/// The file-backed [`HandoverParkedStore`] over `<daemonDir>/handover-parked/*.json` (`*.claimed` while a reopen runs).
 #[derive(Debug, Clone)]
 pub struct FileHandoverParkedStore {
     daemon_dir: PathBuf,
@@ -278,11 +361,26 @@ impl HandoverParkedStore for FileHandoverParkedStore {
             async move { clear_handover_parked_session(&self.daemon_dir, &session_path).await },
         )
     }
+    fn claim(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool> {
+        let dir = self.daemon_dir.clone();
+        let read = read.clone();
+        Box::pin(async move { claim_handover_parked_session(&dir, &read).await })
+    }
     fn drop_if_file_gone(&self, session_path: &str) -> BoxFuture<'_, ()> {
         let session_path = session_path.to_owned();
         Box::pin(async move {
             drop_handover_parked_session_if_file_gone(&self.daemon_dir, &session_path).await
         })
+    }
+    fn finish_claim(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, ()> {
+        let session_path = read.session_path.clone();
+        Box::pin(async move { finish_handover_parked_claim(&self.daemon_dir, &session_path).await })
+    }
+    fn restore(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, ()> {
+        let session_path = read.session_path.clone();
+        Box::pin(
+            async move { restore_handover_parked_claim(&self.daemon_dir, &session_path).await },
+        )
     }
 }
 
@@ -477,6 +575,132 @@ mod tests {
             .map(|parked| parked.session_path)
             .collect();
         assert_eq!(left, vec![live]);
+    }
+
+    fn claimed_of(dir: &Path, session_path: &str) -> PathBuf {
+        claimed_file(&entry_file(dir, session_path))
+    }
+
+    // Re-review MEDIUM 1: the claim compares typed records, so a stored park carrying a field this version does not
+    // know is still the park the pass read.
+    #[tokio::test]
+    async fn a_stored_park_with_a_field_this_version_does_not_know_is_still_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_raw(
+            dir.path(),
+            "/future.jsonl",
+            &json!({"sessionPath":"/future.jsonl","retainOnDisconnect":true,"hologram":{"depth":3}}),
+        );
+        let read = read_handover_parked_sessions(dir.path()).await;
+        assert_eq!(read.len(), 1);
+        assert!(claim_handover_parked_session(dir.path(), &read[0]).await);
+        assert!(!file.exists());
+    }
+
+    // Re-review MEDIUM 1: a park written again with other launch choices since the read is not claimed from the
+    // stale read.
+    #[tokio::test]
+    async fn a_stored_park_rewritten_with_other_choices_is_not_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parked = entry("/w/s.jsonl");
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        let read = read_handover_parked_sessions(dir.path()).await.remove(0);
+        parked.thinking_level = Some("high".into());
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(!claim_handover_parked_session(dir.path(), &read).await);
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![parked]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_park_an_explicit_close_cleared_after_the_read_is_not_claimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let parked = entry("/w/s.jsonl");
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        clear_handover_parked_session(dir.path(), "/w/s.jsonl").await;
+        assert!(!claim_handover_parked_session(dir.path(), &parked).await);
+    }
+
+    // Re-review MEDIUM 2: a claimed park is set aside, not deleted, so it is still a park for the next host until
+    // the claim ends.
+    #[tokio::test]
+    async fn a_claimed_park_stays_a_park_until_the_claim_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let parked = entry("/c.jsonl");
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        assert!(!file_of(dir.path(), "/c.jsonl").exists());
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![parked.clone()]
+        );
+        // The host died here: the next one reads the claimed park, claims it again and ends the claim.
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        finish_handover_parked_claim(dir.path(), "/c.jsonl").await;
+        assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restoring_a_claimed_park_puts_it_back_as_a_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let parked = entry("/r.jsonl");
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        restore_handover_parked_claim(dir.path(), "/r.jsonl").await;
+        assert!(file_of(dir.path(), "/r.jsonl").exists());
+        assert!(!claimed_of(dir.path(), "/r.jsonl").exists());
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![parked]
+        );
+    }
+
+    // Re-review MEDIUM 2: an explicit close during the reopen removes the claimed park, so the restore after a failed
+    // open cannot revive it.
+    #[tokio::test]
+    async fn an_explicit_close_removes_a_claimed_park_so_a_restore_cannot_revive_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let parked = entry("/closed.jsonl");
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        clear_handover_parked_session(dir.path(), "/closed.jsonl").await;
+        restore_handover_parked_claim(dir.path(), "/closed.jsonl").await;
+        assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
+        assert!(!file_of(dir.path(), "/closed.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn a_park_written_again_during_the_claim_replaces_the_claimed_one_on_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parked = entry("/again.jsonl");
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        parked.thinking_level = Some("high".into());
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        restore_handover_parked_claim(dir.path(), "/again.jsonl").await;
+        assert!(!claimed_of(dir.path(), "/again.jsonl").exists());
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![parked]
+        );
     }
 
     #[test]

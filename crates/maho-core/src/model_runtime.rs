@@ -536,6 +536,7 @@ impl ModelsAuth for RuntimeAuth {
             .map_err(models_error)?;
             Ok(result.map(|result| AuthResolution {
                 ambient: result.ambient,
+                request_time_auth: result.request_time_auth,
                 auth: crate::provider_api_key_auth::model_auth_to_result(result.auth),
                 env: result.env,
             }))
@@ -1926,6 +1927,20 @@ impl ModelRuntime {
         }
         result.aborted = result.aborted || signal.as_ref().is_some_and(AbortSignal::aborted);
         result
+    }
+    /// senpi `refreshIfConfigChanged` (senpi#7645): rebuilds every provider when models.json changed since this runtime
+    /// last read it; answers whether it did.
+    pub async fn refresh_if_config_changed(&mut self, options: ModelsRefreshOptions) -> bool {
+        let loaded = ModelConfig::load_with_migration(
+            self.models_path.as_deref(),
+            !crate::lockfile_policy::facts_lock_broker_enabled(),
+        )
+        .await;
+        if loaded.reads_same_file_as(&self.config.read().unwrap_or_else(|p| p.into_inner())) {
+            return false;
+        }
+        self.refresh(options).await;
+        true
     }
     /// senpi `reloadConfig`.
     pub async fn reload_config(&mut self) -> ModelsRefreshResult {
@@ -4475,6 +4490,7 @@ mod tests {
                 auth: Default::default(),
                 env: None,
                 source: Some("cloud chain".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -4547,6 +4563,7 @@ mod tests {
                     ),
                 ])),
                 source: Some("adc".into()),
+                request_time_auth: false,
             }))
         }
     }
@@ -4640,6 +4657,7 @@ mod tests {
                 },
                 env: None,
                 source: Some("ambient CLI".into()),
+                request_time_auth: false,
             }))
         }
     }

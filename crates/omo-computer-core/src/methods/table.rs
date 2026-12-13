@@ -11,18 +11,18 @@ use crate::observation::{Frame, Observation};
 use crate::params::{
     AdvanceClockParams, AppsOpenParams, AppsQuitParams, AxPerformParams, AxRefParams,
     AxSetValueParams, AxTargetParams, AxTypeTextParams, CancelParams, CaptureParams, ClickParams,
-    ClipboardWriteParams, ControlGrantParams, DragParams, DrillParams, ElementAtParams,
-    EmptyParams, HoldKeysParams, HoldMouseParams, KeyChordParams, KeyDownParams, KeyUpParams,
-    MenuItemsParams, MenuSelectParams, MouseDownParams, MouseUpParams, MoveParams, ObserveParams,
-    OpenSystemSurfaceParams, PasteParams, PressParams, RaiseWindowParams, ScrollParams,
-    SelectTextParams, SessionOpenParams, StopPathResumeParams, StopPathStartParams,
+    ClipboardWriteParams, ControlGrantParams, CursorTraceParams, DragParams, DrillParams,
+    ElementAtParams, EmptyParams, HoldKeysParams, HoldMouseParams, KeyChordParams, KeyDownParams,
+    KeyUpParams, MenuItemsParams, MenuSelectParams, MouseDownParams, MouseUpParams, MoveParams,
+    ObserveParams, OpenSystemSurfaceParams, PasteParams, PressParams, RaiseWindowParams,
+    ScrollParams, SelectTextParams, SessionOpenParams, StopPathResumeParams, StopPathStartParams,
     StopPathStopParams, SurfaceParams, TypeParams, TypeTextParams, WaitForParams,
     WindowFrameParams, WindowParams, WindowsParams, ZoomParams,
 };
 use crate::results::{
     AxNode, AxSnapshotText, AxTypeTextReply, CapabilitiesReply, CaptureReply, ClipboardContent,
-    ControlState, Diagnosis, DisplayInfo, ExecReply, MenuItems, ObserveReply, PointerPosition,
-    SessionOpened, StopPathStatus, WaitResult, WindowsReply,
+    ControlState, CursorTrace, Diagnosis, DisplayInfo, ExecReply, MenuItems, ObserveReply,
+    PointerPosition, SessionOpened, StopPathStatus, WaitResult, WindowsReply,
 };
 
 macro_rules! method_table {
@@ -132,6 +132,7 @@ method_table! {
     DisplayRelease = "display.release", Exec, SESSION, EmptyParams => ();
     DisplayResume = "display.resume", Exec, SESSION, EmptyParams => ();
     PreviewSubscribe = "preview.subscribe", Read, SESSION, EmptyParams => ();
+    PresenceCursorTrace = "presence.cursorTrace", Read, SESSION, CursorTraceParams => CursorTrace;
     StopPathStart = "stopPath.start", Exec, AUTHORITY, StopPathStartParams => StopPathStatus;
     StopPathStatus = "stopPath.status", Read, PUBLIC, EmptyParams => StopPathStatus;
     StopPathHeartbeat = "stopPath.heartbeat", Read, SESSION, EmptyParams => ();

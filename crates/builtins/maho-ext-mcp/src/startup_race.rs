@@ -39,7 +39,12 @@ pub async fn connect_and_refresh_mcp_catalog(
     entry.cache_refreshed_after_connect = true;
     let result = crate::catalog_cache::collect_server_catalog_for_cache_in(
         &entry.connection,
-        Duration::from_secs_f64(config.request_timeout_ms.unwrap_or(30000.0) / 1000.0),
+        Duration::from_secs_f64(
+            config
+                .request_timeout_ms
+                .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
+                / 1000.0,
+        ),
         &entry.config_hash,
         entry.agent_dir.as_deref(),
     )
@@ -70,7 +75,12 @@ pub async fn connect_and_refresh_mcp_catalog(
             crate::resources::ensure_mcp_resource_subscriptions(
                 client.clone(),
                 &catalog.resources,
-                Duration::from_secs_f64(config.request_timeout_ms.unwrap_or(30000.0) / 1000.0),
+                Duration::from_secs_f64(
+                    config
+                        .request_timeout_ms
+                        .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
+                        / 1000.0,
+                ),
             )
             .await;
             entry.cached_catalog = Some(catalog);
@@ -157,7 +167,12 @@ pub async fn connect_and_refresh_mcp_catalog_unlocked(
         }
         entry.cache_refreshed_after_connect = true;
     }
-    let timeout = Duration::from_secs_f64(config.request_timeout_ms.unwrap_or(30000.0) / 1000.0);
+    let timeout = Duration::from_secs_f64(
+        config
+            .request_timeout_ms
+            .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
+            / 1000.0,
+    );
     let result = crate::catalog_cache::collect_server_catalog_for_cache_in(
         &connection,
         timeout,

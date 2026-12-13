@@ -1,5 +1,7 @@
 use crate::schema::AskUserVariant;
-use maho_ext_api::{Question, QuestionAnswer, QuestionResponse, QuestionStatus};
+use maho_ext_api::{
+    Question, QuestionAnswer, QuestionResolvedBy, QuestionResponse, QuestionStatus,
+};
 use serde_json::{Map, Value, json};
 fn answer_body(answer: &QuestionAnswer) -> Option<String> {
     if !answer.selected.is_empty() {
@@ -50,6 +52,9 @@ pub fn format_result_details(
         }
     }
     let mut details = json!({"answers":answers,"status":status_name(response.status),"unanswered":response.unanswered.iter().map(|id|if variant==AskUserVariant::Claude{questions.iter().find(|question|question.id==*id).map_or(id.as_str(),|question|question.question.as_str())}else{id.as_str()}).collect::<Vec<_>>()});
+    if let Some(resolved_by) = response.resolved_by {
+        details["resolvedBy"] = resolved_by.as_str().into();
+    }
     if variant == AskUserVariant::Claude {
         details["questions"]=Value::Array(questions.iter().map(|question|json!({"id":question.id,"header":question.header,"question":question.question,"multiSelect":question.multi_select,"options":question.options.iter().map(|option|{let mut value=json!({"label":option.label});if let Some(description)=&option.description{value["description"]=description.clone().into();}value}).collect::<Vec<_>>()})).collect());
     }
@@ -100,14 +105,20 @@ pub fn format_result_text(response: &QuestionResponse, questions: &[Question]) -
     match response.status {
         QuestionStatus::Answered | QuestionStatus::CommentSubmitted => {
             let mut lines = Vec::new();
+            let typed_message = response.resolved_by == Some(QuestionResolvedBy::TypedMessage);
             if response.status == QuestionStatus::CommentSubmitted {
                 lines.push(format!(
-                    "The user responded: {}",
+                    "{}: {}",
+                    if typed_message {
+                        "The user answered with a message"
+                    } else {
+                        "The user responded"
+                    },
                     response.comment.as_deref().unwrap_or("").trim()
                 ));
             }
             lines.extend(answered_lines(response, questions));
-            if !response.unanswered.is_empty() {
+            if !typed_message && !response.unanswered.is_empty() {
                 lines.push(format!(
                     "Unanswered: {}",
                     response

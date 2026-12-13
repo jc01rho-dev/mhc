@@ -74,10 +74,20 @@ impl GoalRuntime {
                             })
                             .collect::<Vec<_>>()
                     });
-                wake_monitor
+                let mut monitor = wake_monitor
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .set_wake_source_count(source, count, &deadlines, wake_now(), question_idle_ms);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let change = monitor.set_wake_source_count(
+                    source,
+                    count,
+                    &deadlines,
+                    wake_now(),
+                    question_idle_ms,
+                );
+                if change == crate::monitor_continuation::WakeSourceChange::Drained {
+                    // senpi#5160: a wake-source drain resets the idle count.
+                    monitor.note_wake_drain();
+                }
             }),
             Arc::new(move |source, active| {
                 let mut monitor = hold_monitor
@@ -397,7 +407,18 @@ impl GoalRuntime {
                         );
                         monitor.record_settled_continuation_turn(&goal.id, messages, used_tools);
                         let tool_effect = monitor.record_tool_effect(messages);
-                        monitor.last_turn_progress = (tool_effect, human_input);
+                        monitor.last_turn_progress = (tool_effect.progress, human_input);
+                        let answered_monitor_wake = monitor.awaiting_monitor_wake_reply
+                            || messages
+                                .iter()
+                                .any(crate::continuation::is_monitor_notification);
+                        monitor.awaiting_monitor_wake_reply = false;
+                        monitor.record_idle_reply(
+                            messages,
+                            used_tools,
+                            tool_effect.new_effect || human_input,
+                            answered_monitor_wake,
+                        );
                     }
                 }
                 if route == crate::agent_end_continuation::GoalAgentEndRoute::ProviderFailure {

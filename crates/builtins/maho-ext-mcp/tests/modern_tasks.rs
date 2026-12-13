@@ -211,6 +211,12 @@ impl Script {
     }
 }
 
+/// The cooperative tasks/cancel is sent without being awaited (senpi#4376): wait for it to reach the
+/// script before reading the recorded calls.
+async fn sent_tasks_cancel(script: &Script) {
+    while script.next_call().await.method != "tasks/cancel" {}
+}
+
 /// A connected modern client (real era probe, `ModernHttpTransport` route) and the connection that owns it, so a
 /// request origin can name the physical client (upstream fakes `connection.client` instead).
 async fn connect(
@@ -490,6 +496,7 @@ async fn sends_tasks_cancel_and_clears_timers(reason: &str) {
             McpMrtrErrorCode::TaskTimeout
         }
     );
+    sent_tasks_cancel(&script).await;
     let calls = script.calls();
     assert_eq!(calls[1].method, "tasks/cancel");
     assert_eq!(calls[1].params["taskId"], "task-4195");
@@ -610,6 +617,7 @@ async fn terminates_input_required_tasks_without_a_presenter_never_fabricating_a
     clock.advance(400_000.0);
     let code = mrtr_code(within("the stopped call", pending).await.expect("join"));
     assert_eq!(code, McpMrtrErrorCode::ProcessingUnavailable);
+    sent_tasks_cancel(&script).await;
     assert_eq!(
         script.methods(),
         ["tools/call", "tasks/get", "tasks/cancel"]
@@ -633,7 +641,7 @@ async fn answers_through_the_presenter_once_per_task_input_key(kind: &str) {
     let clock = ManualClock::new();
     let input = task(
         "input_required",
-        json!({"inputRequests": {"question": form_input()}, "pollIntervalMs": 10}),
+        json!({"inputRequests": {"question": form_input()}, "pollIntervalMs": 250}),
     );
     let script = Script::start(
         vec![
@@ -677,14 +685,14 @@ async fn answers_through_the_presenter_once_per_task_input_key(kind: &str) {
     let first_poll = clock.next_scheduled(400_000.0);
     let pending = call_tool(&client, &clock, SDK_TIMEOUT, options);
     within("the first poll to be scheduled", first_poll).await;
-    let after_input = clock.next_scheduled(10.0);
+    let after_input = clock.next_scheduled(250.0);
     clock.advance(400_000.0);
     within("the poll after the input", after_input).await;
-    let after_duplicate = clock.next_scheduled(10.0);
-    clock.advance(10.0);
+    let after_duplicate = clock.next_scheduled(250.0);
+    clock.advance(250.0);
     // The repeated key is already answered and must not cause another tasks/update.
     within("the poll after the duplicate", after_duplicate).await;
-    clock.advance(10.0);
+    clock.advance(250.0);
     let result = within("the task result", pending)
         .await
         .expect("join")
@@ -808,6 +816,7 @@ async fn cancels_a_handle_even_when_abort_races_its_response_delivery() {
     .await
     .expect("join");
     assert_eq!(mrtr_code(result), McpMrtrErrorCode::Cancelled);
+    sent_tasks_cancel(&script).await;
     assert_eq!(
         script.methods().last().map(String::as_str),
         Some("tasks/cancel")
@@ -863,7 +872,7 @@ async fn uses_bounded_backoff_without_a_hint_and_adopts_a_changed_server_interva
             json!({"resultType": "task", "pollIntervalMs": Value::Null}),
         )),
         Some(task("working", json!({"pollIntervalMs": Value::Null}))),
-        Some(task("working", json!({"pollIntervalMs": 7}))),
+        Some(task("working", json!({"pollIntervalMs": 300}))),
         Some(task(
             "completed",
             json!({"result": {"content": [{"type": "text", "text": "task output"}], "isError": true}}),
@@ -878,16 +887,88 @@ async fn uses_bounded_backoff_without_a_hint_and_adopts_a_changed_server_interva
     let second = clock.next_scheduled(2000.0);
     clock.advance(1000.0);
     within("the second backoff", second).await;
-    let third = clock.next_scheduled(7.0);
+    let third = clock.next_scheduled(300.0);
     clock.advance(2000.0);
     within("the adopted interval", third).await;
-    clock.advance(7.0);
+    clock.advance(300.0);
     let result = within("the task result", pending)
         .await
         .expect("join")
         .expect("task completes");
     assert_eq!(result["isError"], true);
     within("every timer to clear", clock.settled()).await;
+    script.close();
+}
+
+/// Upstream 4376-task-lows.test.ts: "a server interval of 0 is polled no faster than the client floor"
+#[tokio::test(start_paused = true)]
+async fn a_server_interval_of_0_is_polled_no_faster_than_the_client_floor() {
+    let _frozen = freeze_time();
+    let clock = ManualClock::new();
+    let script = Script::start(
+        vec![
+            Some(task(
+                "working",
+                json!({"resultType": "task", "pollIntervalMs": 0}),
+            )),
+            Some(task("completed", json!({"result": final_payload()}))),
+        ],
+        TASKS,
+    )
+    .await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let (_connection, client) = connect(&script, root.path()).await;
+    let first_poll = clock.next_scheduled(250.0);
+    let pending = call_tool(&client, &clock, SDK_TIMEOUT, McpRequestOptions::default());
+    within("the floored poll to be scheduled", first_poll).await;
+    assert_eq!(script.calls().len(), 1);
+    clock.advance(250.0);
+    let result = within("the task result", pending)
+        .await
+        .expect("join")
+        .expect("task completes");
+    assert_eq!(result, final_payload());
+    assert_eq!(script.calls()[1].method, "tasks/get");
+    within("every timer to clear", clock.settled()).await;
+    script.close();
+}
+
+/// Upstream 4376-task-lows.test.ts: "Esc settles the call at once, without waiting for the server to answer
+/// tasks/cancel"
+#[tokio::test(start_paused = true)]
+async fn esc_settles_the_call_without_waiting_for_the_server_to_answer_tasks_cancel() {
+    let _frozen = freeze_time();
+    let clock = ManualClock::new();
+    let script = Script::start(
+        vec![Some(task("working", json!({"resultType": "task"}))), None],
+        TASKS,
+    )
+    .await;
+    let root = tempfile::tempdir().expect("tempdir");
+    let (_connection, client) = connect(&script, root.path()).await;
+    let caller = AbortSignal::default();
+    let (on_progress, worked) = on_working(Arc::default());
+    let pending = call_tool(
+        &client,
+        &clock,
+        SDK_TIMEOUT,
+        McpRequestOptions {
+            signal: Some(caller.clone()),
+            on_progress: Some(on_progress),
+            ..Default::default()
+        },
+    );
+    within("the working progress", worked)
+        .await
+        .expect("working progress");
+    caller.abort();
+    let code = mrtr_code(within("the cancelled call", pending).await.expect("join"));
+    assert_eq!(code, McpMrtrErrorCode::Cancelled);
+    sent_tasks_cancel(&script).await;
+    let calls = script.calls();
+    let cancel = calls.last().expect("the tasks/cancel call");
+    assert_eq!(cancel.method, "tasks/cancel");
+    assert_eq!(cancel.params["taskId"], "task-4195");
     script.close();
 }
 
@@ -949,6 +1030,7 @@ async fn a_stalled_poll_has_its_own_request_timeout_and_cancels_the_task_without
         as_mcp_mrtr_error(&error).map(|error| error.code),
         Some(McpMrtrErrorCode::TransportFailed)
     );
+    sent_tasks_cancel(&script).await;
     assert_eq!(
         script.methods(),
         ["tools/call", "tasks/get", "tasks/cancel"]
@@ -1031,7 +1113,6 @@ async fn the_cap_interrupts_pending_task_consent_without_leaking_its_timers() {
 
 /// Upstream: "routes task %s and displays status through the tool row"
 async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
-    let _frozen = freeze_time();
     let id = "synthetic-task";
     let working = json!({
         "taskId": id,
@@ -1097,6 +1178,9 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         output_guard: None,
         request_origin: None,
     };
+    // senpi#4376 floors a 0 hint at 250ms. call_mcp_tool polls on the tokio-backed elapsed clock, which no test
+    // clock can drive, so this test runs on real time: the floored poll elapses by itself, with no ordering race
+    // between an explicit advance and the moment the poll's deadline is taken.
     let result = within(
         "the tool call",
         call_mcp_tool(&entry, json!({}), "fixture", &caller, Some(&on_update)),
@@ -1118,6 +1202,11 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
         updates[0].contains(&format!("MCP task {id}: working - processing batch")),
         "{updates:?}"
     );
+    // senpi#4376: a task status line is not a progress counter.
+    assert!(!updates[0].contains("progress 0"), "{updates:?}");
+    if mode != "complete" {
+        sent_tasks_cancel(&script).await;
+    }
     let calls = script.calls();
     let followup = &calls[1];
     assert_eq!(
@@ -1150,12 +1239,12 @@ async fn routes_task_and_displays_status_through_the_tool_row(mode: &str) {
     script.close();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn routes_task_complete_and_displays_status_through_the_tool_row() {
     routes_task_and_displays_status_through_the_tool_row("complete").await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn routes_task_abort_and_displays_status_through_the_tool_row() {
     routes_task_and_displays_status_through_the_tool_row("abort").await;
 }

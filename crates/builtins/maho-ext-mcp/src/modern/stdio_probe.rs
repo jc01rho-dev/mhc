@@ -19,6 +19,12 @@ use std::{
 /// How long a stdio child gets to answer discovery (at most a quarter of the connect timeout).
 pub const STDIO_PROBE_MS: u64 = 2_000;
 
+/// How long the probe waits for the discovery answer: the probe window, at most a quarter of the connect timeout.
+/// Dispatch budgets the silent-initialize wait from the same window.
+pub fn stdio_probe_window(timeout: Duration, probe_ms: Option<u64>) -> Duration {
+    Duration::from_millis(probe_ms.unwrap_or(STDIO_PROBE_MS)).min(timeout / 4)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StdioProbeResult {
     /// The client now speaks the modern wire at this version.
@@ -37,7 +43,7 @@ pub async fn probe_stdio_transport(
     server_name: &str,
     probe_ms: Option<u64>,
 ) -> Result<StdioProbeResult, McpError> {
-    let wait = Duration::from_millis(probe_ms.unwrap_or(STDIO_PROBE_MS)).min(timeout / 4);
+    let wait = stdio_probe_window(timeout, probe_ms);
     let outcome = probe_stdio_era(|request| client.probe_exchange(request, wait), options).await;
     let log = |level: &str, message: &str| {
         let _ = logger

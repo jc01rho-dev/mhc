@@ -18,6 +18,7 @@ fn js_string(value: &Value) -> String {
         value => value.to_string(),
     }
 }
+pub const ANSWERED_WITH_MESSAGE: &str = "answered with your message";
 pub fn call_headers(args: &Value) -> String {
     args.get("questions").and_then(Value::as_array).map_or_else(
         || "Question".into(),
@@ -56,6 +57,11 @@ pub fn result_text(result: &Value) -> String {
         }
         if let Some(unanswered) = details.get("unanswered").and_then(Value::as_array) {
             summary.push_str(&format!("; {} unanswered", unanswered.len()));
+        }
+        if details.get("resolvedBy").and_then(Value::as_str)
+            == Some(crate::typed_message::TYPED_MESSAGE)
+        {
+            summary = ANSWERED_WITH_MESSAGE.to_owned();
         }
         if !summary.is_empty() {
             lines.push(summary);

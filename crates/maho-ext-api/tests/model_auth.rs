@@ -82,6 +82,7 @@ impl ModelRegistry for ScopedRegistry {
                 "failed" => Err("provider auth rejected".into()),
                 _ => Ok(Some(maho_ai::models::AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: maho_ai::models::ProviderAuthResult {
                         api_key: Some("synthetic-key".into()),
                         headers: Some([("remove".into(), None)].into()),
@@ -131,6 +132,7 @@ impl ModelRegistry for ScopedRegistry {
                 upstream_model_id: Some(format!("upstream-{}", model.id)),
                 service_tier: Some(maho_ai::types::ServiceTierPreference::Flex),
                 env: Some([("FIXTURE".into(), model.id.clone())].into()),
+                request_time_auth: false,
             })
         })
     }

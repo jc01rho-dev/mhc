@@ -26,6 +26,9 @@ const USAGE: &str = "usage: {app} host session <command> [--socket <path>] [--rp
   abort <ref>
   read <ref> [--tail <N>] [--since <entryId>] [--messages]
   state <ref>
+  accounts <ref>
+  logout <ref> <provider>
+  remove-account <ref> <provider> <name>
   list
   wait <ref> [--until idle|done] [--timeout <ms>]
 
@@ -72,6 +75,18 @@ pub enum HostSessionCommand {
     State {
         reference: String,
     },
+    Accounts {
+        reference: String,
+    },
+    Logout {
+        reference: String,
+        provider: String,
+    },
+    RemoveAccount {
+        reference: String,
+        provider: String,
+        name: String,
+    },
     List,
     Wait {
         reference: String,
@@ -87,8 +102,21 @@ pub struct ParsedHostSessionArgs {
     pub key_root: Option<String>,
 }
 
-const ACTIONS: [&str; 11] = [
-    "open", "close", "unload", "model", "prompt", "steer", "abort", "read", "state", "list", "wait",
+const ACTIONS: [&str; 14] = [
+    "open",
+    "close",
+    "unload",
+    "model",
+    "prompt",
+    "steer",
+    "abort",
+    "read",
+    "state",
+    "accounts",
+    "logout",
+    "remove-account",
+    "list",
+    "wait",
 ];
 
 pub fn parse_host_session_args(args: &[String]) -> Result<ParsedHostSessionArgs, String> {
@@ -140,7 +168,8 @@ pub fn parse_host_session_args(args: &[String]) -> Result<ParsedHostSessionArgs,
     }
     let count = match action {
         "open" | "list" => 0,
-        "model" | "prompt" | "steer" => 2,
+        "remove-account" => 3,
+        "model" | "prompt" | "steer" | "logout" => 2,
         _ => 1,
     };
     if positional.len() != count {
@@ -187,6 +216,16 @@ pub fn parse_host_session_args(args: &[String]) -> Result<ParsedHostSessionArgs,
         "close" => HostSessionCommand::Close { reference },
         "abort" => HostSessionCommand::Abort { reference },
         "state" => HostSessionCommand::State { reference },
+        "accounts" => HostSessionCommand::Accounts { reference },
+        "logout" => HostSessionCommand::Logout {
+            reference,
+            provider: positional[1].clone(),
+        },
+        "remove-account" => HostSessionCommand::RemoveAccount {
+            reference,
+            provider: positional[1].clone(),
+            name: positional[2].clone(),
+        },
         "list" => HostSessionCommand::List,
         "unload" => {
             let children = match values.get("--children").map_or("refuse", String::as_str) {
@@ -397,6 +436,23 @@ fn into_action(
             messages,
         },
         HostSessionCommand::State { reference } => HostSessionAction::State { reference },
+        HostSessionCommand::Accounts { reference } => HostSessionAction::Accounts { reference },
+        HostSessionCommand::Logout {
+            reference,
+            provider,
+        } => HostSessionAction::Logout {
+            reference,
+            provider,
+        },
+        HostSessionCommand::RemoveAccount {
+            reference,
+            provider,
+            name,
+        } => HostSessionAction::RemoveAccount {
+            reference,
+            provider,
+            name,
+        },
         HostSessionCommand::List => HostSessionAction::List,
         HostSessionCommand::Wait { reference, wait } => HostSessionAction::Wait { reference, wait },
     }))
@@ -606,6 +662,40 @@ mod tests {
                     thinking
                 }
             );
+        }
+    }
+
+    // senpi#7900: the account verbs take the reference, then the provider (and the account name to remove).
+    #[test]
+    fn parses_the_account_commands() {
+        assert_eq!(
+            parse(&["accounts", "ref"]).command,
+            HostSessionCommand::Accounts {
+                reference: "ref".into()
+            }
+        );
+        assert_eq!(
+            parse(&["logout", "ref", "openai"]).command,
+            HostSessionCommand::Logout {
+                reference: "ref".into(),
+                provider: "openai".into()
+            }
+        );
+        assert_eq!(
+            parse(&["remove-account", "ref", "openai", "work"]).command,
+            HostSessionCommand::RemoveAccount {
+                reference: "ref".into(),
+                provider: "openai".into(),
+                name: "work".into()
+            }
+        );
+        for args in [
+            &["accounts"][..],
+            &["logout", "ref"],
+            &["remove-account", "ref", "openai"],
+            &["remove-account", "ref", "openai", "work", "extra"],
+        ] {
+            assert!(parse_host_session_args(&argv(args)).is_err(), "{args:?}");
         }
     }
 

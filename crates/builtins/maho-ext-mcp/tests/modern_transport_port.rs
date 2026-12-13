@@ -92,6 +92,7 @@ fn sse_response(body: Body) -> Response {
 fn client_info() -> ModernClientInfo {
     ModernClientInfo {
         name: "senpi".into(),
+        title: None,
         version: "test".into(),
     }
 }
@@ -499,8 +500,10 @@ async fn reports_http_and_malformed_response_failures(
 #[tokio::test]
 async fn reports_http_503_failures_through_send() {
     reports_http_and_malformed_response_failures(|| {
+        // `Retry-After: 0`: the resends of a 503 happen at once instead of after the real 250 ms and 1 s waits.
         Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("Retry-After", "0")
             .body(Body::from("unavailable"))
             .unwrap()
     })
@@ -537,42 +540,61 @@ async fn reports_sse_eof_before_the_response_through_send() {
     .await;
 }
 
-/// transport.test.ts "delivers JSON-RPC errors as messages rather than transport errors": an HTTP 400 carrying a
-/// JSON-RPC error is a message (code kept, data and remote text stripped), never a transport failure.
+/// transport.test.ts "delivers JSON-RPC errors as messages rather than transport errors (%s)" (MCP conformance
+/// D-26): an HTTP 400 carrying a JSON-RPC error is a message, never a transport failure. The server's `data` never
+/// survives; its message does only for an open operation, never for one that sent a private answer.
 #[tokio::test]
 async fn delivers_json_rpc_errors_as_messages_rather_than_transport_errors() {
-    let (router, _requests) = recording(|| {
-        json_response(
-            StatusCode::BAD_REQUEST,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "error": {"code": -32022, "message": "REMOTE_ERROR_CANARY", "data": {"supported": ["PRIVATE_DATA_CANARY"]}},
-            }),
-        )
-    });
-    let (url, stop) = serve(router).await;
-    let client = transport(url, &[], None);
-    let delivered = Mutex::new(Vec::new());
-    let on_message = |message: Value| delivered.lock().unwrap().push(message);
+    for private in [false, true] {
+        let (router, mut requests) = recording(|| {
+            json_response(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": {"code": -32022, "message": "REMOTE_ERROR_CANARY", "data": {"supported": ["PRIVATE_DATA_CANARY"]}},
+                }),
+            )
+        });
+        let (url, stop) = serve(router).await;
+        let client = transport(url, &[], None);
+        let delivered = Mutex::new(Vec::new());
+        let on_message = |message: Value| delivered.lock().unwrap().push(message);
+        let mut params = json!({});
+        if private {
+            params[maho_ext_mcp::modern::diagnostics::MODERN_PRIVACY_KEY] = json!(true);
+        }
 
-    let reply = client
-        .send(
-            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
-            None,
-            &on_message,
-        )
-        .await
-        .expect("not a transport error")
-        .expect("the error is delivered as the reply message");
+        let reply = client
+            .send(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params}),
+                None,
+                &on_message,
+            )
+            .await
+            .expect("not a transport error")
+            .expect("the error is delivered as the reply message");
 
-    assert_eq!(reply["jsonrpc"], "2.0");
-    assert_eq!(reply["id"], 1);
-    assert_eq!(reply["error"]["code"], -32022);
-    assert!(reply["error"].get("data").is_none());
-    assert!(!reply.to_string().contains("CANARY"));
-    assert!(delivered.lock().unwrap().is_empty());
-    let _ = stop.send(());
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["error"]["code"], -32022);
+        assert!(!reply.to_string().contains("PRIVATE_DATA_CANARY"));
+        if private {
+            assert!(!reply.to_string().contains("CANARY"));
+        } else {
+            assert_eq!(reply["error"]["message"], "REMOTE_ERROR_CANARY");
+        }
+        assert!(delivered.lock().unwrap().is_empty());
+        // The privacy mark is local: it never reaches the wire.
+        let sent = requests.recv().await.expect("the request reached the stub");
+        assert!(
+            !sent
+                .body
+                .to_string()
+                .contains(maho_ext_mcp::modern::diagnostics::MODERN_PRIVACY_KEY)
+        );
+        let _ = stop.send(());
+    }
 }
 
 /// transport.test.ts "aborts active POSTs on close and invokes onclose only once". Rust has no `close`: dropping
@@ -716,4 +738,110 @@ async fn http_401_maps_to_an_auth_error() {
 #[tokio::test]
 async fn http_403_maps_to_an_auth_error() {
     status_maps_to_auth_error(StatusCode::FORBIDDEN).await;
+}
+
+/// modern-error-surface.test.ts "names the HTTP status of a failed modern request" (MCP conformance D-26): an HTTP
+/// failure without a JSON-RPC body names its status; a short text body is kept only for an open operation.
+#[tokio::test]
+async fn names_the_http_status_of_a_failed_modern_request() {
+    for private in [false, true] {
+        let (router, _requests) = recording(|| {
+            // A 429 is resent (the request cannot have run); `Retry-After: 0` keeps those resends immediate.
+            Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header("Content-Type", "text/plain")
+                .header("Retry-After", "0")
+                .body(Body::from("slow down"))
+                .unwrap()
+        });
+        let (url, stop) = serve(router).await;
+        let client = transport(url, &[], None);
+        let mut params = json!({"name": "fixture"});
+        if private {
+            params[maho_ext_mcp::modern::diagnostics::MODERN_PRIVACY_KEY] = json!(true);
+        }
+        let failure = client
+            .send(
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}),
+                None,
+                &|_| {},
+            )
+            .await
+            .expect_err("send rejects");
+        let error = as_mcp_mrtr_error(&failure).expect("an MRTR failure");
+        assert_eq!(error.code, McpMrtrErrorCode::TransportFailed);
+        assert_eq!(error.http_status, Some(429));
+        assert_eq!(
+            error.remote_message.as_deref(),
+            (!private).then_some("slow down")
+        );
+        let _ = stop.send(());
+    }
+}
+
+/// senpi#7856: a modern POST the server refused before running it (503) is resent, after the server's own
+/// `Retry-After`, and its answer is delivered.
+#[tokio::test]
+async fn a_read_only_request_refused_with_503_is_resent_after_retry_after() {
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = attempts.clone();
+    let (router, mut requests) = recording(move || {
+        if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("Content-Type", "text/plain")
+                .header("Retry-After", "0")
+                .body(Body::from("busy"))
+                .unwrap()
+        } else {
+            json_response(StatusCode::OK, complete_result())
+        }
+    });
+    let (url, stop) = serve(router).await;
+    let client = transport(url, &[], None);
+    let reply = client
+        .send(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            None,
+            &|_| {},
+        )
+        .await
+        .expect("the resend succeeds");
+    assert!(reply.is_some());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(next(&mut requests).await.body["method"], "tools/list");
+    assert_eq!(next(&mut requests).await.body["method"], "tools/list");
+    let _ = stop.send(());
+}
+
+/// A failed event-stream response never ends on its own, so it is reported by status without being read as text.
+#[tokio::test]
+async fn a_failed_event_stream_response_is_reported_without_reading_its_body() {
+    let (router, _requests) = recording(|| {
+        Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .header("Content-Type", "text/event-stream")
+            .body(Body::from_stream(futures::stream::pending::<
+                Result<Bytes, std::io::Error>,
+            >()))
+            .unwrap()
+    });
+    let (url, stop) = serve(router).await;
+    let client = transport(url, &[], None);
+    let failure = tokio::time::timeout(
+        WAIT,
+        client.send(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fixture"}}),
+            None,
+            &|_| {},
+        ),
+    )
+    .await
+    .expect("the failure is reported without waiting for the body")
+    .expect_err("send rejects");
+    let error = as_mcp_mrtr_error(&failure).expect("an MRTR failure");
+    assert_eq!(error.code, McpMrtrErrorCode::TransportFailed);
+    assert_eq!(error.http_status, Some(500));
+    assert_eq!(error.remote_message, None);
+    let _ = stop.send(());
 }

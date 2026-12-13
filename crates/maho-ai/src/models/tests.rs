@@ -936,6 +936,7 @@ fn keyed_auth(key: &'static str) -> Arc<dyn ModelsAuth> {
             Box::pin(async move {
                 Ok(Some(AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ProviderAuthResult {
                         api_key: Some(explicit.unwrap_or_else(|| key.to_owned())),
                         ..Default::default()
@@ -1633,6 +1634,7 @@ async fn passes_caller_signals_to_provider_auth_callbacks() {
                 received.lock().expect("received").push(signal);
                 Ok(Some(AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ProviderAuthResult {
                         api_key: Some("resolved".into()),
                         ..Default::default()
@@ -1688,6 +1690,7 @@ async fn stops_waiting_for_non_cooperative_auth_callbacks() {
                 let _ = rx.wait_for(|open| *open).await;
                 Ok(Some(AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ProviderAuthResult {
                         api_key: Some("key".into()),
                         ..Default::default()
@@ -1771,6 +1774,7 @@ async fn uses_explicit_request_api_key_and_env_during_provider_auth_resolution()
                     .collect();
                 Ok(Some(AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ProviderAuthResult {
                         api_key: Some(key),
                         base_url: Some(format!("https://example.test/{account}")),
@@ -1900,6 +1904,7 @@ async fn merges_resolved_auth_into_stream_options_explicit_options_win_per_field
                 .collect();
                 Ok(Some(AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ProviderAuthResult {
                         api_key: Some("resolved-key".into()),
                         headers: Some(headers),
@@ -2015,6 +2020,7 @@ async fn adds_model_headers_only_for_model_auth_and_transforms_assembled_headers
             Box::pin(async move {
                 Ok(key.map(|key| AuthResolution {
                     ambient: false,
+                    request_time_auth: false,
                     auth: ProviderAuthResult {
                         api_key: Some(key),
                         ..Default::default()

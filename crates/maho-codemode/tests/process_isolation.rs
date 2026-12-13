@@ -91,16 +91,9 @@ fn footprint_ceiling_does_not_require_gc_and_recycles_only_when_idle() {
     assert_eq!(next["memory"]["recycled"], true);
 }
 
-#[test]
-fn crash_replacement_is_announced_on_exactly_one_result() {
-    let mut host = JavaScriptProcessMemoryHost::new(thresholds());
-    host.mark_restarted("exit code 9");
-    host.worker_lost();
-    let first = host.settled(json!({"type":"result"}));
-    let second = host.settled(json!({"type":"result"}));
-    assert_eq!(first["kernelState"], "restarted");
-    assert!(second.get("kernelState").is_none());
-}
+// senpi#8106 moved the crashed-child notice to `JsGlobalsLifecycle`; its one-result contract is
+// `a_worker_lost_with_nothing_defined_stays_silent_unless_process_mode_asks` there, and end to end
+// `direct_process_preserves_state_and_replaces_crashed_child` below.
 
 #[tokio::test]
 async fn process_start_failure_never_downgrades_to_inline() {
@@ -193,6 +186,8 @@ async fn direct_process_preserves_state_and_replaces_crashed_child() {
     let replaced = cell(&kernel, "replaced", "typeof processMarker").await;
     assert_eq!(replaced["valueRepr"], "\"undefined\"");
     assert_eq!(replaced["kernelState"], "restarted");
+    // senpi#8106: the crashed child's globals are named in the notice and in `lostGlobals`.
+    assert_eq!(replaced["lostGlobals"], json!(["processMarker"]));
     let next = cell(&kernel, "next", "1+1").await;
     assert!(next.get("kernelState").is_none());
     kernel.close().await.expect("close");

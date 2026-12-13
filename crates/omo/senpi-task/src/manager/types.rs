@@ -383,6 +383,10 @@ impl Default for ManagerConfig {
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub type TraceparentFor = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+/// The DAG layer's check on a message to a workflow child (its owner stamp and task id): the reason
+/// the child no longer takes messages, or `None` when it does.
+pub type DagSendGate =
+    Arc<dyn Fn(&crate::shared::DagTaskOwner, &str) -> Option<String> + Send + Sync>;
 pub type PausedChildCallback =
     Arc<dyn Fn(&TaskRecord, &crate::pause::ports::RunPauseOwner, u64) + Send + Sync>;
 

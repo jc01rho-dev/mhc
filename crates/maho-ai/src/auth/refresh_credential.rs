@@ -110,6 +110,7 @@ mod tests {
                 },
                 env: None,
                 source: Some("KEY".into()),
+                request_time_auth: false,
             }))
         }
     }

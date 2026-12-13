@@ -47,6 +47,8 @@ pub struct ServerConnection {
     readiness: Mutex<Option<crate::elicitation::McpFormReadiness>>,
     /// Upstream `#renegotiatingForms` single flight.
     renegotiating_forms: std::sync::atomic::AtomicBool,
+    /// Upstream `#era`: outlives renew(), so later connects skip the era probe while it holds (D-36).
+    era: Arc<crate::modern::era_memory::McpEraMemory>,
 }
 impl ServerConnection {
     /// The resolved configuration this connection opens transports from.
@@ -99,6 +101,7 @@ impl ServerConnection {
             form_readiness: Mutex::new(None),
             readiness: Mutex::new(None),
             renegotiating_forms: std::sync::atomic::AtomicBool::new(false),
+            era: Arc::default(),
         })
     }
     pub fn set_project_policy(&self, resolve: crate::transport::ProjectPolicyResolver) {
@@ -492,6 +495,7 @@ impl ServerConnection {
                         .clone();
                     transport.form_readiness = self.form_readiness_provider();
                     transport.elicitation_enabled = self.elicitation_enabled();
+                    transport.era = Some(self.era.clone());
                     Arc::new(transport)
                 }
                 Err(error) => {

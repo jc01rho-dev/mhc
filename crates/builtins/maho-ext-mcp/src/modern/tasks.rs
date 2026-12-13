@@ -13,6 +13,9 @@ use std::collections::BTreeSet;
 pub const MCP_TASK_EXTENSION: &str = "io.modelcontextprotocol/tasks";
 pub const MCP_TASK_TIMEOUT_ENV: &str = "SENPI_MCP_TASK_TIMEOUT_MS";
 const DEFAULT_TASK_TIMEOUT_MS: f64 = 30.0 * 60_000.0;
+/// A server interval below this (0 included) would poll tasks/get back to back and redraw the tool row
+/// each time (senpi#4376).
+const MIN_TASK_POLL_INTERVAL_MS: f64 = 250.0;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("SENPI_MCP_TASK_TIMEOUT_MS must be a positive integer no greater than 2147483647.")]
@@ -230,7 +233,8 @@ pub async fn follow_mcp_task(
             let poll = task
                 .get("pollIntervalMs")
                 .and_then(Value::as_f64)
-                .unwrap_or(backoff);
+                .unwrap_or(backoff)
+                .max(MIN_TASK_POLL_INTERVAL_MS);
             mcp_abortable_delay(
                 options.clock,
                 poll.min(deadline - options.clock.now()),
@@ -262,8 +266,11 @@ pub async fn follow_mcp_task(
         Err(error) => {
             // A changed owner/credential must never send a task operation with somebody else's authority.
             if !terminal && error.code != McpMrtrErrorCode::ContextChanged {
-                // Cancellation is cooperative; retain the original failure even if disconnected.
-                let _ = (options.send)("tasks/cancel", json!({"taskId": id}), None).await;
+                // Cancellation is cooperative and the client may drop the task once it is sent: the caller
+                // does not wait for the server's answer (a stalled server would hold an Esc for the whole
+                // request timeout), and a failed send keeps the original failure (senpi#4376).
+                let cancel = (options.send)("tasks/cancel", json!({"taskId": id}), None);
+                drop(tokio::spawn(cancel));
             }
             if cap.is_aborted() {
                 Err(timeout_error)

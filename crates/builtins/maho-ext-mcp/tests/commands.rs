@@ -47,7 +47,11 @@ fn argument_completions_filter_the_upstream_subcommand_list() {
         complete_mcp_subcommands("auth"),
         vec!["auth", "auth-start", "auth-complete"]
     );
-    assert_eq!(complete_mcp_subcommands("").len(), 11);
+    assert_eq!(complete_mcp_subcommands("").len(), 12);
+    assert_eq!(
+        complete_mcp_subcommands("lo"),
+        vec!["logs", "login", "logout"]
+    );
     assert!(complete_mcp_subcommands("x").is_empty());
 }
 
@@ -473,6 +477,30 @@ async fn auth_without_ui_gives_the_headless_hint_and_unknown_servers_fail() {
             NotificationType::Error
         )
     );
+}
+
+// commands.test.ts "runs /mcp login through the same flow as /mcp auth" (audit D-58).
+#[tokio::test]
+async fn login_runs_the_same_flow_as_auth() {
+    let root = tempfile::tempdir().unwrap();
+    let host = host(root.path(), serde_json::json!({"remote": {"type": "http", "url": "https://example.test/mcp", "enabled": false}})).await;
+    let auth_ui = Arc::new(RecordingUi::default());
+    let login_ui = Arc::new(RecordingUi::default());
+    run(
+        "auth remote",
+        &context(auth_ui.clone(), root.path(), false),
+        &host,
+    )
+    .await;
+    run(
+        "login remote",
+        &context(login_ui.clone(), root.path(), false),
+        &host,
+    )
+    .await;
+    let auth_message = last(&auth_ui);
+    assert!(!auth_message.0.contains("Unknown /mcp subcommand"));
+    assert_eq!(last(&login_ui), auth_message);
 }
 
 // token-store-per-server / oauth-headless "logout clears credentials so the next use needs auth again".
