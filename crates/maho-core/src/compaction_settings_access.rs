@@ -171,7 +171,7 @@ impl CompactionTokenField {
 
 fn default_token_setting(field: CompactionTokenField) -> i64 {
     match field {
-        CompactionTokenField::ReserveTokens => 16384,
+        CompactionTokenField::ReserveTokens => 32768,
         CompactionTokenField::KeepRecentTokens => 20000,
     }
 }
@@ -266,7 +266,7 @@ mod tests {
     fn token_budgets_fall_back_to_the_built_in_defaults() {
         assert_eq!(
             compaction_reserve_tokens(None, None).expect("reserve"),
-            16384
+            32768
         );
         assert_eq!(
             compaction_keep_recent_tokens(None, None).expect("keep"),
