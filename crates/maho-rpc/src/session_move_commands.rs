@@ -232,6 +232,9 @@ pub fn validate_move_request(command: &Value) -> Result<(), String> {
         }
         return Ok(());
     }
+    if op == "copy" {
+        return validate_copy(command);
+    }
     if !bundle::is_move_id(&command["moveId"]) {
         return Err("moveId must be a plain id.".into());
     }
@@ -354,6 +357,38 @@ pub fn validate_move_request(command: &Value) -> Result<(), String> {
     Ok(())
 }
 
+const PLAIN_ID_RULE: &str =
+    "a letter or digit, then letters, digits, '.', '_' or '-', at most 128 characters";
+
+/// senpi `parseCopy` (senpi#5889): the session file to copy, a plain id for the copy and, if given, the absolute
+/// folder it lands in.
+fn validate_copy(command: &Value) -> Result<(), String> {
+    if command["sessionPath"]
+        .as_str()
+        .is_none_or(|path| path.trim().is_empty())
+    {
+        return Err("copy needs sessionPath, the session file to copy.".into());
+    }
+    if !bundle::is_plain_id(&command["sessionId"]) {
+        return Err(format!("sessionId must be a plain id: {PLAIN_ID_RULE}."));
+    }
+    // `fork_from` applies the stricter rule (senpi#5930): an id ending in `.`, `_` or `-` passes the plain-id rule but
+    // fails there after the target folder was created. Refused here instead, before anything is written.
+    if !command["sessionId"]
+        .as_str()
+        .is_some_and(maho_core::session_manager::is_valid_session_id)
+    {
+        return Err("sessionId must end with a letter or digit.".into());
+    }
+    if command.get("sessionDir").is_some_and(|dir| {
+        dir.as_str()
+            .is_none_or(|dir| dir.trim().is_empty() || !Path::new(dir).has_root())
+    }) {
+        return Err("sessionDir must be an absolute path.".into());
+    }
+    Ok(())
+}
+
 async fn session_dir_refusal(session_dir: Option<&str>) -> Option<&'static str> {
     let dir = session_dir?;
     let mut cur = Path::new(dir);
@@ -399,11 +434,11 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
         return refusal_with_extra(command, "invalid_move_request", &error, None);
     }
     let op = command["op"].as_str().unwrap_or_default();
-    if op != "import" && op != "identity" && !bundle::is_move_id(&command["moveId"]) {
+    if !matches!(op, "import" | "identity" | "copy") && !bundle::is_move_id(&command["moveId"]) {
         return refusal_with_extra(
             command,
             "invalid_move_request",
-            "moveId must be a plain id: a letter or digit, then letters, digits, '.', '_' or '-', at most 128 characters.",
+            &format!("moveId must be a plain id: {PLAIN_ID_RULE}."),
             None,
         );
     }
@@ -684,6 +719,30 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
                 .await?;
                 Ok(json!({"ownership":"moved"}))
             }
+            "copy" => {
+                // senpi#5889: the copy lands in `sessionDir`, or in this host's session folder for the source's
+                // working directory.
+                let source = ordered_real_path(text(command, "sessionPath")?).await;
+                let session_dir = command
+                    .get("sessionDir")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let copied = maho_core::session_move::copy::copy_session_as(
+                    maho_core::session_move::copy::CopySessionOptions {
+                        source_file: &source,
+                        session_id: command["sessionId"].as_str().unwrap_or_default(),
+                        session_dir: &|cwd: &str| -> String {
+                            session_dir.clone().unwrap_or_else(|| {
+                                maho_core::session_manager::get_default_session_dir_with(
+                                    cwd, agent_dir,
+                                )
+                            })
+                        },
+                    },
+                )
+                .await?;
+                Ok(json!({"session_id": copied.session_id, "session_path": copied.session_path}))
+            }
             _ => Err("invalid_move_request: invalid move operation".into()),
         }
     }
@@ -693,7 +752,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             json!({"id":command["id"],"type":"response","command":"move_session","success":true,"data":data})
         }
         Err(error) => {
-            let (code, detail) = refusal_for(&error);
+            let (code, detail) = refusal_for(&error, op);
             let extra = if code == "move_fenced" {
                 landed_when_fenced(&ledger, &error).await
             } else {
@@ -704,10 +763,22 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
     }
 }
 
+/// The `session_held` detail for the ops that take the move lock but make no export (`finish`, `revoke`) when every
+/// holder is this host's own process: the lock refusal changed nothing (senpi#8284 review).
+pub const HELD_HERE_STILL_STOPPING_NOTHING_CHANGED: &str = "This session has not finished stopping on this host, so nothing was changed. Send the same request again in a moment.";
+
 /// The wire code and detail a failed move step is refused with. The move core's `ESESSIONHELD` is the wire's
-/// `session_held` (senpi `RENAMED_CODES`); its detail is the message after the core code.
-fn refusal_for(error: &str) -> (&str, &str) {
+/// `session_held` (senpi `RENAMED_CODES`); its detail is the message after the core code, except that the
+/// still-stopping detail names what `op` left undone (senpi `refusalDetail(cause, op)`).
+fn refusal_for<'a>(error: &'a str, op: &str) -> (&'a str, &'a str) {
     if let Some(detail) = error.strip_prefix("ESESSIONHELD: ") {
+        let detail = if op != "export"
+            && detail == maho_core::session_move::session_lock::HELD_HERE_STILL_STOPPING
+        {
+            HELD_HERE_STILL_STOPPING_NOTHING_CHANGED
+        } else {
+            detail
+        };
         return (crate::session_held::RPC_ERROR_SESSION_HELD, detail);
     }
     let code = error
@@ -804,27 +875,44 @@ mod tests {
     fn a_session_this_host_still_holds_is_refused_session_held_with_the_still_stopping_detail() {
         let error = format!("ESESSIONHELD: {HELD_HERE_STILL_STOPPING}");
         assert_eq!(
-            refusal_for(&error),
+            refusal_for(&error, "export"),
             ("session_held", HELD_HERE_STILL_STOPPING)
         );
     }
 
+    // senpi 6593-export-held-here-stopping.test.ts (#8284 review): `finish` and `revoke` take the same move lock; refused
+    // while this host still stops the session, they say nothing was changed, never that an export was not made.
+    #[test]
+    fn a_refused_finish_or_revoke_while_this_host_still_stops_says_nothing_was_changed() {
+        let error = format!("ESESSIONHELD: {HELD_HERE_STILL_STOPPING}");
+        for op in ["finish", "revoke"] {
+            assert_eq!(
+                refusal_for(&error, op),
+                ("session_held", HELD_HERE_STILL_STOPPING_NOTHING_CHANGED),
+                "{op}"
+            );
+        }
+    }
+
     #[test]
     fn a_session_another_process_holds_is_refused_session_held_naming_it() {
-        assert_eq!(
-            refusal_for("ESESSIONHELD: /s/a.jsonl is held by 9"),
-            ("session_held", "/s/a.jsonl is held by 9")
-        );
+        for op in ["export", "finish", "revoke"] {
+            assert_eq!(
+                refusal_for("ESESSIONHELD: /s/a.jsonl is held by 9", op),
+                ("session_held", "/s/a.jsonl is held by 9"),
+                "{op}"
+            );
+        }
     }
 
     #[test]
     fn other_failed_steps_keep_their_code_and_the_whole_message() {
         assert_eq!(
-            refusal_for("move_fenced: gone"),
+            refusal_for("move_fenced: gone", "import"),
             ("move_fenced", "move_fenced: gone")
         );
         assert_eq!(
-            refusal_for("disk exploded"),
+            refusal_for("disk exploded", "finish"),
             ("move_failed", "disk exploded")
         );
     }
@@ -951,5 +1039,167 @@ mod tests {
         .await;
         assert_eq!(status_landing["success"], true);
         assert_eq!(status_landing["data"]["state"], "receiving");
+    }
+
+    /// A session `s1` in `folder` that moved away (sealed for move `m-1`, then `session_moved`): this host refuses
+    /// every write to it.
+    fn moved_away_session(folder: &Path, cwd: &Path) -> PathBuf {
+        std::fs::create_dir_all(folder).unwrap();
+        let path = folder.join("2026-11-11T00-00-00-000Z_s1.jsonl");
+        let entries = [
+            json!({"type":"session","version":3,"id":"s1","timestamp":"2026-11-11T00:00:00.000Z","cwd":cwd.to_string_lossy()}),
+            json!({"type":"message","id":"e1","parentId":null,"timestamp":"2026-11-11T00:00:01.000Z","message":{"role":"user","content":"remember 42","timestamp":1}}),
+            json!({"type":"custom","customType":"session_released","id":"e2","parentId":"e1","timestamp":"2026-11-11T00:00:02.000Z","data":{"reason":"move","move_id":"m-1","session_id":"s1","target":"dev-b"}}),
+            json!({"type":"custom","customType":"session_moved","id":"e3","parentId":"e2","timestamp":"2026-11-11T00:00:03.000Z","data":{"move_id":"m-1","session_id":"s1","target":"dev-b"}}),
+        ];
+        let mut text = String::new();
+        for entry in entries {
+            text.push_str(&entry.to_string());
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn entries_of(path: &Path) -> Vec<Value> {
+        maho_core::session_manager::load_entries_from_file(&path.to_string_lossy())
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    async fn copy(agent_dir: &Path, mut command: Value) -> Value {
+        command["id"] = json!("c");
+        command["op"] = json!("copy");
+        move_session(&agent_dir.to_string_lossy(), &[], &command).await
+    }
+
+    // senpi rpc-move-session-copy.test.ts (senpi#5889): a session that is read-only here copies into a new, writable
+    // session under the new id, in this host's folder for the source's cwd; the source is only read.
+    #[tokio::test]
+    async fn copy_writes_a_writable_session_under_the_new_id_and_leaves_the_source_as_it_was() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let source = moved_away_session(&temp.path().join("from"), &repo);
+        let before = std::fs::read_to_string(&source).unwrap();
+
+        let reply = copy(
+            &agent_dir,
+            json!({"sessionPath": source.to_string_lossy(), "sessionId": "copy-5889"}),
+        )
+        .await;
+
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(reply["data"]["session_id"], "copy-5889");
+        let copy_path = PathBuf::from(reply["data"]["session_path"].as_str().unwrap());
+        let default_dir = maho_core::session_manager::get_default_session_dir_path(
+            &repo.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+        );
+        assert_eq!(copy_path.parent(), Some(Path::new(&default_dir)));
+        let copied = entries_of(&copy_path);
+        assert_eq!(
+            maho_core::session_move::ownership::header_session_id(&copied),
+            Some("copy-5889")
+        );
+        assert!(
+            std::fs::read_to_string(&copy_path)
+                .unwrap()
+                .contains("remember 42")
+        );
+        assert_eq!(session_ownership(&copied), SessionOwnership::Writable);
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), before);
+        assert!(matches!(
+            session_ownership(&entries_of(&source)),
+            SessionOwnership::Refused(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn copy_lands_in_the_session_dir_it_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let source = moved_away_session(&temp.path().join("from"), &repo);
+        let session_dir = temp.path().join("chosen");
+
+        let reply = copy(
+            &agent_dir,
+            json!({"sessionPath": source.to_string_lossy(), "sessionId": "copy-5889", "sessionDir": session_dir.to_string_lossy()}),
+        )
+        .await;
+
+        assert_eq!(reply["success"], true, "{reply}");
+        assert_eq!(
+            Path::new(reply["data"]["session_path"].as_str().unwrap()).parent(),
+            Some(session_dir.as_path())
+        );
+    }
+
+    // senpi#5889: an id a session file in that folder already carries is refused `move_target_occupied`; the source's
+    // own id or an id that is not plain is refused `invalid_move_request`. Nothing is written.
+    #[tokio::test]
+    async fn copy_refuses_a_taken_own_or_unplain_id_and_writes_nothing() {
+        for (session_id, code) in [
+            ("taken", "move_target_occupied"),
+            ("s1", "invalid_move_request"),
+            ("../escape", "invalid_move_request"),
+            ("copy-", "invalid_move_request"),
+            ("a.", "invalid_move_request"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let source = moved_away_session(&temp.path().join("from"), &repo);
+            let dir = PathBuf::from(maho_core::session_manager::get_default_session_dir_with(
+                &repo.to_string_lossy(),
+                &agent_dir.to_string_lossy(),
+            ));
+            let command = json!({"sessionPath": source.to_string_lossy(), "sessionId": session_id});
+            if session_id == "taken" {
+                assert_eq!(copy(&agent_dir, command.clone()).await["success"], true);
+            }
+            let files = names(&dir);
+
+            let reply = copy(&agent_dir, command).await;
+
+            assert_eq!(reply["errorCode"], code, "{session_id}: {reply}");
+            assert_eq!(names(&dir), files, "{session_id}");
+            assert!(source.exists());
+        }
+    }
+
+    // senpi#5930: a copy inherits the ownership entries naming the session it was copied from; copied back under
+    // that older id it would refuse every write, so the copy is refused `invalid_move_request` and writes nothing.
+    #[tokio::test]
+    async fn copying_a_copy_back_under_an_id_its_inherited_entries_name_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let source = moved_away_session(&temp.path().join("from"), &repo);
+        let session_dir = temp.path().join("copies");
+        let first = copy(
+            &agent_dir,
+            json!({"sessionPath": source.to_string_lossy(), "sessionId": "copy-5930", "sessionDir": session_dir.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(first["success"], true, "{first}");
+        let files = names(&session_dir);
+
+        let reply = copy(
+            &agent_dir,
+            json!({"sessionPath": first["data"]["session_path"], "sessionId": "s1", "sessionDir": session_dir.to_string_lossy()}),
+        )
+        .await;
+
+        assert_eq!(reply["errorCode"], "invalid_move_request", "{reply}");
+        assert_eq!(names(&session_dir), files);
     }
 }

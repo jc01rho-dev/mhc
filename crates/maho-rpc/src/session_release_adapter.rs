@@ -129,6 +129,10 @@ impl ReleasableSession for AgentSessionRelease {
         self.session.session_id()
     }
 
+    fn session_replacements(&self) -> u64 {
+        self.session.session_replacements()
+    }
+
     fn is_transcript_flushed(&self) -> bool {
         self.session
             .with_session_manager(|manager| manager.is_flushed())
