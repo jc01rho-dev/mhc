@@ -4756,7 +4756,7 @@ impl HostCore {
         &self,
         connection: Option<&str>,
         id: Option<String>,
-        durable_session_id: Value,
+        durable_session_id: serde_json::Value,
     ) {
         let command = serde_json::json!({ "durableSessionId": durable_session_id });
         let found = crate::host_session_find::find_session(
