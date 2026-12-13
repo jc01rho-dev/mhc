@@ -234,8 +234,7 @@ mod tests {
             parse_claude_cli_login(None, 0),
             ClaudeCliLoginRead::Unreadable
         );
-        assert!(is_account_dir(
-            tempfile::tempdir().expect("temp").path().to_path_buf()
-        ));
+        let temp = tempfile::tempdir().expect("temp");
+        assert!(is_account_dir(temp.path()));
     }
 }

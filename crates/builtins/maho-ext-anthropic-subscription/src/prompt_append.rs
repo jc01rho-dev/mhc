@@ -331,8 +331,15 @@ mod tests {
         assert!(rendered.contains(&format!(
             "<location>{expected_root}/duplicate/SKILL.md</location>"
         )));
+        // senpi skillDisplayPath: a location hashes the skill directory's parent, so the nested copy sits under its
+        // own opaque root and keeps only `<skill dir>/<file>`.
+        let team_root = maho_core::skill_read_paths::skill_display_root(
+            &root.join("team").to_string_lossy(),
+            "session-a",
+        );
+        assert_ne!(team_root, expected_root);
         assert!(rendered.contains(&format!(
-            "<location>{expected_root}/team/duplicate/SKILL.md</location>"
+            "<location>{team_root}/duplicate/SKILL.md</location>"
         )));
         let other = skills_with_session(
             Some(&prompt),

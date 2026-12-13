@@ -479,7 +479,7 @@ async fn a_cold_seed_over_the_window_is_refused_before_dispatch() {
                 executable: &executable,
                 environment: &environment,
                 auth_lane: "ambient",
-                verify_initialization: true,
+                verify_initialization: false,
                 custom: &custom,
                 tool_note: None,
                 now: 1,

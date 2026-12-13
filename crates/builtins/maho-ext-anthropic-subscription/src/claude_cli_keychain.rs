@@ -237,9 +237,7 @@ mod tests {
         format!("{{\"claudeAiOauth\":{{\"accessToken\":\"owner-token\",\"expiresAt\":{expires}}}}}")
     }
 
-    fn answers(
-        list: Vec<Result<String, SecurityFailure>>,
-    ) -> std::sync::Arc<dyn Fn(&[String], Duration) -> SecurityFuture + Send + Sync> {
+    fn answers(list: Vec<Result<String, SecurityFailure>>) -> SecurityRunner {
         let queue = std::sync::Arc::new(std::sync::Mutex::new(list.into_iter()));
         std::sync::Arc::new(move |_args: &[String], _timeout: Duration| {
             let next = queue

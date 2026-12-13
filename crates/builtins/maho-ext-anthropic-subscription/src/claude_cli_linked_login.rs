@@ -412,18 +412,15 @@ mod tests {
                     let state = keychain.clone();
                     let config_dir = config_dir.to_path_buf();
                     Box::pin(async move {
-                        let read = {
-                            let mut state = state
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            state.lookups.push(config_dir.clone());
-                            state
-                                .items
-                                .get(&config_dir)
-                                .cloned()
-                                .or_else(|| state.read.clone())
-                        };
-                        read
+                        let mut state = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.lookups.push(config_dir.clone());
+                        state
+                            .items
+                            .get(&config_dir)
+                            .cloned()
+                            .or_else(|| state.read.clone())
                     })
                 }),
                 owner_refresh_timeout: crate::claude_cli_owner_refresh::OWNER_REFRESH_TIMEOUT,
@@ -521,6 +518,19 @@ mod tests {
     }
 
     #[test]
+    fn a_symlinked_owner_parent_is_looked_up_under_the_owners_spelling_first_then_the_resolved_one()
+    {
+        let fixture = linked_account(true, true);
+        assert_ne!(fixture.owner_seat, fixture.resolved_seat);
+        let dir = owner_account_dir(&fixture.owner, DIR_ID).expect("owner account dir");
+        assert_eq!(
+            dir.spellings,
+            vec![fixture.owner_seat.clone(), fixture.resolved_seat.clone()]
+        );
+        assert_eq!(dir.resolved, fixture.resolved_seat);
+    }
+
+    #[test]
     fn the_owner_refresh_spawn_writes_no_session_and_loads_no_settings() {
         let fixture = linked_account(false, true);
         let run = run_with_refresh(&fixture, Arc::new(|_| {}));
@@ -528,7 +538,14 @@ mod tests {
         assert_eq!(options["maxTurns"], 1);
         assert_eq!(options["tools"], json!([]));
         assert_eq!(options["settingSources"], json!([]));
-        assert_eq!(options["mcpServers"], json!({"mcpServers": {}}));
+        assert_eq!(options["mcpServers"], json!({}));
+        let args = crate::sdk_boundary::arguments(&options);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--mcp-config", r#"{"mcpServers":{}}"#])
+        );
+        assert!(args.iter().any(|arg| arg == "--no-session-persistence"));
+        assert!(args.iter().any(|arg| arg == "--strict-mcp-config"));
         assert_eq!(options["extraArgs"]["no-session-persistence"], Value::Null);
         assert_eq!(options["extraArgs"]["strict-mcp-config"], Value::Null);
         assert_eq!(options["extraArgs"]["print"], Value::Null);

@@ -345,10 +345,7 @@ on LASTWORD";
         collect_scroll_views(&frame.root, &mut views);
         assert_eq!(views.len(), 2, "the transcript and the dock each scroll");
         assert_eq!(
-            frame
-                .primary_scroll_view
-                .as_ref()
-                .map(|view| Rc::as_ptr(view)),
+            frame.primary_scroll_view.as_ref().map(Rc::as_ptr),
             Some(Rc::as_ptr(&viewport.transcript)),
             "the transcript stays the primary view so page keys scroll it, not the dock"
         );
