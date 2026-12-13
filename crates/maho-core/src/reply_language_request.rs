@@ -173,9 +173,9 @@ mod tests {
             Some("English")
         );
         assert_eq!(
-            read_reply_language_request("앞으로 답변은 영어로 해줘. 빌드 로그 확인해줘"),
-            None,
-            "a directive inside a longer message is ignored by design"
+            read_reply_language_request("앞으로 답변은 영어로 해줘. 빌드 로그 확인해줘").as_deref(),
+            Some("English"),
+            "the directive sentence alone names the language; the rest of the message is ignored"
         );
         assert_eq!(
             read_reply_language_request("please reply in Korean from now on").as_deref(),

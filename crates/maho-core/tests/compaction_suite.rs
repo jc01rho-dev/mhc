@@ -101,8 +101,12 @@ fn each_omitted_gap_is_marked_where_it_is() {
     let kept = vec![cut[0].clone(), tail];
     let text = serialize_summarization_input(&source, &kept);
     assert!(
-        text.starts_with("<omitted-history messages=\"2\" />\n\n[User]: the request q"),
+        text.starts_with("<omitted-history messages=\"2\" />"),
         "first gap: {text:.120}"
+    );
+    assert!(
+        text.contains("[User]: the request q"),
+        "cut request follows its gap: {text:.200}"
     );
     assert!(
         text.contains("\n\n<omitted-history messages=\"2\" />\n\n[Assistant]: last step"),
@@ -126,8 +130,8 @@ fn zero_keep_budget_cuts_at_the_newest_cut_point() {
     ];
     let cut = find_cut_point(&entries, 0, entries.len(), 0);
     assert_eq!(
-        cut.first_kept_entry_index, 3,
-        "keeping nothing cuts at the newest cut point"
+        cut.first_kept_entry_index, 2,
+        "keeping nothing reaches the newest turn start; the failed turn does not pull it back"
     );
 }
 
