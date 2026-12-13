@@ -304,6 +304,16 @@ mod tests {
     /// leaves the provider usable.
     #[test]
     fn an_auth_diagnostic_refuses_the_provider_rate_limit_and_absence_do_not() {
+        // A sanitizer-valid auth diagnostic: a bare 429/structured-status Auth is contradictory
+        // evidence the sanitizer drops, so the fixture mints one the adapter could really mint.
+        let auth = ProviderDiagnostic {
+            category: Category::Auth,
+            http_status: Some(401),
+            code: None,
+            evidence: ProviderDiagnosticEvidence::StructuredStatus,
+            resets_at: None,
+            account_pool: None,
+        };
         fn message(
             diagnostic: Option<ProviderDiagnostic>,
             served_recently: Option<bool>,
@@ -319,14 +329,8 @@ mod tests {
             message.credential_served_recently = served_recently;
             message
         }
-        assert!(refuses_provider(&message(
-            Some(diagnostic(Category::Auth, None)),
-            None
-        )));
-        assert!(refuses_provider(&message(
-            Some(diagnostic(Category::Auth, None)),
-            Some(true)
-        )));
+        assert!(refuses_provider(&message(Some(auth.clone()), None)));
+        assert!(refuses_provider(&message(Some(auth.clone()), Some(true))));
         assert!(!refuses_provider(&message(
             Some(diagnostic(Category::RateLimit, None)),
             None
@@ -334,13 +338,10 @@ mod tests {
         assert!(!refuses_provider(&message(None, None)));
         // The request-level refinement still needs the served-recently mark.
         assert!(is_request_level_refusal(&message(
-            Some(diagnostic(Category::Auth, None)),
+            Some(auth.clone()),
             Some(true)
         )));
-        assert!(!is_request_level_refusal(&message(
-            Some(diagnostic(Category::Auth, None)),
-            None
-        )));
+        assert!(!is_request_level_refusal(&message(Some(auth), None)));
     }
 
     #[test]
