@@ -8576,7 +8576,8 @@ impl AgentSession {
             let mode = options
                 .streaming_behavior
                 .unwrap_or(StreamingBehavior::Steer);
-            self.queue_expanded_input(
+            let admitted = options.prompt_admitted.clone();
+            self.queue_expanded_input_with_announce(
                 text,
                 images,
                 mode,
@@ -8584,6 +8585,7 @@ impl AgentSession {
                 options.source,
                 options.client_message_id.clone(),
                 options.ahead,
+                false,
             );
             heap_future(|| {
                 self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
@@ -8594,9 +8596,13 @@ impl AgentSession {
             .await;
             *disposition_reported = true;
             drop(readiness.take());
-            if let Some(admitted) = &options.prompt_admitted {
+            // senpi client-input-handler: a queued input's response is answered before the queue update announcing it
+            // and the user message delivering it (senpi#7582), so a client subscribing by first binding its ledger
+            // never sees the update first. The update is held here and flushed once the answer is written.
+            if let Some(admitted) = &admitted {
                 admitted(PromptDisposition::Queued);
             }
+            self.emit_queue_update();
             return Ok(PromptDisposition::Queued);
         }
         // senpi `prompt()`: refuse before any provider work when the model's provider has no auth.
@@ -9300,6 +9306,32 @@ impl AgentSession {
         client_message_id: Option<String>,
         ahead: bool,
     ) {
+        self.queue_expanded_input_with_announce(
+            text,
+            images,
+            mode,
+            enqueue_order,
+            source,
+            client_message_id,
+            ahead,
+            true,
+        );
+    }
+
+    /// `announce`: whether to emit the queue update now. A caller that answers a client first (senpi#7582) queues
+    /// with it off and emits once the answer is written.
+    #[allow(clippy::too_many_arguments)]
+    fn queue_expanded_input_with_announce(
+        &self,
+        text: String,
+        images: Option<Vec<ImageContent>>,
+        mode: StreamingBehavior,
+        enqueue_order: Option<u64>,
+        source: Option<InputSource>,
+        client_message_id: Option<String>,
+        ahead: bool,
+        announce: bool,
+    ) {
         let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
@@ -9360,7 +9392,9 @@ impl AgentSession {
                 }
             }
         }
-        self.emit_queue_update();
+        if announce {
+            self.emit_queue_update();
+        }
     }
 
     pub async fn steer(
