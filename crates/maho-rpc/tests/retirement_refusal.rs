@@ -206,8 +206,13 @@ async fn a_damaged_marker_is_named_relative_to_the_agent_dir_in_a_failed_close()
     .unwrap();
     let after = reply_to(&mut client, "s").await;
     assert_eq!(
-        after["success"], false,
-        "the damaged marker is still there, so the listing still refuses: {after}"
+        after["success"], true,
+        "the listing answers once the closed session is gone: {after}"
+    );
+    assert_eq!(
+        after["data"]["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "the close ended the session although its retirement failed: {after}"
     );
     assert_eq!(
         std::fs::read_to_string(store.join(format!("{durable}.json"))).unwrap(),
