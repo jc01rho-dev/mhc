@@ -19054,6 +19054,9 @@ impl AgentSession {
                     .map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
                 let rewrite = runner.emit_tool_result(maho_ext_api::ToolResultEvent {
                     tool_call_id: prepared.id, tool_name: prepared.name, input, content,
+                    // The same issuing call the `tool_call` hook above names, so a handler reads the nesting on both
+                    // sides of the call (senpi#7232: `parentToolCallId`).
+                    parent_tool_call_id: NESTED_TOOL_SCOPE.try_with(|scope| scope.0.clone()).ok(),
                     details: Some(result.details.clone()), is_error: result.is_error.unwrap_or(false), usage: result.usage,
                 }).await.map_err(|error| error.to_string())?;
                 if let Some(rewrite) = rewrite {
@@ -21055,6 +21058,7 @@ impl AgentSession {
             runner
                 .emit_tool_result(maho_ext_api::ToolResultEvent {
                     tool_call_id: tool_call.id,
+                    parent_tool_call_id: None,
                     tool_name: tool_call.name,
                     input: args,
                     content,

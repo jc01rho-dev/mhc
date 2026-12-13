@@ -3326,6 +3326,10 @@ pub struct ToolCallEventResult {
 #[derive(Clone, Debug)]
 pub struct ToolResultEvent {
     pub tool_call_id: String,
+    /// The call whose result this is when it is not the call itself: a nested `executeTool` result carries the
+    /// calling id (`<calling id>/<n>`), and a reported result carries it too (`<calling id>/reported-<n>`). `None` for
+    /// the result of the call the model issued (senpi#7232).
+    pub parent_tool_call_id: Option<String>,
     pub tool_name: String,
     pub input: JsonValue,
     pub content: Vec<ToolContent>,

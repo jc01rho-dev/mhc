@@ -913,6 +913,7 @@ fn given_a_tool_call_and_result_when_the_tool_hooks_run_then_the_real_args_and_c
         SESSION,
         &KibitzerToolResultEvent {
             tool_call_id: "call-1",
+            parent_tool_call_id: None,
             tool_name: "grep",
             input: &serde_json::json!({}),
             content: &[maho_ext_api::ToolContent::text("RESULT-BODY-MARKER")],

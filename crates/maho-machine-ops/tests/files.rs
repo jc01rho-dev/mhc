@@ -682,3 +682,74 @@ async fn the_secret_outside_the_root_is_never_touched_by_in_root_operations() {
         .unwrap();
     assert_eq!(text(&f.outside.join("secret.txt")), SECRET_TEXT);
 }
+
+/// The macOS default map (`/etc/auto_master`) answers every trigger it names, and answers each trigger's own
+/// spelling rather than the `/System/Volumes/Data` alias an unmounted `/home` is resolved through (senpi#7557).
+#[test]
+fn the_macos_default_map_answers_every_trigger_it_names() {
+    let view = maho_machine_ops::darwin_default_mount_view();
+    // `/home` is served through the root alias, so the resolved spelling is what an unmounted path answers with.
+    assert_eq!(
+        maho_machine_ops::unmounted_automount_path("/home/user/state", &view),
+        Some("/System/Volumes/Data/home/user/state".to_owned())
+    );
+    // The other two map entries are plain autofs mounts with no alias: their own path is the answer.
+    assert_eq!(
+        maho_machine_ops::unmounted_automount_path("/net/host/share", &view),
+        Some("/net/host/share".to_owned())
+    );
+    assert_eq!(
+        maho_machine_ops::unmounted_automount_path("/Network/Servers", &view),
+        Some("/Network/Servers".to_owned())
+    );
+    // A path the map does not cover is not an automount trigger.
+    assert_eq!(
+        maho_machine_ops::unmounted_automount_path("/Users/someone/state", &view),
+        None
+    );
+}
+
+/// The default map is macOS only: elsewhere no automount is assumed, so nothing is answered before a read
+/// (senpi#7557). This runs on the build platform, so it pins the split without needing a second target.
+#[test]
+fn only_macos_has_a_trigger_view_before_the_first_read() {
+    assert!(maho_machine_ops::default_trigger_view("darwin").is_some());
+    assert!(maho_machine_ops::default_trigger_view("macos").is_some());
+    for platform in ["linux", "windows", "freebsd", "android", "ios"] {
+        assert!(
+            maho_machine_ops::default_trigger_view(platform).is_none(),
+            "{platform} must not assume an automount"
+        );
+    }
+}
+
+/// Before any mount-table read the synchronous answer comes from the default map, and after one it comes from the
+/// settled view (senpi#7557). The path does not exist, so an answer proves the check never statted it: a probe would
+/// report nothing and park the host instead.
+#[tokio::test]
+async fn the_synchronous_answer_uses_the_default_map_then_the_settled_view() {
+    // A view that says `/net` is mounted: after it settles, `/net` is no longer a trigger.
+    let mounted_net = || async {
+        let mut view = maho_machine_ops::darwin_default_mount_view();
+        view.mounts.retain(|entry| entry.mount_point != "/net");
+        view
+    };
+    let _guard = maho_machine_ops::answer_automount_triggers_from(mounted_net, Default::default());
+    // Before the read: the default map still names `/net` as a trigger.
+    assert_eq!(
+        maho_machine_ops::automount_trigger_path_sync("/net/host/share"),
+        Some("/net/host/share".to_owned()),
+        "the default map answers before the first read, without probing the path"
+    );
+    // One awaited lookup settles the view the synchronous answer then reads.
+    assert!(
+        maho_machine_ops::automount_trigger_path("/net/host/share")
+            .await
+            .is_some()
+    );
+    assert_eq!(
+        maho_machine_ops::automount_trigger_path_sync("/net/host/share"),
+        None,
+        "after the read, the settled view decides and /net is mounted, still without a probe"
+    );
+}

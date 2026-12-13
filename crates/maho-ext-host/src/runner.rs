@@ -412,6 +412,12 @@ impl ContextSessionManager {
             std::panic::panic_any(error);
         }
     }
+    /// Whether the session this context was built for is still the live one. `assert_active` is the session-liveness
+    /// signal a context carries: the host invalidates the runtime when its session is retired or replaced, so a stale
+    /// context answers with the retire reason instead of reaching another session's handlers.
+    fn session_is_active(&self) -> bool {
+        self.runtime.assert_active().is_ok()
+    }
 }
 impl ExtensionKernelTools for ContextSessionManager {
     fn invoke_scope(&self) -> bool {
@@ -714,6 +720,9 @@ impl ExtensionContextActions for ContextSessionManager {
     }
     /// senpi `ctx.reportToolResult()` (senpi#7232): the `tool_result` dispatch is the runner's own, so a tool can
     /// send the work it already did through the same handlers a real call's result passes.
+    /// The session that owns the context is checked before the dispatch is built and again after it settles: a
+    /// context whose session was switched away or retired mid-dispatch must not run another session's handlers, and
+    /// must not report a result for a session that is no longer the active one.
     fn report_tool_result(
         &self,
         caller_id: &str,
@@ -723,15 +732,24 @@ impl ExtensionContextActions for ContextSessionManager {
         let caller_id = caller_id.to_owned();
         let runner = self.provider_runner.clone();
         Box::pin(async move {
-            self.runtime
-                .assert_active()
-                .map_err(|error| maho_ext_api::ExtensionFailure::new(error.message))?;
+            let inactive = || {
+                maho_ext_api::ExtensionFailure::new(
+                    "This session is no longer active; its tool result cannot be reported",
+                )
+            };
+            if self.runtime.assert_active().is_err() || !self.session_is_active() {
+                return Err(inactive());
+            }
             let mut runner = runner.ok_or_else(|| {
                 maho_ext_api::ExtensionFailure::new(
                     "This host cannot report a tool result from an extension",
                 )
             })?;
-            Ok(report_tool_result_with(&mut runner, &caller_id, ordinal, report).await)
+            let outcome = report_tool_result_with(&mut runner, &caller_id, ordinal, report).await;
+            if self.runtime.assert_active().is_err() || !self.session_is_active() {
+                return Err(inactive());
+            }
+            Ok(outcome)
         })
     }
     fn get_context_usage(&self) -> Option<ContextUsage> {
@@ -3351,6 +3369,15 @@ impl ExtensionRunner {
         &mut self,
         event: ToolResultEvent,
     ) -> Result<Option<ToolResultEventResult>, ExtensionFailure> {
+        self.emit_tool_result_inner(event, None).await
+    }
+    /// [`Self::emit_tool_result`] with a sink for the handlers that did not complete (senpi#7232): a reported result
+    /// lists them instead of rejecting the call, so `ctx.reportToolResult` answers what a caller needs to see.
+    async fn emit_tool_result_inner(
+        &mut self,
+        event: ToolResultEvent,
+        mut on_handler_failure: Option<&mut dyn FnMut(maho_ext_api::ReportedToolResultFailure)>,
+    ) -> Result<Option<ToolResultEventResult>, ExtensionFailure> {
         self.runtime.assert_active()?;
         let tool_name = event.tool_name.clone();
         let tool_call_id = event.tool_call_id.clone();
@@ -3378,6 +3405,12 @@ impl ExtensionRunner {
                 tool_hook_wait::ToolHookWaitOutcome::Settled(result) => result,
                 tool_hook_wait::ToolHookWaitOutcome::Aborted => {
                     self.end_hook(hook, ToolHookStatus::Failed, Some("interrupted".into()));
+                    if let Some(sink) = on_handler_failure.as_mut() {
+                        sink(maho_ext_api::ReportedToolResultFailure {
+                            extension_path: path.clone(),
+                            error: "interrupted".into(),
+                        });
+                    }
                     self.runtime.assert_active()?;
                     continue;
                 }
@@ -3390,9 +3423,15 @@ impl ExtensionRunner {
                     self.emit_error(ExtensionError {
                         extension_path: path.clone(),
                         event: EventKind::ToolResult.as_str().into(),
-                        error: message,
+                        error: message.clone(),
                         stack: None,
                     });
+                    if let Some(sink) = on_handler_failure.as_mut() {
+                        sink(maho_ext_api::ReportedToolResultFailure {
+                            extension_path: path.clone(),
+                            error: message,
+                        });
+                    }
                     continue;
                 }
             };
@@ -3428,7 +3467,15 @@ impl ExtensionRunner {
                     }
                 }
                 Ok(_) => {}
-                Err(error) => self.report(&path, EventKind::ToolResult, error),
+                Err(error) => {
+                    if let Some(sink) = on_handler_failure.as_mut() {
+                        sink(maho_ext_api::ReportedToolResultFailure {
+                            extension_path: path.clone(),
+                            error: error.message.clone(),
+                        });
+                    }
+                    self.report(&path, EventKind::ToolResult, error);
+                }
             }
         }
         if let ExtensionEvent::ToolResult(event) = current {
@@ -3486,8 +3533,10 @@ struct ShutdownHandlerOptions<'a> {
 }
 
 /// One reported `tool_result` (senpi#7232): the id is `<calling id>/reported-<n>`, which never collides with the
-/// `<calling id>/<n>` ids of calls made through `execute_tool`. A handler that fails or overruns is listed as a
-/// failure and the remaining handlers still run, so the reporting tool is never rejected for one of them.
+/// `<calling id>/<n>` ids of calls made through `execute_tool`. The dispatch is the ordinary `emit_tool_result`, so a
+/// handler gets the same per-handler timeout and interrupt, its changes chain into the next handler's event, and
+/// "changed nothing" stays `None`. A handler that fails, overruns or is interrupted is listed in `failures` and the
+/// remaining handlers still run, so the reporting tool is never rejected for one of them.
 pub async fn report_tool_result_with(
     runner: &mut ExtensionRunner,
     caller_id: &str,
@@ -3495,12 +3544,9 @@ pub async fn report_tool_result_with(
     report: maho_ext_api::ReportedToolResult,
 ) -> maho_ext_api::ReportedToolResultOutcome {
     let tool_call_id = format!("{caller_id}/reported-{ordinal}");
-    let mut outcome = maho_ext_api::ReportedToolResultOutcome {
-        tool_call_id: tool_call_id.clone(),
-        ..Default::default()
-    };
     let event = maho_ext_api::ToolResultEvent {
-        tool_call_id,
+        tool_call_id: tool_call_id.clone(),
+        parent_tool_call_id: Some(caller_id.to_owned()),
         tool_name: report.tool_name,
         input: report.input,
         content: report.content,
@@ -3508,48 +3554,16 @@ pub async fn report_tool_result_with(
         is_error: report.is_error,
         usage: None,
     };
-    for (path, handler) in
-        runner.tool_handlers(maho_ext_api::EventKind::ToolResult, &event.tool_name)
-    {
-        let Ok(context) = runner.create_context_for_extension(Some(&path)) else {
-            outcome
-                .failures
-                .push(maho_ext_api::ReportedToolResultFailure {
-                    extension_path: path,
-                    error: "the extension's context is no longer bound".into(),
-                });
-            continue;
-        };
-        let mut current = maho_ext_api::ExtensionEvent::ToolResult(event.clone());
-        match handler(&mut current, &context).await {
-            Ok(maho_ext_api::EventResult::ToolResult(next)) => {
-                let merged = outcome.result.get_or_insert_with(Default::default);
-                if next.content.is_some() {
-                    merged.content = next.content;
-                }
-                if next.details.is_some() {
-                    merged.details = next.details;
-                }
-                if next.is_error.is_some() {
-                    merged.is_error = next.is_error;
-                }
-                if next.usage.is_some() {
-                    merged.usage = next.usage;
-                }
-            }
-            Ok(_) => {}
-            Err(error) => outcome
-                .failures
-                .push(maho_ext_api::ReportedToolResultFailure {
-                    extension_path: path,
-                    error: error.message,
-                }),
-        }
-        if runner.runtime.assert_active().is_err() {
-            break;
-        }
+    let mut failures: Vec<maho_ext_api::ReportedToolResultFailure> = Vec::new();
+    let result = {
+        let sink = |failure: maho_ext_api::ReportedToolResultFailure| failures.push(failure);
+        runner.emit_tool_result_inner(event, Some(&sink)).await
+    };
+    maho_ext_api::ReportedToolResultOutcome {
+        tool_call_id,
+        result,
+        failures,
     }
-    outcome
 }
 
 async fn run_shutdown_handler(
