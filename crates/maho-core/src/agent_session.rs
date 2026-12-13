@@ -7047,6 +7047,7 @@ impl AgentSession {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let event = HumanInputAdmittedEvent { kind, at };
+        let _pre = TraceGuard::enter("before_emit");
         self.event_bus.emit(
             "human_input_admitted",
             &serde_json::json!({"at":at,"kind":format!("{kind:?}")}),
@@ -7059,7 +7060,7 @@ impl AgentSession {
             .map(|(_, l)| Arc::clone(l))
             .collect();
         for listener in listeners {
-            let _trace = TraceGuard::enter("human_listener");
+            let _trace = TraceGuard::enter("human_listener_call");
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(&event))).is_err()
             {
                 self.session_logger
