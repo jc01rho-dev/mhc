@@ -174,6 +174,81 @@ impl ModelRegistry {
     pub async fn get_api_key_and_headers(&self, model: &Model) -> ResolvedRequestAuth {
         self.get_api_key_and_headers_for_slot(model, None).await
     }
+    /// Request auth for a direct provider call a session makes. A caller acting for a session passes its id so the
+    /// key belongs to the account that session's turns use; without it the stored credential is resolved as for
+    /// session-less callers (senpi#3924).
+    pub async fn get_api_key_and_headers_for_session(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> ResolvedRequestAuth {
+        if let Some(error) =
+            crate::provider_consent::consent_failure(&self.auth_storage, &model.provider, None)
+        {
+            return ResolvedRequestAuth::Failed {
+                error,
+                class: Some(crate::provider_consent::CONSENT_REQUIRED_CLASS.into()),
+                code: Some(crate::provider_consent::CONSENT_REQUIRED_CODE.into()),
+            };
+        }
+        let mut compatibility = self.model_runtime.get_compatibility_request_config(model);
+        let resolution = match self.model_runtime.get_session_auth(model, session_id).await {
+            Ok(auth) => auth,
+            Err(error) => {
+                return ResolvedRequestAuth::Failed {
+                    error: error.message,
+                    class: Some("ModelsError".into()),
+                    code: Some(error.code.as_str().to_owned()),
+                };
+            }
+        };
+        if resolution.is_none() && compatibility.auth_header {
+            return ResolvedRequestAuth::Failed {
+                error: format!("No API key found for \"{}\"", model.provider),
+                class: None,
+                code: None,
+            };
+        }
+        if resolution.is_none() {
+            compatibility.upstream_model_id = None;
+            compatibility.service_tier = None;
+        }
+        let mut auth = resolution
+            .as_ref()
+            .map(|r| r.auth.clone())
+            .unwrap_or_default();
+        let env = resolution.as_ref().and_then(|r| r.env.clone());
+        let header_env = env
+            .as_ref()
+            .map(|v| v.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        match self
+            .model_runtime
+            .get_compatibility_request_headers(model, header_env.as_ref())
+            .await
+        {
+            Ok(Some(headers)) => auth
+                .headers
+                .get_or_insert_with(Default::default)
+                .extend(headers),
+            Ok(None) => {}
+            Err(error) => {
+                return ResolvedRequestAuth::Failed {
+                    error,
+                    class: None,
+                    code: None,
+                };
+            }
+        }
+        ResolvedRequestAuth::Resolved {
+            ambient: resolution.as_ref().is_some_and(|result| result.ambient),
+            request_time_auth: resolution
+                .as_ref()
+                .is_some_and(|result| result.request_time_auth),
+            auth,
+            compatibility,
+            env,
+        }
+    }
     /// senpi `runtime.getAuth(model, { slotName })`: the slot is threaded into the provider probe so
     /// the model's own headers resolve against the same account. Only the provider probe yields a
     /// `ModelsError` (classified `ModelsError/<code>`); the two synthesized failures below carry no

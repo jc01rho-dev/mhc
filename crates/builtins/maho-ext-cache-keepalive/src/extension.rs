@@ -108,7 +108,14 @@ impl Default for CacheKeepalive {
                         tools: (!tools.is_empty()).then_some(tools),
                         active_tool_names: Some(active),
                     };
-                    let auth = ctx.model_registry.get_api_key_and_headers(&model).await?;
+                    // senpi#3924: the ping authenticates as the account this session's turns use.
+                    let auth = ctx
+                        .model_registry
+                        .get_api_key_and_headers_for_session(
+                            &model,
+                            ctx.session_manager.session_id(),
+                        )
+                        .await?;
                     let mut options = maho_ai::types::StreamOptions::default();
                     options.request.api_key = auth.auth.api_key;
                     options.request.headers = Some(

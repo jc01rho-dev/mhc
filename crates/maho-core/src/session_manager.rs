@@ -143,7 +143,7 @@ fn generate_id(exists: impl Fn(&str) -> bool) -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn entry_type(entry: &Value) -> &str {
+pub(crate) fn entry_type(entry: &Value) -> &str {
     entry
         .get("type")
         .and_then(Value::as_str)
@@ -589,54 +589,6 @@ pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> Sessio
     })
 }
 
-/// The summary replaces the user's own turns, so it carries the language they were written in,
-/// read from the user messages before the compaction (omo#11527).
-fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], path: &[&Value]) {
-    let Some((head_entry, head_messages)) = projected.first_mut() else {
-        return;
-    };
-    if entry_type(head_entry) != "compaction" {
-        return;
-    }
-    let Some(end) = path
-        .iter()
-        .position(|entry| entry.get("id") == head_entry.get("id"))
-    else {
-        return;
-    };
-    let user_messages: Vec<Value> = path[..end]
-        .iter()
-        .filter_map(|entry| {
-            if entry_type(entry) == "message" {
-                entry
-                    .get("message")
-                    .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-            } else {
-                None
-            }
-        })
-        .cloned()
-        .collect();
-    let Some(user_language) = crate::user_language::latest_reply_language(&user_messages) else {
-        return;
-    };
-    for message in head_messages.iter_mut() {
-        let is_compaction_summary =
-            message.get("role").and_then(Value::as_str) == Some("compactionSummary");
-        let object = if is_compaction_summary {
-            message.as_object_mut()
-        } else {
-            None
-        };
-        if let Some(object) = object {
-            object.insert(
-                "userLanguage".to_owned(),
-                Value::String(user_language.clone()),
-            );
-        }
-    }
-}
-
 /// `build_session_context` over an already-walked path. The settings scan and the entry selection
 /// read only short fields (type, id, parentId, model and thinking fields, firstKeptEntryId, the
 /// retention policy), so they run on the path as given; `materialize` turns just the selected
@@ -671,7 +623,7 @@ fn build_session_context_from_path<'a>(
         .zip(materialize(selected.clone()))
         .map(|(entry, full)| (entry, session_entry_to_context_messages(&full)))
         .collect();
-    annotate_compaction_user_language(&mut projected, &path);
+    crate::compaction_reply_language::annotate_compaction_user_language(&mut projected, &path);
     let mut retained_messages: Vec<Value> = Vec::new();
     if let Some(retained_ids) = &retained_ids {
         for (entry, messages) in &projected {
@@ -2679,6 +2631,14 @@ impl SessionManager {
         }
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
+        }
+        // senpi compactionReplyLanguageFields(from.messages) (senpi#3519): read the reply language
+        // from the whole context this compaction replaces, before the resident mirror is trimmed
+        // to the new window, so chained checkpoints keep it.
+        for (field, value) in crate::compaction_reply_language::compaction_reply_language_fields(
+            &self.current_context().messages,
+        ) {
+            entry.insert(field, value);
         }
         let entry = Value::Object(entry);
         self.append_entry(entry.clone());
@@ -6279,6 +6239,151 @@ mod tests {
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 2);
         manager.new_session(None);
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 0);
+    }
+}
+
+#[cfg(test)]
+mod compaction_reply_language_tests {
+    use super::*;
+
+    fn long_output() -> String {
+        let sentence = "The build finished and every check reported green on this head. ";
+        sentence.repeat(4000usize.div_ceil(sentence.len()) + 1)
+    }
+
+    fn tool_call(manager: &mut SessionManager, id: &str) -> String {
+        let entry = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "toolCall", "id": id, "name": "read", "arguments": {}}],
+            "provider": "p", "model": "m", "stopReason": "toolUse", "timestamp": 2,
+        }));
+        entry["id"].as_str().expect("tool call id").to_owned()
+    }
+
+    fn tool_result(manager: &mut SessionManager, id: &str, text: &str) {
+        manager.append_message(json!({
+            "role": "toolResult", "toolCallId": id, "toolName": "read",
+            "content": [{"type": "text", "text": text}], "isError": false, "timestamp": 3,
+        }));
+    }
+
+    fn summary_note(messages: &[Value]) -> Option<Value> {
+        messages
+            .iter()
+            .find(|message| {
+                message.get("role").and_then(Value::as_str) == Some("compactionSummary")
+            })
+            .map(|message| {
+                json!({
+                    "userLanguage": message.get("userLanguage"),
+                    "userLanguageRequested": message.get("userLanguageRequested"),
+                })
+            })
+    }
+
+    #[test]
+    fn append_compaction_records_the_reply_language_and_the_summary_keeps_it() {
+        // Given a Korean user turn followed by a long English tool result.
+        let mut manager = SessionManager::in_memory("", None, None);
+        manager.append_message(json!({"role": "user", "content": "빌드 로그 확인하고 실패한 테스트 고쳐줘", "timestamp": 1}));
+        tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", &long_output());
+        let first_kept = tool_call(&mut manager, "call-2");
+        tool_result(&mut manager, "call-2", "ok");
+
+        // When the compaction is appended.
+        let entry = manager.append_compaction(
+            "## 1. User Requests (Verbatim)\n- Fix the failing test.",
+            &first_kept,
+            1000,
+            None,
+            None,
+            None,
+        );
+
+        // Then the entry records the language the turn established, and the projected summary
+        // carries the same record into convert_to_llm.
+        assert_eq!(entry["userLanguage"], json!("Korean"));
+        assert_eq!(entry["userLanguageRequested"], json!(false));
+        let context = manager.current_context();
+        assert_eq!(
+            summary_note(&context.messages),
+            Some(json!({"userLanguage": "Korean", "userLanguageRequested": false}))
+        );
+        let converted = crate::messages::convert_to_llm(&context.messages);
+        let note = crate::user_language::reply_language_note("Korean", false);
+        let noted = converted.iter().filter(|message| {
+            message["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(note.as_str()))
+                })
+            })
+        });
+        assert_eq!(noted.count(), 1);
+    }
+
+    #[test]
+    fn chained_compactions_keep_the_recorded_reply_language() {
+        // Given a first compaction that recorded a requested language.
+        let mut manager = SessionManager::in_memory("", None, None);
+        manager.append_message(json!({"role": "user", "content": "영어로 답해줘", "timestamp": 1}));
+        tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", &long_output());
+        let first_kept = tool_call(&mut manager, "call-2");
+        tool_result(&mut manager, "call-2", "ok");
+
+        let first = manager.append_compaction("first summary", &first_kept, 1000, None, None, None);
+        assert_eq!(first["userLanguage"], json!("English"));
+        assert_eq!(first["userLanguageRequested"], json!(true));
+
+        // And a second, chained compaction over the already-compacted context.
+        tool_call(&mut manager, "call-3");
+        tool_result(&mut manager, "call-3", &long_output());
+        let second_kept = tool_call(&mut manager, "call-4");
+        tool_result(&mut manager, "call-4", "ok");
+        let second =
+            manager.append_compaction("second summary", &second_kept, 1000, None, None, None);
+
+        // Then the second entry still records the requested language from the first summary.
+        assert_eq!(second["userLanguage"], json!("English"));
+        assert_eq!(second["userLanguageRequested"], json!(true));
+    }
+
+    #[test]
+    fn a_pre_record_compaction_falls_back_to_the_user_messages_on_the_path() {
+        // Given a compaction entry written before the record existed.
+        let mut manager = SessionManager::in_memory("", None, None);
+        manager.append_message(
+            json!({"role": "user", "content": "빌드 로그 확인해줘", "timestamp": 1}),
+        );
+        let first_kept = tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", "ok");
+        let entry = manager.append_compaction("legacy summary", &first_kept, 10, None, None, None);
+        assert_eq!(entry["userLanguage"], json!("Korean"));
+
+        let mut entries = manager.entries();
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| entry_type(entry) == "compaction")
+        {
+            entry
+                .as_object_mut()
+                .expect("compaction entry")
+                .remove("userLanguage");
+            entry
+                .as_object_mut()
+                .expect("compaction entry")
+                .remove("userLanguageRequested");
+        }
+        let context = build_session_context(&entries, None);
+
+        // Then the projection reads the language from the user messages still on the path.
+        assert_eq!(
+            summary_note(&context.messages),
+            Some(json!({"userLanguage": "Korean", "userLanguageRequested": false}))
+        );
     }
 }
 

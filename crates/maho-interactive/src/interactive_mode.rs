@@ -13871,7 +13871,7 @@ impl InteractiveMode {
                 {
                     self.queued_questions.push_back(UiRequest::Question {
                         request,
-                        options,
+                        options: options.clone(),
                         reply,
                     });
                     return;
@@ -13904,7 +13904,7 @@ impl InteractiveMode {
                     || !request.wait_for_answer
                 {
                     let request = convert(request);
-                    self.show_async_question(request, options, reply);
+                    self.show_async_question(request, *options, reply);
                     return;
                 }
                 let request = convert(request);
