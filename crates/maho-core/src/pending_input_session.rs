@@ -1578,13 +1578,14 @@ mod tests {
             Some(&PendingInputPhase::Removed)
         );
         // A second clear on the same instance has nothing left to retire: the first clear drained the withheld
-        // list before its transaction, so the already-removed id never re-enters a new journal record.
+        // list before its transaction, so the already-removed id never re-enters a new journal record. The count
+        // is over phases for this id only, so an unrelated record the open may have written cannot mask it.
         let cleared_again = clearing.record_cleared(Vec::new()).await;
         assert!(cleared_again.is_ok());
         assert_eq!(
-            clear_journal.records().len(),
+            clear_journal.phases("move:m2:0").len(),
             2,
-            "admitted once and removed once; the second clear journals nothing"
+            "admitted once and removed once; the second clear journals nothing for this id"
         );
         let again_restored = Arc::new(Mutex::new(Vec::new()));
         let again = inputs_with_restore(
