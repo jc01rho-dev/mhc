@@ -216,7 +216,10 @@ async fn reserve(
     };
     // Upstream registers the attempt before the journal write, so a write that fails uncertain still
     // leaves the token mapped to the drained copy: the retained batch keeps its reservation, and an
-    // edit between the failed claim and the next one only re-keys the retained message.
+    // edit between the failed claim and the next one only re-keys the retained message. A stale mapping
+    // from an earlier attempt whose reservation never landed must not shadow this one in first-match
+    // lookups, so the re-registration replaces it, as upstream's attempt map keyed by message does.
+    forget(options, attempts, message);
     lock(attempts).push((message.clone(), token.clone()));
     tx.apply(
         &client_message_id,
