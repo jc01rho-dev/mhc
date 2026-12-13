@@ -295,6 +295,61 @@ async fn native_grep_recovers_unmatched_pattern() {
     assert_eq!(result.details.unwrap()["matchCount"], 1);
 }
 #[tokio::test]
+async fn grep_reports_a_complete_search_and_rejects_an_empty_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), "hay\n").unwrap();
+    let tool = create_grep_tool_definition(dir.path().into(), GrepToolOptions::default());
+    let complete = execute(&tool, json!({"pattern":"absent"})).await.unwrap();
+    assert_eq!(text(&complete), "No matches found\n");
+    let details = complete.details.unwrap();
+    assert_eq!(details["status"], "noMatch");
+    assert_eq!(details["complete"], true);
+    assert_eq!(details["resume"], Value::Null);
+    assert_eq!(details["scan"]["filesSearched"], 1);
+    assert_eq!(details["scan"]["filesTotal"], 1);
+    // A cursor past the end is a complete walk with nothing left to cover.
+    let resumed = execute(&tool, json!({"pattern":"absent","resume":"z.ts"}))
+        .await
+        .unwrap();
+    assert_eq!(text(&resumed), "No matches found after \"z.ts\"\n");
+    assert_eq!(resumed.details.unwrap()["resumedAfter"], "z.ts");
+    let error = execute(&tool, json!({"pattern":"absent","resume":""})).await;
+    assert!(matches!(
+        error,
+        Err(ToolError::Message(message)) if message == "resume must be a non-empty string"
+    ));
+}
+#[tokio::test]
+async fn grep_searches_a_file_larger_than_four_mib_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    // 9 MiB of complete short lines: the match sits past the old 4 MiB cap.
+    let mut body = "x\n".repeat(4_500_000).into_bytes();
+    body.extend_from_slice(b"needle\n");
+    std::fs::write(dir.path().join("big.txt"), body).unwrap();
+    let tool = create_grep_tool_definition(dir.path().into(), GrepToolOptions::default());
+    let result = execute(&tool, json!({"pattern":"needle","path":"big.txt"}))
+        .await
+        .unwrap();
+    let details = result.details.unwrap();
+    assert_eq!(details["matchCount"], 1);
+    assert_eq!(details["matches"][0]["text"], "needle");
+    assert_eq!(details["matches"][0]["line"], 4_500_001);
+}
+#[tokio::test]
+async fn grep_marks_a_large_file_binary_when_a_nul_follows_four_mib() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut body = b"needle\n".to_vec();
+    body.extend("x\n".repeat(4_500_000).into_bytes());
+    body.extend_from_slice(b"\0\nneedle\n");
+    std::fs::write(dir.path().join("late.bin"), body).unwrap();
+    let tool = create_grep_tool_definition(dir.path().into(), GrepToolOptions::default());
+    let result = execute(&tool, json!({"pattern":"needle"})).await.unwrap();
+    let details = result.details.unwrap();
+    assert_eq!(details["scan"]["skippedBinary"], 1);
+    assert_eq!(details["matchCount"], 0);
+    assert!(text(&result).contains("Skipped 1 binary file(s)."));
+}
+#[tokio::test]
 async fn bash_runs_real_pty_and_reports_failure() {
     let dir = tempfile::tempdir().unwrap();
     let tool = create_bash_tool_definition(dir.path().into(), BashToolOptions::default());
