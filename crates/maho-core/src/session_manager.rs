@@ -6297,6 +6297,10 @@ mod compaction_reply_language_tests {
         let first_kept = tool_call(&mut manager, "call-2");
         tool_result(&mut manager, "call-2", "ok");
 
+        let first = manager.append_compaction("first summary", &first_kept, 1000, None, None, None);
+        assert_eq!(first["userLanguage"], json!("English"));
+        assert_eq!(first["userLanguageRequested"], json!(true));
+
         // And a second, chained compaction over the already-compacted context.
         tool_call(&mut manager, "call-3");
         tool_result(&mut manager, "call-3", &long_output());
