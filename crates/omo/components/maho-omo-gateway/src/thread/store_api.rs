@@ -168,6 +168,48 @@ pub trait GatewayStoreApi: Send + Sync {
         record: &super::store_extension_facade::ThreadCreationRecord,
         now: i64,
     ) -> Result<(), StoreError>;
+    /// The thread that opened `created`, as this store knows it (#15221 row 25).
+    fn thread_opener(
+        &self,
+        created: &str,
+    ) -> Result<Option<super::store_ledger_ops::ThreadOpener>, StoreError>;
+    /// The openers of several threads at once, keyed by thread; a thread with none is absent.
+    fn thread_openers(
+        &self,
+        created: &[String],
+    ) -> Result<std::collections::BTreeMap<String, super::store_ledger_ops::ThreadOpener>, StoreError>;
+    /// The threads `creator` opened and still opens.
+    fn thread_children(
+        &self,
+        creator: &str,
+    ) -> Result<Vec<super::store_ledger_ops::ThreadChild>, StoreError>;
+    /// Hands `created` from its current opener `from` to `to`; only the opener may.
+    fn hand_over_thread(
+        &self,
+        request: &super::store_ledger_ops::HandOverRequest,
+        now: i64,
+    ) -> Result<super::store_ledger_ops::HandOverResult, StoreError>;
+    /// Stores one thread's metadata value (at most 4 KB as JSON, refused whole above that).
+    fn set_thread_metadata(
+        &self,
+        durable_id: &str,
+        value: &Value,
+        updated_by: Option<&str>,
+        now: i64,
+    ) -> Result<super::store_ledger_ops::SetMetadataResult, StoreError>;
+    fn thread_metadata(
+        &self,
+        durable_id: &str,
+    ) -> Result<Option<super::store_ledger_ops::ThreadMetadata>, StoreError>;
+    /// Marks that `durable_id` passed on the notice of outside send `notice_id`; true only the first time.
+    fn mark_notice_seen(
+        &self,
+        durable_id: &str,
+        notice_id: &str,
+        now: i64,
+    ) -> Result<bool, StoreError>;
+    /// Takes back `mark_notice_seen` for a notice that could not be sent.
+    fn forget_notice_seen(&self, durable_id: &str, notice_id: &str) -> Result<(), StoreError>;
 }
 
 pub type SharedGatewayStore = Arc<dyn GatewayStoreApi>;
