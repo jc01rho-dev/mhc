@@ -31,9 +31,6 @@ pub fn build_provider(
     ));
     provider.redirect_url = Some(callback_url.unwrap_or("http://127.0.0.1:0/callback").into());
     provider.server_name = name.into();
-    // A sign-in command sends its own authorize request for its own redirect URI: its registration is staged so a
-    // failed or abandoned sign-in never signs the existing login out (senpi#6339).
-    provider.require_registered_redirect = true;
     if let Some(oauth) = &config.oauth {
         provider.client_id = oauth.client_id.clone();
         provider.client_secret = oauth.client_secret.clone();
