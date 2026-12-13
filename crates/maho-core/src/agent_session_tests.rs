@@ -22151,20 +22151,47 @@ async fn input_queued_while_its_run_ends_starts_its_own_turn() {
         .await
         .expect("first turn started")
         .expect("started");
-    let idle_wait = session.clone();
+    // The first prompt's input is the one the barrier waits on; the second joins while its run streams.
     let mut extension = maho_ext_api::LoadedExtension::new(
         "<inline:8002>",
         session.cwd().into(),
         Default::default(),
     );
-    extension.handlers.insert(maho_ext_api::EventKind::Input, vec![Arc::new(move |event, _| {
-        let is_second = matches!(event, maho_ext_api::ExtensionEvent::Input(input) if input.text == "second");
-        let wait = idle_wait.clone();
-        Box::pin(async move {
-            if is_second { wait.wait_for_idle().await; }
-            Ok(maho_ext_api::EventResult::Input(maho_ext_api::InputEventResult::Continue))
-        })
-    })]);
+    // An input handler that outlives its turn's run, held on a gate until the (
+    // first) run has settled: every step is awaited on its exact event, so the queueing lands after that run ends
+    // rather than racing it, and the queued input is the one that starts its own turn.
+    let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let held_rx = Arc::new(std::sync::Mutex::new(Some(entered_rx)));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    extension.handlers.insert(
+        maho_ext_api::EventKind::Input,
+        vec![Arc::new(move |event, _| {
+            let is_second = matches!(
+                event,
+                maho_ext_api::ExtensionEvent::Input(input) if input.text == "second"
+            );
+            let entered_tx = entered_tx.clone();
+            let held_rx = held_rx.clone();
+            let release_rx = release_rx.clone();
+            Box::pin(async move {
+                if is_second {
+                    let rx = lock(&held_rx).take();
+                    if let Some(mut rx) = rx {
+                        let _ = rx.recv().await;
+                    }
+                    let _ = entered_tx.send(());
+                    let gate = lock(&release_rx).take();
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                }
+                Ok(maho_ext_api::EventResult::Input(
+                    maho_ext_api::InputEventResult::Continue,
+                ))
+            })
+        })],
+    );
     session
         .set_extension_runner(maho_ext_host::ExtensionRunner::new(
             vec![extension],
@@ -22195,6 +22222,13 @@ async fn input_queued_while_its_run_ends_starts_its_own_turn() {
         .expect("bounded first")
         .expect("first joins")
         .expect("first");
+    // The second prompt's input is still being prepared (its handler holds the gate), and the first run has now
+    // settled and dropped its work guard: release the preparation onto an idle session.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("the second input preparation entered")
+        .expect("the preparation signal");
+    let _ = release_tx.send(());
     tokio::time::timeout(std::time::Duration::from_secs(5), second)
         .await
         .expect("bounded second")
