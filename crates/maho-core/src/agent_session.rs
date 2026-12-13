@@ -6305,13 +6305,16 @@ impl AgentSession {
             &self.holds(),
             self.requires_human_continuation(),
         );
+        // Read the held line before admission: the guard must not outlive this statement, because `deliver` below
+        // re-locks the same hold.
+        let held_peer_deliveries = lock(&self.engine_turn_hold).peer_delivery_ids();
         let admitted = self.external_admission.admit_with_position(
             input,
             editor,
             self.is_streaming(),
             &held_by,
             accept,
-            &lock(&self.engine_turn_hold).peer_delivery_ids(),
+            &held_peer_deliveries,
             self.peer_delivery_cap(),
             |message, lane| {
                 let custom = serde_json::from_value(message)
