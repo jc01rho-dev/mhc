@@ -21,21 +21,21 @@ pub struct ThreadCreationRequest {
     pub created_device: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ThreadOpener {
     pub creator_durable_id: String,
     pub creator_device: Option<String>,
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ThreadChild {
     pub created_durable_id: String,
     pub created_device: Option<String>,
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HandOverRequest {
     pub created_durable_id: String,
     pub from_durable_id: String,
@@ -43,13 +43,15 @@ pub struct HandOverRequest {
     pub to_device: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HandOverResult {
     Ok,
     Refused { code: &'static str, message: String },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SetMetadataResult {
     Ok,
     Refused {
@@ -60,7 +62,7 @@ pub enum SetMetadataResult {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ThreadMetadata {
     pub value: Value,
     pub updated_by: Option<String>,
@@ -302,6 +304,7 @@ pub fn thread_metadata(
 mod tests {
     use super::*;
     use crate::thread::store::create_gateway_store;
+    use crate::thread::store_api::GatewayStoreApi;
     use std::sync::Arc;
 
     fn store() -> (
@@ -459,7 +462,8 @@ mod tests {
             SetMetadataResult::Refused {
                 code: "metadata_too_large",
                 bytes: 4103,
-                limit: 4096
+                limit: 4096,
+                ..
             }
         ));
         assert_eq!(

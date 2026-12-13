@@ -312,7 +312,7 @@ pub struct ThreadReadOk {
     pub created_by: Option<ThreadCreatedBy>,
     /// The thread's one metadata value (#15221 row 25), when this device's store holds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,
+    pub metadata: Option<serde_json::Value>,
     /// Why the opener and metadata could not be read; the read itself stays whole (#15221 row 25).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parentage_error: Option<String>,

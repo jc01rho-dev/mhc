@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use super::constants::THREAD_METADATA_MAX_BYTES;
 use super::store_api::GatewayStoreApi;
-use super::store_ledger_ops::THREAD_METADATA_MAX_BYTES;
 
 pub const OPENED_BY_CONTEXT_KEY: &str = "opened_by";
 pub const OPENED_BY_ENTRY: &str = "omo-opened-by";
@@ -133,9 +133,10 @@ pub fn record_opened_by(
     log: &dyn Fn(&str),
 ) {
     let kept = persisted_opener(entries);
-    let opener = kept
-        .clone()
-        .or_else(|| opened_by_from(context.get(OPENED_BY_CONTEXT_KEY).map(Value::String)));
+    let carried = context
+        .get(OPENED_BY_CONTEXT_KEY)
+        .map(|value| Value::String(value.clone()));
+    let opener = kept.clone().or_else(|| opened_by_from(carried.as_ref()));
     keep_metadata(
         store.as_ref(),
         own,
@@ -244,7 +245,7 @@ mod tests {
     #[test]
     fn a_session_start_records_the_opener_once_and_keeps_metadata_first_time_only() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = create_gateway_store(GatewayStoreOptions::new(
+        let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
             dir.path().to_string_lossy().into_owned(),
         ))
         .expect("store");
@@ -331,7 +332,7 @@ mod tests {
     #[test]
     fn a_session_with_no_opener_records_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = create_gateway_store(GatewayStoreOptions::new(
+        let store: Arc<dyn GatewayStoreApi> = create_gateway_store(GatewayStoreOptions::new(
             dir.path().to_string_lossy().into_owned(),
         ))
         .expect("store");

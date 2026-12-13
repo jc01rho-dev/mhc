@@ -157,21 +157,17 @@ mod tests {
             threads: threads
                 .into_iter()
                 .map(|thread| {
-                    let mut row = crate::thread::thread_row::degraded_row(
-                        &crate::thread::addressing::ThreadAddressEntry {
-                            thread_id: thread.to_owned(),
-                            name: thread.to_owned(),
-                            cwd: "/w".into(),
-                            status: crate::thread::contracts_results::ThreadStatus::Live,
-                            updated_at: "t".into(),
-                            session_ids: Vec::new(),
-                            device: None,
-                            aliases: Vec::new(),
-                            row: None,
-                        },
-                    );
-                    row.state = crate::thread::contracts_state::ThreadState::Idle;
-                    row
+                    serde_json::from_value(json!({
+                        "thread": thread,
+                        "name": thread,
+                        "status": "live",
+                        "state": "idle",
+                        "cwd": "/w",
+                        "created_at": "t",
+                        "updated_at": null,
+                        "link": "l",
+                    }))
+                    .expect("row")
                 })
                 .collect(),
             scope: "workspace".into(),

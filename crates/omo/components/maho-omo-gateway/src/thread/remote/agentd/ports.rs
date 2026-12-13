@@ -1577,6 +1577,7 @@ impl AttachTransport for AgentdFollowPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread::initial_skills::INITIAL_SKILLS_CONTEXT_KEY;
 
     fn session(state: &str) -> Value {
         json!({

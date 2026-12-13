@@ -89,7 +89,7 @@ fn refusal(answer: &LedgerAnswer, thread: &str) -> Value {
     }
     json!({
         "kind": "error",
-        "error": thread_tool_failure(code, message, next, Some(Value::Object(details))),
+        "error": thread_tool_failure(&code, message, next, Some(Value::Object(details))),
     })
 }
 

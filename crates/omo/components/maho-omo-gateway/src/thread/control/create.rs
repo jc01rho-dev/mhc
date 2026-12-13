@@ -27,7 +27,7 @@ use crate::thread::worktree::thread_worktree::ThreadWorktree;
 
 use super::create_launch::{CreateLaunch, create_launch};
 use super::local_session_host::{LocalSessionHost, workspace_note};
-use super::locate::{LocatedControl, ThreadCall, locate_control};
+use super::locate::{LocatedControl, RemoteControlLocator, ThreadCall, locate_control};
 use super::operations::error_json;
 use super::plan_create::{
     CreatePlan, LocalExisting, existing_here, file_open, fork_unsupported, plan_create,
@@ -575,7 +575,7 @@ fn metadata_refusal(value: &ThreadCreateInput) -> Option<Box<ThreadToolFailure>>
 /// (#15221 row 25).
 async fn opener_of(
     remote: Option<&RemoteThreadSurface>,
-    book: &[crate::thread::addressing::ThreadAddressEntry],
+    book: &[crate::thread::address_book::AddressEntry],
     caller_id: &str,
 ) -> Option<OpenedBy> {
     let thread = book

@@ -49,14 +49,13 @@ pub fn subsession_notice_text(outside: &OutsideSend) -> String {
     )
 }
 
-fn walk(
+async fn walk(
     deps: &SubsessionNoticeDeps,
     from: &str,
     notice_id: &str,
     text: &str,
 ) -> Result<(), String> {
-    // The walk is synchronous over the store; the device's own id was resolved by the caller.
-    let here = futures::executor::block_on((deps.this_device)());
+    let here = (deps.this_device)().await;
     let mut at = from.to_owned();
     loop {
         let opener = deps
@@ -80,7 +79,7 @@ fn walk(
         } else {
             format!("{device}/{}", opener.creator_durable_id)
         };
-        futures::executor::block_on((deps.send)(NoticeSendRequest {
+        (deps.send)(NoticeSendRequest {
             from: from.to_owned(),
             target: opener.creator_durable_id.clone(),
             device: device.clone(),
@@ -88,7 +87,8 @@ fn walk(
             text: text.to_owned(),
             idempotency_key: format!("subsession-notice:{notice_id}"),
             notice: notice_id.to_owned(),
-        }))?;
+        })
+        .await?;
         if device != here {
             return Ok(());
         }
@@ -98,7 +98,7 @@ fn walk(
 
 /// The first hop: `child` made an outside send, and its openers on this device and the first one
 /// elsewhere hear of it.
-pub fn originate_subsession_notice(
+pub async fn originate_subsession_notice(
     deps: &SubsessionNoticeDeps,
     outside: &OutsideSend,
 ) -> Result<(), String> {
@@ -111,11 +111,12 @@ pub fn originate_subsession_notice(
         &outside.delivery_id,
         &subsession_notice_text(outside),
     )
+    .await
 }
 
 /// A delivery admitted into `receiver` (senpi `external_message_admitted`, the text the model reads):
 /// when its header carries a notice this session has not passed on, the same notice goes on up.
-pub fn forward_received_notice(
+pub async fn forward_received_notice(
     deps: &SubsessionNoticeDeps,
     receiver: &str,
     text: &str,
@@ -133,7 +134,7 @@ pub fn forward_received_notice(
     if !first {
         return Ok(());
     }
-    walk(deps, receiver, &notice_id, &body)
+    walk(deps, receiver, &notice_id, &body).await
 }
 
 #[cfg(test)]
@@ -256,7 +257,8 @@ mod tests {
         let (deps, _dir, sent) = device("dev-a");
         record(&deps, "root", "lead", Some("dev-a"));
         record(&deps, "lead", "child", Some("dev-a"));
-        originate_subsession_notice(&deps, &outside_send()).expect("originate");
+        futures::executor::block_on(originate_subsession_notice(&deps, &outside_send()))
+            .expect("originate");
         let sent = sent.lock().expect("sent");
         let seen: Vec<(&str, &str, &str, &str)> = sent
             .iter()
@@ -287,7 +289,8 @@ mod tests {
         let (deps, _dir, sent) = device("dev-a");
         record(&deps, "root", "lead", Some("dev-b"));
         record(&deps, "lead", "child", Some("dev-b"));
-        originate_subsession_notice(&deps, &outside_send()).expect("originate");
+        futures::executor::block_on(originate_subsession_notice(&deps, &outside_send()))
+            .expect("originate");
         let sent = sent.lock().expect("sent");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].target, "lead");
@@ -300,13 +303,14 @@ mod tests {
     fn a_notice_arriving_on_the_openers_device_continues_to_the_root() {
         let (a, _dir_a, a_sent) = device("dev-a");
         record(&a, "lead", "child", Some("dev-b"));
-        originate_subsession_notice(&a, &outside_send()).expect("originate");
+        futures::executor::block_on(originate_subsession_notice(&a, &outside_send()))
+            .expect("originate");
         let arriving = a_sent.lock().expect("sent")[0].clone();
 
         let (b, _dir_b, b_sent) = device("dev-b");
         record(&b, "root", "lead", Some("dev-b"));
         let text = render_delivery_text(&row(&arriving.notice, &arriving.text));
-        forward_received_notice(&b, "lead", &text).expect("forward");
+        futures::executor::block_on(forward_received_notice(&b, "lead", &text)).expect("forward");
         let b_sent = b_sent.lock().expect("sent");
         assert_eq!(b_sent.len(), 1);
         assert_eq!(b_sent[0].target, "root");
@@ -323,8 +327,8 @@ mod tests {
             "dlv-1",
             "Sub-session notice: thread child sent delivery dlv-1 to chat:C123.",
         ));
-        forward_received_notice(&deps, "lead", &text).expect("first");
-        forward_received_notice(&deps, "lead", &text).expect("second");
+        futures::executor::block_on(forward_received_notice(&deps, "lead", &text)).expect("first");
+        futures::executor::block_on(forward_received_notice(&deps, "lead", &text)).expect("second");
         let targets: Vec<String> = sent
             .lock()
             .expect("sent")
@@ -340,7 +344,8 @@ mod tests {
         record(&deps, "b", "a", Some("dev-a"));
         record(&deps, "a", "b", Some("dev-a"));
         record(&deps, "a", "child", Some("dev-a"));
-        originate_subsession_notice(&deps, &outside_send()).expect("originate");
+        futures::executor::block_on(originate_subsession_notice(&deps, &outside_send()))
+            .expect("originate");
         let targets: Vec<String> = sent
             .lock()
             .expect("sent")
@@ -355,15 +360,20 @@ mod tests {
         let (deps, _dir, sent) = device("dev-a");
         let mut ordinary = row("dlv-1", "hi");
         ordinary.envelope.notice = None;
-        forward_received_notice(&deps, "lead", &render_delivery_text(&ordinary)).expect("forward");
-        originate_subsession_notice(
+        futures::executor::block_on(forward_received_notice(
+            &deps,
+            "lead",
+            &render_delivery_text(&ordinary),
+        ))
+        .expect("forward");
+        futures::executor::block_on(originate_subsession_notice(
             &deps,
             &OutsideSend {
                 delivery_id: "dlv-9".into(),
                 child: "orphan".into(),
                 destination: "chat:C1".into(),
             },
-        )
+        ))
         .expect("originate");
         assert!(sent.lock().expect("sent").is_empty());
     }

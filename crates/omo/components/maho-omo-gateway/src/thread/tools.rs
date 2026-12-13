@@ -551,8 +551,9 @@ pub fn build_extension_tools(
 
 /// Tells an outbound op's committed send up the caller's openers; injected so the extension-tool adapter
 /// does not reach the notice walk itself.
-pub type OriginateNotice =
-    Arc<dyn Fn(super::subsession_notice::OutsideSend, &str) -> Result<(), String> + Send + Sync>;
+pub type OriginateNotice = Arc<
+    dyn Fn(super::subsession_notice::OutsideSend) -> BoxFuture<Result<(), String>> + Send + Sync,
+>;
 
 pub fn build_extension_tools_with_originate(
     store: Arc<dyn GatewayStoreApi>,
@@ -561,9 +562,16 @@ pub fn build_extension_tools_with_originate(
     notices: Option<Arc<super::subsession_notice::SubsessionNoticeDeps>>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> Vec<ThreadTool> {
-    let originate: OriginateNotice = Arc::new(move |outside, _delivery| match &notices {
-        Some(deps) => super::subsession_notice::originate_subsession_notice(deps, &outside),
-        None => Ok(()),
+    let originate: OriginateNotice = Arc::new(move |outside| {
+        let notices = notices.clone();
+        Box::pin(async move {
+            match &notices {
+                Some(deps) => {
+                    super::subsession_notice::originate_subsession_notice(deps, &outside).await
+                }
+                None => Ok(()),
+            }
+        })
     });
     store
         .session_callable_ops()
@@ -649,7 +657,7 @@ fn extension_tool(
                     && let Some(outside) = outside_send_of(&result, caller_durable_id)
                 {
                     let delivery_id = outside.delivery_id.clone();
-                    if let Err(error) = originate(outside, &delivery_id) {
+                    if let Err(error) = originate(outside).await {
                         log(&format!(
                             "thread gateway: the sub-session notice of delivery {} stopped: {error}",
                             super::remote::ports::escape_for_display(&delivery_id)

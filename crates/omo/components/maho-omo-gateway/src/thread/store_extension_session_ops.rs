@@ -16,7 +16,7 @@ use super::session_args_schema::argument_failure;
 use super::store_extensions::{
     DeclaredSessionOp, StoreExtensionRefusalCode, StoreExtensionResult, StoreExtensionTransaction,
 };
-use super::store_ops::{SqlAccess, StoreContext, StoreError, transaction, v_i64, v_str};
+use super::store_ops::{StoreContext, StoreError};
 use super::types::Provenance;
 use crate::paths::gateway_database_path;
 

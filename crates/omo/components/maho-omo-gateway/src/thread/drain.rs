@@ -427,6 +427,7 @@ mod tests {
                 root_id: "root".into(),
                 hop: 1,
                 delivery_id: "d-1".into(),
+                notice: None,
             },
             body: "hi".into(),
             bytes: 2,
@@ -583,6 +584,7 @@ mod tests {
                     .expect("admitted")
                     .push(format!("{id}:{kind}"))
             })),
+            on_notice_admitted: None,
             admit_intake: None,
             wake_gated: None,
         });

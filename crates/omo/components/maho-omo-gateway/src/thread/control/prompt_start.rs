@@ -133,6 +133,7 @@ mod tests {
                     root_id: "root".into(),
                     hop: 1,
                     delivery_id: "d-1".into(),
+                    notice: None,
                 },
                 body: "build it".into(),
                 bytes: 8,

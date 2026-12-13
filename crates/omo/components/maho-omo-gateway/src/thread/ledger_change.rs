@@ -9,9 +9,7 @@
 use serde_json::{Value, json};
 
 use super::store_api::GatewayStoreApi;
-use super::store_ledger_ops::{
-    HandOverRequest, HandOverResult, SetMetadataResult, ThreadCreationRequest,
-};
+use super::store_ledger_ops::{HandOverRequest, HandOverResult, SetMetadataResult};
 
 pub const THREAD_LEDGER_RPC: &str = "omo.thread.ledger";
 
@@ -127,7 +125,7 @@ pub fn apply_ledger_change(store: &dyn GatewayStoreApi, change: &LedgerChange) -
             match opener {
                 Some(opener) if opener.creator_durable_id == *to => LedgerAnswer::Ok,
                 None => match store.record_thread_creation(
-                    &ThreadCreationRequest {
+                    &super::store_extension_facade::ThreadCreationRecord {
                         creator_durable_id: to.clone(),
                         created_durable_id: created.clone(),
                         creator_device: to_device.clone(),
@@ -203,6 +201,7 @@ pub fn answer_ledger_request(store: &dyn GatewayStoreApi, data: &Value) -> Value
 mod tests {
     use super::*;
     use crate::thread::store::{GatewayStoreOptions, create_gateway_store};
+    use crate::thread::store_api::GatewayStoreApi;
     use crate::thread::store_extension_facade::ThreadCreationRecord;
 
     fn store() -> (

@@ -131,16 +131,18 @@ pub fn create_gateway_thread_component_with_alerts(
                 let durable_id = durable_id.clone();
                 let delivery_id = delivery_id.to_owned();
                 let log = log.clone();
-                let _ = std::thread::spawn(move || {
+                let forward = async move {
                     let text = match store.delivery_view(&delivery_id) {
-                        Ok(Some(view)) => view.text,
+                        Ok(Some(view)) => super::drain::admission_text(&view.row).0,
                         _ => return,
                     };
                     if let Err(error) = super::subsession_notice::forward_received_notice(
                         &notices,
                         &durable_id,
                         &text,
-                    ) {
+                    )
+                    .await
+                    {
                         let line = format!(
                             "thread gateway: a sub-session notice was not passed on: {error}"
                         );
@@ -150,7 +152,13 @@ pub fn create_gateway_thread_component_with_alerts(
                             maho_ext_api::diagnostic(&line);
                         }
                     }
-                });
+                };
+                // Off the drain pass: the walk sends through the gateway, which the pass must not wait on.
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(forward);
+                } else {
+                    std::thread::spawn(move || futures::executor::block_on(forward));
+                }
             }
         })),
         admit_intake: None,
