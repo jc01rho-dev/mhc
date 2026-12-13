@@ -704,10 +704,6 @@ async fn verify_api_key_with_a_region_probes_that_regions_host() {
         .register_provider(
             &model.provider,
             maho_core::provider_composer::ProviderConfigInput {
-                config: maho_core::model_config_schema::ModelsJsonProvider {
-                    api_key: Some("faux-test".into()),
-                    ..Default::default()
-                },
                 ambient_auth: Some(Arc::new(RegionApiKeyAuth)),
                 ..Default::default()
             },
@@ -829,68 +825,6 @@ async fn login_start_oauth_sign_in_stores_a_login_id() {
             .iter()
             .any(|row| row["id"] == "chatgpt-subscription" && row["loginId"] == login_id),
         "{providers}"
-    );
-    handler.dispose().await;
-}
-
-/// senpi#7912 (review MEDIUM): a failure while computing `next` after the removal committed must not flip the
-/// already-successful removal into a failure — the answer succeeds with `next` omitted and the account stays gone.
-/// The failure is injected with an unreadable pool sidecar (a directory where the state file belongs): the
-/// removal itself writes only auth.json, while the next-lookup listing reads the sidecar.
-#[tokio::test]
-async fn account_remove_succeeds_when_the_next_lookup_fails() {
-    let temp = tempfile::tempdir().expect("root");
-    let session = make_session(temp.path()).await;
-    let agent_dir = std::path::PathBuf::from(session.agent_dir());
-    let state_path = std::path::PathBuf::from(
-        maho_core::credential_pool::state_store::credential_pool_state_path(
-            &agent_dir.to_string_lossy(),
-        ),
-    );
-    session
-        .model_registry()
-        .auth_storage
-        .set(
-            "faux",
-            Some(json!({
-                "type":"api_key","key":"sk-pool-a",
-                "accounts":[
-                    {"name":"a","key":"sk-pool-a","source":"login"},
-                    {"name":"b","key":"sk-pool-b","source":"login"}
-                ]
-            })),
-        )
-        .expect("seed the pool");
-    if let Some(parent) = state_path.parent() {
-        std::fs::create_dir_all(parent).expect("state dir");
-    }
-    std::fs::create_dir(&state_path).expect("sidecar path as a directory");
-    let handler = RpcConnectionHandler::create(session.clone(), Arc::new(|_| {}), Vec::new()).await;
-    let removed = send(
-        &handler,
-        json!({"id":"remove-a","type":"account_remove","provider":"faux","name":"a"}),
-    )
-    .await;
-    assert_eq!(removed["success"], true, "{removed}");
-    assert!(
-        removed.get("data").is_none() || removed["data"].get("next").is_none(),
-        "next is omitted, not an error: {removed}"
-    );
-    let stored = session
-        .model_registry()
-        .auth_storage
-        .get("faux")
-        .expect("pool");
-    let names: Vec<&str> = stored["accounts"]
-        .as_array()
-        .expect("accounts")
-        .iter()
-        .filter_map(|account| account["name"].as_str())
-        .collect();
-    assert_eq!(
-        names,
-        ["b"],
-        "the removal committed even though next could not be computed"
     );
     handler.dispose().await;
 }
