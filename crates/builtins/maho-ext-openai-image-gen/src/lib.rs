@@ -58,7 +58,10 @@ async fn refresh(
     *state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Arbitration { mode, key };
-    maho_ext_imagegen::state::set_native_bypass(mode == ImageGenMode::Native);
+    maho_ext_imagegen::state::set_native_bypass(
+        ctx.session_manager.session_id(),
+        mode == ImageGenMode::Native,
+    );
     Ok(mode)
 }
 async fn ensure_fresh(
@@ -167,9 +170,12 @@ impl Extension for OpenAiImageGen {
         );
         api.on(
             EventKind::SessionShutdown,
-            Arc::new(|_, _| {
-                Box::pin(async {
-                    maho_ext_imagegen::state::set_native_bypass(false);
+            Arc::new(|_, ctx| {
+                Box::pin(async move {
+                    maho_ext_imagegen::state::set_native_bypass(
+                        ctx.session_manager.session_id(),
+                        false,
+                    );
                     Ok(EventResult::None)
                 })
             }),

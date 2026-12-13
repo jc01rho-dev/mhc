@@ -126,6 +126,7 @@ impl ApiKeyAuth for KimiCodeApiKeyAuth {
             },
             env: credential.and_then(|c| c.env.clone()),
             source: Some(source),
+            request_time_auth: false,
         }))
     }
 }

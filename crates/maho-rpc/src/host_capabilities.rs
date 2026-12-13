@@ -22,6 +22,13 @@ pub const TOOL_CHILD_PLACEMENTS: [&str; 5] = [
 pub const UNLOAD_SESSION_CAPABILITY: &str = "unload_session";
 /// `unload_session { deliveries: "refuse" }` and `pending.deliveries` on its `work_pending` refusal (senpi#7004).
 pub const UNLOAD_REFUSE_DELIVERIES_CAPABILITY: &str = "unload_refuse_deliveries";
+/// `unload_session { dryRun: true }`: what the unload would do now, and nothing else (senpi#6443).
+pub const UNLOAD_SESSION_DRY_RUN_CAPABILITY: &str = "unload_session_dry_run";
+/// `set_client_info { client_id }`: holds are counted per CLIENT, so a client's own second connection is not
+/// "another" (senpi#6443). The id is the client's own claim, a cooperative identification and never an authenticated
+/// one: it decides how this host counts attachments for the `attached` refusal and the unload dry run, nothing else.
+/// Whoever may connect to the socket may name itself as any other client.
+pub const CLIENT_IDENTITY_CAPABILITY: &str = "client_identity";
 /// `get_subscription_limits` and the `subscription_limits` host record (senpi#3370).
 pub const SUBSCRIPTION_LIMITS_CAPABILITY: &str = "subscription_limits";
 /// `resolve_path`: which file a message's path means, the engine's one rule (senpi#3415).
@@ -179,6 +186,8 @@ pub fn multi_session_host_capabilities(
         DETACH_CONNECTION_CAPABILITY,
         UNLOAD_SESSION_CAPABILITY,
         UNLOAD_REFUSE_DELIVERIES_CAPABILITY,
+        UNLOAD_SESSION_DRY_RUN_CAPABILITY,
+        CLIENT_IDENTITY_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_REVOKE_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_COPY_CAPABILITY,
@@ -207,6 +216,8 @@ pub fn multi_session_host_capabilities(
         RETRY_FALLBACK_PROFILE_CAPABILITY,
         // A no-tools session's `bash` is refused with `tools_disabled`, not only hidden from its model (senpi#7580).
         crate::session_persona::SESSION_TOOLS_NONE_ENFORCED_CAPABILITY,
+        // A session can be opened in memory only: no file, no record, gone with its last attachment (senpi#7580).
+        crate::session_persistence::SESSION_PERSISTENCE_NONE_CAPABILITY,
         // Each session's instructions and tool policy narrow its own runtime, held on its launch profile (senpi#7570).
         crate::session_persona::SESSION_PERSONA_CAPABILITY,
         // A persona session's file records its persona, so every open of the file restores it (senpi#7982).
@@ -343,6 +354,8 @@ mod tests {
             "entries_tail",
             UNLOAD_SESSION_CAPABILITY,
             UNLOAD_REFUSE_DELIVERIES_CAPABILITY,
+            UNLOAD_SESSION_DRY_RUN_CAPABILITY,
+            CLIENT_IDENTITY_CAPABILITY,
             SUBSCRIPTION_LIMITS_CAPABILITY,
             RESOLVE_PATH_CAPABILITY,
             FIND_SESSION_CAPABILITY,

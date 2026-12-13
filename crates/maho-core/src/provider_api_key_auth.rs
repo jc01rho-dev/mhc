@@ -464,6 +464,7 @@ impl AmbientOnlyAuth {
             auth: result_to_model_auth(auth),
             env: result.env,
             source: result.source.or_else(|| self.header_source.clone()),
+            request_time_auth: result.request_time_auth,
         }))
     }
 }
@@ -529,6 +530,7 @@ impl ComposedApiKeyAuth {
                     },
                     env: credential.env.clone(),
                     source: Some("stored credential".into()),
+                    request_time_auth: false,
                 })),
             };
         }
@@ -564,6 +566,7 @@ impl ComposedApiKeyAuth {
                 },
                 env: None,
                 source: Some("configured API key".into()),
+                request_time_auth: false,
             })),
         }
     }
@@ -724,9 +727,15 @@ impl ApiKeyAuth for ComposedApiKeyAuth {
         if result.is_none() && !has_credential_headers(headers.as_ref()) {
             return Ok(None);
         }
-        let (auth, mut env, source, ambient) = match result {
-            Some(result) => (result.auth, result.env, result.source, result.ambient),
-            None => (Default::default(), None, None, false),
+        let (auth, mut env, source, ambient, request_time_auth) = match result {
+            Some(result) => (
+                result.auth,
+                result.env,
+                result.source,
+                result.ambient,
+                result.request_time_auth,
+            ),
+            None => (Default::default(), None, None, false, false),
         };
         // Stored-then-env (senpi#4324 `ambientApiKeyAuth`): the provider's own stored env wins over the env an
         // ambient resolver returned.
@@ -741,6 +750,7 @@ impl ApiKeyAuth for ComposedApiKeyAuth {
             auth: result_to_model_auth(auth),
             env,
             source: source.or_else(|| self.header_source.clone()),
+            request_time_auth,
         }))
     }
 }
@@ -839,6 +849,56 @@ mod tests {
         );
     }
 
+    /// An inherited auth that signs the request itself (no key, no credential header) stays request-time auth when a
+    /// configured header is layered over it, so compaction's credential pre-check does not read it as missing.
+    struct SignsRequests;
+    #[async_trait]
+    impl ApiKeyAuth for SignsRequests {
+        fn name(&self) -> &str {
+            "signs requests"
+        }
+        async fn resolve(
+            &self,
+            _: &dyn AuthContext,
+            _: Option<&ApiKeyCredential>,
+            _: &AbortSignal,
+        ) -> anyhow::Result<Option<AuthResult>> {
+            Ok(Some(AuthResult {
+                ambient: true,
+                auth: Default::default(),
+                env: None,
+                source: Some("request-time signer".into()),
+                request_time_auth: true,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn composed_auth_keeps_the_inherited_request_time_auth_mark() {
+        let config = ModelsJsonProvider {
+            headers: Some(std::collections::BTreeMap::from([(
+                "x-fixture".to_owned(),
+                ConfigValue::from("1"),
+            )])),
+            ..Default::default()
+        };
+        let auth = compose_api_key_auth(
+            "custom",
+            Some(Arc::new(SignsRequests)),
+            None,
+            Some(&config),
+            None,
+        )
+        .expect("composed");
+        let signal = maho_ai::utils::abort::AbortController::new().signal();
+        let result = auth
+            .resolve(&Env(HashMap::new()), None, &signal)
+            .await
+            .expect("resolve")
+            .expect("auth");
+        assert!(result.request_time_auth);
+        assert!(result.ambient);
+    }
     #[tokio::test]
     async fn composed_check_does_not_run_configured_commands() {
         let config = ModelsJsonProvider {

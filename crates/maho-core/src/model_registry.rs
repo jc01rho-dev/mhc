@@ -15,6 +15,7 @@ pub struct ModelRegistry {
 pub enum ResolvedRequestAuth {
     Resolved {
         ambient: bool,
+        request_time_auth: bool,
         auth: maho_ai::models::ProviderAuthResult,
         compatibility: crate::provider_composer::CompatibilityRequestConfig,
         env: Option<maho_ai::types::ProviderEnv>,
@@ -244,6 +245,9 @@ impl ModelRegistry {
         }
         ResolvedRequestAuth::Resolved {
             ambient: resolution.as_ref().is_some_and(|result| result.ambient),
+            request_time_auth: resolution
+                .as_ref()
+                .is_some_and(|result| result.request_time_auth),
             auth,
             compatibility,
             env,

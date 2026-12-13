@@ -882,7 +882,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fails_a_write_whose_sync_failed_refuses_further_writes_and_stays_reopenable() {
+    async fn recovers_the_next_write_from_disk_after_a_failed_sync_without_a_cursor_gap() {
         struct FailSecond(AtomicUsize);
         impl JournalDurability for FailSecond {
             fn sync_file(&self, _: &Path) -> io::Result<()> {
@@ -901,7 +901,7 @@ mod tests {
             session.clone(),
             Arc::new(FailSecond(AtomicUsize::new(0))),
         ));
-        let store = PendingInputStore::open(options(journal, "life-1"))
+        let store = PendingInputStore::open(options(journal.clone(), "life-1"))
             .await
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(store.submit(submit_request()).await.is_ok());
@@ -910,15 +910,19 @@ mod tests {
             failed.err().map(|e| e.code()),
             Some("pending_input_append_uncertain")
         );
-        let refused = store.submit(second("c-3", "fp3")).await;
+        // senpi#4045: the next write rebuilds from disk instead of refusing, so the store is not left unavailable.
+        assert!(store.submit(second("c-3", "fp3")).await.is_ok());
+        let records = journal.read().await.expect("journal read");
+        let cursors: Vec<u64> = records.iter().map(|record| record.cursor).collect();
         assert_eq!(
-            refused.err().map(|e| e.code()),
-            Some("pending_input_store_unavailable")
+            cursors,
+            (1..=cursors.len() as u64).collect::<Vec<_>>(),
+            "no cursor gap after the recovery"
         );
         let reopened = store_over(FileSession::open(&session.file()), "life-2").await;
         assert!(admitted(&reopened, "c-1"));
         assert!(admitted(&reopened, "c-2"));
-        assert!(!admitted(&reopened, "c-3"));
+        assert!(admitted(&reopened, "c-3"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

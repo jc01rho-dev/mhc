@@ -5,4 +5,5 @@ pub mod fetcher;
 pub mod parse_web_document;
 pub mod renderers;
 pub mod response_body;
+pub mod source_denial;
 pub mod tool;

@@ -1,3 +1,4 @@
+use super::token_store::TokenStoreError;
 use crate::errors::{McpError, McpErrorKind, has_status_word};
 use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,18 @@ impl OAuthFlowError {
             terminal: kind != OAuthFailureKind::Transient,
             error: McpError::new(McpErrorKind::Auth, message),
         }
+    }
+    /// A server-named `needs_auth` failure (upstream `clientError`).
+    pub fn needs_auth(message: impl Into<String>, server_name: Option<String>) -> Self {
+        let mut failure = Self::new(OAuthFailureKind::NeedsAuth, message);
+        failure.error.server_name = server_name;
+        failure
+    }
+    pub fn from_token_store(error: TokenStoreError) -> Self {
+        Self::new(
+            OAuthFailureKind::Transient,
+            format!("OAuth token store unavailable: {error}"),
+        )
     }
 }
 pub fn is_invalid_grant(error: &Value) -> bool {

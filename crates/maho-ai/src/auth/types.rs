@@ -309,6 +309,10 @@ pub trait AuthContext: Send + Sync {
 pub struct AuthResult {
     /// Auth came only from a shared cloud credential chain, not provider configuration.
     pub ambient: bool,
+    /// The provider's client authenticates the request itself at send time (AWS SDK signing, Google ADC,
+    /// Anthropic workload identity federation), so `auth` carries no key or credential header although the
+    /// provider is configured. Independent of `ambient` (senpi#3840).
+    pub request_time_auth: bool,
     pub auth: ModelAuth,
     /// Provider-scoped environment/config values resolved from credentials and ambient context.
     pub env: Option<ProviderEnv>,

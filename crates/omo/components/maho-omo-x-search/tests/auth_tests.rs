@@ -66,6 +66,7 @@ fn make_registry(
         stored_cred_type: stored,
         provider_auth: Some(Ok(api_key.map(|key| maho_ai::models::AuthResolution {
             ambient: false,
+            request_time_auth: false,
             auth: maho_ai::models::ProviderAuthResult {
                 api_key: Some(key.to_string()),
                 ..Default::default()

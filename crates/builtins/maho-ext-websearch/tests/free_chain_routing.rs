@@ -14,7 +14,7 @@ use maho_ext_websearch::websearch::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -162,7 +162,11 @@ fn fake_clock() -> (Clock, Arc<AtomicU64>) {
     (Arc::new(move || reader.load(Ordering::SeqCst) as f64), now)
 }
 fn state(clock: &Clock) -> SearchRoutingState {
-    create_search_routing_state_with(2, HashMap::new(), clock.clone())
+    create_search_routing_state_with(
+        2,
+        Arc::new(maho_ext_websearch::websearch::keyless_admission::KeylessAdmission::new()),
+        clock.clone(),
+    )
 }
 fn labels(details: &SearchDetails) -> Vec<String> {
     details

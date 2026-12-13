@@ -1,6 +1,6 @@
 //! Port of senpi mcp/config-references.ts: configuration references in an MCP server declaration.
 //!
-//! Only `headers.*`, `env.*` and `args[]` accept a reference object. A trusted file remembers its origin on each
+//! Only `headers.*`, `env.*`, `args[]` and `oauth.clientSecret` accept a reference object. A trusted file remembers its origin on each
 //! reference as it is read; every other source refuses references before any I/O.
 use crate::config_schema::{McpServerConfig, McpServerDeclaredConfig, ServerConfigWire};
 use maho_ai::utils::config_reference::{
@@ -131,6 +131,13 @@ pub fn extract_mcp_references(server: &mut Value) -> BTreeMap<String, ConfigValu
                 take(format!("{map}.{key}"), slot);
             }
         }
+    }
+    // `oauth.clientSecret` (senpi#7855): a reference object is the recommended form.
+    if let Some(slot) = server
+        .get_mut("oauth")
+        .and_then(|oauth| oauth.get_mut("clientSecret"))
+    {
+        take("oauth.clientSecret".into(), slot);
     }
     references
 }

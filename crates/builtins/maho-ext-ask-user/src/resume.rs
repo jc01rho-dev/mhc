@@ -120,6 +120,7 @@ fn settle_unrestorable(
             maho_ext_api::SendUserMessageOptions {
                 deliver_as: Some(deliver_as),
                 expand_prompt_templates: false,
+                ahead: true,
             },
         )?;
     }

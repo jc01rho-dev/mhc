@@ -3769,6 +3769,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "getrandom 0.4.2",
  "http-body-util",
  "hyper",
@@ -5636,8 +5637,13 @@ dependencies = [
 name = "maho-omo-computer-backend-macos"
 version = "0.0.0"
 dependencies = [
+ "image 0.25.10",
+ "libc",
  "maho-omo-computer-core",
  "maho-omo-computer-safety",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -5661,9 +5667,11 @@ dependencies = [
 name = "maho-omo-computer-backend-x11"
 version = "0.0.0"
 dependencies = [
+ "image 0.25.10",
  "maho-omo-computer-backend-atspi",
  "maho-omo-computer-core",
  "maho-omo-computer-safety",
+ "x11rb",
 ]
 
 [[package]]
@@ -6334,6 +6342,7 @@ dependencies = [
  "maho-tools",
  "maho-tui",
  "notify",
+ "regex",
  "rusqlite",
  "rustix 1.1.6",
  "serde",

@@ -30,6 +30,17 @@ fn entry(value: JsonValue) -> SessionEntry {
 }
 
 impl SessionManager for SessionView {
+    fn is_spawned_child(&self) -> bool {
+        (self.session)().is_some_and(|session| {
+            session.with_session_manager(|manager| {
+                manager.header().is_some_and(|header| {
+                    header
+                        .get("spawnedBy")
+                        .is_some_and(|value| !value.is_null())
+                })
+            })
+        })
+    }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         (self.session)()
             .map(|session| session.with_session_manager(|manager| manager.extension_usage_totals()))

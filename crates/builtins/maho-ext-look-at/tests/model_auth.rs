@@ -45,6 +45,7 @@ impl ModelRegistry for Registry {
                 upstream_model_id: Some("upstream".into()),
                 service_tier: Some(maho_ai::types::ServiceTierPreference::Flex),
                 env: Some([("MODEL".into(), model.id.clone())].into()),
+                request_time_auth: false,
             })
         })
     }

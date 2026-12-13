@@ -3,9 +3,11 @@ import { kernelToolError } from "./kernel-tools-errors.js";
 import { createKernelToolPump } from "./kernel-tools-pump.js";
 import { hostDeniedError, hostToolRefusal } from "./kernel-tools-scope.js";
 import { JsWorkerRuntime } from "./worker-runtime.js";
+import { formatValueRepr } from "./value-repr.js";
 import { createHeapProbe } from "./worker-heap.js";
 import { readProcessFootprint } from "./process-footprint.js";
 import { installKernelWebView } from "./worker-webview.js";
+import { captureGlobalBaseline, REPORTED_GLOBAL_NAMES, userGlobalNames } from "./worker-global-sizes.js";
 
 // Mirrors INTERRUPT_ACK_OP and CHILD_LIFECYCLE_OP in src/bridge/reserved.ts (this worker file cannot import TypeScript).
 const INTERRUPT_ACK_OP = "interrupt-ack";
@@ -28,6 +30,7 @@ const SESSION_ENVIRONMENT_KEYS = [
 
 export function createWorkerCore(transport, options) {
 	let runtime = null;
+	let globalBaseline = null;
 	let heapProbe = null;
 	let activeCell = null;
 	const pendingTools = new Map();
@@ -56,16 +59,23 @@ export function createWorkerCore(transport, options) {
 		const startedAtMs = performance.now();
 		activeCell = { cellId: message.cellId, interruption: null };
 		try {
-			const value = await runtime.run(message.code, message.cellId, {
+			const outcome = await runtime.run(message.code, message.cellId, {
 				emit,
 				callTool: async (toolName, args) => await callTool(toolName, args),
 			});
-			emit({ type: "result", cellId: message.cellId, ok: true, valueRepr: valueRepr(value), durationMs: durationMs(startedAtMs), ...runtime.memoryReport });
+			emit({ type: "result", cellId: message.cellId, ok: true, valueRepr: formatValueRepr(outcome.value, { autoDisplay: outcome.autoDisplay }), durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
 		} catch (error) {
-			emit({ type: "result", cellId: message.cellId, ok: false, error: bridgeError(error), durationMs: durationMs(startedAtMs), ...runtime.memoryReport });
+			emit({ type: "result", cellId: message.cellId, ok: false, error: bridgeError(error), durationMs: durationMs(startedAtMs), ...runtime.memoryReport, ...globalsReport() });
 		} finally {
 			activeCell = null;
 		}
+	}
+
+	// senpi#8106: the user globals defined after the cell, so the host can name what a lost kernel took with it.
+	function globalsReport() {
+		if (globalBaseline === null) return {};
+		const names = userGlobalNames(globalBaseline, runtime?.preludeExports);
+		return { globalCount: names.length, globalNames: names.slice(0, REPORTED_GLOBAL_NAMES) };
 	}
 
 	async function callTool(toolName, args) {
@@ -136,6 +146,7 @@ export function createWorkerCore(transport, options) {
 				},
 				memory: options.processModeMemory ? undefined : message.memory,
 			});
+			globalBaseline = captureGlobalBaseline();
 			emit({ type: "ready" });
 			return;
 		}
@@ -200,11 +211,6 @@ function applySessionEnvironment(sessionEnv) {
 	// pins the worker's environment view for such children (see worker-shell-capture.js).
 	globalThis.__senpi_session_env_deletions__ = deleted;
 	globalThis.__senpi_session_env_applied__ = applied.length > 0 || deleted.length > 0;
-}
-
-function valueRepr(value) {
-	if (value === undefined) return undefined;
-	return JSON.stringify(value);
 }
 
 function cellInterruptedError(reason) {

@@ -3,6 +3,7 @@ extern crate self as maho_omo_onboarding;
 
 pub mod claim_owner;
 pub mod component;
+pub mod failure_kind;
 pub mod index;
 pub mod scan_component;
 pub mod scan_contract;

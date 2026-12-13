@@ -724,12 +724,32 @@ impl Agent {
 
     /// Queue a message to be injected after the current assistant turn finishes.
     pub fn steer(&self, message: AgentMessage) {
-        lock(&self.inner.steering_queue).enqueue(message);
+        self.steer_with(message, false);
+    }
+
+    /// `steer`; `ahead` puts the message before the ones already queued (an answer the agent asked for, senpi#3785).
+    pub fn steer_with(&self, message: AgentMessage, ahead: bool) {
+        let mut queue = lock(&self.inner.steering_queue);
+        if ahead {
+            queue.prepend(vec![message]);
+        } else {
+            queue.enqueue(message);
+        }
     }
 
     /// Queue a message to run only after the agent would otherwise stop.
     pub fn follow_up(&self, message: AgentMessage) {
-        lock(&self.inner.follow_up_queue).enqueue(message);
+        self.follow_up_with(message, false);
+    }
+
+    /// `follow_up`; `ahead` as for `steer_with`.
+    pub fn follow_up_with(&self, message: AgentMessage, ahead: bool) {
+        let mut queue = lock(&self.inner.follow_up_queue);
+        if ahead {
+            queue.prepend(vec![message]);
+        } else {
+            queue.enqueue(message);
+        }
     }
 
     /// Remove all queued steering messages.
@@ -790,6 +810,31 @@ impl Agent {
     pub fn remove_queued_message(&self, message: &AgentMessage) -> bool {
         lock(&self.inner.steering_queue).remove(message)
             || lock(&self.inner.follow_up_queue).remove(message)
+    }
+
+    /// Take the first message of either pending queue that `pick` selects, with the queue and the place it held,
+    /// so a caller that cannot use it can give it back where it was (`restore_queued_message`). The queued message
+    /// itself is returned, not a rebuilt copy, so whatever was stamped on it at enqueue time comes with it.
+    pub fn take_queued_message(
+        &self,
+        pick: impl Fn(&AgentMessage) -> bool,
+    ) -> Option<(PendingQueue, usize, AgentMessage)> {
+        for queue in [PendingQueue::Steering, PendingQueue::FollowUp] {
+            let mut pending = lock(self.pending_queue(queue));
+            if let Some(index) = pending.messages.iter().position(&pick) {
+                let message = pending.messages.remove(index);
+                return Some((queue, index, message));
+            }
+        }
+        None
+    }
+
+    /// Put a message `take_queued_message` took back into `queue` at `index`, or at the end when the queue has
+    /// shrunk meanwhile.
+    pub fn restore_queued_message(&self, queue: PendingQueue, index: usize, message: AgentMessage) {
+        let mut pending = lock(self.pending_queue(queue));
+        let at = index.min(pending.messages.len());
+        pending.messages.insert(at, message);
     }
 
     /// senpi `removeQueuedMessage` / `replaceQueuedMessage`: remove (`next: None`) or replace, keeping its place,

@@ -121,7 +121,7 @@ impl GoalDelivery {
                 &branch,
             )),
         );
-        let (hashes, streak, lengths) = {
+        let (hashes, streak, lengths, idle_streak) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
             (
                 monitor.recent_normalized_output_hashes.clone(),
@@ -131,6 +131,7 @@ impl GoalDelivery {
                     .get(&goal.id)
                     .copied()
                     .unwrap_or(0),
+                monitor.idle_reply_streak(),
             )
         };
         let input = GoalContinuationInput {
@@ -147,6 +148,7 @@ impl GoalDelivery {
             current_signature: Some(&signature),
             consecutive_length_recoveries: lengths,
             recent_normalized_output_hashes: &hashes,
+            idle_reply_streak: idle_streak,
             toolless_continuation_streak: streak,
             continuation_pending: self.pending.load(Ordering::Acquire),
             last_turn_stuck_on_context_overflow:
@@ -223,7 +225,7 @@ impl GoalDelivery {
         });
         let cache = crate::cache_warm::estimate_cache_warm_metrics(
             ctx.model.as_ref(),
-            &std::env::vars().collect(),
+            &maho_ext_api::process_env::vars(),
             usage,
         );
         let schedule = self
@@ -269,6 +271,15 @@ impl GoalDelivery {
                             crate::monitor_continuation::publish_monitor_resume(
                                 &owner.api, &due, &sources,
                             )?;
+                            if due.path == crate::continuation::GoalContinuationPath::MonitorDelayed
+                            {
+                                owner
+                                    .runtime
+                                    .monitor
+                                    .lock()
+                                    .map_err(failure)?
+                                    .note_monitor_wake_admitted();
+                            }
                             owner.queue(&ctx, &due.goal, due.path).await?;
                             owner.wait.lock().await.stop().await?;
                         }
@@ -385,6 +396,8 @@ impl GoalDelivery {
         ctx: &ExtensionContext,
         goal: Option<&Goal>,
     ) -> Result<(), ExtensionFailure> {
+        // The wait an AgentSettled arm took is queued in the tail below, with the same admission as every other delivery.
+        let mut settled_due: Option<crate::monitor_continuation::DueGoalContinuation> = None;
         // Pin goal/index.ts session_start/session_tree/agent_start: the todo-waiting footer status
         // describes only the turn that just ended, so every new turn or branch change clears it.
         if matches!(
@@ -646,13 +659,13 @@ impl GoalDelivery {
                     if user {
                         let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
                         monitor.ended_turn_was_user_initiated = false;
-                        monitor.arm_timer(
-                            crate::wait_progress::GoalWaitKind::UserGrace,
-                            10000.0,
-                            10000.0,
-                            false,
-                            (self.now)(),
-                        );
+                        // A user turn ending with a live wake source parks on it instead of arming the grace (senpi#5160).
+                        let kind = if monitor.has_active_wake_sources() {
+                            crate::wait_progress::GoalWaitKind::Monitor
+                        } else {
+                            crate::wait_progress::GoalWaitKind::UserGrace
+                        };
+                        monitor.arm_timer(kind, 10000.0, 10000.0, false, (self.now)());
                     } else if sources {
                         self.backstop(ctx, goal, None).await?;
                     } else {
@@ -736,6 +749,12 @@ impl GoalDelivery {
                     .await?;
             }
             ExtensionEvent::AgentSettled => {
+                // A wait that came due while the session was busy retries here, once the run is idle (senpi#4050).
+                let due = {
+                    let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
+                    monitor.take_due_continuation((self.now)(), true, false)
+                };
+                settled_due = due;
                 // A provider failure backs off into an armed `providerRetry` timer instead of
                 // sealing the turn; `reconcile` below arms it and its delivery queues the recovery.
                 let recovery = self
@@ -757,6 +776,8 @@ impl GoalDelivery {
                 self.pending.store(false, Ordering::Release);
             }
             ExtensionEvent::SessionAbort => {
+                // An abort cancels the parked wait before the rest of this handling can yield (senpi#4050).
+                self.runtime.monitor.lock().map_err(failure)?.cancel_wait();
                 if let Some(goal) = goal.filter(|goal| goal.status == GoalStatus::Paused)
                     && crate::stop_pause::stop_hold_live(ctx)
                 {
@@ -784,6 +805,28 @@ impl GoalDelivery {
                 return Ok(());
             }
             _ => {}
+        }
+        if let Some(due) = settled_due.take() {
+            // The wait that came due while busy is delivered the way the timer delivers it: the monitor resume
+            // is published and a monitor wake is noted as admitted before the queue, so the reply that follows
+            // awaits the wake instead of counting as an idle no-progress reply (`record_idle_reply`).
+            let sources = self
+                .runtime
+                .monitor
+                .lock()
+                .map_err(failure)?
+                .wake_sources
+                .clone();
+            crate::monitor_continuation::publish_monitor_resume(&self.api, &due, &sources)?;
+            if due.path == crate::continuation::GoalContinuationPath::MonitorDelayed {
+                self.runtime
+                    .monitor
+                    .lock()
+                    .map_err(failure)?
+                    .note_monitor_wake_admitted();
+            }
+            let goal = due.goal.clone();
+            self.queue(ctx, &goal, due.path).await?;
         }
         self.reconcile(ctx).await
     }
@@ -1086,6 +1129,76 @@ mod tests {
                 .unwrap()
                 .consecutive_continuations,
             Some(1)
+        );
+        runtime
+            .event(
+                &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                    closed: false,
+                    reason: SessionReason::Quit,
+                    target_session_file: None,
+                    signal: None,
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    /// A monitor wait that came due while busy is delivered on settle with the timer path's admission: the
+    /// reply that follows awaits the wake instead of counting as an idle no-progress reply.
+    #[tokio::test]
+    async fn a_monitor_wait_due_while_busy_marks_the_wake_reply_on_settle() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 2000.0)));
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let owner = Arc::new(GoalDelivery::new(
+            runtime.clone(),
+            resolver,
+            Arc::new(|| 2000.0),
+            &api,
+        ));
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        {
+            let mut monitor = runtime.monitor.lock().unwrap();
+            monitor.sync_goal(Some(&goal));
+            // Due at 1000 against a settle at 2000: the wait expired while the session was busy.
+            monitor.arm_timer(
+                crate::wait_progress::GoalWaitKind::Monitor,
+                1000.0,
+                1000.0,
+                true,
+                0.0,
+            );
+            assert!(!monitor.awaiting_monitor_wake_reply);
+        }
+        owner
+            .event(&ExtensionEvent::AgentSettled, &context, Some(&goal))
+            .await
+            .unwrap();
+        assert!(
+            runtime.monitor.lock().unwrap().awaiting_monitor_wake_reply,
+            "the settle path noted the monitor wake as admitted, like the timer path"
         );
         runtime
             .event(
@@ -1476,6 +1589,7 @@ mod tests {
             }
         }
         const LIMIT: usize = crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT as usize;
+        const IDLE_STREAK: usize = crate::continuation::GOAL_IDLE_REPLY_STREAK as usize;
         fn assert_blocked_no_progress(goal: &Goal) {
             assert_eq!(goal.status, GoalStatus::Blocked);
             assert_eq!(
@@ -1483,16 +1597,21 @@ mod tests {
                 Some(crate::continuation_recovery::NO_PROGRESS_BLOCKED_REASON)
             );
         }
+        /// #5160: varied tool-less narration stops at the idle-reply guard, long before the no-progress guard, and
+        /// pauses the goal (`continuation_stopped_at`) instead of blocking it.
         #[tokio::test]
-        async fn stops_a_varied_narration_loop_with_no_tool_use_at_the_guard() {
+        async fn stops_a_varied_narration_loop_with_no_tool_use_at_the_idle_reply_guard() {
             let harness = Harness::start().await;
             for index in 1..=LIMIT + 1 {
                 harness
                     .turn(narration(&format!("still thinking about it, take {index}")))
                     .await;
             }
-            assert_eq!(harness.sent(), LIMIT);
-            assert_blocked_no_progress(&harness.goal());
+            assert_eq!(harness.sent(), IDLE_STREAK - 1);
+            let goal = harness.goal();
+            assert_eq!(goal.status, GoalStatus::Active);
+            assert!(goal.continuation_stopped_at.is_some());
+            assert_eq!(goal.blocked_reason, None);
             harness.finish().await;
         }
         #[tokio::test]
@@ -1538,7 +1657,7 @@ mod tests {
         async fn human_input_monitor_delivery_resets_the_guard_and_machine_status_does_not() {
             let harness = Harness::start().await;
             for index in 1..LIMIT {
-                harness.turn(narration(&format!("waiting {index}"))).await;
+                harness.turn(same_failing_test_turn(index)).await;
             }
             assert_eq!(
                 harness.goal().no_progress_continuations,
@@ -1555,7 +1674,7 @@ mod tests {
 
             let harness = Harness::start().await;
             for index in 1..LIMIT {
-                harness.turn(narration(&format!("waiting {index}"))).await;
+                harness.turn(same_failing_test_turn(index)).await;
             }
             let mut machine = vec![monitor_notification(false)];
             machine.extend(narration("build is still running"));

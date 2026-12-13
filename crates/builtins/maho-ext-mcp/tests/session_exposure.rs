@@ -51,6 +51,7 @@ fn server(name: &str, exposure: Exposure) -> ResolvedMcpServer {
         source: McpServerSource::Global,
         source_path: "mcp.json".into(),
         state: McpServerState::Enabled,
+        problem: None,
         transport: Some(Transport::Stdio),
         config_hash: None,
         config: Some(McpServerConfig {

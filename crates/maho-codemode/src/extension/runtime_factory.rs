@@ -123,7 +123,8 @@ pub async fn prepare_runtime(
         .await?
         .settings;
     settings.languages = resolve_enabled_languages(&settings, options.environment);
-    let detection = detector.detect(crate::tool::types::EvalLanguage::Js).await;
+    // senpi#8110: session start spawns no `--version` probe; it only resolves the kernel command.
+    let detection = detector.peek(crate::tool::types::EvalLanguage::Js);
     let detected = matches!(
         &detection,
         crate::interpreters::detect::InterpreterDetection::Detected { .. }

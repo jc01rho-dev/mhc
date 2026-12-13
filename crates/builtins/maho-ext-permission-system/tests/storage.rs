@@ -8,6 +8,7 @@ use std::{fs, path::Path};
 
 fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
+        preset: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action,

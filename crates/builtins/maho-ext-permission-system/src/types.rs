@@ -13,6 +13,14 @@ pub struct Rule {
     pub permission: String,
     pub pattern: String,
     pub action: Action,
+    /// True only for a rule produced by a preset builder (senpi `isPresetRule`, a `WeakSet` of rule objects);
+    /// provenance, not value identity, so a user's identical rule is never a preset rule.
+    #[serde(default, skip_deserializing, skip_serializing_if = "is_false")]
+    pub preset: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 pub type Ruleset = Vec<Rule>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,6 +40,21 @@ pub enum PermissionPresetName {
     Auto,
     ReadOnly,
     Ask,
+}
+/// The settings layer the active preset came from; `project` is the repository's own settings file (senpi#6918).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PermissionPresetLayer {
+    Default,
+    Global,
+    Project,
+    Cli,
+}
+/// An enforced preset and the layer that chose it; the layer is required, so no caller can name a preset without it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivePermissionPreset {
+    pub name: PermissionPresetName,
+    pub layer: PermissionPresetLayer,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

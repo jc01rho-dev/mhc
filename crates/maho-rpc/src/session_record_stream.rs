@@ -1,6 +1,7 @@
 //! senpi `modes/rpc/session-record-stream.ts`: the one projection of a session's events into RPC records.
 //! `queue_update` entries lose their host-minted ids; an aborted `agent_end` names the client that aborted
-//! (`abortedBy`), and a deadline-stopped one its `deadline`; `session_abort` names the client that aborted;
+//! (`abortedBy`), and a deadline-stopped one its `deadline`; `session_abort` names the client that aborted; an
+//! assistant `message_end` carries its reply's handoff blocks as `handoffs` (senpi#4077);
 //! `session_lifecycle` loses the durable id (the connection adds the routing handle) and is stamped `observedAt`.
 //! A host connection and a terminal control endpoint both stream a session through this, so an attached client
 //! reads the same records from either.
@@ -38,10 +39,22 @@ pub fn session_record(record: Value) -> Value {
 
 /// senpi `subscribeSessionRecords`' per-event projection.
 pub fn session_record_with(mut record: Value, facts: &TurnFacts) -> Value {
+    let kind = record
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if kind.as_deref() == Some("message_end") {
+        // with_handoffs reads the whole record, so this branch runs before the object borrow below.
+        let value = crate::json_event::with_handoffs(&record);
+        if let Value::Object(with) = value.into_owned() {
+            record = Value::Object(with);
+        }
+        return record;
+    }
     let Some(object) = record.as_object_mut() else {
         return record;
     };
-    match object.get("type").and_then(Value::as_str) {
+    match kind.as_deref() {
         Some("session_lifecycle") => {
             object.remove("sessionId");
             if let Some(lifecycle) = object.get_mut("lifecycle") {

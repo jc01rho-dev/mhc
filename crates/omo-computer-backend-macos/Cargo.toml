@@ -11,6 +11,19 @@ crate-type = ["rlib"]
 [dependencies]
 omo-computer-core = { package = "maho-omo-computer-core", path = "../omo-computer-core" }
 omo-computer-safety = { package = "maho-omo-computer-safety", path = "../omo-computer-safety" }
+image = { version = "=0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"

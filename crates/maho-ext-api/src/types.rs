@@ -865,6 +865,7 @@ pub enum EventKind {
     SessionBeforeFork,
     SessionBeforeReload,
     SessionBeforeCompact,
+    SessionCompactRequested,
     SessionCompact,
     SessionCompactFailed,
     SessionShutdown,
@@ -908,7 +909,7 @@ pub enum EventKind {
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -919,6 +920,7 @@ impl EventKind {
         Self::SessionBeforeFork,
         Self::SessionBeforeReload,
         Self::SessionBeforeCompact,
+        Self::SessionCompactRequested,
         Self::SessionCompact,
         Self::SessionCompactFailed,
         Self::SessionShutdown,
@@ -973,6 +975,7 @@ impl EventKind {
             Self::SessionBeforeFork => "session_before_fork",
             Self::SessionBeforeReload => "session_before_reload",
             Self::SessionBeforeCompact => "session_before_compact",
+            Self::SessionCompactRequested => "session_compact_requested",
             Self::SessionCompact => "session_compact",
             Self::SessionCompactFailed => "session_compact_failed",
             Self::SessionShutdown => "session_shutdown",
@@ -1229,6 +1232,7 @@ pub struct CredentialAccountBlockedModel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedRequestAuth {
     pub ambient: bool,
+    pub request_time_auth: bool,
     pub auth: maho_ai::models::ProviderAuthResult,
     pub extra_body: Option<serde_json::Map<String, JsonValue>>,
     pub upstream_model_id: Option<String>,
@@ -1434,6 +1438,11 @@ pub struct ForkProvenance {
 pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
+    }
+    /// Whether this session is a task/delegate child: its header carries execution ancestry (`spawnedBy`), which is
+    /// not fork provenance. A child is done once its run settles.
+    fn is_spawned_child(&self) -> bool {
+        false
     }
     fn get_entries(&self) -> Vec<SessionEntry>;
     /// The entries of `get_entries()` whose type is one of `kinds`, in the same order. Hosts that
@@ -1738,6 +1747,23 @@ pub fn with_kernel_tools_sync<T>(
 ) -> T {
     ACTIVE_KERNEL_TOOLS.sync_scope(capability, operation)
 }
+/// The invocation a tool body runs under, as its host session recorded it. The session defines the payload; a
+/// tool that moves work onto another task (an eval cell does) re-installs it there so tools that work calls are
+/// attributed to the invocation that is still active (senpi#8086).
+#[derive(Clone)]
+pub struct ParentInvocation(pub Arc<dyn std::any::Any + Send + Sync>);
+tokio::task_local! {
+    static ACTIVE_PARENT_INVOCATION: ParentInvocation;
+}
+pub fn current_parent_invocation() -> Option<ParentInvocation> {
+    ACTIVE_PARENT_INVOCATION.try_with(Clone::clone).ok()
+}
+pub async fn with_parent_invocation<F: std::future::Future>(
+    parent: ParentInvocation,
+    future: F,
+) -> F::Output {
+    ACTIVE_PARENT_INVOCATION.scope(parent, future).await
+}
 pub trait ExtensionContextActions: Send + Sync {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
         Ok(())
@@ -1772,6 +1798,14 @@ pub trait ExtensionContextActions: Send + Sync {
     }
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         None
+    }
+    /// senpi: the shell environment a kernel child of this session gets, with the kill-guard layer for this
+    /// session's own agent dir already applied; `Err` refuses the layer instead of starting unguarded (senpi#7311).
+    fn get_kill_guard_session_env(
+        &self,
+        base: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        Ok(base.clone())
     }
     fn get_model(&self) -> Option<Model>;
     fn get_service_tier(&self) -> Option<ServiceTier>;
@@ -2107,6 +2141,7 @@ pub enum QuestionResolvedBy {
     LocalUi,
     RpcConnection,
     ControlEndpoint,
+    TypedMessage,
 }
 
 impl QuestionResolvedBy {
@@ -2115,6 +2150,7 @@ impl QuestionResolvedBy {
             Self::LocalUi => "local_ui",
             Self::RpcConnection => "rpc_connection",
             Self::ControlEndpoint => "control_endpoint",
+            Self::TypedMessage => "typed_message",
         }
     }
 }
@@ -2230,6 +2266,7 @@ pub trait ExtensionUiActions: Send + Sync {
         &'a self,
         title: &'a str,
         prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
     ) -> ExtensionFuture<'a, Option<String>>;
     fn add_autocomplete_provider(&self, factory: AutocompleteProviderFactory);
     fn set_editor_component(&self, factory: Option<EditorFactory>);
@@ -2494,8 +2531,22 @@ pub trait ExtensionUi: Send + Sync {
         title: &'a str,
         prefill: Option<&'a str>,
     ) -> ExtensionFuture<'a, Option<String>> {
+        self.editor_with_opts(title, prefill, ExtensionUiDialogOptions::default())
+    }
+    /// The editor dialog with its dialog options (signal, timeout, tool call identity), mirroring senpi
+    /// `editor(title, prefill, opts)`; an aborted or timed-out dialog settles with `None`. `editor` delegates here,
+    /// so an implementation overriding only `editor` still needs the host to return it from `actions()`.
+    /// senpi's only three-argument caller is its session dialog API (`createSessionDialogApi`), which this port has
+    /// no counterpart of; every host UI (interactive, RPC, lifecycle) implements this method, and an extension calls
+    /// it directly when it needs the signal or timeout.
+    fn editor_with_opts<'a>(
+        &'a self,
+        title: &'a str,
+        prefill: Option<&'a str>,
+        opts: ExtensionUiDialogOptions,
+    ) -> ExtensionFuture<'a, Option<String>> {
         match self.actions() {
-            Some(actions) => actions.editor(title, prefill),
+            Some(actions) => actions.editor(title, prefill, opts),
             None => Box::pin(async { Err(ExtensionFailure::new("Editor is not available")) }),
         }
     }
@@ -2956,6 +3007,24 @@ impl ExtensionContext {
         self.actions()?
             .take_approved_monitor_parent(tool_call_id, input)
     }
+    /// senpi: the shell environment a kernel child of this session gets, with the kill-guard layer for this
+    /// session's own agent dir already applied; `Err` refuses the layer instead of starting unguarded (senpi#7311).
+    pub fn get_kill_guard_session_env(
+        &self,
+        base: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, ExtensionFailure> {
+        self.assert_active_or_panic();
+        self.session_manager
+            .extension_context_actions()
+            .map_or_else(
+                || Ok(base.clone()),
+                |actions| {
+                    actions
+                        .get_kill_guard_session_env(base)
+                        .map_err(ExtensionFailure::new)
+                },
+            )
+    }
     pub fn is_idle(&self) -> bool {
         self.assert_active_or_panic();
         self.session_manager
@@ -3149,6 +3218,10 @@ pub enum InputSource {
     Interactive,
     Rpc,
     Extension,
+    /// A message another sender delivered through external admission while the agent waited on a blocking
+    /// question; it reaches `input` handlers only for interception (`handled`), and a `transform` result is
+    /// ignored for it (senpi#3786).
+    SessionControl,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamingBehavior {
@@ -3167,6 +3240,10 @@ pub struct InputEvent {
 pub struct ExtensionHandlerOptions {
     pub preview_safe: bool,
     pub mutates_messages: Option<bool>,
+    /// Exact tool names a `tool_call` or `tool_result` handler serves (senpi `ToolHookOptions.tools`).
+    /// `None` observes every call; calls to other tools skip the handler without building its context or
+    /// lifecycle events. Targets are names, not patterns.
+    pub tools: Option<&'static [&'static str]>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEventResult {
@@ -3370,6 +3447,20 @@ pub struct ResourcesDiscoverEvent {
     pub reason: SessionReason,
     pub scoped_entries: bool,
 }
+/// Fired by manual compaction (`/compact`, RPC, `ctx.compact()`) when native preparation finds nothing to
+/// summarize, so `session_before_compact` cannot fire. An extension that owns compaction returns a `compaction`
+/// to serve the request; with no result the native "Already compacted" / "Nothing to compact" refusal stands.
+/// Additive: `session_before_compact` is unchanged (senpi#3354).
+#[derive(Clone, Debug)]
+pub struct SessionCompactRequestedEvent {
+    /// Always `"manual"`: only a manual `/compact` asks an owner (senpi#3354).
+    pub reason: &'static str,
+    /// Why native preparation produced nothing: `"already-compacted"` or `"too-small"`.
+    pub native_outcome: &'static str,
+    pub branch_entries: Vec<SessionEntry>,
+    pub custom_instructions: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionBeforeCompactEvent {
     pub reason: CompactionReason,
@@ -3427,6 +3518,7 @@ pub enum ExtensionEvent {
     },
     SessionBeforeReload,
     SessionBeforeCompact(SessionBeforeCompactEvent),
+    SessionCompactRequested(SessionCompactRequestedEvent),
     SessionCompact(SessionCompactEvent),
     SessionCompactFailed {
         reason: CompactionReason,
@@ -3607,6 +3699,7 @@ impl ExtensionEvent {
             Self::SessionBeforeFork { .. } => EventKind::SessionBeforeFork,
             Self::SessionBeforeReload => EventKind::SessionBeforeReload,
             Self::SessionBeforeCompact(_) => EventKind::SessionBeforeCompact,
+            Self::SessionCompactRequested(_) => EventKind::SessionCompactRequested,
             Self::SessionCompact(_) => EventKind::SessionCompact,
             Self::SessionCompactFailed { .. } => EventKind::SessionCompactFailed,
             Self::SessionShutdown(_) => EventKind::SessionShutdown,
@@ -4366,6 +4459,9 @@ impl Drop for MessageDeliveryGuard {
 pub struct SendUserMessageOptions {
     pub deliver_as: Option<StreamingBehavior>,
     pub expand_prompt_templates: bool,
+    /// If the message is queued, it goes ahead of the input already waiting, as an answer the agent asked for does
+    /// (senpi#3785).
+    pub ahead: bool,
 }
 #[derive(Clone, Debug)]
 pub enum UserMessageContent {
@@ -6037,6 +6133,15 @@ impl ExtensionApi {
         options: ExtensionHandlerOptions,
     ) {
         self.runtime.assert_active_or_panic();
+        if let Some(tools) = options.tools {
+            assert!(
+                matches!(event, EventKind::ToolCall | EventKind::ToolResult)
+                    && !tools.is_empty()
+                    && tools.iter().all(|name| !name.trim().is_empty()),
+                "Extension \"{}\": tools must be a non-empty list of tool names on tool_call or tool_result.",
+                self.registered.identity.path
+            );
+        }
         let handlers = self.registered.handlers.entry(event).or_default();
         handlers.push(handler);
         self.registered

@@ -91,6 +91,18 @@ pub trait EffectSession: Send + Sync {
     fn effect_route(&self) -> String;
     /// `sessionManager.getEntries()`.
     fn entries(&self) -> Vec<Value>;
+    /// The entries of `entries()` whose `type` is one of `kinds`, in order (senpi#7967 `receipt-history`): the
+    /// receipts a reopened session restores are read without materializing the rest of its transcript.
+    fn entries_of_types(&self, kinds: &[&str]) -> Vec<Value> {
+        self.entries()
+            .into_iter()
+            .filter(|entry| {
+                entry["type"]
+                    .as_str()
+                    .is_some_and(|kind| kinds.contains(&kind))
+            })
+            .collect()
+    }
     /// `sessionManager.appendCustomEntry(customType, data)`.
     fn append_custom_entry(&self, custom_type: &str, data: Value);
     /// `sessionManager.persistHeaderNow()`.

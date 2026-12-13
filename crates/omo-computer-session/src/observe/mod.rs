@@ -19,7 +19,7 @@ use omo_computer_core::error::EngineCode;
 use omo_computer_core::listing::ElementInfo;
 use omo_computer_core::observation::{Cut, Observation};
 use omo_computer_core::params::ObserveParams;
-use omo_computer_core::requests::{read_observe, ReadRequest};
+use omo_computer_core::requests::{read_observe, ReadRequest, SettleSpec};
 use omo_computer_core::untrusted::UntrustedText;
 
 use crate::diff::{decide, Decision, Outline, Side};
@@ -32,6 +32,8 @@ pub struct Request {
     pub since: Option<u64>,
     pub query: Option<String>,
     pub style: Style,
+    /// The call's `settle`; absent runs the engine's regime.
+    pub settle: Option<SettleSpec>,
 }
 
 impl Request {
@@ -49,6 +51,7 @@ impl Request {
                 depth: spec.depth,
                 actions: spec.actions.unwrap_or(false),
             },
+            settle: spec.settle,
         }
     }
 
@@ -60,6 +63,7 @@ impl Request {
             since: None,
             query: None,
             style: Style::default(),
+            settle: None,
         }
     }
 }

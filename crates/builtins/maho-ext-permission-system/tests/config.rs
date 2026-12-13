@@ -2,9 +2,17 @@ use maho_ext_permission_system::{config::*, types::*};
 use serde_json::json;
 fn rule(permission: &str, pattern: &str, action: Action) -> Rule {
     Rule {
+        preset: false,
         permission: permission.into(),
         pattern: pattern.into(),
         action,
+    }
+}
+/// What a preset builder produces: provenance `preset` set, unlike a user's own rule.
+fn preset_rule(permission: &str, pattern: &str, action: Action) -> Rule {
+    Rule {
+        preset: true,
+        ..rule(permission, pattern, action)
     }
 }
 #[test]
@@ -16,7 +24,7 @@ fn preset_default_is_full_access() {
     assert_eq!(DEFAULT_PERMISSION_PRESET, PermissionPresetName::FullAccess);
     assert_eq!(
         rules_for_preset(DEFAULT_PERMISSION_PRESET),
-        vec![rule("*", "*", Action::Allow)]
+        vec![preset_rule("*", "*", Action::Allow)]
     );
 }
 #[test]
@@ -28,25 +36,25 @@ fn preset_guarded() {
     assert_eq!(
         rules_for_preset_in(PermissionPresetName::Guarded, &context),
         vec![
-            rule("*", "*", Action::Allow),
-            rule("external_directory", "*", Action::Ask),
-            rule(
+            preset_rule("*", "*", Action::Allow),
+            preset_rule("external_directory", "*", Action::Ask),
+            preset_rule(
                 "external_directory",
                 "/home/u/.mhc/agent/sessions/*",
                 Action::Allow
             ),
-            rule(
+            preset_rule(
                 "external_directory",
                 "/home/u/.mhc/agent/cache/*",
                 Action::Allow
             ),
-            rule(
+            preset_rule(
                 "external_directory",
                 "/home/u/.mhc/agent/tmp/*",
                 Action::Allow
             ),
-            rule("external_directory", "/home/u/.mhc/memory/*", Action::Allow),
-            rule("credential_file", "*", Action::Ask),
+            preset_rule("external_directory", "/home/u/.mhc/memory/*", Action::Allow),
+            preset_rule("credential_file", "*", Action::Ask),
         ]
     );
 }
@@ -54,14 +62,14 @@ fn preset_guarded() {
 fn preset_full_access_keeps_star_allow() {
     assert_eq!(
         rules_for_preset(PermissionPresetName::FullAccess),
-        vec![rule("*", "*", Action::Allow)]
+        vec![preset_rule("*", "*", Action::Allow)]
     );
 }
 #[test]
 fn preset_ask() {
     assert_eq!(
         rules_for_preset(PermissionPresetName::Ask),
-        vec![rule("*", "*", Action::Ask)]
+        vec![preset_rule("*", "*", Action::Ask)]
     );
 }
 #[test]
@@ -69,21 +77,21 @@ fn preset_auto_and_accept_edits() {
     assert_eq!(
         rules_for_preset(PermissionPresetName::Auto),
         vec![
-            rule("*", "*", Action::Ask),
-            rule("credential_file", "*", Action::Ask)
+            preset_rule("*", "*", Action::Ask),
+            preset_rule("credential_file", "*", Action::Ask)
         ]
     );
     assert_eq!(
         rules_for_preset(PermissionPresetName::AcceptEdits),
         vec![
-            rule("*", "*", Action::Ask),
-            rule("read", "*", Action::Allow),
-            rule("list", "*", Action::Allow),
-            rule("grep", "*", Action::Allow),
-            rule("edit", "*", Action::Allow),
-            rule("bash", "*", Action::Ask),
-            rule("external_directory", "*", Action::Ask),
-            rule("credential_file", "*", Action::Ask)
+            preset_rule("*", "*", Action::Ask),
+            preset_rule("read", "*", Action::Allow),
+            preset_rule("list", "*", Action::Allow),
+            preset_rule("grep", "*", Action::Allow),
+            preset_rule("edit", "*", Action::Allow),
+            preset_rule("bash", "*", Action::Ask),
+            preset_rule("external_directory", "*", Action::Ask),
+            preset_rule("credential_file", "*", Action::Ask)
         ]
     );
 }
@@ -92,23 +100,26 @@ fn preset_workspace() {
     assert_eq!(
         rules_for_preset(PermissionPresetName::Workspace),
         vec![
-            rule("*", "*", Action::Ask),
-            rule("read", "*", Action::Allow),
-            rule("list", "*", Action::Allow),
-            rule("grep", "*", Action::Allow),
-            rule("edit", "*", Action::Allow),
-            rule("bash", "*", Action::Allow),
-            rule("external_directory", "*", Action::Ask),
-            rule("credential_file", "*", Action::Ask)
+            preset_rule("*", "*", Action::Ask),
+            preset_rule("read", "*", Action::Allow),
+            preset_rule("list", "*", Action::Allow),
+            preset_rule("grep", "*", Action::Allow),
+            preset_rule("edit", "*", Action::Allow),
+            preset_rule("bash", "*", Action::Allow),
+            preset_rule("external_directory", "*", Action::Ask),
+            preset_rule("credential_file", "*", Action::Ask)
         ]
     );
 }
 #[test]
 fn preset_read_only() {
     let rules = rules_for_preset(PermissionPresetName::ReadOnly);
-    assert_eq!(rules[4], rule("edit", "*", Action::Ask));
-    assert_eq!(rules[5], rule("bash", "*", Action::Ask));
-    assert_eq!(rules[6], rule("external_directory", "*", Action::Ask));
+    assert_eq!(rules[4], preset_rule("edit", "*", Action::Ask));
+    assert_eq!(rules[5], preset_rule("bash", "*", Action::Ask));
+    assert_eq!(
+        rules[6],
+        preset_rule("external_directory", "*", Action::Ask)
+    );
 }
 #[test]
 fn expand_values() {

@@ -3,10 +3,10 @@
 //! bash tool environment, and `maho-tools` overlay registration.
 
 use maho_core::kill_guard::{
-    ActivateKillGuardRuntimeOptions, KILL_GUARD_BASH_ENV, KILL_GUARD_BASH_KILL,
-    KILL_GUARD_SHIM_NAMES, KillGuardHolder, KillGuardSetting, activate_kill_guard_runtime,
-    active_kill_guard_environment, active_kill_guard_environment_in, kill_guard_protected_pids,
-    read_kill_guard_setting, release_kill_guard_runtime,
+    ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting,
+    activate_kill_guard_runtime, active_kill_guard_environment, active_kill_guard_environment_for,
+    kill_guard_protected_pids, kill_guard_session_environment_for, read_kill_guard_setting,
+    release_kill_guard_runtime,
 };
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
 use maho_core::session_manager::SessionManager;
@@ -86,51 +86,6 @@ impl BashOperations for RecordingOps {
     }
 }
 
-/// senpi#5364: a shim directory deleted while the agent runs is back before the next command.
-#[cfg(unix)]
-#[test]
-fn a_deleted_shim_directory_is_reinstalled_before_the_environment_is_handed_out() {
-    let _turn = registry_turn();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let agent_dir = dir.path().join("agent");
-    std::fs::create_dir_all(&agent_dir).expect("mkdir agent");
-    let _guard = HolderGuard::new(&agent_dir);
-    let shims = PathBuf::from(first_path_entry(&get_shell_env()));
-    std::fs::remove_dir_all(&shims).expect("remove shims");
-
-    let env = get_shell_env();
-
-    assert_eq!(PathBuf::from(first_path_entry(&env)), shims);
-    for name in KILL_GUARD_SHIM_NAMES
-        .into_iter()
-        .chain([KILL_GUARD_BASH_ENV, KILL_GUARD_BASH_KILL])
-    {
-        assert!(shims.join(name).exists(), "{name} is back");
-    }
-    let bash_env = env.get("BASH_ENV").map(String::as_str).unwrap_or("");
-    assert!(Path::new(bash_env).exists());
-}
-
-/// senpi#5364: the session's own layer reinstalls a deleted shim directory too, so a kernel is never handed an
-/// environment that names shims that are gone.
-#[cfg(unix)]
-#[test]
-fn a_deleted_shim_directory_is_reinstalled_for_the_session_dir_layer_too() {
-    let _turn = registry_turn();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let agent_dir = dir.path().join("agent");
-    std::fs::create_dir_all(&agent_dir).expect("mkdir agent");
-    let _guard = HolderGuard::new(&agent_dir);
-    let shims = PathBuf::from(first_path_entry(&get_shell_env()));
-    std::fs::remove_dir_all(&shims).expect("remove shims");
-    let base = BTreeMap::from([("PATH".to_owned(), String::new())]);
-
-    let env = active_kill_guard_environment_in(&base, Some(&agent_dir));
-
-    assert!(Path::new(&env["BASH_ENV"]).exists());
-    assert!(shims.join(KILL_GUARD_BASH_ENV).exists());
-}
-
 /// senpi#5369: a kernel takes the layer of its own session's agent dir, not the most recently
 /// activated one.
 #[cfg(unix)]
@@ -146,8 +101,8 @@ fn an_agent_dir_gets_its_own_runtime_layer_while_another_activated_later() {
     let _second_guard = HolderGuard::new(&second);
     let base = BTreeMap::from([("PATH".to_owned(), String::new())]);
 
-    let own = active_kill_guard_environment_in(&base, Some(&first));
-    let latest = active_kill_guard_environment_in(&base, None);
+    let own = active_kill_guard_environment_for(&base, &first).expect("the session's own layer");
+    let latest = active_kill_guard_environment(&base);
 
     assert!(own["BASH_ENV"].starts_with(&shim_root(&first)));
     assert!(latest["BASH_ENV"].starts_with(&shim_root(&second)));
@@ -398,4 +353,142 @@ async fn runtime_delivery_holder_stack_and_user_vs_agent_bash() {
     assert!(!res.output.contains(&shim_root(&first)));
 
     session.dispose().await;
+}
+
+#[cfg(unix)]
+fn installed_shim_dir(agent_dir: &Path) -> PathBuf {
+    std::fs::read_dir(agent_dir.join("kill-guard"))
+        .expect("kill-guard root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir() && path.join(".senpi-kill-guard").exists())
+        .expect("installed shim directory")
+}
+/// Waits for the restore check a hand-out started: its completion signal, never a poll of the file system.
+#[cfg(unix)]
+async fn restored(version_dir: &Path, mut settled: tokio::sync::watch::Receiver<u64>) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !version_dir.join(".senpi-kill-guard").exists() {
+            settled.changed().await.expect("restore signal");
+        }
+    })
+    .await
+    .expect("shim directory was not restored within the deadline");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn deleted_shim_directory_is_restored_off_the_hand_out_path() {
+    let _turn = REGISTRY_TURN.lock().await;
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let _guard = HolderGuard::new(agent_dir.path());
+    let version_dir = installed_shim_dir(agent_dir.path());
+    std::fs::remove_dir_all(&version_dir).expect("delete shim directory");
+    assert!(!version_dir.exists());
+    let settled = maho_core::kill_guard::subscribe_restore_settled();
+    let env = active_kill_guard_environment(&BTreeMap::new());
+    assert!(
+        env.get("PATH")
+            .is_some_and(|path| path.contains("kill-guard")),
+        "hand-out still names the layer before the restore lands: {env:?}"
+    );
+    restored(&version_dir, settled).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_deleted_shim_directory_is_restored_for_the_session_dir_layer_too() {
+    let _turn = REGISTRY_TURN.lock().await;
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let _guard = HolderGuard::new(agent_dir.path());
+    let version_dir = installed_shim_dir(agent_dir.path());
+    std::fs::remove_dir_all(&version_dir).expect("delete shim directory");
+    let settled = maho_core::kill_guard::subscribe_restore_settled();
+    let env = active_kill_guard_environment_for(&BTreeMap::new(), agent_dir.path())
+        .expect("the session's own layer");
+    assert!(
+        env.get("PATH")
+            .is_some_and(|path| path.contains(&shim_root(agent_dir.path()))),
+        "the hand-out names the session's own layer: {env:?}"
+    );
+    restored(&version_dir, settled).await;
+}
+
+#[test]
+fn kernel_layer_resolves_through_the_owning_agent_dir() {
+    let _turn = registry_turn();
+    let first = tempfile::tempdir().expect("first agent dir");
+    let second = tempfile::tempdir().expect("second agent dir");
+    let _first_guard = HolderGuard::new(first.path());
+    let _second_guard = HolderGuard::new(second.path());
+    let env =
+        maho_core::kill_guard::active_kill_guard_environment_for(&BTreeMap::new(), first.path())
+            .expect("first layer resolves");
+    assert!(
+        env.get("PATH")
+            .is_some_and(|path| path.contains(&shim_root(first.path()))),
+        "first dir layer: {env:?}"
+    );
+    let env =
+        maho_core::kill_guard::active_kill_guard_environment_for(&BTreeMap::new(), second.path())
+            .expect("second layer resolves");
+    assert!(
+        env.get("PATH")
+            .is_some_and(|path| path.contains(&shim_root(second.path()))),
+        "second dir layer: {env:?}"
+    );
+}
+
+#[test]
+fn session_environment_keeps_the_base_when_no_layer_is_active() {
+    let _turn = registry_turn();
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let base = BTreeMap::from([
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("SHELL".to_owned(), "/bin/zsh".to_owned()),
+    ]);
+    let env = kill_guard_session_environment_for(&base, agent_dir.path())
+        .expect("no layer is no refusal");
+    assert_eq!(
+        env, base,
+        "a session without kill-guard keeps its shell environment"
+    );
+}
+
+#[test]
+fn session_environment_layers_the_guard_over_the_base() {
+    let _turn = registry_turn();
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let _guard = HolderGuard::new(agent_dir.path());
+    let base = BTreeMap::from([
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("SHELL".to_owned(), "/bin/zsh".to_owned()),
+    ]);
+    let env = kill_guard_session_environment_for(&base, agent_dir.path())
+        .expect("the session's own layer");
+    assert_eq!(env.get("SHELL").map(String::as_str), Some("/bin/zsh"));
+    let path = env.get("PATH").expect("PATH");
+    assert!(
+        path.contains(&shim_root(agent_dir.path())) && path.contains("/usr/bin"),
+        "the shims come first and the base PATH follows: {path}"
+    );
+}
+
+#[test]
+fn unknown_agent_dir_fails_closed_instead_of_another_sessions_layer() {
+    let _turn = registry_turn();
+    let first = tempfile::tempdir().expect("first agent dir");
+    let unknown = tempfile::tempdir().expect("unknown agent dir");
+    let _guard = HolderGuard::new(first.path());
+    let refused =
+        maho_core::kill_guard::active_kill_guard_environment_for(&BTreeMap::new(), unknown.path());
+    assert!(
+        refused.is_err(),
+        "expected fail-closed refusal, got {refused:?}"
+    );
+    assert!(
+        refused
+            .expect_err("refusal carries the reason")
+            .contains("another session's layer is never used"),
+    );
 }
