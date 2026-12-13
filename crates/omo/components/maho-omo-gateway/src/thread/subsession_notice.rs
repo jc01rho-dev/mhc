@@ -3,9 +3,11 @@
 //! Upstream counterpart: `thread/subsession-notice.ts`. A device walks the openers its own store knows
 //! and sends each one notice, keyed `subsession-notice:<delivery_id>`, with the `notice` marker in the
 //! envelope header. It stops at the first opener held on another device; that device continues when the
-//! notice arrives there (`forward_received_notice`). A session marks each notice it passed on, so a repeat
-//! or a cycle of openers ends. Code reads the header's `notice=` only; the English text is for the model.
+//! notice arrives there (`forward_admitted_notice`). A session marks each notice it passed on, so a repeat
+//! or a cycle of openers ends; a mark whose send failed is taken back. Code reads the notice marker only (the
+//! row's envelope, rendered as the header's `notice=`); the English text is for the model.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::thread::adapter::BoxFuture;
@@ -38,7 +40,8 @@ pub struct NoticeSendRequest {
 /// What the walk needs: the store's ledger and notice marks, this device's id, and the send.
 pub struct SubsessionNoticeDeps {
     pub store: Arc<dyn GatewayStoreApi>,
-    pub this_device: Arc<dyn Fn() -> BoxFuture<String> + Send + Sync>,
+    /// This device's account id, read when a walk starts; `None` when no account device is known here.
+    pub this_device: Arc<dyn Fn() -> BoxFuture<Option<String>> + Send + Sync>,
     pub send: NoticeSend,
 }
 
@@ -49,6 +52,29 @@ pub fn subsession_notice_text(outside: &OutsideSend) -> String {
     )
 }
 
+/// Takes back `durable_id`'s mark after its send failed, naming both failures when that fails too.
+fn taken_back(
+    deps: &SubsessionNoticeDeps,
+    durable_id: &str,
+    notice_id: &str,
+    error: String,
+) -> String {
+    match deps.store.forget_notice_seen(durable_id, notice_id) {
+        Ok(()) => error,
+        Err(forget) => format!(
+            "{error} (the mark of {durable_id} was not taken back: {})",
+            forget.message()
+        ),
+    }
+}
+
+/// Sends the notice to every opener above `from` this device holds, and to the first one held elsewhere.
+///
+/// A local opener is marked before its send: the walk passes the notice on for it, so the opener's own drain
+/// (which reads the same mark) and a cycle of openers do not pass it on again; the send failing takes the mark
+/// back. A local opener already marked was told before, so the walk goes on above it without a second send. An
+/// opener on another device is not marked here: its own device marks it when the notice arrives there, so no
+/// mark on this device can stop that device's next hop.
 async fn walk(
     deps: &SubsessionNoticeDeps,
     from: &str,
@@ -56,6 +82,7 @@ async fn walk(
     text: &str,
 ) -> Result<(), String> {
     let here = (deps.this_device)().await;
+    let mut visited = BTreeSet::from([from.to_owned()]);
     let mut at = from.to_owned();
     loop {
         let opener = deps
@@ -63,36 +90,65 @@ async fn walk(
             .thread_opener(&at)
             .map_err(|error| error.message())?;
         let Some(opener) = opener else { return Ok(()) };
-        let first = deps
-            .store
-            .mark_notice_seen(&opener.creator_durable_id, notice_id, deps.store.now())
-            .map_err(|error| error.message())?;
-        if !first {
+        let target = opener.creator_durable_id.clone();
+        if !visited.insert(target.clone()) {
             return Ok(());
         }
+        // An opener recorded with no device, or with this device's id, is held here.
+        let local = match opener.creator_device.as_deref() {
+            None => true,
+            Some(device) => here.as_deref() == Some(device),
+        };
         let device = opener
             .creator_device
             .clone()
-            .unwrap_or_else(|| here.clone());
-        let address = if device == here {
-            opener.creator_durable_id.clone()
-        } else {
-            format!("{device}/{}", opener.creator_durable_id)
-        };
-        (deps.send)(NoticeSendRequest {
+            .or_else(|| here.clone())
+            .unwrap_or_default();
+        let request = NoticeSendRequest {
             from: from.to_owned(),
-            target: opener.creator_durable_id.clone(),
+            target: target.clone(),
             device: device.clone(),
-            address,
+            address: if local {
+                target.clone()
+            } else {
+                format!("{device}/{target}")
+            },
             text: text.to_owned(),
             idempotency_key: format!("subsession-notice:{notice_id}"),
             notice: notice_id.to_owned(),
-        })
-        .await?;
-        if device != here {
-            return Ok(());
+        };
+        if !local {
+            return (deps.send)(request).await;
         }
-        at = opener.creator_durable_id;
+        let first = deps
+            .store
+            .mark_notice_seen(&target, notice_id, deps.store.now())
+            .map_err(|error| error.message())?;
+        if first && let Err(error) = (deps.send)(request).await {
+            return Err(taken_back(deps, &target, notice_id, error));
+        }
+        at = target;
+    }
+}
+
+/// Marks `durable_id` as passing the notice on and walks above it; a repeat ends here, and a walk that fails
+/// takes the mark back so the next attempt walks again.
+async fn pass_on(
+    deps: &SubsessionNoticeDeps,
+    durable_id: &str,
+    notice_id: &str,
+    text: &str,
+) -> Result<(), String> {
+    let first = deps
+        .store
+        .mark_notice_seen(durable_id, notice_id, deps.store.now())
+        .map_err(|error| error.message())?;
+    if !first {
+        return Ok(());
+    }
+    match walk(deps, durable_id, notice_id, text).await {
+        Ok(()) => Ok(()),
+        Err(error) => Err(taken_back(deps, durable_id, notice_id, error)),
     }
 }
 
@@ -102,10 +158,7 @@ pub async fn originate_subsession_notice(
     deps: &SubsessionNoticeDeps,
     outside: &OutsideSend,
 ) -> Result<(), String> {
-    deps.store
-        .mark_notice_seen(&outside.child, &outside.delivery_id, deps.store.now())
-        .map_err(|error| error.message())?;
-    walk(
+    pass_on(
         deps,
         &outside.child,
         &outside.delivery_id,
@@ -114,8 +167,20 @@ pub async fn originate_subsession_notice(
     .await
 }
 
-/// A delivery admitted into `receiver` (senpi `external_message_admitted`, the text the model reads):
-/// when its header carries a notice this session has not passed on, the same notice goes on up.
+/// A notice admitted into `receiver` (senpi `external_message_admitted`), read off the admitted row itself:
+/// `notice_id` is its envelope's marker and `body` its text. When `receiver` has not passed this notice on,
+/// the same notice goes on up.
+pub async fn forward_admitted_notice(
+    deps: &SubsessionNoticeDeps,
+    receiver: &str,
+    notice_id: &str,
+    body: &str,
+) -> Result<(), String> {
+    pass_on(deps, receiver, notice_id, body).await
+}
+
+/// `forward_admitted_notice` for a delivery as the model reads it: the notice is the header's `notice=`, the
+/// body the JSON line under it.
 pub async fn forward_received_notice(
     deps: &SubsessionNoticeDeps,
     receiver: &str,
@@ -127,14 +192,7 @@ pub async fn forward_received_notice(
     let Some(body) = delivery_body_of(text) else {
         return Ok(());
     };
-    let first = deps
-        .store
-        .mark_notice_seen(receiver, &notice_id, deps.store.now())
-        .map_err(|error| error.message())?;
-    if !first {
-        return Ok(());
-    }
-    walk(deps, receiver, &notice_id, &body).await
+    forward_admitted_notice(deps, receiver, &notice_id, &body).await
 }
 
 #[cfg(test)]
@@ -155,6 +213,18 @@ mod tests {
         tempfile::TempDir,
         Arc<Mutex<Vec<NoticeSendRequest>>>,
     ) {
+        device_failing(id, Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// A device whose send refuses every target listed in `failing`.
+    fn device_failing(
+        id: &str,
+        failing: Arc<Mutex<Vec<String>>>,
+    ) -> (
+        SubsessionNoticeDeps,
+        tempfile::TempDir,
+        Arc<Mutex<Vec<NoticeSendRequest>>>,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = create_gateway_store(GatewayStoreOptions::new(
             dir.path().to_string_lossy().into_owned(),
@@ -167,11 +237,15 @@ mod tests {
             store: store.clone(),
             this_device: Arc::new(move || {
                 let here = here.clone();
-                Box::pin(async move { here })
+                Box::pin(async move { Some(here) })
             }),
             send: Arc::new(move |notice| {
                 let recorded = recorded.clone();
+                let refused = failing.lock().expect("failing").contains(&notice.target);
                 Box::pin(async move {
+                    if refused {
+                        return Err(format!("overloaded: {} took nothing", notice.target));
+                    }
                     recorded.lock().expect("sent").push(notice);
                     Ok(())
                 })
@@ -353,6 +427,77 @@ mod tests {
             .map(|notice| notice.target.clone())
             .collect();
         assert_eq!(targets, vec!["a".to_owned(), "b".to_owned()]);
+    }
+
+    #[test]
+    fn a_failed_send_takes_its_marks_back_so_the_next_notice_reaches_every_opener() {
+        let failing = Arc::new(Mutex::new(vec!["root".to_owned()]));
+        let (deps, _dir, sent) = device_failing("dev-a", failing.clone());
+        record(&deps, "root", "lead", Some("dev-a"));
+        record(&deps, "lead", "child", Some("dev-a"));
+        let failed =
+            futures::executor::block_on(originate_subsession_notice(&deps, &outside_send()))
+                .expect_err("root refused");
+        assert!(failed.contains("overloaded"), "{failed}");
+        assert!(
+            deps.store
+                .mark_notice_seen("root", "dlv-1", deps.store.now())
+                .expect("mark"),
+            "the refused opener's mark was taken back"
+        );
+        deps.store
+            .forget_notice_seen("root", "dlv-1")
+            .expect("forget");
+
+        failing.lock().expect("failing").clear();
+        futures::executor::block_on(originate_subsession_notice(&deps, &outside_send()))
+            .expect("retry");
+        let targets: Vec<String> = sent
+            .lock()
+            .expect("sent")
+            .iter()
+            .map(|notice| notice.target.clone())
+            .collect();
+        assert_eq!(
+            targets,
+            vec!["lead".to_owned(), "root".to_owned()],
+            "lead was told once, root on the retry"
+        );
+    }
+
+    #[test]
+    fn an_admitted_notice_walks_two_local_hops_and_the_openers_own_admission_adds_none() {
+        let (deps, _dir, sent) = device("dev-b");
+        record(&deps, "grand", "root", Some("dev-b"));
+        record(&deps, "root", "lead", Some("dev-b"));
+        futures::executor::block_on(forward_admitted_notice(
+            &deps,
+            "lead",
+            "dlv-1",
+            "Sub-session notice: thread child sent delivery dlv-1 to chat:C123.",
+        ))
+        .expect("lead forwards");
+        // root's own drain admits the notice the walk queued for it: root was already passed on.
+        futures::executor::block_on(forward_admitted_notice(
+            &deps,
+            "root",
+            "dlv-1",
+            "Sub-session notice: thread child sent delivery dlv-1 to chat:C123.",
+        ))
+        .expect("root admits");
+        let seen: Vec<(String, String)> = sent
+            .lock()
+            .expect("sent")
+            .iter()
+            .map(|notice| (notice.target.clone(), notice.address.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("root".to_owned(), "root".to_owned()),
+                ("grand".to_owned(), "grand".to_owned()),
+            ]
+        );
     }
 
     #[test]

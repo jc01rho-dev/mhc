@@ -358,11 +358,12 @@ impl InboxDrain {
             on_admitted(&row.delivery_id, kind_label(kind));
         }
         // #15221 row 25: a sub-session notice admitted into this session goes on to its openers, once per
-        // delivery id; the header's `notice=` is the only marker code reads.
-        if row.envelope.notice.is_some()
+        // notice; the row's envelope marker (the header's `notice=`) is the only marker code reads, and the row's
+        // own body is the text passed on, whichever device the row was taken in from.
+        if let Some(notice) = claimed.envelope.notice.as_deref()
             && let Some(forward) = &self.options.on_notice_admitted
         {
-            forward(&row.delivery_id);
+            forward(notice, &claimed.body);
         }
         Ok(AdmitStep::Next)
     }

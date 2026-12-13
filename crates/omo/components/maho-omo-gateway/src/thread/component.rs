@@ -39,9 +39,13 @@ pub struct GatewayThreadComponentOptions {
         Arc<dyn Fn() -> Vec<super::reply_permission::ReplySender> + Send + Sync>,
     /// The newest engine version installed on this device (#15901); absent, no `engine_outdated` is claimed.
     pub installed_engine_version: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
-    /// This device's account id, for noticing who opened a thread and walking a sub-session notice
-    /// (#15221 row 25); absent when no account is signed in here.
-    pub this_device: Option<String>,
+    /// The port a `<device>/<session>` send travels over (the device service), which a sub-session notice to an
+    /// opener on another device takes too (#15221 row 25); absent, such a notice answers `host_unavailable`. This
+    /// device's own id is read from `remote` when it is needed, never fixed here.
+    pub remote_thread_port: Option<Arc<dyn super::remote::RemoteThreadPort>>,
+    /// Asked by this session's drain about a row another device's service handed in (omo#13037 5.6): the wake
+    /// runtime's answer for that device. Absent, such a row waits for a drain that can ask.
+    pub admit_intake: Option<super::intake_admission::AdmitIntake>,
 }
 
 /// One session's gateway: its drain and the tools its model calls.
@@ -107,8 +111,11 @@ pub fn create_gateway_thread_component_with_alerts(
     });
     let notices = Arc::new(super::tools::notice_deps(
         &tool_options,
-        options.this_device.clone(),
+        options.remote_thread_port.clone(),
     ));
+    // The walk sends through the gateway, which a drain pass must not wait on: it runs on the runtime this
+    // component was made on.
+    let runtime = tokio::runtime::Handle::try_current().ok();
     let tools = create_thread_tools(tool_options.clone());
     let send_as = create_thread_send_as(tool_options);
     let drain = Arc::new(InboxDrain::new(InboxDrainOptions {
@@ -122,27 +129,12 @@ pub fn create_gateway_thread_component_with_alerts(
         on_admitted: None,
         on_notice_admitted: Some(Arc::new({
             let notices = notices.clone();
-            let store = options.store.clone();
             let durable_id = options.durable_id.clone();
             let log = options.log.clone();
-            move |delivery_id: &str| {
-                let notices = notices.clone();
-                let store = store.clone();
-                let durable_id = durable_id.clone();
-                let delivery_id = delivery_id.to_owned();
-                let log = log.clone();
-                let forward = async move {
-                    let text = match store.delivery_view(&delivery_id) {
-                        Ok(Some(view)) => super::drain::admission_text(&view.row).0,
-                        _ => return,
-                    };
-                    if let Err(error) = super::subsession_notice::forward_received_notice(
-                        &notices,
-                        &durable_id,
-                        &text,
-                    )
-                    .await
-                    {
+            move |notice_id: &str, body: &str| {
+                let report = {
+                    let log = log.clone();
+                    move |error: String| {
                         let line = format!(
                             "thread gateway: a sub-session notice was not passed on: {error}"
                         );
@@ -153,15 +145,32 @@ pub fn create_gateway_thread_component_with_alerts(
                         }
                     }
                 };
-                // Off the drain pass: the walk sends through the gateway, which the pass must not wait on.
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    handle.spawn(forward);
-                } else {
-                    std::thread::spawn(move || futures::executor::block_on(forward));
-                }
+                let Some(runtime) = &runtime else {
+                    report(format!(
+                        "notice {} arrived where no async runtime runs this session's gateway",
+                        super::remote::ports::escape_for_display(notice_id)
+                    ));
+                    return;
+                };
+                let notices = notices.clone();
+                let durable_id = durable_id.clone();
+                let notice_id = notice_id.to_owned();
+                let body = body.to_owned();
+                runtime.spawn(async move {
+                    if let Err(error) = super::subsession_notice::forward_admitted_notice(
+                        &notices,
+                        &durable_id,
+                        &notice_id,
+                        &body,
+                    )
+                    .await
+                    {
+                        report(error);
+                    }
+                });
             }
         })),
-        admit_intake: None,
+        admit_intake: options.admit_intake.clone(),
         wake_gated: None,
     }));
     let seams = operator_alerts.unwrap_or_default();
@@ -423,7 +432,11 @@ impl GatewayThreadComponent {
         use maho_ext_api::*;
         let component = Arc::clone(self);
         let runtime = api.runtime.clone();
+        // The extension context carries no session context, so the profile's context (the `open_session` context
+        // this extension load was made with) belongs to the first session that starts on it; a later session on
+        // the same load (a /new, a fork) reads none and keeps only what its own entries hold.
         let profile_context = api.profile.session_context.clone();
+        let context_owner: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let ledger_store = self.store.clone();
         if let Err(error) = api.rpc_handle(
             super::ledger_change::THREAD_LEDGER_RPC,
@@ -446,8 +459,28 @@ impl GatewayThreadComponent {
             Arc::new(move |_, ctx| {
                 let component = Arc::clone(&component);
                 let runtime = runtime.clone();
-                let profile_context = profile_context.clone();
+                let durable_id = ctx.session_manager.session_id().to_owned();
+                let session_context = {
+                    let mut owner = context_owner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let owned = owner.get_or_insert_with(|| durable_id.clone());
+                    if *owned == durable_id {
+                        profile_context.clone()
+                    } else {
+                        std::collections::BTreeMap::new()
+                    }
+                };
                 Box::pin(async move {
+                    // The hosting device's half records this device's own id, read now.
+                    let this_device = match component
+                        .remote
+                        .as_deref()
+                        .and_then(|remote| remote.remote_surface())
+                    {
+                        Some(surface) => surface.sessions.this_device().await,
+                        None => None,
+                    };
                     let mut session_api = ExtensionApi::new(
                         LoadedExtension::new(
                             "thread-session-tools",
@@ -463,16 +496,15 @@ impl GatewayThreadComponent {
                         Vec::new(),
                         ctx.session_manager.session_id().to_owned(),
                     )?;
-                    let durable_id = ctx.session_manager.session_id().to_owned();
                     let entries = ctx.session_manager.get_entries();
                     let store = component.store.clone();
                     let log = component.log.clone();
                     super::opened_by::record_opened_by(
                         &store,
-                        &profile_context,
+                        &session_context,
                         &entries,
                         &durable_id,
-                        None,
+                        this_device.as_deref(),
                         &|custom_type, data| session_api.append_entry(custom_type, data),
                         &|line| {
                             if let Some(log) = &log {
@@ -754,7 +786,8 @@ mod tests {
             caller_reply_targets: Arc::new(Vec::new),
             caller_reply_senders: Arc::new(Vec::new),
             installed_engine_version: None,
-            this_device: None,
+            remote_thread_port: None,
+            admit_intake: None,
         }))
     }
 

@@ -208,6 +208,8 @@ pub trait GatewayStoreApi: Send + Sync {
         notice_id: &str,
         now: i64,
     ) -> Result<bool, StoreError>;
+    /// Takes back `mark_notice_seen` for a notice that could not be sent.
+    fn forget_notice_seen(&self, durable_id: &str, notice_id: &str) -> Result<(), StoreError>;
 }
 
 pub type SharedGatewayStore = Arc<dyn GatewayStoreApi>;

@@ -6,8 +6,9 @@
 
 pub type LogCallback = Option<Arc<dyn Fn(&str) + Send + Sync>>;
 pub type OnAdmittedCallback = Option<Arc<dyn Fn(&str, &str) + Send + Sync>>;
-/// Forwards an admitted sub-session notice by its delivery id (#15221 row 25).
-pub type OnNoticeAdmittedCallback = Option<Arc<dyn Fn(&str) + Send + Sync>>;
+/// Forwards an admitted sub-session notice (#15221 row 25), read off the admitted row: its envelope's notice
+/// marker and its body.
+pub type OnNoticeAdmittedCallback = Option<Arc<dyn Fn(&str, &str) + Send + Sync>>;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 

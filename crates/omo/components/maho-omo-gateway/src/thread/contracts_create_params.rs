@@ -266,7 +266,11 @@ impl ThreadCreateInput {
             worktree: worktree(object)?,
             fork_from: text(object, "fork_from", 0, usize::MAX)?,
             skills: skills(object)?,
-            metadata: object.get("metadata").cloned(),
+            // `"metadata": null` is no metadata, like a missing field, so it never stores a null value.
+            metadata: object
+                .get("metadata")
+                .filter(|value| !value.is_null())
+                .cloned(),
             model: text(object, "model", 3, usize::MAX)?,
             reasoning: one_of(object, "reasoning", &THINKING_LEVELS)?,
             permission_preset: one_of(object, "permission_preset", PERMISSION_PRESETS)?,
@@ -509,6 +513,16 @@ mod tests {
         known.sort_unstable();
         assert_eq!(names, known);
         assert_eq!(schema["additionalProperties"], false);
+    }
+
+    #[test]
+    fn a_null_metadata_is_no_metadata_and_a_value_is_kept() {
+        let absent = ThreadCreateInput::parse(&json!({ "name": "x", "metadata": null }))
+            .expect("null metadata parses");
+        assert_eq!(absent.metadata, None);
+        let kept = ThreadCreateInput::parse(&json!({ "name": "x", "metadata": { "role": "qa" } }))
+            .expect("metadata parses");
+        assert_eq!(kept.metadata, Some(json!({ "role": "qa" })));
     }
 
     #[test]

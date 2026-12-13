@@ -254,6 +254,13 @@ impl Extension for NativeThreadComponent {
                         ),
                         None => unconnected_runtime(),
                     };
+                    // With a device service on this device, thread_send reaches <device>/<session>, and a
+                    // sub-session notice to an opener on another device travels the same port.
+                    let remote_thread_port: Option<Arc<dyn super::remote::RemoteThreadPort>> =
+                        super::remote::device_service_available().then(|| {
+                            Arc::new(super::remote::DeviceServicePort::for_process())
+                                as Arc<dyn super::remote::RemoteThreadPort>
+                        });
                     let manager = ctx.session_manager.clone();
                     let ui = ctx.ui.clone();
                     let caller_id = caller.clone();
@@ -288,7 +295,13 @@ impl Extension for NativeThreadComponent {
                             installed_engine_version: Some(Arc::new(|| {
                                 Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
                             })),
-                            this_device: None,
+                            remote_thread_port: remote_thread_port.clone(),
+                            // A row another device's service handed in (a relayed delivery or sub-session
+                            // notice) is taken by this session's drain once the wake runtime admits its device.
+                            admit_intake: Some(super::wake::wake_runtime::intake_admission(
+                                None,
+                                ctx.agent_dir.clone(),
+                            )),
                         },
                     )));
                     {
@@ -298,14 +311,12 @@ impl Extension for NativeThreadComponent {
                             Default::default(),
                             runtime,
                         );
-                        // With a device service on this device, thread_send reaches <device>/<session>.
-                        let tools = if super::remote::device_service_available() {
-                            super::remote::with_remote_thread_tools(
+                        let tools = match remote_thread_port {
+                            Some(port) => super::remote::with_remote_thread_tools(
                                 component.tools.clone(),
-                                Arc::new(super::remote::DeviceServicePort::for_process()),
-                            )
-                        } else {
-                            component.tools.clone()
+                                port,
+                            ),
+                            None => component.tools.clone(),
                         };
                         component.register_tools(&mut session_api, tools, caller)?;
                     }

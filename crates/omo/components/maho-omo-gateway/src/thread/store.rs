@@ -713,6 +713,10 @@ impl GatewayStoreApi for SqliteGatewayStore {
             super::store_ledger_ops::mark_notice_seen(ctx, durable_id, notice_id, now)
         })
     }
+
+    fn forget_notice_seen(&self, durable_id: &str, notice_id: &str) -> Result<(), StoreError> {
+        self.checked(|ctx| super::store_ledger_ops::forget_notice_seen(ctx, durable_id, notice_id))
+    }
 }
 
 /// The modules a store resolves its extension registrations against.

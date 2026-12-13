@@ -255,6 +255,7 @@ impl CreateSurface for ToolCreateSurface {
                 caller_name,
                 &idempotency_key,
                 Value::Object(args),
+                None,
             )
             .await)
         })

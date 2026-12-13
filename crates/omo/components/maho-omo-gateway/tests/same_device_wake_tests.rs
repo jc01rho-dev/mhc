@@ -236,6 +236,7 @@ fn an_sdk_send_to_a_parked_interactive_session_requests_its_wake() {
             enabled: Arc::new(|_| true),
             carrier: None,
         })),
+        control: None,
     });
     match block_on(sdk.send("t", "wake up", None)) {
         GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(

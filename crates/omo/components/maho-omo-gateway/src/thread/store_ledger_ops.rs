@@ -240,6 +240,21 @@ pub fn mark_notice_seen(
     })
 }
 
+/// Takes back a mark whose notice could not be sent, so a later notice of the same send can try again.
+pub fn forget_notice_seen(
+    ctx: &StoreContext,
+    durable_id: &str,
+    notice_id: &str,
+) -> Result<(), StoreError> {
+    transaction(ctx, "forget_notice_seen", || {
+        ctx.run(
+            "DELETE FROM subsession_notices WHERE durable_id = ? AND notice_id = ?",
+            &[v_str(durable_id), v_str(notice_id)],
+        )?;
+        Ok(())
+    })
+}
+
 /// One JSON value per thread, at most 4 KB in UTF-8 bytes: a larger value is refused, never cut.
 pub fn set_thread_metadata(
     ctx: &StoreContext,
@@ -482,5 +497,7 @@ mod tests {
         let (_dir, store) = store();
         assert!(store.mark_notice_seen("lead", "dlv-1", 1).expect("first"));
         assert!(!store.mark_notice_seen("lead", "dlv-1", 2).expect("second"));
+        store.forget_notice_seen("lead", "dlv-1").expect("forget");
+        assert!(store.mark_notice_seen("lead", "dlv-1", 3).expect("again"));
     }
 }

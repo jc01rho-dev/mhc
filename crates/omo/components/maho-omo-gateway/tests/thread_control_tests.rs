@@ -186,7 +186,8 @@ fn component(
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
-        this_device: None,
+        remote_thread_port: None,
+        admit_intake: None,
     }))
 }
 
@@ -1011,7 +1012,8 @@ fn thread_list_reports_engine_version_waiting_on_unnamed_archived_incomplete_and
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
-        this_device: None,
+        remote_thread_port: None,
+        admit_intake: None,
     }));
 
     let listed = run(&comp, "thread_list", json!({}));

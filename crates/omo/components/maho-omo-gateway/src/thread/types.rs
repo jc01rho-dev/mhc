@@ -668,6 +668,10 @@ pub struct IntakeRequest {
     pub provenance: Provenance,
     pub target_session_kind: String,
     pub chain_count_limit: Option<i64>,
+    /// A sub-session notice the sender's relay frame carried (#15221 row 25): the outside send's delivery id, kept on
+    /// the row's envelope so the receiving drain passes the notice on to the target's openers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 /// A legacy mailbox item that can never be delivered; it is reported, not imported.

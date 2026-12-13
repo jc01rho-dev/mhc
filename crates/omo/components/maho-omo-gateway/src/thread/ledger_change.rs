@@ -5,6 +5,12 @@
 //! applying the same change to its own store. A device that has the child's row hands it over only from
 //! the opener it records; one that has none (the new opener's device) records the new opener; one that
 //! already names the new opener has nothing to do, so a repeated request is harmless.
+//!
+//! Trust boundary: the request reaches this device only as an `extension_request` the account's own relay
+//! carried from another device of the same account, so the sending device is trusted to have checked the
+//! caller (the current opener, or the SDK acting for the account). What this device still checks on its own
+//! is the change against its own record: a row it holds is handed over only from the opener it records (never
+//! from whoever the request names), a thread is never made its own opener, and metadata keeps its size limit.
 
 use serde_json::{Value, json};
 
@@ -52,6 +58,9 @@ pub fn ledger_change_of(data: &Value) -> Option<LedgerChange> {
         let created = text(data.get("created"))?;
         let from = text(data.get("from"))?;
         let to = text(data.get("to"))?;
+        if created == to {
+            return None;
+        }
         return Some(LedgerChange::HandOver {
             created,
             from,
@@ -296,5 +305,37 @@ mod tests {
         let answer = answer_ledger_request(device.as_ref(), &json!({ "op": "drop_table" }));
         assert_eq!(answer["kind"], "refused");
         assert_eq!(answer["code"], "invalid_arguments");
+    }
+
+    #[test]
+    fn a_request_making_a_thread_its_own_opener_is_refused_and_records_nothing() {
+        let (_dir, device) = store();
+        let answer = answer_ledger_request(
+            device.as_ref(),
+            &json!({ "op": "hand_over", "created": "child", "from": "lead", "to": "child" }),
+        );
+        assert_eq!(answer["kind"], "refused");
+        assert_eq!(answer["code"], "invalid_arguments");
+        assert_eq!(device.thread_opener("child").expect("read"), None);
+    }
+
+    #[test]
+    fn a_request_naming_another_opener_than_this_device_records_changes_nothing() {
+        let (_dir, device) = store();
+        record(device.as_ref(), "lead", "child");
+        let answer = answer_ledger_request(
+            device.as_ref(),
+            &json!({ "op": "hand_over", "created": "child", "from": "stranger", "to": "heir" }),
+        );
+        assert_eq!(answer["kind"], "refused");
+        assert_eq!(answer["code"], "not_creator");
+        assert_eq!(
+            device
+                .thread_opener("child")
+                .expect("read")
+                .expect("opener")
+                .creator_durable_id,
+            "lead"
+        );
     }
 }

@@ -102,7 +102,8 @@ pub fn delivery_sender(row: &DeliveryRow) -> DeliverySender {
 /// body nor a quoted workspace or project name can put one where this reads it.
 pub fn delivery_notice_of(text: &str) -> Option<String> {
     let header = text.split('\n').next()?;
-    let at = header.find(" hop=")?;
+    // The header's own `hop=` is its last but one field: a quoted value spelling one comes before it.
+    let at = header.rfind(" hop=")?;
     let rest = &header[at + 5..];
     let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
     if digits == 0 {

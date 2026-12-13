@@ -437,6 +437,9 @@ impl GatewayStoreApi for FailingRereserveStore {
     ) -> Result<bool, StoreError> {
         self.inner.mark_notice_seen(durable_id, notice_id, now)
     }
+    fn forget_notice_seen(&self, durable_id: &str, notice_id: &str) -> Result<(), StoreError> {
+        self.inner.forget_notice_seen(durable_id, notice_id)
+    }
 }
 
 fn fixture() -> Fixture {

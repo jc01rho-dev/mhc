@@ -17,6 +17,7 @@ use crate::thread::ledger_change::{
     LedgerAnswer, LedgerChange, THREAD_LEDGER_RPC, apply_ledger_change,
 };
 use crate::thread::remote::far_request::far_extension_request;
+use crate::thread::store_extension_session_ops::UNKNOWN_CALLER;
 use crate::thread::tools::ThreadToolsOptions;
 
 #[derive(Debug, Clone, Default)]
@@ -26,24 +27,50 @@ struct Where {
     cwd: Option<String>,
 }
 
-fn where_of(found: &LocatedControl) -> Where {
-    match found {
-        LocatedControl::Control(control) => {
-            let (thread, device) = control_identity(control.as_ref());
-            Where {
-                thread,
-                device,
-                cwd: None,
-            }
-        }
+/// Where a located thread lives: its id, its device, and the folder its row names there (the folder a far
+/// request opens its short-lived session in).
+fn where_of(call: &ThreadCall, found: &LocatedControl) -> Where {
+    let (thread, device) = match found {
+        LocatedControl::Control(control) => control_identity(control.as_ref()),
         LocatedControl::NotLive {
             thread_id, device, ..
-        } => Where {
-            thread: thread_id.clone(),
-            device: device.clone(),
-            cwd: None,
-        },
-        LocatedControl::Error(_) => Where::default(),
+        } => (thread_id.clone(), device.clone()),
+        LocatedControl::Error(_) => return Where::default(),
+    };
+    let cwd = title_folder_hint(call, &thread).filter(|cwd| !cwd.is_empty());
+    Where {
+        thread,
+        device,
+        cwd,
+    }
+}
+
+/// The calling session, as this device's address book names it: `None` when no session makes the call (the SDK
+/// acting for the account), a refusal when a caller is named but does not resolve to a session here, so an
+/// unresolved caller is never taken for the account.
+fn resolved_caller(call: &ThreadCall) -> Result<Option<String>, Value> {
+    if call.caller_id.is_empty() {
+        return Ok(None);
+    }
+    let found = (call.caller_id != UNKNOWN_CALLER)
+        .then(|| {
+            call.book
+                .iter()
+                .find(|entry| entry.durable_id == call.caller_id)
+                .map(|entry| entry.durable_id.clone())
+        })
+        .flatten();
+    match found {
+        Some(caller) => Ok(Some(caller)),
+        None => Err(json!({
+            "kind": "error",
+            "error": thread_tool_failure(
+                "caller_context_missing",
+                "The calling session's durable id is not in this device's thread address book, so the change was not made.",
+                "Retry from a session that passes its execution context, or from the SDK acting for the account.",
+                None,
+            ),
+        })),
     }
 }
 
@@ -226,6 +253,10 @@ pub async fn hand_over_thread_op(
     to: &str,
     all_scope: bool,
 ) -> Value {
+    let caller = match resolved_caller(call) {
+        Ok(caller) => caller,
+        Err(refused) => return refused,
+    };
     let child = match locate_control(call, thread, all_scope).await {
         LocatedControl::Error(failure) => return error_value(failure),
         other => other,
@@ -234,8 +265,8 @@ pub async fn hand_over_thread_op(
         LocatedControl::Error(failure) => return error_value(failure),
         other => other,
     };
-    let created = where_of(&child);
-    let next = where_of(&heir);
+    let created = where_of(call, &child);
+    let next = where_of(call, &heir);
     if created.thread == next.thread {
         return json!({
             "kind": "error",
@@ -266,20 +297,16 @@ pub async fn hand_over_thread_op(
                 "error": thread_tool_failure(
                     "host_unavailable",
                     format!(
-                        "children_of needs this device's record of who opened each thread, and it could not be read: {}",
+                        "A hand-over needs this device's record of who opened {}, and it could not be read: {}",
+                        created.thread,
                         error.message()
                     ),
-                    "List again without children_of, or retry once the gateway store answers.",
-                    None,
+                    "Retry the hand-over once the gateway store answers; nothing was changed.",
+                    Some(json!({ "thread": created.thread })),
                 ),
             });
         }
     };
-    let caller = call
-        .book
-        .iter()
-        .find(|entry| entry.durable_id == call.caller_id)
-        .map(|entry| entry.durable_id.clone());
     if let Some(caller) = &caller
         && *caller != opener.creator_durable_id
     {
@@ -343,16 +370,15 @@ pub async fn set_thread_metadata_op(
     value: &Value,
     all_scope: bool,
 ) -> Value {
+    let caller = match resolved_caller(call) {
+        Ok(caller) => caller,
+        Err(refused) => return refused,
+    };
     let found = match locate_control(call, thread, all_scope).await {
         LocatedControl::Error(failure) => return error_value(failure),
         other => other,
     };
-    let target = where_of(&found);
-    let caller = call
-        .book
-        .iter()
-        .find(|entry| entry.durable_id == call.caller_id)
-        .map(|entry| entry.durable_id.clone());
+    let target = where_of(call, &found);
     let change = LedgerChange::SetMetadata {
         thread: target.thread.clone(),
         value: value.clone(),

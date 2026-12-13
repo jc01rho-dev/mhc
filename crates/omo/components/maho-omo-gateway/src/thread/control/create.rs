@@ -515,10 +515,25 @@ fn record_creator(
             .find(|entry| entry.durable_id == caller_id)
             .map(|entry| entry.durable_id.clone())
     };
+    // The thread exists whatever happens to its metadata here: a store that does not take it is a warning on the
+    // created answer, never a failed create (the new session also stores the value it was opened with).
+    let mut created = created;
     if let Some(metadata) = metadata
         && let Err(error) = surface.set_creation_metadata(&created_id, metadata, creator.as_deref())
     {
-        return Err(ControlError::Transport(error));
+        let warning = thread_tool_failure(
+            "internal_error",
+            format!("The thread was created, but its metadata was not stored here: {error}"),
+            "Set it again with the SDK's set_metadata once the gateway store answers; thread_read (tool.thread_read({ thread }) in an eval cell) shows what is stored.",
+            Some(json!({ "reason": "metadata_not_stored", "thread": created_id })),
+        );
+        let mut warnings = created
+            .get("warnings")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        warnings.push(serde_json::to_value(&warning).unwrap_or(Value::Null));
+        put(&mut created, "warnings", Value::Array(warnings));
     }
     if creator.as_deref() == Some(created_id.as_str()) {
         return Ok(with_created_by(created, None));

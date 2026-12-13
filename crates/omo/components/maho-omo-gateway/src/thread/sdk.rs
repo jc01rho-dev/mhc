@@ -6,10 +6,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::adapter::BoxFuture;
 use super::engine::{GatewayDeliverRequest, GatewayEngine};
+use super::ledger_change::{LedgerAnswer, LedgerChange, apply_ledger_change};
 use super::provenance_resolver::{ProvenanceRuntime, ProvenanceWorkspace, resolve_provenance};
 use super::same_device_wake::SameDeviceWake;
 use super::store_api::GatewayStoreApi;
@@ -30,6 +31,10 @@ pub struct ThreadSdkOptions {
     /// The local transport's same-device wake (omo#14972): the CLI and the gateway's seat sends wake a parked
     /// session through it, as an agent's `thread_send` does. `None` answers a queued send as it queued.
     pub same_device_wake: Option<SameDeviceWake>,
+    /// The thread surface a hand-over or metadata change locates its threads on and spreads to the other devices
+    /// it touches through (#15221 row 25, `control/ledger_ops.rs`). `None` records the change in this device's
+    /// store only, and names no other device.
+    pub control: Option<Arc<super::tools::ThreadToolsOptions>>,
 }
 
 /// The sender's own provenance, resolved once per send in the sender's runtime.
@@ -139,39 +144,99 @@ impl ThreadSdk {
             .extension_session_await(name, op, args, caller, self.options.store.now())
     }
 
-    /// Hands `thread` to `to` as its new opener (#15221 row 25), recorded on this device's store.
+    /// `handOver` (#15221 row 25): `to` becomes `thread`'s opener, recorded on the old opener's device, the new
+    /// opener's and the thread's own, any it did not reach named in `not_recorded` (`hand_over_thread_op`).
+    ///
+    /// Without a thread surface (`control: None`) the change is this device's store's alone. The SDK acts for the
+    /// account, not for a session, so it hands over from whoever this store records as the opener; a thread this
+    /// store records no opener for gets `to` as its opener, exactly as a device answering `omo.thread.ledger`
+    /// does (`ledger_change.rs`, the `None` branch).
     pub fn hand_over(
         &self,
         thread: &str,
         to: &str,
         to_device: Option<&str>,
-    ) -> Result<super::store_ledger_ops::HandOverResult, super::store_ops::StoreError> {
-        self.options.store.hand_over_thread(
-            &super::store_ledger_ops::HandOverRequest {
-                created_durable_id: thread.to_owned(),
-                from_durable_id: self
-                    .options
-                    .store
-                    .thread_opener(thread)?
-                    .map(|opener| opener.creator_durable_id)
-                    .unwrap_or_default(),
-                to_durable_id: to.to_owned(),
-                to_device: to_device.map(str::to_owned),
-            },
-            self.options.store.now(),
-        )
+        all_scope: bool,
+    ) -> BoxFuture<Value> {
+        let options = self.options.clone();
+        let (thread, to, to_device) = (
+            thread.to_owned(),
+            to.to_owned(),
+            to_device.map(str::to_owned),
+        );
+        Box::pin(async move {
+            if let Some(control) = &options.control {
+                let call = match super::control_tools::thread_call(control).await {
+                    Ok(call) => call,
+                    Err(answer) => return answer,
+                };
+                return super::control::ledger_ops::hand_over_thread_op(
+                    control, &call, &thread, &to, all_scope,
+                )
+                .await;
+            }
+            let from = match options.store.thread_opener(&thread) {
+                Ok(opener) => opener.map(|opener| opener.creator_durable_id),
+                Err(error) => return store_unreadable(&thread, &error),
+            };
+            let change = LedgerChange::HandOver {
+                created: thread.clone(),
+                from: from.clone().unwrap_or_default(),
+                to: to.clone(),
+                to_device: to_device.clone(),
+            };
+            match apply_ledger_change(options.store.as_ref(), &change) {
+                LedgerAnswer::Ok => {
+                    let mut created_by = json!({ "thread": to });
+                    if let Some(device) = &to_device {
+                        created_by["device"] = json!(device);
+                    }
+                    json!({
+                        "kind": "ok",
+                        "thread": thread,
+                        "created_by": created_by,
+                        "handed_over_from": from,
+                        "recorded_on": ["here"],
+                        "not_recorded": [],
+                    })
+                }
+                refused => local_refusal(&refused, &thread),
+            }
+        })
     }
 
-    /// Sets `thread`'s one JSON metadata value (at most 4 KB, refused `metadata_too_large` above, never
-    /// cut) on this device's store (#15221 row 25).
-    pub fn set_metadata(
-        &self,
-        thread: &str,
-        value: &Value,
-    ) -> Result<super::store_ledger_ops::SetMetadataResult, super::store_ops::StoreError> {
-        self.options
-            .store
-            .set_thread_metadata(thread, value, None, self.options.store.now())
+    /// `setMetadata` (#15221 row 25): `thread`'s one JSON metadata value (at most 4 KB, refused
+    /// `metadata_too_large` above, never cut), set here and on the device that holds the thread
+    /// (`set_thread_metadata_op`); without a thread surface, in this device's store only.
+    pub fn set_metadata(&self, thread: &str, value: &Value, all_scope: bool) -> BoxFuture<Value> {
+        let options = self.options.clone();
+        let (thread, value) = (thread.to_owned(), value.clone());
+        Box::pin(async move {
+            if let Some(control) = &options.control {
+                let call = match super::control_tools::thread_call(control).await {
+                    Ok(call) => call,
+                    Err(answer) => return answer,
+                };
+                return super::control::ledger_ops::set_thread_metadata_op(
+                    control, &call, &thread, &value, all_scope,
+                )
+                .await;
+            }
+            let change = LedgerChange::SetMetadata {
+                thread: thread.clone(),
+                value,
+                updated_by: None,
+            };
+            match apply_ledger_change(options.store.as_ref(), &change) {
+                LedgerAnswer::Ok => json!({
+                    "kind": "ok",
+                    "thread": thread,
+                    "recorded_on": ["here"],
+                    "not_recorded": [],
+                }),
+                refused => local_refusal(&refused, &thread),
+            }
+        })
     }
 
     /// The opener this device's store knows for `thread`, as `threads.list`'s `created_by` (#15221 row 25).
@@ -187,6 +252,53 @@ impl ThreadSdk {
             }
         }))
     }
+}
+
+fn store_unreadable(thread: &str, error: &super::store_ops::StoreError) -> Value {
+    json!({
+        "kind": "error",
+        "error": super::errors::thread_tool_failure(
+            "host_unavailable",
+            format!(
+                "A hand-over needs this device's record of who opened {thread}, and it could not be read: {}",
+                error.message()
+            ),
+            "Retry the hand-over once the gateway store answers; nothing was changed.",
+            Some(json!({ "thread": thread })),
+        ),
+    })
+}
+
+fn local_refusal(answer: &LedgerAnswer, thread: &str) -> Value {
+    let LedgerAnswer::Refused {
+        code,
+        message,
+        bytes,
+        limit,
+    } = answer
+    else {
+        return json!({ "kind": "ok", "thread": thread });
+    };
+    let code = if code == "metadata_too_large" || code == "not_creator" {
+        code.as_str()
+    } else {
+        "invalid_arguments"
+    };
+    let mut details = serde_json::Map::new();
+    details.insert("thread".to_owned(), json!(thread));
+    if let (Some(bytes), Some(limit)) = (bytes, limit) {
+        details.insert("bytes".to_owned(), json!(bytes));
+        details.insert("limit".to_owned(), json!(limit));
+    }
+    json!({
+        "kind": "error",
+        "error": super::errors::thread_tool_failure(
+            code,
+            message.clone(),
+            "Fix the request and retry.",
+            Some(Value::Object(details)),
+        ),
+    })
 }
 
 #[cfg(test)]

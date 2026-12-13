@@ -2039,6 +2039,10 @@ pub fn intake(ctx: &StoreContext, request: &IntakeRequest) -> Result<IntakeOutco
         || !is_durable_id(&record.delivery_id)
         || !is_durable_id(&record.session_id)
         || !(1..=i64::MAX).contains(&record.chain_count)
+        || request
+            .notice
+            .as_deref()
+            .is_some_and(|notice| !is_durable_id(notice))
     {
         return Ok(intake_refused(
             "invalid_arguments",
@@ -2123,7 +2127,7 @@ pub fn intake(ctx: &StoreContext, request: &IntakeRequest) -> Result<IntakeOutco
         },
         endpoint_kind: None,
         collapse_key: None,
-        notice: None,
+        notice: request.notice.clone(),
     };
     // A repeat whose receipt expired but whose row is still stored answers from that row: the receipt's argument hash
     // would have answered the same, so the ledger key alone decides it.

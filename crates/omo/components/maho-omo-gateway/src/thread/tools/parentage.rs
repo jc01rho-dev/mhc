@@ -1,14 +1,14 @@
 //! Who opened each listed thread (#15221 row 25), from this device's gateway store, which holds both ends of every
 //! creation it took part in.
 //!
-//! Upstream counterpart: `thread/tools/parentage.ts` (`withParentage`, `withReadParentage`). `created_by:
+//! Upstream counterpart: `thread/tools/parentage.ts` (`withParentage`, `withReadParentage` as `with_read_parentage_json`). `created_by:
 //! { thread, device }` goes on each row the store knows, nothing on the rest. `children_of` keeps only the rows that
 //! thread opened. Like the backlog, parentage is a detail: a store that cannot be read leaves an unfiltered listing
 //! whole and names why; a filtered one cannot be answered without it, so it fails as data.
 
 use serde_json::json;
 
-use super::super::contracts_results::{ThreadCreatedBy, ThreadListOk, ThreadReadOk};
+use super::super::contracts_results::{ThreadCreatedBy, ThreadListOk};
 use super::super::errors::thread_tool_failure;
 use super::super::store_api::GatewayStoreApi;
 use super::super::store_ledger_ops::ThreadOpener;
@@ -20,27 +20,8 @@ fn created_by_of(opener: &ThreadOpener) -> ThreadCreatedBy {
     }
 }
 
-/// A read names the thread's opener and carries its metadata value when this device's store holds them; a store
-/// that cannot be read leaves the read whole and says why.
-pub fn with_read_parentage(store: &dyn GatewayStoreApi, mut read: ThreadReadOk) -> ThreadReadOk {
-    match (
-        store.thread_opener(&read.thread),
-        store.thread_metadata(&read.thread),
-    ) {
-        (Ok(opener), Ok(metadata)) => {
-            read.created_by = opener.as_ref().map(created_by_of);
-            read.metadata = metadata.map(|metadata| metadata.value);
-            read
-        }
-        (Err(error), _) | (_, Err(error)) => {
-            read.parentage_error = Some(error.message());
-            read
-        }
-    }
-}
-
-/// `with_read_parentage` over a read already encoded as JSON (the tool's answer): the opener and metadata are
-/// inserted when this device's store holds them, and a store that cannot be read names why instead of failing.
+/// A read (the tool's JSON answer) names the thread's opener and carries its metadata value when this device's
+/// store holds them; a store that cannot be read leaves the read whole and names why in `parentage_error`.
 pub fn with_read_parentage_json(
     store: &dyn GatewayStoreApi,
     mut read: serde_json::Value,
@@ -272,56 +253,28 @@ mod tests {
                 3,
             )
             .expect("set");
-        let read = ThreadReadOk {
-            thread: "child-here".into(),
-            link: "l".into(),
-            items: Vec::new(),
-            truncated: false,
-            next_cursor: None,
-            source: crate::thread::contracts_results::ThreadReadSource::LiveHost,
-            permission_preset: None,
-            source_incomplete: None,
-            error_note: None,
-            device: None,
-            queued_turns: None,
-            queued_turns_error: None,
-            created_by: None,
-            metadata: None,
-            parentage_error: None,
-        };
-        let annotated = with_read_parentage(store.as_ref(), read);
+        let read = json!({ "kind": "ok", "thread": "child-here", "link": "l", "items": [] });
+        let annotated = with_read_parentage_json(store.as_ref(), read);
         assert_eq!(
-            annotated.created_by,
-            Some(ThreadCreatedBy {
-                thread: "lead".into(),
-                device: Some("dev-a".into())
-            })
+            annotated["created_by"],
+            json!({ "thread": "lead", "device": "dev-a" })
         );
-        assert_eq!(annotated.metadata, Some(json!({ "role": "reviewer" })));
+        assert_eq!(annotated["metadata"], json!({ "role": "reviewer" }));
+        assert_eq!(annotated.get("parentage_error"), None);
 
-        let plain = ThreadReadOk {
-            thread: "lead".into(),
-            ..ThreadReadOk {
-                thread: "child-here".into(),
-                link: "l".into(),
-                items: Vec::new(),
-                truncated: false,
-                next_cursor: None,
-                source: crate::thread::contracts_results::ThreadReadSource::LiveHost,
-                permission_preset: None,
-                source_incomplete: None,
-                error_note: None,
-                device: None,
-                queued_turns: None,
-                queued_turns_error: None,
-                created_by: None,
-                metadata: None,
-                parentage_error: None,
-            }
-        };
-        let annotated = with_read_parentage(store.as_ref(), plain);
-        assert_eq!(annotated.created_by, None);
-        assert_eq!(annotated.metadata, None);
-        assert_eq!(annotated.parentage_error, None);
+        let plain = with_read_parentage_json(
+            store.as_ref(),
+            json!({ "kind": "ok", "thread": "lead", "link": "l", "items": [] }),
+        );
+        assert_eq!(plain.get("created_by"), None);
+        assert_eq!(plain.get("metadata"), None);
+        assert_eq!(plain.get("parentage_error"), None);
+
+        let refused = json!({ "kind": "error", "error": { "code": "not_found" } });
+        assert_eq!(
+            with_read_parentage_json(store.as_ref(), refused.clone()),
+            refused,
+            "an answer naming no thread is left as it is"
+        );
     }
 }

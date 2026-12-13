@@ -358,7 +358,22 @@ fn not_opened_by(options: &ThreadToolsOptions, call: &ThreadCall, thread: &str) 
         .iter()
         .find(|entry| entry.durable_id == call.caller_id)
         .map(|entry| entry.durable_id.clone());
-    let opener = options.store.thread_opener(thread).ok().flatten();
+    // A store that cannot say who opened the thread is no answer that the caller did not: nothing is closed, and
+    // the cause is named.
+    let opener = match options.store.thread_opener(thread) {
+        Ok(opener) => opener,
+        Err(error) => {
+            return Some(error_json(thread_tool_failure(
+                "host_unavailable",
+                format!(
+                    "A close limited to this session's own threads needs this device's record of who opened {thread}, and it could not be read: {}",
+                    error.message()
+                ),
+                "Retry once the gateway store answers, or close it without mine.",
+                Some(json!({ "thread": thread })),
+            )));
+        }
+    };
     if caller.is_some()
         && opener
             .as_ref()
