@@ -82,7 +82,7 @@ mod tests {
     }
 
     #[tokio::test]
-    fn a_path_under_an_unmounted_automount_is_never_probed_on_the_host_thread() {
+    async fn a_path_under_an_unmounted_automount_is_never_probed_on_the_host_thread() {
         // senpi#7557: this runs on the host thread, where a realpath into an automounter that does not answer parks
         // the process in the kernel. The default macOS map says `/home/<user>` sits under an autofs trigger, and the
         // session key answers that from the settled view without a single stat.
