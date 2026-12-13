@@ -169,9 +169,7 @@ fn attempt_of(
     lock(attempts)
         .iter()
         .find(|(held, token)| {
-            held == message
-                || (message_id.is_some()
-                    && token.client_message_id == message_id.as_deref().unwrap())
+            held == message || message_id.as_deref() == Some(token.client_message_id.as_str())
         })
         .map(|(_, token)| token.clone())
 }
@@ -180,8 +178,7 @@ fn forget(options: &SessionQueuedInputPortOptions, attempts: &Attempts, message:
     let message_id = (options.client_message_id_of)(message);
     let mut held = lock(attempts);
     if let Some(index) = held.iter().position(|(candidate, token)| {
-        candidate == message
-            || (message_id.is_some() && token.client_message_id == message_id.as_deref().unwrap())
+        candidate == message || message_id.as_deref() == Some(token.client_message_id.as_str())
     }) {
         held.remove(index);
     }
@@ -1056,8 +1053,8 @@ mod tests {
             "the edit applies to the held copy"
         );
         assert!(
-            !s.session_port.holds_retained(&queued_user("later")),
-            "the held copy no longer carries the old text"
+            s.session_port.holds_retained(&edited_message),
+            "the held copy now carries the edited text under the same client id"
         );
         let claimed = s
             .port

@@ -689,7 +689,34 @@ mod tests {
     #[test]
     fn frame_history_cuts_oldest_tool_images_in_target_steps() {
         let custom = std::collections::BTreeMap::new();
-        let make = |index: usize| json!({"role":"toolResult","toolName":"read","toolCallId":format!("call-{index}"),"content":[{"type":"image","data":format!("aGVsbG8td29ybGQt{index}"),"mimeType":"image/png"}]});
+        // Upstream builds each image as `Buffer.alloc(16, `img-${index}`)`: distinct bytes per index.
+        // A hand-written base64 tail here would decode the index digits away (length %4 == 2/3 drops them),
+        // so encode the seed the same way `canonical_base64` does:
+        let make = |index: usize| {
+            let seed = format!("img-{index}");
+            let bytes: Vec<u8> = seed.bytes().cycle().take(16).collect();
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut data = String::new();
+            for chunk in bytes.chunks(3) {
+                let n = (u32::from(chunk[0]) << 16)
+                    | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                    | u32::from(*chunk.get(2).unwrap_or(&0));
+                data.push(TABLE[((n >> 18) & 63) as usize] as char);
+                data.push(TABLE[((n >> 12) & 63) as usize] as char);
+                data.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                data.push(if chunk.len() > 2 {
+                    TABLE[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            json!({"role":"toolResult","toolName":"read","toolCallId":format!("call-{index}"),"content":[{"type":"image","data":data,"mimeType":"image/png"}]})
+        };
         let messages: Vec<Value> = (0..17).map(make).collect();
         let rewritten = frame_history_images(&messages, &custom);
         // 17 distinct past twice the target of 8 cuts the oldest 8 (tool images first), keeping 9.
