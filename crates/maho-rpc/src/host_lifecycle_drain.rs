@@ -71,8 +71,9 @@ pub fn accept_drain_requests(
 type OverdueCallback = Box<dyn Fn(f64) + Send + Sync>;
 
 /// senpi `SupervisorDrain`: asks the child to announce and park attached sessions as turns settle. The supervisor
-/// owns the soft grace from the drain on; its expiry re-asks but NEVER kills busy sessions. Child exit ends the
-/// supervisor regardless of clients that keep their connections open.
+/// owns the soft grace from the drain on; at its expiry the child abandons a prompt still in preflight instead of
+/// waiting forever (senpi#8061), but no running turn is ever cut short. Child exit ends the supervisor regardless of
+/// clients that keep their connections open.
 pub struct SupervisorDrain {
     draining: AtomicBool,
     child_pid: u32,
@@ -110,7 +111,8 @@ impl SupervisorDrain {
         })
     }
 
-    /// Reports every grace period that expired while the child still drains (senpi#7098): nothing is ever cut short.
+    /// Reports every grace period that expired while the child still drains (senpi#7098, senpi#8061): the same
+    /// budget the draining host counts its preflight deadline from, so an alarm and an abandonment cannot drift apart.
     pub fn set_overdue(&self, overdue: impl Fn(f64) + Send + Sync + 'static) {
         *self
             .overdue
@@ -135,8 +137,9 @@ impl SupervisorDrain {
         self.request_child_drain();
     }
 
-    /// Every expiry while the child still runs is reported and re-asks for a drain; nothing is ever cut short
-    /// (senpi#7098).
+    /// Every expiry while the child still runs is reported and re-asks for a drain (senpi#7098). The expiry itself
+    /// cuts nothing short here: it re-asks, and the child counts the same grace for a prompt still in preflight,
+    /// which it abandons at that point (senpi#8061). A turn that already started is never cut short.
     fn arm_grace(self: &Arc<Self>, grace_ms: f64, draining_for_ms: f64) {
         let this = Arc::clone(self);
         *self

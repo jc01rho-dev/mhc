@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use maho_ai::types::UsageLimitScope;
 
-pub use super::controller::{ActiveFallbackState, FallbackReason};
+pub use super::controller::{ActiveFallbackState, FallbackReason, FallbackScope};
 
 impl FallbackReason {
     pub fn as_str(self) -> &'static str {
@@ -18,6 +18,13 @@ impl FallbackReason {
             Self::Billing => "billing",
         }
     }
+}
+
+/// Where the revert gate runs: `Turn` is a turn boundary, `Continuation` a resume inside the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackBoundary {
+    Turn,
+    Continuation,
 }
 
 /// Absent: the original recovered after its cooldown. `FallbackUnusable`: the fallback itself could not serve.
@@ -52,6 +59,7 @@ pub enum RetryFallbackControllerEvent {
         to: String,
         chain_key: String,
         reason: FallbackReason,
+        scope: FallbackScope,
         limit: Option<UsageLimitScope>,
     },
     Reverted {
@@ -95,9 +103,12 @@ mod tests {
             to: "p/b".into(),
             chain_key: "p/a".into(),
             reason: FallbackReason::Billing,
+            scope: FallbackScope::Session,
             limit: Some(UsageLimitScope::Account),
         };
         assert_eq!(applied.event_type(), "retry_fallback_applied");
+        assert_eq!(FallbackScope::Turn.as_str(), "turn");
+        assert_eq!(FallbackScope::Session.as_str(), "session");
         let reverted = RetryFallbackControllerEvent::Reverted {
             from: "p/b".into(),
             to: "p/a".into(),
