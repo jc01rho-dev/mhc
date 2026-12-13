@@ -175,7 +175,8 @@ fn a_stored_record_keeps_its_stamp_and_a_malformed_stamp_loses_only_the_evidence
         .mutate(&record.task_id, |fresh: &TaskRecord| TaskRecord {
             host_claim: None,
             ..fresh.clone()
-        });
+        })
+        .expect("rewrite without the stamp");
 
     let loaded = temp
         .store
