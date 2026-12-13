@@ -246,6 +246,15 @@ struct TrackedState {
     /// A turn started while held (the work's completion woke the child), and whether it ended.
     woken: bool,
     woken_done: bool,
+    /// Every `agent_start` the observer has seen. The main turn's own start and a wake turn's are
+    /// told apart by counting, not by clearing: a wake that starts and ends in the reply thread's
+    /// gap (prompt returned, lock not yet regained) must survive that gap.
+    starts_seen: u64,
+    /// Starts seen when the current turn began: its own start is the next one, so a larger count at
+    /// arm time means a later turn (a wake) started meanwhile.
+    starts_at_turn_begin: u64,
+    /// The wake the hold is following (its ordinal in `starts_seen`), kept until `hold_once` takes it.
+    followed_start: Option<u64>,
     /// Session events seen while held: the child is doing something, so the hold's bound restarts.
     activity: u64,
     /// From the turn's end (`agent_end`) until a new `agent_start` supersedes the answer: work seen
@@ -369,13 +378,25 @@ fn hold_once(
             return Held::Failed(abandoned_async_work_outcome(hold.work()));
         }
         // Armed by the turn that ended (or by the woken turn that ended before this hold): events
-        // seen since then are kept, so a wake that raced this call is not lost.
+        // seen since then are kept, so a wake that raced this call is not lost. Which wake is
+        // followed is the ordinal the completion branch recorded; a wake that started after the
+        // branch armed (or after this turn began, when the branch did not run) is followed by its
+        // own start.
         state.holding = true;
-        if !state.woken {
-            state.observation = TurnObservation {
-                baseline,
-                ..TurnObservation::default()
-            };
+        let main_start = state.starts_at_turn_begin + 1;
+        let followed = state
+            .followed_start
+            .unwrap_or_else(|| (state.starts_seen > main_start).then_some(state.starts_seen));
+        match followed {
+            Some(start) => state.followed_start = Some(start),
+            None => {
+                state.woken = false;
+                state.woken_done = false;
+                state.observation = TurnObservation {
+                    baseline,
+                    ..TurnObservation::default()
+                };
+            }
         }
     }
     let release = |tracked: &Tracked| tracked.lock().holding = false;
@@ -406,6 +427,7 @@ fn hold_once(
                 state.observation = TurnObservation::default();
                 state.woken = false;
                 state.woken_done = false;
+                state.followed_start = None;
                 state.activity = 0;
                 return Held::Woken(woken);
             }
@@ -465,6 +487,9 @@ impl InProcessChildHandle {
                 holding: false,
                 woken: false,
                 woken_done: false,
+                starts_seen: 0,
+                starts_at_turn_begin: 0,
+                followed_start: None,
                 activity: 0,
                 answer_window: false,
                 latched: None,
@@ -501,7 +526,10 @@ impl InProcessChildHandle {
             // The start and end of a turn are recorded whether or not a hold is armed yet, so a
             // wake turn that started and ended before the hold looked is still adopted by it.
             match event_type {
-                Some("agent_start") => state.woken = true,
+                Some("agent_start") => {
+                    state.starts_seen += 1;
+                    state.woken = true;
+                }
                 Some("agent_end") if state.woken => {
                     state.woken_done = true;
                     observer.settled.notify_all();
@@ -701,6 +729,8 @@ impl InProcessChildHandle {
             state.aborted = false;
             state.woken = false;
             state.woken_done = false;
+            state.followed_start = None;
+            state.starts_at_turn_begin = state.starts_seen;
             state.turn += 1;
             state.outcome = None;
             state.observation = TurnObservation {
@@ -735,12 +765,20 @@ impl InProcessChildHandle {
                 };
                 state.observation = TurnObservation::default();
                 // From here a turn the work's completion starts is observed, whatever the session
-                // reports next: the hold is armed before the lock is given up.
+                // reports next: the hold is armed before the lock is given up. A wake that already
+                // started in this gap is kept (its ordinal is recorded); the main turn's own start
+                // is not, so the result is never read as a wake of itself.
                 if matches!(outcome, RunnerOutcome::Completed { .. }) {
                     state.holding = true;
-                    state.woken = false;
-                    state.woken_done = false;
                     state.activity = 0;
+                    let main_start = state.starts_at_turn_begin + 1;
+                    if state.starts_seen > main_start {
+                        state.followed_start = Some(state.starts_seen);
+                    } else {
+                        state.woken = false;
+                        state.woken_done = false;
+                        state.followed_start = None;
+                    }
                 }
                 outcome
             };
