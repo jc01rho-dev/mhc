@@ -807,6 +807,24 @@ impl GoalDelivery {
             _ => {}
         }
         if let Some(due) = settled_due.take() {
+            // The wait that came due while busy is delivered the way the timer delivers it: the monitor resume
+            // is published and a monitor wake is noted as admitted before the queue, so the reply that follows
+            // awaits the wake instead of counting as an idle no-progress reply (`record_idle_reply`).
+            let sources = self
+                .runtime
+                .monitor
+                .lock()
+                .map_err(failure)?
+                .wake_sources
+                .clone();
+            crate::monitor_continuation::publish_monitor_resume(&self.api, &due, &sources)?;
+            if due.path == crate::continuation::GoalContinuationPath::MonitorDelayed {
+                self.runtime
+                    .monitor
+                    .lock()
+                    .map_err(failure)?
+                    .note_monitor_wake_admitted();
+            }
             let goal = due.goal.clone();
             self.queue(ctx, &goal, due.path).await?;
         }
@@ -1111,6 +1129,76 @@ mod tests {
                 .unwrap()
                 .consecutive_continuations,
             Some(1)
+        );
+        runtime
+            .event(
+                &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                    closed: false,
+                    reason: SessionReason::Quit,
+                    target_session_file: None,
+                    signal: None,
+                }),
+                &context,
+            )
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    /// A monitor wait that came due while busy is delivered on settle with the timer path's admission: the
+    /// reply that follows awaits the wake instead of counting as an idle no-progress reply.
+    #[tokio::test]
+    async fn a_monitor_wait_due_while_busy_marks_the_wake_reply_on_settle() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 2000.0)));
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let owner = Arc::new(GoalDelivery::new(
+            runtime.clone(),
+            resolver,
+            Arc::new(|| 2000.0),
+            &api,
+        ));
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        {
+            let mut monitor = runtime.monitor.lock().unwrap();
+            monitor.sync_goal(Some(&goal));
+            // Due at 1000 against a settle at 2000: the wait expired while the session was busy.
+            monitor.arm_timer(
+                crate::wait_progress::GoalWaitKind::Monitor,
+                1000.0,
+                1000.0,
+                true,
+                0.0,
+            );
+            assert!(!monitor.awaiting_monitor_wake_reply);
+        }
+        owner
+            .event(&ExtensionEvent::AgentSettled, &context, Some(&goal))
+            .await
+            .unwrap();
+        assert!(
+            runtime.monitor.lock().unwrap().awaiting_monitor_wake_reply,
+            "the settle path noted the monitor wake as admitted, like the timer path"
         );
         runtime
             .event(

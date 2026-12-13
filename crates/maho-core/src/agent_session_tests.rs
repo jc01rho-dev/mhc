@@ -5385,6 +5385,22 @@ fn reserving_queued_input_order_is_monotonic() {
     assert_eq!(session.reserve_queued_input_order(), 2);
 }
 
+/// The public unguarded `resume_session` is an explicit person's Resume and reports the human input exactly once
+/// (interactive Resume and extension actions never pass through `begin_resume`).
+#[tokio::test]
+async fn resume_session_reports_one_human_input() {
+    let session = test_session();
+    let reported = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reported.clone();
+    let _unsubscribe = session.on_human_input_admitted(std::sync::Arc::new(move |event| {
+        if event.kind == HumanInputKind::Resume {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }));
+    let _ = session.resume_session().await;
+    assert_eq!(reported.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 /// An ahead order sorts below the smallest outstanding reservation, not just below the queue: the counter
 /// alone cannot tell it from the newest reservation it would otherwise collide with.
 #[test]

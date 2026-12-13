@@ -219,13 +219,15 @@ impl Delivery for SteerDelivery {
 }
 
 async fn pass(inner: &Arc<Inner>, session: &Arc<LiveSession>) {
-    if session.stopped() {
-        return;
-    }
-    // A change seen from here on needs a new pass: this one may already have listed `pending/`.
+    // A change seen from here on needs a new pass: this one may already have listed `pending/`. The flag drops on
+    // every entry, before the stopped check, so a pass that returns early (stopped session) never leaves it set and
+    // mutes every later watch event.
     session
         .replan_queued
         .store(false, std::sync::atomic::Ordering::SeqCst);
+    if session.stopped() {
+        return;
+    }
     let delivery = SteerDelivery {
         sender: inner.sender.clone(),
     };
@@ -561,6 +563,54 @@ mod tests {
         assert!(
             armed[0] > 3_000_000 && armed[0] <= 3_600_000,
             "timer targets the earliest remaining due time: {armed:?}"
+        );
+    }
+
+    /// A queued replan that finds the session already stopped still lowers the coalescing flag, so no later watch
+    /// event is muted by a flag that nothing will ever clear.
+    #[tokio::test]
+    async fn a_replan_on_a_stopped_session_still_lowers_the_coalescing_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = crate::system_now();
+        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let runtime = ExtensionRuntime::default();
+        runtime.bind(capture.clone());
+        let sender = Arc::new(ExtensionApi::new(
+            LoadedExtension::new("schedule", "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            runtime,
+        ));
+        let armed = Arc::new(Mutex::new(Vec::new()));
+        let timer_armed = armed.clone();
+        let inner = Arc::new(Inner {
+            now: now.clone(),
+            timer: Arc::new(move || {
+                Box::new(FakeTimer(timer_armed.clone())) as Box<dyn LiveTimerPort>
+            }),
+            sender,
+            live: Mutex::new(None),
+            tail: tokio::sync::Mutex::new(()),
+        });
+        let session = Arc::new(LiveSession {
+            dir: dir.path().to_path_buf(),
+            session_id: "live".into(),
+            timer: (inner.timer)(),
+            probes: Arc::new(NativeProbes::new(now).expect("probes")),
+            release: Mutex::new(None),
+            notify: Arc::new(|_| {}),
+            watcher: Mutex::new(None),
+            warned: Mutex::new(std::collections::HashSet::new()),
+            check_failed: AtomicBool::new(false),
+            replan_queued: AtomicBool::new(true),
+            stopped: std::sync::atomic::AtomicBool::new(true),
+        });
+        replan_for(inner.clone(), session.clone()).await;
+        assert!(
+            !session
+                .replan_queued
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "the early return of a stopped session left the flag raised"
         );
     }
 }

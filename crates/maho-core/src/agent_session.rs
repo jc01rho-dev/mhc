@@ -7249,6 +7249,10 @@ impl AgentSession {
         }
     }
     pub async fn resume_session(&self) -> Result<(), String> {
+        // The public, unguarded path is an explicit person's Resume (interactive Resume, extension actions):
+        // it reports the human input itself. `begin_resume` reports once for its own request and calls
+        // `resume_session_guarded` directly, so the report is never doubled.
+        self.human_input_admitted(HumanInputKind::Resume);
         self.resume_session_guarded(None).await
     }
 
