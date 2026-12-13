@@ -9,10 +9,10 @@
 //! operate on the session's JSON message values.
 
 use super::overflow_retry::{
-    SummarizationOverflowExhaustedError, TRUNCATED_FROM_HASH_KEY, allow_overflow_retry,
-    bound_summarization_input, estimate_serialized_tokens,
-    shrink_summarization_input_for_overflow_retry,
+    SummarizationOverflowExhaustedError, allow_overflow_retry, bound_summarization_input,
+    estimate_serialized_tokens, shrink_summarization_input_for_overflow_retry,
 };
+use super::summarization_input_text::serialize_summarization_input;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -516,56 +516,6 @@ pub fn estimate_cut_point_tokens(message: &Value) -> u64 {
     base.saturating_add(u64::try_from(extra.div_ceil(4)).unwrap_or(u64::MAX))
 }
 
-/// Serializes the bounded summary input `kept`, taken from `source` in order, with a marker at
-/// each place messages were left out (senpi#4079). The bound drops old history before the latest
-/// request and, inside one long turn, the turn's oldest tool steps after it, so one marker at the
-/// start would misplace the second gap. A request the bound cut stands at the place of the
-/// message it was cut from.
-pub fn serialize_summarization_input(source: &[Value], kept: &[Value]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut run: Vec<Value> = Vec::new();
-    let mut omitted = 0usize;
-    let mut next = 0usize;
-    let flush = |run: &mut Vec<Value>, parts: &mut Vec<String>| {
-        if run.is_empty() {
-            return;
-        }
-        let text = super::utils::serialize_conversation(&crate::messages::convert_to_llm(run));
-        if !text.is_empty() {
-            parts.push(text);
-        }
-        run.clear();
-    };
-    for message in source.iter() {
-        let candidate = kept.get(next);
-        let matches = candidate.is_some_and(|candidate| {
-            match candidate
-                .get(TRUNCATED_FROM_HASH_KEY)
-                .and_then(Value::as_str)
-            {
-                Some(origin) => origin == super::overflow_retry::message_fingerprint(message),
-                None => candidate == message,
-            }
-        });
-        if matches {
-            if omitted > 0 {
-                flush(&mut run, &mut parts);
-                parts.push(format!("<omitted-history messages=\"{omitted}\" />"));
-                omitted = 0;
-            }
-            run.push(candidate.expect("matched").clone());
-            next += 1;
-        } else {
-            omitted += 1;
-        }
-    }
-    flush(&mut run, &mut parts);
-    if omitted > 0 {
-        parts.push(format!("<omitted-history messages=\"{omitted}\" />"));
-    }
-    parts.join("\n\n")
-}
-
 /// senpi weightedChars: long base64-ish runs count four times over.
 pub fn weighted_chars(text: &str) -> usize {
     let mut chars = text.encode_utf16().count();
@@ -834,18 +784,16 @@ pub fn find_cut_point(
             index -= 1;
             continue;
         }
-        if message_tokens != 0 {
-            accumulated_tokens += message_tokens;
-            if accumulated_tokens >= keep_recent_tokens {
-                match cut_points
-                    .iter()
-                    .find(|cut_point| **cut_point >= index as usize)
-                {
-                    Some(found) => cut_index = *found,
-                    None => cut_index = *cut_points.last().expect("cut points are non-empty"),
-                }
-                break;
+        accumulated_tokens += message_tokens;
+        if accumulated_tokens >= keep_recent_tokens {
+            match cut_points
+                .iter()
+                .find(|cut_point| **cut_point >= index as usize)
+            {
+                Some(found) => cut_index = *found,
+                None => cut_index = *cut_points.last().expect("cut points are non-empty"),
             }
+            break;
         }
         index -= 1;
     }
@@ -2673,6 +2621,61 @@ mod tests {
             assert!(last_prompt(&calls[1].0).len() < last_prompt(&calls[0].0).len());
             assert!(last_prompt(&calls[0].0).contains("<omitted-history messages="));
         }
+    }
+
+    #[tokio::test]
+    async fn a_cjk_previous_summary_counts_toward_the_first_request_budget() {
+        let mut model = summary_model();
+        model.context_window = 20_000;
+        model.max_tokens = 4_000;
+        let captured: Captured = Mutex::new(Vec::new());
+        let texts = Mutex::new(vec!["digest"]);
+        let stream_fn = |_: &Model, context: &Context, options: SimpleStreamOptions| {
+            canned_stream(&captured, &texts, context, options)
+        };
+        let request = SummarizationRequest {
+            model: &model,
+            api_key: None,
+            headers: None,
+            env: None,
+            signal: None,
+            extra_body: None,
+            thinking_level: None,
+            stream_fn: Some(&stream_fn as &SummarizationStreamFn<'_>),
+            transform_context: None,
+            retry: None,
+            callbacks: None,
+            session_id: None,
+            summarization_max_duration_ms: None,
+        };
+        // By characters the previous summary and the eleven turns fit with the output budget; weighed
+        // for CJK they do not, so the first request has to be bounded already.
+        let previous = "\u{d55c}".repeat(8_000);
+        let messages: Vec<Value> = (0..11)
+            .flat_map(|turn| {
+                [
+                    user(&"a".repeat(4_000)),
+                    assistant_text(&format!("answer {turn}")),
+                ]
+            })
+            .collect();
+        let result = generate_summary_with_usage(
+            &messages,
+            5_000,
+            None,
+            Some(previous.as_str()),
+            None,
+            None,
+            &request,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let calls = captured.lock().expect("captured");
+        assert_eq!(calls.len(), 1, "the first request already fits");
+        assert!(
+            last_prompt(&calls[0].0).contains("<omitted-history messages="),
+            "the CJK previous summary leaves less room for history"
+        );
     }
 
     #[tokio::test]

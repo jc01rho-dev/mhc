@@ -25,7 +25,7 @@ impl std::fmt::Display for SummarizationOverflowExhaustedError {
     }
 }
 impl std::error::Error for SummarizationOverflowExhaustedError {}
-pub fn estimate_wire_tokens(message: &Value) -> u64 {
+fn estimate_wire_tokens(message: &Value) -> u64 {
     let base = estimate_tokens(message);
     let serialized = message.to_string();
     let extra = cjk_extra_chars(&serialized);
@@ -39,19 +39,27 @@ pub fn estimate_serialized_tokens(text: &str) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-/// Fingerprint of the source message a cut request was cut from, recorded on the cut itself.
-/// A pruning pass changes array indices, so the origin is tracked by content (FNV-1a over the
-/// message JSON) rather than position: a serializer can then place a cut request at the message
-/// it was cut from even after earlier messages were dropped (senpi#4079).
-pub const TRUNCATED_FROM_HASH_KEY: &str = "_cutFromHash";
+/// A request the bound cut carries the fingerprint of the message it was cut from. A pruning pass changes array
+/// positions and a JSON value has no identity, so the origin is tracked by content (FNV-1a over the message JSON)
+/// where senpi keeps a `WeakMap` from the cut copy to its source (senpi#4079).
+const TRUNCATED_FROM_HASH_KEY: &str = "_cutFromHash";
 
-pub fn message_fingerprint(message: &Value) -> String {
+fn message_fingerprint(message: &Value) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in serde_json::to_string(message).unwrap_or_default().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Whether `kept`, an element of a bounded summary input, is `source` itself or the copy of it the bound cut
+/// (senpi `summarizationInputOrigin(kept) === source`).
+pub fn is_summarization_input_of(kept: &Value, source: &Value) -> bool {
+    match kept.get(TRUNCATED_FROM_HASH_KEY).and_then(Value::as_str) {
+        Some(origin) => origin == message_fingerprint(source),
+        None => kept == source,
+    }
 }
 pub fn estimate_total_tokens(messages: &[Value]) -> u64 {
     messages.iter().map(estimate_wire_tokens).sum()

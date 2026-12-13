@@ -207,7 +207,7 @@ fn local_replay_can_select_disk_ancestry_after_a_mirror_trim() {
     let assistant = manager.append_message(json!({"role": "assistant", "content": []}));
     let kept = manager.append_message(json!({"role": "user", "content": "kept"}));
     let leaf = kept["id"].as_str().expect("kept id");
-    manager.append_compaction("digest", leaf, 42, None, None, None, None);
+    manager.append_compaction("digest", leaf, 42, None, None, None);
     manager.set_leaf(Some(leaf)).expect("retained entry");
 
     let context = build_context_entries(&manager.entries(), manager.leaf_id());

@@ -13482,7 +13482,6 @@ async fn footer_reads_on_a_compacted_session_do_not_materialize_the_history() {
             None,
             None,
             None,
-            None,
         );
         manager.append_message(serde_json::json!({"role":"user","content":"after","timestamp":2}));
     });
@@ -13510,7 +13509,6 @@ async fn context_usage_ignores_compaction_on_an_abandoned_branch() {
             "abandoned digest",
             root["id"].as_str().expect("root"),
             1000,
-            None,
             None,
             None,
             None,
@@ -13549,7 +13547,6 @@ async fn continuation_uses_post_compaction_usage_by_persistence_order() {
                 "digest",
                 kept["id"].as_str().expect("kept"),
                 1000,
-                None,
                 None,
                 None,
                 None,
@@ -16934,6 +16931,108 @@ async fn provider_overflow_recovers_when_proactive_compaction_is_disabled() {
         StopReason::Stop
     );
     assert_eq!(session.compaction_state().status(), "completed");
+}
+
+/// senpi#8308: a first overflow rung whose summary would itself overflow climbs to the rung that keeps
+/// nothing, within the same rung bound, instead of failing the turn.
+#[tokio::test]
+async fn an_overflow_rung_that_would_overflow_again_climbs_to_the_keep_nothing_rung() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(
+        vec![
+            failed,
+            maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()),
+        ],
+        0,
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"enabled":false,"keepRecentTokens":1}),
+        )]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"previous task","timestamp":0}),
+        )
+    });
+    session.rebuild_session_context().expect("context");
+    let window = session.model().context_window as usize;
+    let kept_budgets = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let recorded = Arc::clone(&kept_budgets);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:overflow-climb>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let keep = event.preparation.settings.keep_recent_tokens;
+            recorded.lock().expect("budgets").push(keep);
+            let summary = if keep == 0 {
+                "digest".to_owned()
+            } else {
+                "x".repeat(window * 5)
+            };
+            let result = maho_ext_api::CompactionResult {
+                summary,
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("current task", Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    let budgets = kept_budgets.lock().expect("budgets").clone();
+    assert_eq!(
+        budgets.len(),
+        2,
+        "the first rung was rejected and the second ran: {budgets:?}"
+    );
+    assert!(budgets[0] > 0, "the first rung keeps the configured tail");
+    assert_eq!(budgets[1], 0, "the second rung keeps nothing");
+    assert_eq!(
+        session
+            .messages()
+            .last()
+            .and_then(AgentMessage::as_assistant)
+            .expect("assistant")
+            .stop_reason,
+        StopReason::Stop
+    );
 }
 
 /// senpi#8071 "performs zero automatic compaction and zero retry attempts on a FixedOverheadOverflowError":

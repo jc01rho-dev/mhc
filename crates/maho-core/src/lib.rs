@@ -271,7 +271,6 @@ mod prompt_templates_cases;
 pub mod provider_default_selection;
 pub mod provider_rejected_images;
 pub mod reload_veto;
-pub mod reply_language_request;
 pub mod reserved_keywords;
 pub mod session_extension_flags;
 pub mod session_failure_report;

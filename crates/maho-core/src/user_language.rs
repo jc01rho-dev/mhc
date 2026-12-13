@@ -13,7 +13,6 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::reply_language_request::read_reply_language_request;
 use crate::tool_result_user_words::{follower_message, tool_result_user_words};
 
 /// Harness text (tool output, notices, summaries) since the user's last message that earns a note.
@@ -22,29 +21,16 @@ pub const REPLY_LANGUAGE_NOTE_MIN_CHARS: usize = 4000;
 pub use maho_agent::harness::messages::reply_language_note;
 
 fn noted_language(text: &str) -> Option<String> {
-    noted_language_reply(text).map(|reply| reply.language)
-}
-
-/// senpi `NOTED_LANGUAGE`: `Reply language: {Name} ({the language of the user's messages|the user
-/// asked for it})`, where `{Name}` is one of the fixed language names.
-fn noted_language_reply(text: &str) -> Option<ReplyLanguage> {
-    let start = text.find("Reply language: ")?;
-    let rest = &text[start + "Reply language: ".len()..];
-    let (language, suffix) = REPLY_LANGUAGE_NAMES.iter().copied().find_map(|name| {
-        let tail = rest.strip_prefix(name)?;
-        if let Some(tail) = tail.strip_prefix(" (the user asked for it)") {
-            let _ = tail;
-            Some((name, true))
-        } else if tail.starts_with(" (the language of the user's messages)") {
-            Some((name, false))
-        } else {
-            None
-        }
-    })?;
-    Some(ReplyLanguage {
-        language: language.to_owned(),
-        requested: suffix,
-    })
+    let start = text.find("Reply language: the language of the user's messages (")?;
+    let rest = &text[start + "Reply language: the language of the user's messages (".len()..];
+    let captured: String = rest
+        .chars()
+        .take_while(|ch| *ch != ')' && *ch != '\n')
+        .collect();
+    if captured.is_empty() || !rest.starts_with(&format!("{captured})")) {
+        return None;
+    }
+    Some(captured)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,150 +138,6 @@ pub enum ReplyLanguageReading {
     Language(String),
 }
 
-/// The reply language and whether the user explicitly asked for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReplyLanguage {
-    pub language: String,
-    pub requested: bool,
-}
-
-/// senpi `recordedReplyLanguage`: a reply language read back from a session file; only one of the
-/// fixed names is ever accepted.
-pub fn recorded_reply_language(language: &str, requested: bool) -> Option<ReplyLanguage> {
-    REPLY_LANGUAGE_NAMES
-        .contains(&language)
-        .then(|| ReplyLanguage {
-            language: language.to_owned(),
-            requested,
-        })
-}
-
-/// The `userLanguage` / `userLanguageRequested` pair a compaction entry records.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CompactionReplyLanguageFields {
-    pub user_language: Option<String>,
-    pub user_language_requested: Option<bool>,
-}
-
-/// senpi `compactionReplyLanguageFields`: the reply language a compaction entry records, read
-/// from the whole context the compaction replaces, previous summary included, before the
-/// resident mirror is trimmed to the new window (omo#11527). After that trim the turns that set
-/// the language are gone, so a chained compaction could not read it.
-pub fn compaction_reply_language_fields(messages: &[Value]) -> CompactionReplyLanguageFields {
-    match reply_language_of(messages) {
-        Some(reply_language) => CompactionReplyLanguageFields {
-            user_language: Some(reply_language.language),
-            user_language_requested: Some(reply_language.requested),
-        },
-        None => CompactionReplyLanguageFields::default(),
-    }
-}
-
-const REPLY_LANGUAGE_NAMES: &[&str] = &[
-    "Korean",
-    "Japanese",
-    "Chinese",
-    "Thai",
-    "Greek",
-    "Hebrew",
-    "Cyrillic script",
-    "Arabic script",
-    "Devanagari script",
-    "English",
-    "French",
-    "German",
-    "Spanish",
-    "Russian",
-    "Portuguese",
-    "Italian",
-    "Vietnamese",
-];
-
-/// senpi `advance`: a noted message replaces one side of the state; a plain message advances
-/// both sides from its own request and reading.
-fn advance_reply_language(
-    requested: &mut Option<String>,
-    written: &mut Option<String>,
-    noted: Option<ReplyLanguage>,
-    request: Option<String>,
-    reading: ReplyLanguageReading,
-) {
-    if let Some(noted) = noted {
-        if noted.requested {
-            *requested = Some(noted.language);
-        } else {
-            *written = Some(noted.language);
-            *requested = None;
-        }
-        return;
-    }
-    match reading {
-        ReplyLanguageReading::None => {}
-        ReplyLanguageReading::Language(language) => *written = Some(language),
-        ReplyLanguageReading::Latin => *written = None,
-    }
-    if request.is_some() {
-        *requested = request;
-    }
-}
-
-/// senpi `replyLanguageOf`: the reply language a context establishes, oldest to newest. A
-/// compaction summary carries the language of the turns it replaced; each later user message
-/// advances it.
-pub fn reply_language_of(messages: &[Value]) -> Option<ReplyLanguage> {
-    let mut requested: Option<String> = None;
-    let mut written: Option<String> = None;
-    for message in messages {
-        match message.get("role").and_then(Value::as_str) {
-            Some("user") => {
-                let Some(content) = message.get("content") else {
-                    continue;
-                };
-                let text = text_of(content);
-                let noted = noted_language_reply(&text);
-                let request = if noted.is_none() {
-                    read_reply_language_request(&text)
-                } else {
-                    None
-                };
-                let reading = if noted.is_some() {
-                    ReplyLanguageReading::None
-                } else {
-                    read_reply_language(&text)
-                };
-                advance_reply_language(&mut requested, &mut written, noted, request, reading);
-            }
-            Some("compactionSummary") => {
-                if let Some(language) = message.get("userLanguage").and_then(Value::as_str) {
-                    let language = language.to_owned();
-                    if message
-                        .get("userLanguageRequested")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                    {
-                        requested = Some(language);
-                    } else {
-                        written = Some(language);
-                        requested = None;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(language) = requested {
-        Some(ReplyLanguage {
-            language,
-            requested: true,
-        })
-    } else {
-        written.map(|language| ReplyLanguage {
-            language,
-            requested: false,
-        })
-    }
-}
-
 /// senpi `SCRIPTS`: a word is read by the first script in this order it contains.
 const SCRIPT_ORDER: [ScriptName; 9] = [
     ScriptName::Hangul,
@@ -344,10 +186,6 @@ fn tag_name_len(after_open: &str) -> usize {
 
 /// senpi `/<([A-Za-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/g`: a tag, its attributes, and everything up to
 /// the nearest closing tag of the same name.
-pub fn strip_tagged_blocks_public(text: &str) -> String {
-    strip_tagged_blocks(text)
-}
-
 fn strip_tagged_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -628,28 +466,6 @@ pub fn insert_reply_language_notes(messages: Vec<Value>) -> Vec<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn compaction_fields_carry_the_language_of_the_turns_it_replaces() {
-        let messages = vec![
-            json!({"role":"user","content":"\u{be4c}\u{b4dc} \u{b85c}\u{adf8} \u{d655}\u{c778}\u{d558}\u{ace0} \u{c2e4}\u{d328}\u{d55c} \u{d14c}\u{c2a4}\u{d2b8} \u{ace0}\u{ccd0}\u{c918}","timestamp":1}),
-        ];
-        let fields = compaction_reply_language_fields(&messages);
-        assert_eq!(fields.user_language.as_deref(), Some("Korean"));
-        assert_eq!(fields.user_language_requested, Some(false));
-        // A later summary carries the earlier language forward without any user turn.
-        let chained = vec![
-            json!({"role":"compactionSummary","summary":"s","tokensBefore":1,"timestamp":2,"userLanguage":"Korean","userLanguageRequested":false}),
-        ];
-        assert_eq!(
-            compaction_reply_language_fields(&chained)
-                .user_language
-                .as_deref(),
-            Some("Korean")
-        );
-        // An unrecorded name is never accepted back from a session file.
-        assert_eq!(recorded_reply_language("Klingon", false), None);
-    }
 
     #[test]
     fn reads_the_upstream_language_cases() {

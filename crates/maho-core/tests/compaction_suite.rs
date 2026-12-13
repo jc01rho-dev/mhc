@@ -1,6 +1,5 @@
 use maho_core::compaction::compaction::{
     cjk_extra_chars, estimate_cut_point_tokens, estimate_tokens, find_cut_point,
-    serialize_summarization_input,
 };
 use maho_core::compaction::compaction_execution::{
     failed_compaction_latches_admission, is_non_latching_rejection_cause,
@@ -12,6 +11,7 @@ use maho_core::compaction::lifecycle::{
     initial_compaction_lifecycle_state,
 };
 use maho_core::compaction::overflow_retry::bound_summarization_input;
+use maho_core::compaction::summarization_input_text::serialize_summarization_input;
 use maho_core::compaction::utils::truncate_utf8_at_char_boundary;
 use serde_json::{Value, json};
 
@@ -130,9 +130,20 @@ fn zero_keep_budget_cuts_at_the_newest_cut_point() {
     ];
     let cut = find_cut_point(&entries, 0, entries.len(), 0);
     assert_eq!(
-        cut.first_kept_entry_index, 2,
-        "keeping nothing reaches the newest turn start; the failed turn does not pull it back"
+        cut.first_kept_entry_index, 3,
+        "keeping nothing cuts at the newest cut point, the failed attempt itself"
     );
+    assert!(
+        cut.is_split_turn,
+        "the turn it interrupts is split, not pulled into the kept window"
+    );
+    assert_eq!(cut.turn_start_index, 2);
+
+    // With a positive budget the weightless failed turn still does not count, so the walk reaches
+    // the turn start before it.
+    let kept = find_cut_point(&entries, 0, entries.len(), 1);
+    assert_eq!(kept.first_kept_entry_index, 2);
+    assert!(!kept.is_split_turn);
 }
 
 #[test]

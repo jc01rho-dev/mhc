@@ -589,9 +589,8 @@ pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> Sessio
     })
 }
 
-/// The summary replaces the user's own turns, so it carries the reply language they established:
-/// the one the entry recorded, else (an entry written before the record existed) the one the user
-/// messages still on the path establish (omo#11527).
+/// The summary replaces the user's own turns, so it carries the language they were written in,
+/// read from the user messages before the compaction (omo#11527).
 fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], path: &[&Value]) {
     let Some((head_entry, head_messages)) = projected.first_mut() else {
         return;
@@ -599,42 +598,26 @@ fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], pat
     if entry_type(head_entry) != "compaction" {
         return;
     }
-    let reply_language = match head_entry.get("userLanguage").and_then(Value::as_str) {
-        Some(language)
-            if crate::user_language::recorded_reply_language(language, false).is_some() =>
-        {
-            crate::user_language::recorded_reply_language(
-                language,
-                head_entry
-                    .get("userLanguageRequested")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            )
-        }
-        _ => {
-            let Some(end) = path
-                .iter()
-                .position(|entry| entry.get("id") == head_entry.get("id"))
-            else {
-                return;
-            };
-            let user_messages: Vec<Value> = path[..end]
-                .iter()
-                .filter_map(|entry| {
-                    if entry_type(entry) == "message" {
-                        entry.get("message").filter(|message| {
-                            message.get("role").and_then(Value::as_str) == Some("user")
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .cloned()
-                .collect();
-            crate::user_language::reply_language_of(&user_messages)
-        }
+    let Some(end) = path
+        .iter()
+        .position(|entry| entry.get("id") == head_entry.get("id"))
+    else {
+        return;
     };
-    let Some(reply_language) = reply_language else {
+    let user_messages: Vec<Value> = path[..end]
+        .iter()
+        .filter_map(|entry| {
+            if entry_type(entry) == "message" {
+                entry
+                    .get("message")
+                    .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+            } else {
+                None
+            }
+        })
+        .cloned()
+        .collect();
+    let Some(user_language) = crate::user_language::latest_reply_language(&user_messages) else {
         return;
     };
     for message in head_messages.iter_mut() {
@@ -648,11 +631,7 @@ fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], pat
         if let Some(object) = object {
             object.insert(
                 "userLanguage".to_owned(),
-                Value::String(reply_language.language.clone()),
-            );
-            object.insert(
-                "userLanguageRequested".to_owned(),
-                Value::Bool(reply_language.requested),
+                Value::String(user_language.clone()),
             );
         }
     }
@@ -2676,12 +2655,6 @@ impl SessionManager {
         entry
     }
 
-    /// Append a compaction summary as child of current leaf, then advance leaf. Returns the
-    /// entry. `reply_language` is the `userLanguage` / `userLanguageRequested` pair the caller
-    /// read from the context the compaction replaces
-    /// (`compaction_reply_language_fields` over an awaited projection, omo#11527); the append
-    /// itself reads no history.
-    #[allow(clippy::too_many_arguments)]
     pub fn append_compaction(
         &mut self,
         summary: &str,
@@ -2690,7 +2663,6 @@ impl SessionManager {
         details: Option<Value>,
         usage: Option<Value>,
         from_hook: Option<bool>,
-        reply_language: Option<crate::user_language::CompactionReplyLanguageFields>,
     ) -> Value {
         let mut entry = self.base_entry("compaction");
         entry.insert("summary".to_owned(), Value::from(summary));
@@ -2707,17 +2679,6 @@ impl SessionManager {
         }
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
-        }
-        if let Some(fields) = &reply_language {
-            if let Some(user_language) = &fields.user_language {
-                entry.insert(
-                    "userLanguage".to_owned(),
-                    Value::from(user_language.as_str()),
-                );
-            }
-            if let Some(requested) = fields.user_language_requested {
-                entry.insert("userLanguageRequested".to_owned(), Value::from(requested));
-            }
         }
         let entry = Value::Object(entry);
         self.append_entry(entry.clone());
@@ -4422,7 +4383,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 3 }));
         let expected = |kind: &str, role: Option<&str>| {
@@ -5461,7 +5421,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         assert_eq!(manager.count_compactions(), 1);
         assert_eq!(
@@ -6003,7 +5962,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         writer.append_message(json!({ "role": "user", "content": "after", "timestamp": 3 }));
         let path = writer.session_file().expect("session file").to_owned();
@@ -6094,7 +6052,7 @@ mod tests {
         let kept =
             manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
         let kept_id = kept["id"].as_str().expect("kept id").to_owned();
-        manager.append_compaction("digest", &kept_id, 10, None, None, None, None);
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
         assert!(manager.mirror_trimmed);
         assert!(!crate::session_holders::was_flushed(&manager));
         manager.append_message(
@@ -6120,7 +6078,7 @@ mod tests {
         let kept =
             manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
         let kept_id = kept["id"].as_str().expect("kept id").to_owned();
-        manager.append_compaction("digest", &kept_id, 10, None, None, None, None);
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
         let after =
             manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 3 }));
         // Pre-compaction messages leave the mirror; the newest thinking-level marker stays
@@ -6145,6 +6103,71 @@ mod tests {
         assert_eq!(manager.file_entries.len(), 7);
     }
 
+    // senpi#8168: after each compaction the resident mirror kept every delivered custom_message and every
+    // per-turn custom state entry from before the kept window, so it grew with the session's age.
+    #[test]
+    fn the_resident_mirror_holds_the_same_entries_after_many_compactions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let mut resident = Vec::new();
+        for round in 0..30 {
+            let mut last_user = Value::Null;
+            for turn in 0..3 {
+                last_user = manager.append_message(
+                    json!({ "role": "user", "content": format!("round {round} turn {turn}"), "timestamp": 0 }),
+                );
+                for delivery in 0..4 {
+                    manager.append_custom_message(
+                        "session_control_delivery",
+                        json!(format!("delivery {round}.{turn}.{delivery}")),
+                        true,
+                        None,
+                    );
+                }
+                manager.append_custom(
+                    "my-ext.state",
+                    Some(json!({ "round": round, "turn": turn })),
+                );
+                manager.append_message(
+                    json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+                );
+            }
+            manager.append_compaction(
+                &format!("summary {round}"),
+                last_user["id"].as_str().expect("last user id"),
+                1000,
+                None,
+                None,
+                None,
+            );
+            resident.push(manager.file_entries.len());
+        }
+        assert!(manager.mirror_trimmed);
+        assert_eq!(
+            resident[29], resident[2],
+            "the resident mirror stops growing with the number of compactions: {resident:?}"
+        );
+        let state: Vec<&Value> = manager
+            .file_entries
+            .iter()
+            .filter(|entry| entry["customType"] == "my-ext.state")
+            .collect();
+        assert!(
+            state.iter().all(|entry| entry["data"]["round"] == 29),
+            "only the newest state marker of the last rounds stays resident"
+        );
+        assert_eq!(
+            manager
+                .file_entries
+                .iter()
+                .filter(|entry| entry["type"] == "custom_message")
+                .count(),
+            4,
+            "delivered messages before the window stay in the file, not in the mirror"
+        );
+    }
+
     #[test]
     fn a_trimmed_mirror_reads_its_whole_history_from_the_file_in_pages() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -6164,7 +6187,6 @@ mod tests {
             "digest",
             kept["id"].as_str().expect("kept id"),
             10,
-            None,
             None,
             None,
             None,
@@ -6213,7 +6235,6 @@ mod tests {
             "digest",
             kept["id"].as_str().expect("kept id"),
             10,
-            None,
             None,
             None,
             None,
