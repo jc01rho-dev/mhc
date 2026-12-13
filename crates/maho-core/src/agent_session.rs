@@ -1395,7 +1395,9 @@ pub struct AgentSessionInner {
     /// Session-file repairs reported inside a session-manager append; emitted only after its lock is released.
     pending_session_recoveries: Mutex<Vec<crate::session_write_recovery::SessionRecovery>>,
     /// senpi `_closedOnRequest`: the teardown's `session_shutdown` carries `closed: true` after a graceful close.
-    closed_on_request: std::sync::atomic::AtomicBool,
+    /// Whether `session_shutdown` was already delivered to this session's extensions (a quit path delivers it before
+    /// `dispose`). A bare `dispose()` delivers it itself (senpi#7785, ledger row 150).
+    session_shutdown_delivered: std::sync::atomic::AtomicBool,
 }
 
 pub type HtmlThemeResolver = Arc<
@@ -5180,6 +5182,7 @@ impl AgentSession {
                 queued_custom_receipts: Mutex::new(Vec::new()),
                 pending_session_recoveries: Mutex::new(Vec::new()),
                 closed_on_request: std::sync::atomic::AtomicBool::new(false),
+                session_shutdown_delivered: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         // The hold's callbacks reach the session through this cell; a session that never gets here has no hold users.
@@ -22861,15 +22864,17 @@ impl AgentSession {
             if let Some(runner) = guard.as_mut() {
                 // senpi#7785 (ledger row 150): a bare dispose() delivers `session_shutdown` before retiring the
                 // generation, so a built-in timer (the handoff hint's prompt-cache ping) stops with the session instead
-                // of firing against a stale ctx. Retirement is synchronous, so the handlers' synchronous part runs
-                // here, while their ctx is still live.
-                let event = maho_ext_api::SessionShutdownEvent {
-                    closed: self.closed_on_request.load(Ordering::SeqCst),
-                    reason: maho_ext_api::SessionReason::Quit,
-                    target_session_file: None,
-                    signal: Some(maho_ext_api::AbortSignal::default()),
-                };
-                let _ = runner.emit_session_shutdown_event(event, false).await;
+                // of firing against a stale ctx. A quit path already delivered it (`emit_session_shutdown_for_quit`),
+                // so it is delivered once per session (senpi#7801).
+                if !self.session_shutdown_delivered.load(Ordering::SeqCst) {
+                    let event = maho_ext_api::SessionShutdownEvent {
+                        closed: self.closed_on_request.load(Ordering::SeqCst),
+                        reason: maho_ext_api::SessionReason::Quit,
+                        target_session_file: None,
+                        signal: Some(maho_ext_api::AbortSignal::default()),
+                    };
+                    let _ = runner.emit_session_shutdown_event(event, false).await;
+                }
                 runner.invalidate(
                     "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
                 );
@@ -24109,6 +24114,7 @@ impl AgentSession {
 
     /// Emit a `session_shutdown` event through the bound extension runner.
     pub async fn emit_session_shutdown(&self, reason: maho_ext_api::SessionReason) {
+        self.mark_session_shutdown_delivered();
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
@@ -24119,6 +24125,13 @@ impl AgentSession {
             };
             let _ = runner.emit_session_shutdown_event(event, false).await;
         }
+    }
+
+    /// Records that `session_shutdown` reached this session's extensions, so a later `dispose()` does not deliver a
+    /// second one (senpi#7801).
+    pub fn mark_session_shutdown_delivered(&self) {
+        self.session_shutdown_delivered
+            .store(true, Ordering::SeqCst);
     }
 
     /// senpi `session.extensionRunner.emit(event)` for a `session_control_wake` event (the control
@@ -24155,6 +24168,7 @@ impl AgentSession {
     /// senpi `emitSessionShutdownEvent(runner, {reason: "quit"}, {processExit})`: with `process_exit` the
     /// handlers share the total quit budget counted from this request (senpi#3711).
     pub async fn emit_session_shutdown_for_quit(&self, process_exit: bool) {
+        self.mark_session_shutdown_delivered();
         let closed_on_request = self.closed_on_request.load(Ordering::SeqCst);
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut() {

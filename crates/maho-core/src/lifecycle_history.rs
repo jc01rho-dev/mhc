@@ -153,11 +153,11 @@ mod tests {
     use serde_json::json;
 
     fn lifecycle(session: &str, seq: u64) -> Value {
-        json!({"type":"custom","customType":"session-lifecycle","data":{"sessionId":session,"seq":seq,"state":"done","epoch":seq}})
+        json!({"type":"custom","customType":"session-lifecycle","data":{"sessionId":session,"seq":seq,"state":"done","epoch":seq,"epochOrigin":"automatic","humanInputRevision":0,"selfSettleEligible":true,"runPaused":false,"since":"2026-11-19T00:00:00.000Z","role":"root","rootSessionId":session}})
     }
 
     fn custody(session: &str, id: &str, ticket: &str, state: &str) -> Value {
-        json!({"type":"custom","customType":"work-custody","data":{"sessionId":session,"id":id,"key":id,"kind":"delivery","state":state,"ticketId":ticket}})
+        json!({"type":"custom","customType":"work-custody","data":{"sessionId":session,"id":id,"key":id,"kind":"background","state":state,"ticketId":ticket}})
     }
 
     /// senpi#7596: per session only the `session-lifecycle` record with the highest seq survives, whatever order it was
@@ -186,7 +186,7 @@ mod tests {
     fn a_closed_custody_leaves_the_fold_and_closes_its_ticket() {
         let entries = [
             custody("s", "c1", "t1", "open"),
-            custody("s", "c1", "t1", "failed"),
+            custody("s", "c1", "t1", "settled"),
         ];
         let mut fold = LifecycleFold::new();
         for entry in &entries {
@@ -196,7 +196,7 @@ mod tests {
         assert!(fold.closed_tickets("s").has("t1"));
 
         let reopened = [
-            custody("s", "c1", "t1", "failed"),
+            custody("s", "c1", "t1", "settled"),
             custody("s", "c2", "t1", "open"),
         ];
         let mut fold = LifecycleFold::new();
