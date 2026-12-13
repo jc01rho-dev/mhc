@@ -452,11 +452,11 @@ mod drain_tests {
         );
     }
     /// senpi#7658 (rpc-invalid-stream-event.test.ts): through the pump itself, an unprojectable stream event ends
-    /// the host with exit code 1 while input is still open (no EOF, no command read), so later input is never
-    /// processed.
+    /// the host with exit code 1 on its own - input is still open (no EOF, no line sent) - and the refusal is the
+    /// only record written.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_invalid_stream_event_ends_the_pump_with_exit_code_1_before_later_input() {
+    async fn an_invalid_stream_event_ends_the_pump_with_exit_code_1_while_input_is_open() {
         let session = crate::connection_handler::test_support::session();
         let handler = crate::connection_handler::RpcConnectionHandler::create(
             session,

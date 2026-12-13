@@ -399,7 +399,8 @@ impl ExternalAdmission {
         }
     }
 
-    /// How many deliveries wait to be admitted (pending plus restored), without building the listing JSON.
+    /// How many deliveries wait to be admitted: the length of `list()`'s `pending` (pending plus restored, after the
+    /// same release of restored reservations no longer owned), without building the listing JSON.
     pub fn pending_count(&self) -> usize {
         self.release_restored();
         let l = self
