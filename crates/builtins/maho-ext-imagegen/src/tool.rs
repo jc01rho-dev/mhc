@@ -130,7 +130,7 @@ pub async fn execute_image(
             "none",
         );
     }
-    if crate::state::is_native_bypass() {
+    if crate::state::is_native_bypass(ctx.session_manager.session_id()) {
         return fail(
             crate::state::NATIVE_BYPASS_MESSAGE,
             FailureReason::ProviderNativeBypass,

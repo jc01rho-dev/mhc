@@ -17,6 +17,9 @@ pub const DEFAULT_RATE_LIMIT_BLOCK_MS: f64 = 60000.0;
 /// Same-account retries per turn for a transient failure (overload, network, server error); it never rotates.
 pub const TRANSIENT_RETRIES_PER_TURN: u32 = 2;
 pub const TRANSIENT_RETRY_DELAY_MS: u64 = 1_000;
+/// A transient same-account retry waits the server's `retry-after` only up to this long; a longer hint falls
+/// back to the doubling delay so a stalled turn fails and session-level retry takes over (senpi#2987).
+pub const TRANSIENT_RETRY_AFTER_CAP_MS: f64 = 30_000.;
 pub const TURN_RETRY_SUPPRESSION_PREFIX: &str = "senpi:no-turn-retry:";
 pub type AttemptFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Value>, Value>> + Send + 'a>>;
@@ -77,6 +80,11 @@ pub struct FailoverOptions<'a> {
     pub model: Option<&'a str>,
     /// The session this turn belongs to: blocks that bind only this session are remembered under it.
     pub session_key: Option<&'a str>,
+    /// The account that holds this session's prompt cache. Every other account is cold: an attempt there
+    /// re-sends the whole conversation uncached, so a turn may try at most one of them (oh-my-openagent#10304).
+    pub warm_account: Option<&'a str>,
+    /// Identifies the turn across the session's own retries of it, so they share its one cold attempt.
+    pub turn_key: Option<&'a str>,
     pub signal: Option<&'a maho_ai::utils::abort::AbortSignal>,
     pub sleep: Option<&'a RetrySleep>,
     /// Connection probes report the outcome without saving or clearing blocks.
@@ -566,6 +574,17 @@ pub async fn clear_block_after_success(
     Ok(())
 }
 
+/// The in-place wait for a transient retry: the server's `retry-after` when present and within the cap,
+/// else the doubling backoff (senpi#2987).
+fn transient_retry_delay_ms(error: &Value, transient_retries_used: u32) -> u64 {
+    if let Some(hinted) = retry_after_ms(error)
+        && hinted <= TRANSIENT_RETRY_AFTER_CAP_MS
+    {
+        return hinted as u64;
+    }
+    TRANSIENT_RETRY_DELAY_MS * 2_u64.pow(transient_retries_used)
+}
+
 fn usable(account: &AccountSlot, now: f64, model: Option<&str>) -> bool {
     account.block_reason.is_none()
         && account.blocked_until.is_none_or(|until| until <= now)
@@ -610,6 +629,8 @@ pub struct FailoverTurnOptions<'a> {
     pub provider: &'a str,
     pub model: Option<&'a str>,
     pub session_key: Option<&'a str>,
+    pub warm_account: Option<&'a str>,
+    pub turn_key: Option<&'a str>,
     pub account_fallback: Option<bool>,
     pub base_block_ms: f64,
     pub now: f64,
@@ -628,6 +649,9 @@ pub struct FailoverTurn<'a> {
     provider: &'a str,
     model: Option<&'a str>,
     session_key: Option<&'a str>,
+    warm_account: Option<&'a str>,
+    turn_key: Option<&'a str>,
+    cold_seat: Option<String>,
     base_block_ms: f64,
     attempt_limit: usize,
     attempt: usize,
@@ -658,6 +682,9 @@ impl<'a> FailoverTurn<'a> {
             provider: options.provider,
             model: options.model,
             session_key: options.session_key,
+            warm_account: options.warm_account,
+            turn_key: options.turn_key,
+            cold_seat: None,
             base_block_ms: options.base_block_ms,
             attempt_limit,
             attempt: 0,
@@ -669,6 +696,107 @@ impl<'a> FailoverTurn<'a> {
             agent_dir: options.agent_dir,
             rechecked_accounts: options.rechecked_accounts,
             rechecking: false,
+        }
+    }
+    /// The warm seat: the account holding this session's prompt cache, when it is still in the pool and
+    /// fallback is on. A warm account that left the pool names no seat (oh-my-openagent#10304).
+    fn warm_seat(&self) -> Option<String> {
+        let warm = self.warm_account.filter(|_| self.attempt_limit > 1)?;
+        self.accounts
+            .iter()
+            .any(|slot| slot.name == warm)
+            .then(|| warm.to_owned())
+    }
+    fn warm_usable(&self, now: f64) -> bool {
+        let Some(warm) = self.warm_seat() else {
+            return false;
+        };
+        self.accounts
+            .iter()
+            .find(|candidate| candidate.name == warm)
+            .is_some_and(|slot| usable(slot, now, self.model))
+    }
+    /// When the warm or tried cold seat is due back; `None` when any account can serve the next turn now
+    /// (goal recovery starts a new turn, which may use an untried seat immediately).
+    fn cold_due_back(&self, cold: &str, now: f64) -> Option<f64> {
+        if self
+            .accounts
+            .iter()
+            .any(|slot| usable(slot, now, self.model))
+        {
+            return None;
+        }
+        let warm = self.warm_seat().unwrap_or_else(|| cold.to_owned());
+        let mut earliest: Option<f64> = None;
+        for name in [warm.as_str(), cold] {
+            if let Some(slot) = self.accounts.iter().find(|slot| slot.name == name) {
+                let account_until = slot.blocked_until.filter(|until| *until > now);
+                let model_until = crate::model_blocks::active_model_block_until(
+                    slot.model_blocks.as_ref(),
+                    self.model,
+                    now,
+                );
+                let until = match (account_until, model_until) {
+                    (Some(a), Some(m)) => Some(a.max(m)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(m)) => Some(m),
+                    (None, None) => None,
+                };
+                earliest = match (earliest, until) {
+                    (None, until) => until,
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                };
+            }
+        }
+        earliest
+    }
+    /// The one cold seat a turn may use; spent once the warm seat cannot serve. Errors when a further
+    /// cold seat is asked (oh-my-openagent#10304).
+    pub fn admit_cold_seat(&mut self, account: &AccountSlot, now: f64) -> anyhow::Result<bool> {
+        let Some(warm) = self.warm_seat() else {
+            return Ok(false);
+        };
+        if account.name == warm || self.warm_usable(now) {
+            return Ok(account.name != warm);
+        }
+        if self.cold_seat.as_deref() == Some(account.name.as_str()) {
+            return Ok(true);
+        }
+        if let Some(spent) = self.cold_seat.clone().or_else(|| {
+            crate::cold_seat_budget::spent_cold_seat(self.session_key, self.turn_key, now)
+        }) {
+            let due_back = self.cold_due_back(&spent, now);
+            return Err(crate::cold_seat_budget::ColdSeedLimitError::new(
+                warm.clone(),
+                spent,
+                due_back,
+            )
+            .into());
+        }
+        self.cold_seat = Some(account.name.clone());
+        crate::cold_seat_budget::record_cold_seat(
+            self.session_key,
+            self.turn_key,
+            &account.name,
+            now,
+        );
+        Ok(true)
+    }
+    /// Whether a failed cold attempt must stop the turn instead of seeding a further seat.
+    pub fn cold_stop(&self, account: &AccountSlot, now: f64) -> Option<anyhow::Error> {
+        let warm = self.warm_seat()?;
+        if account.name != warm && !self.warm_usable(now) {
+            Some(
+                crate::cold_seat_budget::ColdSeedLimitError::new(
+                    warm,
+                    account.name.clone(),
+                    self.cold_due_back(&account.name, now),
+                )
+                .into(),
+            )
+        } else {
+            None
         }
     }
     pub fn attempts_left(&self) -> bool {
@@ -803,7 +931,9 @@ impl<'a> FailoverTurn<'a> {
             if visible || self.transient_retries_used >= TRANSIENT_RETRIES_PER_TURN {
                 return Err(classified.into());
             }
-            let delay_ms = TRANSIENT_RETRY_DELAY_MS * 2_u64.pow(self.transient_retries_used);
+            // The in-place wait honors the server's `retry-after` when present and within the cap, so a short
+            // server-directed pause is respected instead of the fixed backoff (senpi#2987).
+            let delay_ms = transient_retry_delay_ms(&failure, self.transient_retries_used);
             self.transient_retries_used += 1;
             return Ok(FailureStep::RetrySame {
                 account: account.name.clone(),
@@ -868,6 +998,9 @@ impl<'a> FailoverTurn<'a> {
     /// A finished turn: the account's session block is dropped and a stale stored limit block cleared. Clearing is
     /// best-effort hygiene, so a store failure is logged and never fails the turn.
     pub async fn on_success(&self, name: &str, started_at: f64) {
+        if let Some(session_key) = self.session_key {
+            crate::cold_seat_budget::forget_cold_seat(Some(session_key));
+        }
         if !self.persist_blocks {
             return;
         }
@@ -918,6 +1051,8 @@ pub async fn run_failover(
             provider: options.provider,
             model: options.model,
             session_key: options.session_key,
+            warm_account: options.warm_account,
+            turn_key: options.turn_key,
             account_fallback: options.account_fallback,
             base_block_ms: options.base_block_ms,
             now: (options.now)(),
@@ -933,6 +1068,8 @@ pub async fn run_failover(
             Some(account) => account,
             None => turn.select((options.now)(), |accounts| boundary.select(accounts))?,
         };
+        // The one cold seat this turn may use (oh-my-openagent#10304).
+        turn.admit_cold_seat(&account, (options.now)())?;
         let started_at = (options.now)();
         let mut visible = false;
         let failure = match boundary.run_attempt(account.clone()).await {
@@ -1114,6 +1251,8 @@ mod tests {
             };
             let result = run_failover(
                 FailoverOptions {
+                    warm_account: None,
+                    turn_key: None,
                     accounts: &accounts,
                     store: &store,
                     provider: "provider",
@@ -1158,6 +1297,178 @@ mod tests {
                 DEFAULT_RATE_LIMIT_BLOCK_MS
             );
         }
+    }
+    fn three_accounts(names: &[&str]) -> Vec<AccountSlot> {
+        names
+            .iter()
+            .map(|name| AccountSlot {
+                name: (*name).to_owned(),
+                display_name: None,
+                refresh: String::new(),
+                access: String::new(),
+                expires: 0.0,
+                source: AccountSource::Login,
+                blocked_until: None,
+                block_reason: None,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// oh-my-openagent#10304: with the warm seat blocked, a turn may use one cold seat; the next cold seat is
+    /// refused with `ColdSeedLimitError` instead of being dispatched, and a failed cold attempt stops the turn.
+    #[test]
+    fn a_turn_may_use_one_cold_seat_and_the_next_cold_seat_is_refused() {
+        crate::cold_seat_budget::forget_cold_seat(Some("session-1"));
+        let mut accounts = three_accounts(&["warm", "cold1", "cold2"]);
+        accounts[0].blocked_until = Some(1_000_000.0);
+        accounts[0].block_reason = Some("rate_limit".into());
+        let store = maho_ai::auth::credential_store::InMemoryCredentialStore::new();
+        let mut turn = FailoverTurn::new(
+            &accounts,
+            FailoverTurnOptions {
+                store: &store,
+                provider: "provider",
+                model: None,
+                session_key: Some("session-1"),
+                warm_account: Some("warm"),
+                turn_key: Some("turn-1"),
+                account_fallback: None,
+                base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
+                now: 1_000.0,
+                persist_blocks: false,
+                agent_dir: None,
+                rechecked_accounts: None,
+            },
+        );
+        let cold1 = accounts[1].clone();
+        let cold2 = accounts[2].clone();
+        assert!(
+            turn.admit_cold_seat(&cold1, 1_000.0)
+                .expect("first cold seat")
+        );
+        // The same cold seat can be retried by this turn, a second one cannot.
+        assert!(turn.admit_cold_seat(&cold1, 1_000.0).expect("retry"));
+        let refused = turn
+            .admit_cold_seat(&cold2, 1_000.0)
+            .expect_err("second cold seat");
+        assert!(
+            refused
+                .downcast_ref::<crate::cold_seat_budget::ColdSeedLimitError>()
+                .is_some()
+        );
+        // A failed cold attempt stops the turn instead of seeding a further seat.
+        let stop = turn
+            .cold_stop(&cold1, 1_000.0)
+            .expect("cold attempt stops the turn");
+        assert!(
+            stop.downcast_ref::<crate::cold_seat_budget::ColdSeedLimitError>()
+                .is_some()
+        );
+        crate::cold_seat_budget::forget_cold_seat(Some("session-1"));
+    }
+    /// A retry-after hint past the cap lasts the 48h limit (senpi#3462): the blocked account comes back
+    /// exactly at the cap, and `cold_due_back` reports the next turn unblocked from then on.
+    #[test]
+    fn a_retry_after_hint_past_the_cap_is_clamped() {
+        let accounts = three_accounts(&["a"]);
+        let classification = SdkErrorClassification {
+            kind: SdkErrorKind::RateLimit,
+            retryable: true,
+        };
+        let blocked = blocked_account(
+            &accounts[0],
+            classification,
+            10.0,
+            0,
+            1_000.0,
+            &serde_json::json!({"retryAfterMs": 10.0 * 48.0 * 3_600.0 * 1_000.0}),
+            None,
+        );
+        assert_eq!(blocked.blocked_until, Some(10.0 + MAX_RATE_LIMIT_BLOCK_MS));
+        let cleared = crate::affinity::clear_expired_blocks(
+            std::slice::from_ref(&blocked),
+            10.0 + MAX_RATE_LIMIT_BLOCK_MS,
+        );
+        assert!(cleared[0].blocked_until.is_none());
+    }
+    /// senpi#2987: a transient retry waits the server's `retry-after` while it is within the cap and otherwise
+    /// falls back to the doubling backoff.
+    #[test]
+    fn a_transient_retry_waits_the_hint_within_the_cap_and_backs_off_past_it() {
+        let hinted = |ms: f64| serde_json::json!({"retryAfterMs": ms});
+        assert_eq!(transient_retry_delay_ms(&hinted(5_000.0), 3), 5_000);
+        assert_eq!(
+            transient_retry_delay_ms(&hinted(TRANSIENT_RETRY_AFTER_CAP_MS), 3),
+            TRANSIENT_RETRY_AFTER_CAP_MS as u64
+        );
+        let past = hinted(TRANSIENT_RETRY_AFTER_CAP_MS + 1_000.0);
+        assert_eq!(transient_retry_delay_ms(&past, 0), TRANSIENT_RETRY_DELAY_MS);
+        assert_eq!(
+            transient_retry_delay_ms(&past, 2),
+            TRANSIENT_RETRY_DELAY_MS * 4
+        );
+        let none = serde_json::json!({});
+        assert_eq!(
+            transient_retry_delay_ms(&none, 1),
+            TRANSIENT_RETRY_DELAY_MS * 2
+        );
+    }
+    /// oh-my-openagent#10304: the refused second cold seat reports when the warm or tried cold seat is due back,
+    /// only while no account can serve the next turn.
+    #[test]
+    fn the_cold_seat_refusal_reports_when_a_seat_is_due_back() {
+        let store = maho_ai::auth::credential_store::InMemoryCredentialStore::new();
+        let refusal = |accounts: &[AccountSlot]| {
+            crate::cold_seat_budget::forget_cold_seat(Some("session-due"));
+            let mut turn = FailoverTurn::new(
+                accounts,
+                FailoverTurnOptions {
+                    store: &store,
+                    provider: "provider",
+                    model: None,
+                    session_key: Some("session-due"),
+                    warm_account: Some("warm"),
+                    turn_key: Some("turn-due"),
+                    account_fallback: None,
+                    base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
+                    now: 1_000.0,
+                    persist_blocks: false,
+                    agent_dir: None,
+                    rechecked_accounts: None,
+                },
+            );
+            let (cold1, cold2) = (accounts[1].clone(), accounts[2].clone());
+            assert!(
+                turn.admit_cold_seat(&cold1, 1_000.0)
+                    .expect("first cold seat")
+            );
+            let error = turn
+                .admit_cold_seat(&cold2, 1_000.0)
+                .expect_err("second cold seat");
+            crate::cold_seat_budget::forget_cold_seat(Some("session-due"));
+            error
+                .downcast::<crate::cold_seat_budget::ColdSeedLimitError>()
+                .expect("cold seat limit error")
+        };
+        let block = |slot: &mut AccountSlot, until: f64| {
+            slot.blocked_until = Some(until);
+            slot.block_reason = Some("rate_limit".into());
+        };
+        // Every account is blocked: the earlier of the warm and the tried cold seat is when one is due back.
+        let mut all_blocked = three_accounts(&["warm", "cold1", "cold2"]);
+        block(&mut all_blocked[0], 5_000.0);
+        block(&mut all_blocked[1], 3_000.0);
+        block(&mut all_blocked[2], 9_000.0);
+        let limited = refusal(&all_blocked);
+        assert_eq!(limited.soonest_unblock_at, Some(3_000.0));
+        assert_eq!(limited.warm_account, "warm");
+        assert_eq!(limited.cold_account, "cold1");
+        // An untried account can serve the next turn now, so no due-back time is reported.
+        let mut one_usable = three_accounts(&["warm", "cold1", "cold2"]);
+        block(&mut one_usable[0], 5_000.0);
+        block(&mut one_usable[1], 3_000.0);
+        assert_eq!(refusal(&one_usable).soonest_unblock_at, None);
     }
     #[test]
     fn explicit_backoff_clamps_and_auth_blocks_until_reprobe() {
@@ -1305,6 +1616,8 @@ mod tests {
                 provider: "provider",
                 model,
                 session_key,
+                warm_account: None,
+                turn_key: None,
                 account_fallback: None,
                 base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
                 now: 0.0,
@@ -1460,6 +1773,8 @@ mod tests {
                 store: &store,
                 provider: "provider",
                 model: None,
+                warm_account: None,
+                turn_key: None,
                 session_key: None,
                 account_fallback: Some(false),
                 base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
@@ -1494,6 +1809,8 @@ mod tests {
                 store: &store,
                 provider: "provider",
                 model: None,
+                warm_account: None,
+                turn_key: None,
                 session_key: None,
                 account_fallback: Some(false),
                 base_block_ms: DEFAULT_RATE_LIMIT_BLOCK_MS,
@@ -1555,6 +1872,8 @@ mod tests {
             );
             let result = run_failover(
                 FailoverOptions {
+                    warm_account: None,
+                    turn_key: None,
                     accounts: &accounts,
                     store: &store,
                     provider: "provider",
@@ -1598,6 +1917,8 @@ mod tests {
         };
         let result = run_failover(
             FailoverOptions {
+                warm_account: None,
+                turn_key: None,
                 accounts: &accounts,
                 store: &store,
                 provider: "provider",

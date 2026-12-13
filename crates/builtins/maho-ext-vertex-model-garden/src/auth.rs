@@ -69,6 +69,7 @@ pub async fn resolve_vertex_model_garden_ambient(
         env,
         source: Some(VERTEX_MODEL_GARDEN_ADC_SOURCE.into()),
         ambient: true,
+        request_time_auth: true,
     }))
 }
 

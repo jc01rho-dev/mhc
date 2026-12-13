@@ -32,6 +32,7 @@ impl ModelRegistry for Registry {
         Box::pin(async {
             Ok(Some(maho_ai::models::AuthResolution {
                 ambient: false,
+                request_time_auth: false,
                 auth: maho_ai::models::ProviderAuthResult {
                     api_key: Some("fixture-secret".into()),
                     ..Default::default()
@@ -68,7 +69,7 @@ async fn registered_native_image_handler_uses_effective_model_and_scrubs_history
         // `None` means the handler left the payload untouched.
         let payload=match (api.registered.handlers[&EventKind::BeforeProviderRequest][0])(&mut request,&ctx).await?{EventResult::ProviderPayload(payload)=>payload,EventResult::None=>original,_=>panic!("payload")};
         let native=maho_ext_openai_image_gen::gate::is_open_ai_image_gen_enabled();
-        assert_eq!(maho_ext_imagegen::state::is_native_bypass(),native);
+        assert_eq!(maho_ext_imagegen::state::is_native_bypass(ctx.session_manager.session_id()),native);
         let tools=payload["tools"].as_array().ok_or("tools")?;
         assert_eq!(tools.iter().filter(|tool|tool["type"]=="image_generation").count(),usize::from(native));
         assert_eq!(tools.iter().filter(|tool|tool["name"]=="generate_image").count(),usize::from(!native));
@@ -91,7 +92,7 @@ async fn registered_native_image_handler_uses_effective_model_and_scrubs_history
         &ctx,
     )
     .await;
-    let bypass = maho_ext_imagegen::state::is_native_bypass();
+    let bypass = maho_ext_imagegen::state::is_native_bypass(ctx.session_manager.session_id());
     drop(api);
     drop(ctx);
     root.close()?;

@@ -61,6 +61,7 @@ pub mod get_entries_command;
 pub mod get_entries_page;
 pub mod get_snapshot;
 pub mod handoff_activity;
+pub mod handoff_blocks;
 pub mod held_input_commands;
 pub mod host_admission;
 pub mod host_admission_proxy;

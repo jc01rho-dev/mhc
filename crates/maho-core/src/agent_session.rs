@@ -354,6 +354,8 @@ pub struct QueuedInputOptions {
     pub expand_prompt_templates: Option<bool>,
     /// Internal: the client confirmed this text is a message, not a command.
     pub unknown_command_as_text: bool,
+    /// Queue ahead of the input already waiting, as an answer the agent asked for is (senpi#3785).
+    pub ahead: bool,
 }
 
 #[derive(Clone)]
@@ -433,6 +435,8 @@ pub struct PromptOptions {
     pub held_input_ids: Vec<String>,
     /// Internal: who started this input when it differs from `source` (a person's answer sent through the extension API).
     pub input_origin: Option<InputOrigin>,
+    /// If the message ends up queued, it goes ahead of the input already waiting (senpi#3785).
+    pub ahead: bool,
 }
 
 /// Who started an input, classified once at its entry point (senpi input-origin.ts).
@@ -777,6 +781,16 @@ struct AgentSessionState {
     queued_input_order: Vec<QueuedInput>,
     queued_input_ages: crate::queued_input_age::QueuedInputAges,
     next_queued_input_order: u64,
+    /// Orders handed out by `reserve_queued_input_order` that no queued record has claimed yet, still held
+    /// by their caller (for example the compaction queue). An ahead order must sort below the smallest of
+    /// these as well as below the queued records, and a gap shift moves them with the queue.
+    reserved_queued_input_orders: BTreeSet<u64>,
+    /// While a peer's guarded resume delivers held input (senpi#7104): asked again where that turn is finally
+    /// admitted, so a Stop or pause that landed during the release refuses it and the input stays held. The
+    /// token names the delivery that armed it: an unguarded delivery never touches the slot, and a delivery
+    /// clears the slot only while its own token is still installed.
+    held_input_resume_guard: Option<(u64, ResumeGuard)>,
+    next_held_guard_token: u64,
     /// senpi `_nextQueuedId`.
     next_queued_id: u64,
     /// senpi `_queuedMessages`: the message queued for each `queuedId`, so removal and edits hit the native queue.
@@ -1677,11 +1691,13 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
             {
                 crate::model_registry::ResolvedRequestAuth::Resolved {
                     ambient,
+                    request_time_auth,
                     auth,
                     compatibility,
                     env,
                 } => Ok(maho_ext_api::ResolvedRequestAuth {
                     ambient,
+                    request_time_auth,
                     auth,
                     extra_body: compatibility.extra_body,
                     upstream_model_id: compatibility.upstream_model_id,
@@ -1802,6 +1818,17 @@ impl maho_ext_api::ToolSessionManager for ExtensionSessionManagerView {
     }
 }
 impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
+    fn is_spawned_child(&self) -> bool {
+        self.session.upgrade().is_some_and(|inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager.header().is_some_and(|header| {
+                    header
+                        .get("spawnedBy")
+                        .is_some_and(|value| !value.is_null())
+                })
+            })
+        })
+    }
     fn get_usage_totals(&self) -> Option<Value> {
         self.session.upgrade().map(|inner| {
             AgentSession { inner }.with_session_manager(|manager| manager.extension_usage_totals())
@@ -2295,7 +2322,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                         })
                     })
                     .collect::<Vec<_>>();
-                serde_json::json!({"pauseSeq": hold.current_pause_seq(), "holds": holds})
+                serde_json::json!({"guardedResumeAdmission": 1, "pauseSeq": hold.current_pause_seq(), "holds": holds})
             },
         )
     }
@@ -2590,7 +2617,9 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .as_ref()
                 .and_then(|value| value.get("safetyBufferSeconds"))
                 .and_then(Value::as_f64),
-            &std::env::vars().collect(),
+            &maho_ext_api::process_env::vars()
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
         )
         .map(|value| value as f64)
     }
@@ -3367,6 +3396,7 @@ impl SessionExtensionActions {
                         source: Some(InputSource::Extension),
                         input_origin: person.then_some(InputOrigin::Person),
                         streaming_behavior: options.deliver_as,
+                        ahead: options.ahead,
                         expand_prompt_templates: Some(options.expand_prompt_templates),
                         prompt_admitted: admission,
                         ..Default::default()
@@ -3392,6 +3422,7 @@ impl SessionExtensionActions {
                         None,
                         Some(InputSource::Extension),
                         None,
+                        options.ahead,
                     );
                 }
                 session.emit(AgentSessionEvent::ContinuationError {
@@ -4579,6 +4610,32 @@ fn upgrade_session_cell(cell: &SessionCell) -> Option<AgentSession> {
 /// Claims a released wake once its turn is admitted; `false` leaves the wake in custody.
 type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 
+/// A peer's guarded resume (senpi#7104), asked again wherever its turn is finally admitted: `true` while no newer Stop,
+/// pause or held command refuses it.
+type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Clears a held-input resume guard on drop, but only while the slot still holds this delivery's token: a
+/// newer guarded delivery that replaced it is never cleared by an older one's exit (senpi#7104).
+struct HeldInputGuardClear {
+    session: AgentSession,
+    token: u64,
+}
+impl Drop for HeldInputGuardClear {
+    fn drop(&mut self) {
+        let mut state = self.session.state();
+        if state
+            .held_input_resume_guard
+            .as_ref()
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            state.held_input_resume_guard = None;
+        }
+    }
+}
+
+/// The room made below the queued orders when input that goes ahead would need an order under 0.
+const QUEUED_ORDER_GAP: u64 = 1 << 20;
+
 /// The erased handler a native bus channel carries: a callback over the `Arc<dyn Any>` payload
 /// that each subscriber downcasts to its own concrete snapshot type.
 type ErasedHandler = Arc<dyn Fn(&Arc<dyn std::any::Any + Send + Sync>) + Send + Sync>;
@@ -4875,6 +4932,9 @@ impl AgentSession {
             queued_input_order: Vec::new(),
             queued_input_ages: Default::default(),
             next_queued_input_order: 0,
+            reserved_queued_input_orders: BTreeSet::new(),
+            held_input_resume_guard: None,
+            next_held_guard_token: 0,
             next_queued_id: 0,
             queued_messages: Vec::new(),
             delivered_queued_ids: std::collections::VecDeque::new(),
@@ -6922,9 +6982,35 @@ impl AgentSession {
     }
 
     pub async fn deliver_held_inputs(&self) -> Result<(), String> {
+        self.deliver_held_inputs_guarded(None).await
+    }
+
+    /// `deliver_held_inputs` for a peer's guarded resume (senpi#7104): the guard is asked again right before the
+    /// turn that carries the held input is started, so a Stop or pause that landed during the release refuses it and
+    /// the input stays held.
+    async fn deliver_held_inputs_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
         if self.held_inputs().is_empty() {
             return Ok(());
         }
+        if guard.as_ref().is_some_and(|guard| !guard()) {
+            return Ok(());
+        }
+        // An unguarded delivery leaves an in-flight guarded resume's slot untouched, so its final admission
+        // still asks the guard. A guarded one installs under its token and clears only its own slot, through
+        // a Drop guard, so a future cancelled mid-await cannot strand a stale guard (or its session clone)
+        // in the slot for later unguarded turns to be refused by.
+        let _armed = guard.map(|guard| {
+            let token = {
+                let mut state = self.state();
+                state.next_held_guard_token += 1;
+                state.next_held_guard_token
+            };
+            self.state().held_input_resume_guard = Some((token, guard));
+            HeldInputGuardClear {
+                session: self.clone(),
+                token,
+            }
+        });
         Box::pin(self.send_custom_message_content(
             crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE.into(),
             maho_agent::harness::messages::CustomMessageContent::Text(
@@ -7051,6 +7137,13 @@ impl AgentSession {
         true
     }
     pub async fn begin_resume(&self, request: &Value) -> Result<Value, String> {
+        let interrupted = request["mode"] == "interrupted";
+        let unless_stopped = request["unlessStopped"] == true;
+        // One human-input report for this whole explicit resume, made below once the request is past the
+        // replay, stale and hold checks: `resume_session_guarded` no longer reports, and a peer's resume
+        // (interrupted, or unlessStopped without an expected seq) never counts as a person's input.
+        let report_human_input =
+            !interrupted && (!unless_stopped || request["expectedSeq"].is_number());
         let seq = self.pause_seq();
         if let Some(effect) = request["effectId"].as_str()
             && let Some(mut answer) = self.with_session_manager(|manager| {
@@ -7069,6 +7162,13 @@ impl AgentSession {
             return Ok(answer);
         }
         let idle = serde_json::json!({"resumed":false,"pauseSeq":seq,"turnStarted":false,"deliveredNotices":0,"deliveredHeldInputs":0});
+        // senpi#7104: an interrupted resume is a peer's request, not a person's input, and without the guard it
+        // would resume a stop the owner already gave.
+        if interrupted && !(unless_stopped && request["expectedSeq"].is_number()) {
+            let mut answer = idle;
+            answer["reason"] = "stale".into();
+            return Ok(answer);
+        }
         if !self.paused() {
             let mut answer = idle;
             answer["reason"] = "not_paused".into();
@@ -7081,6 +7181,44 @@ impl AgentSession {
             let mut answer = idle;
             answer["reason"] = "stale".into();
             return Ok(answer);
+        }
+        if interrupted
+            && !self
+                .holds()
+                .iter()
+                .any(|hold| hold.kind == crate::engine_turn_hold::HoldKind::SessionHold)
+        {
+            let mut answer = idle;
+            answer["reason"] = "not_paused".into();
+            return Ok(answer);
+        }
+        // senpi#7104: a peer's guarded resume is admitted only while no newer Stop or pause seq landed and no
+        // held slash command (which runs before the turn and cannot be rolled back) is waiting.
+        // The guard is asked again where the turn is finally admitted, not only here (senpi's `guard`): a Stop or a
+        // pause that lands after this check must still refuse the release. The first refusal is kept for the answer.
+        let refusal: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+        let mut guard: Option<ResumeGuard> = None;
+        if unless_stopped {
+            if let Some(reason) = self.guarded_resume_refusal(request, seq) {
+                let mut answer = idle;
+                answer["reason"] = reason.into();
+                return Ok(answer);
+            }
+            if self.is_streaming() || self.is_compacting() {
+                let mut answer = idle;
+                answer["reason"] = "not_paused".into();
+                return Ok(answer);
+            }
+            let (session, request, refusal) = (self.clone(), request.clone(), refusal.clone());
+            guard = Some(Arc::new(move || {
+                match session.guarded_resume_refusal(&request, seq) {
+                    Some(reason) => {
+                        lock(&refusal).get_or_insert(reason);
+                        false
+                    }
+                    None => true,
+                }
+            }));
         }
         let inherited =
             crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold)).inherited_owner();
@@ -7121,9 +7259,19 @@ impl AgentSession {
         if let Some(message) = request["message"].as_str() {
             self.hold_input(serde_json::json!({"inputId":format!("resume-{}",request["effectId"].as_str().map(str::to_owned).unwrap_or_else(||uuid::Uuid::new_v4().to_string())),"revision":0,"text":message}))?;
         }
+        if report_human_input {
+            self.human_input_admitted(HumanInputKind::Resume);
+        }
         let notices = self.paused_notice_count();
         let inputs = self.paused_held_input_count();
-        self.resume_session().await?;
+        self.resume_session_guarded(guard).await?;
+        if let Some(reason) = *lock(&refusal) {
+            // A refusal after the release began: the hold was kept (`abandon_release`), nothing was delivered.
+            let mut answer = idle;
+            answer["reason"] = reason.into();
+            answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+            return Ok(answer);
+        }
         let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":notices>0||inputs>0,"deliveredNotices":notices,"deliveredHeldInputs":inputs});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
@@ -7135,6 +7283,44 @@ impl AgentSession {
         }
         Ok(answer)
     }
+
+    /// senpi#7104: why a peer's guarded resume is refused right now, or `None` when it may proceed.
+    fn guarded_resume_refusal(&self, request: &Value, pause_seq: u64) -> Option<&'static str> {
+        if self.automatic_input_hold_live() {
+            return Some("stopped");
+        }
+        // Upstream compares with the request's seq, or with the seq this request saw when it began.
+        let expected = request["expectedSeq"].as_u64().unwrap_or(pause_seq);
+        if !lock(&self.engine_turn_hold).is_current_pause_seq(expected) {
+            return Some("stale");
+        }
+        // A held slash command runs before the turn and its effects cannot be rolled back.
+        let pending = lock(&self.held_inputs).pending();
+        let commands = self.get_commands();
+        if pending.iter().any(|input| {
+            input["prepare"] == true
+                && input["text"]
+                    .as_str()
+                    .is_some_and(|text| self.is_extension_command_text(text, &commands))
+        }) {
+            return Some("held_command");
+        }
+        None
+    }
+
+    /// True when `text` names a registered extension command (upstream `_isExtensionCommandText`).
+    fn is_extension_command_text(
+        &self,
+        text: &str,
+        commands: &[maho_ext_api::SlashCommandInfo],
+    ) -> bool {
+        if !text.starts_with('/') {
+            return false;
+        }
+        let name = text[1..].split(' ').next().unwrap_or("");
+        commands.iter().any(|command| command.name == name)
+    }
+
     /// senpi `_resumeCause`: only the interruption gate held (no user Stop) resumes as "interrupted".
     pub fn resume_cause(&self) -> crate::stop_resume_directive::ResumeCause {
         let holds = self.holds();
@@ -7152,28 +7338,47 @@ impl AgentSession {
         }
     }
     pub async fn resume_session(&self) -> Result<(), String> {
+        // The public, unguarded path is an explicit person's Resume (interactive Resume, extension actions):
+        // it reports the human input itself. `begin_resume` reports once for its own request and calls
+        // `resume_session_guarded` directly, so the report is never doubled.
         self.human_input_admitted(HumanInputKind::Resume);
+        self.resume_session_guarded(None).await
+    }
+
+    /// `resume_session` for a peer's guarded resume (senpi#7104): `guard` is asked again where the released wake is
+    /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing.
+    async fn resume_session_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
         let mut hold =
             crate::engine_turn_hold::SharedEngineTurnHold(Arc::clone(&self.engine_turn_hold));
         let sender = self.clone();
         let announcer = self.clone();
+        let admitted = guard.clone();
+        let refused = guard.clone();
+        let guard_refused = move || refused.as_ref().is_some_and(|guard| !guard());
         self.engine_turn_release
             .resume(
                 &mut hold,
                 move |message, source, notice_ids| {
                     let session = sender.clone();
+                    let guard = admitted.clone();
                     async move {
                         session
-                            .send_released_wake(message, source, notice_ids)
+                            .send_released_wake(message, source, notice_ids, guard)
                             .await
                     }
                 },
                 move |sources| async move { announcer.emit_held_wakes_released(sources).await },
+                guard
+                    .as_ref()
+                    .map(|_| &guard_refused as &(dyn Fn() -> bool + Send + Sync)),
             )
             .await
             .map_err(|error| error.to_string())?;
+        if guard_refused() {
+            return Ok(());
+        }
         self.dispatch_hold_changed("resumed").await;
-        self.deliver_held_inputs().await?;
+        self.deliver_held_inputs_guarded(guard).await?;
         self.refresh_lifecycle();
         Ok(())
     }
@@ -7185,6 +7390,7 @@ impl AgentSession {
         message: Value,
         source: String,
         notice_ids: Vec<String>,
+        guard: Option<ResumeGuard>,
     ) -> Result<bool, String> {
         let generation = self.user_abort_generation.load(Ordering::SeqCst);
         self.wait_for_idle().await;
@@ -7196,7 +7402,9 @@ impl AgentSession {
         }
         let claimer = self.clone();
         let admit: ReleasedWakeAdmit = Box::new(move || {
-            lock(&claimer.engine_turn_hold).consume(&source, Some(notice_ids.as_slice()))
+            // The final admission asks the peer-resume guard again (upstream `guard?.() ?? true) && admit()`).
+            guard.as_ref().is_none_or(|guard| guard())
+                && lock(&claimer.engine_turn_hold).consume(&source, Some(notice_ids.as_slice()))
         });
         if !self
             .trigger_custom_message_turn_with(custom, None, generation, Some(admit))
@@ -7915,6 +8123,20 @@ impl AgentSession {
         self.refresh_lifecycle();
     }
 
+    /// Opening a session is not explicit Resume: whether binding finds the interruption or the recovery during
+    /// binding does, the hold is installed quietly, and the pause footer names it (senpi#4800).
+    fn hold_interrupted_open(&self) {
+        if self.is_streaming() || !self.requires_human_continuation() {
+            return;
+        }
+        if lock(&self.engine_turn_hold)
+            .get_hold(crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
+            .is_none()
+        {
+            self.add_interrupted_run_hold();
+        }
+    }
+
     fn add_interrupted_run_hold(&self) {
         let branch = self.with_session_manager(|manager| manager.current_branch());
         let data = crate::host_restart_continuation::restart_hold_data(
@@ -8093,6 +8315,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.ahead,
             );
             return Ok(PromptDisposition::Handled);
         }
@@ -8219,6 +8442,7 @@ impl AgentSession {
                         submitted_text: Some(submitted_text.to_owned()),
                         expand_prompt_templates: options.expand_prompt_templates,
                         unknown_command_as_text: options.unknown_command_as_text,
+                        ahead: options.ahead,
                         ..Default::default()
                     },
                 )
@@ -8339,6 +8563,7 @@ impl AgentSession {
                 None,
                 options.source,
                 options.client_message_id.clone(),
+                options.ahead,
             );
             heap_future(|| {
                 self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
@@ -9034,6 +9259,7 @@ impl AgentSession {
             options.enqueue_order,
             options.source,
             options.client_message_id.clone(),
+            options.ahead,
         );
         self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
             input_id,
@@ -9043,6 +9269,7 @@ impl AgentSession {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn queue_expanded_input(
         &self,
         text: String,
@@ -9051,7 +9278,9 @@ impl AgentSession {
         enqueue_order: Option<u64>,
         source: Option<InputSource>,
         client_message_id: Option<String>,
+        ahead: bool,
     ) {
+        let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
         let message = make_user_message(&text, images, client_message_id);
@@ -9065,23 +9294,49 @@ impl AgentSession {
         };
         match mode {
             StreamingBehavior::Steer => {
-                self.state().steering_messages.push(text);
-                if defer {
-                    self.state()
-                        .post_compaction_deferred_steering_messages
-                        .push(message);
+                let mut state = self.state();
+                if ahead {
+                    state.steering_messages.insert(0, text);
                 } else {
-                    self.agent.steer(message);
+                    state.steering_messages.push(text);
+                }
+                if defer {
+                    if ahead {
+                        state
+                            .post_compaction_deferred_steering_messages
+                            .insert(0, message);
+                    } else {
+                        state
+                            .post_compaction_deferred_steering_messages
+                            .push(message);
+                    }
+                    drop(state);
+                } else {
+                    drop(state);
+                    self.agent.steer_with(message, ahead);
                 }
             }
             StreamingBehavior::FollowUp => {
-                self.state().follow_up_messages.push(text);
-                if defer {
-                    self.state()
-                        .post_compaction_deferred_follow_up_messages
-                        .push(message);
+                let mut state = self.state();
+                if ahead {
+                    state.follow_up_messages.insert(0, text);
                 } else {
-                    self.agent.follow_up(message);
+                    state.follow_up_messages.push(text);
+                }
+                if defer {
+                    if ahead {
+                        state
+                            .post_compaction_deferred_follow_up_messages
+                            .insert(0, message);
+                    } else {
+                        state
+                            .post_compaction_deferred_follow_up_messages
+                            .push(message);
+                    }
+                    drop(state);
+                } else {
+                    drop(state);
+                    self.agent.follow_up_with(message, ahead);
                 }
             }
         }
@@ -9813,13 +10068,62 @@ impl AgentSession {
             Some(self.model().provider.as_str()),
             Some(reason),
         );
-        let preparation = prepare_compaction(
+        let native_preparation = prepare_compaction(
             &entries,
             &settings,
             reason == "overflow",
             allow_summary_only,
         );
         let request_id = uuid::Uuid::new_v4().to_string();
+        let mut preparation = native_preparation.clone();
+        // senpi `_requestOwnerCompaction` (senpi#3354): manual compaction with an empty native preparation asks a
+        // registered compaction owner to serve it through the normal precomputed path before the refusal stands.
+        let mut owner_compaction: Option<CompactionResult> = None;
+        if preparation.is_none()
+            && matches!(reason, "manual" | "extension")
+            && let Some(result) = self
+                .request_owner_compaction(
+                    &entries,
+                    if entries
+                        .last()
+                        .is_some_and(|entry| entry["type"] == "compaction")
+                    {
+                        "already-compacted"
+                    } else {
+                        "too-small"
+                    },
+                    instructions,
+                )
+                .await?
+        {
+            owner_compaction = Some(result);
+            if preparation.is_none() {
+                preparation = crate::compaction::compaction::prepare_compaction(
+                    &entries,
+                    &settings,
+                    reason == "overflow",
+                    true,
+                );
+            }
+        }
+        // The owner's result runs as a precomputed compaction when even the summary-only preparation is empty:
+        // upstream passes no preparation then, and the parts of this flow that read one see an empty stand-in.
+        let preparation = match (preparation, owner_compaction.as_ref()) {
+            (Some(preparation), _) => Some(preparation),
+            (None, Some(owner)) => Some(crate::compaction::compaction::CompactionPreparation {
+                first_kept_entry_id: owner.first_kept_entry_id.clone(),
+                messages_to_summarize: Vec::new(),
+                source_messages: Vec::new(),
+                turn_prefix_messages: Vec::new(),
+                turn_prefix_source_messages: Vec::new(),
+                is_split_turn: false,
+                tokens_before: owner.tokens_before,
+                previous_summary: None,
+                file_ops: Default::default(),
+                settings,
+            }),
+            (None, None) => None,
+        };
         let Some(preparation) = preparation else {
             let error = if entries
                 .last()
@@ -9889,7 +10193,12 @@ impl AgentSession {
             let compaction_model = self.resolve_compaction_model(&self.model())?;
             let messages_before_extension = self.messages();
             let before = {
-                let runner = self.extension_runner.lock().await.clone();
+                // An owner-served compaction is precomputed: session_before_compact does not run for it.
+                let runner = if owner_compaction.is_some() {
+                    None
+                } else {
+                    self.extension_runner.lock().await.clone()
+                };
                 if let Some(mut runner) = runner {
                     let event = maho_ext_api::SessionBeforeCompactEvent {
                         reason: compact_reason,
@@ -9993,68 +10302,71 @@ impl AgentSession {
                 } else {
                     Vec::new()
                 };
-            let (mut result, from_extension) = match before {
-                maho_ext_api::EventResult::SessionBefore(
-                    maho_ext_api::SessionBeforeEventResult {
-                        cancel: Some(true),
-                        rejection_cause,
-                        reason,
-                        ..
-                    },
-                ) => {
-                    rejection =
-                        Some(rejection_cause.unwrap_or(
+            let (mut result, from_extension) = if let Some(result) = owner_compaction.clone() {
+                (result, true)
+            } else {
+                match before {
+                    maho_ext_api::EventResult::SessionBefore(
+                        maho_ext_api::SessionBeforeEventResult {
+                            cancel: Some(true),
+                            rejection_cause,
+                            reason,
+                            ..
+                        },
+                    ) => {
+                        rejection = Some(rejection_cause.unwrap_or(
                             maho_ext_api::CompactionRejectionCause::CancelledByExtension,
                         ));
-                    rejection_aborted = true;
-                    rejection_reason = reason
-                        .map(|reason| reason.trim().to_owned())
-                        .filter(|reason| !reason.is_empty());
-                    return Err(rejection_reason.as_ref().map_or_else(
-                        || describe_compaction_rejection(rejection.expect("cause")).to_owned(),
-                        |reason| format!("Compaction rejected: {reason}"),
-                    ));
-                }
-                maho_ext_api::EventResult::SessionBefore(
-                    maho_ext_api::SessionBeforeEventResult {
-                        compaction: Some(result),
-                        ..
-                    },
-                ) => (
-                    CompactionResult {
-                        summary: result.summary,
-                        first_kept_entry_id: result.first_kept_entry_id,
-                        tokens_before: result.tokens_before as i64,
-                        details: result.details,
-                        usage: None,
-                        estimated_tokens_after: None,
-                    },
-                    true,
-                ),
-                _ => {
-                    let model = compaction_model;
-                    signal
-                        .throw_if_aborted()
-                        .map_err(|error| error.to_string())?;
-                    if !self
-                        .state()
-                        .compaction_lifecycle
-                        .is_current(&request_id, &controller)
-                    {
-                        return Err("Compaction cancelled".to_owned());
+                        rejection_aborted = true;
+                        rejection_reason = reason
+                            .map(|reason| reason.trim().to_owned())
+                            .filter(|reason| !reason.is_empty());
+                        return Err(rejection_reason.as_ref().map_or_else(
+                            || describe_compaction_rejection(rejection.expect("cause")).to_owned(),
+                            |reason| format!("Compaction rejected: {reason}"),
+                        ));
                     }
-                    let auth = self.get_compaction_request_auth(&model).await?;
-                    (
-                        self.run_default_compaction(
-                            &preparation,
-                            auth,
-                            instructions,
-                            signal.clone(),
-                            compact_reason,
+                    maho_ext_api::EventResult::SessionBefore(
+                        maho_ext_api::SessionBeforeEventResult {
+                            compaction: Some(result),
+                            ..
+                        },
+                    ) => (
+                        CompactionResult {
+                            summary: result.summary,
+                            first_kept_entry_id: result.first_kept_entry_id,
+                            tokens_before: result.tokens_before as i64,
+                            details: result.details,
+                            usage: None,
+                            estimated_tokens_after: None,
+                        },
+                        true,
+                    ),
+                    _ => {
+                        let model = compaction_model;
+                        signal
+                            .throw_if_aborted()
+                            .map_err(|error| error.to_string())?;
+                        if !self
+                            .state()
+                            .compaction_lifecycle
+                            .is_current(&request_id, &controller)
+                        {
+                            return Err("Compaction cancelled".to_owned());
+                        }
+                        let auth = self.get_compaction_request_auth(&model).await?;
+                        (
+                            self.run_default_compaction(
+                                &preparation,
+                                auth,
+                                instructions,
+                                signal.clone(),
+                                compact_reason,
+                            )
+                            .await?,
+                            false,
                         )
-                        .await?,
-                        false,
-                    )
+                    }
                 }
             };
             result.details = Some(structural_yield_details(
@@ -10429,6 +10741,10 @@ impl AgentSession {
         let Some(message) = message else {
             return false;
         };
+        // A local failure never retries (senpi#3890), so it never takes the queued-input drain from the agent.
+        if Self::is_local_failure(message) {
+            return false;
+        }
         if self
             .required_compaction_still_needed(message)
             .unwrap_or(false)
@@ -10452,6 +10768,10 @@ impl AgentSession {
         }
         let turn_max_retries = profile.turn.max_retries;
         let retryable_error = self.is_retryable_error(message);
+        // The predictor agrees with the agent_end handler: a local failure never retries (senpi#3890).
+        if Self::is_local_failure(message) {
+            return false;
+        }
         let probe = maho_ai::utils::overflow::CursorExhaustionProbe::from_message(message);
         if maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(&probe) {
             return true;
@@ -10512,6 +10832,10 @@ impl AgentSession {
                     .unwrap_or(true)
             })
         {
+            return false;
+        }
+        // A local failure never retries (senpi#3890), so no classifier here admits it.
+        if Self::is_local_failure(message) {
             return false;
         }
         let probe = maho_ai::utils::overflow::CursorExhaustionProbe::from_message(message);
@@ -10856,6 +11180,10 @@ impl AgentSession {
         current_context_needs_compaction: bool,
     ) -> bool {
         let model = self.model();
+        // A local failure (senpi#3866) is never a provider overflow, whatever its OS text reads like (senpi#3890).
+        if Self::is_local_failure(message) {
+            return false;
+        }
         let recoverable_length = same_model
             && maho_ai::utils::overflow::is_recoverable_length(message, model.max_tokens);
         (maho_ai::utils::overflow::is_context_overflow(message, Some(model.context_window))
@@ -11719,8 +12047,13 @@ impl AgentSession {
                 return Ok(());
             }
             // senpi `_handleRequestShapeRejection`: a request-shape 400 is ours to fix, not the model's. It is
-            // recovered once on the same model and never walks the fallback chain (senpi#3727).
-            let request_shape = self.request_shape_decision(&message);
+            // recovered once on the same model and never walks the fallback chain (senpi#3727). A local failure is
+            // never a request-shape recovery (senpi#3890).
+            let request_shape = if Self::is_local_failure(&message) {
+                crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
+            } else {
+                self.request_shape_decision(&message)
+            };
             if request_shape
                 == crate::retry_fallback::request_shape::RequestShapeDecision::NotRequestShape
             {
@@ -13282,6 +13615,57 @@ impl AgentSession {
             }
         }
         Ok(Some(stay(skipped_models)))
+    }
+
+    /// senpi `_requestOwnerCompaction` (senpi#3354): manual compaction with an empty native preparation asks a
+    /// registered compaction owner to serve it; the first handler returning a compaction wins.
+    async fn request_owner_compaction(
+        &self,
+        entries: &[serde_json::Value],
+        native_outcome: &'static str,
+        instructions: Option<&str>,
+    ) -> Result<Option<crate::compaction::compaction::CompactionResult>, String> {
+        if !self
+            .has_extension_handlers(maho_ext_api::EventKind::SessionCompactRequested)
+            .await
+        {
+            return Ok(None);
+        }
+        let event = maho_ext_api::ExtensionEvent::SessionCompactRequested(
+            maho_ext_api::SessionCompactRequestedEvent {
+                reason: "manual",
+                native_outcome,
+                branch_entries: entries
+                    .iter()
+                    .cloned()
+                    .map(session_entry_from_value)
+                    .collect(),
+                custom_instructions: instructions.map(str::to_owned),
+            },
+        );
+        let mut runner = self.extension_runner.lock().await.clone();
+        let Some(runner) = runner.as_mut() else {
+            return Ok(None);
+        };
+        match runner
+            .emit(event)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            maho_ext_api::EventResult::SessionBefore(result) => {
+                Ok(result.compaction.map(|result| {
+                    crate::compaction::compaction::CompactionResult {
+                        summary: result.summary,
+                        first_kept_entry_id: result.first_kept_entry_id,
+                        tokens_before: i64::try_from(result.tokens_before).unwrap_or(i64::MAX),
+                        details: result.details,
+                        usage: None,
+                        estimated_tokens_after: None,
+                    }
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     async fn session_before(
@@ -20290,10 +20674,8 @@ impl AgentSession {
         }
         self.apply_extension_bindings().await;
         // Opening a session is not explicit Resume. Install the same hold used by Stop before session_start producers
-        // run, so automatic work waits quietly in notice custody (senpi#4204).
-        if self.opening_hold_key().is_some() {
-            self.add_interrupted_run_hold();
-        }
+        // run, so automatic work waits in notice custody.
+        self.hold_interrupted_open();
         lock(&self.engine_turn_hold).start();
         let event = {
             let state = self.state();
@@ -21697,6 +22079,17 @@ impl AgentSession {
                 .extend(held_ids.into_iter().map(|id| (id, user_abort_generation)));
             return Err(INTERRUPTED_RUN_REFUSAL.to_owned());
         }
+        // A peer's guarded resume asks its guard again at this final admission (senpi#7104); the held input stays held.
+        if message.custom_type == crate::manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE {
+            let guard = self
+                .state()
+                .held_input_resume_guard
+                .as_ref()
+                .map(|(_, guard)| guard.clone());
+            if guard.is_some_and(|guard| !guard()) {
+                return Ok(false);
+            }
+        }
         if let Some(claim) = &released
             && !claim()
         {
@@ -22351,11 +22744,51 @@ impl AgentSession {
         maho_tool_child::allocator::reclaim_unused_heap();
     }
 
-    /// Reserve a global order for input temporarily owned outside the native queues.
+    /// An order that sorts before every input still queued and every order `reserve_queued_input_order`
+    /// has handed out, for input that goes ahead of them. Orders are unsigned, so once the floor is 0 there
+    /// is nothing below it: the queued orders, the outstanding reservations and the shared counter are first
+    /// moved up by a gap, which keeps their relative order, so every input that goes ahead still gets its
+    /// own sortable order. The floor is the smallest outstanding reservation, not the counter: the counter
+    /// only ever moves forward to the newest reservation, so it cannot tell an ahead order from a live one.
+    fn order_ahead_of_queued(&self) -> u64 {
+        let mut state = self.state();
+        let floor = state
+            .queued_input_order
+            .iter()
+            .map(|input| input.enqueue_order)
+            .chain(state.reserved_queued_input_orders.iter().copied())
+            .min();
+        match floor {
+            Some(0) => {
+                state
+                    .queued_input_order
+                    .iter_mut()
+                    .for_each(|input| input.enqueue_order += QUEUED_ORDER_GAP);
+                state.reserved_queued_input_orders =
+                    std::mem::take(&mut state.reserved_queued_input_orders)
+                        .into_iter()
+                        .map(|order| order + QUEUED_ORDER_GAP)
+                        .collect();
+                state.next_queued_input_order += QUEUED_ORDER_GAP;
+                QUEUED_ORDER_GAP - 1
+            }
+            Some(floor) => floor - 1,
+            None => {
+                state.next_queued_input_order += 1;
+                state.next_queued_input_order
+            }
+        }
+    }
+
+    /// Reserve a global order for input temporarily owned outside the native queues. The reservation stays
+    /// tracked until a queued record claims that exact order, so `order_ahead_of_queued` can sort below it
+    /// and a gap shift can move it with the queue.
     pub fn reserve_queued_input_order(&self) -> u64 {
         let mut state = self.state();
         state.next_queued_input_order += 1;
-        state.next_queued_input_order
+        let order = state.next_queued_input_order;
+        state.reserved_queued_input_orders.insert(order);
+        order
     }
 
     fn queued_delivery_tickets(&self) -> Vec<String> {
@@ -22384,6 +22817,9 @@ impl AgentSession {
             state.next_queued_input_order
         });
         state.next_queued_input_order = state.next_queued_input_order.max(order);
+        // A queued record claiming a reserved order settles that reservation: the queued record itself now
+        // carries the order, so the ahead floor reads it from the queue.
+        state.reserved_queued_input_orders.remove(&order);
         let queued_id = admitted_queued_id.unwrap_or_else(|| mint_queued_id(&mut state));
         state
             .queued_input_ages
@@ -22427,7 +22863,7 @@ impl AgentSession {
         queued_id: &str,
         expected_revision: Option<u64>,
     ) -> QueuedInputChange {
-        self.change_queued_input_now(queued_id, None, expected_revision)
+        self.change_queued_input_now(queued_id, None, expected_revision, false)
     }
 
     /// senpi `editQueuedInput`: replaces the text of one queued input in place, keeping its order and identity,
@@ -22438,7 +22874,7 @@ impl AgentSession {
         text: &str,
         expected_revision: Option<u64>,
     ) -> QueuedInputChange {
-        self.change_queued_input_now(queued_id, Some(text), expected_revision)
+        self.change_queued_input_now(queued_id, Some(text), expected_revision, false)
     }
 
     /// senpi `changeQueuedInput`: removes (`text: None`) or edits one queued input. An input in durable custody
@@ -22461,6 +22897,9 @@ impl AgentSession {
             (client_message_id, self.pending_inputs.get())
         {
             let native_text = text.clone();
+            let session = self.clone();
+            let queued_id_owned = queued_id.to_owned();
+            let native_for_closure = native_text.clone();
             let durable = pending
                 .change(
                     crate::pending_input_session::QueuedInputChangeRequest {
@@ -22469,7 +22908,14 @@ impl AgentSession {
                         expected_revision,
                         effect_id,
                     },
-                    || self.change_queued_input_now(queued_id, native_text.as_deref(), None),
+                    move || {
+                        session.change_queued_input_now(
+                            &queued_id_owned,
+                            native_for_closure.as_deref(),
+                            None,
+                            true,
+                        )
+                    },
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -22480,18 +22926,23 @@ impl AgentSession {
                 queued_id,
                 native_text.as_deref(),
                 expected_revision,
+                false,
             ));
         }
-        Ok(self.change_queued_input_now(queued_id, text.as_deref(), expected_revision))
+        Ok(self.change_queued_input_now(queued_id, text.as_deref(), expected_revision, false))
     }
 
     /// senpi `_changeQueuedInput`: synchronous from the revision check to the change, so nothing else on the
     /// session can land in between.
+    ///
+    /// `via_store` is the store-backed `change_queued_input` applying the native half of a change its record
+    /// already carries; the synchronous public methods call with it unset.
     fn change_queued_input_now(
         &self,
         queued_id: &str,
         next_text: Option<&str>,
         expected_revision: Option<u64>,
+        via_store: bool,
     ) -> QueuedInputChange {
         let changed = {
             let mut guard = self.state();
@@ -22565,6 +23016,35 @@ impl AgentSession {
                             occurrence,
                             Some(message.clone()),
                         )
+                });
+                return if queued {
+                    QueuedInputChange::Conflict
+                } else {
+                    QueuedInputChange::AlreadyDelivered
+                };
+            }
+            // A durable copy changes only through the store-backed path (senpi#4087): the record is the authority,
+            // and a synchronous change would leave it behind, so a reopen would queue the input again. This check
+            // runs before the probe below, which already changes the native queue; the read here is non-destructive.
+            // An input the store never admitted keeps the legacy sync answers, and the store-backed call itself passes
+            // `via_store`. A drained durable copy still answers `already_delivered`.
+            if !via_store
+                && let Some(client_message_id) = record.client_message_id.as_deref()
+                && self
+                    .pending_inputs
+                    .get()
+                    .is_some_and(|pending| pending.has_admitted(client_message_id))
+            {
+                // The same message can also be waiting as a post-compaction deferred copy: a custody check that saw
+                // only the native queues split a copy that is still queued there.
+                let queued = message.as_ref().is_some_and(|message| {
+                    deferred_index.is_some()
+                        || self.agent.peek_queued_messages(true).contains(message)
+                        || state
+                            .post_compaction_deferred_steering_messages
+                            .iter()
+                            .chain(state.post_compaction_deferred_follow_up_messages.iter())
+                            .any(|queued| queued == message)
                 });
                 return if queued {
                     QueuedInputChange::Conflict
@@ -23431,7 +23911,6 @@ impl AgentSession {
         }
     }
 
-    /// Whether extensions registered handlers for an event kind.
     pub async fn has_extension_handlers(&self, kind: maho_ext_api::EventKind) -> bool {
         self.extension_runner
             .lock()
