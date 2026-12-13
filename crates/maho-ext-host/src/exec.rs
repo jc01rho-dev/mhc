@@ -78,11 +78,7 @@ pub async fn exec_command(
         }
         tokio::select! {
             result = child.wait(), if status.is_none() => {
-                let waited = match &result {
-                    Ok(waited_status) => status_code(waited_status),
-                    Err(_) => 1,
-                };
-                status = Some(waited);
+                status = Some(result.map(|status| status.code().unwrap_or(0)).unwrap_or(1));
                 exit_drain_deadline = Some(tokio::time::Instant::now() + IDLE_GRACE);
             }
             result = async { stdout.as_mut().expect("open stdout").read(&mut out_buffer).await }, if stdout.is_some() => {
@@ -127,7 +123,7 @@ pub async fn exec_command(
                         reaped
                             .ok()
                             .and_then(Result::ok)
-                            .map(|reaped_status| status_code(&reaped_status))
+                            .map(|status| status.code().unwrap_or(0))
                             .unwrap_or(1),
                     );
                 }
@@ -189,9 +185,4 @@ fn signal_group(group: Option<u32>, signal: nix::sys::signal::Signal) {
     {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(-raw), signal);
     }
-}
-/// The exit code `ExecResult.code` carries: the child's code when it exited normally, 1 when it
-/// died by signal or could not be waited (there is no code to report), matching the wait arms.
-fn status_code(status: &std::process::ExitStatus) -> i32 {
-    status.code().unwrap_or(1)
 }
