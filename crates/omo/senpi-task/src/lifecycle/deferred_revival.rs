@@ -125,9 +125,7 @@ fn can_retry(context: &LifecycleContext, record: &crate::state::TaskRecord, pare
 }
 
 fn foreign_owner_alive(context: &LifecycleContext, record: &crate::state::TaskRecord) -> bool {
-    record
-        .host_pid
-        .is_some_and(|pid| pid != context.host_pid && context.signaller.is_alive(pid))
+    record.host_pid.is_some_and(|pid| pid != context.host_pid) && context.claimant_alive(record)
 }
 
 pub fn start_scoped_retries(

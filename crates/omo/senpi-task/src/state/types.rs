@@ -609,6 +609,10 @@ pub struct TaskRecord {
     pub pid: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_pid: Option<i64>,
+    /// Stamped by the process named in `host_pid` when it writes a record it owns, and stored only
+    /// while the record names a host; see `lifecycle/owner_process.rs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_claim: Option<HostClaim>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub child_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -705,6 +709,16 @@ pub struct StartQueued {
     pub model: String,
     pub queued_at: String,
     pub queue_position: f64,
+}
+
+/// The claimant's own mark on a record: the pid it claimed under and, when known, that process's
+/// start identity, so a later process the OS gave the same pid is told from the claimant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HostClaim {
+    pub pid: i64,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

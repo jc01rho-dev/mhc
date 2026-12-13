@@ -1522,10 +1522,11 @@ impl TaskManager {
         if record.status != TaskStatus::Pending {
             return Err("held admission already_started".into());
         }
-        if record.host_pid.is_some_and(|pid| {
-            pid != self.inner.host_pid
-                && u32::try_from(pid).is_ok_and(utils::process_sweep::default_is_process_alive)
-        }) {
+        if record
+            .host_pid
+            .is_some_and(|pid| pid != self.inner.host_pid)
+            && claimant_process_alive(&record)
+        {
             return Err("held admission owner is still alive".into());
         }
         let admission = saved
@@ -2578,10 +2579,7 @@ impl TaskManager {
     ) -> bool {
         let host_pid = self.inner.host_pid;
         let ended = run_pause.end_lost_paused_task(task_id, reason, |fresh| {
-            fresh.host_pid.is_none_or(|pid| {
-                pid == host_pid
-                    || !u32::try_from(pid).is_ok_and(utils::process_sweep::default_is_process_alive)
-            })
+            fresh.host_pid.is_none_or(|pid| pid == host_pid) || !claimant_process_alive(fresh)
         });
         if ended {
             self.inner.settle_waiters(task_id);
@@ -2851,10 +2849,11 @@ impl TaskManager {
         if record.status != TaskStatus::Paused {
             return Err("task is not paused".into());
         }
-        if record.host_pid.is_some_and(|pid| {
-            pid != self.inner.host_pid
-                && u32::try_from(pid).is_ok_and(utils::process_sweep::default_is_process_alive)
-        }) {
+        if record
+            .host_pid
+            .is_some_and(|pid| pid != self.inner.host_pid)
+            && claimant_process_alive(&record)
+        {
             return Err("paused owner is still alive".into());
         }
         if !session_path.is_file() {
@@ -2873,9 +2872,15 @@ impl TaskManager {
                     return fresh.clone();
                 }
                 claimed = true;
+                // This host owns the child from here: a deferral another engine stamped while it
+                // could not take the child no longer describes it, and left in place it reads as
+                // "resuming" forever.
                 TaskRecord {
                     host_pid: Some(self.inner.host_pid),
                     residency_state: ResidencyState::Resident,
+                    suspension_reason: None,
+                    revival_deferred_reason: None,
+                    recovery_deadline_at: None,
                     ..fresh.clone()
                 }
             })
@@ -5968,6 +5973,16 @@ impl OutcomeTrackerPorts for Inner {
     fn outcome_processed(&self) {
         lock(&self.state).processed_outcomes += 1;
     }
+}
+
+/// Whether the process that claimed `record` can still be running under its `host_pid`: the pid
+/// answers, and the owner's own start stamp does not contradict the process now under it.
+fn claimant_process_alive(record: &TaskRecord) -> bool {
+    crate::lifecycle::owner_process::record_owner_alive(
+        &|pid| u32::try_from(pid).is_ok_and(utils::process_sweep::default_is_process_alive),
+        &crate::lifecycle::owner_process::OsOwnerProcessView,
+        record,
+    )
 }
 
 #[cfg(test)]

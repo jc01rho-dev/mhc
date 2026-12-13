@@ -194,10 +194,7 @@ fn retry_owner(
         {
             return Ok(None);
         }
-        if fresh
-            .host_pid
-            .is_some_and(|pid| context.signaller.is_alive(pid))
-        {
+        if fresh.host_pid.is_some() && context.claimant_alive(&fresh) {
             continue;
         }
         // Reclamation revalidates the owner under the record lock. Terminal writes that win before

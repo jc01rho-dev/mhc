@@ -89,6 +89,7 @@ pub fn create_task_record(
         pending_steering: pending_steering.filter(|entries| !entries.is_empty()),
         pid: None,
         host_pid: None,
+        host_claim: None,
         child_session_id: None,
         final_response: None,
         error_message: None,

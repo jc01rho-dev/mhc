@@ -38,9 +38,8 @@ pub fn reconcile_provisional_exit(
                 .map(|exit| exit.observed_at.as_str())
                 == observed_at
             && context.registry.get(&fresh.task_id).is_none()
-            && fresh
-                .host_pid
-                .is_none_or(|pid| pid == context.host_pid || !context.signaller.is_alive(pid))
+            && (fresh.host_pid.is_none_or(|pid| pid == context.host_pid)
+                || !context.claimant_alive(fresh))
     });
     match claim {
         Ok(ResidencyClaimResult::Claimed) => {}

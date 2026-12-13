@@ -87,6 +87,10 @@ fn has_live_host_claim(
             *owner_liveness
                 .entry(pid)
                 .or_insert_with(|| context.signaller.is_alive(pid))
+                && !crate::lifecycle::owner_process::claimed_start_differs(
+                    context.owner_processes.as_ref(),
+                    record,
+                )
         })
 }
 

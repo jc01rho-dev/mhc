@@ -3,7 +3,7 @@ use serde_json::{Map, Value};
 use crate::shared::{DagOwnerKind, DagTaskOwner};
 use crate::state::{
     BackgroundMode, CancelRequest, DeliverAs, EffectiveModelRecord, FallbackClosingChild,
-    HostSessionIdentity, IsolationRecord, PendingSteeringEntry, RESIDENCY_STATES,
+    HostClaim, HostSessionIdentity, IsolationRecord, PendingSteeringEntry, RESIDENCY_STATES,
     RESOLVED_MODEL_SOURCES, RecordedRunPause, ResidencyState, ResolvedModelRecord,
     ResolvedModelSource, ReviveDeliveryUncertainty, RunnerKind, SpawnSpecV1, StartQueued,
     SuspensionReason, TASK_STATUSES, TaskAwaitingInput, TaskIsolationSpec, TaskNotification,
@@ -130,6 +130,7 @@ pub fn parse_task_record(
         pending_steering: pending_steering.filter(|entries| !entries.is_empty()),
         pid,
         host_pid,
+        host_claim: parse_optional_host_claim(record),
         child_session_id,
         final_response,
         error_message,
@@ -194,6 +195,24 @@ pub fn parse_optional_start_queued(record: &Object) -> ParseResult<Option<StartQ
         queued_at: read_string(object, "queued_at")?,
         queue_position: read_number(object, "queue_position")?,
     }))
+}
+
+/// Advisory ownership evidence: a malformed stamp only loses the evidence, never the record.
+pub fn parse_optional_host_claim(record: &Object) -> Option<HostClaim> {
+    let object = record.get("host_claim")?.as_object()?;
+    let pid = object.get("pid")?.as_i64().filter(|pid| *pid > 0)?;
+    let at = object.get("at")?.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    let start = object
+        .get("start")
+        .and_then(serde_json::Value::as_str)
+        .filter(|start| !start.is_empty())
+        .map(str::to_string);
+    Some(HostClaim {
+        pid,
+        at: at.to_string(),
+        start,
+    })
 }
 
 pub fn parse_optional_revive_delivery_uncertainty(

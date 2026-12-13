@@ -7,6 +7,7 @@ mod deferred_owner_reconcile;
 mod destroy;
 mod host_session_end;
 mod host_session_revival;
+mod owner_process;
 mod parity_5147;
 mod pending_cancel;
 mod provisional_exit;
