@@ -16,6 +16,10 @@ pub const SESSION_STATUS_CAPABILITY: &str = "session_status";
 /// Host capability: `subscribe_sessions { dialogs: true }` observes dialog registration and settlement
 /// (`ui_request_pending`/`ui_request_settled`) without receiving command replies (senpi#4266).
 pub const DIALOG_OBSERVER_CAPABILITY: &str = "dialog_observer";
+/// Host capability: `list_sessions` lists every retained session parked on this endpoint as a `dormant: true` row
+/// (senpi#7609), and `list_background` answers the session's live background set (senpi#7862). One flag: both read
+/// the retained/loaded background residency the host already keeps.
+pub const BACKGROUND_SET_CAPABILITY: &str = "background_set";
 pub const WARM_CAPABILITY: &str = "warm";
 pub const PARK_CLAIM_CAPABILITY: &str = "park_claim";
 pub const MOVED_PATH_GUARD_CAPABILITY: &str = "moved_path_guard";

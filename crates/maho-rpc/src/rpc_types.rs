@@ -879,6 +879,9 @@ pub enum RpcCommandBody {
         #[serde(rename = "include_workers", skip_serializing_if = "Option::is_none")]
         include_workers: Option<bool>,
     },
+    /// The session's live background work (senpi#7862): detached eval cells and background bash sessions, the work
+    /// that outlives its turn. An observing read: it never refreshes the session's activity.
+    ListBackground,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -164,6 +164,8 @@ pub fn multi_session_host_capabilities(
         "continue_from_leaf",
         ABORT_KEEP_QUEUED_CAPABILITY,
         "eval_cells",
+        // `list_background` answers the session's live background set (senpi#7862).
+        BACKGROUND_SET_CAPABILITY,
         "auth_key_verify",
         ACCOUNT_RESET_CAPABILITY,
         crate::rpc_types::QUEUED_MESSAGE_REVISION_CAPABILITY,

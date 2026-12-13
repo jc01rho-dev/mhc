@@ -7873,6 +7873,26 @@ impl AgentSession {
             .map(str::to_owned)
             .collect()
     }
+
+    /// One wake source's last published items, if it holds live work (senpi `WakeSourceTracker.itemsOf`).
+    pub fn wake_source_items(
+        &self,
+        source: &str,
+    ) -> Option<crate::lifecycle_wait_items::WaitSourceItems> {
+        self.state().wake_sources.source_items(source).cloned()
+    }
+
+    /// The session's live background set (senpi#7862): detached eval cells and background bash sessions, the work
+    /// that keeps running after a turn ended (`list_background`, the `background_set` event).
+    pub fn background_set(&self) -> crate::background_set::BackgroundSet {
+        crate::background_set::project_background_set(|source| self.wake_source_items(source))
+    }
+
+    /// senpi `stopAllRunBackgroundJobs`: stops every recorded background job, whichever turn (or none) started it,
+    /// so `interrupt { background: "stop" }` ends the whole set and not only the interrupted turn's jobs.
+    pub async fn stop_all_run_background_jobs(&self) -> maho_ext_api::RunBackgroundStopOutcome {
+        self.run_background_jobs.stop_all().await
+    }
     pub fn paused_notice_count(&self) -> usize {
         lock(&self.engine_turn_hold).notice_count()
     }

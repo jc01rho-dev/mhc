@@ -2463,6 +2463,47 @@ impl HostCore {
                     None,
                 );
             }
+            // senpi#7862 `list_background`: the session's live background work as one set. An observing read: it
+            // answers from the fold the session already keeps and never starts or changes work.
+            crate::rpc_types::RpcCommandBody::ListBackground => {
+                let Some(session_id) = command.session_id.clone() else {
+                    self.refuse(
+                        connection,
+                        command.id.clone(),
+                        "list_background",
+                        "invalid_request",
+                        serde_json::json!({"detail": "list_background names a session"}),
+                        None,
+                    );
+                    return Ok(());
+                };
+                let set = {
+                    let registry = self.registry.lock().await;
+                    registry.get(&session_id).and_then(|entry| {
+                        entry
+                            .runtime
+                            .as_ref()
+                            .map(|runtime| runtime.session().background_set())
+                    })
+                };
+                match set {
+                    Some(set) => self.success(
+                        connection,
+                        command.id.clone(),
+                        "list_background",
+                        Some(set.to_value()),
+                        Some(session_id),
+                    ),
+                    None => self.refuse(
+                        connection,
+                        command.id.clone(),
+                        "list_background",
+                        "unknown_session",
+                        serde_json::json!({"detail": "this host has no loaded session under that id"}),
+                        Some(session_id),
+                    ),
+                }
+            }
             crate::rpc_types::RpcCommandBody::ParkSession { cwd, kind, context } => {
                 if self.workers.is_some() {
                     self.error(

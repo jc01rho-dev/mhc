@@ -152,6 +152,29 @@ pub fn register_eval_cells_rpc(
         }),
     )?;
     api.rpc_handle(
+        "eval_cells.stop_all",
+        Arc::new(move |_| {
+            let cells = cells();
+            Box::pin(async move {
+                // A session without a codemode cell manager has no cells to stop: the empty answer, not a refusal.
+                let Some(cells) = cells else {
+                    return Ok(json!({"stopped": [], "failed": []}));
+                };
+                let (stopped, failed) = EvalDetachedCellManager::stop_all(&cells, "stopped by rpc").await;
+                Ok(json!({
+                    "stopped": stopped
+                        .iter()
+                        .map(|id| json!({"cellId": id, "summary": format!("detached eval cell {id}")}))
+                        .collect::<Vec<_>>(),
+                    "failed": failed
+                        .iter()
+                        .map(|(id, reason)| json!({"cellId": id, "reason": reason}))
+                        .collect::<Vec<_>>(),
+                }))
+            })
+        }),
+    )?;
+    api.rpc_handle(
         "eval_cells.stop",
         Arc::new(move |data| {
             let request = parse_request(&data, false);

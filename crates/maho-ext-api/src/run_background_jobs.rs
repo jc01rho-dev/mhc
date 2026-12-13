@@ -14,16 +14,28 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// The kind of background work a job is; senpi has only `bash`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+/// The kind of background work a job is (senpi `RunBackgroundJob["kind"]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RunBackgroundJobKind {
     Bash,
+    /// A detached eval cell (senpi#7984); `senpi-codemode` records one when the cell outlives its turn.
+    EvalCell,
+}
+
+impl RunBackgroundJobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::EvalCell => "eval_cell",
+        }
+    }
 }
 
 /// Ends one job without waking the session and fails with the reason it could not. It takes the id of the
-/// interrupted turn.
-pub type RunBackgroundJobStop = Arc<dyn Fn(String) -> ExtensionFuture<'static, ()> + Send + Sync>;
+/// interrupted turn, or none when the whole set is stopped (senpi#7862).
+pub type RunBackgroundJobStop =
+    Arc<dyn Fn(Option<String>) -> ExtensionFuture<'static, ()> + Send + Sync>;
 
 /// Drops a recorded job once it ended on its own.
 pub type RunBackgroundJobRelease = Box<dyn FnOnce() + Send>;
@@ -143,6 +155,9 @@ impl Drop for InFlightGuard {
 fn lock(registered: &Mutex<Registered>) -> MutexGuard<'_, Registered> {
     registered.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// The in-flight stop key of the whole set. A turn id is always numeric (`turn_epoch`), so it never collides.
+const WHOLE_SET: &str = "*";
 
 fn drop_job(registered: &Mutex<Registered>, turn_id: &str, id: u64) {
     let mut registered = lock(registered);
@@ -283,7 +298,7 @@ impl RunBackgroundJobs {
                 id: job.id.clone(),
                 description: job.description.clone(),
             };
-            let result = (job.stop)(turn_id.to_owned()).await;
+            let result = (job.stop)(Some(turn_id.to_owned())).await;
             let guard = std::mem::replace(
                 &mut pending[index],
                 StoppingGuard::settled(Arc::clone(&self.registered)),
@@ -292,6 +307,92 @@ impl RunBackgroundJobs {
                 Ok(()) => {
                     guard.disarm();
                     drop_job(&self.registered, turn_id, entry_id);
+                    outcome.stopped.push(named);
+                }
+                Err(failure) => {
+                    drop(guard);
+                    outcome.failed.push(FailedRunBackgroundJob {
+                        job: named,
+                        reason: failure.message,
+                    });
+                }
+            }
+        }
+        slot.publish(outcome.clone());
+        in_flight.mark_published();
+        outcome
+    }
+
+    /// Stops every recorded job, whichever turn (or none) started it: the session's whole background set
+    /// (senpi#7862). A job's stop is told no turn, so its exit belongs to no interrupt. Lists keep start order.
+    pub async fn stop_all(&self) -> RunBackgroundStopOutcome {
+        enum Decision {
+            Wait(tokio::sync::watch::Receiver<Option<RunBackgroundStopOutcome>>),
+            Lead(Vec<(String, u64, RunBackgroundJob)>, StopSlot),
+            Empty,
+        }
+        let decision = {
+            let mut registered = lock(&self.registered);
+            if let Some(receiver) = registered.receiver_for(WHOLE_SET) {
+                Decision::Wait(receiver)
+            } else {
+                let (slot, _) = StopSlot::new();
+                registered
+                    .in_flight
+                    .insert(WHOLE_SET.to_owned(), slot.clone());
+                let mut picked = Vec::new();
+                for (turn_id, entries) in registered.by_turn.iter_mut() {
+                    for (id, job, stopping) in entries.iter_mut() {
+                        if !*stopping {
+                            *stopping = true;
+                            picked.push((turn_id.clone(), *id, job.clone()));
+                        }
+                    }
+                }
+                if picked.is_empty() {
+                    registered.in_flight.remove(WHOLE_SET);
+                    Decision::Empty
+                } else {
+                    Decision::Lead(picked, slot)
+                }
+            }
+        };
+        let (jobs, slot) = match decision {
+            Decision::Wait(receiver) => return wait_for_outcome(receiver).await,
+            Decision::Empty => return RunBackgroundStopOutcome::default(),
+            Decision::Lead(jobs, slot) => (jobs, slot),
+        };
+        let in_flight = InFlightGuard {
+            registered: Arc::clone(&self.registered),
+            turn_id: WHOLE_SET.to_owned(),
+            slot: slot.clone(),
+            published: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut outcome = RunBackgroundStopOutcome::default();
+        let mut pending: Vec<StoppingGuard> = jobs
+            .iter()
+            .map(|(turn_id, entry_id, _)| StoppingGuard {
+                registered: Arc::clone(&self.registered),
+                turn_id: turn_id.clone(),
+                entry_id: *entry_id,
+            })
+            .collect();
+        for (index, (turn_id, entry_id, job)) in jobs.into_iter().enumerate() {
+            let named = StoppedRunBackgroundJob {
+                kind: job.kind,
+                id: job.id.clone(),
+                description: job.description.clone(),
+            };
+            // A whole-set stop names no turn (senpi `job.stop(undefined)`).
+            let result = (job.stop)(None).await;
+            let guard = std::mem::replace(
+                &mut pending[index],
+                StoppingGuard::settled(Arc::clone(&self.registered)),
+            );
+            match result {
+                Ok(()) => {
+                    guard.disarm();
+                    drop_job(&self.registered, &turn_id, entry_id);
                     outcome.stopped.push(named);
                 }
                 Err(failure) => {
@@ -356,11 +457,13 @@ mod tests {
             kind: RunBackgroundJobKind::Bash,
             id: id.to_owned(),
             description: Some(format!("{id} description")),
-            stop: Arc::new(move |turn_id: String| {
+            stop: Arc::new(move |turn_id: Option<String>| {
                 let log = Arc::clone(&log);
                 let job_id = job_id.clone();
                 boxed(async move {
-                    log.lock().unwrap().push(format!("{job_id}@{turn_id}"));
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{job_id}@{}", turn_id.unwrap_or_default()));
                     outcome.map_err(ExtensionFailure::new)
                 })
             }),
@@ -437,7 +540,7 @@ mod tests {
                 kind: RunBackgroundJobKind::Bash,
                 id: id.to_owned(),
                 description: Some(format!("{id} description")),
-                stop: Arc::new(move |turn_id: String| {
+                stop: Arc::new(move |turn_id: Option<String>| {
                     let gate = Arc::clone(&gate);
                     let entered = Arc::clone(&entered);
                     let attempts = Arc::clone(&attempts);
@@ -452,7 +555,6 @@ mod tests {
                             let (tx, rx) = tokio::sync::oneshot::channel();
                             gate.lock().unwrap().push(tx);
                             entered.notify_one();
-                            let _ = turn_id;
                             let _ = job_id;
                             rx.await
                                 .unwrap_or_else(|_| Err(ExtensionFailure::new("dropped")))
@@ -520,7 +622,7 @@ mod tests {
                 kind: RunBackgroundJobKind::Bash,
                 id: "slow".into(),
                 description: None,
-                stop: Arc::new(move |_turn: String| {
+                stop: Arc::new(move |_turn: Option<String>| {
                     let seen = Arc::clone(&seen);
                     boxed(async move {
                         seen.notify_one();
@@ -576,7 +678,7 @@ mod tests {
                 kind: RunBackgroundJobKind::Bash,
                 id: "slow".into(),
                 description: None,
-                stop: Arc::new(move |_turn: String| {
+                stop: Arc::new(move |_turn: Option<String>| {
                     let seen = Arc::clone(&seen);
                     boxed(async move {
                         let first = {
@@ -615,6 +717,70 @@ mod tests {
             std::task::Poll::Ready(value) => Some(value),
             std::task::Poll::Pending => None,
         }
+    }
+
+    /// senpi#7862 `stopAll`: every recorded job stops, whichever turn (or none) started it, and each is told no turn.
+    #[test]
+    fn the_whole_set_stop_ends_every_turn_and_names_no_turn_to_each_job() {
+        let jobs = RunBackgroundJobs::default();
+        let log = Arc::default();
+        let _first = jobs.register("1", job("a", &log, Ok(())));
+        let _second = jobs.register("2", job("b", &log, Ok(())));
+        let _third = jobs.register("2", job("c", &log, Ok(())));
+
+        let outcome = block_on(jobs.stop_all());
+
+        // No turn is named to a whole-set stop, so each log line ends with `@`.
+        assert_eq!(*log.lock().unwrap(), ["a@", "b@", "c@"]);
+        assert_eq!(
+            outcome
+                .stopped
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert!(outcome.failed.is_empty());
+        // Nothing is left to stop, under either turn or as a whole set.
+        assert_eq!(
+            block_on(jobs.stop("1")),
+            RunBackgroundStopOutcome::default()
+        );
+        assert_eq!(
+            block_on(jobs.stop("2")),
+            RunBackgroundStopOutcome::default()
+        );
+        assert_eq!(
+            block_on(jobs.stop_all()),
+            RunBackgroundStopOutcome::default()
+        );
+    }
+
+    /// A whole-set stop after a turn's own stop picks up only what that turn's stop left behind.
+    #[test]
+    fn the_whole_set_stop_picks_up_what_a_turn_stop_left() {
+        let jobs = RunBackgroundJobs::default();
+        let log = Arc::default();
+        let _stopped_by_turn = jobs.register("1", job("a", &log, Ok(())));
+        let _other = jobs.register("2", job("b", &log, Ok(())));
+
+        let turn = block_on(jobs.stop("1"));
+        assert_eq!(
+            turn.stopped
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        let whole = block_on(jobs.stop_all());
+        assert_eq!(
+            whole
+                .stopped
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
     }
 
     #[test]

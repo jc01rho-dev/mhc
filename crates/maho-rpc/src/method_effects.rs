@@ -24,6 +24,7 @@ pub const METHOD_EFFECTS: &[(&str, MethodEffect)] = &[
     ("get_protocol_info", Read),
     ("get_subscription_limits", Read),
     ("list_sessions", Read),
+    ("list_background", Read),
     ("list_hands", Read),
     ("get_state", Read),
     ("get_snapshot", Read),

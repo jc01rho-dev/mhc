@@ -339,6 +339,30 @@ impl EvalDetachedCellManager {
         }
     }
 
+    /// Stops every live detached cell at once (senpi#7862 `eval_cells.stop_all`): a whole-set `background: "stop"`
+    /// ends the eval cells too, with or without a running turn. Cells that cannot stop are named with their reason.
+    pub async fn stop_all(
+        manager: &Arc<Mutex<Self>>,
+        reason: &str,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let ids: Vec<String> = manager
+            .lock()
+            .expect("cell manager lock")
+            .live_cells(None, None)
+            .into_iter()
+            .map(|cell| cell.cell_id)
+            .collect();
+        let mut stopped = Vec::new();
+        let mut failed = Vec::new();
+        for id in ids {
+            match Self::stop(manager, &id, reason).await {
+                Ok(_) => stopped.push(id),
+                Err(error) => failed.push((id, error)),
+            }
+        }
+        (stopped, failed)
+    }
+
     pub async fn stop(
         manager: &Arc<Mutex<Self>>,
         cell_id: &str,

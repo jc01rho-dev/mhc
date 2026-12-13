@@ -79,23 +79,88 @@ where
         background == Some("stop"),
         stop,
         |turn_id| async move { session.stop_run_background_jobs(&turn_id).await },
+        || async move { stop_background_set(session).await },
     )
     .await
 }
 
-async fn decide_interrupt<F, Fut, G, GFut>(
+/// The registered bash jobs, turn and whole set merged in that order (senpi `mergeStopOutcomes`).
+pub fn merge_stop_outcomes(
+    first: RunBackgroundStopOutcome,
+    second: RunBackgroundStopOutcome,
+) -> RunBackgroundStopOutcome {
+    RunBackgroundStopOutcome {
+        stopped: first.stopped.into_iter().chain(second.stopped).collect(),
+        failed: first.failed.into_iter().chain(second.failed).collect(),
+    }
+}
+
+/// senpi `stopBackgroundSet`: every background bash session (the registered run-jobs, whichever turn started them)
+/// and every detached eval cell, each named as it stopped (senpi#7862). Stopped work never starts a turn.
+pub async fn stop_background_set(session: &AgentSession) -> RunBackgroundStopOutcome {
+    let bash = session.stop_all_run_background_jobs().await;
+    let cells = stop_eval_cells(session).await;
+    merge_stop_outcomes(bash, cells)
+}
+
+/// codemode's handler for the engine's background stop; the name is the cross-package contract.
+const EVAL_CELLS_STOP_ALL: &str = "eval_cells.stop_all";
+
+/// A session without codemode has no cells to stop, and answers nothing.
+async fn stop_eval_cells(session: &AgentSession) -> RunBackgroundStopOutcome {
+    let Ok(answer) = session
+        .extension_runner_request(EVAL_CELLS_STOP_ALL, serde_json::json!({}))
+        .await
+    else {
+        return RunBackgroundStopOutcome::default();
+    };
+    RunBackgroundStopOutcome {
+        stopped: answer["stopped"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                Some(maho_ext_api::StoppedRunBackgroundJob {
+                    kind: maho_ext_api::RunBackgroundJobKind::EvalCell,
+                    id: entry["cellId"].as_str()?.to_owned(),
+                    description: entry["summary"].as_str().map(str::to_owned),
+                })
+            })
+            .collect(),
+        failed: answer["failed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                Some(maho_ext_api::FailedRunBackgroundJob {
+                    job: maho_ext_api::StoppedRunBackgroundJob {
+                        kind: maho_ext_api::RunBackgroundJobKind::EvalCell,
+                        id: entry["cellId"].as_str()?.to_owned(),
+                        description: None,
+                    },
+                    reason: entry["reason"].as_str().unwrap_or("stop failed").to_owned(),
+                })
+            })
+            .collect(),
+    }
+}
+
+async fn decide_interrupt<F, Fut, G, GFut, A, AFut>(
     running: bool,
     turn_id: String,
     requested_turn_id: Option<&Value>,
     stops_background: bool,
     stop: F,
     stop_background: G,
+    stop_all_background: A,
 ) -> InterruptOutcome
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
     G: FnOnce(String) -> GFut,
     GFut: Future<Output = RunBackgroundStopOutcome>,
+    A: FnOnce() -> AFut,
+    AFut: Future<Output = RunBackgroundStopOutcome>,
 {
     let nothing = || stops_background.then(RunBackgroundStopOutcome::default);
     if !running {
@@ -116,7 +181,11 @@ where
     }
     stop().await;
     let background = if stops_background {
-        Some(stop_background(turn_id.clone()).await)
+        // senpi#7862 `stopBackgroundSet`: the turn's own jobs first, then every remaining job and detached eval
+        // cell, so an interrupt ends the session's whole background set and not only the interrupted turn's jobs.
+        let turn_jobs = stop_background(turn_id.clone()).await;
+        let rest = stop_all_background().await;
+        Some(merge_stop_outcomes(turn_jobs, rest))
     } else {
         None
     };
@@ -134,6 +203,10 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn no_background(_turn_id: String) -> std::future::Ready<RunBackgroundStopOutcome> {
+        std::future::ready(RunBackgroundStopOutcome::default())
+    }
+
+    fn no_whole_set() -> std::future::Ready<RunBackgroundStopOutcome> {
         std::future::ready(RunBackgroundStopOutcome::default())
     }
 
@@ -155,6 +228,7 @@ mod tests {
             false,
             || async { stopped.store(true, Ordering::SeqCst) },
             no_background,
+            no_whole_set,
         )
         .await;
         assert_eq!(
@@ -172,6 +246,7 @@ mod tests {
             false,
             || async { stopped.store(true, Ordering::SeqCst) },
             no_background,
+            no_whole_set,
         )
         .await;
         assert_eq!(
@@ -215,6 +290,7 @@ mod tests {
             false,
             || async {},
             no_background,
+            no_whole_set,
         )
         .await;
         assert!(any.interrupted);
@@ -243,16 +319,34 @@ mod tests {
                     failed: Vec::new(),
                 }
             },
+            || async move {
+                log.lock().expect("log").push("whole set".to_owned());
+                RunBackgroundStopOutcome {
+                    stopped: vec![StoppedRunBackgroundJob {
+                        kind: RunBackgroundJobKind::EvalCell,
+                        id: "cell_1".into(),
+                        description: None,
+                    }],
+                    failed: Vec::new(),
+                }
+            },
         )
         .await;
-        assert_eq!(*log.lock().expect("log"), ["turn", "background of 3"]);
+        // The interrupted turn's jobs stop first, then the rest of the session's set (senpi#7862).
+        assert_eq!(
+            *log.lock().expect("log"),
+            ["turn", "background of 3", "whole set"]
+        );
         assert_eq!(
             serde_json::to_value(&outcome).expect("wire"),
             json!({
                 "interrupted": true,
                 "turnId": "3",
                 "background": {
-                    "stopped": [{"kind": "bash", "id": "bash_1", "description": "sleep 60"}],
+                    "stopped": [
+                        {"kind": "bash", "id": "bash_1", "description": "sleep 60"},
+                        {"kind": "eval_cell", "id": "cell_1"}
+                    ],
                     "failed": []
                 }
             })
@@ -261,8 +355,16 @@ mod tests {
 
     #[tokio::test]
     async fn an_idle_or_stale_interrupt_answers_an_empty_stop_list_when_background_was_asked() {
-        let idle =
-            decide_interrupt(false, "3".into(), None, true, || async {}, no_background).await;
+        let idle = decide_interrupt(
+            false,
+            "3".into(),
+            None,
+            true,
+            || async {},
+            no_background,
+            no_whole_set,
+        )
+        .await;
         assert_eq!(
             serde_json::to_value(&idle).expect("wire"),
             json!({"interrupted": false, "background": {"stopped": [], "failed": []}})
@@ -274,6 +376,7 @@ mod tests {
             true,
             || async {},
             no_background,
+            no_whole_set,
         )
         .await;
         assert_eq!(

@@ -50,6 +50,14 @@ impl RunJobs {
         self.interrupt_stops.remove(id);
     }
 
+    /// The stop of session `id` ran without naming a turn (a whole-set `background: "stop"`, senpi#7862): its exit
+    /// is no turn's interrupt.
+    pub fn forget_interrupt_stop_if_unattributed(&mut self, id: &str, turn_id: Option<&str>) {
+        if turn_id.is_none() {
+            self.interrupt_stops.remove(id);
+        }
+    }
+
     /// Session `id` ended: drops its run job and answers the turn whose interrupt stopped it, if one did.
     pub fn finish(&mut self, id: &str) -> Option<String> {
         if let Some(release) = self.releases.remove(id) {
@@ -97,16 +105,16 @@ pub fn in_process_stop(
     notifier: Arc<Mutex<TerminalNotifier>>,
     id: String,
 ) -> RunBackgroundJobStop {
-    Arc::new(move |turn_id: String| {
+    Arc::new(move |turn_id: Option<String>| {
         let (manager, notifier, id) = (Arc::clone(&manager), Arc::clone(&notifier), id.clone());
-        boxed(async move { stop_for_interrupt(&manager, &notifier, &id, &turn_id).await })
+        boxed(async move { stop_for_interrupt(&manager, &notifier, &id, turn_id.as_deref()).await })
     })
 }
 
 /// senpi `stopForInterrupt` for a session that lives on the tool child: this stop does not reach it, and says so.
 pub fn child_stop(id: &str) -> RunBackgroundJobStop {
     let message = format!("{id} runs on the session's tool child, which this stop does not reach");
-    Arc::new(move |_turn_id: String| {
+    Arc::new(move |_turn_id: Option<String>| {
         let message = message.clone();
         boxed(async move { Err(ExtensionFailure::new(message)) })
     })
@@ -116,14 +124,20 @@ async fn stop_for_interrupt(
     manager: &Arc<Mutex<TerminalManager>>,
     notifier: &Mutex<TerminalNotifier>,
     id: &str,
-    turn_id: &str,
+    turn_id: Option<&str>,
 ) -> Result<(), ExtensionFailure> {
     if lock(manager).get(id).is_none() {
         return Err(ExtensionFailure::new(format!(
             "{id} runs on the session's tool child, which this stop does not reach"
         )));
     }
-    lock(notifier).run_jobs.note_interrupt_stop(id, turn_id);
+    match turn_id {
+        Some(turn_id) => lock(notifier).run_jobs.note_interrupt_stop(id, turn_id),
+        // A whole-set stop names no turn: the exit belongs to no interrupt.
+        None => lock(notifier)
+            .run_jobs
+            .forget_interrupt_stop_if_unattributed(id, None),
+    }
     let stopped = crate::manager::stop_shared(manager, id).await;
     let exited = lock(manager)
         .get(id)
