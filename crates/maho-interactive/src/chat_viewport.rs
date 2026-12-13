@@ -123,9 +123,7 @@ mod tests {
     //! widget in the dock and wheels through every row; this port drives the same layout through
     //! [`TuiAltScreen`] and the `vt100`-backed [`VirtualTerminal`].
     use super::*;
-    use crate::components::ask_user_async_widget::{
-        AskUserAsyncWidget, AskUserAsyncWidgetOptions,
-    };
+    use crate::components::ask_user_async_widget::{AskUserAsyncWidget, AskUserAsyncWidgetOptions};
     use crate::components::ask_user_question_state::{
         Question, QuestionDraft, QuestionOption, QuestionRequest,
     };
