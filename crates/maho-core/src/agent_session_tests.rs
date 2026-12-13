@@ -17160,10 +17160,16 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
     let reduced = session
-        .reduce_for_switch_target(&target, measured)
+        .reduce_for_switch_target(
+            &target,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+            },
+        )
         .expect("fallback reduction");
     session
-        .assert_model_usable(&target, reduced)
+        .assert_model_usable(&target, reduced.live_context_tokens)
         .expect("reduced budget");
     let actual: u64 = session
         .with_session_manager(|manager| manager.current_context())
@@ -17171,7 +17177,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .iter()
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
-    assert_eq!(actual, reduced);
+    assert_eq!(actual, reduced.live_context_tokens);
     assert!(
         session
             .with_session_manager(|manager| manager.entries())
@@ -21372,5 +21378,72 @@ mod request_prefix_admission {
             tokens < 10_000,
             "the usage already includes the prefix: {tokens}"
         );
+    }
+
+    #[tokio::test]
+    async fn switch_refuses_a_downswitch_whose_kept_first_message_outgrows_the_window() {
+        let session = keyed_test_session();
+        let mut primary = test_model();
+        primary.id = "million".to_owned();
+        primary.context_window = 1_000_000;
+        primary.max_tokens = 32_000;
+        session.agent.set_model(primary);
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text": "oversized session brief ".repeat(40_000)}],
+                "timestamp":0
+            }));
+            manager.append_message(serde_json::json!({
+                "role":"assistant",
+                "content":[{"type":"text","text":"earlier response"}],
+                "timestamp":1
+            }));
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text":"continue"}],
+                "timestamp":2
+            }));
+        });
+        session.rebuild_session_context().expect("seed context");
+        let charge = session
+            .get_switch_fit_charge(&{
+                let mut target = test_model();
+                target.id = "small".to_owned();
+                target.context_window = 272_000;
+                target.max_tokens = 32_000;
+                target
+            })
+            .expect("charge");
+        assert!(charge.downswitch);
+        let mut target = test_model();
+        target.id = "small".to_owned();
+        target.context_window = 272_000;
+        target.max_tokens = 32_000;
+        let detail = session
+            .assert_model_usable_for_switch(&target, charge)
+            .expect_err("kept brief refusal");
+        assert!(detail.contains("first user message"), "{detail}");
+        assert_eq!(session.model().id, "million");
+        assert!(session.pending_model_switch().is_none());
+    }
+
+    #[tokio::test]
+    async fn switch_charges_the_kept_first_message_even_at_zero_live_tokens() {
+        let session = keyed_test_session();
+        let zero_charge = SwitchFitCharge {
+            downswitch: true,
+            live_context_tokens: 0,
+        };
+        assert!(zero_charge.downswitch);
+        let mut target = test_model();
+        target.context_window = 272_000;
+        let kept = session.switch_kept_first_message_tokens(zero_charge);
+        let no_charge = SwitchFitCharge::default();
+        assert_eq!(session.switch_kept_first_message_tokens(no_charge), 0);
+        let (budget, _) = session
+            .model_budget_charged(&target, 0, false, kept)
+            .expect("budget");
+        assert_eq!(budget.kept_first_message_tokens, kept);
     }
 }

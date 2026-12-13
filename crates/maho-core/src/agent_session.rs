@@ -502,6 +502,13 @@ pub struct PendingModelSwitch {
     pub budget: maho_ext_api::ModelBudget,
     pub persist_default: bool,
     pub notice: String,
+    pub switch_token_scale: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SwitchFitCharge {
+    pub downswitch: bool,
+    pub live_context_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -8725,9 +8732,15 @@ impl AgentSession {
                 .iter()
                 .map(crate::compaction::compaction::estimate_tokens)
                 .sum();
-            let admitted = self.reduce_for_switch_target(&pending.model, measured)?;
             self.state().pending_model_switch = None;
-            self.assert_model_usable(&pending.model, admitted)?;
+            let admitted = self.reduce_for_switch_target(
+                &pending.model,
+                SwitchFitCharge {
+                    downswitch: true,
+                    live_context_tokens: measured,
+                },
+            )?;
+            self.assert_model_usable_for_switch(&pending.model, admitted)?;
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
@@ -12855,6 +12868,16 @@ impl AgentSession {
         live_context_tokens: u64,
         speculation: bool,
     ) -> Result<(maho_ext_api::ModelBudget, bool), String> {
+        self.model_budget_charged(model, live_context_tokens, speculation, 0)
+    }
+
+    fn model_budget_charged(
+        &self,
+        model: &Model,
+        live_context_tokens: u64,
+        speculation: bool,
+        kept_first_message_tokens: u64,
+    ) -> Result<(maho_ext_api::ModelBudget, bool), String> {
         let raw = self.with_settings_manager(|manager| manager.get_value("compaction").cloned());
         let settings = raw
             .map(serde_json::from_value::<crate::compaction_settings_access::CompactionSettings>)
@@ -12943,7 +12966,9 @@ impl AgentSession {
             .saturating_add(reserve)
             .saturating_add(lead)
             .saturating_add(margin);
-        let required_tokens = overhead.saturating_add(live_context_tokens);
+        let required_tokens = overhead
+            .saturating_add(live_context_tokens)
+            .max(overhead.saturating_add(kept_first_message_tokens));
         let keep = u64::try_from(settings.keep_recent_tokens).map_err(|error| error.to_string())?;
         let keep = if window > 409_600 && keep >= 10_000 {
             keep.max((window / 20).min(60_000))
@@ -12958,8 +12983,132 @@ impl AgentSession {
                 required_tokens,
                 shortfall_tokens: required_tokens.saturating_sub(window),
                 safety_margin_profile: Some(profile.to_owned()),
+                kept_first_message_tokens,
             },
             settings.enabled && overhead.saturating_add(keep) <= window,
+        ))
+    }
+
+    fn switch_token_scale(&self, live_context_tokens: u64) -> f64 {
+        let messages = self.context_message_values().unwrap_or_default();
+        let (summary_tokens, other_tokens) = context_token_parts(&messages);
+        if other_tokens == 0 {
+            return 1.0;
+        }
+        let charged = crate::compaction::resolve_threshold_context_tokens(
+            live_context_tokens as f64,
+            (summary_tokens + other_tokens) as f64,
+        );
+        ((charged - summary_tokens as f64) / other_tokens as f64).max(1.0)
+    }
+
+    fn switch_context_messages(&self) -> Vec<Value> {
+        self.context_message_values().unwrap_or_default()
+    }
+
+    fn kept_first_message_tokens(&self, token_scale: f64) -> u64 {
+        let entries = self.with_session_manager(|manager| manager.current_branch());
+        let Some(located) = crate::session_brief::find_session_brief_in_entries(&entries) else {
+            return 0;
+        };
+        let holder_id = located
+            .holder
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let context = self.with_session_manager(|manager| manager.current_context());
+        let brief = context
+            .messages
+            .iter()
+            .zip(&context.entry_ids)
+            .find(|(message, entry_id)| {
+                message.get("role").and_then(Value::as_str) == Some("user")
+                    && entry_id.as_str() == holder_id
+            })
+            .map(|(message, _)| message.clone());
+        brief.map_or(0, |message| {
+            charge_context_tokens(std::slice::from_ref(&message), token_scale)
+        })
+    }
+
+    fn switch_kept_first_message_tokens(&self, charge: SwitchFitCharge) -> u64 {
+        if charge.downswitch {
+            self.kept_first_message_tokens(self.switch_token_scale(charge.live_context_tokens))
+        } else {
+            0
+        }
+    }
+
+    fn get_switch_fit_charge(&self, model: &Model) -> Result<SwitchFitCharge, String> {
+        let previous = self.model();
+        let (current_budget, _) = self.model_budget(&previous, 0, false)?;
+        let (target_budget, _) = self.model_budget(model, 0, false)?;
+        if model
+            .context_window
+            .saturating_sub(target_budget.required_tokens)
+            >= previous
+                .context_window
+                .saturating_sub(current_budget.required_tokens)
+        {
+            return Ok(SwitchFitCharge::default());
+        }
+        let prefix = maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
+            active_tool_names: None,
+            system_prompt: Some(self.system_prompt()),
+            messages: Vec::new(),
+            tools: Some(
+                self.agent
+                    .state()
+                    .tools()
+                    .iter()
+                    .map(|tool| tool.tool.clone())
+                    .collect(),
+            ),
+        })
+        .tokens;
+        Ok(SwitchFitCharge {
+            downswitch: true,
+            live_context_tokens: self
+                .get_context_usage()
+                .and_then(|usage| usage.tokens)
+                .unwrap_or(0)
+                .saturating_sub(prefix),
+        })
+    }
+
+    fn assert_model_usable_for_switch(
+        &self,
+        model: &Model,
+        charge: SwitchFitCharge,
+    ) -> Result<(), String> {
+        if model.context_window == 0 {
+            return Ok(());
+        }
+        let kept = self.switch_kept_first_message_tokens(charge);
+        let (budget, _) =
+            self.model_budget_charged(model, charge.live_context_tokens, false, kept)?;
+        if budget.shortfall_tokens == 0 {
+            return Ok(());
+        }
+        let fixed = budget
+            .required_tokens
+            .saturating_sub(budget.live_context_tokens)
+            .saturating_sub(kept);
+        let outgrows = kept.saturating_add(fixed) > model.context_window
+            && overhead_fits_after_compaction(self, model, fixed);
+        if outgrows {
+            return Err(format!(
+                "Model \"{}/{}\" cannot switch: the session's first user message ({} tokens) is kept verbatim through every compaction, so target context window {} tokens cannot hold it beside the {}-token fixed requirement. Compacting cannot make this model fit; choose a model with a larger context window.",
+                model.provider, model.id, kept, model.context_window, fixed,
+            ));
+        }
+        Err(format!(
+            "Model \"{}/{}\" cannot switch: context window {} tokens is {} tokens short of the {}-token requirement.",
+            model.provider,
+            model.id,
+            budget.context_window,
+            budget.shortfall_tokens,
+            budget.required_tokens,
         ))
     }
 
@@ -13007,7 +13156,20 @@ impl AgentSession {
             .await
     }
 
-    fn reduce_for_switch_target(&self, model: &Model, live: u64) -> Result<u64, String> {
+    fn reduce_for_switch_target(
+        &self,
+        model: &Model,
+        charge: SwitchFitCharge,
+    ) -> Result<SwitchFitCharge, String> {
+        let live = charge.live_context_tokens;
+        let charged = |tokens: u64| SwitchFitCharge {
+            downswitch: charge.downswitch,
+            live_context_tokens: if charge.downswitch {
+                tokens
+            } else {
+                charge.live_context_tokens
+            },
+        };
         let mut entries = self.with_session_manager(|manager| manager.current_branch());
         let measured = self
             .with_session_manager(|manager| manager.current_context())
@@ -13015,9 +13177,19 @@ impl AgentSession {
             .iter()
             .map(crate::compaction::compaction::estimate_tokens)
             .sum();
-        let (budget, repairable) = self.model_budget(model, measured, false)?;
+        let token_scale = if charge.downswitch {
+            self.switch_token_scale(charge.live_context_tokens)
+        } else {
+            1.0
+        };
+        let kept = if charge.downswitch {
+            self.kept_first_message_tokens(token_scale)
+        } else {
+            0
+        };
+        let (budget, repairable) = self.model_budget_charged(model, measured, false, kept)?;
         if budget.shortfall_tokens == 0 || !repairable {
-            return Ok(live);
+            return Ok(charged(measured));
         }
         let overhead = budget.required_tokens.saturating_sub(measured);
         let previous = entries
@@ -13092,13 +13264,13 @@ impl AgentSession {
                         self.state().message_revision += 1;
                         self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
                             dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
-                        return Ok(after);
+                        return Ok(charged(after));
                     }
                 }
             }
             target /= 2;
         }
-        Ok(live)
+        Ok(charged(measured))
     }
 
     /// senpi `_recordRejectedModelChange` (#1526): persist the refusal, then emit it.
@@ -13187,40 +13359,16 @@ impl AgentSession {
         let context_changed = !models_are_equal(Some(&previous), Some(&model))
             || previous.context_window != model.context_window
             || previous.api != model.api;
-        let (current_budget, _) = self.model_budget(&previous, 0, false)?;
-        let (target_budget, _) = self.model_budget(&model, 0, false)?;
-        let live = if model
-            .context_window
-            .saturating_sub(target_budget.required_tokens)
-            < previous
-                .context_window
-                .saturating_sub(current_budget.required_tokens)
-        {
-            let prefix =
-                maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
-                    active_tool_names: None,
-                    system_prompt: Some(self.system_prompt()),
-                    messages: Vec::new(),
-                    tools: Some(
-                        self.agent
-                            .state()
-                            .tools()
-                            .iter()
-                            .map(|tool| tool.tool.clone())
-                            .collect(),
-                    ),
-                })
-                .tokens;
-            self.get_context_usage()
-                .and_then(|usage| usage.tokens)
-                .unwrap_or(0)
-                .saturating_sub(prefix)
-        } else {
-            0
-        };
-        let (budget, repairable) = self.model_budget(&model, live, self.messages().is_empty())?;
+        let charge = self.get_switch_fit_charge(&model)?;
+        let kept = self.switch_kept_first_message_tokens(charge);
+        let (budget, repairable) = self.model_budget_charged(
+            &model,
+            charge.live_context_tokens,
+            self.messages().is_empty(),
+            kept,
+        )?;
         let admission = if model.context_window > 0 && budget.shortfall_tokens > 0 && !repairable {
-            self.assert_model_usable(&model, live)
+            self.assert_model_usable(&model, charge.live_context_tokens)
         } else {
             Ok(())
         };
@@ -13247,6 +13395,7 @@ impl AgentSession {
                 budget: budget.clone(),
                 persist_default,
                 notice: notice.clone(),
+                switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
             });
             self.emit(AgentSessionEvent::ModelChangePending {
                 model,
@@ -13374,6 +13523,7 @@ impl AgentSession {
                         budget: post_hook_budget.clone(),
                         persist_default,
                         notice: notice.clone(),
+                        switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                     });
                     self.emit(AgentSessionEvent::ModelChangePending {
                         model,
@@ -13382,16 +13532,16 @@ impl AgentSession {
                     });
                     return Ok(None);
                 }
-                let admitted_live = if matches!(
+                let admitted = if matches!(
                     source,
                     maho_ext_api::ModelSelectSource::Fallback
                         | maho_ext_api::ModelSelectSource::FallbackRevert
                 ) {
-                    self.reduce_for_switch_target(&model, live)?
+                    self.reduce_for_switch_target(&model, charge)?
                 } else {
-                    live
+                    charge
                 };
-                let admission = self.assert_model_usable(&model, admitted_live);
+                let admission = self.assert_model_usable_for_switch(&model, admitted);
                 if let Err(error) = admission {
                     restore(self, previous, old_prompt);
                     return Err(error);
@@ -13481,40 +13631,6 @@ impl AgentSession {
             .iter()
             .position(|entry| models_are_equal(Some(&entry.model), Some(&current)));
         let direction = if forward { "forward" } else { "backward" };
-        // `_getDownswitchLiveContextTokens`: only a target with less usable room is charged the live transcript.
-        let downswitch_live = |model: &Model| -> Result<u64, String> {
-            let (current_budget, _) = self.model_budget(&current, 0, false)?;
-            let (target_budget, _) = self.model_budget(model, 0, false)?;
-            if model
-                .context_window
-                .saturating_sub(target_budget.required_tokens)
-                >= current
-                    .context_window
-                    .saturating_sub(current_budget.required_tokens)
-            {
-                return Ok(0);
-            }
-            let prefix =
-                maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
-                    active_tool_names: None,
-                    system_prompt: Some(self.system_prompt()),
-                    messages: Vec::new(),
-                    tools: Some(
-                        self.agent
-                            .state()
-                            .tools()
-                            .iter()
-                            .map(|tool| tool.tool.clone())
-                            .collect(),
-                    ),
-                })
-                .tokens;
-            Ok(self
-                .get_context_usage()
-                .and_then(|usage| usage.tokens)
-                .unwrap_or(0)
-                .saturating_sub(prefix))
-        };
         let stay = |skipped_models: Vec<Model>| ModelCycleResult {
             model: current.clone(),
             thinking_level: thinking_level_from_model_level(self.thinking_level())
@@ -13544,8 +13660,10 @@ impl AgentSession {
                 skipped_models.push(model.clone());
                 continue;
             }
-            let live = downswitch_live(model)?;
-            let (budget, repairable) = self.model_budget(model, live, false)?;
+            let charge = self.get_switch_fit_charge(model)?;
+            let kept = self.switch_kept_first_message_tokens(charge);
+            let (budget, repairable) =
+                self.model_budget_charged(model, charge.live_context_tokens, false, kept)?;
             if model.context_window > 0 && budget.shortfall_tokens > 0 && !repairable {
                 self.emit(AgentSessionEvent::ModelChangeSkipped {
                     model: model.clone(),
@@ -13598,8 +13716,10 @@ impl AgentSession {
                 return Ok(Some(stay(skipped_models)));
             }
             let model = only.model.clone();
-            let live = downswitch_live(&model)?;
-            let (budget, repairable) = self.model_budget(&model, live, false)?;
+            let charge = self.get_switch_fit_charge(&model)?;
+            let kept = self.switch_kept_first_message_tokens(charge);
+            let (budget, repairable) =
+                self.model_budget_charged(&model, charge.live_context_tokens, false, kept)?;
             // `has_context_messages_for_switch` walks the branch by `parentId` instead of
             // materializing it, and counts every entry shape that projects a context message
             // (including `configuration_update`), so it agrees with the hydration it replaces.
@@ -13616,13 +13736,14 @@ impl AgentSession {
                     budget: budget.clone(),
                     persist_default: true,
                     notice: notice.clone(),
+                    switch_token_scale: self.switch_token_scale(charge.live_context_tokens),
                 });
                 self.emit(AgentSessionEvent::ModelChangePending {
                     model,
                     budget,
                     notice,
                 });
-            } else if let Err(detail) = self.assert_model_usable(&model, live) {
+            } else if let Err(detail) = self.assert_model_usable_for_switch(&model, charge) {
                 self.emit(AgentSessionEvent::ModelChangeRejected {
                     model,
                     reason: "context-budget".to_owned(),
@@ -13874,13 +13995,20 @@ impl AgentSession {
                 budget.required_tokens,
             ));
         }
-        let after = self.reduce_for_switch_target(&model, live)?;
-        if after == live {
+        let after = self.reduce_for_switch_target(
+            &model,
+            SwitchFitCharge {
+                downswitch: resumed,
+                live_context_tokens: live,
+            },
+        )?;
+        if after.live_context_tokens == live {
             self.state().pending_model_switch = Some(PendingModelSwitch {
                 model,
                 budget,
                 persist_default: false,
                 notice: "Resume compaction required before the first provider request".into(),
+                switch_token_scale: 1.0,
             });
         }
         Ok(())
@@ -24981,6 +25109,35 @@ fn user_message_text(message: &AgentMessage) -> String {
         },
         _ => String::new(),
     }
+}
+
+fn overhead_fits_after_compaction(session: &AgentSession, model: &Model, fixed: u64) -> bool {
+    let Ok((budget, fits_after)) = session.model_budget(model, 0, false) else {
+        return false;
+    };
+    fits_after && fixed <= model.context_window && budget.required_tokens <= model.context_window
+}
+
+fn context_token_parts(messages: &[Value]) -> (u64, u64) {
+    let mut summary_tokens = 0u64;
+    let mut other_tokens = 0u64;
+    for message in messages {
+        let tokens = crate::compaction::compaction::estimate_tokens(message);
+        if matches!(
+            message.get("role").and_then(Value::as_str),
+            Some("compactionSummary" | "branchSummary")
+        ) {
+            summary_tokens += tokens;
+        } else {
+            other_tokens += tokens;
+        }
+    }
+    (summary_tokens, other_tokens)
+}
+
+fn charge_context_tokens(messages: &[Value], token_scale: f64) -> u64 {
+    let (summary_tokens, other_tokens) = context_token_parts(messages);
+    (summary_tokens as f64 + other_tokens as f64 * token_scale).ceil() as u64
 }
 
 /// senpi `estimateMessagesTokens` (agent-session.ts module helper).

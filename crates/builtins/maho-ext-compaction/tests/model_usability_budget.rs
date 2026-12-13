@@ -23,6 +23,7 @@ fn project(
         compaction: &default_compaction_settings(),
         include_speculation_lead: None,
         admission: None,
+        kept_first_message_tokens: None,
     })
 }
 #[test]
@@ -80,6 +81,7 @@ fn resume_relaxation_requires_both_reduction_geometries_to_fit() {
         compaction: &settings,
         include_speculation_lead: Some(false),
         admission: Some(ModelUsabilityAdmission::Resume),
+        kept_first_message_tokens: None,
     });
     assert!(p.usable);
     assert_eq!(p.verdict, ModelUsabilityVerdict::FitsAfterCompaction);
@@ -97,6 +99,7 @@ fn disabled_compaction_omits_reserve_and_lead() {
         compaction: &settings,
         include_speculation_lead: None,
         admission: None,
+        kept_first_message_tokens: None,
     });
     assert_eq!(p.compaction_reserve_tokens, 0.);
     assert_eq!(p.speculation_lead_tokens, 0.);
@@ -180,4 +183,49 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
         restored.entries().last().unwrap()["firstKeptEntryId"],
         plan.first_kept_entry_id
     );
+}
+
+fn project_kept(window: u64, max: u64, live: f64, kept: f64) -> ModelUsabilityBudgetProjection {
+    project_model_usability_budget(ModelUsabilityBudgetInput {
+        model: &model("faux", "kept", window, max),
+        system_prompt: "You are a coding agent operating on a fixed session budget.",
+        tools: &tools(),
+        live_context_tokens: Some(live),
+        compaction: &default_compaction_settings(),
+        include_speculation_lead: Some(false),
+        admission: Some(ModelUsabilityAdmission::Switch),
+        kept_first_message_tokens: Some(kept),
+    })
+}
+
+#[test]
+fn kept_first_message_floors_the_requirement_before_fits_now() {
+    let p = project_kept(272_000, 32_000, 200_000.0, 400_000.0);
+    assert!(!p.usable);
+    assert_eq!(p.verdict, ModelUsabilityVerdict::Impossible);
+    assert!(p.kept_first_message_outgrows_window);
+    assert!(p.required_tokens > p.context_window);
+    assert_eq!(p.shortfall_tokens, p.required_tokens - p.context_window);
+    let plain = project_kept(272_000, 32_000, 200_000.0, 0.0);
+    assert!(plain.usable);
+    assert_eq!(plain.verdict, ModelUsabilityVerdict::FitsNow);
+}
+
+#[test]
+fn kept_first_message_blocks_fits_after_compaction_only_when_it_outgrows_the_window() {
+    let p = project_kept(272_000, 32_000, 900_000.0, 400_000.0);
+    assert_eq!(p.verdict, ModelUsabilityVerdict::Impossible);
+    assert!(p.kept_first_message_outgrows_window);
+    assert!(p.post_compaction_required_tokens <= p.context_window);
+    let small = project_kept(272_000, 32_000, 900_000.0, 10.0);
+    assert_eq!(small.verdict, ModelUsabilityVerdict::FitsAfterCompaction);
+    assert!(!small.kept_first_message_outgrows_window);
+}
+
+#[test]
+fn kept_first_message_refusal_names_the_kept_message() {
+    let p = project_kept(272_000, 32_000, 200_000.0, 400_000.0);
+    let message = ModelUsabilityBudgetError { projection: p }.to_string();
+    assert!(message.contains("first user message"));
+    assert!(message.contains("cannot switch"));
 }
