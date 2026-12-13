@@ -10675,13 +10675,21 @@ impl AgentSession {
                     .map(str::to_owned)
             });
         let entry = self.with_session_manager_mut(|manager| {
-            manager.append_compaction(
+            // The reply language is read from the context this compaction replaces, before the append trims the
+            // mirror (omo#11527); the append itself reads no history (senpi#8472).
+            let reply_language = crate::compaction_reply_language::compaction_reply_language_fields(
+                &manager.current_context().messages,
+            );
+            manager.append_compaction_with(
                 &result.summary,
                 &result.first_kept_entry_id,
                 result.tokens_before,
-                result.details.clone(),
-                usage,
-                from_hook,
+                crate::session_manager::CompactionEntryExtras {
+                    details: result.details.clone(),
+                    usage,
+                    from_hook,
+                    reply_language: Some(reply_language),
+                },
             )
         });
         if let Some(effort) = latest_configuration_effort
@@ -13146,8 +13154,23 @@ impl AgentSession {
                     .sum();
                     entries.pop();
                     if after.saturating_add(overhead) <= model.context_window {
-                        self.with_session_manager_mut(|manager| manager.append_compaction(&summary, id, measured as i64,
-                            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None));
+                        // The restored context this slice replaces is the agent's, so its user turns name the reply
+                        // language (omo#11527).
+                        let restored: Vec<Value> = self
+                            .messages()
+                            .iter()
+                            .filter_map(|message| session_message_to_value(message).ok())
+                            .collect();
+                        let reply_language =
+                            crate::compaction_reply_language::compaction_reply_language_fields(
+                                &restored,
+                            );
+                        self.with_session_manager_mut(|manager| manager.append_compaction_with(&summary, id, measured as i64,
+                            crate::session_manager::CompactionEntryExtras {
+                                details: Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})),
+                                reply_language: Some(reply_language),
+                                ..Default::default()
+                            }));
                         let context =
                             self.with_session_manager(|manager| manager.current_context());
                         self.agent.set_messages(

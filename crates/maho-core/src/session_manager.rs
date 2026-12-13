@@ -32,6 +32,20 @@ pub struct NewSessionOptions {
     pub spawned_by: Option<crate::session_lifecycle_types::SpawnedBy>,
 }
 
+/// The optional parts of an appended compaction entry: senpi `appendCompaction`'s `details`, `usage`, `fromHook`
+/// and `replyLanguage`.
+#[derive(Debug, Default)]
+pub struct CompactionEntryExtras {
+    pub details: Option<Value>,
+    pub usage: Option<Value>,
+    pub from_hook: Option<bool>,
+    /// The reply language the caller read from the context this compaction replaces
+    /// (`compaction_reply_language_fields` over a read it already holds, omo#11527), before the resident mirror is
+    /// trimmed to the new window so chained checkpoints keep it. The append itself reads no history (senpi#8472),
+    /// so `None` records no reply language.
+    pub reply_language: Option<crate::compaction_reply_language::CompactionReplyLanguageFields>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageTotals {
     pub input: i64,
@@ -2607,6 +2621,8 @@ impl SessionManager {
         entry
     }
 
+    /// senpi `appendCompaction` without a reply language: the append reads no history (senpi#8472), so the entry
+    /// records none. A caller that holds the context this compaction replaces uses `append_compaction_with`.
     pub fn append_compaction(
         &mut self,
         summary: &str,
@@ -2616,6 +2632,34 @@ impl SessionManager {
         usage: Option<Value>,
         from_hook: Option<bool>,
     ) -> Value {
+        self.append_compaction_with(
+            summary,
+            first_kept_entry_id,
+            tokens_before,
+            CompactionEntryExtras {
+                details,
+                usage,
+                from_hook,
+                reply_language: None,
+            },
+        )
+    }
+
+    /// senpi `appendCompaction(..., replyLanguage)`: `extras.reply_language` is what the caller read from the
+    /// context this compaction replaces; the entry records it as it was handed in.
+    pub fn append_compaction_with(
+        &mut self,
+        summary: &str,
+        first_kept_entry_id: &str,
+        tokens_before: i64,
+        extras: CompactionEntryExtras,
+    ) -> Value {
+        let CompactionEntryExtras {
+            details,
+            usage,
+            from_hook,
+            reply_language,
+        } = extras;
         let mut entry = self.base_entry("compaction");
         entry.insert("summary".to_owned(), Value::from(summary));
         entry.insert(
@@ -2632,12 +2676,7 @@ impl SessionManager {
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
         }
-        // senpi compactionReplyLanguageFields(from.messages) (senpi#3519): read the reply language
-        // from the whole context this compaction replaces, before the resident mirror is trimmed
-        // to the new window, so chained checkpoints keep it.
-        for (field, value) in crate::compaction_reply_language::compaction_reply_language_fields(
-            &self.current_context().messages,
-        ) {
+        for (field, value) in reply_language.into_iter().flatten() {
             entry.insert(field, value);
         }
         let entry = Value::Object(entry);
@@ -6335,6 +6374,18 @@ mod compaction_reply_language_tests {
         entry["id"].as_str().expect("tool call id").to_owned()
     }
 
+    /// The caller's half of the append: the reply language read from the context the compaction replaces.
+    fn replacing_context_extras(manager: &SessionManager) -> CompactionEntryExtras {
+        CompactionEntryExtras {
+            reply_language: Some(
+                crate::compaction_reply_language::compaction_reply_language_fields(
+                    &manager.current_context().messages,
+                ),
+            ),
+            ..Default::default()
+        }
+    }
+
     fn tool_result(manager: &mut SessionManager, id: &str, text: &str) {
         manager.append_message(json!({
             "role": "toolResult", "toolCallId": id, "toolName": "read",
@@ -6366,14 +6417,13 @@ mod compaction_reply_language_tests {
         let first_kept = tool_call(&mut manager, "call-2");
         tool_result(&mut manager, "call-2", "ok");
 
-        // When the compaction is appended.
-        let entry = manager.append_compaction(
+        // When the compaction is appended with the language read from the context it replaces.
+        let extras = replacing_context_extras(&manager);
+        let entry = manager.append_compaction_with(
             "## 1. User Requests (Verbatim)\n- Fix the failing test.",
             &first_kept,
             1000,
-            None,
-            None,
-            None,
+            extras,
         );
 
         // Then the entry records the language the turn established, and the projected summary
@@ -6409,7 +6459,8 @@ mod compaction_reply_language_tests {
         let first_kept = tool_call(&mut manager, "call-2");
         tool_result(&mut manager, "call-2", "ok");
 
-        let first = manager.append_compaction("first summary", &first_kept, 1000, None, None, None);
+        let extras = replacing_context_extras(&manager);
+        let first = manager.append_compaction_with("first summary", &first_kept, 1000, extras);
         assert_eq!(first["userLanguage"], json!("English"));
         assert_eq!(first["userLanguageRequested"], json!(true));
 
@@ -6418,8 +6469,8 @@ mod compaction_reply_language_tests {
         tool_result(&mut manager, "call-3", &long_output());
         let second_kept = tool_call(&mut manager, "call-4");
         tool_result(&mut manager, "call-4", "ok");
-        let second =
-            manager.append_compaction("second summary", &second_kept, 1000, None, None, None);
+        let extras = replacing_context_extras(&manager);
+        let second = manager.append_compaction_with("second summary", &second_kept, 1000, extras);
 
         // Then the second entry still records the requested language from the first summary.
         assert_eq!(second["userLanguage"], json!("English"));
@@ -6435,7 +6486,8 @@ mod compaction_reply_language_tests {
         );
         let first_kept = tool_call(&mut manager, "call-1");
         tool_result(&mut manager, "call-1", "ok");
-        let entry = manager.append_compaction("legacy summary", &first_kept, 10, None, None, None);
+        let extras = replacing_context_extras(&manager);
+        let entry = manager.append_compaction_with("legacy summary", &first_kept, 10, extras);
         assert_eq!(entry["userLanguage"], json!("Korean"));
 
         let mut entries = manager.entries();
@@ -6459,6 +6511,46 @@ mod compaction_reply_language_tests {
             summary_note(&context.messages),
             Some(json!({"userLanguage": "Korean", "userLanguageRequested": false}))
         );
+    }
+
+    #[test]
+    fn the_append_itself_reads_no_history_for_the_reply_language() {
+        // Given a Korean user turn in the context the compaction replaces.
+        let mut manager = SessionManager::in_memory("", None, None);
+        manager.append_message(json!({"role": "user", "content": "빌드 로그 확인하고 실패한 테스트 고쳐줘", "timestamp": 1}));
+        let first_kept = tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", "ok");
+
+        // When the compaction is appended without a language the caller read.
+        let entry = manager.append_compaction("summary", &first_kept, 10, None, None, None);
+
+        // Then the entry records none: the append read no history for it (senpi#8472).
+        assert!(entry.get("userLanguage").is_none());
+        assert!(entry.get("userLanguageRequested").is_none());
+    }
+
+    #[test]
+    fn the_reply_language_is_read_from_the_text_of_a_spilled_user_turn() {
+        // Given a Korean user turn long enough to live in the resident store as a token (omo#11527).
+        let mut manager = SessionManager::in_memory("", None, None);
+        let korean = "빌드 로그 확인하고 실패한 테스트 고쳐줘. ".repeat(2_000);
+        manager.append_message(json!({"role": "user", "content": korean, "timestamp": 1}));
+        let spilled = manager.file_entries.last().expect("user row")["message"]["content"]
+            .as_str()
+            .is_some_and(|text| {
+                text.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+            });
+        assert!(spilled, "the turn is resident out of line");
+        let first_kept = tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", "ok");
+
+        // When the caller reads the language from the context the compaction replaces.
+        let extras = replacing_context_extras(&manager);
+        let entry = manager.append_compaction_with("summary", &first_kept, 10, extras);
+
+        // Then it is read from the user's own words, not from the token that stands for them.
+        assert_eq!(entry["userLanguage"], json!("Korean"));
+        assert_eq!(entry["userLanguageRequested"], json!(false));
     }
 }
 
