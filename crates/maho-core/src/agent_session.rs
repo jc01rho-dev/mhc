@@ -7308,10 +7308,10 @@ impl AgentSession {
             }
             None => notices > 0 || inputs > 0,
         };
-        if guarded && !turn_started && *lock(&refusal) == None {
+        if guarded && !turn_started && lock(&refusal).is_none() {
             // The release settled without admitting and without recording a refusal reason: ask the
             // guard once more so the answer names why instead of claiming a started turn.
-            if let Some(reason) = self.guarded_resume_refusal(&request, seq) {
+            if let Some(reason) = self.guarded_resume_refusal(request, seq) {
                 let mut answer = idle.clone();
                 answer["reason"] = reason.into();
                 answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
