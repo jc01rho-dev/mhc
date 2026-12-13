@@ -330,7 +330,7 @@ impl McpOAuthProvider {
         }
         if let Some(info) = self
             .configured_client_information(Some(metadata))
-            .map_err(|error| OAuthRequestError::Flow(error))?
+            .map_err(OAuthRequestError::Flow)?
         {
             return Ok(Some(info));
         }
