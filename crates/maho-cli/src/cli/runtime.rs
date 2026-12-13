@@ -96,6 +96,13 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
+    // senpi#7556: a stdio RPC client sees nothing until startup ends, so a stall names its last phase on
+    // stderr. Armed before the phases it must cover and disarmed once RPC mode takes over.
+    let rpc_startup_stall = {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        maho_core::startup_stall_notice::is_stdio_rpc_launch(&argv)
+            .then(maho_core::startup_stall_notice::arm_process_notice)
+    };
     // senpi main.ts (#3521): print/json은 stdin을 모델·세션 생성 전에 읽고, stdin·positional·@file 어디에도
     // 프롬프트가 없으면 어떤 provider 설정보다 먼저 usage 오류로 끝낸다. TTY stdin은 read_piped_stdin이
     // 곧바로 None을 돌려주므로 같은 판정을 탄다. --print-prompt-sizes도 stdin을 읽어 크기 계산에 넣지만,
@@ -1140,6 +1147,9 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 // The connection handler performs the first extension bind with the RPC UI context
                 // (senpi `createRpcConnectionHandler` -> `rebindSession`), so extensions see `hasUI`.
                 maho_core::timings::print_timings();
+                if let Some(notice) = &rpc_startup_stall {
+                    notice.ready();
+                }
                 let code = maho_rpc::rpc_mode::run_rpc_mode(
                     &session,
                     parsed.tool_runtime,

@@ -223,6 +223,7 @@ pub mod shared_host_policy;
 pub mod skill_access;
 pub mod slash_commands;
 pub mod startup_branch_join;
+pub mod startup_stall_notice;
 pub mod stop_resume_directive;
 pub mod subscription_limits;
 pub mod telemetry;
