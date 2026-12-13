@@ -372,6 +372,14 @@ fn validate_copy(command: &Value) -> Result<(), String> {
     if !bundle::is_plain_id(&command["sessionId"]) {
         return Err(format!("sessionId must be a plain id: {PLAIN_ID_RULE}."));
     }
+    // `fork_from` applies the stricter rule (senpi#5930): an id ending in `.`, `_` or `-` passes the plain-id rule but
+    // fails there after the target folder was created. Refused here instead, before anything is written.
+    if !command["sessionId"]
+        .as_str()
+        .is_some_and(maho_core::session_manager::is_valid_session_id)
+    {
+        return Err("sessionId must end with a letter or digit.".into());
+    }
     if command.get("sessionDir").is_some_and(|dir| {
         dir.as_str()
             .is_none_or(|dir| dir.trim().is_empty() || !Path::new(dir).has_root())
@@ -1114,6 +1122,8 @@ mod tests {
             ("taken", "move_target_occupied"),
             ("s1", "invalid_move_request"),
             ("../escape", "invalid_move_request"),
+            ("copy-", "invalid_move_request"),
+            ("a.", "invalid_move_request"),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
@@ -1135,5 +1145,32 @@ mod tests {
             assert_eq!(names(&dir), files, "{session_id}");
             assert!(source.exists());
         }
+    }
+
+    // senpi#5930: a copy inherits the ownership entries naming the session it was copied from; copied back under
+    // that older id it would refuse every write, so the copy is refused `invalid_move_request` and writes nothing.
+    #[tokio::test]
+    async fn copying_a_copy_back_under_an_id_its_inherited_entries_name_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (agent_dir, repo) = (temp.path().join("agent"), temp.path().join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let source = moved_away_session(&temp.path().join("from"), &repo);
+        let session_dir = temp.path().join("copies");
+        let first = copy(
+            &agent_dir,
+            json!({"sessionPath": source.to_string_lossy(), "sessionId": "copy-5930", "sessionDir": session_dir.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(first["success"], true, "{first}");
+        let files = names(&session_dir);
+
+        let reply = copy(
+            &agent_dir,
+            json!({"sessionPath": first["data"]["session_path"], "sessionId": "s1", "sessionDir": session_dir.to_string_lossy()}),
+        )
+        .await;
+
+        assert_eq!(reply["errorCode"], "invalid_move_request", "{reply}");
+        assert_eq!(names(&session_dir), files);
     }
 }

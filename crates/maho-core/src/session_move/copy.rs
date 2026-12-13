@@ -2,7 +2,7 @@
 //! senpi#5889), so work can go on from a session that is read-only here: one that moved away, or a copy sealed by
 //! `revoke`. The copy's header carries the new id, so the ownership entries it inherits name the old session and no
 //! longer apply (`ownership.rs`): the copy is writable. The source is only read.
-use super::ownership::header_session_id;
+use super::ownership::{header_session_id, ownership_session_ids};
 use crate::session_manager::{NewSessionOptions, SessionManager, session_file_name_id};
 use serde_json::Value;
 use std::path::Path;
@@ -61,6 +61,11 @@ pub async fn copy_session_as(options: CopySessionOptions<'_>) -> Result<CopiedSe
         })?;
     if header_session_id(&entries) == Some(options.session_id) {
         return Err("invalid_move_request: The copy needs a new session id: under the source's own id it would stay read-only.".to_owned());
+    }
+    // The source may itself be a copy: its inherited ownership entries name older ids, and a copy under one of those
+    // ids would make them apply again, so the copy would refuse every write (senpi#5930).
+    if ownership_session_ids(&entries).contains(options.session_id) {
+        return Err("invalid_move_request: The copy needs a new session id: that id is named by an ownership entry the source inherited, so the copy would stay read-only under it.".to_owned());
     }
     let dir = (options.session_dir)(&cwd);
     let key = format!("session-copy:{dir}:{}", options.session_id);
