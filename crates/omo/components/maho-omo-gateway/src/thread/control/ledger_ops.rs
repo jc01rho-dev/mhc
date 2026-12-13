@@ -427,6 +427,13 @@ fn error_value(failure: crate::thread::errors::ThreadToolFailure) -> Value {
     json!({ "kind": "error", "error": failure })
 }
 
+fn title_folder_hint(call: &ThreadCall, thread_id: &str) -> Option<String> {
+    call.book
+        .iter()
+        .find(|entry| entry.durable_id == thread_id || entry.thread_id == thread_id)
+        .map(|entry| entry.cwd.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -479,11 +486,4 @@ mod tests {
         );
         assert_eq!(far.get("dev-d"), Some(&None));
     }
-}
-
-fn title_folder_hint(call: &ThreadCall, thread_id: &str) -> Option<String> {
-    call.book
-        .iter()
-        .find(|entry| entry.durable_id == thread_id || entry.thread_id == thread_id)
-        .map(|entry| entry.cwd.clone())
 }
