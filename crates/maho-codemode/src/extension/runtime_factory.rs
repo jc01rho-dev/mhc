@@ -99,6 +99,9 @@ pub struct RuntimePreparationOptions<'a> {
     pub event: &'a JsonValue,
     pub session_file: Option<&'a std::path::Path>,
     pub js_runtime: crate::tool::types::EvalRuntimeInfo,
+    /// senpi codemode `projectTrusted`: the session's decided trust. `false` keeps the project's
+    /// `codemode.json` unread.
+    pub project_trusted: bool,
 }
 
 pub struct PreparedRuntime {
@@ -118,10 +121,11 @@ pub async fn prepare_runtime(
     options: RuntimePreparationOptions<'_>,
     detector: &mut crate::interpreters::detect::InterpreterDetector,
 ) -> Result<PreparedRuntime, std::io::Error> {
-    use crate::config::settings::{load_codemode_settings, resolve_enabled_languages};
-    let mut settings = load_codemode_settings(options.cwd, options.home_dir)
-        .await?
-        .settings;
+    use crate::config::settings::{load_codemode_settings_for_project, resolve_enabled_languages};
+    let mut settings =
+        load_codemode_settings_for_project(options.cwd, options.home_dir, options.project_trusted)
+            .await?
+            .settings;
     settings.languages = resolve_enabled_languages(&settings, options.environment);
     // senpi#8110: session start spawns no `--version` probe; it only resolves the kernel command.
     let detection = detector.peek(crate::tool::types::EvalLanguage::Js);

@@ -48,6 +48,82 @@ fn disabled_notice_is_suppressed_until_transcript_reset() {
     assert!(tracker.notice_for(&message, &theme()).is_some());
 }
 #[test]
+fn an_expected_rebuild_is_named_apart_from_lost_continuity() {
+    let notice = |details: Value| -> String {
+        let message = serde_json::json!({
+            "diagnostics":[{"type":"claude_sdk_oauth_session_continuity","details":details}]
+        });
+        let theme = theme();
+        stripped(
+            &ContinuityNoticeTracker::default()
+                .notice_for(&message, &theme)
+                .expect("notice"),
+        )
+    };
+    let rebuilt = notice(serde_json::json!({
+        "kind":"flatten","reason":"tainted_compaction","expectedRebuild":true,"payloadBytes":99_430
+    }));
+    assert!(!rebuilt.contains("continuity lost"), "{rebuilt}");
+    assert!(!rebuilt.contains("tainted_compaction"), "{rebuilt}");
+    assert!(rebuilt.contains("97.1KB"), "{rebuilt}");
+    let lost = notice(serde_json::json!({
+        "kind":"flatten","reason":"registry_miss","payloadBytes":99_430
+    }));
+    assert!(lost.contains("Session continuity lost"), "{lost}");
+    assert!(lost.contains("registry_miss"), "{lost}");
+    let unmarked = notice(serde_json::json!({
+        "kind":"flatten","reason":"tainted_compaction","payloadBytes":99_430
+    }));
+    assert!(unmarked.contains("Session continuity lost"), "{unmarked}");
+}
+#[test]
+fn the_turn_cache_bill_is_appended_when_the_result_reported_it() {
+    let message = serde_json::json!({
+        "diagnostics":[{
+            "type":"claude_sdk_oauth_session_continuity",
+            "details":{"kind":"flatten","reason":"registry_miss","payloadBytes":1024,"cacheRead":25_400,"cacheWrite":41_500}
+        }]
+    });
+    let theme = theme();
+    let text = stripped(
+        &ContinuityNoticeTracker::default()
+            .notice_for(&message, &theme)
+            .expect("notice"),
+    );
+    assert!(
+        text.contains("cache read 25.4K / write 41.5K tokens"),
+        "{text}"
+    );
+    let plain = serde_json::json!({
+        "diagnostics":[{
+            "type":"claude_sdk_oauth_session_continuity",
+            "details":{"kind":"flatten","reason":"registry_miss","payloadBytes":1024}
+        }]
+    });
+    let text = stripped(
+        &ContinuityNoticeTracker::default()
+            .notice_for(&plain, &theme)
+            .expect("notice"),
+    );
+    assert!(!text.contains("cache read"), "{text}");
+}
+fn stripped(colored: &str) -> String {
+    let mut out = String::with_capacity(colored.len());
+    let mut chars = colored.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for skip in chars.by_ref() {
+                if skip == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+#[test]
 fn transformers_preserve_last_success_and_pass_context_in_order() {
     let transform = create_markdown_transform(
         MessageType::AssistantThinking,

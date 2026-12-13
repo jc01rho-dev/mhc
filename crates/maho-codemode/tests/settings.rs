@@ -14,7 +14,7 @@ async fn write_config(root: &Path, value: &str) {
 async fn loaded(value: serde_json::Value) -> LoadedCodemodeSettings {
     let root = tempfile::tempdir().expect("create temporary config root");
     write_config(root.path(), &value.to_string()).await;
-    load_codemode_settings(root.path(), root.path())
+    load_codemode_settings_for_project(root.path(), root.path(), true)
         .await
         .expect("read test config")
 }
@@ -22,7 +22,7 @@ async fn loaded(value: serde_json::Value) -> LoadedCodemodeSettings {
 #[tokio::test]
 async fn defaults_without_file() {
     let root = tempfile::tempdir().unwrap();
-    let settings = load_codemode_settings(root.path(), root.path())
+    let settings = load_codemode_settings_for_project(root.path(), root.path(), true)
         .await
         .unwrap();
     assert_eq!(settings.settings, CodemodeSettings::default());
@@ -49,7 +49,9 @@ async fn project_precedes_global() {
     )
     .await
     .unwrap();
-    let result = load_codemode_settings(&project, &home).await.unwrap();
+    let result = load_codemode_settings_for_project(&project, &home, true)
+        .await
+        .unwrap();
     assert_eq!(result.source, Some(project.join(".omo/codemode.json")));
     assert_eq!(result.settings.languages, Languages { js: true });
     assert!((result.settings.parallel_pool_width - 9.0).abs() < f64::EPSILON);
@@ -68,9 +70,10 @@ async fn global_fallback() {
     )
     .await
     .unwrap();
-    let result = load_codemode_settings(&root.path().join("missing"), root.path())
-        .await
-        .unwrap();
+    let result =
+        load_codemode_settings_for_project(&root.path().join("missing"), root.path(), true)
+            .await
+            .unwrap();
     assert_eq!(result.source, Some(file));
     assert!(!result.settings.languages.js);
     assert!((result.settings.cell_timeout_seconds - 12.0).abs() < f64::EPSILON);
@@ -148,6 +151,37 @@ async fn nested_unknown_rejected() {
 }
 
 #[tokio::test]
+async fn an_untrusted_project_codemode_file_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let home = root.path().join("home");
+    write_config(&project, r#"{"parallelPoolWidth":9}"#).await;
+    tokio::fs::create_dir_all(home.join(".omo/agent"))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        home.join(".omo/agent/codemode.json"),
+        r#"{"parallelPoolWidth":2}"#,
+    )
+    .await
+    .unwrap();
+    // senpi codemode `projectTrusted`: an untrusted project's codemode.json is not read at all.
+    let untrusted = load_codemode_settings_for_project(&project, &home, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        untrusted.source,
+        Some(home.join(".omo/agent/codemode.json"))
+    );
+    assert!((untrusted.settings.parallel_pool_width - 2.0).abs() < f64::EPSILON);
+    let trusted = load_codemode_settings_for_project(&project, &home, true)
+        .await
+        .unwrap();
+    assert_eq!(trusted.source, Some(project.join(".omo/codemode.json")));
+    assert!((trusted.settings.parallel_pool_width - 9.0).abs() < f64::EPSILON);
+}
+
+#[tokio::test]
 async fn malformed_values_rejected() {
     let result = loaded(json!({"outputSink":{"headBytes":-1},"statusEvents":"yes"})).await;
     assert_eq!(result.settings, CodemodeSettings::default());
@@ -158,7 +192,7 @@ async fn malformed_values_rejected() {
 async fn malformed_json_defaults() {
     let root = tempfile::tempdir().unwrap();
     write_config(root.path(), "{not-json").await;
-    let result = load_codemode_settings(root.path(), root.path())
+    let result = load_codemode_settings_for_project(root.path(), root.path(), true)
         .await
         .unwrap();
     assert_eq!(result.settings, CodemodeSettings::default());

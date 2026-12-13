@@ -14074,8 +14074,8 @@ impl AgentSession {
     /// as `(trusted, trust_from_full_access)`. Same order as `AgentSessionRuntime::replacement_project_trust`
     /// (senpi `createServices`): the same project keeps the live trust (a Full-access-only trust yields to a
     /// saved decision); another project takes the host cache, then `--approve` / `--no-approve`, then Full
-    /// access unless saved "do not trust", then no trust-requiring resources or a saved decision, then the
-    /// host resolver; still undecided with a UI, it asks with the launch prompt's choices (senpi
+    /// access unless saved "do not trust", then for a folder with nothing gated only a saved "yes" (senpi
+    /// 243828491f), then the host resolver; still undecided with a UI, it asks with the launch prompt's choices (senpi
     /// `resolveProjectTrusted` `selectProjectTrustOption`). A trust store that cannot be read fails closed.
     async fn switch_project_trusted(
         &self,
@@ -14141,18 +14141,20 @@ impl AgentSession {
             global_preset.as_ref(),
         );
         let has_resources = crate::trust_manager::has_trust_requiring_project_resources(&cwd, None);
-        if !has_resources && !full_access {
-            return (true, false);
-        }
         let Some(saved) = read_saved() else {
             return (false, false);
         };
         let full_access_trust = full_access && saved != Some(false);
-        if full_access_trust || !has_resources {
-            return (
-                true,
-                full_access_trust && has_resources && saved != Some(true),
-            );
+        if full_access_trust {
+            // senpi 243828491f drops the gated-content conjunct: leaving Full access withdraws the trust unless a
+            // saved "yes" now owns it.
+            return (true, saved != Some(true));
+        }
+        if !has_resources {
+            // senpi 243828491f (`fullAccessTrust || savedProjectTrust === true`): a folder with nothing gated trusts
+            // only on a saved "yes"; content that appears later asks for a decision at the next launch (the dynamic
+            // probe is out of scope here).
+            return (saved == Some(true), false);
         }
         // senpi `shouldResolveProjectTrust` does not look at the saved decision: the resolution runs the extension
         // `project_trust` event first, then reads the saved decision, then `defaultProjectTrust`.
@@ -16719,6 +16721,11 @@ impl AgentSession {
 
     pub fn cwd(&self) -> String {
         self.state().cwd.clone()
+    }
+
+    /// The trust decision as cached on the settings manager; it never reads the trust store.
+    pub fn is_project_trusted(&self) -> bool {
+        self.with_settings_manager(|settings| settings.is_project_trusted())
     }
 
     pub fn session_id(&self) -> String {

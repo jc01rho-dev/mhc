@@ -11,12 +11,7 @@ pub fn resolve_help_project_trust(
     if let Some(decision) = parsed.project_trust_override {
         return Ok(decision);
     }
-    if !maho_core::trust_manager::has_trust_requiring_project_resources(
-        cwd,
-        std::env::var("HOME").ok().as_deref(),
-    ) {
-        return Ok(true);
-    }
+    // senpi help-fast-path.ts after 243828491f: no clean-folder shortcut; only a saved decision trusts.
     Ok(maho_core::trust_manager::ProjectTrustStore::new(agent_dir).get(cwd)? == Some(true))
 }
 pub fn help_flags_scope(

@@ -543,6 +543,7 @@ impl LoopController for NativeLoopController {
             let file = crate::loopfile::resolve_loop_file(
                 &session.context.cwd.to_string_lossy(),
                 &self.home,
+                session.context.is_project_trusted(),
                 &crate::loopfile::NodeFs,
             )
             .ok()
