@@ -35,6 +35,8 @@ async fn valid_redirect_delivers_code_and_closes_listener() {
             .is_err()
     );
 }
+/// senpi#7859: an answer with no state is not this sign-in's, whatever the validator says; it is discarded with a
+/// 400 and this sign-in keeps waiting for the answer that carries its own state.
 #[tokio::test]
 async fn missing_state_is_rejected_even_with_permissive_validator() {
     let mut opts = options();
@@ -48,9 +50,13 @@ async fn missing_state_is_rejected_even_with_permissive_validator() {
         400
     );
     assert_eq!(
-        channel.wait_for_code().await.unwrap_err().oauth_kind,
-        OAuthFailureKind::StateMismatch
+        reqwest::get(format!("{}?code=own&state=good", channel.redirect_url))
+            .await
+            .unwrap()
+            .status(),
+        200
     );
+    assert_eq!(channel.wait_for_code().await.unwrap().code, "own");
 }
 /// senpi#7859: an answer for another sign-in is discarded with a 400, and this sign-in keeps waiting for its own
 /// answer instead of failing on the stranger's.
