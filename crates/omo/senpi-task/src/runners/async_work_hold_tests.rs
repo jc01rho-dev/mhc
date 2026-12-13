@@ -115,3 +115,66 @@ fn given_pending_work_when_it_is_named_then_the_outcome_says_what_the_child_left
         failure.message
     );
 }
+
+#[test]
+fn given_a_lifecycle_snapshot_when_read_then_background_sources_and_children_are_the_pending_work()
+{
+    let snapshot = serde_json::json!({
+        "state": "idle",
+        "waitingOn": {
+            "background": [
+                { "source": "monitor", "activeCount": 2, "items": [{ "id": "m1", "description": "build" }, { "id": "m2" }] },
+                { "source": "senpi-task-member", "activeCount": 1 },
+                { "source": "drained", "activeCount": 0 }
+            ],
+            "children": 1
+        }
+    });
+
+    let read = read_lifecycle_pending_work(&snapshot).expect("readable");
+
+    assert_eq!(
+        read,
+        Some(PendingAsyncWork {
+            sources: vec![PendingAsyncWorkSource {
+                source: "monitor".to_string(),
+                active_count: 2,
+                labels: vec!["build".to_string(), "m2".to_string()],
+            }],
+            children: 1,
+        })
+    );
+}
+
+#[test]
+fn given_a_lifecycle_snapshot_that_names_no_work_or_is_unreadable_then_nothing_is_pending() {
+    let none =
+        serde_json::json!({ "state": "idle", "waitingOn": { "background": [], "children": 0 } });
+    let absent = serde_json::json!({ "state": "idle" });
+
+    assert_eq!(read_lifecycle_pending_work(&none), Some(None));
+    assert_eq!(read_lifecycle_pending_work(&absent), Some(None));
+    assert_eq!(read_lifecycle_pending_work(&serde_json::json!({})), None);
+    assert_eq!(
+        read_lifecycle_pending_work(&serde_json::json!("idle")),
+        None
+    );
+}
+
+#[test]
+fn given_an_answer_when_its_turn_ended_for_good_then_work_pending_makes_it_the_abandoned_work() {
+    let pending = PendingWorkEvidence::Pending(work("monitor", 1));
+
+    assert_eq!(
+        finished_turn_outcome("the answer", &PendingWorkEvidence::NonePending),
+        RunnerOutcome::completed("the answer")
+    );
+    assert_eq!(
+        finished_turn_outcome("the answer", &PendingWorkEvidence::Unrecorded),
+        RunnerOutcome::completed("the answer")
+    );
+    assert_eq!(
+        finished_turn_outcome("the answer", &pending),
+        abandoned_async_work_outcome(&work("monitor", 1))
+    );
+}

@@ -250,10 +250,13 @@ impl InProcessRunner {
                 error,
             )
         })?;
-        Ok(InProcessChildHandle::restored_with_completion(
+        // omo#10487: the file's own lifecycle records decide whether its last answer was a held note.
+        let evidence = crate::manager::interrupted_turn::session_tail_work_evidence(session_path);
+        Ok(InProcessChildHandle::restored_with_evidence(
             &spec.task_id,
             session,
             spec.completion.unwrap_or_default(),
+            evidence,
         ))
     }
 }

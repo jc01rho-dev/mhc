@@ -248,6 +248,11 @@ struct TrackedState {
     woken_done: bool,
     /// Session events seen while held: the child is doing something, so the hold's bound restarts.
     activity: u64,
+    /// From the turn's end (`agent_end`) until a new `agent_start` supersedes the answer: work seen
+    /// pending at that end stays evidence even if it drains before `prompt()` resolves, so it makes
+    /// no difference whether the work drains just before or just after the turn's idle edge.
+    answer_window: bool,
+    latched: Option<crate::runners::async_work_hold::PendingAsyncWork>,
     turn: u64,
     outcome: Option<RunnerOutcome>,
     outcomes: std::collections::HashMap<u64, RunnerOutcome>,
@@ -318,7 +323,12 @@ fn hold_for_async_work(
 ) -> RunnerOutcome {
     let mut outcome = completed;
     loop {
-        let Some(work) = session.pending_async_work() else {
+        // The work the answer was given against: what the session reports now, else what it reported
+        // when the turn ended.
+        let Some(work) = session.pending_async_work().or_else(|| {
+            let state = tracked.lock();
+            state.answer_window.then(|| state.latched.clone()).flatten()
+        }) else {
             return outcome;
         };
         match hold_once(session, tracked, turn, completion, work) {
@@ -411,7 +421,15 @@ fn hold_once(
     }
 }
 
-fn settled_session_outcome(session: &dyn ChildSession) -> RunnerOutcome {
+fn settled_session_outcome(
+    session: &dyn ChildSession,
+    evidence: &crate::runners::async_work_hold::PendingWorkEvidence,
+) -> RunnerOutcome {
+    // A restored session whose file records its own async work as pending after its last answer:
+    // that answer was a progress note, and the work died with the process that started it.
+    if let Some(work) = evidence.pending() {
+        return crate::runners::async_work_hold::abandoned_async_work_outcome(work);
+    }
     match session.get_last_assistant_text() {
         Some(last) if !last.is_empty() => RunnerOutcome::completed(last),
         // A restored handle drains an ALREADY-SETTLED session, so this is not a turn verdict: an
@@ -438,6 +456,7 @@ impl InProcessChildHandle {
         task_id: &str,
         session: Arc<dyn ChildSession>,
         completion: ChildCompletionPolicy,
+        evidence: crate::runners::async_work_hold::PendingWorkEvidence,
     ) -> Arc<Self> {
         let tracked = Arc::new(Tracked {
             state: Mutex::new(TrackedState {
@@ -447,20 +466,41 @@ impl InProcessChildHandle {
                 woken: false,
                 woken_done: false,
                 activity: 0,
+                answer_window: false,
+                latched: None,
                 turn: 0,
-                outcome: Some(settled_session_outcome(session.as_ref())),
+                outcome: Some(settled_session_outcome(session.as_ref(), &evidence)),
                 outcomes: std::collections::HashMap::new(),
                 observation: TurnObservation::default(),
             }),
             settled: Condvar::new(),
         });
         let observer = Arc::clone(&tracked);
+        let observed_session = Arc::downgrade(&session);
         let unsubscribe = session.subscribe(Arc::new(move |event| {
+            let event_type = event.get("type").and_then(Value::as_str);
+            let ends_turn = event_type == Some("agent_end")
+                && event.get("willRetry").and_then(Value::as_bool) != Some(true);
+            // Read before taking the tracker's lock: the session answers from its own state.
+            let pending_at_end = if ends_turn {
+                observed_session
+                    .upgrade()
+                    .and_then(|session| session.pending_async_work())
+            } else {
+                None
+            };
             let mut state = observer.lock();
             state.observation.observe(event);
+            if event_type == Some("agent_start") {
+                state.answer_window = false;
+                state.latched = None;
+            } else if ends_turn {
+                state.answer_window = true;
+                state.latched = pending_at_end;
+            }
             // The start and end of a turn are recorded whether or not a hold is armed yet, so a
             // wake turn that started and ended before the hold looked is still adopted by it.
-            match event.get("type").and_then(Value::as_str) {
+            match event_type {
                 Some("agent_start") => state.woken = true,
                 Some("agent_end") if state.woken => {
                     state.woken_done = true;
@@ -494,7 +534,12 @@ impl InProcessChildHandle {
         session: Arc<dyn ChildSession>,
         completion: ChildCompletionPolicy,
     ) -> Arc<Self> {
-        Self::tracked(task_id, session, completion)
+        Self::tracked(
+            task_id,
+            session,
+            completion,
+            crate::runners::async_work_hold::PendingWorkEvidence::NonePending,
+        )
     }
 
     pub fn watch_engine_turn(
@@ -586,7 +631,12 @@ impl InProcessChildHandle {
         prompt_text: &str,
         completion: ChildCompletionPolicy,
     ) -> Arc<Self> {
-        let handle = Self::tracked(task_id, session, completion);
+        let handle = Self::tracked(
+            task_id,
+            session,
+            completion,
+            crate::runners::async_work_hold::PendingWorkEvidence::NonePending,
+        );
         handle.begin_turn(prompt_text);
         handle
     }
@@ -603,7 +653,23 @@ impl InProcessChildHandle {
         session: Arc<dyn ChildSession>,
         completion: ChildCompletionPolicy,
     ) -> Arc<Self> {
-        let handle = Self::tracked(task_id, session, completion);
+        Self::restored_with_evidence(
+            task_id,
+            session,
+            completion,
+            crate::runners::async_work_hold::PendingWorkEvidence::Unrecorded,
+        )
+    }
+
+    /// `createRestoredChildHandle` with what the session file records about the child's own async
+    /// work after its last answer (omo#10487).
+    pub fn restored_with_evidence(
+        task_id: &str,
+        session: Arc<dyn ChildSession>,
+        completion: ChildCompletionPolicy,
+        evidence: crate::runners::async_work_hold::PendingWorkEvidence,
+    ) -> Arc<Self> {
+        let handle = Self::tracked(task_id, session, completion, evidence);
         handle.session.park_idle_memory();
         handle
     }

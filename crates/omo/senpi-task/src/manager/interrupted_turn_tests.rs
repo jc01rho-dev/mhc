@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use super::session_tail_needs_continuation;
+use super::{session_tail_needs_continuation, session_tail_work_evidence};
+use crate::runners::async_work_hold::PendingWorkEvidence;
 
 fn transcript(dir: &tempfile::TempDir, entries: &[Value]) -> PathBuf {
     let path = dir.path().join("session.jsonl");
@@ -63,4 +64,65 @@ fn given_a_completed_turn_followed_by_engine_lifecycle_rows_then_no_continuation
     );
 
     assert!(!session_tail_needs_continuation(&path));
+}
+
+fn lifecycle_row(work: bool) -> Value {
+    let background = if work {
+        json!([{ "source": "monitor", "activeCount": 1, "items": [{ "id": "m1", "description": "build" }] }])
+    } else {
+        json!([])
+    };
+    json!({
+        "type": "custom",
+        "customType": "session-lifecycle",
+        "data": { "state": "idle", "waitingOn": { "background": background, "children": 0 } }
+    })
+}
+
+fn answer() -> Value {
+    json!({
+        "type": "message",
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": "still watching" }], "stopReason": "stop" }
+    })
+}
+
+/// #10487: the engine's lifecycle rows written after the last message say whether that message was
+/// a turn held on the child's own work.
+#[test]
+fn given_lifecycle_rows_after_the_last_message_then_pending_work_in_any_of_them_is_the_evidence() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pending = |work: bool| match session_tail_work_evidence(&transcript(
+        &dir,
+        &[answer(), lifecycle_row(true), lifecycle_row(work)],
+    )) {
+        PendingWorkEvidence::Pending(found) => Some(found.sources[0].labels.clone()),
+        _ => None,
+    };
+
+    assert_eq!(pending(true), Some(vec!["build".to_string()]));
+    // The latest row says nothing is pending, but an earlier one after the same answer named work.
+    assert_eq!(pending(false), Some(vec!["build".to_string()]));
+}
+
+#[test]
+fn given_no_pending_work_or_no_lifecycle_row_after_the_last_message_then_the_answer_is_not_held() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    assert_eq!(
+        session_tail_work_evidence(&transcript(&dir, &[answer(), lifecycle_row(false)])),
+        PendingWorkEvidence::NonePending
+    );
+    assert_eq!(
+        session_tail_work_evidence(&transcript(&dir, &[answer()])),
+        PendingWorkEvidence::Unrecorded
+    );
+    // A lifecycle row before the last message belongs to an earlier turn.
+    assert_eq!(
+        session_tail_work_evidence(&transcript(&dir, &[lifecycle_row(true), answer()])),
+        PendingWorkEvidence::Unrecorded
+    );
+    assert_eq!(
+        session_tail_work_evidence(&dir.path().join("missing.jsonl")),
+        PendingWorkEvidence::Unrecorded
+    );
 }
