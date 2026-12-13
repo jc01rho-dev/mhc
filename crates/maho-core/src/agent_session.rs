@@ -9555,6 +9555,13 @@ impl AgentSession {
             self.requires_human_continuation(),
             self.agent.has_queued_messages()
         );
+        for record in lock(&self.engine_turn_hold).holds() {
+            eprintln!(
+                "KEPTPROBE hold kind={} key={}",
+                record.kind.as_str(),
+                record.key
+            );
+        }
         if !self.can_run_kept_person_queue() {
             return;
         }
