@@ -82,6 +82,12 @@ pub trait ReleasableSession: Send + Sync {
     /// `whenQueueClearRecorded()`.
     async fn when_queue_clear_recorded(&self);
     fn session_id(&self) -> String;
+    /// `AgentSession::session_replacements`: the host replaces a session in place, so a release that waited across a
+    /// replacement finds this count changed where senpi finds another session object. An implementor that is never
+    /// replaced reports 0.
+    fn session_replacements(&self) -> u64 {
+        0
+    }
     /// `sessionManager.isTranscriptFlushed()`.
     fn is_transcript_flushed(&self) -> bool;
     /// `sessionManager.persistHeaderNow()`.

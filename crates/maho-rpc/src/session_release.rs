@@ -266,6 +266,21 @@ struct Releasable {
     attachments: u64,
 }
 
+/// The session a release began on, read once at the first lookup and never again after a wait (senpi `first` and
+/// `beganOn`): what an interrupt takes came out of it.
+struct BeganOn {
+    session_id: String,
+    replacements: u64,
+}
+
+/// Which lookup a `releasable` call is (senpi `began: AgentSession | "first lookup"`): required, so no caller can leave
+/// the replaced-session check out by omission.
+#[derive(Clone, Copy)]
+enum Began<'a> {
+    FirstLookup,
+    On(&'a BeganOn),
+}
+
 fn refusal(id: Option<&str>, code: &str, data: Option<Map<String, Value>>) -> Value {
     let mut response = Map::new();
     if let Some(id) = id {
@@ -289,11 +304,18 @@ fn object(pairs: Vec<(&str, Value)>) -> Map<String, Value> {
         .collect()
 }
 
-fn taken_data(interrupted: bool, dropped: &ReleaseDropped) -> Option<Map<String, Value>> {
+/// What an interrupt already took, merged into every refusal after it: `taken_from` is the durable id of the session it
+/// came out of, the one the release began on (senpi#6484).
+fn taken_data(
+    interrupted: bool,
+    dropped: &ReleaseDropped,
+    began: &BeganOn,
+) -> Option<Map<String, Value>> {
     interrupted.then(|| {
         object(vec![
             ("interrupted", json!(true)),
             ("dropped", dropped.to_value()),
+            ("taken_from", json!(began.session_id)),
         ])
     })
 }
@@ -388,6 +410,7 @@ async fn releasable(
     port: &dyn SessionReleasePort,
     command: &ReleaseSessionCommand,
     taken: Option<&Map<String, Value>>,
+    began: Began<'_>,
 ) -> Result<Releasable, Value> {
     let refuse = |code: &str, data: Option<Map<String, Value>>| {
         let data = if data.is_some() || taken.is_some() {
@@ -415,9 +438,26 @@ async fn releasable(
     if let Some(expected) = &command.expect_session_id
         && expected.as_str() != Some(session.session_id().as_str())
     {
-        let mut data = object(vec![("expected", expected.clone())]);
-        if taken.is_some() {
-            data.insert("taken_from".into(), expected.clone());
+        return Err(refuse(
+            RPC_ERROR_SESSION_MISMATCH,
+            Some(object(vec![("expected", expected.clone())])),
+        ));
+    }
+    // The session behind the route was replaced while this release awaited (a move's export, an interrupt's settle, a
+    // first header write). What was staged and taken belongs to the session the release began on: nothing is sealed on
+    // its successor, whether or not the caller sent `expectSessionId` (senpi#6484). Checked before the `attached` and
+    // busy checks: either refusal invites a retry (with `force`, or later), and that retry would release the successor.
+    if let Began::On(began) = began
+        && session.session_replacements() != began.replacements
+    {
+        let mut data = object(vec![(
+            "detail",
+            json!(
+                "the session behind this route was replaced while the release was in progress; nothing was released"
+            ),
+        )]);
+        if let Some(expected) = &command.expect_session_id {
+            data.insert("expected".into(), expected.clone());
         }
         return Err(refuse(RPC_ERROR_SESSION_MISMATCH, Some(data)));
     }
@@ -493,14 +533,19 @@ pub async fn release_session(
     if port.draining() {
         return refusal(id, RPC_ERROR_HOST_DRAINING, None);
     }
-    let first = match releasable(port, command, None).await {
+    let first = match releasable(port, command, None, Began::FirstLookup).await {
         Ok(first) => first,
         Err(answer) => return answer,
+    };
+    // Read once, before any wait: what an interrupt takes came out of this session, and its id is not read again.
+    let began = BeganOn {
+        session_id: first.session.session_id(),
+        replacements: first.session.session_replacements(),
     };
     // The seal records the session's own id, which the bundle and the receiver use as a folder name: a move of a
     // session whose id is not a plain id is refused here, before anything is interrupted or sealed (never
     // sanitized).
-    if command.reason_str() == Some("move") && !is_plain_id_str(&first.session.session_id()) {
+    if command.reason_str() == Some("move") && !is_plain_id_str(&began.session_id) {
         return refusal(
             id,
             RPC_ERROR_RELEASE_UNSUPPORTED,
@@ -569,6 +614,7 @@ pub async fn release_session(
         claim_and_release(
             port,
             command,
+            &began,
             interrupted,
             &dropped,
             state_attempt.as_deref(),
@@ -577,7 +623,7 @@ pub async fn release_session(
         .await
     }
     .await;
-    let taken = taken_data(interrupted, &dropped);
+    let taken = taken_data(interrupted, &dropped, &began);
     let answer = match attempt {
         Ok(answer) => answer,
         Err(ReleaseWriteError::MovedAway(error)) => {
@@ -597,19 +643,20 @@ pub async fn release_session(
     answer
 }
 
-/// The final check and the release. After an interrupt every refusal carries `interrupted` and `dropped`: the
-/// queues were already emptied, so what they held must reach the caller whatever the answer.
+/// The final check and the release. After an interrupt every refusal carries `interrupted`, `dropped` and `taken_from`:
+/// the queues were already emptied, so what they held must reach the caller whatever the answer.
 async fn claim_and_release(
     port: &dyn SessionReleasePort,
     command: &ReleaseSessionCommand,
+    began: &BeganOn,
     interrupted: bool,
     dropped: &ReleaseDropped,
     state_attempt: Option<&str>,
     sealed: &mut bool,
 ) -> Result<Value, ReleaseWriteError> {
     let id = command.id.as_deref();
-    let taken = taken_data(interrupted, dropped);
-    let ready = match releasable(port, command, taken.as_ref()).await {
+    let taken = taken_data(interrupted, dropped, began);
+    let ready = match releasable(port, command, taken.as_ref(), Began::On(began)).await {
         Ok(ready) => ready,
         Err(answer) => return Ok(answer),
     };
@@ -704,7 +751,7 @@ mod tests {
         RefusedOwnership, RefusedState, SessionMovedAwayError,
     };
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct Fake {
@@ -721,6 +768,7 @@ mod tests {
         header_error: Mutex<Option<String>>,
         exports: Mutex<Vec<(String, String)>>,
         export_error: Mutex<Option<String>>,
+        replacements: AtomicU64,
     }
 
     #[derive(Clone)]
@@ -776,6 +824,9 @@ mod tests {
         fn session_id(&self) -> String {
             self.0.id.lock().unwrap().clone()
         }
+        fn session_replacements(&self) -> u64 {
+            self.0.replacements.load(Ordering::SeqCst)
+        }
         fn is_transcript_flushed(&self) -> bool {
             self.0.flushed.load(Ordering::SeqCst)
         }
@@ -826,8 +877,16 @@ mod tests {
         tear_down_wins: bool,
         staged: Mutex<Vec<String>>,
         discarded: Mutex<Vec<String>>,
-        /// A replacement that lands while the move's state is staged: the session behind the route takes this id.
+        /// A replacement that lands while the move's state is staged: the session behind the route takes this id, in
+        /// place, as the host replaces it.
         replace_on_prepare: Option<String>,
+        /// The session's id rewritten in place while the state is staged, with no replacement.
+        rewrite_on_prepare: Option<String>,
+        /// Clients that attach while the state is staged.
+        attach_on_prepare: Option<u64>,
+        late_attachments: AtomicU64,
+        /// The session behind the route turns busy while the state is staged.
+        busy_on_prepare: bool,
     }
 
     fn port(fake: &Arc<Fake>) -> Port {
@@ -845,6 +904,10 @@ mod tests {
             staged: Mutex::new(Vec::new()),
             discarded: Mutex::new(Vec::new()),
             replace_on_prepare: None,
+            rewrite_on_prepare: None,
+            attach_on_prepare: None,
+            late_attachments: AtomicU64::new(0),
+            busy_on_prepare: false,
         }
     }
 
@@ -881,7 +944,7 @@ mod tests {
             self.others.load(Ordering::SeqCst)
         }
         fn other_attachments(&self, _: &str) -> u64 {
-            self.other_attachments
+            self.other_attachments + self.late_attachments.load(Ordering::SeqCst)
         }
         async fn prepare_outgoing_state(
             &self,
@@ -891,6 +954,16 @@ mod tests {
             self.staged.lock().unwrap().push(move_id.to_owned());
             if let Some(replacement) = &self.replace_on_prepare {
                 *self.fake.id.lock().unwrap() = replacement.clone();
+                self.fake.replacements.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(rewritten) = &self.rewrite_on_prepare {
+                *self.fake.id.lock().unwrap() = rewritten.clone();
+            }
+            if let Some(attachments) = self.attach_on_prepare {
+                self.late_attachments.store(attachments, Ordering::SeqCst);
+            }
+            if self.busy_on_prepare {
+                self.fake.activity.lock().unwrap().has_session_work = true;
             }
             Ok(StagedState {
                 attempt: format!("attempt-{move_id}"),
@@ -1216,6 +1289,7 @@ mod tests {
             answer["errorData"]["dropped"]["user_messages"],
             json!(["owed"])
         );
+        assert_eq!(answer["errorData"]["taken_from"], json!("sess-1"));
         assert!(fake.reopened.load(Ordering::SeqCst) >= 1);
     }
 
@@ -1378,6 +1452,147 @@ mod tests {
             json!(["owed"])
         );
         assert!(fake.appended.lock().unwrap().is_empty());
+    }
+
+    /// A move release of a session running a turn with input queued after it.
+    fn interrupting_move() -> (Arc<Fake>, ReleaseSessionCommand) {
+        let fake = fake();
+        fake.activity.lock().unwrap().is_streaming = true;
+        *fake.queued.lock().unwrap() = vec!["after the work".into()];
+        let command = ReleaseSessionCommand {
+            interrupt: Some(true),
+            ..mover(json!("m-1"))
+        };
+        (fake, command)
+    }
+
+    // senpi rpc-release-during-replacement.test.ts (f57a65bb7d, 9f1b216bf1): a move release without expectSessionId that
+    // a replacement crosses is refused session_mismatch and nothing is sealed on the successor, quiet or busy; after an
+    // interrupt the refusal says which session the taken input came from.
+    #[tokio::test]
+    async fn a_release_a_replacement_crosses_is_refused_not_sealed_on_the_successor() {
+        for (interrupt, successor_busy) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let (fake, command) = if interrupt {
+                interrupting_move()
+            } else {
+                (fake(), mover(json!("m-1")))
+            };
+            let mut port = port(&fake);
+            port.replace_on_prepare = Some("new-session".into());
+            port.busy_on_prepare = successor_busy;
+            let case = format!("interrupt {interrupt}, successor busy {successor_busy}");
+
+            let answer = release_session(&port, &command).await;
+
+            assert_eq!(
+                code(&answer),
+                RPC_ERROR_SESSION_MISMATCH,
+                "{case}: {answer}"
+            );
+            assert!(answer["errorData"].get("expected").is_none(), "{case}");
+            if interrupt {
+                assert_eq!(answer["errorData"]["interrupted"], json!(true), "{case}");
+                assert_eq!(
+                    answer["errorData"]["dropped"]["user_messages"],
+                    json!(["after the work"]),
+                    "{case}"
+                );
+                assert_eq!(answer["errorData"]["taken_from"], json!("sess-1"), "{case}");
+            } else {
+                assert!(answer["errorData"].get("taken_from").is_none(), "{case}");
+            }
+            assert!(!answer.to_string().contains("new-session"), "{case}");
+            assert!(fake.appended.lock().unwrap().is_empty(), "{case}");
+            assert_eq!(port.torn_down.load(Ordering::SeqCst), 0, "{case}");
+            assert_eq!(
+                *port.discarded.lock().unwrap(),
+                vec!["/staged/m-1".to_owned()],
+                "{case}"
+            );
+        }
+    }
+
+    // senpi 9f1b216bf1: an interrupting release refused after another client attached says which session its taken
+    // input came from; crossed by a replacement, it answers session_mismatch before the attached check would.
+    #[tokio::test]
+    async fn an_interrupting_release_refused_after_a_client_attached_names_where_its_input_came_from()
+     {
+        for crossed in [true, false] {
+            let (fake, command) = interrupting_move();
+            let mut port = port(&fake);
+            port.attach_on_prepare = Some(1);
+            if crossed {
+                port.replace_on_prepare = Some("new-session".into());
+            }
+
+            let answer = release_session(&port, &command).await;
+
+            let expected = if crossed {
+                RPC_ERROR_SESSION_MISMATCH
+            } else {
+                RPC_ERROR_ATTACHED
+            };
+            assert_eq!(code(&answer), expected, "crossed {crossed}: {answer}");
+            assert_eq!(answer["errorData"]["interrupted"], json!(true));
+            assert_eq!(
+                answer["errorData"]["dropped"]["user_messages"],
+                json!(["after the work"])
+            );
+            assert_eq!(answer["errorData"]["taken_from"], json!("sess-1"));
+            assert!(fake.appended.lock().unwrap().is_empty());
+        }
+    }
+
+    // senpi 9f1b216bf1 (rpc-release-session-delivery.test.ts): still busy after its interrupt, a release's refusal carries
+    // what was taken and the session it came from.
+    #[tokio::test]
+    async fn a_release_still_busy_after_its_interrupt_names_where_its_input_came_from() {
+        let (fake, command) = interrupting_move();
+        let mut port = port(&fake);
+        port.busy_on_prepare = true;
+
+        let answer = release_session(&port, &command).await;
+
+        assert_eq!(code(&answer), RPC_ERROR_SESSION_BUSY, "{answer}");
+        assert_eq!(answer["errorData"]["interrupted"], json!(true));
+        assert_eq!(answer["errorData"]["taken_from"], json!("sess-1"));
+        assert!(fake.appended.lock().unwrap().is_empty());
+    }
+
+    // senpi e90eb7a5e1: the id a refusal names is read once, at the first lookup. Rewritten in place on the same session
+    // while the release waits, with no replacement, it is not a crossing, and the refusal still names the session the
+    // release began on.
+    #[tokio::test]
+    async fn a_refusal_names_the_session_the_release_began_on_when_its_id_is_rewritten_in_place() {
+        let (fake, command) = interrupting_move();
+        let mut port = port(&fake);
+        port.attach_on_prepare = Some(1);
+        port.rewrite_on_prepare = Some("rewritten".into());
+
+        let answer = release_session(&port, &command).await;
+
+        assert_eq!(code(&answer), RPC_ERROR_ATTACHED, "{answer}");
+        assert_eq!(answer["errorData"]["taken_from"], json!("sess-1"));
+        assert_eq!(
+            answer["errorData"]["dropped"]["user_messages"],
+            json!(["after the work"])
+        );
+    }
+
+    // senpi 9f1b216bf1: a 512-character id is within the identifier limit, so it is compared, not refused as invalid.
+    #[tokio::test]
+    async fn a_512_character_expected_id_is_compared_not_refused_as_invalid() {
+        let fake = fake();
+        let port = port(&fake);
+        let longest = json!("a".repeat(512));
+
+        let answer = release_session(&port, &expecting(longest.clone())).await;
+
+        assert_eq!(code(&answer), RPC_ERROR_SESSION_MISMATCH);
+        assert_eq!(answer["errorData"]["expected"], longest);
+        assert_nothing_released(&fake, &port);
     }
 
     #[test]
