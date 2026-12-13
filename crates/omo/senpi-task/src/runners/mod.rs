@@ -1,5 +1,6 @@
 //! Child runners (`runners/` in TypeScript): in-process sessions and RPC child processes.
 
+pub mod async_work_hold;
 pub mod child_ancestry;
 pub mod designated_chain_error;
 pub mod designated_fallback_profile;
