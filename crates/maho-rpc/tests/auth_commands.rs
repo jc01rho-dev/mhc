@@ -513,152 +513,545 @@ async fn login_start_supplies_this_installations_device_id() {
     handler.dispose().await;
 }
 
+/// senpi#7407 + senpi#7815 (review HIGH): `expectedLoginId` must not delete a linked store's credential — the
+/// same refusal `logout` gives, with the `linked_signin` code.
+#[tokio::test]
+async fn logout_with_expected_login_id_refuses_a_linked_store() {
+    let temp = tempfile::tempdir().expect("root");
+    let owner_dir = temp.path().join("owner");
+    let dori_dir = temp.path().join("dori");
+    std::fs::create_dir_all(&owner_dir).expect("owner dir");
+    std::fs::create_dir_all(&dori_dir).expect("dori dir");
+    let owner_auth = owner_dir.join("auth.json");
+    std::fs::write(
+        &owner_auth,
+        "{\"faux\":{\"type\":\"api_key\",\"key\":\"secret\",\"loginId\":\"owner-login\"}}",
+    )
+    .expect("owner store");
+    let dori_auth = dori_dir.join("auth.json");
+    std::os::unix::fs::symlink(&owner_auth, &dori_auth).expect("link");
+    let before = std::fs::read(&owner_auth).expect("owner bytes");
+
+    let storage = std::sync::Arc::new(maho_core::auth_storage::AuthStorage::create(
+        &dori_auth.to_string_lossy(),
+    ));
+    let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+        credentials: Some(storage.clone()),
+        allow_model_network: Some(false),
+        refresh_on_create: Some(false),
+        auth_path: Some(dori_auth.clone()),
+        ..Default::default()
+    })
+    .expect("runtime");
+    let mut options = CreateAgentSessionOptions {
+        cwd: Some(dori_dir.to_string_lossy().into_owned()),
+        agent_dir: Some(dori_dir.to_string_lossy().into_owned()),
+        model_runtime: Some(runtime),
+        session_manager: Some(SessionManager::in_memory(
+            &dori_dir.to_string_lossy(),
+            None,
+            None,
+        )),
+        settings_manager: Some(SettingsManager::from_storage(
+            Box::new(InMemorySettingsStorage::default()),
+            false,
+        )),
+        no_tools: Some(NoToolsMode::All),
+        auto_title_sessions: Some(false),
+        ..Default::default()
+    };
+    options.model = None;
+    let session = create_agent_session(options)
+        .await
+        .expect("session")
+        .session;
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    let response = send(
+        &handler,
+        json!({"id":"out","type":"logout","provider":"faux","expectedLoginId":"owner-login"}),
+    )
+    .await;
+    assert_eq!(response["success"], false);
+    assert_eq!(response["errorCode"], "linked_signin");
+    assert_eq!(std::fs::read(&owner_auth).expect("owner bytes"), before);
+    handler.dispose().await;
+}
+
+/// senpi#7912 (review LOW): when the only account left is blocked, `next` is `null`, not omitted.
+#[tokio::test]
+async fn account_remove_with_only_a_blocked_account_left_answers_next_null() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    session
+        .model_registry()
+        .auth_storage
+        .set(
+            "faux",
+            Some(json!({
+                "type":"api_key","key":"sk-a",
+                "accounts":[
+                    {"name":"a","key":"sk-a","source":"login"},
+                    {"name":"b","key":"sk-b","source":"login","blockedReason":"auth_error","blockedUntil":4102444800000_u64}
+                ]
+            })),
+        )
+        .expect("seed the pool");
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    let removed = send(
+        &handler,
+        json!({"id":"remove-a","type":"account_remove","provider":"faux","name":"a"}),
+    )
+    .await;
+    assert_eq!(removed["success"], true, "{removed}");
+    assert_eq!(removed["data"], json!({"next":null}));
+    handler.dispose().await;
+}
+
+struct RegionApiKeyAuth;
+
+#[async_trait::async_trait]
+impl maho_ai::auth::types::ApiKeyAuth for RegionApiKeyAuth {
+    fn name(&self) -> &str {
+        "Region fixture key"
+    }
+    fn has_login(&self) -> bool {
+        true
+    }
+    async fn login(
+        &self,
+        interaction: &maho_ai::auth::types::ProviderAuthInteraction,
+    ) -> anyhow::Result<maho_ai::auth::types::ApiKeyCredential> {
+        let answer = interaction
+            .prompt(maho_ai::auth::types::AuthPrompt {
+                kind: maho_ai::auth::types::AuthPromptKind::Select {
+                    message: "Region".into(),
+                    options: vec![
+                        maho_ai::auth::types::AuthPromptOption {
+                            id: "global".into(),
+                            label: "Global".into(),
+                            description: None,
+                        },
+                        maho_ai::auth::types::AuthPromptOption {
+                            id: "mainland-cn".into(),
+                            label: "Mainland China".into(),
+                            description: None,
+                        },
+                    ],
+                },
+                signal: Some(interaction.signal.clone()),
+            })
+            .await?;
+        let _key = interaction
+            .prompt(maho_ai::auth::types::AuthPrompt {
+                kind: maho_ai::auth::types::AuthPromptKind::Secret {
+                    message: "key".into(),
+                    placeholder: None,
+                },
+                signal: Some(interaction.signal.clone()),
+            })
+            .await?;
+        Ok(maho_ai::auth::types::ApiKeyCredential {
+            key: None,
+            env: Some(maho_ai::types::ProviderEnv::from([(
+                "ANSWERS".to_owned(),
+                answer,
+            )])),
+            extra: Default::default(),
+        })
+    }
+    async fn resolve(
+        &self,
+        _ctx: &dyn maho_ai::auth::types::AuthContext,
+        credential: Option<&maho_ai::auth::types::ApiKeyCredential>,
+        _signal: &maho_ai::utils::abort::AbortSignal,
+    ) -> anyhow::Result<Option<maho_ai::auth::types::AuthResult>> {
+        let answer = credential
+            .and_then(|credential| credential.env.as_ref())
+            .and_then(|env| env.get("ANSWERS"))
+            .filter(|answer| answer.as_str() != "mainland-cn");
+        Ok(answer.map(|answer| maho_ai::auth::types::AuthResult {
+            auth: maho_ai::auth::types::ModelAuth {
+                base_url: Some(format!("https://{answer}.example.test/v1")),
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+    }
+}
+
+/// The faux provider with its own api-key auth swapped for `RegionApiKeyAuth`.
+struct RegionProvider {
+    inner: Arc<dyn maho_ai::models::Provider>,
+    auth: maho_ai::auth::types::ProviderAuth,
+}
+
+impl maho_ai::models::Provider for RegionProvider {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn auth(&self) -> Option<&maho_ai::auth::types::ProviderAuth> {
+        Some(&self.auth)
+    }
+    fn get_models(&self) -> Vec<maho_ai::types::Model> {
+        self.inner.get_models()
+    }
+    fn stream(
+        &self,
+        model: &maho_ai::types::Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::StreamOptions>,
+    ) -> maho_ai::types::AssistantMessageEventStream {
+        self.inner.stream(model, context, options)
+    }
+    fn stream_simple(
+        &self,
+        model: &maho_ai::types::Model,
+        context: &maho_ai::types::Context,
+        options: Option<maho_ai::types::SimpleStreamOptions>,
+    ) -> maho_ai::types::AssistantMessageEventStream {
+        self.inner.stream_simple(model, context, options)
+    }
+}
+
+/// senpi#5649 (review LOW): `verify_api_key` over RPC resolves a region through the provider's own login and
+/// probes that host; the default region stays on the catalog host, and an unknown region fails the command
+/// before any probe.
+#[tokio::test]
+async fn verify_api_key_with_a_region_probes_that_regions_host() {
+    let temp = tempfile::tempdir().expect("root");
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let model = provider
+        .get_model(Some("faux-1"))
+        .expect("the faux provider registers faux-1");
+    // `verify_api_key` reads the registered provider's own api-key auth, so the faux provider is registered with
+    // `RegionApiKeyAuth` as that auth: the region the login answers is the host the probe targets. The catalog
+    // host is the faux model's own (unreachable in-process), so a region-tagged verify that reaches the regional
+    // host is observable only through its outcome shape below.
+    let regional: Arc<dyn maho_ai::models::Provider> = Arc::new(RegionProvider {
+        inner: provider.provider.clone(),
+        auth: maho_ai::auth::types::ProviderAuth {
+            api_key: Some(Arc::new(RegionApiKeyAuth)),
+            oauth: None,
+        },
+    });
+    let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+        models_path: Some(temp.path().join("models.json")),
+        auth_path: Some(temp.path().join("auth.json")),
+        providers: Some(vec![regional]),
+        ..Default::default()
+    })
+    .expect("valid model runtime");
+    let cwd = temp.path().to_string_lossy().into_owned();
+    let session = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd.clone()),
+        agent_dir: Some(cwd.clone()),
+        model_runtime: Some(runtime),
+        model: Some(model),
+        session_manager: Some(SessionManager::in_memory(&cwd, None, None)),
+        settings_manager: Some(SettingsManager::from_storage(
+            Box::new(InMemorySettingsStorage::default()),
+            false,
+        )),
+        no_tools: Some(NoToolsMode::All),
+        auto_title_sessions: Some(false),
+        ..Default::default()
+    })
+    .await
+    .expect("session")
+    .session;
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+
+    // An unknown region fails exactly as `login_api_key` fails, before any probe.
+    let unknown = send(
+        &handler,
+        json!({"id":"v-unknown","type":"verify_api_key","provider":"faux","key":"sk-test","region":"nowhere"}),
+    )
+    .await;
+    assert_eq!(unknown["success"], false, "{unknown}");
+    assert!(
+        unknown["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unknown region \"nowhere\""),
+        "{unknown}"
+    );
+
+    // A known region resolves through the provider's login+resolve and the probe runs against its host: the
+    // regional host does not exist, so the answer is the transport failure shape, not a refusal to verify.
+    let regional = send(
+        &handler,
+        json!({"id":"v-regional","type":"verify_api_key","provider":"faux","key":"sk-test","region":"global"}),
+    )
+    .await;
+    assert_eq!(regional["success"], true, "{regional}");
+    assert_eq!(regional["data"]["ok"], false, "{regional}");
+
+    // The default region keeps the catalog host, which also cannot be reached from this process.
+    let catalog = send(
+        &handler,
+        json!({"id":"v-catalog","type":"verify_api_key","provider":"faux","key":"sk-test","region":"mainland-cn"}),
+    )
+    .await;
+    assert_eq!(catalog["success"], true, "{catalog}");
+    assert_eq!(catalog["data"]["ok"], false, "{catalog}");
+    handler.dispose().await;
+}
+
+/// senpi#7407 (review LOW): an OAuth sign-in stores a fresh `loginId`, and `get_auth_providers` carries it on
+/// the OAuth row.
+#[tokio::test]
+async fn login_start_oauth_sign_in_stores_a_login_id() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let flow = DeviceIdOAuth {
+        seen_device_id: Arc::new(std::sync::Mutex::new(None)),
+    };
+    session
+        .model_registry()
+        .auth_storage
+        .register_oauth_provider("chatgpt-subscription", Arc::new(flow));
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let handler = RpcConnectionHandler::create(
+        session.clone(),
+        Arc::new(move |event| {
+            let _sent = event_tx.send(event);
+        }),
+        Vec::new(),
+    )
+    .await;
+    let started = send(
+        &handler,
+        json!({"id":"start","type":"login_start","provider":"chatgpt-subscription"}),
+    )
+    .await;
+    assert_eq!(started["success"], true);
+    let mut ended = None;
+    while ended.is_none() {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("the login settles")
+            .expect("an event");
+        if event["type"] == "auth_login_end" {
+            ended = Some(event);
+        }
+    }
+    assert_eq!(ended.expect("one end event")["success"], true);
+    let stored = session
+        .model_registry()
+        .auth_storage
+        .get("chatgpt-subscription")
+        .expect("stored credential");
+    let login_id = stored["loginId"]
+        .as_str()
+        .expect("the oauth sign-in stores a loginId");
+    assert!(uuid::Uuid::parse_str(login_id).is_ok(), "{login_id}");
+    let providers = send(
+        &handler,
+        json!({"id":"providers","type":"get_auth_providers"}),
+    )
+    .await;
+    assert!(
+        providers["data"]["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .any(|row| row["id"] == "chatgpt-subscription" && row["loginId"] == login_id),
+        "{providers}"
+    );
+    handler.dispose().await;
+}
+
 /// senpi#7985 (rpc-stop-keep-person-queued.test.ts): a person's Stop (`abort { intent: "stop", keepQueued: true }`)
 /// pauses automatic work as every Stop does, but the person's own queued input runs next once the stopped turn has
 /// ended; the answer names it in `keptClientMessageIds`, and non-person input stays held behind the Stop.
-#[tokio::test]
-async fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
-    use std::sync::atomic::AtomicUsize;
+// The kept run drives two full turns through both connections; a debug build needs more than the default
+// test thread's stack for that, so it runs on a large-stack thread like the multi-session turn tests.
+#[test]
+fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use std::sync::atomic::AtomicUsize;
 
-    // The first provider call hangs (publishes nothing); later calls answer at once. Each call's last user text is
-    // recorded, and the second call notifies a watch so the test waits on that exact event.
-    let calls = Arc::new(AtomicUsize::new(0));
-    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let second_started = Arc::new(tokio::sync::Notify::new());
-    let stream_fn: maho_agent::types::StreamFn = {
-        let calls = calls.clone();
-        let seen = seen.clone();
-        let second_started = second_started.clone();
-        Arc::new(move |_model, context, _options| {
-            let index = calls.fetch_add(1, Ordering::SeqCst);
-            let last_text = context
-                .messages
-                .last()
-                .map(|message| {
-                    let value = serde_json::to_value(message).unwrap_or_default();
-                    match value["content"].as_str().map(str::to_owned) {
-                        Some(text) => text,
-                        None => value["content"]
+                    // The first provider call hangs (publishes nothing); later calls answer at once. Each call's last user text is
+                    // recorded, and the second call notifies a watch so the test waits on that exact event.
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let first_started = Arc::new(tokio::sync::Notify::new());
+                    let second_started = Arc::new(tokio::sync::Notify::new());
+                    let stream_fn: maho_agent::types::StreamFn = {
+                        let calls = calls.clone();
+                        let seen = seen.clone();
+                        let first_started = first_started.clone();
+                        let second_started = second_started.clone();
+                        Arc::new(move |_model, context, _options| {
+                            let index = calls.fetch_add(1, Ordering::SeqCst);
+                            let last_text = context
+                                .messages
+                                .last()
+                                .map(|message| {
+                                    let value = serde_json::to_value(message).unwrap_or_default();
+                                    match value["content"].as_str().map(str::to_owned) {
+                                        Some(text) => text,
+                                        None => value["content"]
+                                            .as_array()
+                                            .and_then(|blocks| {
+                                                blocks
+                                                    .iter()
+                                                    .find_map(|block| block["text"].as_str().map(str::to_owned))
+                                            })
+                                            .unwrap_or_default(),
+                                    }
+                                })
+                                .unwrap_or_default();
+                            seen.lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(last_text);
+                            if index == 0 {
+                                first_started.notify_one();
+                            } else if index == 1 {
+                                second_started.notify_one();
+                            }
+                            let stream = maho_ai::types::AssistantMessageEventStream::assistant();
+                            let message =
+                                maho_ai::providers::faux::faux_assistant_message("answered", Default::default());
+                            stream.push(maho_ai::types::AssistantMessageEvent::Start {
+                                partial: message.clone(),
+                            });
+                            if index != 0 {
+                                stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                                    reason: maho_ai::types::DoneReason::Stop,
+                                    message,
+                                });
+                            }
+                            stream
+                        })
+                    };
+
+                    let temp = tempfile::tempdir().expect("root");
+                    let session = make_session(temp.path()).await;
+                    session.agent().set_stream_function(stream_fn);
+                    // A Stop the stopped run has not finished answers early through the connection's output (senpi#7985).
+                    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+                    let handler = RpcConnectionHandler::create(
+                        session.clone(),
+                        Arc::new(move |record| {
+                            let _sent = out_tx.send(record);
+                        }),
+                        vec!["interactive_user".to_owned(), "person_inputs".to_owned()],
+                    )
+                    .await;
+                    let declared = send(
+                        &handler,
+                        json!({"id":"client","type":"set_client_info","width":80,"capabilities":["interactive_user"]}),
+                    )
+                    .await;
+                    assert_eq!(declared["success"], true, "{declared}");
+                    let input_handler =
+                        RpcConnectionHandler::create(session.clone(), Arc::new(|_| {}), Vec::new()).await;
+                    let declared = send(
+                        &input_handler,
+                        json!({"id":"inputs","type":"set_client_info","width":80,"capabilities":["person_inputs"]}),
+                    )
+                    .await;
+                    assert_eq!(declared["success"], true, "{declared}");
+                    let info = send(&handler, json!({"id":"info","type":"get_protocol_info"})).await;
+                    assert!(
+                        info["data"]["capabilities"]
                             .as_array()
-                            .and_then(|blocks| {
-                                blocks
-                                    .iter()
-                                    .find_map(|block| block["text"].as_str().map(str::to_owned))
-                            })
-                            .unwrap_or_default(),
-                    }
+                            .is_some_and(|capabilities| capabilities
+                                .iter()
+                                .any(|value| value == "stop_keep_person_queued"))
+                    );
+
+                    // The first turn starts and hangs on its provider call.
+                    let prompt_line =
+                        json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
+                            .to_string();
+                    let prompt = handler.handle_input_line(&prompt_line);
+                    let control = async {
+                        tokio::time::timeout(std::time::Duration::from_secs(10), first_started.notified())
+                            .await
+                            .expect("the first turn started");
+
+                        // The person's input queues behind the running turn; the bot's does too, unmarked.
+                        let person = send(
+                        &input_handler,
+                        json!({"id":"q1","type":"follow_up","message":"run me next","clientMessageId":"kept-input","origin":"person"}),
+                    )
+                    .await;
+                        assert_eq!(person["success"], true, "{person}");
+                        let bot = send(
+                        &input_handler,
+                        json!({"id":"q2","type":"follow_up","message":"automatic","clientMessageId":"bot-input"}),
+                    )
+                    .await;
+                        assert_eq!(bot["success"], true, "{bot}");
+
+                        // The Stop keeps only the person's input and names it.
+                        let stop_line =
+                            json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}).to_string();
+                        let stopped = match handler.handle_input_line(&stop_line).await.expect("dispatch") {
+                            Some(line) => serde_json::from_str::<Value>(&line).expect("JSON response"),
+                            None => loop {
+                                let record = tokio::time::timeout(std::time::Duration::from_secs(10), out_rx.recv())
+                                    .await
+                                    .expect("the stop answered")
+                                    .expect("connection output open");
+                                if record["type"] == "response" && record["id"] == "stop" {
+                                    break record;
+                                }
+                            },
+                        };
+                        assert_eq!(stopped["success"], true, "{stopped}");
+                        assert_eq!(
+                            stopped["data"]["keptClientMessageIds"],
+                            json!(["kept-input"])
+                        );
+
+                        // The kept run starts with the person's text, ahead of the automatic input.
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            second_started.notified(),
+                        )
+                        .await
+                        .expect("the kept run started");
+                        tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+                            .await
+                            .expect("the kept run settles");
+                    };
+                    let (prompt_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        tokio::join!(prompt, control)
+                    })
+                    .await
+                    .expect("prompt and stop settle");
+                    assert!(prompt_result.is_ok(), "{prompt_result:?}");
+                    let state = send(&handler, json!({"id":"state","type":"get_state"})).await;
+                    assert_eq!(state["data"]["paused"], true);
+                    let texts = seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    assert_eq!(texts.len(), 2, "{texts:?}");
+                    assert!(texts[1].contains("run me next"), "{texts:?}");
+                    assert!(
+                        !texts.iter().any(|text| text.contains("automatic")),
+                        "{texts:?}"
+                    );
+                    input_handler.dispose().await;
+                    handler.dispose().await;
                 })
-                .unwrap_or_default();
-            seen.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(last_text);
-            if index == 1 {
-                second_started.notify_one();
-            }
-            let stream = maho_ai::types::AssistantMessageEventStream::assistant();
-            let message =
-                maho_ai::providers::faux::faux_assistant_message("answered", Default::default());
-            stream.push(maho_ai::types::AssistantMessageEvent::Start {
-                partial: message.clone(),
-            });
-            stream.push(maho_ai::types::AssistantMessageEvent::Done {
-                reason: maho_ai::types::DoneReason::Stop,
-                message,
-            });
-            stream
         })
-    };
-
-    let temp = tempfile::tempdir().expect("root");
-    let session = make_session(temp.path()).await;
-    session.agent().set_stream_function(stream_fn);
-    let handler = RpcConnectionHandler::create(
-        session.clone(),
-        Arc::new(|_| {}),
-        vec!["interactive_user".to_owned(), "person_inputs".to_owned()],
-    )
-    .await;
-    let info = send(&handler, json!({"id":"info","type":"get_protocol_info"})).await;
-    assert!(
-        info["data"]["capabilities"]
-            .as_array()
-            .is_some_and(|capabilities| capabilities
-                .iter()
-                .any(|value| value == "stop_keep_person_queued"))
-    );
-
-    // The first turn starts and hangs on its provider call.
-    let first_started = {
-        let calls = calls.clone();
-        async move {
-            while calls.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        }
-    };
-    let prompt = {
-        let handler = &handler;
-        tokio::spawn(async move {
-            let _ = handler
-                .handle_input_line(
-                    &json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
-                        .to_string(),
-                )
-                .await;
-        })
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(10), first_started)
-        .await
-        .expect("the first turn started");
-
-    // The person's input queues behind the running turn; the bot's does too, unmarked.
-    let person = send(
-        &handler,
-        json!({"id":"q1","type":"follow_up","message":"run me next","clientMessageId":"kept-input","origin":"person"}),
-    )
-    .await;
-    assert_eq!(person["success"], true, "{person}");
-    let bot = send(
-        &handler,
-        json!({"id":"q2","type":"follow_up","message":"automatic","clientMessageId":"bot-input"}),
-    )
-    .await;
-    assert_eq!(bot["success"], true, "{bot}");
-
-    // The Stop keeps only the person's input and names it.
-    let stopped = send(
-        &handler,
-        json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}),
-    )
-    .await;
-    assert_eq!(stopped["success"], true, "{stopped}");
-    assert_eq!(
-        stopped["data"]["keptClientMessageIds"],
-        json!(["kept-input"])
-    );
-
-    // The kept run starts with the person's text, ahead of the automatic input.
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        second_started.notified(),
-    )
-    .await
-    .expect("the kept run started");
-    tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
-        .await
-        .expect("the kept run settles");
-    let _ = prompt.await;
-    let state = send(&handler, json!({"id":"state","type":"get_state"})).await;
-    assert_eq!(state["data"]["paused"], true);
-    let texts = seen
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    assert_eq!(texts.len(), 2, "{texts:?}");
-    assert!(texts[1].contains("run me next"), "{texts:?}");
-    assert!(
-        !texts.iter().any(|text| text.contains("automatic")),
-        "{texts:?}"
-    );
-    handler.dispose().await;
+        .unwrap()
+        .join()
+        .unwrap();
 }

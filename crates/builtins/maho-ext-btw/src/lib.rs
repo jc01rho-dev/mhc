@@ -168,7 +168,7 @@ impl Extension for Btw {
                 if let Some(unsubscribe)=unsubscribe{unsubscribe();}
             }
             let outcome=async{
-                let resolved=tokio::select!{biased;()=signal.cancelled()=>return Err(ExtensionFailure::new("Side query cancelled")),auth=ctx.model_registry.get_api_key_and_headers(&model)=>auth};
+                let resolved=tokio::select!{biased;()=signal.cancelled()=>return Err(ExtensionFailure::new("Side query cancelled")),auth=ctx.model_registry.get_api_key_and_headers_for_session(&model,ctx.session_manager.session_id())=>auth};
                 let auth=match resolved{
                     Ok(auth)=>auth,
                     Err(error)=>{

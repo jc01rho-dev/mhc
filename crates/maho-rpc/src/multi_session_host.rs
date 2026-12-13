@@ -161,11 +161,15 @@ pub struct HostCoreOptions {
     /// observer in tests, the process exit (79) by default.
     pub on_telemetry_containment_lost: Option<crate::host_telemetry_delivery::ContainmentObserver>,
 }
+type SessionBindings = tokio::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<crate::session_binding::RpcSessionBinding>>,
+>;
+
 /// Process-local lifecycle owner for multi-session RPC runtimes (senpi's `createHostCore`
 /// result): one registry, one binding per session, and one event fanout every connection is
 /// registered with (senpi `SessionEventWriter`'s `SessionEventFanout`).
 pub struct HostCore {
-    pub registry: tokio::sync::Mutex<crate::session_registry::RpcSessionRegistry>,
+    pub registry: std::sync::Arc<tokio::sync::Mutex<crate::session_registry::RpcSessionRegistry>>,
     pub default_writer: std::sync::Arc<crate::session_event_writer::SessionWriterActor>,
     pub attachments:
         std::sync::Arc<std::sync::Mutex<crate::session_command_router::ConnectionAttachments>>,
@@ -187,12 +191,7 @@ pub struct HostCore {
     /// The client each connection declared with `set_client_info { client_id }` (senpi#6443): two connections of one
     /// client share an id. A connection that named none is its own client, as it was without the capability.
     client_ids: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-    bindings: tokio::sync::Mutex<
-        std::collections::BTreeMap<
-            String,
-            std::sync::Arc<crate::session_binding::RpcSessionBinding>,
-        >,
-    >,
+    bindings: std::sync::Arc<SessionBindings>,
     options: HostCoreOptions,
     /// Resolved `--tool-runtime` (senpi `MultiSessionHostOptions.toolRuntime`); absent means `in-process`.
     /// Advertised as `tool_runtime:<value>`.
@@ -407,9 +406,12 @@ impl HostCore {
                 }
             }));
         Self {
-            registry: tokio::sync::Mutex::new(
-                crate::session_registry::RpcSessionRegistry::default(),
-            ),
+            // Each installed runtime's swap hook reconciles its entry through this lock (senpi#6484).
+            registry: std::sync::Arc::new_cyclic(|registry| {
+                tokio::sync::Mutex::new(
+                    crate::session_registry::RpcSessionRegistry::following_swaps(registry),
+                )
+            }),
             default_writer,
             attachments: Default::default(),
             fanout,
@@ -421,7 +423,7 @@ impl HostCore {
             pending_capabilities: Default::default(),
             opens_by_connection: Default::default(),
             client_ids: Default::default(),
-            bindings: tokio::sync::Mutex::new(std::collections::BTreeMap::new()),
+            bindings: Default::default(),
             options,
             tool_runtime: crate::host_capabilities::ToolRuntimeKind::InProcess,
             handoff_enabled: std::sync::atomic::AtomicBool::new(false),
@@ -1174,6 +1176,10 @@ impl HostCore {
     }
     /// Routes one session record through the fanout (senpi `SessionEventWriter.enqueue`).
     fn route(&self, session_id: &str, owner: Option<&str>, record: serde_json::Value) {
+        // senpi#6545: a session's own answer counts as taken too, so a handler failing after it is not answered twice.
+        if record["type"] == "response" {
+            self.answered.taken(owner, record["id"].as_str());
+        }
         route_session_record(
             &self.fanout,
             &self.default_writer,
@@ -1339,6 +1345,7 @@ impl HostCore {
             hub.stream.forget(session_id);
         }
         self.presenters.dispose_session(session_id);
+        self.answerers.forget_session(session_id);
         self.fanout
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3162,7 +3169,7 @@ impl HostCore {
                                     job: None,
                                 },
                                 worker.command(
-                                    value.clone(),
+                                    crate::prompt_answerer::without_answer_key(&value).into_owned(),
                                     connection.map(str::to_owned),
                                     self.declared_roles(connection),
                                 ),
@@ -3185,6 +3192,24 @@ impl HostCore {
                 if let Some(entry) = self.registry.lock().await.get_mut(&session_id) {
                     entry.last_command_at = crate::connection_handler::now_ms();
                 }
+                // senpi#6495 `reserveSwitchTarget`: a switch onto a file another handle of this host holds (open,
+                // opening or closing) is refused before anything is replaced. The memory-only refusal above stands
+                // first (50d042c49a): an unpersisted session switches onto no file at all.
+                let _switch_target =
+                    match self.reserve_switch_target(&session_id, &command.body).await {
+                        Ok(reserved) => reserved,
+                        Err(refusal) => {
+                            self.refuse(
+                                connection,
+                                command.id.clone(),
+                                "switch_session",
+                                &refusal.code,
+                                refusal.detail.unwrap_or_else(|| serde_json::json!({})),
+                                Some(session_id),
+                            );
+                            return Ok(());
+                        }
+                    };
                 let binding = self.bindings.lock().await.get(&session_id).cloned();
                 // Every routed command runs inside its session's attribution scope (senpi router
                 // `handle`) and its connection's scope, so a response reaches only its requester.
@@ -3825,6 +3850,27 @@ impl HostCore {
                 .is_some_and(|entry| entry.profile.memory_only),
         }
     }
+    /// senpi#6495: reserves the file a routed `switch_session` names (nothing for any other command), given back when
+    /// the returned target drops.
+    async fn reserve_switch_target(
+        &self,
+        session_id: &str,
+        body: &crate::rpc_types::RpcCommandBody,
+    ) -> Result<Option<SwitchTarget>, crate::session_registry::RpcSessionRegistryError> {
+        let crate::rpc_types::RpcCommandBody::SwitchSession { session_path, .. } = body else {
+            return Ok(None);
+        };
+        let key = self
+            .registry
+            .lock()
+            .await
+            .reserve_switch_target(session_id, session_path)?;
+        Ok(key.map(|key| SwitchTarget {
+            registry: std::sync::Arc::clone(&self.registry),
+            handle: session_id.to_owned(),
+            key,
+        }))
+    }
     /// The durable id (the session file's header id) of an opened handle, from either runtime's registry.
     async fn opened_durable_session_id(&self, handle: Option<&str>) -> Option<String> {
         let handle = handle?;
@@ -4217,7 +4263,6 @@ impl HostCore {
                             .as_ref()
                             .and_then(serde_json::Value::as_str)
                             .map(str::to_owned),
-                        designated_answerer: *designated_answerer,
                         browser_engine: browser_engine
                             .as_ref()
                             .and_then(serde_json::Value::as_str)
@@ -4311,6 +4356,7 @@ impl HostCore {
                 .open_worker_session(&workers, connection, profile, retain, overlay, attach_only)
                 .await;
         }
+        let designated_answerer = profile.designated_answerer;
         // senpi `attachToOpenSession`: a path still opening is waited on (bounded, this waiter only) with no
         // registry lock held, then admitted again so the reopen attaches to the session it opened.
         let admitted = loop {
@@ -4739,6 +4785,7 @@ impl HostCore {
         attach_only: bool,
     ) -> Result<serde_json::Value, OpenRefusal> {
         let requested = profile.clone();
+        let designated_answerer = profile.designated_answerer;
         let opened = workers
             .open_session(
                 profile,
@@ -4899,10 +4946,21 @@ impl HostCore {
         let state = worker
             .snapshot()
             .map_or_else(|| serde_json::json!({}), |snapshot| snapshot.state);
+        // senpi#7572: a worker run's opener becomes its answerer exactly as an in-process run's does, so the
+        // answerer gate in front of the worker has a run to admit against; the reply carries the key once.
+        if !attached {
+            self.answerers.open(
+                &handle,
+                connection,
+                designated_answerer
+                    .unwrap_or(crate::prompt_answerer::DESIGNATED_ANSWERER_BY_DEFAULT),
+            );
+        }
         let mut data = serde_json::json!({"sessionId":handle,"state":state});
         if attached {
             data["attached"] = true.into();
         }
+        self.extend_answerer_reply(&mut data, &handle, connection, None);
         self.publish_status(
             &handle,
             if attached { "attach" } else { "open" },
@@ -5164,21 +5222,18 @@ impl HostCore {
                     .or_else(|| self.public_socket.get().cloned()),
             )
             .await
-            .with_answerers(
-                std::sync::Arc::clone(&self.answerers),
-                std::sync::Arc::new({
-                    let core = std::sync::Arc::clone(self);
-                    let session_id = session_id.to_owned();
-                    move |connection: Option<&str>| {
-                        connection.is_none_or(|connection| {
-                            core.attachments
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .owns(Some(connection), &session_id)
-                        })
-                    }
-                }),
-            ),
+            .with_answerers(std::sync::Arc::clone(&self.answerers), {
+                let attachments = self.attachments.clone();
+                let session_id = session_id.to_owned();
+                std::sync::Arc::new(move |connection: Option<&str>| {
+                    connection.is_none_or(|connection| {
+                        attachments
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .owns(Some(connection), &session_id)
+                    })
+                }) as std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>
+            }),
         );
         // senpi session-binding.ts: `writeStructured` only when `structuredLaneEnabled()`.
         if crate::structured_session_records::structured_lane_enabled()
@@ -6749,12 +6804,12 @@ impl crate::session_release::SessionReleasePort for HostReleasePort<'_> {
             ))
                 as std::sync::Arc<dyn crate::session_release_interrupt::ReleasableSession>
         });
-        let session_path = entry.session_path.clone().or_else(|| {
-            entry
-                .runtime
-                .as_ref()
-                .and_then(|runtime| runtime.session().session_file())
-        });
+        // The file of the session this release acts on, read from that session and never from the host's record of the
+        // handle (senpi#6484): the answer, the staged state and the teardown name what was sealed.
+        let session_path = entry
+            .runtime
+            .as_ref()
+            .and_then(|runtime| runtime.session().session_file());
         Ok(crate::session_release::ReleaseEntry {
             open: entry.close.state == crate::session_registry::RpcSessionState::Open,
             session,
@@ -6864,7 +6919,6 @@ impl crate::session_unload::SessionUnloadPort for HostUnloadPort<'_> {
                 .with_entry(session_id, |entry| crate::session_unload::UnloadEntry {
                     open: entry.close.state == crate::session_registry::RpcSessionState::Open,
                     session: None,
-                    session_path: entry.session_path.clone(),
                 })
                 .ok_or_else(|| crate::rpc_types::RPC_ERROR_UNKNOWN_SESSION.to_owned());
         }
@@ -6891,7 +6945,6 @@ impl crate::session_unload::SessionUnloadPort for HostUnloadPort<'_> {
         Ok(crate::session_unload::UnloadEntry {
             open: entry.close.state == crate::session_registry::RpcSessionState::Open,
             session,
-            session_path: entry.session_path.clone(),
         })
     }
     fn other_requests(&self, session_id: &str) -> usize {
@@ -6927,6 +6980,25 @@ fn replaces_session(command: &serde_json::Value) -> bool {
         command["type"].as_str(),
         Some("new_session" | "switch_session" | "fork" | "clone" | "import_jsonl")
     )
+}
+/// The file a routed `switch_session` reserved (senpi#6495). Dropped once the command and the sync after it are done,
+/// on every way out of them, it gives the reservation back unless the switch left the entry on that file.
+struct SwitchTarget {
+    registry: std::sync::Arc<tokio::sync::Mutex<crate::session_registry::RpcSessionRegistry>>,
+    handle: String,
+    key: String,
+}
+impl Drop for SwitchTarget {
+    fn drop(&mut self) {
+        let (handle, key) = (
+            std::mem::take(&mut self.handle),
+            std::mem::take(&mut self.key),
+        );
+        crate::session_registry::when_unlocked(
+            std::sync::Arc::clone(&self.registry),
+            move |registry| registry.give_back_switch_target(&handle, &key),
+        );
+    }
 }
 /// A worker session's live launch choices, from its last snapshot (senpi#7380 `liveChoices`).
 fn worker_live_choices(
@@ -7080,6 +7152,7 @@ impl AnsweredRequests {
         })
     }
     /// Whether the watched request already took an answer (asked by the one place that answers a throw).
+    #[cfg(test)]
     fn answered(&self, watch: &AnsweredWatch<'_>) -> bool {
         lock(&self.watching)
             .iter()
@@ -8644,6 +8717,303 @@ mod handoff_tests {
         assert_eq!(parked["reason"], "unloaded");
         assert_eq!(parked["sessionPath"], canonical.as_str());
         assert!(!core.has_session(&session_id).await);
+    }
+    // senpi#6484 (e657be5a20): a release and an unload answer the file and id of the session they acted on, read from
+    // that session and never from the host's stored record of the handle.
+    #[tokio::test]
+    async fn release_and_unload_answer_the_session_they_acted_on_not_the_stored_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let mut opened = Vec::new();
+        for name in ["released", "unloaded"] {
+            let path = temp
+                .path()
+                .join(format!("{name}.jsonl"))
+                .to_string_lossy()
+                .into_owned();
+            core.handle(
+                Some("c"),
+                &serde_json::json!({"id":name,"type":"open_session","cwd":cwd,"sessionPath":path})
+                    .to_string(),
+            )
+            .await
+            .unwrap();
+            let handle = reply_to(&mut client, name).await["data"]["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut registry = core.registry.lock().await;
+            let entry = registry.get_mut(&handle).unwrap();
+            let runtime = entry.runtime.clone().unwrap();
+            // The stored record names another file and id: a reader that trusted it would answer them.
+            entry.session_path = Some("/stale/record.jsonl".into());
+            entry.durable_session_id = Some("stale-record".into());
+            drop(registry);
+            opened.push((
+                handle,
+                runtime.session().session_file().unwrap(),
+                runtime.session().session_id(),
+            ));
+        }
+        let (released, released_file, released_id) = &opened[0];
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"r","type":"release_session","sessionId":released,"reason":"takeover"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let answer = reply_to(&mut client, "r").await;
+        assert_eq!(answer["success"], true, "{answer}");
+        assert_eq!(answer["data"]["session_path"], released_file.as_str());
+        assert_eq!(answer["data"]["session_id"], released_id.as_str());
+        let (unloaded, unloaded_file, _) = &opened[1];
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"u","type":"unload_session","sessionId":unloaded}).to_string(),
+        )
+        .await
+        .unwrap();
+        let answer = reply_to(&mut client, "u").await;
+        assert_eq!(answer["data"]["outcome"], "unloaded", "{answer}");
+        assert_eq!(answer["data"]["sessionPath"], unloaded_file.as_str());
+    }
+    /// Opens `name` at its own file under `dir` and answers its handle.
+    async fn open_at(
+        core: &std::sync::Arc<HostCore>,
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        dir: &std::path::Path,
+        name: &str,
+    ) -> String {
+        let path = dir
+            .join(format!("{name}.jsonl"))
+            .to_string_lossy()
+            .into_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":name,"type":"open_session","cwd":dir.to_string_lossy(),"sessionPath":path})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        reply_to(client, name).await["data"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    /// The runtime behind `handle`.
+    async fn runtime_of(
+        core: &HostCore,
+        handle: &str,
+    ) -> std::sync::Arc<maho_core::agent_session_runtime::AgentSessionRuntime> {
+        core.registry
+            .lock()
+            .await
+            .get(handle)
+            .and_then(|entry| entry.runtime.clone())
+            .unwrap()
+    }
+    /// The host's stored record of `handle`: what a release, an unload and a park read.
+    async fn stored_record(core: &HostCore, handle: &str) -> (Option<String>, Option<String>) {
+        let registry = core.registry.lock().await;
+        let entry = registry.get(handle).unwrap();
+        (entry.session_path.clone(), entry.durable_session_id.clone())
+    }
+    // senpi#6484 (9e9bea30ab): the host's record of a handle follows the session running behind it in the step that
+    // swaps it. The replacement is driven on the session itself, so no host command syncs the record afterwards.
+    #[tokio::test]
+    async fn the_record_of_a_handle_follows_an_in_place_replacement_at_the_swap() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let runtime = runtime_of(&core, &handle).await;
+        let before = runtime.session().session_id();
+
+        assert!(runtime.session().new_session(None).await.unwrap());
+
+        let next_id = runtime.session().session_id();
+        assert_ne!(next_id, before);
+        assert_eq!(
+            stored_record(&core, &handle).await,
+            (runtime.session().session_file(), Some(next_id))
+        );
+    }
+    // senpi#6484 rpc-release-after-replacement.test.ts: a release after `new_session` seals the new session's file, not
+    // the replaced one, and answers that file and id.
+    #[tokio::test]
+    async fn a_release_after_a_replacement_seals_and_names_the_new_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let runtime = runtime_of(&core, &handle).await;
+        let old_file = runtime.session().session_file().unwrap();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"n","type":"new_session","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_to(&mut client, "n").await["success"], true);
+        let (next_file, next_id) = (
+            runtime.session().session_file().unwrap(),
+            runtime.session().session_id(),
+        );
+        assert_ne!(next_file, old_file);
+
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"r","type":"release_session","sessionId":handle,"reason":"takeover"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+
+        let answer = reply_to(&mut client, "r").await;
+        assert_eq!(answer["success"], true, "{answer}");
+        assert_eq!(answer["data"]["session_path"], next_file.as_str());
+        assert_eq!(answer["data"]["session_id"], next_id.as_str());
+        let sealed = |file: &str| {
+            maho_core::session_manager::load_entries_from_file(file)
+                .iter()
+                .any(|entry| {
+                    entry["customType"] == crate::session_release::SESSION_RELEASED_ENTRY_TYPE
+                })
+        };
+        assert!(sealed(&next_file));
+        assert!(!sealed(&old_file));
+    }
+    /// Sends `switch_session` for `handle` onto `path` and answers the reply.
+    async fn switch(
+        core: &std::sync::Arc<HostCore>,
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        handle: &str,
+        path: &str,
+    ) -> serde_json::Value {
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"sw","type":"switch_session","sessionId":handle,"sessionPath":path})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        reply_to(client, "sw").await
+    }
+    // senpi 6495-switch-onto-held-file.test.ts (d7bd601bd2): a switch onto a session file another handle of this host
+    // holds is refused session_path_in_use before anything is replaced, and both handles keep their sessions.
+    #[tokio::test]
+    async fn a_switch_onto_a_file_another_handle_holds_is_refused_before_anything_is_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let a = open_at(&core, &mut client, temp.path(), "held-a").await;
+        let b = open_at(&core, &mut client, temp.path(), "held-b").await;
+        let (record_a, record_b) = (
+            stored_record(&core, &a).await,
+            stored_record(&core, &b).await,
+        );
+        let a_file = runtime_of(&core, &a)
+            .await
+            .session()
+            .session_file()
+            .unwrap();
+
+        let answer = switch(&core, &mut client, &b, &a_file).await;
+
+        assert_eq!(answer["success"], false, "{answer}");
+        assert_eq!(answer["error"], "session_path_in_use");
+        assert_eq!(answer["errorCode"], "session_path_in_use");
+        assert_eq!(
+            answer["errorData"],
+            serde_json::json!({"reason": "held_by_another_handle"})
+        );
+        assert_eq!(stored_record(&core, &a).await, record_a);
+        assert_eq!(stored_record(&core, &b).await, record_b);
+        assert_eq!(
+            Some(runtime_of(&core, &b).await.session().session_id()),
+            record_b.1
+        );
+    }
+    // senpi 6495-switch-onto-held-file.test.ts: a switch onto a file no handle holds still switches, and the record of
+    // the handle names that file at once.
+    #[tokio::test]
+    async fn a_switch_onto_a_file_no_handle_holds_moves_the_record_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let other = temp.path().join("other.jsonl");
+        let header = serde_json::json!({"type":"session","version":3,"id":"other-session","timestamp":"2026-12-08T00:00:00.000Z","cwd":temp.path().to_string_lossy()});
+        std::fs::write(&other, format!("{header}\n")).unwrap();
+
+        let answer = switch(&core, &mut client, &handle, &other.to_string_lossy()).await;
+
+        assert_eq!(answer["success"], true, "{answer}");
+        let runtime = runtime_of(&core, &handle).await;
+        assert_eq!(runtime.session().session_id(), "other-session");
+        assert_eq!(
+            stored_record(&core, &handle).await,
+            (
+                runtime.session().session_file(),
+                Some("other-session".to_owned())
+            )
+        );
+    }
+    // senpi#6495: a switch that fails gives back the file it reserved, so a later open of that file is not refused.
+    #[tokio::test]
+    async fn a_failed_switch_gives_back_the_file_it_reserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let missing = temp.path().join("missing.jsonl");
+
+        let answer = switch(&core, &mut client, &handle, &missing.to_string_lossy()).await;
+
+        assert_eq!(answer["success"], false, "{answer}");
+        assert_ne!(answer["errorCode"], "session_path_in_use");
+        let opened = open_at(&core, &mut client, temp.path(), "missing").await;
+        assert_ne!(opened, handle);
+        assert_eq!(
+            stored_record(&core, &handle).await.0,
+            runtime_of(&core, &handle).await.session().session_file()
+        );
+    }
+    // senpi 50d042c49a: an unpersisted session switches onto no file at all, so that refusal stands before the held-file
+    // check, even for a file another handle holds.
+    #[tokio::test]
+    async fn an_unpersisted_sessions_switch_onto_a_held_file_is_refused_as_not_persisted() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let held = open_at(&core, &mut client, temp.path(), "held").await;
+        let held_file = runtime_of(&core, &held)
+            .await
+            .session()
+            .session_file()
+            .unwrap();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"m","type":"open_session","cwd":temp.path().to_string_lossy(),"persistence":"none"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let memory_only = reply_to(&mut client, "m").await["data"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let answer = switch(&core, &mut client, &memory_only, &held_file).await;
+
+        assert_eq!(
+            answer["errorCode"],
+            crate::session_persistence::RPC_ERROR_SESSION_NOT_PERSISTED,
+            "{answer}"
+        );
     }
     // senpi session-router-routing.ts `find_session` (senpi#6429): the router answers a durable-id lookup from its own
     // agent directory, with no session involved, refuses a request without the id, and advertises the capability.

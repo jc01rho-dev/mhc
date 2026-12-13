@@ -718,6 +718,7 @@ pub async fn run_eval_cell(
             result=&mut result_rx=>break result.map_err(|_|"Eval execution task ended without a result".to_string())?,
             changed=detached.wait_for(|detached|*detached)=>{
                 changed.map_err(|_|"Eval detach signal closed".to_string())?;
+                register_detached_cell_job(&options, &invocation, &manager, &cell);
                 let manager=manager.lock().expect("cell manager lock");
                 break Ok(result_after_detach(&manager.peek(&invocation.cell_id)?,&invocation.input,manager.live_cells(None,Some(&invocation.cell_id)).len()));
             }

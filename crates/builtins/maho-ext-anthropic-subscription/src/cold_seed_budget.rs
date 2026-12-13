@@ -193,6 +193,80 @@ pub fn cold_seed_overflow(
     (calibrated > context_window).then(|| ColdSeedOverflowError::new(calibrated, context_window))
 }
 
+/// What the request carries on every turn however much history is compacted away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixedOverheadBreakdown {
+    pub system_prompt_tokens: u64,
+    pub tool_schema_tokens: u64,
+    pub total_tokens: u64,
+}
+
+/// `FixedOverheadOverflowError`: the system prompt and tool schemas alone exceed the model window. Compaction cannot
+/// reduce them, so the turn carries the no-retry marker and states its cause (senpi#8071).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedOverheadOverflowError {
+    pub estimated_tokens: u64,
+    pub context_window: u64,
+    pub breakdown: FixedOverheadBreakdown,
+}
+
+impl std::fmt::Display for FixedOverheadOverflowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}Fixed request overhead (system prompt ~{} tokens + tool schemas ~{} tokens = about {} tokens) exceeds the model context window ({} tokens); compaction cannot reduce it. Disable unused tools or connectors, reduce the system prompt, or switch to a model with a larger context window.",
+            crate::failover::TURN_RETRY_SUPPRESSION_PREFIX,
+            self.breakdown.system_prompt_tokens,
+            self.breakdown.tool_schema_tokens,
+            self.estimated_tokens,
+            self.context_window
+        )
+    }
+}
+
+impl std::error::Error for FixedOverheadOverflowError {}
+
+/// `estimateFixedOverheadTokens`: system prompt and tool schemas at bytes/4.
+pub fn estimate_fixed_overhead_tokens(
+    system_prompt: Option<&str>,
+    tools: Option<&Value>,
+) -> FixedOverheadBreakdown {
+    let tools = tools.map_or_else(|| "[]".to_owned(), |tools| tools.to_string());
+    let system_prompt_bytes = system_prompt.unwrap_or_default().len();
+    let per_token = UTF8_BYTES_PER_TOKEN_FLOOR;
+    FixedOverheadBreakdown {
+        system_prompt_tokens: system_prompt_bytes.div_ceil(per_token) as u64,
+        tool_schema_tokens: tools.len().div_ceil(per_token) as u64,
+        total_tokens: (system_prompt_bytes + tools.len()).div_ceil(per_token) as u64,
+    }
+}
+
+/// `fixedOverheadOverflow`: the refusal for a request whose fixed overhead cannot fit the calibrated window.
+pub fn fixed_overhead_overflow(
+    context_window: u64,
+    system_prompt: Option<&str>,
+    tools: Option<&Value>,
+    calibration: f64,
+) -> Option<FixedOverheadOverflowError> {
+    if context_window == 0 {
+        return None;
+    }
+    let breakdown = estimate_fixed_overhead_tokens(system_prompt, tools);
+    let scale = calibration.max(1.0);
+    let system_prompt_tokens = (breakdown.system_prompt_tokens as f64 * scale).ceil() as u64;
+    let tool_schema_tokens = (breakdown.tool_schema_tokens as f64 * scale).ceil() as u64;
+    let total_tokens = system_prompt_tokens + tool_schema_tokens;
+    (total_tokens > context_window).then_some(FixedOverheadOverflowError {
+        estimated_tokens: total_tokens,
+        context_window,
+        breakdown: FixedOverheadBreakdown {
+            system_prompt_tokens,
+            tool_schema_tokens,
+            total_tokens,
+        },
+    })
+}
+
 pub fn mark_cold_seed_overflow(
     output: &mut AssistantMessage,
     context_window: u64,
@@ -254,6 +328,46 @@ mod tests {
     const WINDOW: u64 = 200_000;
     /// The calibration map is process-wide; the bounded-eviction case must not race the others.
     static CALIBRATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn fixed_overhead_over_the_window_is_refused_with_the_no_retry_marker_and_its_cause() {
+        let tools = json!([{"name": "big", "description": "x".repeat(4_000)}]);
+        let breakdown = estimate_fixed_overhead_tokens(Some(&"s".repeat(400)), Some(&tools));
+        assert_eq!(breakdown.system_prompt_tokens, 100);
+        assert!(breakdown.tool_schema_tokens > 1_000);
+        assert!(breakdown.total_tokens >= breakdown.tool_schema_tokens);
+        let refusal = fixed_overhead_overflow(1_000, Some(&"s".repeat(400)), Some(&tools), 1.0)
+            .expect("over the window");
+        assert_eq!(refusal.context_window, 1_000);
+        assert_eq!(
+            refusal.estimated_tokens,
+            breakdown.system_prompt_tokens + breakdown.tool_schema_tokens
+        );
+        let message = refusal.to_string();
+        assert!(message.starts_with(crate::failover::TURN_RETRY_SUPPRESSION_PREFIX));
+        let mut output = faux_assistant_message("", FauxAssistantMessageOptions::default());
+        output.stop_reason = StopReason::Error;
+        output.error_message = Some(message);
+        assert!(maho_ai::utils::overflow::is_non_recoverable_fixed_overhead_overflow(&output));
+        // A window that fits, no window, and a calibration that scales the estimate over the window.
+        assert_eq!(
+            fixed_overhead_overflow(100_000, Some("hi"), Some(&tools), 1.0),
+            None
+        );
+        assert_eq!(
+            fixed_overhead_overflow(0, Some("hi"), Some(&tools), 1.0),
+            None
+        );
+        assert!(
+            fixed_overhead_overflow(
+                breakdown.total_tokens + 1,
+                Some(&"s".repeat(400)),
+                Some(&tools),
+                2.0
+            )
+            .is_some()
+        );
+    }
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         CALIBRATION_LOCK
