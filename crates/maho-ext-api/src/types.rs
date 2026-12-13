@@ -4726,7 +4726,7 @@ pub trait ExtensionSessionActions: Send + Sync {
     /// The default implementation ignores the option and behaves as `set_active_tools`: it is for hosts that have
     /// no tool-selection policy (the test doubles). The production `AgentSession` host overrides it and applies the
     /// policy, so a host that does have one must override this method too.
-    fn set_active_tools_with_options((
+    fn set_active_tools_with_options(
         &self,
         names: Vec<String>,
         _options: SetActiveToolsOptions,
