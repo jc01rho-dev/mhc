@@ -1582,12 +1582,19 @@ mod tests {
         // baseline is read right before the second clear, so the admit, the open's rebind and the first clear's
         // removal are all already counted and only a record the second clear itself writes can move the count.
         let records_before_second_clear = clear_journal.records().len();
+        let phases_before_second_clear = clear_journal.phases("move:m2:0");
         let cleared_again = clearing.record_cleared(Vec::new()).await;
         assert!(cleared_again.is_ok());
         assert_eq!(
             clear_journal.records().len(),
             records_before_second_clear,
-            "the second clear journals nothing"
+            "the second clear journals nothing; phases of move:m2:0 before {phases_before_second_clear:?}, after {:?}",
+            clear_journal.phases("move:m2:0")
+        );
+        assert_eq!(
+            clear_journal.phases("move:m2:0"),
+            phases_before_second_clear,
+            "the second clear writes no phase for move:m2:0"
         );
         let again_restored = Arc::new(Mutex::new(Vec::new()));
         let again = inputs_with_restore(
