@@ -109,6 +109,9 @@ impl SelectorCooldowns {
             return stated;
         }
         let message = failure.error_message.unwrap_or_default().to_lowercase();
+        // senpi#4712: a pool refusal's account names are display-only, so they pick no duration either.
+        let message = super::classification_text::fallback_classification_text(Some(&message))
+            .map_or_else(String::new, |text| text.into_owned());
         for (index, (pattern, duration)) in self.patterns.iter().enumerate() {
             if pattern.is_match(&message) {
                 return duration

@@ -11163,6 +11163,12 @@ impl AgentSession {
     ) -> bool {
         self.model().provider == "anthropic-subscription"
             && message.error_message.as_deref().is_some_and(|error| {
+                // senpi#4712: a pool refusal's account names are display-only, so they are never read here.
+                let classified =
+                    crate::retry_fallback::classification_text::fallback_classification_text(Some(
+                        error,
+                    ));
+                let error = classified.as_deref().unwrap_or_default();
                 error.contains("Lock file is already being held") || error == "invalid_request"
             })
     }
@@ -11411,6 +11417,11 @@ impl AgentSession {
 
     /// `_getProviderRetryDelayMs`.
     fn get_provider_retry_delay_ms(&self, error_message: &str) -> Option<u64> {
+        // senpi#4712: a pool refusal's account names are display-only, so no hint is read out of them.
+        let classified = crate::retry_fallback::classification_text::fallback_classification_text(
+            Some(error_message),
+        );
+        let error_message = classified.as_deref().unwrap_or_default();
         maho_ai::utils::retry_hint::parse_retry_after_ms_marker(error_message).or_else(|| {
             maho_ai::utils::retry_hint::extract_429_retry_after_ms(
                 &maho_ai::utils::retry_hint::RetryHintInput {
