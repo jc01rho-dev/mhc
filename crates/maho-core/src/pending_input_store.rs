@@ -50,6 +50,9 @@ pub enum PendingInputError {
     JournalInvalid { entry_id: String },
     /// A previous write may have landed without being synced; only a reopen can say what the journal holds.
     StoreUnavailable { cause: Box<PendingInputError> },
+    /// Recovery callbacks (dispatch, native finishes, `on_recovered`) ran after the journal replayed, but
+    /// one or more threw: reported as themselves, never as the store being unavailable (senpi#4045).
+    RecoveryCallbacksFailed { failures: Vec<String> },
     /// Any other journal failure (an I/O error, a test journal refusing a write).
     Journal(String),
     /// A client message id was reused for a different payload (the session layer turns it back into its own error).
@@ -65,6 +68,7 @@ impl PendingInputError {
             Self::JournalGap { .. } => "pending_input_journal_gap",
             Self::JournalInvalid { .. } => "pending_input_journal_invalid",
             Self::StoreUnavailable { .. } => "pending_input_store_unavailable",
+            Self::RecoveryCallbacksFailed { .. } => "pending_input_recovery_callbacks_failed",
             Self::Journal(_) => "pending_input_journal_error",
             Self::ClientMessageIdConflict { .. } => "client_message_id_conflict",
         }
@@ -93,6 +97,13 @@ impl fmt::Display for PendingInputError {
             Self::StoreUnavailable { .. } => f.write_str(
                 "Pending inputs are unavailable after a failed save; reopen the session to recover them.",
             ),
+            Self::RecoveryCallbacksFailed { failures } => {
+                if failures.len() == 1 {
+                    f.write_str(&failures[0])
+                } else {
+                    write!(f, "Pending-input recovery callbacks failed: {}", failures.join("; "))
+                }
+            }
             Self::Journal(message) => f.write_str(message),
             Self::ClientMessageIdConflict { client_message_id } => {
                 write!(f, "Client message id {client_message_id} was already used for a different message.")
@@ -440,14 +451,97 @@ impl PendingInputStore {
     async fn enter(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, PendingInputError> {
         let gate = self.gate.lock().await;
         if self.state().unavailable.is_some() {
-            // senpi#4045: the next command rebuilds under this same gate before it may reduce or append anything.
-            self.rebuild(true)
-                .await
-                .map_err(|error| PendingInputError::StoreUnavailable {
-                    cause: Box::new(error),
-                })?;
+            // senpi#4045: the next command recovers under this same gate before it may reduce or append
+            // anything; only a failed replay or fence is reported as the store being unavailable.
+            self.recover().await?;
         }
         Ok(gate)
+    }
+
+    /// Recovers the journal under the gate. Only a failed replay or fence is `StoreUnavailable`; once
+    /// the journal is recovered, every reconciliation callback runs even when an earlier one throws, so
+    /// a landed admission is always released, and the throws come back as themselves
+    /// (`RecoveryCallbacksFailed`), never wrapped (senpi#4045).
+    async fn recover(&self) -> Result<(), PendingInputError> {
+        // Upstream snapshots `recoveryEffects` before the replay, but a failed replay leaves the snapshot in
+        // place: the local `effects` is only taken (cleared from state) once the replay succeeds, so a failed
+        // replay or fence retries the same callbacks on the next recovery instead of dropping them.
+        let snapshot_effects = self.state().recovery_effects.clone();
+        let snapshot_finishes: Vec<RecoveredHook> = self
+            .state()
+            .recovery_finishes
+            .iter()
+            .map(|(_, finish)| finish.clone())
+            .collect();
+        if let Err(error) = self.rebuild(true).await {
+            // A failed replay or fence leaves the store unavailable; the armed callbacks stay armed for the
+            // next recovery attempt (the replay's `recover` branch is never reached, so nothing was cleared).
+            return Err(PendingInputError::StoreUnavailable {
+                cause: Box::new(error),
+            });
+        }
+        // The journal recovered: the armed callbacks leave the state here, under the same gate, and run
+        // exactly once from the snapshot; a failed replay returned above, so its callbacks stay armed for
+        // the next recovery attempt.
+        {
+            let mut state = self.state();
+            state.recovery_effects = None;
+            state.recovery_finishes.clear();
+        }
+        let callbacks = (snapshot_effects, snapshot_finishes);
+        let mut failures: Vec<String> = Vec::new();
+        if let Some(effects) = callbacks.0 {
+            for (decision, client_message_id) in effects {
+                let recovered = self.current(&client_message_id);
+                for effect in &decision.effects {
+                    match effect {
+                        PendingInputEffect::Dispatch { token } => {
+                            if recovered.as_ref().is_some_and(|input| {
+                                input
+                                    .attempt
+                                    .as_ref()
+                                    .is_some_and(|attempt| attempt.attempt_id == token.attempt_id)
+                            }) && let Some(dispatch) = &self.options.dispatch
+                            {
+                                let recovered_input = recovered.as_ref().expect("recovered");
+                                if let Err(error) =
+                                    catch_recovery(|| dispatch(token, recovered_input))
+                                {
+                                    failures.push(error);
+                                }
+                            }
+                        }
+                        PendingInputEffect::RestoreToDraft { text } => {
+                            if recovered
+                                .as_ref()
+                                .is_some_and(|input| input.phase == PendingInputPhase::Removed)
+                                && let Some(restore) = &self.options.restore_to_draft
+                                && let Err(error) = catch_recovery(|| restore(text))
+                            {
+                                failures.push(error);
+                            }
+                        }
+                        PendingInputEffect::Persist => {}
+                    }
+                }
+            }
+        }
+        let all: Vec<PendingInput> = self.state().inputs.values().cloned().collect();
+        for finish in &callbacks.1 {
+            if let Err(error) = catch_recovery(|| finish(&all)) {
+                failures.push(error);
+            }
+        }
+        if let Some(on_recovered) = &self.options.on_recovered
+            && let Err(error) = catch_recovery(|| on_recovered(&all))
+        {
+            failures.push(error);
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(PendingInputError::RecoveryCallbacksFailed { failures })
+        }
     }
 
     /// Replays the journal into the store; with `recover`, first appends a synced checkpoint (the last record's
@@ -512,70 +606,21 @@ impl PendingInputStore {
                 checkpoint = Some(record);
             }
         }
-        let (effects, finishes) = {
+        {
             let mut state = self.state();
-            state.inputs = inputs.clone();
+            state.inputs = inputs;
             state.cursor = cursor;
             if recover {
                 state.unavailable = None;
                 state.unsent_consumption.clear();
-                let finishes: Vec<RecoveredHook> = std::mem::take(&mut state.recovery_finishes)
-                    .into_iter()
-                    .map(|(_, finish)| finish)
-                    .collect();
-                (state.recovery_effects.take(), finishes)
-            } else {
-                (None, Vec::new())
             }
-        };
-        if !recover {
-            return Ok(());
         }
-        if let Some(record) = &checkpoint {
+        if recover && let Some(record) = &checkpoint {
             let published: Vec<PendingInput> = std::iter::once(&record.input)
                 .chain(record.batch.as_deref().unwrap_or(&[]))
                 .cloned()
                 .collect();
             self.publish(&published, record.cursor);
-        }
-        if let Some(effects) = effects {
-            for (decision, client_message_id) in effects {
-                let recovered = self.current(&client_message_id);
-                for effect in &decision.effects {
-                    match effect {
-                        PendingInputEffect::Dispatch { token } => {
-                            if recovered.as_ref().is_some_and(|input| {
-                                input
-                                    .attempt
-                                    .as_ref()
-                                    .is_some_and(|attempt| attempt.attempt_id == token.attempt_id)
-                            }) && let Some(dispatch) = &self.options.dispatch
-                            {
-                                dispatch(token, recovered.as_ref().expect("recovered"));
-                            }
-                        }
-                        PendingInputEffect::RestoreToDraft { text } => {
-                            if recovered
-                                .as_ref()
-                                .is_some_and(|input| input.phase == PendingInputPhase::Removed)
-                                && let Some(restore) = &self.options.restore_to_draft
-                            {
-                                restore(text);
-                            }
-                        }
-                        PendingInputEffect::Persist => {}
-                    }
-                }
-            }
-        }
-        {
-            let all: Vec<PendingInput> = inputs.clone().into_values().collect();
-            for finish in &finishes {
-                finish(&all);
-            }
-            if let Some(on_recovered) = &self.options.on_recovered {
-                on_recovered(&all);
-            }
         }
         Ok(())
     }
@@ -758,6 +803,31 @@ impl PendingInputStore {
             Some(report) => report(error),
             None => eprintln!("pending input listener failed: {error}"),
         }
+    }
+}
+
+/// Runs one recovery callback, converting a panic into the throw's own message so the remaining
+/// callbacks still run (upstream's per-callback try/catch; Rust hooks signal by panicking, not `Result`).
+/// The hook references cross the unwind boundary only for the call itself: the hooks are shared `Arc`
+/// values that take their inputs by reference, so a panic cannot leave them torn.
+fn catch_recovery<'a>(callback: impl UnwindSafeRef<'a>) -> Result<(), String> {
+    // `AssertUnwindSafe` is the standard way to state that: the closures capture only references
+    // into shared state (`Arc` hooks, immutable snapshots), never data a panic would corrupt.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback))
+        .map_err(|error| panic_message(error.as_ref()))
+}
+/// A closure the recovery hooks can be wrapped in: implemented for every `FnOnce`, so the bound
+/// above names the call, not the closure's captures (which are all shared references).
+trait UnwindSafeRef<'a>: FnOnce() + 'a {}
+impl<'a, F> UnwindSafeRef<'a> for F where F: FnOnce() + 'a {}
+
+fn panic_message(error: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = error.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = error.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_owned()
     }
 }
 
@@ -1507,5 +1577,169 @@ mod tests {
             "the retried checkpoint releases the input the consumption left marked delivered"
         );
         assert_eq!(projection(&store, "c-1").state, PendingInputState::Queued);
+    }
+
+    // senpi#4045 review: once the journal is recovered every reconciliation callback runs even when an
+    // earlier one throws, and a throwing callback is reported as itself, never as the store unavailable.
+    #[tokio::test]
+    async fn a_throwing_recovery_callback_is_reported_as_itself_and_releases_still_run() {
+        let inner = Arc::new(MemoryJournal::default());
+        let journal = Arc::new(ScriptedJournal::new(
+            inner.clone(),
+            VecDeque::from(vec![
+                AppendStep::Record,            // submit
+                AppendStep::LandThenUncertain, // reserve lands, told uncertain
+                AppendStep::Record,            // recovery checkpoint (last record replayed)
+            ]),
+        ));
+        let released: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let mut opts = options(journal, "live");
+        // Hooks are `Arc<dyn Fn>`: a throw is a panic; `catch_recovery` captures its message.
+        opts.dispatch = Some(Arc::new(|_: &DeliveryToken, _: &PendingInput| {
+            std::panic::panic_any("dispatch failed".to_owned());
+        }));
+        let sink = released.clone();
+        opts.on_recovered = Some(Arc::new(move |inputs: &[PendingInput]| {
+            if let Ok(mut sink) = sink.lock() {
+                sink.push(
+                    inputs
+                        .iter()
+                        .map(|input| input.client_message_id.clone())
+                        .collect(),
+                );
+            }
+        }));
+        let store = PendingInputStore::open(opts)
+            .await
+            .unwrap_or_else(|error| panic!("open: {error}"));
+        assert!(store.submit(submit_request()).await.is_ok());
+        let token = DeliveryToken {
+            owner_id: "owner".into(),
+            writer_generation: 1,
+            lifetime_id: "live".into(),
+            attempt_id: "a".into(),
+            client_message_id: "c-1".into(),
+        };
+        let reserve = store
+            .apply("c-1", PendingInputEvent::Reserve { token })
+            .await;
+        assert_eq!(
+            reserve.err().map(|error| error.code()),
+            Some("pending_input_append_uncertain"),
+            "the reserve landed but its sync was reported uncertain"
+        );
+        // Trigger recovery with a bare transaction (upstream's `store.transaction(async () => "ran")`):
+        // the replayed reserve's dispatch throws, but `on_recovered` still runs, and the failure comes
+        // back as itself rather than as the store being unavailable.
+        let recovered = store.transaction(async |_| "ran").await;
+        let error = recovered
+            .err()
+            .unwrap_or_else(|| panic!("recovery must surface the throwing callback"));
+        assert!(
+            !matches!(error, PendingInputError::StoreUnavailable { .. }),
+            "only a failed replay or fence is the store being unavailable, got {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "dispatch failed",
+            "a throwing callback is reported as itself (catch_recovery captured the panic)"
+        );
+        assert_eq!(
+            released.lock().map(|r| r.clone()).unwrap_or_default(),
+            vec![vec!["c-1".to_owned()]],
+            "the recovered admission is still released"
+        );
+        // The store itself recovered: a following transaction runs normally.
+        assert_eq!(
+            store.transaction(async |_| "ran").await,
+            Ok("ran"),
+            "the store is usable again after a callback failure"
+        );
+    }
+
+    // senpi#4045 review: a failed replay or fence leaves the armed callbacks in place for the next attempt.
+    #[tokio::test]
+    async fn a_failed_replay_keeps_the_recovery_callbacks_for_the_next_attempt() {
+        let inner = Arc::new(MemoryJournal::default());
+        let journal = Arc::new(ScriptedJournal::new(
+            inner.clone(),
+            VecDeque::from(vec![
+                AppendStep::Record,            // submit
+                AppendStep::LandThenUncertain, // reserve lands, told uncertain
+                AppendStep::Refuse, // first recovery checkpoint is refused (failed fence)
+                AppendStep::Record, // second recovery checkpoint lands
+            ]),
+        ));
+        let released: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let dispositions: Arc<Mutex<Vec<DeliveryToken>>> = Arc::default();
+        let mut opts = options(journal, "live");
+        let sink = dispositions.clone();
+        opts.dispatch = Some(Arc::new(move |token: &DeliveryToken, _: &PendingInput| {
+            if let Ok(mut sink) = sink.lock() {
+                sink.push(token.clone());
+            }
+        }));
+        let sink = released.clone();
+        opts.on_recovered = Some(Arc::new(move |inputs: &[PendingInput]| {
+            if let Ok(mut sink) = sink.lock() {
+                sink.push(
+                    inputs
+                        .iter()
+                        .map(|input| input.client_message_id.clone())
+                        .collect(),
+                );
+            }
+        }));
+        let store = PendingInputStore::open(opts)
+            .await
+            .unwrap_or_else(|error| panic!("open: {error}"));
+        assert!(store.submit(submit_request()).await.is_ok());
+        let token = DeliveryToken {
+            owner_id: "owner".into(),
+            writer_generation: 1,
+            lifetime_id: "live".into(),
+            attempt_id: "a".into(),
+            client_message_id: "c-1".into(),
+        };
+        let reserve = store
+            .apply(
+                "c-1",
+                PendingInputEvent::Reserve {
+                    token: token.clone(),
+                },
+            )
+            .await;
+        assert_eq!(
+            reserve.err().map(|error| error.code()),
+            Some("pending_input_append_uncertain")
+        );
+        // First recovery attempt: the checkpoint fence is refused, so only the store-unavailable error surfaces
+        // and no reconciliation runs yet.
+        let refused = store.apply("c-1", PendingInputEvent::Teardown).await;
+        assert_eq!(
+            refused.err().map(|error| error.code()),
+            Some("pending_input_store_unavailable")
+        );
+        assert!(
+            released.lock().map(|r| r.is_empty()).unwrap_or(false),
+            "no callback runs when the replay itself failed"
+        );
+        // Second attempt: the checkpoint lands and the same armed callbacks finally run exactly once.
+        assert!(
+            store
+                .apply("c-1", PendingInputEvent::Teardown)
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            dispositions.lock().map(|d| d.clone()).unwrap_or_default(),
+            vec![token],
+            "the replayed reserve is dispatched on the retried recovery"
+        );
+        assert_eq!(
+            released.lock().map(|r| r.clone()).unwrap_or_default(),
+            vec![vec!["c-1".to_owned()]],
+            "on_recovered runs exactly once, on the successful retry"
+        );
     }
 }

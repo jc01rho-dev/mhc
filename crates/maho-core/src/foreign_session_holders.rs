@@ -5,15 +5,17 @@ use std::path::Path;
 use crate::schedule::Result;
 use crate::session_holder_records::{SessionHolder, SessionHolderProbes, live_session_holders};
 
-/// Read only the header: checking admission must not load or mutate a transcript.
-fn session_id_from_file(session_file: &str) -> Result<Option<String>> {
+/// Read only the header: checking admission must not load or mutate a transcript. A path that does not exist names
+/// no id; any other failure (a directory where the path's parent should be, a permission denial) is an error the
+/// caller answers for itself, never a silent "no id" (senpi `sessionIdFromFile`, senpi#8102).
+pub fn session_id_from_file(session_file: &str) -> std::io::Result<Option<String>> {
     use std::io::BufRead;
     // Admission must not consume a pipe: its reader belongs to the session runtime.
     let metadata = match std::fs::metadata(session_file) {
         Ok(metadata) => metadata,
         // A path that does not yet exist is a new session, not a held resume.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error),
     };
     if !metadata.is_file() {
         return Ok(None);

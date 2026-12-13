@@ -21,3 +21,6 @@ mod sandbox;
 mod shell_parity;
 #[path = "tools.rs"]
 mod tools;
+
+#[path = "workspace_lints.rs"]
+mod workspace_lints;
