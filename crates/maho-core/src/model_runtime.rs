@@ -642,6 +642,13 @@ impl ModelsAuth for RuntimeAuth {
                 let Some(oauth) = &provider_auth.oauth else {
                     return Ok(None);
                 };
+                // A signed-out registration owns the provider like any stored credential, but
+                // serves no request (senpi#6884).
+                if maho_ai::auth::pool::slots::is_signed_out_registration(Some(
+                    &PooledCredential::from(Credential::OAuth(credential.clone())),
+                )) {
+                    return Ok(None);
+                }
                 return oauth
                     .check(&self.auth_context(), Some(credential), signal)
                     .await
@@ -867,7 +874,8 @@ impl ModelRuntime {
             .into_iter()
             .map(|p| (p.id().to_owned(), p))
             .collect();
-        let model_network_enabled = options.allow_model_network.unwrap_or(false);
+        let model_network_enabled =
+            model_network_allowed(options.allow_model_network, &crate::config::current_env());
         let model_refresh_timeout_ms = options.model_refresh_timeout_ms.unwrap_or(15_000);
         let runtime = Self {
             models: create_models(Some(CreateModelsOptions {
@@ -898,6 +906,40 @@ impl ModelRuntime {
         runtime.rebuild_providers();
         Ok(runtime)
     }
+    /// senpi `ModelRuntime.startBackgroundCatalogRefresh` (senpi#8097): refresh the catalogs over the network without
+    /// blocking the caller, so ids published after this build reach sessions without /login or /model. `OFFLINE`
+    /// (`--offline`) keeps it off. A refresh past the create-time timeout is reported on stderr and never fails the
+    /// caller. `None` when nothing was started (offline, or no async runtime to run it on).
+    pub fn start_background_catalog_refresh(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.start_background_catalog_refresh_in(&crate::config::current_env())
+    }
+
+    fn start_background_catalog_refresh_in(
+        &self,
+        env: &HashMap<String, String>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if crate::brand::env_value("OFFLINE", env).is_some() {
+            return None;
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let mut runtime = self.clone();
+        let timeout_ms = self.model_refresh_timeout_ms;
+        Some(handle.spawn(async move {
+            let refresh = runtime.refresh(ModelsRefreshOptions {
+                allow_network: Some(true),
+                ..Default::default()
+            });
+            if tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), refresh)
+                .await
+                .is_err()
+            {
+                crate::output_guard::maho_write_stderr(&format!(
+                    "Background model catalog refresh failed: timed out after {timeout_ms} ms\n"
+                ));
+            }
+        }))
+    }
+
     /// senpi `ModelRuntime.create`: construct, then (unless `refresh_on_create: false`) restore the
     /// stored catalogs and, when network is allowed and not `OFFLINE`, refresh them within the
     /// create-time timeout.
@@ -1212,7 +1254,9 @@ impl ModelRuntime {
                     snapshot.auth.remove(provider_id);
                 }
             }
-            if credential.is_some() {
+            if credential.as_ref().is_some_and(|credential| {
+                !crate::auth_storage::is_signed_out_registration(credential)
+            }) {
                 snapshot.stored_providers.insert(provider_id.to_owned());
             } else {
                 snapshot.stored_providers.remove(provider_id);
@@ -1361,7 +1405,11 @@ impl ModelRuntime {
                 label: None,
             };
         }
-        if self.credentials.get(id).is_some() {
+        if self
+            .credentials
+            .get(id)
+            .is_some_and(|credential| !crate::auth_storage::is_signed_out_registration(&credential))
+        {
             return AuthStatus {
                 ambient: false,
                 configured: true,
@@ -1611,6 +1659,7 @@ impl ModelRuntime {
         let id = normalize_provider_id(provider_id);
         let signal = maho_ai::utils::abort::operation_signal(options.signal);
         self.enqueue_credential_operation(&id, &signal, async {
+            let before = self.credentials.get(&id);
             self.logout_unsynchronized(
                 &id,
                 slot_id,
@@ -1619,6 +1668,8 @@ impl ModelRuntime {
                 },
             )
             .await?;
+            self.retire_signed_out_slot_health(&id, before.as_ref())
+                .await;
             self.synchronize_credential_state(&id, "logout", &signal)
                 .await
         })
@@ -1644,6 +1695,7 @@ impl ModelRuntime {
         )
         .is_some();
         self.enqueue_credential_operation(&id, &signal, async {
+            let before = self.credentials.get(&id);
             let result = if revoking {
                 self.models
                     .logout_with_options(
@@ -1665,11 +1717,31 @@ impl ModelRuntime {
                 .await?;
                 None
             };
+            self.retire_signed_out_slot_health(&id, before.as_ref())
+                .await;
             self.synchronize_credential_state(&id, "logout", &signal)
                 .await?;
             Ok(result)
         })
         .await
+    }
+
+    /// senpi `retireSignedOutSlotHealth`: a sign-out ends the accounts whose material it cleared, so
+    /// their pool health must not outlive the sign-in it judged (senpi#6644). Health is advisory: a
+    /// busy or unreadable state file never fails the sign-out.
+    async fn retire_signed_out_slot_health(
+        &self,
+        provider_id: &str,
+        before: Option<&serde_json::Value>,
+    ) {
+        let after = self.credentials.get(provider_id);
+        crate::credential_pool::state_store::retire_signed_out_slot_health(
+            self.pool_repository.path(),
+            provider_id,
+            before,
+            after.as_ref(),
+        )
+        .await;
     }
 
     /// senpi `setRuntimeApiKey`: a non-persistent key for this process (`--api-key`), then recompose
@@ -2912,6 +2984,12 @@ fn hold_permit(
     forwarded
 }
 
+/// senpi `envValue("OFFLINE") === undefined && options.allowModelNetwork === true`: a runtime fetches catalogs over the
+/// network only when the caller allows it and the process is not offline (senpi#8097).
+fn model_network_allowed(requested: Option<bool>, env: &HashMap<String, String>) -> bool {
+    requested == Some(true) && crate::brand::env_value("OFFLINE", env).is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3312,6 +3390,142 @@ mod tests {
         assert_eq!(stored["pinned"], raw["pinned"]);
         assert_eq!(stored["providerMetadata"], raw["providerMetadata"]);
         assert!(stored.get("env").is_none_or(serde_json::Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_registration_reports_unconfigured_also_after_a_restart() {
+        // Given: one signed-in OAuth account beside an API-key provider.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        let signed_in = serde_json::json!({
+            "chatgpt-subscription": {
+                "type": "oauth", "access": "access", "refresh": "refresh",
+                "expires": 4102444800000_i64
+            },
+            "openai": {"type": "api_key", "key": "sk-test-6884"}
+        });
+        std::fs::write(&auth_path, signed_in.to_string()).expect("auth.json");
+        // Registering only this provider keeps the availability pass to one provider, offline.
+        let chatgpt = maho_ai::providers::all::builtin_providers()
+            .expect("builtin providers")
+            .into_iter()
+            .find(|provider| provider.id() == "chatgpt-subscription")
+            .expect("chatgpt provider");
+        let open = || {
+            ModelRuntime::create_sync(CreateModelRuntimeOptions {
+                auth_path: Some(auth_path.clone()),
+                providers: Some(vec![chatgpt.clone()]),
+                refresh_on_create: Some(false),
+                ..Default::default()
+            })
+            .expect("runtime")
+        };
+        let runtime = open();
+        assert!(
+            runtime
+                .get_provider_auth_status("chatgpt-subscription")
+                .configured
+        );
+        assert!(
+            runtime
+                .check_auth("chatgpt-subscription", None)
+                .await
+                .expect("check")
+                .is_some()
+        );
+
+        // When: the provider is signed out, leaving its registration behind.
+        runtime
+            .credentials
+            .set(
+                "chatgpt-subscription",
+                Some(serde_json::json!({
+                    "type": "oauth", "access": "", "refresh": "", "expires": 0.0,
+                    "signedOut": true
+                })),
+            )
+            .expect("sign out");
+        assert!(
+            runtime.credentials.get("chatgpt-subscription").is_some(),
+            "the registration is retained"
+        );
+
+        // Then: the provider is unconfigured in this process and in a fresh one, and the api key
+        // provider is untouched.
+        for runtime in [runtime, open()] {
+            runtime
+                .get_available(None)
+                .await
+                .expect("availability pass");
+            assert!(
+                !runtime
+                    .get_provider_auth_status("chatgpt-subscription")
+                    .configured
+            );
+            assert!(!runtime.has_configured_auth("chatgpt-subscription"));
+            assert!(
+                runtime
+                    .check_auth("chatgpt-subscription", None)
+                    .await
+                    .expect("check")
+                    .is_none()
+            );
+            assert!(runtime.get_provider_auth_status("openai").configured);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_stays_configured_while_one_account_is_signed_in() {
+        // Given: a pooled ChatGPT credential with one signed-in account and one signed-out account.
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("runtime");
+        runtime
+            .credentials
+            .set(
+                "chatgpt-subscription",
+                Some(serde_json::json!({
+                    "type": "oauth", "access": "a", "refresh": "r",
+                    "expires": 4102444800000_i64,
+                    "accounts": [
+                        {"name": "work", "access": "a", "refresh": "r", "expires": 4102444800000_i64},
+                        {"name": "home", "access": "", "refresh": "", "expires": 0.0, "signedOut": true}
+                    ]
+                })),
+            )
+            .expect("seed pool");
+        // Then: the signed-in sibling keeps the provider configured.
+        assert!(
+            runtime
+                .get_provider_auth_status("chatgpt-subscription")
+                .configured
+        );
+        assert!(runtime.credentials.has("chatgpt-subscription"));
+
+        // When: the last account signs out too.
+        runtime
+            .credentials
+            .set(
+                "chatgpt-subscription",
+                Some(serde_json::json!({
+                    "type": "oauth", "access": "", "refresh": "", "expires": 0.0,
+                    "signedOut": true,
+                    "accounts": [
+                        {"name": "work", "access": "", "refresh": "", "expires": 0.0, "signedOut": true},
+                        {"name": "home", "access": "", "refresh": "", "expires": 0.0, "signedOut": true}
+                    ]
+                })),
+            )
+            .expect("sign out");
+        // Then: the fully signed-out pool is not configured.
+        assert!(
+            !runtime
+                .get_provider_auth_status("chatgpt-subscription")
+                .configured
+        );
+        assert!(!runtime.credentials.has("chatgpt-subscription"));
     }
 
     fn configured_runtime(text: &str) -> (tempfile::TempDir, ModelRuntime) {
@@ -4763,6 +4977,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn offline_keeps_a_runtime_off_the_network_whatever_the_caller_allows() {
+        let offline: HashMap<String, String> =
+            ["MAHO_OFFLINE", "PI_OFFLINE", "SENPI_OFFLINE", "OMO_OFFLINE"]
+                .into_iter()
+                .map(|name| (name.to_owned(), "1".to_owned()))
+                .collect();
+        let online = HashMap::new();
+        assert!(model_network_allowed(Some(true), &online));
+        assert!(!model_network_allowed(Some(false), &online));
+        assert!(!model_network_allowed(None, &online));
+        assert!(!model_network_allowed(Some(true), &offline));
+    }
+
+    #[tokio::test]
+    async fn the_background_catalog_refresh_never_starts_offline() {
+        let runtime =
+            ModelRuntime::create_sync(CreateModelRuntimeOptions::default()).expect("model runtime");
+        let offline: HashMap<String, String> =
+            ["MAHO_OFFLINE", "PI_OFFLINE", "SENPI_OFFLINE", "OMO_OFFLINE"]
+                .into_iter()
+                .map(|name| (name.to_owned(), "1".to_owned()))
+                .collect();
+        assert!(
+            runtime
+                .start_background_catalog_refresh_in(&offline)
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn create_defaults_the_models_store_beside_models_json_and_restores_offline() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5276,6 +5520,73 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[tokio::test]
+    async fn logout_retires_the_slot_health_of_the_account_it_ended() {
+        // Given: a pooled oauth credential of two accounts with health on both.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(&models_path, r#"{"providers":{}}"#).expect("models.json");
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
+            auth_path: Some(dir.path().join("auth.json")),
+            agent_dir: Some(dir.path().to_path_buf()),
+            providers: Some(Vec::new()),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("runtime");
+        runtime
+            .credentials
+            .set(
+                "chatgpt-subscription",
+                Some(
+                    serde_json::json!({"type":"oauth","access":"a","refresh":"r","accounts":[
+                    {"name":"work","access":"a","refresh":"r"},
+                    {"name":"personal","access":"b","refresh":"s"}]}),
+                ),
+            )
+            .expect("seed");
+        let repository = crate::credential_pool::state_store::CredentialSlotRepository::new(
+            &dir.path()
+                .join(crate::credential_pool::state_store::CREDENTIAL_POOL_STATE_FILENAME)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        for name in ["work", "personal"] {
+            repository
+                .mutate_slot_state("chatgpt-subscription", "stored", name, |_| {
+                    Some(crate::credential_pool::state_store::CredentialSlotState {
+                        state_version: 0,
+                        blocked_until: Some(2_600_000_000_000),
+                        block_reason: Some(
+                            crate::credential_pool::state_store::BlockReason::RateLimit,
+                        ),
+                        failure_count: None,
+                        last_success_at: None,
+                        credential_revision: None,
+                        lease: None,
+                    })
+                })
+                .await
+                .expect("seed health");
+        }
+
+        // When: one account signs out.
+        runtime
+            .logout("chatgpt-subscription", Some("work"), Default::default())
+            .await
+            .expect("logout");
+
+        // Then: only the ended account lost its verdict, and the provider stays signed in.
+        let health = repository
+            .list_slots("chatgpt-subscription", "stored")
+            .await
+            .expect("health");
+        assert!(!health.contains_key("work"));
+        assert!(health.contains_key("personal"));
+        assert!(runtime.credentials.has("chatgpt-subscription"));
     }
 
     #[test]
