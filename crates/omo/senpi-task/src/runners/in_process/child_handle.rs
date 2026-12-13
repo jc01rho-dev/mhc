@@ -486,7 +486,15 @@ fn hold_once(
     }
 }
 
-fn settled_session_outcome(session: &dyn ChildSession) -> RunnerOutcome {
+fn settled_session_outcome(
+    session: &dyn ChildSession,
+    evidence: &crate::runners::async_work_hold::PendingWorkEvidence,
+) -> RunnerOutcome {
+    // A restored session whose file records its own async work as pending after its last answer:
+    // that answer was a progress note, and the work died with the process that started it.
+    if let Some(work) = evidence.pending() {
+        return crate::runners::async_work_hold::abandoned_async_work_outcome(work);
+    }
     match session.get_last_assistant_text() {
         Some(last) if !last.is_empty() => RunnerOutcome::completed(last),
         // A restored handle drains an ALREADY-SETTLED session, so this is not a turn verdict: an
@@ -513,6 +521,7 @@ impl InProcessChildHandle {
         task_id: &str,
         session: Arc<dyn ChildSession>,
         completion: ChildCompletionPolicy,
+        evidence: crate::runners::async_work_hold::PendingWorkEvidence,
     ) -> Arc<Self> {
         let tracked = Arc::new(Tracked {
             state: Mutex::new(TrackedState {
@@ -526,7 +535,7 @@ impl InProcessChildHandle {
                 latched: None,
                 activity: 0,
                 turn: 0,
-                outcome: Some(settled_session_outcome(session.as_ref())),
+                outcome: Some(settled_session_outcome(session.as_ref(), &evidence)),
                 outcomes: std::collections::HashMap::new(),
                 observation: TurnObservation::default(),
             }),
@@ -582,7 +591,12 @@ impl InProcessChildHandle {
         session: Arc<dyn ChildSession>,
         completion: ChildCompletionPolicy,
     ) -> Arc<Self> {
-        Self::tracked(task_id, session, completion)
+        Self::tracked(
+            task_id,
+            session,
+            completion,
+            crate::runners::async_work_hold::PendingWorkEvidence::NonePending,
+        )
     }
 
     pub fn watch_engine_turn(
@@ -674,7 +688,12 @@ impl InProcessChildHandle {
         prompt_text: &str,
         completion: ChildCompletionPolicy,
     ) -> Arc<Self> {
-        let handle = Self::tracked(task_id, session, completion);
+        let handle = Self::tracked(
+            task_id,
+            session,
+            completion,
+            crate::runners::async_work_hold::PendingWorkEvidence::NonePending,
+        );
         handle.begin_turn(prompt_text);
         handle
     }
@@ -691,7 +710,23 @@ impl InProcessChildHandle {
         session: Arc<dyn ChildSession>,
         completion: ChildCompletionPolicy,
     ) -> Arc<Self> {
-        let handle = Self::tracked(task_id, session, completion);
+        Self::restored_with_evidence(
+            task_id,
+            session,
+            completion,
+            crate::runners::async_work_hold::PendingWorkEvidence::Unrecorded,
+        )
+    }
+
+    /// `createRestoredChildHandle` with what the session file records about the child's own async
+    /// work after its last answer (omo#10487).
+    pub fn restored_with_evidence(
+        task_id: &str,
+        session: Arc<dyn ChildSession>,
+        completion: ChildCompletionPolicy,
+        evidence: crate::runners::async_work_hold::PendingWorkEvidence,
+    ) -> Arc<Self> {
+        let handle = Self::tracked(task_id, session, completion, evidence);
         handle.session.park_idle_memory();
         handle
     }

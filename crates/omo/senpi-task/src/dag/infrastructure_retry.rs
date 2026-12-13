@@ -208,6 +208,7 @@ impl InfrastructureRetries {
                     "retried after infra failure ({attempt}/{MAX_INFRASTRUCTURE_RETRIES})"
                 ),
                 at: crate::shared::iso_from_ms((self.now)()),
+                invalidated_by: None,
             },
         })?;
         self.arm(node_id, delay_ms);

@@ -645,9 +645,8 @@ fn has_foreign_live_owner(
         }
         // The child's session outlives the process that owned its manager. When that owner is
         // dead, the parent session reopening elsewhere is the only one left to reclaim it.
-        let dead_foreign_owner = record
-            .host_pid
-            .is_some_and(|pid| pid != context.host_pid && !context.signaller.is_alive(pid));
+        let dead_foreign_owner = record.host_pid.is_some_and(|pid| pid != context.host_pid)
+            && !context.claimant_alive(record);
         return !(parent_session_id == Some(record.parent_session_id.as_str())
             && dead_foreign_owner);
     }
@@ -656,6 +655,10 @@ fn has_foreign_live_owner(
             && *liveness
                 .entry(pid)
                 .or_insert_with(|| context.signaller.is_alive(pid))
+            && !crate::lifecycle::owner_process::claimed_start_differs(
+                context.owner_processes.as_ref(),
+                record,
+            )
     })
 }
 

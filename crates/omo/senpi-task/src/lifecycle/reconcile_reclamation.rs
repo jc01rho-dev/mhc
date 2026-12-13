@@ -642,9 +642,7 @@ pub fn is_orphan(context: &LifecycleContext, record: &TaskRecord) -> bool {
         return !has_live_handle(context, &record.task_id)
             && !context.registry.is_launching(&record.task_id);
     }
-    record
-        .host_pid
-        .is_none_or(|pid| !context.signaller.is_alive(pid))
+    !context.claimant_alive(record)
 }
 
 pub(crate) fn has_live_handle(context: &LifecycleContext, task_id: &str) -> bool {

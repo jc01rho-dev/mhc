@@ -22,7 +22,8 @@ use std::{
 struct Child {
     id: String,
     self_resumed: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
-    aborts: std::sync::atomic::AtomicUsize,
+    aborts: Mutex<usize>,
+    aborted: Condvar,
     listeners: Arc<Mutex<BTreeMap<u64, ManagedChildListener>>>,
     done: Mutex<Option<RunnerOutcome>>,
     signal: Condvar,
@@ -48,6 +49,19 @@ impl Child {
     fn complete(&self) {
         *self.done.lock().expect("done") = Some(RunnerOutcome::completed("node completed"));
         self.signal.notify_all();
+    }
+    /// Waits for `count` aborts and returns how many were seen: a held turn is aborted on its own
+    /// thread, so the count is read through the condvar the abort signals.
+    fn wait_for_aborts(&self, count: usize) -> usize {
+        let (aborts, _) = self
+            .aborted
+            .wait_timeout_while(
+                self.aborts.lock().expect("aborts"),
+                Duration::from_secs(10),
+                |aborts| *aborts < count,
+            )
+            .expect("aborts");
+        *aborts
     }
     /// The finished child starts a turn on its own (a background job woke it).
     fn start_turn_on_its_own(&self) {
@@ -81,8 +95,8 @@ impl ManagedChildHandle for Child {
         Some(Box::new(|| {}))
     }
     fn abort(&self) -> Result<(), HostError> {
-        self.aborts
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.aborts.lock().expect("aborts") += 1;
+        self.aborted.notify_all();
         *self.done.lock().expect("done") = Some(RunnerOutcome::Cancelled);
         self.signal.notify_all();
         Ok(())
@@ -155,7 +169,8 @@ impl ManagedRunner for Runner {
         let child = Arc::new(Child {
             id: spec.task_id.clone(),
             self_resumed: Mutex::new(Vec::new()),
-            aborts: std::sync::atomic::AtomicUsize::new(0),
+            aborts: Mutex::new(0),
+            aborted: Condvar::new(),
             listeners: Arc::default(),
             done: Mutex::new(None),
             signal: Condvar::new(),
@@ -938,6 +953,16 @@ async fn registered_engine_holds_a_turn_a_settled_runs_child_starts_on_its_own()
     dispatch(&api, EventKind::SessionStart, &mut start_event(), &ctx).await;
     settle_start(&component, &dag).await;
     let scheduler = dag.scheduler(&run, "session").expect("scheduler");
+    let (settled, run_settled) = mpsc::channel();
+    let _settle_watch = scheduler.subscribe(Arc::new(move |event| {
+        if matches!(
+            &event.payload,
+            senpi_task::dag::types::DagRunEventPayload::RunCompleted { .. }
+                | senpi_task::dag::types::DagRunEventPayload::RunFailed { .. }
+        ) {
+            let _ = settled.send(());
+        }
+    }));
     let running = scheduler.clone();
     let worker = std::thread::spawn(move || running.run());
     let cleanup = Cleanup {
@@ -951,32 +976,15 @@ async fn registered_engine_holds_a_turn_a_settled_runs_child_starts_on_its_own()
         .expect("child");
 
     child.complete();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let settled = dag
-                .manager
-                .record(&run, "session")
-                .expect("record")
-                .status
-                .is_terminal();
-            let finished = component
-                .engine
-                .manager
-                .get(&child.id)
-                .is_some_and(|task| task.status.is_terminal());
-            if settled && finished {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the run and its child settled");
+    // The run settles only after its node folded the child's terminal task record.
+    run_settled
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the run and its child settled");
 
     child.start_turn_on_its_own();
 
     assert_eq!(
-        child.aborts.load(std::sync::atomic::Ordering::SeqCst),
+        child.wait_for_aborts(1),
         1,
         "the turn of a settled run's child is held"
     );

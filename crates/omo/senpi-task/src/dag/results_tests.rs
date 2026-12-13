@@ -353,3 +353,76 @@ fn given_an_existing_result_when_replaced_then_only_final_artifacts_remain() {
         ]
     );
 }
+
+/// #12134: what a fold leaves on disk is exactly what `dag_node_result_contents` derives for the
+/// task, so a later comparison with another run of the task can tell them apart byte for byte.
+#[test]
+fn given_a_persisted_node_when_its_contents_are_read_then_they_equal_what_the_task_record_derives()
+{
+    let project_dir = temp_project();
+    let store = dag_store(&project_dir);
+    let record = terminal_record(&project_dir, "first run");
+    persist_dag_node_result(DagNodeResultPersistInput {
+        store: &store,
+        run_id: RUN_ID.to_string(),
+        node_id: NODE_ID.to_string(),
+        record: &record,
+        now: None,
+    });
+    let read = || {
+        read_dag_node_result_contents(DagNodeResultReadInput {
+            store: &store,
+            run_id: RUN_ID,
+            node_id: NODE_ID,
+        })
+    };
+
+    assert_eq!(
+        read(),
+        Some(dag_node_result_contents(RUN_ID, NODE_ID, &record))
+    );
+
+    let mut resumed = record.clone();
+    resumed.final_response = Some("resumed run".to_string());
+    assert_ne!(
+        read(),
+        Some(dag_node_result_contents(RUN_ID, NODE_ID, &resumed))
+    );
+    let mut resumed_stats = record.clone();
+    resumed_stats.run_stats = Some(TaskRunStats {
+        turns: 9,
+        ..run_stats()
+    });
+    assert_ne!(
+        read(),
+        Some(dag_node_result_contents(RUN_ID, NODE_ID, &resumed_stats))
+    );
+}
+
+/// #12134: a fold of a run without run_stats must not leave the earlier run's sidecar behind.
+#[test]
+fn given_an_earlier_sidecar_when_a_run_without_stats_is_folded_then_the_sidecar_is_removed() {
+    let project_dir = temp_project();
+    let store = dag_store(&project_dir);
+    let with_stats = terminal_record(&project_dir, "first run");
+    let mut without_stats = with_stats.clone();
+    without_stats.run_stats = None;
+    for record in [&with_stats, &without_stats] {
+        persist_dag_node_result(DagNodeResultPersistInput {
+            store: &store,
+            run_id: RUN_ID.to_string(),
+            node_id: NODE_ID.to_string(),
+            record,
+            now: None,
+        });
+    }
+
+    let read = read_dag_node_result(DagNodeResultReadInput {
+        store: &store,
+        run_id: RUN_ID,
+        node_id: NODE_ID,
+    })
+    .expect("result");
+
+    assert_eq!(read.run_stats, None);
+}
