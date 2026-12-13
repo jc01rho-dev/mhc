@@ -396,12 +396,34 @@ impl EngineTurnHold {
     }
 
     pub fn add_hold(&mut self, kind: HoldKind, key: Option<&str>, data: Option<Value>) {
+        self.add_hold_with(kind, key, data, false);
+    }
+
+    /// Replaces a hold already held in place, with no `session_paused` announced (an inherited hold a parent's newer
+    /// pause raised, senpi#3944): the session never stops being held, and the hold keeps the moment it started.
+    pub fn raise_hold(&mut self, kind: HoldKind, key: Option<&str>, data: Option<Value>) {
+        self.add_hold_with(kind, key, data, true);
+    }
+
+    fn add_hold_with(
+        &mut self,
+        kind: HoldKind,
+        key: Option<&str>,
+        data: Option<Value>,
+        replace: bool,
+    ) {
         let key = key.unwrap_or(kind.as_str()).to_owned();
-        if self.records.iter().any(|(existing, _)| *existing == key) {
+        let current = self
+            .records
+            .iter()
+            .find(|(existing, _)| *existing == key)
+            .map(|(_, hold)| hold.since.clone());
+        if current.is_some() && !replace {
             return;
         }
-        let at = now_iso();
+        let at = current.unwrap_or_else(now_iso);
         self.pause_seq += 1;
+        self.remove_record(&key);
         self.records.push((
             key.clone(),
             SessionHold {
@@ -425,8 +447,8 @@ impl EngineTurnHold {
         };
         // A run fence alone does not pause the session, so it emits no `session_paused` (senpi#3811). Any other hold
         // announces its seq, even while already paused: Resume quotes that seq, so an unannounced one could never be
-        // released (senpi#6900).
-        if kind != HoldKind::RunFence && self.is_held() {
+        // released (senpi#6900). A raised hold pauses nothing new: the session was already held (senpi#3944).
+        if kind != HoldKind::RunFence && !replace && self.is_held() {
             self.announced_seq = self.pause_seq;
             self.pause_open = true;
             (self.emit)(SessionHoldEvent::SessionPaused {
@@ -502,10 +524,12 @@ impl EngineTurnHold {
         let receipts = self
             .notices
             .note_items(self.pause_seq, items, stopped, append)?;
-        for receipt in &receipts {
+        // Each item's event counts up to its own item, as its stored notice does (senpi#3944), not the batch's total.
+        let before = self.notice_count() - receipts.len();
+        for (index, receipt) in receipts.iter().enumerate() {
             (self.emit)(SessionHoldEvent::SessionNotice {
                 notice_ids: vec![receipt.notice_id.clone()],
-                notice_count: self.notice_count(),
+                notice_count: before + index + 1,
                 disposition: "notice_persisted",
             });
         }
@@ -835,5 +859,42 @@ mod tests {
             EngineTurnHoldHistory::from_entries(&entries).entries.len(),
             2
         );
+    }
+
+    /// senpi test/suite/regressions/3944-run-hold-followups.test.ts item 1: each per-item notice event reports the count
+    /// after its own item, as the stored notice does, not the batch's total.
+    #[test]
+    fn itemized_notice_counts_run_up_to_each_own_item() {
+        let (mut hold, _, _, events) = harness(&[], false, false);
+        hold.add_hold(HoldKind::SessionHold, None, None);
+        let message = json!({"role": "custom", "customType": "test", "content": "x", "display": false, "timestamp": 1});
+        let before = events.lock().map(|e| e.len()).unwrap_or_default();
+        let items: Vec<HeldItem> = ["a", "b", "c"]
+            .into_iter()
+            .map(|item_id| HeldItem {
+                source: "dag".into(),
+                message: message.clone(),
+                item_id: item_id.into(),
+                run_ref: None,
+            })
+            .collect();
+
+        hold.note_items(&items, |_| Ok("entry".into()))
+            .expect("written");
+
+        let counts: Vec<usize> = events
+            .lock()
+            .map(|events| {
+                events
+                    .iter()
+                    .skip(before)
+                    .filter_map(|event| match event {
+                        SessionHoldEvent::SessionNotice { notice_count, .. } => Some(*notice_count),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(counts, vec![1, 2, 3]);
     }
 }
