@@ -227,7 +227,9 @@ mod tests {
         assert_eq!(format_age(-5.0), "0s");
         assert_eq!(format_age(45_999.0), "45s");
         assert_eq!(format_age(12.0 * 60_000.0), "12m");
-        assert_eq!(format_age((31.0 * 60.0 + 4.0) * 60_000.0), "31h 4m");
+        assert_eq!(format_age((4.0 * 60.0 + 4.0) * 60_000.0), "4h 4m");
+        // Upstream's `31h 4m` example, in the days rule: 31 hours is one day and seven hours.
+        assert_eq!(format_age((31.0 * 60.0 + 4.0) * 60_000.0), "1d 7h");
         assert_eq!(format_age((51.0 * 60.0) * 60_000.0), "2d 3h");
     }
 
