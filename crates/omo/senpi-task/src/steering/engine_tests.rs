@@ -17,6 +17,7 @@ use crate::state::{
     DeliverAs, PendingSteeringEntry, TaskRecord, TaskRecordInput, TaskStatus, TaskTransition,
     create_task_record,
 };
+use crate::steering::engine::message_sha256;
 use crate::store::{StateDirConfig, TaskRecordDiagnostic, TaskRecordStore};
 
 type Shared<T> = Arc<Mutex<T>>;
@@ -576,7 +577,7 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
     assert_eq!(kept.burnt_epoch, None);
     let marker = kept.revive_delivery_uncertain.expect("uncertainty marker");
     assert_eq!(marker.run_epoch, 1.0);
-    assert_eq!(marker.message_sha256, super::message_sha256("second pass"));
+    assert_eq!(marker.message_sha256, message_sha256("second pass"));
     // The same message must not be replayed implicitly.
     let again = send(&h, SendInput::new(&record.task_id, "second pass"));
     assert!(

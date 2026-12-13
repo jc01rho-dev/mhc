@@ -899,8 +899,7 @@ impl SteeringEngine {
             restored.updated_at = self.now_iso();
             // The undone epoch was issued (the revived event names it), so it is burnt exactly as the
             // cold rollback burns it.
-            let restored = burn_undone_run(restored, fresh);
-            restored
+            burn_undone_run(restored, fresh)
         });
         // The restore moved the record, so the event log must say its run ended refused, not leave
         // the revived run looking open.
@@ -1099,7 +1098,7 @@ fn fold_prior_runs_cost(record: &TaskRecord) -> Option<f64> {
 }
 
 /// sha256 hex of a message, the durable identity an uncertain revival batch is fenced on.
-pub(super) fn message_sha256(message: &str) -> String {
+pub(crate) fn message_sha256(message: &str) -> String {
     format!("{:x}", Sha256::digest(message.as_bytes()))
 }
 
