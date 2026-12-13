@@ -5,7 +5,9 @@ use crate::walk::Candidate;
 use crate::{GrepMatch, GrepMode, GrepOptions};
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcher;
-use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use grep_searcher::{
+    BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch,
+};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
@@ -122,11 +124,11 @@ impl Sink for Collector<'_> {
         Ok(true)
     }
 
-    fn binary_data(&mut self, _: &Searcher, _: u64) -> io::Result<bool> {
-        // grep-searcher reports this once, when the NUL byte quits the search. A NUL anywhere makes the file
-        // binary, so matches collected before it are discarded by the caller.
-        self.binary = true;
-        Ok(false)
+    fn finish(&mut self, _: &Searcher, finish: &SinkFinish) -> io::Result<()> {
+        // The searcher reports the first binary byte here, whatever mode stopped it first. A NUL anywhere makes
+        // the file binary, so matches collected before it are discarded by the caller.
+        self.binary = finish.binary_byte_offset().is_some();
+        Ok(())
     }
 
     fn context(&mut self, _: &Searcher, context: &SinkContext<'_>) -> io::Result<bool> {
