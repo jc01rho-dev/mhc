@@ -258,14 +258,12 @@ async fn pass(inner: &Arc<Inner>, session: &Arc<LiveSession>) {
                     continue;
                 };
                 match event["event"].as_str() {
-                    Some("error") => {
-                        if warned.insert(id.to_owned()) {
-                            // The set just gained this id, so it had no warning yet: announce once.
-                            (session.notify)(&format!(
-                                "Scheduled prompt {id} could not be delivered: {}",
-                                event["error"].as_str().unwrap_or("")
-                            ));
-                        }
+                    // `insert` joining the set means this id had no warning yet: announce once.
+                    Some("error") if warned.insert(id.to_owned()) => {
+                        (session.notify)(&format!(
+                            "Scheduled prompt {id} could not be delivered: {}",
+                            event["error"].as_str().unwrap_or("")
+                        ));
                     }
                     Some("fired") if event["outcome"] == "delivered" => {
                         warned.remove(id);

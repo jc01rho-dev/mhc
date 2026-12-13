@@ -3090,7 +3090,12 @@ async fn a_guard_refusing_at_final_admission_keeps_the_held_input_held() {
         timestamp: 0,
     };
     let refusing: ResumeGuard = Arc::new(|| false);
-    session.state().held_input_resume_guard = Some(refusing);
+    {
+        let mut state = session.state();
+        state.next_held_guard_token += 1;
+        let token = state.next_held_guard_token;
+        state.held_input_resume_guard = Some((token, refusing));
+    }
     let generation = session.user_abort_generation.load(Ordering::SeqCst);
     let delivered = tokio::time::timeout(
         std::time::Duration::from_secs(5),
