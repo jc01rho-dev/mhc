@@ -6,7 +6,8 @@ use crate::{
         },
         document::{ToolSearchDocument, ToolSearchSource},
         marker::{
-            RehydratableToolSearchDocument, derive_extension_registration_id, rehydrate_markers,
+            RehydratableToolSearchDocument, derive_extension_registration_id, rehydrate,
+            rehydrate_markers,
         },
     },
     tool::{HiddenToolHint, TOOL_SEARCH_TOOL_NAME},

@@ -1495,7 +1495,7 @@ pub trait SessionManager: ToolSessionManager {
     /// state; a host that cannot memoize answers by folding `get_entries()` once.
     fn reduce_history_memoized(
         &self,
-        key: usize,
+        _key: usize,
         initial: fn() -> JsonValue,
         add: fn(&mut JsonValue, &JsonValue),
     ) -> JsonValue {

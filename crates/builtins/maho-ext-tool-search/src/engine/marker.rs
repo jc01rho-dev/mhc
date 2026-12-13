@@ -155,16 +155,16 @@ pub fn rehydrate_markers(
                         d.allow_lazy_activation != Some(false)
                             && d.registration_id == a.registration_id
                     }) {
-                        restored.insert(a.name);
+                        restored.insert(a.name.clone());
                     }
                 }
             }
             ParsedActivationMarker::V1(names) => {
                 for name in names {
-                    if docs.get(&name).is_some_and(|d| {
+                    if docs.get(name).is_some_and(|d| {
                         d.source == ToolSearchSource::Mcp && d.allow_lazy_activation != Some(false)
                     }) {
-                        restored.insert(name);
+                        restored.insert(name.clone());
                     }
                 }
             }
