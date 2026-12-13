@@ -646,6 +646,14 @@ fn project_trusted(agent_dir: &str, cwd: String) -> bool {
         .then(|| (store.trust_path().to_owned(), cwd, stamp, trusted));
     trusted
 }
+/// A published count as JSON: whole numbers stay integers on the wire, as a JS host writes them.
+fn wire_count(count: f64) -> serde_json::Value {
+    if count.fract() == 0.0 && count.abs() <= 9_007_199_254_740_991.0 {
+        (count as i64).into()
+    } else {
+        count.into()
+    }
+}
 /// Project one session into the wire state shape (senpi `buildRpcSessionState`).
 ///
 /// Shared with `open_session` so both surfaces answer with the SAME fields, instead of a
@@ -709,6 +717,17 @@ pub fn build_rpc_session_state_with_dialogs(
     if let Some(rate) = usage_totals.latest_cache_hit_rate {
         state["usageTotals"]["latestCacheHitRate"] = rate.into();
     }
+    // senpi#7283 `activity`: whether the session owns work and each live wake source's count, for a client
+    // that missed the extension wake events.
+    let (busy, wake_sources) = session.owned_activity();
+    state["activity"] = serde_json::json!({
+        "busy": busy,
+        "wakeSources": wake_sources
+            .into_iter()
+            .map(|(source, count)| (source, wire_count(count)))
+            .collect::<serde_json::Map<_, _>>(),
+    });
+
     // Session-generation receipts of answered UI requests (senpi `answeredUiRequests`).
     state["answeredUiRequests"] =
         crate::ui_answer_ledger::session_ui_answer_ledger(&session.session_id())

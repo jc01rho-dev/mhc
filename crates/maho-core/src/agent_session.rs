@@ -17278,6 +17278,15 @@ impl AgentSession {
         is_session_busy_snapshot(self.activity_snapshot())
     }
 
+    /// senpi `ownedActivity` (senpi#7283): a fresh occupancy snapshot for clients that may have missed
+    /// extension wake events - whether the session owns work, and each live wake source's count.
+    pub fn owned_activity(&self) -> (bool, std::collections::BTreeMap<String, f64>) {
+        (
+            self.is_session_busy(),
+            self.state().wake_sources.source_counts(),
+        )
+    }
+
     pub fn message_revision(&self) -> u64 {
         self.state().message_revision
     }

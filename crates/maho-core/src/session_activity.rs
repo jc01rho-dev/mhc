@@ -113,6 +113,11 @@ impl WakeSourceTracker {
                     })
                     .unwrap_or_default(),
             })
+    /// senpi `sourceCounts`: each live source with the count it last published (senpi#7283).
+    pub fn source_counts(&self) -> BTreeMap<String, f64> {
+        self.counts
+            .iter()
+            .map(|(name, record)| (name.clone(), record.active_count))
             .collect()
     }
 
@@ -169,6 +174,10 @@ mod tests {
         tracker.observe(&json!({ "source": "terminal", "activeCount": 2 }));
         assert!(tracker.has_active());
         assert_eq!(tracker.active_sources(), vec!["terminal"]);
+        assert_eq!(
+            tracker.source_counts(),
+            BTreeMap::from([("terminal".to_owned(), 2.0)])
+        );
     }
 
     #[test]

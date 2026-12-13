@@ -237,3 +237,55 @@ async fn registered_session_dispatch_get_state_correlates_and_preserves_runtime_
 
     session.dispose().await;
 }
+
+/// senpi#7283 (3733-rpc-session-activity.test.ts): `activity` reports the current wake-source counts to a
+/// client that did not see the transition, and returns to idle when the source drains.
+#[tokio::test]
+async fn state_reports_the_current_wake_source_counts() {
+    for source in [
+        "terminal-background-sessions",
+        "terminal-monitors",
+        "senpi-codemode",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let session = session_in(&temp).await;
+        assert_eq!(
+            build_rpc_session_state(&session, None)["activity"],
+            json!({"busy":false,"wakeSources":{}})
+        );
+        let ui = std::sync::Arc::new(maho_rpc::connection_handler::RpcExtensionUi::new(
+            std::sync::Arc::new(|_| {}),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        ));
+        let runner = maho_ext_host::ExtensionRunner::new(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            session.extension_context(ui),
+        );
+        // The extension's own bus: the session observes its wake sources through the runner it binds.
+        let events = runner.events.clone();
+        session.set_extension_runner(runner).await;
+        events.emit(
+            "wake_source_state",
+            &json!({"source":source,"activeCount":2}),
+        );
+        assert!(session.is_session_busy());
+        assert_eq!(
+            build_rpc_session_state(&session, None)["activity"],
+            json!({"busy":true,"wakeSources":{source:2}})
+        );
+        events.emit(
+            "wake_source_state",
+            &json!({"source":source,"activeCount":0}),
+        );
+        assert!(!session.is_session_busy());
+        assert_eq!(
+            build_rpc_session_state(&session, None)["activity"],
+            json!({"busy":false,"wakeSources":{}})
+        );
+        session.dispose().await;
+    }
+}
