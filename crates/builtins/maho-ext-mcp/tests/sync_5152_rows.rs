@@ -98,6 +98,7 @@ fn catalog_cache_round_trips_the_modern_flag_and_modern_only_fields() {
         fetched_at: 1.0,
         tools: vec![tool.clone()],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };
@@ -510,6 +511,7 @@ async fn origin_bound_resource_read_refreshes_first_and_redacts_the_failure() {
         output_guard: None,
         request_timeout: Duration::from_secs(2),
         resources: vec![],
+        resource_templates: vec![],
         connection: Some(connection.clone()),
         request_origin: Some(Arc::new(move || Some(issued.clone()))),
         ensure_fresh: Some(Arc::new(move || {
@@ -880,6 +882,7 @@ fn seed_cached_catalog(agent_dir: &Path, name: &str) {
             fetched_at: chrono::Utc::now().timestamp_millis() as f64,
             tools: vec![json!({"name": "tool_1", "inputSchema": {"type": "object"}})],
             resources: vec![],
+            resource_templates: Vec::new(),
             prompts: vec![],
             instructions: Some("cached instructions".into()),
         },

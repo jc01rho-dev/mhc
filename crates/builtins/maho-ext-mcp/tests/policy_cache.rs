@@ -195,6 +195,7 @@ fn atomic_cache_write_round_trips_catalog() {
         fetched_at: 1000.0,
         tools: vec![json!({"name":"tool","inputSchema":{}})],
         resources: vec![],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };

@@ -121,6 +121,7 @@ fn seed_cache(
             fetched_at: chrono::Utc::now().timestamp_millis() as f64,
             tools: vec![serde_json::json!({"name":"tool_1","inputSchema":{"type":"object"}})],
             resources: vec![],
+            resource_templates: Vec::new(),
             prompts: vec![],
             instructions: None,
         },
@@ -763,6 +764,7 @@ fn registration_identity_tracks_tool_contracts_resources_and_prompts() {
         fetched_at: 0.0,
         tools: vec![],
         resources: vec![serde_json::json!({"uri":"r"})],
+        resource_templates: Vec::new(),
         prompts: vec![],
         instructions: None,
     };

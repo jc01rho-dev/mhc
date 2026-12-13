@@ -15,6 +15,7 @@ pub struct McpResourceServer {
     pub output_guard: Option<OutputGuardSettings>,
     pub request_timeout: Duration,
     pub resources: Vec<Value>,
+    pub resource_templates: Vec<Value>,
     /// The connection behind `client`, for origin-bound reads (upstream `server.connection`).
     pub connection: Option<Arc<crate::connection::ServerConnection>>,
     pub request_origin: Option<crate::request_origin::McpRequestOriginFactory>,
@@ -42,6 +43,100 @@ pub fn subscribe_mcp_resource_updated(
         }
     })
 }
+// resource-templates.ts: the template list tool, registered only when some server lists templates.
+fn create_mcp_resource_templates_tool(
+    servers: Arc<dyn Fn() -> Vec<McpResourceServer> + Send + Sync>,
+) -> maho_ext_api::ToolDefinition {
+    use maho_ext_api::{ToolContent, ToolDefinition, ToolExecutionMode, ToolResult};
+    let listed = servers.clone();
+    let mut templates = ToolDefinition::new(
+        "mcp_list_resource_templates",
+        "List URI templates of resources exposed by connected MCP servers. Fill in a template's {variables} and read the URI with mcp_read_resource.",
+        json!({"type":"object","properties":{"server":{"type":"string","description":"Restrict to one MCP server name."}},"required":[]}),
+        Arc::new(move |call| {
+            let servers = listed();
+            Box::pin(async move {
+                let scope = call.params.get("server").and_then(Value::as_str);
+                let lines: Vec<String> = servers
+                    .iter()
+                    .filter(|entry| scope.is_none_or(|name| entry.server == name))
+                    .flat_map(|entry| {
+                        entry.resource_templates.iter().map(|template| {
+                            let uri = template
+                                .get("uriTemplate")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let label = template
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .filter(|title| !title.is_empty())
+                                .or_else(|| template.get("name").and_then(Value::as_str))
+                                .unwrap_or(uri);
+                            let mime = template
+                                .get("mimeType")
+                                .and_then(Value::as_str)
+                                .filter(|mime| !mime.is_empty())
+                                .map_or_else(String::new, |mime| format!(" ({mime})"));
+                            let description = template
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .filter(|description| !description.is_empty())
+                                .map_or_else(String::new, |description| format!(": {description}"));
+                            format!("- {} {uri} - {label}{mime}{description}", entry.server)
+                        })
+                    })
+                    .collect();
+                let text = if lines.is_empty() {
+                    "No MCP resource templates available.".into()
+                } else {
+                    lines.join("\n")
+                };
+                let text = maho_core::config_reference_redaction::redact_resolved_reference_values(
+                    &text,
+                    "<redacted>",
+                );
+                // The output guard context is the scoped server's, never a different server's `first`.
+                let guard_server = match scope {
+                    Some(name) => servers.iter().find(|entry| entry.server == name),
+                    None => servers.first(),
+                };
+                let guarded = guard_server.map_or_else(
+                    || vec![json!({"type": "text", "text": text.clone()})],
+                    |first| {
+                        apply_mcp_output_guard(
+                            &[json!({"type": "text", "text": text.clone()})],
+                            McpOutputGuardOptions {
+                                agent_dir: &first.agent_dir,
+                                artifacts: Some(&first.artifacts),
+                                server: scope.unwrap_or("*"),
+                                output_guard: first.output_guard.as_ref(),
+                            },
+                        )
+                    },
+                );
+                let guarded_text = guarded
+                    .iter()
+                    .filter_map(|block| block.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(ToolResult {
+                    content: vec![ToolContent::text(guarded_text)],
+                    details: Some(
+                        json!({"preview":format!("{} template(s)",lines.len()),"server":scope.unwrap_or("*"),"tool":"mcp_list_resource_templates"}),
+                    ),
+                    structured_content: None,
+                    is_error: None,
+                })
+            })
+        }),
+    );
+    templates.label = "List MCP resource templates".into();
+    templates.execution_mode = Some(ToolExecutionMode::Parallel);
+    templates
+}
+
+/// Model-facing utility tools: list and read when a server lists resources or templates, templates when one lists
+/// templates. Register only when `servers` is non-empty.
 pub fn create_mcp_resource_tools(
     servers: Arc<dyn Fn() -> Vec<McpResourceServer> + Send + Sync>,
 ) -> Vec<maho_ext_api::ToolDefinition> {
@@ -93,12 +188,13 @@ pub fn create_mcp_resource_tools(
     );
     list.label = "List MCP resources".into();
     list.execution_mode = Some(ToolExecutionMode::Parallel);
+    let read_servers = servers.clone();
     let mut read = ToolDefinition::new(
         "mcp_read_resource",
         "Read one MCP resource by server name and URI; returns its (guarded) content.",
         json!({"type":"object","properties":{"server":{"type":"string","description":"MCP server name (from mcp_list_resources)."},"uri":{"type":"string","description":"Resource URI to read."}},"required":["server","uri"]}),
         Arc::new(move |call| {
-            let servers = servers();
+            let servers = read_servers();
             Box::pin(async move {
                 let name = call
                     .params
@@ -139,7 +235,20 @@ pub fn create_mcp_resource_tools(
     );
     read.label = "Read MCP resource".into();
     read.execution_mode = Some(ToolExecutionMode::Parallel);
-    vec![list, read]
+    // One snapshot decides both registrations, so the two conditions cannot disagree.
+    let snapshot = servers();
+    let mut tools = Vec::new();
+    if snapshot.iter().any(|entry| !entry.resources.is_empty()) {
+        tools.push(list);
+    }
+    if snapshot
+        .iter()
+        .any(|entry| !entry.resource_templates.is_empty())
+    {
+        tools.push(create_mcp_resource_templates_tool(servers.clone()));
+    }
+    tools.push(read);
+    tools
 }
 pub async fn ensure_mcp_resource_subscriptions(
     client: Arc<McpClient>,

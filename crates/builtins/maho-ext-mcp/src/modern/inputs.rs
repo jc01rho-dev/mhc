@@ -2,6 +2,7 @@
 use super::{
     errors::{McpMrtrError, McpMrtrErrorCode},
     form_schema::validate_mrtr_form,
+    url_elicitation::parse_elicitation_url,
 };
 use serde_json::{Map, Value};
 
@@ -12,12 +13,19 @@ fn fail(code: McpMrtrErrorCode) -> McpMrtrError {
     McpMrtrError::new(code)
 }
 
-/// One `elicitation/create` input request (form mode only; URL mode is refused while parsing).
+/// One `elicitation/create` input request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpMrtrInput {
     pub message: String,
+    pub mode: McpMrtrInputMode,
     pub requested_schema: Value,
     pub params: Map<String, Value>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum McpMrtrInputMode {
+    Form,
+    /// 2026-07-28 removed `elicitationId`; an older server's id is accepted and ignored.
+    Url(url::Url),
 }
 
 fn check_strings(value: &Value) -> Result<(), McpMrtrError> {
@@ -89,12 +97,19 @@ pub fn parse_inputs(
         check_strings(&Value::Object(params.clone()))?;
         let mode = params.get("mode");
         if mode.and_then(Value::as_str) == Some("url") {
-            if !params.get("url").is_some_and(Value::is_string)
-                || !params.get("elicitationId").is_some_and(Value::is_string)
-            {
+            let Some(url) = params.get("url").and_then(parse_elicitation_url) else {
                 return Err(fail(McpMrtrErrorCode::InvalidInput));
-            }
-            return Err(fail(McpMrtrErrorCode::UnsupportedInput));
+            };
+            inputs.push((
+                key.clone(),
+                McpMrtrInput {
+                    message: message.into(),
+                    mode: McpMrtrInputMode::Url(url),
+                    requested_schema: Value::Null,
+                    params: params.clone(),
+                },
+            ));
+            continue;
         }
         if mode.is_some_and(|mode| mode.as_str() != Some("form")) {
             return Err(fail(McpMrtrErrorCode::InvalidInput));
@@ -117,6 +132,7 @@ pub fn parse_inputs(
             key.clone(),
             McpMrtrInput {
                 message: message.into(),
+                mode: McpMrtrInputMode::Form,
                 requested_schema: schema,
                 params: params.clone(),
             },

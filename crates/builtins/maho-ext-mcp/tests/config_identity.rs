@@ -158,6 +158,7 @@ fn legacy_cache(config_hash: &str, credential_identity: &str) -> McpCatalogCache
                 fetched_at: chrono::Utc::now().timestamp_millis() as f64,
                 tools: vec![json!({"name":"offline","inputSchema":{"type":"object"}})],
                 resources: vec![],
+                resource_templates: Vec::new(),
                 prompts: vec![],
                 instructions: None,
             },

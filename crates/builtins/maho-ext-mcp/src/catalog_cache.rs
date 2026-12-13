@@ -17,6 +17,12 @@ pub struct McpCachedServerCatalog {
     pub fetched_at: f64,
     pub tools: Vec<Value>,
     pub resources: Vec<Value>,
+    #[serde(
+        rename = "resourceTemplates",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub resource_templates: Vec<Value>,
     pub prompts: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
@@ -115,6 +121,11 @@ fn normalize_cached_server(value: &Value) -> Option<McpCachedServerCatalog> {
         tools,
         resources: value
             .get("resources")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        resource_templates: value
+            .get("resourceTemplates")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
@@ -256,6 +267,15 @@ pub async fn collect_server_catalog_for_cache_in(
         .await
         .map(|p| p.items)
         .unwrap_or_default();
+    let resource_templates = collect_client_pages(
+        &client,
+        "resources/templates/list",
+        "resourceTemplates",
+        timeout,
+    )
+    .await
+    .map(|p| p.items)
+    .unwrap_or_default();
     let prompts = collect_client_pages(&client, "prompts/list", "prompts", timeout)
         .await
         .map(|p| p.items)
@@ -271,6 +291,7 @@ pub async fn collect_server_catalog_for_cache_in(
             .unwrap_or(0.0),
         tools,
         resources,
+        resource_templates,
         prompts,
         instructions: client.instructions.read().await.clone(),
     })
