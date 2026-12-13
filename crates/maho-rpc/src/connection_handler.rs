@@ -2740,9 +2740,9 @@ impl RpcConnectionHandler {
             }));
             // senpi#7212: a client that subscribes after startup is replayed the extensions' current state.
             let replay_out=out.clone();
-            session.replay_extension_events(&move|name:&str,data:&serde_json::Value|{
+            session.replay_extension_events(std::sync::Arc::new(move|name:&str,data:&serde_json::Value|{
                 replay_out(serde_json::json!({"type":"extension_event","name":name,"data":data}));
-            });
+            }));
             subscription
         });
         let local_replacements: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();

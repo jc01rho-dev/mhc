@@ -21486,7 +21486,7 @@ impl AgentSession {
     /// RPC subscription gets it (a client that attaches to an already open session).
     pub fn replay_extension_events(
         &self,
-        receiver: &(dyn Fn(&str, &serde_json::Value) + Send + Sync + 'static),
+        receiver: Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>,
     ) {
         if let Some(runner) = self.extension_runner_snapshot() {
             runner.replay_rpc_state(receiver);
