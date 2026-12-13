@@ -148,4 +148,34 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
         );
         panic!("the group kill must take the descendant down, not just end the drain");
     }
+    // The FIFO read reaches EOF once the last writer is gone; on macOS the descendant can outlive
+    // the group kill by a scheduler beat while its inherited fd still holds the pipe, so confirm
+    // the descendant itself is down before reporting the kill reached it. `waitid` with WNOWAIT
+    // does not reap, so a still-running descendant has not exited here.
+    #[cfg(target_os = "macos")]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut info = libc::siginfo_t {
+                si_signo: 0,
+                si_errno: 0,
+                si_code: 0,
+            };
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    descendant as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if waited == 0 && info.si_signo != 0 {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!("the group kill must take the descendant down, not just end the drain");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }

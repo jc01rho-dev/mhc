@@ -19,6 +19,14 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The fixture root spelled the way the product spells it: it canonicalizes the config dir
+    /// before spawning, so on macOS (where the temp dir sits under the /var symlink) the recorded
+    /// arguments carry the /private/var spelling.
+    fn resolved_dir(&self, path: &PathBuf) -> String {
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        resolved.to_string_lossy().into_owned()
+    }
+
     fn new(mode: &str) -> Self {
         let root = tempfile::tempdir().expect("fixture temp");
         let executable = root.path().join("fake-claude");
@@ -137,7 +145,7 @@ async fn copy_code_discards_automatic_url_and_pastes_only_to_stdin() {
         assert!(!login.codes.submit_code("too-late"), "{mode}");
         let record = fixture.record();
         let dir = fixture.run().config_dir;
-        let dir = dir.to_str().unwrap();
+        let dir = fixture.resolved_dir(&dir);
         assert_eq!(
             record.lines().skip(1).collect::<Vec<_>>(),
             ["auth", "login", "--claudeai", dir, dir, "pasted#fixture"],

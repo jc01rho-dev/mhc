@@ -1277,7 +1277,11 @@ fn internal_host_dir_root_dir(
     };
     candidates.extend(internal_host_dir_roots());
     for root in &candidates {
-        if root.join(name).join("host.sock").as_os_str().len()
+        // Judge the socket path bind would actually use: a symlinked temp root (macOS
+        // /var -> /private/var) spells several bytes longer resolved than unresolved, which
+        // matters at the sun_path limit.
+        let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if resolved.join(name).join("host.sock").as_os_str().len()
             <= crate::socket_ownership::MAX_SOCKET_PATH_BYTES
         {
             return Ok(root.clone());

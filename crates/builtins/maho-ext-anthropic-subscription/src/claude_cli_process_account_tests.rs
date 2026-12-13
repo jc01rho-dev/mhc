@@ -31,7 +31,8 @@ async fn status_spawn_pins_dir_and_drops_inherited_host_secrets() {
             ..ClaudeCliProfile::default()
         })
     );
-    let dir = run.config_dir.to_str().unwrap();
+    let dir = run.config_dir;
+    let dir = fixture.resolved_dir(&dir);
     assert_eq!(
         fixture.record().lines().skip(1).collect::<Vec<_>>(),
         ["auth", "status", "--json", dir, dir]
@@ -75,7 +76,7 @@ async fn signs_out_exact_dir_even_when_missing_and_preserves_shared_files() {
         );
         assert!(!account.exists());
         if executable {
-            let dir = account.to_str().unwrap();
+            let dir = fixture.resolved_dir(&account);
             assert_eq!(
                 fixture.record().lines().skip(1).collect::<Vec<_>>(),
                 ["auth", "logout", dir, dir]

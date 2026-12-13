@@ -8410,6 +8410,8 @@ mod handoff_tests {
             crate::host_handover_parked::record_handover_parked_session(
                 &daemon_dir,
                 &crate::host_handover_parked::HandoverParkedEntry {
+                    // The recorded park names the session file exactly as the host records it, so a
+                    // release or close clears that same spelling on every platform.
                     session_path: path.clone(),
                     retain_on_disconnect: true,
                     ..Default::default()

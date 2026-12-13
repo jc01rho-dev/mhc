@@ -63,8 +63,17 @@ fn resolve_tui_socket_in(
     let fallback_name = format!("senpi-rpc-{}", digest.get(..8).unwrap_or(&digest));
     let scoped_root = temp_root.join(&fallback_name);
     // Test launchers supply a short owned TMPDIR. A normal user's long macOS temp path still needs
-    // the original short system fallback to fit sun_path.
-    let root = if scoped_root.join(&name).to_string_lossy().len() <= MAX_SOCKET_PATH_BYTES {
+    // the original short system fallback to fit sun_path. The byte length must be judged on the
+    // resolved root: a scoped root under a symlinked temp dir (macOS /var -> /private/var) spells
+    // longer once resolved, and binding the unresolved spelling would refuse a private root whose
+    // resolved path does not fit.
+    let root = if std::fs::canonicalize(&scoped_root)
+        .unwrap_or_else(|_| scoped_root.clone())
+        .join(&name)
+        .to_string_lossy()
+        .len()
+        <= MAX_SOCKET_PATH_BYTES
+    {
         scoped_root
     } else {
         PathBuf::from("/tmp").join(&fallback_name)
