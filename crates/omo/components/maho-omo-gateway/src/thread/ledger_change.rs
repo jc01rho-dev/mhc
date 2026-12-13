@@ -120,6 +120,16 @@ pub fn apply_ledger_change(store: &dyn GatewayStoreApi, change: &LedgerChange) -
             to,
             to_device,
         } => {
+            // A thread is never its own opener: the same guard `ledger_change_of` applies to a request, applied
+            // here too so a change built in-process (the SDK without a surface) is refused the same way.
+            if created == to {
+                return LedgerAnswer::Refused {
+                    code: "invalid_arguments".to_owned(),
+                    message: format!("{created} cannot be handed over to itself."),
+                    bytes: None,
+                    limit: None,
+                };
+            }
             let opener = match store.thread_opener(created) {
                 Ok(opener) => opener,
                 Err(error) => {
@@ -316,6 +326,24 @@ mod tests {
         );
         assert_eq!(answer["kind"], "refused");
         assert_eq!(answer["code"], "invalid_arguments");
+        assert_eq!(device.thread_opener("child").expect("read"), None);
+    }
+
+    #[test]
+    fn an_in_process_self_hand_over_is_refused_like_a_request() {
+        let (_dir, device) = store();
+        let answer = apply_ledger_change(
+            device.as_ref(),
+            &LedgerChange::HandOver {
+                created: "child".into(),
+                from: "lead".into(),
+                to: "child".into(),
+                to_device: None,
+            },
+        );
+        assert!(
+            matches!(answer, LedgerAnswer::Refused { ref code, .. } if code == "invalid_arguments")
+        );
         assert_eq!(device.thread_opener("child").expect("read"), None);
     }
 

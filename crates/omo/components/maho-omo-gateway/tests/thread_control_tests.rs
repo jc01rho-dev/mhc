@@ -1505,4 +1505,12 @@ fn without_a_thread_surface_the_sdk_changes_this_devices_store_only() {
     let stored = store.thread_metadata(REVIEWER).expect("read").expect("set");
     assert_eq!(stored.value, json!([1, 2]));
     assert_eq!(stored.updated_by, None);
+
+    // A thread handed to itself is refused on this surface too, and nothing changes.
+    let to_itself = block_on(sdk.hand_over(REVIEWER, REVIEWER, None, false));
+    assert_eq!(
+        to_itself["error"]["code"], "invalid_arguments",
+        "{to_itself}"
+    );
+    assert_eq!(opener_of(store.as_ref(), REVIEWER).as_deref(), Some(OPENER));
 }
