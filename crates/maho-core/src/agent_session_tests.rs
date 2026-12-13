@@ -22061,80 +22061,7 @@ fn extension_message_update_event_omits_partial_but_keeps_tool_block_name() {
 }
 
 struct TestExtensionUi;
-impl maho_ext_api::ExtensionUi for TestExtensionUi {
-    fn select<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a [String],
-        _: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
-        Box::pin(async { None })
-    }
-    fn confirm<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, bool> {
-        Box::pin(async { false })
-    }
-    fn input<'a>(
-        &'a self,
-        _: &'a str,
-        _: Option<&'a str>,
-        _: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
-        Box::pin(async { None })
-    }
-    fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
-    fn set_status(&self, _: &str, _: Option<&str>) {}
-    fn set_widget(
-        &self,
-        _: &str,
-        _: Option<maho_ext_api::WidgetContent>,
-        _: maho_ext_api::ExtensionWidgetOptions,
-    ) {
-    }
-    fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
-    fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
-    fn set_title(&self, _: &str) {}
-    fn paste_to_editor(&self, _: &str) {}
-    fn set_editor_text(&self, _: &str) {}
-    fn get_editor_text(&self) -> String {
-        String::new()
-    }
-    fn custom(
-        &self,
-        _: maho_ext_api::ComponentFactory,
-        _: maho_ext_api::CustomUiOptions,
-    ) -> maho_ext_api::ExtensionFuture<'_, Value> {
-        Box::pin(async { Err("UI unavailable".into()) })
-    }
-    fn theme(&self) -> maho_ext_api::Theme {
-        Default::default()
-    }
-}
 struct TestExtensionRegistry;
-impl maho_ext_api::ModelRegistry for TestExtensionRegistry {
-    fn get_all(&self) -> Vec<Model> {
-        Vec::new()
-    }
-    fn get_available(&self) -> Vec<Model> {
-        Vec::new()
-    }
-    fn find(&self, _: &str, _: &str) -> Option<Model> {
-        None
-    }
-    fn has_configured_auth(&self, _: &Model) -> bool {
-        false
-    }
-    fn get_api_key_for_provider<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
-        Box::pin(async { Ok(None) })
-    }
-}
 fn test_extension_context(session: &AgentSession) -> maho_ext_api::ExtensionContext {
     maho_ext_api::ExtensionContext {
         ui: Arc::new(TestExtensionUi),
@@ -24502,61 +24429,6 @@ struct AnsweringUi {
     answer: Option<&'static str>,
     asked: AskedPrompts,
 }
-impl maho_ext_api::ExtensionUi for AnsweringUi {
-    fn select<'a>(
-        &'a self,
-        title: &'a str,
-        options: &'a [String],
-        _: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
-        lock(&self.asked).push((title.to_owned(), options.to_vec()));
-        let answer = self.answer.map(str::to_owned);
-        Box::pin(async move { answer })
-    }
-    fn confirm<'a>(
-        &'a self,
-        title: &'a str,
-        message: &'a str,
-        options: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, bool> {
-        TestExtensionUi.confirm(title, message, options)
-    }
-    fn input<'a>(
-        &'a self,
-        title: &'a str,
-        placeholder: Option<&'a str>,
-        options: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
-        TestExtensionUi.input(title, placeholder, options)
-    }
-    fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
-    fn set_status(&self, _: &str, _: Option<&str>) {}
-    fn set_widget(
-        &self,
-        _: &str,
-        _: Option<maho_ext_api::WidgetContent>,
-        _: maho_ext_api::ExtensionWidgetOptions,
-    ) {
-    }
-    fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
-    fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
-    fn set_title(&self, _: &str) {}
-    fn paste_to_editor(&self, _: &str) {}
-    fn set_editor_text(&self, _: &str) {}
-    fn get_editor_text(&self) -> String {
-        String::new()
-    }
-    fn custom(
-        &self,
-        factory: maho_ext_api::ComponentFactory,
-        options: maho_ext_api::CustomUiOptions,
-    ) -> maho_ext_api::ExtensionFuture<'_, Value> {
-        TestExtensionUi.custom(factory, options)
-    }
-    fn theme(&self) -> maho_ext_api::Theme {
-        Default::default()
-    }
-}
 
 /// Two projects under a fixture-owned temp root: `trusted` (saved "trust") where the session starts, and
 /// `other` with a project skill and no decision, plus a stored session of `other` to switch into.
@@ -25528,12 +25400,6 @@ fn the_refusal_is_recognized_as_an_unknown_command_rejection() {
 }
 
 struct Recorder(std::sync::Mutex<Vec<String>>);
-impl crate::lifecycle_session_binding::LifecycleBindingHost for Recorder {
-    fn event(&self, name: &str, _: Value) {
-        self.0.lock().unwrap().push(name.to_owned());
-    }
-    fn facts_failed(&self, _: String) {}
-}
 /// senpi test/suite/regressions/4149-disposed-binding.test.ts: a disposed binding writes and emits nothing.
 #[test]
 fn a_disposed_binding_writes_and_emits_nothing() {
@@ -25555,16 +25421,6 @@ fn a_disposed_binding_writes_and_emits_nothing() {
 }
 
 struct CustodyProbe(std::sync::Mutex<Vec<(bool, bool)>>);
-impl crate::lifecycle_session_binding::LifecycleBindingHost for CustodyProbe {
-    fn event(&self, _: &str, _: Value) {}
-    fn facts_failed(&self, _: String) {}
-    fn mark_interrupted_from_custody(&self, delivered: &dyn Fn(&str) -> bool) {
-        self.0
-            .lock()
-            .unwrap()
-            .push((delivered("t1"), delivered("t2")));
-    }
-}
 /// senpi#4204: binding restore asks the controller to mark consumed custody interrupted, once, with the
 /// transcript's delivered tickets.
 #[tokio::test]
@@ -26920,59 +26776,6 @@ async fn extension_command_new_session_reaches_real_session_manager() {
 }
 
 struct ReplacementTestUi;
-impl maho_ext_api::ExtensionUi for ReplacementTestUi {
-    fn select<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a [String],
-        _: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
-        Box::pin(async { None })
-    }
-    fn confirm<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a str,
-        _: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, bool> {
-        Box::pin(async { false })
-    }
-    fn input<'a>(
-        &'a self,
-        _: &'a str,
-        _: Option<&'a str>,
-        _: maho_ext_api::ExtensionUiDialogOptions,
-    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
-        Box::pin(async { None })
-    }
-    fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
-    fn set_status(&self, _: &str, _: Option<&str>) {}
-    fn set_widget(
-        &self,
-        _: &str,
-        _: Option<maho_ext_api::WidgetContent>,
-        _: maho_ext_api::ExtensionWidgetOptions,
-    ) {
-    }
-    fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
-    fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
-    fn set_title(&self, _: &str) {}
-    fn paste_to_editor(&self, _: &str) {}
-    fn set_editor_text(&self, _: &str) {}
-    fn get_editor_text(&self) -> String {
-        String::new()
-    }
-    fn custom(
-        &self,
-        _: maho_ext_api::ComponentFactory,
-        _: maho_ext_api::CustomUiOptions,
-    ) -> maho_ext_api::ExtensionFuture<'_, Value> {
-        Box::pin(async { Err("UI unavailable".into()) })
-    }
-    fn theme(&self) -> maho_ext_api::Theme {
-        Default::default()
-    }
-}
 fn replacement_test_context(session: &AgentSession) -> maho_ext_api::ExtensionContext {
     maho_ext_api::ExtensionContext {
         ui: Arc::new(ReplacementTestUi),
@@ -37763,28 +37566,6 @@ async fn the_structured_lane_orders_block_controls_among_session_events() {
 struct FailingControlHost {
     disposed: Arc<AtomicU64>,
 }
-impl crate::session_control_actions::ControlEndpointHost for FailingControlHost {
-    fn register(
-        &self,
-        _: crate::extensions::session_control_types::RegisterControlEndpointOptions,
-    ) -> futures::future::BoxFuture<
-        '_,
-        crate::extensions::session_control_types::SessionControlRegistration,
-    > {
-        let disposed = self.disposed.clone();
-        Box::pin(async move {
-            crate::extensions::session_control_types::SessionControlRegistration::Registered {
-                socket: "/tmp/control.sock".into(),
-                dispose: Arc::new(
-                    move || -> futures::future::BoxFuture<'static, Result<(), String>> {
-                        disposed.fetch_add(1, Ordering::SeqCst);
-                        Box::pin(async { Err("socket busy".to_owned()) })
-                    },
-                ),
-            }
-        })
-    }
-}
 
 /// senpi test/suite/regressions/3246-control-endpoint-reload-generation.test.ts: a reload retires the control
 /// endpoints the previous extension generation registered, reports a failed retirement as a `<session-control>`
@@ -41177,24 +40958,6 @@ fn current_turn_id_is_available_only_during_the_active_run() {
 struct HeldBash {
     started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-}
-impl maho_tools::bash::BashOperations for HeldBash {
-    fn exec<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a std::path::Path,
-        _: maho_tools::bash::BashExecOptions,
-    ) -> maho_tools::definition::ToolFuture<'a, maho_tools::bash::BashExit> {
-        Box::pin(async move {
-            if let Some(started) = lock(&self.started).take() {
-                let _ = started.send(());
-            }
-            if let Some(release) = self.release.lock().await.take() {
-                let _ = release.await;
-            }
-            Ok(maho_tools::bash::BashExit { exit_code: Some(0) })
-        })
-    }
 }
 
 /// senpi test/suite/regressions/3980-lifecycle-read-only.test.ts: reading the lifecycle while a user shell
