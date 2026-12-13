@@ -1,5 +1,6 @@
 //! Port of senpi packages/ai/src/auth/oauth/openai-chatgpt.ts.
 
+use super::authorization_error::OAuthAuthorizationError;
 use super::oauth_page::{oauth_error_html, oauth_success_html};
 use super::openai_id_token::{DISCOVERY_URL, OpenAIIdTokenVerifier, https_endpoint};
 use super::pkce::generate_pkce;
@@ -109,7 +110,11 @@ fn authorization_result_from_callback(
         if error == "access_denied" {
             return Err(OpenAIConsentDeclinedError.into());
         }
-        anyhow::bail!("ChatGPT authorization failed: {error}");
+        let params = params
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        return Err(OAuthAuthorizationError::new("ChatGPT", &params).into());
     }
     let code = get("code")
         .filter(|s| !s.is_empty())

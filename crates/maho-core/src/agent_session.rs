@@ -11554,11 +11554,15 @@ impl AgentSession {
         }
         let recoverable_length = same_model
             && maho_ai::utils::overflow::is_recoverable_length(message, model.max_tokens);
-        (maho_ai::utils::overflow::is_context_overflow(message, Some(model.context_window))
-            && (same_model || current_context_needs_compaction))
-            || recoverable_length
-            || Self::is_cursor_payload_overflow(message)
-            || (same_model && maho_ai::utils::stop_details::is_pre_output_refusal(message))
+        // A fixed-overhead refusal cannot be compacted away: retrying or compacting it would loop (senpi#8071).
+        !maho_ai::utils::overflow::is_non_recoverable_fixed_overhead_overflow(message)
+            && ((maho_ai::utils::overflow::is_context_overflow(
+                message,
+                Some(model.context_window),
+            ) && (same_model || current_context_needs_compaction))
+                || recoverable_length
+                || Self::is_cursor_payload_overflow(message)
+                || (same_model && maho_ai::utils::stop_details::is_pre_output_refusal(message)))
     }
 
     /// senpi `_truncateAgentMessagesToLastUserTurn`.
@@ -13652,8 +13656,6 @@ impl AgentSession {
                     thinking_selection: None,
                 });
             }
-        } else {
-            self.apply_thinking_level(next_level, false, next_selection);
         }
         let restore = |session: &Self, previous: Model, old_prompt: String| {
             session.agent.set_model(previous);
@@ -13745,6 +13747,12 @@ impl AgentSession {
                 if let Err(error) = admission {
                     restore(self, previous, old_prompt);
                     return Err(error);
+                }
+                if thinking.is_none() {
+                    // The setter writes the level to the session journal, so it applies only once the switch is
+                    // admitted: a held or rejected switch leaves the active model's level and history alone
+                    // (senpi#3839).
+                    self.apply_thinking_level(next_level, false, next_selection);
                 }
                 (prompt != old_prompt).then(|| SystemPromptChangeEvent {
                     system_prompt: prompt,
@@ -16273,7 +16281,6 @@ impl AgentSession {
         if self.state().disposed {
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
-        self.invalidate_extension_runtime().await;
         let mut trust_epoch = self.with_settings_manager_mut(|manager| {
             manager.reload();
             manager.trust_epoch()
@@ -16283,16 +16290,28 @@ impl AgentSession {
         // reloading a clone re-reads models.json for the session's live catalog.
         self.model_runtime().clone().reload_config().await;
         self.state().discovered_resources = maho_ext_api::DiscoveredResources::default();
-        self.load_resources_with_refresh(true).await?;
-        // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not leave
-        // the session with what the previous trust allowed; load again until the trust stops moving.
-        while self.with_settings_manager(|manager| manager.trust_epoch()) != trust_epoch {
-            trust_epoch = self.with_settings_manager_mut(|manager| {
-                manager.reload();
-                manager.trust_epoch()
-            });
+        let loaded: Result<(), String> = async {
             self.load_resources_with_refresh(true).await?;
+            // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not leave
+            // the session with what the previous trust allowed; load again until the trust stops moving.
+            while self.with_settings_manager(|manager| manager.trust_epoch()) != trust_epoch {
+                trust_epoch = self.with_settings_manager_mut(|manager| {
+                    manager.reload();
+                    manager.trust_epoch()
+                });
+                self.load_resources_with_refresh(true).await?;
+            }
+            Ok(())
         }
+        .await;
+        if let Err(error) = loaded {
+            // The old runner has not been replaced or invalidated, so it survives this failed reload:
+            // it was shut down above, and its handlers start again (senpi#8095, senpi#7546).
+            self.emit_reload_session_start().await;
+            return Err(error);
+        }
+        // Only a rebuild that got this far retires the old runner (senpi `_rebuildRuntimeForReload`).
+        self.invalidate_extension_runtime().await;
         self.refresh_eval_only_tool_names();
         self.rebuild_system_prompt();
         self.publish_eval_only_tool_hints();
@@ -16367,8 +16386,8 @@ impl AgentSession {
                 .to_vec(),
         ));
         self.set_favorite_models(resolve_scope(favorite_patterns));
-        // senpi emits the reload `session_start` only once a host bound the extensions (UI,
-        // command actions, shutdown or error handlers); an unbound session stays silent.
+        // Resource extension needs a host that bound the extensions (UI, command actions, shutdown or
+        // error handlers).
         let has_bindings = {
             let state = self.state();
             state.extension_lifecycle_started
@@ -16376,18 +16395,10 @@ impl AgentSession {
                 || state.extension_abort_handler.is_some()
                 || state.extension_error_listener.is_some()
         };
+        // A headless reload without bindings starts its extensions too; only resource extension needs a host
+        // that bound them (senpi#8095, senpi#7546).
+        self.emit_reload_session_start().await;
         if has_bindings {
-            let _settlement = self.begin_session_start_settlement();
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(
-                maho_ext_api::SessionStartEvent {
-                    sizes_only: false,
-                    reason: maho_ext_api::SessionReason::Reload,
-                    initial_model_provenance: None,
-                    previous_session_file: self.session_file(),
-                    attended: None,
-                },
-            ))
-            .await;
             self.extend_resources_from_extensions(maho_ext_api::SessionReason::Reload)
                 .await;
         }
@@ -16403,6 +16414,21 @@ impl AgentSession {
         // session sitting on a resume that the old runtime refused to admit.
         self.resume_parked_engine_wakes();
         Ok(maho_ext_api::ReloadVetoDecision::default())
+    }
+
+    /// The reload `session_start`, settled like any session start so a prompt waits for it.
+    async fn emit_reload_session_start(&self) {
+        let _settlement = self.begin_session_start_settlement();
+        self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(
+            maho_ext_api::SessionStartEvent {
+                sizes_only: false,
+                reason: maho_ext_api::SessionReason::Reload,
+                initial_model_provenance: None,
+                previous_session_file: self.session_file(),
+                attended: None,
+            },
+        ))
+        .await;
     }
 
     /// senpi `checkReloadVeto`: `{ cancelled, reason? }`, the reason only when cancelled.
