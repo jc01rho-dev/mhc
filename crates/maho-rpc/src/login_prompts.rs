@@ -55,6 +55,19 @@ impl maho_ai::compat::extension_oauth_types::OAuthLoginCallbacks for RpcLoginPro
         );
     }
     fn on_device_code(&self, info: maho_ai::compat::extension_oauth_types::OAuthDeviceCodeInfo) {
+        // senpi#7404: the user code is what the user types on the verification page; the URL alone cannot finish
+        // the login. The URL event follows for clients that only open it.
+        let mut device_code = serde_json::json!({
+            "type":"device_code","provider":self.provider,"userCode":info.user_code,
+            "verificationUri":info.verification_uri,
+        });
+        if let Some(interval) = info.interval_seconds {
+            device_code["intervalSeconds"] = interval.into();
+        }
+        if let Some(expires) = info.expires_in_seconds {
+            device_code["expiresInSeconds"] = expires.into();
+        }
+        (self.sink)(device_code);
         (self.sink)(
             serde_json::json!({"type":"auth_login_url","provider":self.provider,"url":info.verification_uri}),
         );
@@ -229,6 +242,40 @@ mod tests {
             [serde_json::json!({
                 "type":"auth_login_progress","provider":"anthropic-subscription","text":"downloading 40%"
             })]
+        );
+    }
+    // senpi#7404 (rpc-auth-and-connection-handler.test.ts): a device-code login emits its user code before the
+    // verification URL.
+    #[test]
+    fn emits_the_device_code_with_its_user_code_before_the_verification_url() {
+        use maho_ai::compat::extension_oauth_types::{OAuthDeviceCodeInfo, OAuthLoginCallbacks};
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = std::sync::Arc::clone(&sent);
+        let callbacks = RpcLoginPromptCallbacks {
+            login: AbortController::new().signal(),
+            provider: "github-copilot".into(),
+            sink: std::sync::Arc::new(move |record| {
+                sink.lock().unwrap().push(record);
+            }),
+            ui: None,
+        };
+        callbacks.on_device_code(OAuthDeviceCodeInfo {
+            user_code: "ABCD-EFGH".into(),
+            verification_uri: "https://github.com/login/device".into(),
+            interval_seconds: Some(5),
+            expires_in_seconds: Some(900),
+        });
+        assert_eq!(
+            sent.lock().unwrap().as_slice(),
+            [
+                serde_json::json!({
+                    "type":"device_code","provider":"github-copilot","userCode":"ABCD-EFGH",
+                    "verificationUri":"https://github.com/login/device","intervalSeconds":5,"expiresInSeconds":900
+                }),
+                serde_json::json!({
+                    "type":"auth_login_url","provider":"github-copilot","url":"https://github.com/login/device"
+                }),
+            ]
         );
     }
 }
