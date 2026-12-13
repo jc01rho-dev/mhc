@@ -275,6 +275,8 @@ fn wait_for_terminal_session_exit(
 pub enum ManagerError {
     #[error("Cannot create terminal session: all {0} registry slots are live.")]
     Capacity(usize),
+    #[error("The terminal sessions here are being stopped, so no new session was started.")]
+    Closing,
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
     #[error("idScope must be letters and digits only.")]
@@ -304,6 +306,10 @@ pub struct TerminalManager {
     graces: Graces,
     kill_process: KillProcess,
     now: Arc<dyn Fn() -> f64 + Send + Sync>,
+    /// Teardowns in progress: no spawn starts (or finishes registering) while one runs (senpi#8297).
+    closing: u64,
+    /// Set by `close`: no spawn starts on this manager again (senpi#8297).
+    closed: bool,
 }
 pub struct CapacityReservation(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for CapacityReservation {
@@ -335,6 +341,8 @@ impl TerminalManager {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0)
             }),
+            closing: 0,
+            closed: false,
         }
     }
     /// `SessionRegistryOptions.stopExitGraceMs` / `forcedExitGraceMs` / `detachedExitGraceMs`.
@@ -569,6 +577,8 @@ impl TerminalManager {
         redact_secrets_in_output: bool,
         go_line: Option<&str>,
     ) -> Result<String, ManagerError> {
+        // A teardown holds this manager's lock, so a spawn cannot register during one (senpi#8297).
+        self.refuse_while_closing()?;
         if self.active_size()? >= self.max_sessions {
             return Err(ManagerError::Capacity(self.max_sessions));
         }
@@ -711,9 +721,30 @@ impl TerminalManager {
         self.stop_entries(&[id.to_owned()])?;
         Ok(true)
     }
+    /// Refuse a spawn while a teardown runs, or after `close` (senpi#8297).
+    fn refuse_while_closing(&self) -> Result<(), ManagerError> {
+        if self.closed || self.closing > 0 {
+            Err(ManagerError::Closing)
+        } else {
+            Ok(())
+        }
+    }
+    /// Tear down for good: the owner is gone, so no session starts on this manager again (senpi#8297).
+    pub fn close(&mut self) -> Result<(), RuntimeError> {
+        self.closed = true;
+        self.teardown()
+    }
     /// registry.ts `teardown`: stop every session concurrently, SIGKILL every survivor, then forget all
-    /// entries even when one is stuck, so later sessions are still stopped and disposed.
+    /// entries even when one is stuck, so later sessions are still stopped and disposed. Spawns
+    /// already in flight are joined first: one still starting is refused, and one that registers
+    /// is torn down with the rest, so none outlives the teardown (senpi#8297).
     pub fn teardown(&mut self) -> Result<(), RuntimeError> {
+        self.closing += 1;
+        let result = self.teardown_entries();
+        self.closing -= 1;
+        result
+    }
+    fn teardown_entries(&mut self) -> Result<(), RuntimeError> {
         let ids = self.entries.keys().cloned().collect::<Vec<_>>();
         let mut first_error = self.stop_entries(&ids).err();
         if let Err(error) = self.force_kill_entries(&ids) {
@@ -956,8 +987,29 @@ pub async fn stop_shared(
     first_error.map_or(Ok(true), Err)
 }
 /// registry.ts `teardown` for a shared manager: stop every session, SIGKILL every survivor, then
-/// forget all entries, awaiting each grace off the lock.
+/// forget all entries, awaiting each grace off the lock. Spawns already in flight are joined first:
+/// the teardown runs under `closing`, so one still starting is refused and leaves nothing behind
+/// (senpi#8297).
 pub async fn teardown_shared(manager: &Arc<Mutex<TerminalManager>>) -> Result<(), RuntimeError> {
+    {
+        let mut locked = lock_manager(manager);
+        locked.closing += 1;
+    }
+    let result = teardown_shared_entries(manager).await;
+    {
+        let mut locked = lock_manager(manager);
+        locked.closing -= 1;
+    }
+    result
+}
+/// Tear down a shared manager for good (senpi#8297 `close`).
+pub async fn close_shared(manager: &Arc<Mutex<TerminalManager>>) -> Result<(), RuntimeError> {
+    lock_manager(manager).closed = true;
+    teardown_shared(manager).await
+}
+async fn teardown_shared_entries(
+    manager: &Arc<Mutex<TerminalManager>>,
+) -> Result<(), RuntimeError> {
     let ids = lock_manager(manager)
         .entries
         .keys()
@@ -1690,6 +1742,20 @@ mod tests {
         })
         .await
         .expect("later session stopped");
+        Ok(())
+    }
+
+    /// The gate senpi#8297 closes: a spawn starting while a teardown runs (or after `close`) is
+    /// refused, so a just-spawned process never outlives the teardown in a released manager.
+    #[test]
+    fn a_closed_manager_refuses_new_spawns() -> Result<(), ManagerError> {
+        let mut manager = TerminalManager::new(1);
+        manager.close()?;
+        assert!(matches!(
+            manager.create("read", crate::shared::test_sh_options("read value")),
+            Err(ManagerError::Closing)
+        ));
+        assert_eq!(manager.size(), 0);
         Ok(())
     }
 }

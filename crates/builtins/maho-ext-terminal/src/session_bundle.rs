@@ -95,7 +95,7 @@ pub async fn teardown_parked_bundle_async(
     if let Some(mut bundle) = claim_parked_bundle(session_key)
         && bundle.begin_teardown()?
     {
-        crate::manager::teardown_shared(&bundle.manager).await?;
+        crate::manager::close_shared(&bundle.manager).await?;
     }
     Ok(())
 }
@@ -335,10 +335,13 @@ impl TerminalSessionBundle {
         if !self.begin_teardown()? {
             return Ok(());
         }
+        // Closed, not only torn down: a spawn in flight is joined and stopped, and none starts on
+        // this bundle again (senpi#8297). The synchronous stop still finishes before this returns;
+        // async callers use `teardown_shared` on `manager` instead.
         self.manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .teardown()
+            .close()
     }
     /// Everything teardown does before stopping terminals; `false` when already torn down. Async
     /// callers then await `manager::teardown_shared` on `manager` with no bundle lock held, so the

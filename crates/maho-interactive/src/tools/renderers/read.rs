@@ -1,9 +1,9 @@
 //! Port of `core/tools/renderers/read.ts`.
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use maho_tools::definition::ToolResult;
 use maho_tools::path_utils::resolve_to_cwd;
@@ -129,6 +129,16 @@ pub fn get_compact_read_classification(
         });
     }
 
+    // senpi#4405: a file inside a skill directory renders as `<skill>/<path inside the skill>`,
+    // with the walk stopping at the temp root itself and the cache keyed by that root.
+    if let Some(label) = get_skill_read_path(&absolute_path, Path::new(cwd)) {
+        return Some(CompactReadClassification {
+            kind: CompactKind::Skill,
+            label,
+            headline: None,
+        });
+    }
+
     if let Some(classification) = classify_read(&absolute_path, Path::new(cwd)) {
         return Some(CompactReadClassification {
             kind: match classification.kind {
@@ -158,6 +168,73 @@ pub fn get_compact_read_classification(
     }
 
     None
+}
+
+/// Transcript projection asks on every frame, so each directory is probed at most once per cwd
+/// and temp root (`core/tools/renderers/skill-read-path.ts`, senpi#4405).
+static SKILL_ROOT_CACHE: LazyLock<Mutex<HashMap<(PathBuf, PathBuf, PathBuf), Option<PathBuf>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const SKILL_ROOT_CACHE_LIMIT: usize = 2048;
+
+fn is_same_or_inside(parent: &Path, child: &Path) -> bool {
+    child.starts_with(parent)
+}
+
+fn find_skill_root(absolute_path: &Path, cwd: &Path, temp_root: &Path) -> Option<PathBuf> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let inside_temp = is_same_or_inside(temp_root, absolute_path);
+    let mut visited: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+    let mut skill_root: Option<PathBuf> = None;
+    let mut directory = absolute_path.parent().map(Path::to_path_buf);
+    while let Some(current) = directory {
+        let key = (cwd.to_path_buf(), temp_root.to_path_buf(), current.clone());
+        if let Some(cached) = SKILL_ROOT_CACHE
+            .lock()
+            .expect("skill root cache")
+            .get(&key)
+            .cloned()
+        {
+            skill_root = cached;
+            break;
+        }
+        if current.parent().is_none()
+            || current == home
+            || is_same_or_inside(&current, cwd)
+            || (inside_temp && (current == temp_root || !is_same_or_inside(temp_root, &current)))
+        {
+            break;
+        }
+        visited.push(key);
+        if current.join("SKILL.md").exists() {
+            skill_root = Some(current);
+            break;
+        }
+        directory = current.parent().map(Path::to_path_buf);
+    }
+    {
+        let mut cache = SKILL_ROOT_CACHE.lock().expect("skill root cache");
+        if cache.len() + visited.len() > SKILL_ROOT_CACHE_LIMIT {
+            cache.clear();
+        }
+        for key in visited {
+            cache.insert(key, skill_root.clone());
+        }
+    }
+    skill_root
+}
+
+/// Display path for a file that lives inside a skill directory: `<skill>/<path inside the skill>`.
+pub fn get_skill_read_path(absolute_path: &Path, cwd: &Path) -> Option<String> {
+    let root = find_skill_root(absolute_path, cwd, &std::env::temp_dir())?;
+    let skill_name = root.file_name()?.to_string_lossy().into_owned();
+    let relative = absolute_path.strip_prefix(&root).ok()?;
+    let mut segments = vec![skill_name];
+    segments.extend(
+        relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned()),
+    );
+    Some(segments.join("/"))
 }
 
 fn format_compact_read_call(
@@ -306,5 +383,75 @@ impl ToolRenderers for ReadRenderers {
             context.is_error,
         );
         Some(Rc::new(RefCell::new(Text::with_padding(text, 0, 0))))
+    }
+}
+
+/// senpi#4405 (`4405-skill-root-temp-ancestor.test.ts`): the skill-root walk must not adopt a
+/// SKILL.md that sits at or above the temp root, and must not reuse a root found under an earlier
+/// temp root. The third case keeps labelling a file inside a genuine skill under the temp root.
+#[cfg(test)]
+mod skill_root_tests {
+    use super::*;
+
+    fn temp_tree(skill_at: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let stray_root = tempfile::tempdir().expect("stray root");
+        let temp_root = stray_root.path().join("job-tmp");
+        let work = temp_root.join("work");
+        std::fs::create_dir_all(&work).expect("work dir");
+        let skill_dir = if skill_at == "temp-root" {
+            &temp_root
+        } else {
+            stray_root.path()
+        };
+        std::fs::write(skill_dir.join("SKILL.md"), "# stray\n").expect("stray SKILL.md");
+        let file = work.join("sample.ts");
+        std::fs::write(&file, "export const answer = 42;\n").expect("sample file");
+        (stray_root, temp_root, file)
+    }
+
+    #[test]
+    fn a_stray_skill_above_the_temp_root_is_not_adopted() {
+        let (_stray_root, temp_root, file) = temp_tree("above");
+        assert_eq!(
+            find_skill_root(&file, Path::new("/workspace"), &temp_root),
+            None
+        );
+    }
+
+    #[test]
+    fn a_skill_directly_in_the_temp_root_is_not_adopted() {
+        let (_stray_root, temp_root, file) = temp_tree("temp-root");
+        assert_eq!(
+            find_skill_root(&file, Path::new("/workspace"), &temp_root),
+            None
+        );
+    }
+
+    #[test]
+    fn a_root_found_under_an_earlier_temp_root_is_not_reused() {
+        let (stray_root, temp_root, file) = temp_tree("above");
+        // Under the real temp dir the walk stops at the job-tmp root's parent chain via the home
+        // and cwd guards only; the genuine ancestor skill above the (unstubbed) temp root is the
+        // stray root itself, found while temp_root is not yet the temp root.
+        let found = find_skill_root(&file, Path::new("/workspace"), Path::new("/nonexistent"));
+        assert_eq!(found, Some(stray_root.path().to_path_buf()));
+        assert_eq!(
+            find_skill_root(&file, Path::new("/workspace"), &temp_root),
+            None
+        );
+    }
+
+    #[test]
+    fn a_genuine_skill_under_the_temp_root_still_labels_the_file() {
+        let stray_root = tempfile::tempdir().expect("root");
+        let temp_root = stray_root.path().join("job-tmp");
+        let skill = temp_root.join("genuine-skill");
+        std::fs::create_dir_all(&skill).expect("skill dir");
+        std::fs::write(skill.join("SKILL.md"), "# genuine\n").expect("SKILL.md");
+        let file = skill.join("sample.ts");
+        std::fs::write(&file, "export const answer = 42;\n").expect("sample file");
+        let root = find_skill_root(&file, Path::new("/workspace"), &temp_root)
+            .expect("genuine skill root");
+        assert_eq!(root, skill);
     }
 }
