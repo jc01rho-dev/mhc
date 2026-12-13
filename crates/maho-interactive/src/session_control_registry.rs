@@ -253,7 +253,7 @@ mod tests {
     /// the terminal holds, under its own pid and process start.
     #[tokio::test]
     async fn registration_writes_the_session_record_under_this_process() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir_in("/tmp").expect("directory");
         let agent_dir = directory.path().to_string_lossy().into_owned();
         let socket = resolve_tui_socket(&agent_dir, "record").expect("socket");
         let session = maho_rpc::host_tui_session_record::TuiEndpointSession {
@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn a_short_agent_dir_keeps_the_socket_under_rpc_tui_with_a_private_directory() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir_in("/tmp").expect("directory");
         let agent_dir = directory.path().to_string_lossy().into_owned();
         let socket = resolve_tui_socket(&agent_dir, "instance").expect("socket");
         let expected = Path::new(&agent_dir)
@@ -304,7 +304,7 @@ mod tests {
         // Remaining LOW: resolve-level fallback root (senpi ffefe42a5c/edca995d07).
         // Drive the resolve path itself with a short owned temp root (injected seam);
         // the socket must land directly in senpi-rpc-<8hex>/ with no tui/ segment.
-        let base = tempfile::tempdir().expect("base");
+        let base = tempfile::tempdir_in("/tmp").expect("base");
         let root = base.path().join("r");
         std::fs::create_dir(&root).expect("root");
         let agent_dir = root.join("deep-".repeat(40)).to_string_lossy().into_owned();
@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn a_symlinked_fallback_root_is_refused_and_its_target_mode_is_kept() {
         use std::os::unix::fs::PermissionsExt;
-        let base = tempfile::tempdir().expect("base");
+        let base = tempfile::tempdir_in("/tmp").expect("base");
         let root = base.path().join("r");
         std::fs::create_dir(&root).expect("root");
         let agent_dir = root.join("deep-".repeat(40)).to_string_lossy().into_owned();
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn a_world_accessible_fallback_root_is_refused_and_left_alone() {
         use std::os::unix::fs::PermissionsExt;
-        let base = tempfile::tempdir().expect("base");
+        let base = tempfile::tempdir_in("/tmp").expect("base");
         let root = base.path().join("r");
         std::fs::create_dir(&root).expect("root");
         let agent_dir = root.join("deep-".repeat(40)).to_string_lossy().into_owned();

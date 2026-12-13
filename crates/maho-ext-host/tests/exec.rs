@@ -150,26 +150,15 @@ async fn timeout_reaches_a_descendant_that_holds_the_inherited_pipe() {
     }
     // The FIFO read reaches EOF once the last writer is gone; on macOS the descendant can outlive
     // the group kill by a scheduler beat while its inherited fd still holds the pipe, so confirm
-    // the descendant itself is down before reporting the kill reached it. `waitid` with WNOWAIT
-    // does not reap, so a still-running descendant has not exited here.
+    // the descendant itself is down before reporting the kill reached it. Probing with signal 0
+    // asks the kernel directly, so no wait status is consumed here.
     #[cfg(target_os = "macos")]
     {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            let mut info = libc::siginfo_t {
-                si_signo: 0,
-                si_errno: 0,
-                si_code: 0,
-            };
-            let waited = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    descendant as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if waited == 0 && info.si_signo != 0 {
+            let alive =
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(descendant), None).is_ok();
+            if !alive {
                 break;
             }
             if std::time::Instant::now() >= deadline {

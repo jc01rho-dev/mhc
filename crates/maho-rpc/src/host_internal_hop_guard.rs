@@ -242,7 +242,7 @@ mod tests {
     /// is removed".
     #[tokio::test]
     async fn a_vanished_hop_is_rebound_in_a_fresh_private_directory_named_by_the_supervisor() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (socket, listeners) = served_hop(temp.path()).await;
         let dir = Path::new(&socket).parent().unwrap().to_path_buf();
         let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket)).unwrap();
@@ -290,7 +290,7 @@ mod tests {
     /// goes too, so the private directory cannot be recreated in place.
     #[tokio::test]
     async fn a_hop_whose_parent_is_gone_is_reported_lost() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
         let root = temp.path().join("hop-parent");
         std::fs::create_dir_all(&root).unwrap();
         let (socket, listeners) = served_hop(&root).await;
@@ -320,7 +320,7 @@ mod tests {
     /// senpi#7452 "leaves a healthy hop alone".
     #[tokio::test]
     async fn a_healthy_hop_is_left_alone() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
         let (socket, listeners) = served_hop(temp.path()).await;
         let identity = crate::socket_ownership::stat_socket_identity(Path::new(&socket)).unwrap();
         let mut guard = InternalHopGuard::new(socket, identity, None);
