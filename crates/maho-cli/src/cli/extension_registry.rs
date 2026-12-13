@@ -22,7 +22,7 @@ use maho_ext_host::loader::{LoadExtensionsResult, NativeExtensionFactory, load_e
 pub const GLOBAL_DEFAULT_EXTENSION_IDS: [&str; 4] = ["diff", "files", "prompt-url-widget", "tps"];
 
 /// Builtin order, with search fallback routing before provider payload injection.
-pub const BUILTIN_EXTENSION_IDS: [&str; 49] = [
+pub const BUILTIN_EXTENSION_IDS: [&str; 50] = [
     "loop-guard",
     "kill-guard",
     "hooks",
@@ -249,7 +249,7 @@ fn vertex_model_garden() -> Box<dyn Extension> {
 }
 
 /// Linked builtin factories, in the pinned `builtinExtensions` relative order.
-static BUILTIN_FACTORIES: [NativeExtension; 31] = [
+static BUILTIN_FACTORIES: [NativeExtension; 32] = [
     NativeExtension {
         id: "loop-guard",
         crate_name: "maho-ext-loop-guard",
