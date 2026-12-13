@@ -1,21 +1,76 @@
 use maho_ext_mcp::auth::{
-    oauth::*, oauth_errors::OAuthFailureKind, oauth_refresh::*, token_store::McpStoredAuth,
+    oauth::*, oauth_errors::OAuthFailureKind, oauth_provider::*, oauth_refresh::*,
+    token_store::McpStoredAuth,
 };
 use serde_json::json;
 #[test]
 fn expiry_leeway_includes_exact_boundary() {
+    // A record with no measurable lifetime (no obtainedAt) gets the unknown-lifetime leeway (senpi#7859).
     let mut record = McpStoredAuth {
         access_token: Some("fixture".into()),
-        expires_at: Some(300000.0),
+        expires_at: Some(30000.0),
         ..Default::default()
     };
     assert!(is_token_stale(Some(&record), 0.0));
-    record.expires_at = Some(300001.0);
+    record.expires_at = Some(30001.0);
     assert!(!is_token_stale(Some(&record), 0.0));
     record.expires_at = None;
     assert!(!is_token_stale(Some(&record), 0.0));
     record.access_token = None;
     assert!(is_token_stale(Some(&record), 0.0));
+}
+/// senpi#7859 (oauth-refresh-leeway.test.ts): the leeway is a tenth of the token's lifetime, at most a minute, so a
+/// short-lived token is used as is until shortly before its expiry instead of being refreshed right after issue.
+#[test]
+fn refresh_leeway_follows_the_token_lifetime() {
+    let record = |lifetime_ms: f64| McpStoredAuth {
+        access_token: Some("fixture".into()),
+        expires_at: Some(lifetime_ms),
+        obtained_at: Some(0.0),
+        ..Default::default()
+    };
+    // 300 s token: 60 s leeway (the cap), fresh at 0/200/239 s, stale at 241 s.
+    let long = record(300_000.0);
+    for at in [0.0, 200_000.0, 239_000.0] {
+        assert!(!is_token_stale(Some(&long), at), "fresh at {at}");
+    }
+    assert!(is_token_stale(Some(&long), 241_000.0));
+    // 20 s token: 2 s leeway, fresh at 0/17 s, stale at 19 s.
+    let short = record(20_000.0);
+    assert!(!is_token_stale(Some(&short), 0.0));
+    assert!(!is_token_stale(Some(&short), 17_000.0));
+    assert!(is_token_stale(Some(&short), 19_000.0));
+    assert_eq!(refresh_leeway_ms(&short), 2_000.0);
+    // A record from before obtainedAt was stored: 30 s.
+    assert_eq!(
+        refresh_leeway_ms(&McpStoredAuth {
+            expires_at: Some(300_000.0),
+            ..Default::default()
+        }),
+        UNKNOWN_LIFETIME_LEEWAY_MS
+    );
+}
+/// A saved token response records when it arrived, so the lifetime the leeway derives from survives the store.
+#[test]
+fn saving_a_token_response_records_when_it_was_obtained() {
+    let tokens = OAuthTokens {
+        access_token: "a".into(),
+        refresh_token: None,
+        token_type: "Bearer".into(),
+        expires_in: Some(1_000.0),
+    };
+    let record = merge_tokens_into_stored_auth(None, &tokens, "https://x.test/mcp", 5_000.0, None);
+    assert_eq!(record.expires_at, Some(1_005_000.0));
+    assert_eq!(record.obtained_at, Some(5_000.0));
+    // A response without expires_in leaves the previous lifetime record alone rather than inventing one.
+    let timeless = OAuthTokens {
+        expires_in: None,
+        ..tokens
+    };
+    let kept =
+        merge_tokens_into_stored_auth(Some(record), &timeless, "https://x.test/mcp", 9_000.0, None);
+    assert_eq!(kept.expires_at, None);
+    assert_eq!(kept.obtained_at, None);
 }
 #[test]
 fn proof_key_support_must_be_explicit() {
