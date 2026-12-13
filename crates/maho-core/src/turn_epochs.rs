@@ -32,22 +32,28 @@ impl TurnEpochs {
         self.begun
     }
 
-    /// Whether a run already took `epoch`: every number up to what a restart restored, and each number
-    /// a run here began at. A reserved number below the high-water mark that ordinary runs skipped is
-    /// still free.
+    /// Whether a run already took `epoch`: every number up to what a restart restored, each number a run
+    /// here began at, and the number a reserved follow-up is about to begin at.
     pub fn taken(&self, epoch: u64) -> bool {
-        epoch <= self.restored_through || self.begun_at.contains(&epoch)
+        epoch <= self.restored_through
+            || self.begun_at.contains(&epoch)
+            || self.explicit_start == Some(epoch)
     }
 
     /// The number the next run will take.
     pub fn next(&self) -> u64 {
         self.explicit_start
-            .unwrap_or_else(|| self.high_water.max(self.reserved_through) + 1)
+            .unwrap_or_else(|| self.high_water.max(self.reserved_through).saturating_add(1))
     }
 
     /// The next run begins at `epoch`, a number reserved for it.
     pub fn start_at(&mut self, epoch: u64) {
         self.explicit_start = Some(epoch);
+    }
+
+    /// Forgets a reserved start that never ran (its delivery was refused), so the number is free again.
+    pub fn clear_start_at(&mut self) {
+        self.explicit_start = None;
     }
 
     /// A run begins: it takes `next()`.
@@ -140,6 +146,24 @@ mod tests {
         epochs.start_at(4);
         epochs.begin();
         assert!(epochs.taken(4));
+    }
+
+    /// senpi#7890 review (LOW): a reservation at the top of the range saturates instead of overflowing.
+    #[test]
+    fn a_reservation_at_the_top_of_the_range_does_not_overflow() {
+        let mut epochs = epochs();
+        epochs.reserve_through(u64::MAX);
+        assert_eq!(epochs.next(), u64::MAX, "a saturated next stays in range");
+    }
+
+    /// senpi#7890 review: two admits for the same reserved number before either begins conflict, so a
+    /// promised id cannot be issued twice.
+    #[test]
+    fn a_number_already_reserved_for_a_start_is_taken() {
+        let mut epochs = epochs();
+        epochs.start_at(3);
+        assert!(epochs.taken(3), "the reserved start claims the number");
+        assert!(!epochs.taken(4));
     }
 
     #[test]

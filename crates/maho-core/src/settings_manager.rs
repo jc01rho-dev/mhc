@@ -41,17 +41,6 @@ pub const MAX_SELF_WRITES_PER_PATH: usize = 8;
 
 pub type Settings = Map<String, Value>;
 
-/// Whether the person's saved decision for `cwd` (or the nearest folder above it) is "untrusted".
-/// A folder with no saved decision answers `false`: upstream only narrows a project whose saved
-/// decision exists (`savedTrustFolder === undefined` returns false).
-fn saved_untrusted_entry(cwd: &str, agent_dir: &str) -> bool {
-    let path = crate::project_executable_settings::project_trust_file_path(Path::new(agent_dir));
-    let Ok(data) = crate::trust_manager::read_trust_file(&path.to_string_lossy()) else {
-        return false;
-    };
-    crate::trust_manager::find_nearest_trust_entry(&data, cwd).is_some_and(|entry| !entry.decision)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsScope {
     Global,
@@ -778,6 +767,10 @@ pub struct SettingsManager {
     /// senpi `trustFolder`: the folder this manager decides trust for, bound by the session that owns the manager. A
     /// throwaway reader has none and answers from its decision.
     trust_folder: Option<crate::project_trust_folder::ProjectTrustFolder>,
+    /// The project folder and agent dir this manager reads for the executable-key gate (senpi#6362).
+    /// `None` for an in-memory manager, which has no project scope to gate.
+    project_cwd: Option<String>,
+    project_agent_dir: Option<String>,
     /// senpi `projectTrustLocked`: the launch named the project trust, so a "Do not trust" saved later never withdraws it.
     project_trust_locked: bool,
     global_settings_load_error: Option<String>,
@@ -862,6 +855,8 @@ impl SettingsManager {
             trust_from_full_access: false,
             trust_epoch: 0,
             trust_folder: None,
+            project_cwd: None,
+            project_agent_dir: None,
             project_trust_locked: false,
             global_settings_load_error: global_load.1,
             project_settings_load_error: project_load.1,
@@ -886,8 +881,10 @@ impl SettingsManager {
         // person's saved decision for this folder was known. When that saved decision is "untrusted", the
         // keys that name an executable are dropped and reported here, so a reload or a later trust change
         // cannot resurrect them.
-        if project_trusted && saved_untrusted_entry(cwd, agent_dir) {
-            manager.drop_untrusted_project_keys(std::path::Path::new(cwd));
+        manager.project_cwd = Some(cwd.to_owned());
+        manager.project_agent_dir = Some(agent_dir.to_owned());
+        if project_trusted {
+            manager.apply_project_executable_gate();
         }
         manager
     }
@@ -1122,6 +1119,9 @@ impl SettingsManager {
         self.project_settings_load_error = error.clone();
         self.record_load_error(SettingsScope::Project, error);
         self.record_warnings(SettingsScope::Project, warnings);
+        // senpi#7636: a trust change re-applies the gate, so a project whose saved decision is still
+        // "untrusted" never gets its executable-naming keys back.
+        self.apply_project_executable_gate();
         self.settings = deep_merge_settings(
             &deep_merge_settings(&self.global_settings, &self.project_settings),
             &self.overrides,
@@ -1132,44 +1132,17 @@ impl SettingsManager {
         &self.errors
     }
 
-    /// senpi `dropUntrustedProjectKeys` (#6362, #7633, #7636): the person's saved decision for
-    /// `project_cwd` is "untrusted", so the project scope's executable-naming keys are dropped and the
-    /// drop is reported as a project-scope error naming the file relative to the project. Called after a
-    /// load that still treated the project as trusted; returns whether anything was dropped.
-    pub fn drop_untrusted_project_keys(&mut self, project_cwd: &std::path::Path) -> bool {
-        let Some(path) = self.settings_paths.get(&SettingsScope::Project).cloned() else {
-            return false;
-        };
-        let ignored = crate::project_executable_settings::executable_setting_paths_in(
-            &Value::Object(self.project_settings.clone()),
-        );
-        if ignored.is_empty() {
-            return false;
-        }
-        let Some(notice) = crate::project_executable_settings::ignored_project_settings_notice(
-            project_cwd,
-            std::path::Path::new(&path),
-            &ignored,
-        ) else {
-            return false;
-        };
-        self.project_settings = crate::project_executable_settings::without_setting_paths(
-            &Value::Object(self.project_settings.clone()),
-            &ignored,
-        )
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-        self.errors.push(SettingsError {
-            scope: SettingsScope::Project,
-            path: Some(path),
-            error: notice,
-        });
+    /// senpi `dropUntrustedProjectKeys` (#6362, #7633, #7636): re-reads the person's saved decision for
+    /// this project and drops the project scope's executable-naming keys when it is "untrusted". Every
+    /// load, reload and trust change calls it, so the keys cannot come back.
+    pub fn drop_untrusted_project_keys(&mut self) -> bool {
+        let before = self.project_settings.len();
+        self.apply_project_executable_gate();
         self.settings = deep_merge_settings(
             &deep_merge_settings(&self.global_settings, &self.project_settings),
             &self.overrides,
         );
-        true
+        self.project_settings.len() != before
     }
 
     pub fn global_settings_load_error(&self) -> Option<&str> {
@@ -2293,6 +2266,7 @@ impl SettingsManager {
     /// identity (listeners, overrides) and re-reads the project scope from the new cwd.
     pub fn rebind_cwd(&mut self, cwd: &str) {
         self.storage.rebind_cwd(cwd);
+        self.project_cwd = Some(cwd.to_owned());
         self.settings_paths.remove(&SettingsScope::Project);
         self.selected_sources.remove(&SettingsScope::Project);
         self.reload();
@@ -2332,11 +2306,75 @@ impl SettingsManager {
         self.project_settings = project_load.0;
         self.global_settings_load_error = global_load.1;
         self.project_settings_load_error = project_load.1;
+        // senpi#6362/#7636: the gate runs on every load, so a reload cannot resurrect an untrusted project's
+        // executable-naming keys.
+        self.apply_project_executable_gate();
         self.settings = deep_merge_settings(
             &deep_merge_settings(&self.global_settings, &self.project_settings),
             &self.overrides,
         );
         self.notify_provider_settings();
+    }
+
+    /// senpi `dropUntrustedProjectKeys`, applied wherever the project scope was (re)loaded: the person's
+    /// saved decision for this project is "untrusted", so the project scope's executable-naming keys are
+    /// dropped and the drop is reported, named by the file's path relative to the project.
+    ///
+    /// A trust store that cannot be read or parsed fails closed (the keys are dropped), since an unreadable
+    /// decision must never open the gate.
+    fn apply_project_executable_gate(&mut self) {
+        let (Some(cwd), Some(agent_dir)) =
+            (self.project_cwd.clone(), self.project_agent_dir.clone())
+        else {
+            return;
+        };
+        let Some(settings_path) = self.settings_paths.get(&SettingsScope::Project).cloned() else {
+            return;
+        };
+        let mut folder = crate::project_trust_folder::ProjectTrustFolder::open(&cwd, &agent_dir);
+        let untrusted = match folder.refresh_store() {
+            // A failed look leaves the last decision; take it from the store's nearest entry instead.
+            Err(_) => true,
+            Ok(_) => crate::trust_manager::read_trust_file(
+                &crate::project_executable_settings::project_trust_file_path(std::path::Path::new(
+                    &agent_dir,
+                ))
+                .to_string_lossy(),
+            )
+            .ok()
+            .and_then(|data| crate::trust_manager::find_nearest_trust_entry(&data, &cwd))
+            .is_some_and(|entry| !entry.decision),
+        };
+        if !untrusted {
+            return;
+        }
+        let ignored = crate::project_executable_settings::executable_setting_paths_in(
+            &Value::Object(self.project_settings.clone()),
+        );
+        if ignored.is_empty() {
+            return;
+        }
+        self.project_settings = crate::project_executable_settings::without_setting_paths(
+            &Value::Object(self.project_settings.clone()),
+            &ignored,
+        )
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        if let Some(notice) = crate::project_executable_settings::ignored_project_settings_notice(
+            std::path::Path::new(&cwd),
+            std::path::Path::new(&settings_path),
+            &ignored,
+        ) {
+            self.errors.push(SettingsError {
+                scope: SettingsScope::Project,
+                path: Some(crate::project_executable_settings::project_relative_path(
+                    std::path::Path::new(&cwd),
+                    std::path::Path::new(&settings_path),
+                )),
+                error: notice,
+            });
+        }
     }
 }
 
@@ -2631,6 +2669,58 @@ mod tests {
         assert!(
             notice.contains(&format!("{}/settings.json", config_dir_name())),
             "the notice names the file as the project knows it: {notice}"
+        );
+    }
+
+    /// senpi#7636 (ledger row 214) review (HIGH): the gate runs on every load, so a reload cannot bring an
+    /// untrusted project's executable-naming keys back.
+    #[test]
+    fn a_reload_does_not_resurrect_an_untrusted_projects_executable_keys() {
+        let dir = tempfile::tempdir().expect("project");
+        let project = dir.path();
+        let agent = project.join("agent");
+        let scope_dir = project.join(config_dir_name());
+        std::fs::create_dir_all(&scope_dir).expect("settings dir");
+        std::fs::write(
+            scope_dir.join("settings.json"),
+            r#"{"shellPath":"/bin/zsh","theme":"dark"}"#,
+        )
+        .expect("settings");
+        std::fs::create_dir_all(&agent).expect("agent dir");
+        let decisions = {
+            let mut decisions = std::collections::BTreeMap::new();
+            decisions.insert(
+                crate::trust_manager::normalize_cwd(&project.to_string_lossy()),
+                Some(false),
+            );
+            decisions
+        };
+        crate::trust_manager::write_trust_file(
+            &crate::project_executable_settings::project_trust_file_path(&agent).to_string_lossy(),
+            &decisions,
+        )
+        .expect("trust file");
+
+        let mut manager = SettingsManager::create(
+            &project.to_string_lossy(),
+            &agent.to_string_lossy(),
+            &project.to_string_lossy(),
+            true,
+        );
+        assert!(!manager.settings.contains_key("shellPath"));
+        // A reload re-reads the file; the gate must drop the key again.
+        manager.reload();
+        assert!(
+            !manager.settings.contains_key("shellPath"),
+            "a reload does not resurrect the untrusted project's shellPath"
+        );
+        assert_eq!(manager.settings.get("theme"), Some(&json!("dark")));
+        // A trust change re-applies it too.
+        manager.set_project_trusted(false);
+        manager.set_project_trusted(true);
+        assert!(
+            !manager.settings.contains_key("shellPath"),
+            "a trust change does not resurrect the untrusted project's shellPath"
         );
     }
 

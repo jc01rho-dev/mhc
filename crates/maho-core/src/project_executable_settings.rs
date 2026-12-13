@@ -103,6 +103,18 @@ pub fn without_setting_paths(settings: &serde_json::Value, paths: &[&str]) -> se
     copy
 }
 
+/// The settings file as the project knows it: `settings_path` relative to `project`, or a safe stand-in
+/// when it is not under the project (a notice must never carry the person's absolute path, senpi#7638).
+pub fn project_relative_path(project: &Path, settings_path: &Path) -> String {
+    match settings_path.strip_prefix(project) {
+        Ok(relative) if !relative.as_os_str().is_empty() => relative.display().to_string(),
+        _ => settings_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "settings.json".to_owned()),
+    }
+}
+
 /// The notice for a project scope an untrusted project's settings were dropped from.
 ///
 /// `settings_path` is the file the project scope was loaded from; it is named relative to `project`,
@@ -115,11 +127,7 @@ pub fn ignored_project_settings_notice(
     if keys.is_empty() {
         return None;
     }
-    let named = settings_path
-        .strip_prefix(project)
-        .unwrap_or(settings_path)
-        .display()
-        .to_string();
+    let named = project_relative_path(project, settings_path);
     Some(format!(
         "Ignoring project settings that name an executable or a command line ({}) from the untrusted project {}: trust the project to honour them.",
         keys.join(", "),

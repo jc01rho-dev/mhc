@@ -58,20 +58,57 @@ pub fn is_secret_key(key: &str, passthrough: &[String]) -> bool {
         || numbered_oauth_token(&upper)
 }
 
+/// Every name a launch declared engine-only, set once at startup by the engine (`maho_core::sdk`).
+/// The scrub applies them centrally, so every model-run child that goes through it withholds them -
+/// the bash tool, the eval kernel, the PTY-backed shell and the tool child - not only the SDK's own
+/// `BashToolOptions` (senpi#7901 review: a child spawned outside the SDK leaked the name).
+static ENGINE_ONLY_NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Records the launch's engine-only names for every later scrub. The first call wins: an extension that
+/// edits the environment later can neither shorten the list nor drop it.
+pub fn set_engine_only_names(names: Vec<String>) {
+    let _ = ENGINE_ONLY_NAMES.set(names);
+}
+
+/// The engine-only names this process withholds.
+pub fn engine_only_names() -> &'static [String] {
+    ENGINE_ONLY_NAMES.get().map(Vec::as_slice).unwrap_or(&[])
+}
+
 /// Remove secret-looking variables from `env`, keeping the `passthrough` names.
 pub fn scrub_secrets(env: &mut BTreeMap<String, String>, passthrough: &[String]) {
     env.retain(|key, _| !is_secret_key(key, passthrough));
+    // senpi#7901: the launch's engine-only names never reach a model-run child.
+    withhold_names(env, engine_only_names());
 }
 
 /// The names a launch declared engine-only, removed from a child environment (senpi#7901). The caller reads
 /// them once from `<BRAND>_ENGINE_ONLY_ENV` (`maho_core::engine_only_env`) and passes them here, so a child
 /// the agent can reach never inherits a name only the engine and its extensions may read. The list
 /// variables themselves are withheld too, so a child cannot learn what to look for.
+///
+/// On Windows a name is matched ASCII case-insensitively, because that is how the OS matches an
+/// environment name: a declared `OMO_SOCKET` must also remove an inherited `Omo_Socket`.
 pub fn withhold_names(env: &mut BTreeMap<String, String>, names: &[String]) {
+    withhold_names_on(env, names, cfg!(windows));
+}
+
+/// [`withhold_names`] with the platform comparison made explicit, so a test can exercise the Windows rule
+/// on any host.
+pub fn withhold_names_on(env: &mut BTreeMap<String, String>, names: &[String], windows: bool) {
     if names.is_empty() {
         return;
     }
-    env.retain(|key, _| !names.iter().any(|name| name == key));
+    let matches = |key: &str| {
+        names.iter().any(|name| {
+            if windows {
+                name.eq_ignore_ascii_case(key)
+            } else {
+                name == key
+            }
+        })
+    };
+    env.retain(|key, _| !matches(key));
 }
 
 #[cfg(test)]
@@ -149,5 +186,25 @@ mod tests {
         ]);
         scrub_secrets(&mut vars, &[]);
         assert_eq!(vars.len(), 3);
+    }
+
+    /// senpi#7901 review (HIGH): the spawn path's own function must match a Windows environment name the
+    /// way the OS does - ASCII case-insensitively - so a declared `OMO_SOCKET` also removes an inherited
+    /// `Omo_Socket`. The case-insensitive helper used elsewhere is not this function.
+    #[test]
+    fn withhold_names_matches_case_insensitively_on_windows() {
+        let names = vec!["OMO_SOCKET".to_owned()];
+        let mut windows = env(&["Omo_Socket", "PATH"]);
+        withhold_names_on(&mut windows, &names, true);
+        assert!(!windows.contains_key("Omo_Socket"), "{windows:?}");
+        assert_eq!(windows.get("PATH"), Some(&"v".to_owned()));
+
+        let mut unix = env(&["Omo_Socket", "OMO_SOCKET", "PATH"]);
+        withhold_names_on(&mut unix, &names, false);
+        assert!(
+            unix.contains_key("Omo_Socket"),
+            "a case-sensitive platform keeps the differently-cased name: {unix:?}"
+        );
+        assert!(!unix.contains_key("OMO_SOCKET"));
     }
 }

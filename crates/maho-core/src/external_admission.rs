@@ -345,14 +345,17 @@ impl ExternalAdmission {
             }
             return Ok(result("queued", epoch));
         }
-        if reserved.is_some() && (busy || input["whenIdle"] == "queue") {
-            // senpi's `busy` answer: nothing was delivered, and the sender sends again once idle.
+        if reserved.is_some() && busy {
+            // senpi's `busy` answer: nothing was delivered, and the sender sends again once idle. A reserved
+            // start on an idle session runs even when the caller said `whenIdle: "queue"`: the reservation
+            // is the caller's own promise that a run starts at that number.
             return Ok(result("busy", current));
         }
         if reserved.is_some() && !held_by.is_empty() {
             // A held session answers `busy` for a reserved start rather than joining a held run.
             return Ok(result("busy", current));
         }
+        let reserved_start = reserved;
         let (kind, lane, pending_lane, held) = if !busy && input["whenIdle"] != "queue" {
             if let Some(reserved) = reserved {
                 l.epochs.start_at(reserved);
@@ -379,7 +382,20 @@ impl ExternalAdmission {
         l.pending.insert(id.into(), pending_lane.into());
         let epoch = l.epochs.current();
         drop(l);
-        deliver(message, lane)?;
+        // senpi#7890 review: a failed delivery must not leave the reserved number claimed, or the next run
+        // would begin at it and every later reservation would conflict. The lane is dropped first, then the
+        // start refused on failure.
+        if let Err(error) = deliver(message, lane) {
+            let mut l = self
+                .ledger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            l.pending.shift_remove(id);
+            if reserved_start.is_some() {
+                l.epochs.clear_start_at();
+            }
+            return Err(error);
+        }
         if held {
             Ok(json!({"kind": "held", "holds": held_by, "turn_epoch": epoch}))
         } else {

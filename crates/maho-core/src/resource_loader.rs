@@ -263,13 +263,22 @@ pub fn load_project_context_files(
 }
 
 /// senpi `contextFiles.agentDirOnly` (#7561): with the flag on, an instruction file under the person's
-/// home directory is kept out, so a run that brings its own agent dir reads only that host's files.
+/// home directory is kept out, so a run that brings its own agent dir reads only that host's files and
+/// no Claude Code user settings.
+///
+/// Both sides are resolved before comparing, so a symlinked home or a `..` in either spelling cannot
+/// defeat the exclusion (senpi review).
 fn file_comes_from_home_dir(path: &str, agent_dir_only: bool) -> bool {
     if !agent_dir_only {
         return false;
     }
     let home = crate::config::home_dir();
-    !home.is_empty() && Path::new(path).starts_with(&home)
+    if home.is_empty() {
+        return false;
+    }
+    let home = crate::paths::lexical_resolve(&home);
+    let path = crate::paths::lexical_resolve(&path);
+    Path::new(&path).starts_with(&home)
 }
 
 /// The CLI inputs senpi `DefaultResourceLoader` keeps across reloads: `-e` sources

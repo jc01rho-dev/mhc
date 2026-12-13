@@ -336,6 +336,8 @@ pub struct BashToolOptions {
     pub env_passthrough: Option<Vec<String>>,
     /// senpi#7901: names the launch declared engine-only (`<BRAND>_ENGINE_ONLY_ENV`); they are withheld
     /// from the final spawn environment, so a command the model runs never inherits one. Empty is a no-op.
+    /// The scrub also withholds the centrally registered list, so a caller that leaves this empty is still
+    /// covered.
     pub engine_only_names: Vec<String>,
     /// Opt-in OS write-confinement (`bashSandbox`); `None` is the same as `Off`.
     pub sandbox: Option<crate::bash_sandbox::BashSandboxMode>,
