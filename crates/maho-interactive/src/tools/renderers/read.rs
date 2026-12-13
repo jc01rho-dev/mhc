@@ -172,7 +172,9 @@ pub fn get_compact_read_classification(
 
 /// Transcript projection asks on every frame, so each directory is probed at most once per cwd
 /// and temp root (senpi#4405).
-static SKILL_ROOT_CACHE: LazyLock<Mutex<HashMap<(PathBuf, PathBuf, PathBuf), Option<PathBuf>>>> =
+type SkillRootKey = (PathBuf, PathBuf, PathBuf);
+type SkillRootCache = HashMap<SkillRootKey, Option<PathBuf>>;
+static SKILL_ROOT_CACHE: LazyLock<Mutex<SkillRootCache>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 const SKILL_ROOT_CACHE_LIMIT: usize = 2048;
 
