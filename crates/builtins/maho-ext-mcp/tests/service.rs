@@ -634,11 +634,9 @@ async fn reconnect_of_a_removed_server_names_the_removal() {
         .attach_session(cwd.path(), root.path(), &BTreeMap::new(), true, &[])
         .await
         .unwrap();
-    let error = service
-        .reconnect_server("absent")
-        .await
-        .err()
-        .expect("unknown server");
+    let Err(error) = service.reconnect_server("absent").await else {
+        panic!("unknown server cannot reconnect");
+    };
     assert!(error.to_string().contains("Unknown MCP server"), "{error}");
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
