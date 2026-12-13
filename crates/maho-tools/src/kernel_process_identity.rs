@@ -5,8 +5,9 @@
 //!   kept boot-relative so a stepped wall clock (an NTP step, a VM resume) never changes it, plus
 //!   `/proc/sys/kernel/random/boot_id`;
 //! - macOS: `ps -o ppid=,stat=,lstart=` in UTC, whole seconds (UTC has no repeated hour, so this agrees
-//!   with the kernel's stamp all year). senpi reads `sysctl(KERN_PROC)` through `bun:ffi` where it can;
-//!   this crate forbids `unsafe`, so the `ps` reader is the only one;
+//!   with the kernel's stamp all year). senpi reads `sysctl(KERN_PROC)` through `bun:ffi` where it can; the
+//!   libproc/`sysctl` binding this crate now carries is used for the kill guard's table and the darwin zombie
+//!   probe (`darwin_process_table`), and this pid-scoped reader keeps the `ps` form.
 //! - anything else: `None`.
 //!
 //! `started_at_ms` is derived the same way on every read on one boot, so two reads of one process
