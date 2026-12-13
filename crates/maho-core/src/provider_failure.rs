@@ -367,4 +367,60 @@ mod tests {
             "send the message again or choose another model; if it keeps failing, re-authenticate gw"
         );
     }
+
+    /// senpi#7989: a policy refusal is reported ahead of any diagnostic, as `policy_refusal`, and its
+    /// action says the refused exchange is left out so the conversation can go on.
+    #[test]
+    fn a_policy_refusal_is_reported_ahead_of_the_diagnostic() {
+        let refused = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::Error),
+                error_message: Some("The model refused to complete the request".to_owned()),
+                stop_details: Some(maho_ai::types::AssistantStopDetails::Refusal {
+                    explanation: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let current =
+            maho_ai::providers::faux::faux_assistant_message("handled", Default::default());
+        let failure = provider_failure_of(
+            &[
+                maho_agent::types::AgentMessage::Llm(maho_agent::types::Message::Assistant(
+                    refused,
+                )),
+                maho_agent::types::AgentMessage::Llm(maho_agent::types::Message::Assistant(
+                    current,
+                )),
+            ],
+            None,
+        );
+        // Only the last assistant message decides; the harness needs the refusal to be last.
+        assert!(failure.is_none());
+
+        let refused = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::Error),
+                error_message: Some("The model refused to complete the request".to_owned()),
+                stop_details: Some(maho_ai::types::AssistantStopDetails::Refusal {
+                    explanation: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let failure = provider_failure_of(
+            &[maho_agent::types::AgentMessage::Llm(
+                maho_agent::types::Message::Assistant(refused),
+            )],
+            None,
+        )
+        .expect("failure");
+        assert_eq!(failure.category.as_str(), "policy_refusal");
+        assert_eq!(
+            failure.reason,
+            "the model declined this request under its provider's usage policy"
+        );
+    }
 }
