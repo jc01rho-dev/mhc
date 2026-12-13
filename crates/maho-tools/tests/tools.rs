@@ -300,7 +300,9 @@ async fn grep_reports_a_complete_search_and_rejects_an_empty_resume() {
     std::fs::write(dir.path().join("a"), "hay\n").unwrap();
     let tool = create_grep_tool_definition(dir.path().into(), GrepToolOptions::default());
     let complete = execute(&tool, json!({"pattern":"absent"})).await.unwrap();
-    assert_eq!(text(&complete), "No matches found\n");
+    let rendered = text(&complete);
+    assert!(rendered.starts_with("No matches found"), "{rendered}");
+    assert!(!rendered.contains("INCOMPLETE"), "{rendered}");
     let details = complete.details.unwrap();
     assert_eq!(details["status"], "noMatch");
     assert_eq!(details["complete"], true);

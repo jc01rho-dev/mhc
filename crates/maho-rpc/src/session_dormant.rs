@@ -544,6 +544,7 @@ mod tests {
         record(&scene.daemon, &park(&spelled, Some(ID))).await;
         // A park naming no id of its own still matches by the id its file's header names.
         record(&scene.daemon, &park(&spelled, None)).await;
+        retire(&scene).await;
 
         clear_retired_parks(Some(&scene.daemon), Some(&scene.agent), ID).await;
 

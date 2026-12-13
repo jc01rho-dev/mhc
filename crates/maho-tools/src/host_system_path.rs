@@ -66,6 +66,7 @@ pub fn system_path_entries(files: &dyn SystemPathFiles) -> Vec<String> {
                 .unwrap_or_default()
                 .split('\n')
                 .map(str::trim)
+                .filter(|line| !line.is_empty())
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         })

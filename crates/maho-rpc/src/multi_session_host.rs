@@ -843,10 +843,9 @@ impl HostCore {
             )) == path
         })?
         .park;
-        match self
-            .reopen_parked_under_handle(park, Some(handle.clone()))
-            .await
-        {
+        // Boxed: the open seam's future is large, and inlining it into every caller's state (`handle` runs this on
+        // each command) would overflow a test thread's stack in debug builds.
+        match Box::pin(self.reopen_parked_under_handle(park, Some(handle.clone()))).await {
             Ok(()) => None,
             Err(failure) => Some(serde_json::json!({
                 "type": "response",
@@ -2288,7 +2287,7 @@ impl HostCore {
         }
         // senpi router `handle` (`SessionCommandRouter.handle`): a command naming a listed dormant handle loads that
         // session first, so the gate and the arm below see it loaded; a refused wake is the command's own answer.
-        if let Some(refusal) = self.wake_for_command(&command).await {
+        if let Some(refusal) = Box::pin(self.wake_for_command(&command)).await {
             self.respond_record(connection, "", refusal);
             return Ok(());
         }
@@ -5958,9 +5957,8 @@ impl HostCore {
                 registry.reserve_handle()
             }),
         };
-        if let Err(failure) = self
-            .reopen_parked_under_handle(park.clone(), handle.clone())
-            .await
+        if let Err(failure) =
+            Box::pin(self.reopen_parked_under_handle(park.clone(), handle.clone())).await
         {
             maho_core::output_guard::maho_write_stderr(&format!(
                 "senpi rpc attach could not load parked session {}: {}\n",
@@ -6098,7 +6096,7 @@ impl HostCore {
         let Some(live) = self.live_identity(session_id).await else {
             if !self.is_draining()
                 && let Some(durable) = durable_session_id.as_str()
-                && let Some(woken) = self.wake_by_durable_id(durable).await
+                && let Some(woken) = Box::pin(self.wake_by_durable_id(durable)).await
             {
                 return self.attach_live_reply(connection, &woken).await;
             }
@@ -11860,6 +11858,7 @@ mod dormant_tests {
         let daemon = base.join("daemon");
         std::fs::create_dir_all(&daemon).expect("daemon");
         let (core, _gate, _calls, _disposed) = super::handoff_tests::gated_core(&agent);
+        core.attach_self();
         core.set_handover_parked_dir(daemon.clone());
         let client = super::handoff_tests::peer(&core, "c");
         Scene {

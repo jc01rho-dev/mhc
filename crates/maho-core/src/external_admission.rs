@@ -273,6 +273,16 @@ impl ExternalAdmission {
         if gate["can_admit"] != true {
             return Ok(result("held_draft", l.epoch));
         }
+        // A notice names no turn: refused before any epoch comparison, or a stale `expected_turn_id` would answer
+        // `turn_conflict` instead of the refusal.
+        if input["deliverAs"] == "notice"
+            && (input.get("expected_turn_id").is_some() || input.get("whenIdle").is_some())
+        {
+            return Err(
+                "a \"notice\" never starts or joins a turn: omit expected_turn_id and whenIdle"
+                    .to_owned(),
+            );
+        }
         if input
             .get("expected_turn_id")
             .is_some_and(|e| e.as_u64() != Some(l.epoch))
@@ -284,12 +294,6 @@ impl ExternalAdmission {
         // it. It is written into the transcript without a run - at once on an idle session, at the running run's next
         // tool boundary otherwise - and the next turn, whatever starts it, reads it.
         if input["deliverAs"] == "notice" {
-            if input.get("expected_turn_id").is_some() || input.get("whenIdle").is_some() {
-                return Err(
-                    "a \"notice\" never starts or joins a turn: omit expected_turn_id and whenIdle"
-                        .to_owned(),
-                );
-            }
             let message = delivery_message(input);
             l.pending.insert(id.into(), "notice".into());
             let epoch = l.epoch;

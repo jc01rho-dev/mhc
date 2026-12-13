@@ -1201,6 +1201,12 @@ async fn run_prompt_command(
         // client is answered `handoff_preflight_expired` instead of losing it.
         let preflights = crate::prompt_preflights::current_session_preflights();
         let cancel = std::sync::Arc::new(crate::prompt_preflights::PreflightCancel::default());
+        // The failure answers its requester only (a `response` record is delivered to the connection in scope), and the
+        // drain that abandons the preflight runs outside that scope, so the requester is captured here.
+        let requester = crate::multi_session_host::CURRENT_CONNECTION
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
         let ticket = preflights.as_ref().map(|preflights| {
             let cancellation = std::sync::Arc::clone(&cancel);
             let abandoned_sink = sink.clone();
@@ -1212,7 +1218,8 @@ async fn run_prompt_command(
                 cancellation.abort();
                 // The abandoned prompt never answers for itself: its failure is on the wire now.
                 if let Some(sink) = abandoned_sink {
-                    sink(response);
+                    crate::multi_session_host::CURRENT_CONNECTION
+                        .sync_scope(requester, || sink(response));
                 }
             }))
         });

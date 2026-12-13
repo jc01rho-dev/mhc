@@ -7235,7 +7235,7 @@ impl AgentSession {
             .iter()
             .rev()
             .find(|entry| entry.role() == "user")
-            .map(|entry| user_message_text(entry))
+            .map(user_message_text)
             .unwrap_or_default();
         let blocked = {
             let mut streak = lock(&self.policy_refusals);

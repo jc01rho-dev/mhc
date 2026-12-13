@@ -471,6 +471,8 @@ mod tests {
         let mut record: Value =
             serde_json::from_slice(&std::fs::read(&endpoint.record_path).unwrap()).unwrap();
         record["launch_id"] = dead.into();
+        // A pid no process holds: the record copied from the live endpoint would otherwise name this very test process.
+        record["pid"] = 2_147_483_646_u32.into();
         write_record(temp.path(), dead, &record);
         gc_rpc_public_keys_with(
             temp.path(),

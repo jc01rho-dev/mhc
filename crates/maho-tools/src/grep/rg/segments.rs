@@ -377,7 +377,7 @@ mod tests {
         let request = request("needle");
         let walk = walker_flags(&request);
         let matcher = matcher_flags(&request);
-        let mut candidates: Vec<_> = (0..60).map(|i| file_candidate(i, "f.txt")).collect();
+        let mut candidates = tree_candidates(60, |i| format!("f{i}.txt"));
         for index in [7, 23, 41] {
             candidates[index].size = 4 * 1024 * 1024 + 10;
         }

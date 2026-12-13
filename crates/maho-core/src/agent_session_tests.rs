@@ -21656,6 +21656,16 @@ fn count_agent_starts(
     (starts, subscription)
 }
 
+/// The SDK hands its agent a conversion that keeps a custom message as a user turn (sdk.rs `convert_to_llm`, as senpi's
+/// harness does); the agent-core default drops it, so a notice would never reach a request.
+fn keep_custom_messages(session: &AgentSession) {
+    session
+        .agent
+        .set_convert_to_llm(Arc::new(|messages: Vec<AgentMessage>| {
+            Box::pin(async move { maho_agent::harness::messages::convert_to_llm(messages) })
+        }));
+}
+
 fn notice_seen_in(context: &maho_ai::types::Context) -> bool {
     context.messages.iter().any(|message| {
         serde_json::to_string(message)
@@ -21678,6 +21688,7 @@ async fn a_notice_is_written_on_an_idle_session_without_a_turn_and_read_by_the_n
         },
     ));
     let (session, _provider) = ledger_session(vec![answer]);
+    keep_custom_messages(&session);
     let (starts, _subscription) = count_agent_starts(&session);
     let (written_tx, mut written_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let _written = session.subscribe(Arc::new(move |event| {
@@ -21792,7 +21803,9 @@ async fn a_notice_joins_a_busy_run_at_its_next_tool_boundary_without_a_new_turn(
         },
     ));
     let (session, provider) = ledger_session(vec![]);
+    keep_custom_messages(&session);
     session.register_tool_definition(test_definition("wait"), empty_source_info(), wait);
+    session.set_active_tools_by_name(vec!["wait".into()]);
     let call = maho_ai::types::ContentBlock::ToolCall(maho_ai::types::ToolCall {
         id: "wait-1".into(),
         name: "wait".into(),
@@ -21950,7 +21963,9 @@ async fn a_notice_is_written_after_a_restart_from_its_custody() {
         None,
     ));
     let (session, provider) = attach_faux(&original, vec![]);
+    keep_custom_messages(&session);
     session.register_tool_definition(test_definition("wait"), empty_source_info(), wait);
+    session.set_active_tools_by_name(vec!["wait".into()]);
     let mut tool_message = maho_ai::providers::faux::faux_assistant_message("", Default::default());
     tool_message.content = vec![maho_ai::types::ContentBlock::ToolCall(
         maho_ai::types::ToolCall {
@@ -22162,7 +22177,17 @@ async fn input_queued_while_its_run_ends_starts_its_own_turn() {
         .await
         .expect("bounded idle");
     assert_eq!(*lock(&dispositions), vec![PromptDisposition::Queued]);
-    assert_eq!(session.pending_message_count(), 0);
+    assert_eq!(
+        session.pending_message_count(),
+        0,
+        "kept queue state: streaming={} compacting={} hold={} human={} queued={} work={}",
+        session.is_streaming(),
+        session.is_compacting(),
+        session.automatic_input_hold_live(),
+        session.requires_human_continuation(),
+        session.agent.has_queued_messages(),
+        session.work_barrier.has_active_work()
+    );
     assert!(!session.is_streaming());
     assert_eq!(
         assistant_texts(&session).last().map(String::as_str),
