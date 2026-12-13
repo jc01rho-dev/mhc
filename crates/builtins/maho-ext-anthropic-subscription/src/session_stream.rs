@@ -51,6 +51,9 @@ pub struct ResidentInput<'a> {
     pub seed_model: Option<&'a maho_ai::types::Model>,
     /// How a cold seed re-sends the history (`frames` or `flat`); `None` defaults to frames (senpi#1977).
     pub cold_seed_replay: Option<&'a str>,
+    /// Whether the CLI's initialized account is leak-checked (senpi `verifyInitialization`): absent on a linked
+    /// slot, whose token this engine chose from the owner's own login.
+    pub verify_initialization: bool,
 }
 impl SessionRegistry {
     pub async fn close(&mut self, session: &str) -> anyhow::Result<()> {
@@ -329,7 +332,7 @@ impl SessionRegistry {
                         generation,
                         now: input.now,
                         resume_at,
-                        verify_initialization: input.auth_lane == "claude-cli",
+                        verify_initialization: input.verify_initialization,
                     })
                     .await
                     .map(|entry| (entry, from))
@@ -379,7 +382,7 @@ impl SessionRegistry {
                         let (system_prompt_hash, toolset_hash) =
                             (&fingerprint.system_prompt_hash, &fingerprint.toolset_hash);
                         let now = input.now;
-                        let verify_initialization = input.auth_lane == "claude-cli";
+                        let verify_initialization = input.verify_initialization;
                         async move {
                             SessionEntry::create(CreateEntry {
                                 session_id: session,
@@ -667,6 +670,7 @@ impl SessionRegistry {
                         context_window: input.context_window,
                         seed_model: input.seed_model,
                         cold_seed_replay: Some("flat"),
+                        verify_initialization: input.verify_initialization,
                     },
                     deliver,
                 )

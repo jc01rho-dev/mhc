@@ -173,26 +173,7 @@ pub fn dag_send_refusal(
             owner.run_id, owner.node_id
         ));
     }
-    let Some(node) = record.nodes.iter().find(|node| node.id == owner.node_id) else {
-        return Some(format!(
-            "node \"{}\" was removed from workflow run \"{}\".",
-            owner.node_id, owner.run_id
-        ));
-    };
-    // The owner stamp carries the attempt the child was started for, so a node a retry or an
-    // amendment moved on supersedes the child even while the node names no task.
-    let current_fingerprint = crate::dag::scheduler::owner_of(&record, &owner.node_id).fingerprint;
-    let superseded = current_fingerprint != owner.fingerprint
-        || node
-            .task_id
-            .as_deref()
-            .is_some_and(|current| current != task_id);
-    superseded.then(|| {
-        format!(
-            "this child is no longer the current attempt of node \"{}\" in workflow run \"{}\".",
-            owner.node_id, owner.run_id
-        )
-    })
+    crate::dag::self_resume::superseded_claim_reason(&record, owner, task_id)
 }
 
 pub fn fold_send_outcome(

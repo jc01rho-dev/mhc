@@ -25,6 +25,7 @@ pub mod recovery;
 pub mod recovery_lease_watch;
 pub mod results;
 pub mod scheduler;
+pub mod self_resume;
 pub mod skills;
 pub mod store;
 #[cfg(test)]

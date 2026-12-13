@@ -234,6 +234,7 @@ fn read_skill_servers(skill: &SkillLike) -> SkillServers {
         .insert(skill.file_path.clone(), (key, servers.clone()));
     servers
 }
+#[derive(Clone)]
 pub struct SkillServerDecl {
     pub skill_name: String,
     pub scope: Option<String>,
@@ -244,7 +245,7 @@ pub struct SkillServerDecl {
     pub source_path: PathBuf,
     pub include_tools_by_skill: BTreeMap<String, Vec<String>>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct SkillMcpDeclarations {
     pub servers: BTreeMap<String, SkillServerDecl>,
     pub warnings: Vec<String>,
@@ -325,6 +326,7 @@ pub fn match_include_tools(globs: &[String], tool: &str) -> bool {
         regex::Regex::new(&pattern).is_ok_and(|r| r.is_match(tool))
     })
 }
+#[derive(Clone, Debug)]
 pub struct RegisteredSkillTool {
     pub name: String,
     pub tool_name: String,
