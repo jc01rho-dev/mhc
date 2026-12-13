@@ -148,7 +148,14 @@ async fn copy_code_discards_automatic_url_and_pastes_only_to_stdin() {
         let dir = fixture.resolved_dir(&dir);
         assert_eq!(
             record.lines().skip(1).collect::<Vec<_>>(),
-            ["auth", "login", "--claudeai", dir, dir, "pasted#fixture"],
+            [
+                "auth",
+                "login",
+                "--claudeai",
+                dir.as_str(),
+                dir.as_str(),
+                "pasted#fixture"
+            ],
             "{mode}"
         );
     }
