@@ -1283,6 +1283,16 @@ pub enum UsageLimitScope {
     Model,
 }
 
+impl UsageLimitScope {
+    /// The wire value (`model` binds one model, `account` the whole provider).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Model => "model",
+        }
+    }
+}
+
 /// Redaction-safe cause: a provider limit projected as user-facing advice, or a model id its route
 /// does not serve (`model_config`, never retried or fallen back).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
