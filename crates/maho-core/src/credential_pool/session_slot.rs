@@ -267,8 +267,8 @@ mod tests {
             Some("alpha")
         );
         let all_blocked = vec![
-            blocked("alpha", NOW + 3_600_000),
-            blocked("beta", NOW + 7_200_000),
+            blocked("alpha", NOW + 7_200_000),
+            blocked("beta", NOW + 14_400_000),
         ];
         let refused = select_session_slot(&all_blocked, &fill_first, NOW, Some("p"))
             .expect_err("no slot can serve");
@@ -277,7 +277,7 @@ mod tests {
             "{}",
             refused.detail
         );
-        assert_eq!(refused.retry_at, Some(NOW + 3_600_000));
+        assert_eq!(refused.retry_at, Some(NOW + 7_200_000));
         assert!(
             select_session_slot(&[], &fill_first, NOW, Some("p"))
                 .expect("empty pool")

@@ -214,6 +214,12 @@ impl PooledCredential {
                     cred.extra
                         .insert("pinned".into(), serde_json::Value::String(pinned.clone()));
                 }
+                if let Some(order) = &self.order {
+                    cred.extra.insert(
+                        "order".into(),
+                        serde_json::to_value(order).unwrap_or_default(),
+                    );
+                }
                 Credential::ApiKey(cred)
             }
             PooledCredentialType::OAuth => {
@@ -235,6 +241,10 @@ impl PooledCredential {
                 if let Some(pinned) = &self.pinned {
                     cred =
                         cred.with_extra("pinned", serde_json::to_value(pinned).unwrap_or_default());
+                }
+                if let Some(order) = &self.order {
+                    cred =
+                        cred.with_extra("order", serde_json::to_value(order).unwrap_or_default());
                 }
                 Credential::OAuth(cred)
             }
