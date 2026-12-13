@@ -268,6 +268,7 @@ pub mod session_relocation_channel;
 mod session_relocation_legacy;
 pub mod session_router_open_profile;
 pub mod session_router_telemetry;
+pub mod session_row_hold;
 pub mod session_status;
 pub mod session_status_commands;
 pub mod session_status_opened;

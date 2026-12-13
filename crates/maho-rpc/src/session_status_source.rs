@@ -55,11 +55,22 @@ pub struct SessionStatusHub {
 }
 
 /// What a live in-process session contributes (senpi `sessionRuntimeView`).
+/// Why a held session is held, with how many peer deliveries wait behind the hold (senpi#7583).
+pub fn live_row_hold(
+    session: &maho_core::agent_session::AgentSession,
+) -> Option<crate::session_row_hold::SessionRowHold> {
+    let pending = session.external_admission().list()["pending"]
+        .as_array()
+        .map_or(0, Vec::len);
+    crate::session_row_hold::session_row_hold(&session.holds(), pending)
+}
+
 pub fn session_runtime_view(
     session: &maho_core::agent_session::AgentSession,
 ) -> SessionStatusRuntimeView {
     let model = session.model();
     SessionStatusRuntimeView {
+        hold: live_row_hold(session),
         is_streaming: session.is_streaming(),
         is_compacting: session.is_compacting(),
         model: Some((model.provider.clone(), model.id.clone())),
@@ -89,6 +100,21 @@ pub fn worker_runtime_view(state: &Value) -> SessionStatusRuntimeView {
         waiting: state
             .get("retryWait")
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        // senpi#7583: a worker's hold rides its last published state's `holds`.
+        hold: state
+            .get("holds")
+            .and_then(|holds| {
+                serde_json::from_value::<Vec<maho_core::engine_turn_hold::SessionHold>>(
+                    holds.clone(),
+                )
+                .ok()
+            })
+            .and_then(|holds| {
+                crate::session_row_hold::session_row_hold(
+                    &holds,
+                    state["pausedHeldInputCount"].as_u64().unwrap_or(0) as usize,
+                )
+            }),
     }
 }
 
