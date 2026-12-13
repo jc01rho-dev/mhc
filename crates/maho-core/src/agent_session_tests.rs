@@ -11342,8 +11342,52 @@ async fn spent_account_prefers_the_override_and_a_manual_selection_clears_it() {
     );
 }
 
-/// senpi 3131-spent-account.test.ts "uses the held target for %s compaction without calling the spent
-/// provider" (manual and pre-prompt): a spent account whose transcript holds a downswitch summarizes on
+/// senpi#7870: the refusal a spent account with nowhere to route ends a turn on is recorded, so a binding that
+/// only receives the failure as a string can answer its `errorCode` and the reset the provider stated.
+#[tokio::test]
+async fn the_usage_limit_refusal_is_recorded_with_the_stated_reset() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    let error = session
+        .resolve_compaction_model(&session.model())
+        .expect_err("spent account");
+    let refusal = session
+        .usage_limit_refusal_for(&error)
+        .expect("the refusal the turn ended on");
+    assert_eq!(
+        refusal.message,
+        "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains."
+    );
+    // "resets in 5 hours" is a stated length, so the instant it lifts at travels with the refusal.
+    let now = session.fallback_now();
+    let resets_at = refusal.resets_at.expect("a stated reset");
+    assert!(
+        (resets_at as f64 - (now + 5.0 * 3_600_000.0)).abs() < 60_000.0,
+        "resets_at {resets_at} should be five hours past {now}"
+    );
+    assert_eq!(
+        refusal,
+        session.last_usage_limit_refusal().expect("recorded")
+    );
+}
+
+/// A guessed hold states no instant, so the refusal carries none: a client is never told a time the provider
+/// did not give (senpi#7870).
+#[test]
+fn a_guessed_hold_carries_no_reset_instant() {
+    let refusal = crate::retry_fallback::usage_limit::account_usage_limit_refusal(
+        "faux",
+        Some("429 usage limit reached"),
+        None,
+    );
+    assert_eq!(refusal.resets_at, None);
+    assert_eq!(
+        refusal.message,
+        "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains."
+    );
+}
+
+/// senpi 3131-spent-account.test.ts "uses the held target for %s compaction without calling the spent/// provider" (manual and pre-prompt): a spent account whose transcript holds a downswitch summarizes on
 /// the held target, and the spent primary is never called.
 async fn held_target_compacts_without_calling_the_spent_provider(pre_prompt: bool) {
     use maho_ai::providers::faux::{

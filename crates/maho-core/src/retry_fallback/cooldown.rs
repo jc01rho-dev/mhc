@@ -9,6 +9,9 @@ pub struct SelectorFailure<'a> {
 
 pub struct SelectorCooldowns {
     expires_at_by_selector: HashMap<String, f64>,
+    /// senpi `statedResetAtBySelector`: the wall-clock instant a provider said its limit resets, kept only for a
+    /// hold whose length the provider stated (a guessed default carries none).
+    stated_reset_at_by_selector: HashMap<String, f64>,
     now: Box<dyn Fn() -> f64 + Send + Sync>,
     random: Box<dyn Fn() -> f64 + Send + Sync>,
     patterns: Vec<(Regex, f64)>,
@@ -28,6 +31,7 @@ impl SelectorCooldowns {
         ].into_iter().map(|(pattern, duration)| Regex::new(pattern).map(|regex| (regex, duration))).collect::<Result<_, _>>()?;
         Ok(Self {
             expires_at_by_selector: HashMap::new(),
+            stated_reset_at_by_selector: HashMap::new(),
             now: Box::new(now),
             random: Box::new(random),
             patterns,
@@ -36,6 +40,13 @@ impl SelectorCooldowns {
 
     pub fn note(&mut self, base_selector: &str, failure: SelectorFailure<'_>) {
         let duration = self.duration_for(failure);
+        // Only a length the provider stated pins a wall-clock reset; a guessed default never does.
+        if let Some(ms) = self.stated_duration_for(failure) {
+            self.stated_reset_at_by_selector
+                .insert(base_selector.to_owned(), (self.now)() + ms);
+        } else {
+            self.stated_reset_at_by_selector.remove(base_selector);
+        }
         self.expires_at_by_selector
             .insert(base_selector.to_owned(), (self.now)() + duration);
     }
@@ -48,6 +59,7 @@ impl SelectorCooldowns {
             return true;
         }
         self.expires_at_by_selector.remove(base_selector);
+        self.stated_reset_at_by_selector.remove(base_selector);
         false
     }
 
@@ -56,29 +68,45 @@ impl SelectorCooldowns {
         self.expires_at_by_selector.get(base_selector).copied()
     }
 
+    /// The session clock these cooldowns read.
+    pub fn now(&self) -> f64 {
+        (self.now)()
+    }
+
+    /// senpi `statedResetAt`: when a live suppression ends, if the provider stated it; `None` for a guessed
+    /// default or no suppression. Declared `&self` so a reader holding a clone of a snapshot can ask it.
+    pub fn stated_reset_at(&self, base_selector: &str) -> Option<f64> {
+        self.stated_reset_at_by_selector.get(base_selector).copied()
+    }
+
     pub fn clear(&mut self, base_selector: &str) {
         self.expires_at_by_selector.remove(base_selector);
+        self.stated_reset_at_by_selector.remove(base_selector);
     }
     pub fn clear_all(&mut self) {
         self.expires_at_by_selector.clear();
+        self.stated_reset_at_by_selector.clear();
+    }
+
+    /// The length a provider stated for `failure`, before the default-duration fallback.
+    fn stated_duration_for(&self, failure: SelectorFailure<'_>) -> Option<f64> {
+        // Reset hints are wall-clock times; the stored deadline stays on the injected clock.
+        let reset_ms = failure.error_message.and_then(|text| {
+            crate::credential_pool::reset_time::usage_limit_reset_ms(text, (self.now)() as i64)
+        });
+        let retry_ms = failure.retry_after_ms.filter(|n| n.is_finite() && *n > 0.0);
+        let hinted_ms = reset_ms
+            .map(|ms| ms as f64)
+            .unwrap_or(0.0)
+            .max(retry_ms.unwrap_or(0.0));
+        (hinted_ms > 0.0).then(|| {
+            hinted_ms.min(crate::credential_pool::failover_consts::MAX_SLOT_BLOCK_MS as f64)
+        })
     }
 
     fn duration_for(&self, failure: SelectorFailure<'_>) -> f64 {
-        // Reset hints are wall-clock times; the stored deadline stays on the injected clock.
-        let reset_ms = failure
-            .error_message
-            .and_then(|text| {
-                crate::credential_pool::reset_time::usage_limit_reset_ms(text, (self.now)() as i64)
-            })
-            .map_or(0.0, |ms| ms as f64);
-        let retry_ms = failure
-            .retry_after_ms
-            .filter(|n| n.is_finite() && *n > 0.0)
-            .unwrap_or(0.0);
-        let hinted_ms = reset_ms.max(retry_ms);
-        if hinted_ms > 0.0 {
-            return hinted_ms
-                .min(crate::credential_pool::failover_consts::MAX_SLOT_BLOCK_MS as f64);
+        if let Some(stated) = self.stated_duration_for(failure) {
+            return stated;
         }
         let message = failure.error_message.unwrap_or_default().to_lowercase();
         for (index, (pattern, duration)) in self.patterns.iter().enumerate() {
@@ -188,6 +216,52 @@ mod tests {
         assert!(cooldowns.is_suppressed("a/m"));
         time.store(75_000, Ordering::SeqCst);
         assert!(!cooldowns.is_suppressed("a/m"));
+    }
+
+    /// senpi `statedResetAt` (senpi#7870): only a hold whose length the provider stated records the
+    /// instant it lifts at; a guessed default records none, and the record dies with the hold.
+    #[test]
+    fn only_a_stated_length_records_the_reset_instant() {
+        let (time, mut cooldowns) = clock(0.0);
+        time.store(1_000, Ordering::SeqCst);
+        cooldowns.note(
+            "a/m",
+            SelectorFailure {
+                error_message: Some("quota exceeded, resets in 2 hours"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cooldowns.stated_reset_at("a/m"), Some(7_201_000.0));
+        // A guessed default (no stated length) replaces the record and leaves no instant.
+        cooldowns.note(
+            "b/m",
+            SelectorFailure {
+                error_message: Some("quota exceeded"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cooldowns.stated_reset_at("b/m"), None);
+        // Re-noting the same selector with a guessed default drops the earlier stated instant.
+        cooldowns.note(
+            "a/m",
+            SelectorFailure {
+                error_message: Some("quota exceeded"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cooldowns.stated_reset_at("a/m"), None);
+        // An expired hold leaves nothing behind.
+        cooldowns.note(
+            "c/m",
+            SelectorFailure {
+                retry_after_ms: Some(100.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cooldowns.stated_reset_at("c/m"), Some(1_100.0));
+        time.store(1_100, Ordering::SeqCst);
+        assert!(!cooldowns.is_suppressed("c/m"));
+        assert_eq!(cooldowns.stated_reset_at("c/m"), None);
     }
 
     #[test]

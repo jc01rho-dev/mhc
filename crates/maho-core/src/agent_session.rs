@@ -1221,6 +1221,10 @@ pub struct AgentSessionInner {
     /// senpi agent_end `failure`: the structured provider failure of the last agent_end, naming the selected
     /// model when the failing request ran on another one (senpi#4328). `None` after a success or an abort.
     last_provider_failure: Mutex<Option<crate::provider_failure::ProviderFailure>>,
+    /// senpi `AccountUsageLimitError` as the last turn left it (senpi#7843, senpi#7870), so a binding that only
+    /// receives the failure as a string can still answer `errorCode: "account_usage_limit"` and `errorData.resetsAt`.
+    last_usage_limit_refusal:
+        Mutex<Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal>>,
     retry_wait: Mutex<Option<crate::retry_wait::RetryWait>>,
     lifecycle_goal: Mutex<Option<Value>>,
     lifecycle_turn_facts: Mutex<Option<Value>>,
@@ -5057,6 +5061,7 @@ impl AgentSession {
                 continued_start: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_disposed: std::sync::atomic::AtomicBool::new(false),
                 last_provider_failure: Mutex::new(None),
+                last_usage_limit_refusal: Mutex::new(None),
                 retry_wait: Mutex::new(None),
                 lifecycle_goal: Mutex::new(None),
                 lifecycle_turn_facts: Mutex::new(None),
@@ -6458,6 +6463,47 @@ impl AgentSession {
     /// envelope has no failure field, so subscribers read it here once the end is delivered.
     pub fn last_provider_failure(&self) -> Option<crate::provider_failure::ProviderFailure> {
         lock(&self.last_provider_failure).clone()
+    }
+
+    /// The usage-limit refusal the last turn ended on (senpi `AccountUsageLimitError`), so a binding that only
+    /// sees `prompt`'s string can answer its `errorCode` and `errorData.resetsAt` (senpi#7843, senpi#7870).
+    pub fn last_usage_limit_refusal(
+        &self,
+    ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
+        lock(&self.last_usage_limit_refusal).clone()
+    }
+
+    /// The refusal a spent account with no route ends a turn with, and the record of it.
+    fn usage_limit_refusal(
+        &self,
+        provider: &str,
+        raw: Option<&str>,
+        resets_at: Option<f64>,
+    ) -> crate::retry_fallback::usage_limit::AccountUsageLimitRefusal {
+        let refusal = crate::retry_fallback::usage_limit::account_usage_limit_refusal(
+            provider, raw, resets_at,
+        );
+        *lock(&self.last_usage_limit_refusal) = Some(refusal.clone());
+        refusal
+    }
+
+    /// Records the refusal a turn ended on, so a binding that only sees the failure as a string still answers
+    /// its `errorCode` and the reset the provider stated (senpi#7843, senpi#7870). The advice is what
+    /// `describe_account_limit` writes; anything else is no refusal and is left unrecorded.
+    pub fn record_usage_limit_refusal(
+        &self,
+        message: &str,
+        resets_at: Option<f64>,
+    ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
+        crate::retry_fallback::usage_limit::account_advice_provider(message)?;
+        let refusal = crate::retry_fallback::usage_limit::AccountUsageLimitRefusal {
+            message: message.to_owned(),
+            resets_at: resets_at
+                .filter(|at| at.is_finite() && *at > 0.0)
+                .map(|at| at as i64),
+        };
+        *lock(&self.last_usage_limit_refusal) = Some(refusal.clone());
+        Some(refusal)
     }
 
     /// Reads the lifecycle; every fact that feeds it raises its own change edge, so a read never writes
@@ -17106,6 +17152,27 @@ impl AgentSession {
         None
     }
 
+    /// senpi `error instanceof AccountUsageLimitError` (senpi#7843, senpi#7870): the refusal `error` names, with
+    /// the reset instant the provider stated. The refusal is recorded where the turn ended on one; a turn that
+    /// ended elsewhere still matches by the account advice's own shape, and then carries no reset.
+    pub fn usage_limit_refusal_for(
+        &self,
+        error: &str,
+    ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
+        if let Some(recorded) = self.last_usage_limit_refusal()
+            && recorded.message == error
+        {
+            return Some(recorded);
+        }
+        crate::retry_fallback::usage_limit::account_advice_provider(error).map(|provider| {
+            crate::retry_fallback::usage_limit::account_usage_limit_refusal(
+                &provider,
+                Some(error),
+                None,
+            )
+        })
+    }
+
     /// senpi `_refreshCurrentModelFromRegistry`. Assigns the catalog object directly: `set_model`
     /// would re-check auth and emit a model switch, which a reload must not do.
     fn refresh_current_model_from_registry(&self) {
@@ -24417,12 +24484,10 @@ impl AgentSession {
         }
         // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
         let raw = spent.spent_error(session_model, now);
-        Err(
-            crate::retry_fallback::usage_limit::account_usage_limit_error(
-                &session_model.provider,
-                raw.as_deref(),
-            ),
-        )
+        let resets_at = spent.account_reset_at(&session_model.provider, now);
+        Err(self
+            .usage_limit_refusal(&session_model.provider, raw.as_deref(), resets_at)
+            .message)
     }
 
     fn emit_session_settings_changed(&self) {
