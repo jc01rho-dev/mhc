@@ -1182,7 +1182,11 @@ fn convert_messages(
     managed_provider: Option<&str>,
     native_tool_changes: bool,
     stable_prefix_checkpoint_limit: usize,
-) -> (Vec<Value>, BTreeMap<usize, String>) {
+) -> (
+    Vec<Value>,
+    BTreeMap<usize, String>,
+    BTreeMap<usize, AssistantMessage>,
+) {
     let mut stable_prefix_checkpoints = 0;
     let mut params: Vec<Value> = Vec::new();
     let mut pending_system_messages = Vec::new();
