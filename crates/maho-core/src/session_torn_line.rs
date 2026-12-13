@@ -158,13 +158,14 @@ mod tests {
 
     #[test]
     fn the_failed_attempt_budget_stops_a_line_wrapped_in_closed_objects() {
-        // 600 wrappers of an 8 KiB payload, then a whole entry. Nothing after a wrapper can parse to the line
-        // end (each parse fails on trailing bytes), and the byte budget stops the scan before the entry.
+        // 3000 wrappers of an 8 KiB payload (24 MiB), then a whole entry. Nothing after a wrapper can parse to
+        // the line end (each parse fails on trailing bytes), and the cumulative failed bytes pass the budget
+        // long before the scan reaches the entry.
         let payload = "x".repeat(8_000);
         let entry =
             json!({"type": "custom", "id": "b", "parentId": null, "timestamp": "t", "d": payload});
         let mut line = String::new();
-        for _ in 0..600 {
+        for _ in 0..3000 {
             line.push_str("{\"w\":\"");
             line.push_str(&payload);
             line.push_str("\",");
