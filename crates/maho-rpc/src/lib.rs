@@ -27,6 +27,7 @@ pub mod compact_index_tree;
 pub mod compact_paged_batch;
 pub mod compact_paged_tree;
 pub mod compact_read_lease;
+pub mod compact_ready_keys;
 pub mod compact_segment_storage;
 pub mod compact_session_state;
 pub mod compact_settled_messages;
