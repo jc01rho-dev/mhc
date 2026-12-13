@@ -58,11 +58,12 @@ static ACCOUNT_HOME_DIR: std::sync::LazyLock<Option<PathBuf>> =
     std::sync::LazyLock::new(real_account_home_dir);
 
 /// True when `path` is a folder any local user may write to (its mode's others-write bit), which makes an ancestor
-/// `<cfg>` inside it untrustworthy: anyone could have created it (senpi `projectSettingsDirectory`).
+/// `<cfg>` inside it untrustworthy: anyone could have created it (senpi `projectSettingsDirectory`). Follows
+/// symlinks, so a lexical path through a link to a shared folder (macOS `/tmp`) is judged by its target.
 #[cfg(unix)]
 pub(crate) fn is_world_writable_dir(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::symlink_metadata(path)
+    std::fs::metadata(path)
         .map(|metadata| metadata.is_dir() && metadata.permissions().mode() & 0o002 != 0)
         .unwrap_or(false)
 }
@@ -303,6 +304,50 @@ mod tests {
         assert_eq!(find(&shared), Some(shared_config.clone()));
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         assert_eq!(find(&cwd), Some(shared_config));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_world_writable_folder_is_world_writable_for_the_gate() {
+        use std::os::unix::fs::PermissionsExt;
+        // The walk checks lexical ancestors, so a link to a shared folder must be judged by its target: link
+        // metadata would say "not a directory" and let the ancestor's `<cfg>` through.
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().join("home");
+        let shared = home.join("shared");
+        std::fs::create_dir_all(shared.join(".omo")).expect("mkdir");
+        std::fs::create_dir_all(shared.join("work")).expect("mkdir");
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let link = home.join("link");
+        std::os::unix::fs::symlink(&shared, &link).expect("symlink");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink(),
+            "the fixture must be a symlink"
+        );
+        assert!(
+            is_world_writable_dir(&link),
+            "the link resolves to a world-writable folder"
+        );
+        assert!(
+            !is_world_writable_dir(&home),
+            "a plain folder stays unwritable here"
+        );
+        // Reached through the link, the shared folder's `<cfg>` is still an ancestor any local user could have
+        // created, so the project settings walk skips it and stops at home.
+        assert_eq!(
+            find_nearest_project_config_dir(
+                &link.join("work").to_string_lossy(),
+                &home.to_string_lossy(),
+                ".omo",
+                None,
+                None
+            ),
+            None
+        );
     }
 
     #[test]
