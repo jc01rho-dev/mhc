@@ -106,9 +106,12 @@ pub fn run_task_cancel_as(
         return missing_target_result();
     };
 
+    // Model-facing cancel is scoped only: a missing or empty session is not an unscoped cancel.
     let outcome = match caller_session_id {
-        Some(caller) => manager.cancel_task_as(caller, id_or_name, params.reason.as_deref()),
-        None => CancelOutcome::NotFound {
+        Some(caller) if !caller.trim().is_empty() => {
+            manager.cancel_task_as(caller, id_or_name, params.reason.as_deref())
+        }
+        _ => CancelOutcome::NotFound {
             reason: format!(
                 "Task \"{id_or_name}\" was not cancelled: task_cancel needs the calling session to scope the cancel."
             ),

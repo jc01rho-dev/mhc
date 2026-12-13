@@ -286,7 +286,7 @@ pub fn fold_send_outcome(
             })
         }
         SendOutcome::Uncertain { reason, .. } => Err(control_error(
-            DagNodeControlErrorCode::NodeUnresponsive,
+            DagNodeControlErrorCode::NodeDeliveryUncertain,
             reason,
             &run_id,
             &node_id,

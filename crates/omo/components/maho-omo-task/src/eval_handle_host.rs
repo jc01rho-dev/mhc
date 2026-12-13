@@ -648,8 +648,11 @@ fn delivered_reference(
         SendOutcome::OneShotAgent { message, .. } => return Err(failure("SendRefused", &message)),
         // Nothing was sent: the child's host session is not running.
         SendOutcome::Unresponsive { reason, .. } => return Err(failure("SendRefused", &reason)),
-        // The prompt may have landed: never report it delivered, and never claim it was refused.
-        SendOutcome::Uncertain { reason, .. } => return Err(failure("SendRefused", &reason)),
+        // The prompt may have landed: never report it delivered, never claim it was refused, and
+        // mark it so an automation never retries the same message.
+        SendOutcome::Uncertain { reason, .. } => {
+            return Err(failure("DeliveryUncertain", &reason));
+        }
     }
     Ok(delivered)
 }
@@ -662,6 +665,7 @@ fn failure(code: &str, message: &str) -> ExtensionFailure {
         "Pending" => "eval_handle_pending",
         "Unsupported" => "eval_handle_operation_unsupported",
         "SendRefused" => "eval_handle_send_refused",
+        "DeliveryUncertain" => "eval_handle_delivery_uncertain",
         code => code,
     };
     ExtensionFailure::classified(message, Some("EvalHandleError".into()), Some(code.into()))
@@ -752,6 +756,29 @@ mod tests {
         );
         assert_eq!(result.text, "e\nf");
         assert_eq!(result.offset, 4);
+    }
+
+    #[test]
+    fn uncertain_send_is_delivery_uncertain_not_a_refusal() {
+        let reference = EvalHandleRef {
+            kind: EvalHandleKind::Agent,
+            id: "st_1".into(),
+            run_epoch: 3,
+        };
+        let uncertain = delivered_reference(
+            reference,
+            senpi_task::steering::SendOutcome::Uncertain {
+                task_id: "st_1".into(),
+                run_epoch: 4,
+                reason: "Delivery is uncertain; do not resend.".into(),
+            },
+        )
+        .expect_err("uncertain send is not delivered");
+        assert_eq!(
+            uncertain.code.as_deref(),
+            Some("eval_handle_delivery_uncertain")
+        );
+        assert_ne!(uncertain.code.as_deref(), Some("eval_handle_send_refused"));
     }
 
     #[test]

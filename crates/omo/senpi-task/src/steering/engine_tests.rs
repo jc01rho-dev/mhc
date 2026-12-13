@@ -587,19 +587,79 @@ fn an_unresponsive_warm_revival_prompt_keeps_the_revived_run() {
         "{again:?}"
     );
     assert_eq!(fake.follow_ups(), Vec::<String>::new());
-    // A distinct message may still steer the ordinary running turn. The host is answering
-    // again by then, and neither steer path ran while it was unresponsive.
+    // A distinct message never steers past the owed batch: the host answers again, yet the
+    // distinct note queues behind the batch, and the marker stays until the child acks it.
     *lock(&fake.unresponsive) = false;
     let distinct = send(&h, SendInput::new(&record.task_id, "a different note"));
     assert!(
-        // The child never acked the uncertain batch, so it stays held for the running turn:
-        // the distinct message queues instead of steering undispatched.
-        matches!(distinct, SendOutcome::Queued { .. })
-            || matches!(distinct, SendOutcome::Steered { .. }),
+        matches!(distinct, SendOutcome::Queued { .. }),
         "{distinct:?}"
     );
+    assert_eq!(fake.follow_ups(), Vec::<String>::new());
     revived = h.load(&record.task_id);
-    assert_eq!(revived.revive_delivery_uncertain, None);
+    assert!(revived.revive_delivery_uncertain.is_some());
+}
+
+/// #12077: a stale marker from an ended epoch never blocks a fresh revival: completing the run
+/// and reviving with a new message replaces the marker instead of replaying the owed prompt.
+#[test]
+fn a_stale_marker_from_a_prior_epoch_does_not_block_a_new_revival() {
+    let h = harness();
+    let record = h.seed_record();
+    h.to_completed(&record);
+    let fake = FakeHandle::new(&record.task_id, Flavor::Rpc);
+    *lock(&fake.unresponsive) = true;
+    h.set_live(&record.task_id, fake.clone());
+    let outcome = h
+        .engine
+        .send_to_task(&SendInput::new(&record.task_id, "second pass"))
+        .expect("uncertain outcome");
+    assert!(
+        matches!(&outcome, SendOutcome::Uncertain { run_epoch: 1, .. }),
+        "{outcome:?}"
+    );
+    // The run ends; the marker now fences an epoch that is over.
+    h.transition(
+        &record.task_id,
+        TaskTransition::Complete {
+            timestamp: now_iso(),
+            final_response: "done".into(),
+            run_stats: None,
+        },
+    );
+    *lock(&fake.unresponsive) = false;
+    let revived = send(&h, SendInput::new(&record.task_id, "third pass"));
+    assert!(
+        matches!(revived, SendOutcome::Revived { run_epoch: 2, .. }),
+        "{revived:?}"
+    );
+    let loaded = h.load(&record.task_id);
+    assert_eq!(loaded.notification.run_epoch, 2);
+    assert_eq!(loaded.revive_delivery_uncertain, None);
+}
+
+/// #12077: a pending record with a leftover marker still accepts a distinct queued message.
+#[test]
+fn a_marker_on_a_pending_record_does_not_block_a_distinct_queued_message() {
+    let h = harness();
+    let record = h.seed_record();
+    h.transition(
+        &record.task_id,
+        TaskTransition::Start {
+            timestamp: now_iso(),
+            pid: None,
+            child_session_id: None,
+        },
+    );
+    let mut running = h.load(&record.task_id);
+    running.status = TaskStatus::Pending;
+    running.revive_delivery_uncertain = Some(crate::state::ReviveDeliveryUncertainty {
+        run_epoch: running.notification.run_epoch as f64,
+        message_sha256: message_sha256("second pass"),
+    });
+    h.store.save(&running).expect("save");
+    let outcome = send(&h, SendInput::new(&record.task_id, "a different note"));
+    assert!(matches!(outcome, SendOutcome::Queued { .. }), "{outcome:?}");
 }
 
 /// #12077: a stop accepted while the refused prompt was in flight owns the run's ending: the

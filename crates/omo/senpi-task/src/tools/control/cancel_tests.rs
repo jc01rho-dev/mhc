@@ -219,6 +219,21 @@ fn given_a_call_without_a_session_when_it_cancels_then_nothing_is_cancelled() {
     assert_eq!(status_str(&harness, &task_id), Some("running"));
 }
 
+#[test]
+fn given_an_empty_session_when_the_caller_cancels_then_nothing_is_cancelled() {
+    let harness = default_manager();
+    let task_id = start_running(&harness);
+    let by_id = TaskCancelInput {
+        task_id: Some(task_id.clone()),
+        ..TaskCancelInput::default()
+    };
+
+    let result = run_task_cancel_as(&harness.manager, &by_id, Some("  "));
+
+    assert_eq!(result.details.kind(), "not_found");
+    assert_eq!(status_str(&harness, &task_id), Some("running"));
+}
+
 /// Records which entry point the tool drove and with what session.
 #[derive(Default)]
 struct RecordingCancelManager {

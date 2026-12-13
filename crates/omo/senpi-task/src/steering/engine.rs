@@ -232,20 +232,20 @@ impl SteeringEngine {
         // A retained uncertain revival batch is never replayed implicitly: an ordinary running turn
         // without one still accepts distinct steering, but the same message, a non-running record,
         // or a queued batch stays blocked until the delivery is resolved.
-        if let Some(uncertain) = &record.revive_delivery_uncertain
-            && (record.status != TaskStatus::Running
-                || record
-                    .pending_steering
-                    .as_deref()
-                    .is_some_and(|queue| !queue.is_empty())
-                || (uncertain.run_epoch as i64 == record.notification.run_epoch
-                    && uncertain.message_sha256 == message_sha256(&input.message)))
-        {
-            return Ok(SendOutcome::Uncertain {
-                task_id: record.task_id.clone(),
-                run_epoch: uncertain.run_epoch as i64,
-                reason: UNCERTAIN_DELIVERY_REASON.to_string(),
-            });
+        if let Some(uncertain) = &record.revive_delivery_uncertain {
+            let owed_epoch = uncertain.run_epoch as i64 == record.notification.run_epoch;
+            // Only the same message on the same epoch is blocked: replaying it could run it twice.
+            if owed_epoch && uncertain.message_sha256 == message_sha256(&input.message) {
+                return Ok(SendOutcome::Uncertain {
+                    task_id: record.task_id.clone(),
+                    run_epoch: uncertain.run_epoch as i64,
+                    reason: UNCERTAIN_DELIVERY_REASON.to_string(),
+                });
+            }
+            // A different message is not a replay: it queues behind the owed batch, never steers past it.
+            if owed_epoch && record.status == TaskStatus::Running {
+                return self.enqueue_pending(&record, &input.message, deliver_as);
+            }
         }
         if record.status == TaskStatus::Pending {
             return self.enqueue_pending(&record, &input.message, deliver_as);
@@ -376,7 +376,7 @@ impl SteeringEngine {
             // marker and is never put back as finished. Only a refusal proves the prompt was not
             // taken and restores the finished run.
             if is_host_session_unresponsive(&error) {
-                self.mark_uncertain_delivery(&record.task_id, run_epoch, &input.message);
+                self.mark_uncertain_delivery(&record.task_id, run_epoch, &input.message)?;
                 return Ok(SendOutcome::Uncertain {
                     task_id: record.task_id.clone(),
                     run_epoch,
@@ -398,7 +398,7 @@ impl SteeringEngine {
             return Ok(stale_send(&acknowledged));
         }
         // The prompt was acknowledged: resolve any uncertainty marker this run wrote.
-        self.clear_uncertainty_after_ack(&record.task_id, run_epoch);
+        self.clear_uncertainty_after_ack(&record.task_id, run_epoch, &input.message)?;
         (self.port.reacquire_for_revive)(&record.task_id);
         Ok(SendOutcome::Revived {
             task_id: record.task_id,
@@ -560,7 +560,25 @@ impl SteeringEngine {
             }
             ids.insert(entry.id.clone());
         }
-        self.clear_persisted_queue(task_id, Some(&ids))
+        self.clear_persisted_queue(task_id, Some(&ids))?;
+        // A drained batch acknowledges its entries; resolve the uncertainty marker only when the
+        // drained payload is the one it fences (same epoch, same sha256).
+        if let Some(marker) = fresh.revive_delivery_uncertain.clone() {
+            let run_epoch = marker.run_epoch as i64;
+            let acked = queue.iter().any(|entry| {
+                marker.message_sha256 == message_sha256(&entry.message)
+                    && run_epoch == fresh.notification.run_epoch
+            });
+            if acked {
+                for entry in &queue {
+                    if marker.message_sha256 == message_sha256(&entry.message) {
+                        self.clear_uncertainty_after_ack(task_id, run_epoch, &entry.message)?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn interrupt_task(&self, id_or_name: &str) -> Result<InterruptOutcome, SteeringError> {
@@ -884,6 +902,7 @@ impl SteeringEngine {
     /// the run's ending. Messages queued while the prompt was in flight are still owed to the child,
     /// so the current queue is kept (#12077).
     fn restore_refused_warm_revival(&self, terminal: &TaskRecord, revived: &TaskRecord) {
+        let mut restored_run = false;
         let result = self.port.store.mutate(&terminal.task_id, |fresh| {
             if fresh.status != TaskStatus::Running
                 || fresh.notification.run_epoch != revived.notification.run_epoch
@@ -894,6 +913,7 @@ impl SteeringEngine {
             {
                 return fresh.clone();
             }
+            restored_run = true;
             let mut restored = terminal.clone();
             restored.pending_steering = fresh.pending_steering.clone();
             restored.updated_at = self.now_iso();
@@ -901,54 +921,93 @@ impl SteeringEngine {
             // cold rollback burns it.
             burn_undone_run(restored, fresh)
         });
-        // The restore moved the record, so the event log must say its run ended refused, not leave
-        // the revived run looking open.
-        self.event(
-            &terminal.task_id,
-            "revived_refused",
-            json!({ "run_epoch": revived.notification.run_epoch }),
-        )
-        .ok();
-        if let Err(error) = result {
-            utils::logger::log(
+        match result {
+            // The event is written only once the finished run is really back, so the log never says
+            // "refused" about a record that was not restored.
+            Ok(_) if restored_run => {
+                if let Err(error) = self.event(
+                    &terminal.task_id,
+                    "revived_refused",
+                    json!({ "run_epoch": revived.notification.run_epoch }),
+                ) {
+                    utils::logger::log(
+                        "senpi-task warm revival refused event failed",
+                        Some(&json!({ "taskId": terminal.task_id, "error": error.to_string() })),
+                    );
+                }
+            }
+            Ok(_) => utils::logger::log(
+                "senpi-task warm revival restore skipped: the record moved on",
+                Some(&json!({ "taskId": terminal.task_id })),
+            ),
+            Err(error) => utils::logger::log(
                 "senpi-task warm revival restore failed",
                 Some(&json!({ "taskId": terminal.task_id, "error": error.to_string() })),
-            );
+            ),
         }
     }
 
     /// Durable marker for a revival prompt whose delivery could not be confirmed: the child may be
     /// running it, so no later send replays it implicitly. Fenced on the epoch this revival wrote.
-    fn mark_uncertain_delivery(&self, task_id: &str, run_epoch: i64, message: &str) {
-        let result = self.port.store.mutate(task_id, |fresh| {
+    /// The marker is re-read before the caller reports `Uncertain`: a marker that did not persist is
+    /// an error, never a silent no-op a retry would replay.
+    fn mark_uncertain_delivery(
+        &self,
+        task_id: &str,
+        run_epoch: i64,
+        message: &str,
+    ) -> Result<(), SteeringError> {
+        let sha = message_sha256(message);
+        self.port.store.mutate(task_id, |fresh| {
             if fresh.status != TaskStatus::Running || fresh.notification.run_epoch != run_epoch {
                 return fresh.clone();
             }
             TaskRecord {
                 revive_delivery_uncertain: Some(ReviveDeliveryUncertainty {
                     run_epoch: run_epoch as f64,
-                    message_sha256: message_sha256(message),
+                    message_sha256: sha.clone(),
                 }),
                 ..fresh.clone()
             }
-        });
-        if let Err(error) = result {
-            utils::logger::log(
-                "senpi-task warm revival uncertainty mark failed",
-                Some(&json!({ "taskId": task_id, "error": error.to_string() })),
-            );
+        })?;
+        let durable = self
+            .try_load(task_id)
+            .and_then(|record| record.revive_delivery_uncertain)
+            .is_some_and(|marker| {
+                marker.run_epoch as i64 == run_epoch && marker.message_sha256 == sha
+            });
+        if !durable {
+            return Err(SteeringError::Store(
+                crate::store::StoreError::TransitionRefused(format!(
+                    "uncertainty marker for {task_id} did not persist; the delivery is not reported"
+                )),
+            ));
         }
+        self.event(
+            task_id,
+            "revive_delivery_uncertain",
+            json!({ "run_epoch": run_epoch, "message_sha256": sha }),
+        )
     }
 
-    /// Only the marker this run wrote is resolved; a queued batch this delivery did not carry
-    /// (queued before it, or while the prompt was in flight) stays owed.
-    fn clear_uncertainty_after_ack(&self, task_id: &str, run_epoch: i64) {
-        let result = self.port.store.mutate(task_id, |fresh| {
+    /// Resolves the marker only when the acknowledged payload is the one it fences: same epoch and
+    /// same sha256. An ack of a different message proves nothing about the owed prompt. A failed
+    /// write is returned, never reported as a successful acknowledgement.
+    fn clear_uncertainty_after_ack(
+        &self,
+        task_id: &str,
+        run_epoch: i64,
+        message: &str,
+    ) -> Result<(), SteeringError> {
+        let sha = message_sha256(message);
+        self.port.store.mutate(task_id, |fresh| {
             if fresh.notification.run_epoch != run_epoch
                 || fresh
                     .revive_delivery_uncertain
                     .as_ref()
-                    .is_none_or(|marker| marker.run_epoch as i64 != run_epoch)
+                    .is_none_or(|marker| {
+                        marker.run_epoch as i64 != run_epoch || marker.message_sha256 != sha
+                    })
             {
                 return fresh.clone();
             }
@@ -956,13 +1015,8 @@ impl SteeringEngine {
                 revive_delivery_uncertain: None,
                 ..fresh.clone()
             }
-        });
-        if let Err(error) = result {
-            utils::logger::log(
-                "senpi-task warm revival uncertainty clear failed",
-                Some(&json!({ "taskId": task_id, "error": error.to_string() })),
-            );
-        }
+        })?;
+        Ok(())
     }
 
     /// The `finish` step of the deferred stop: cancel the record, then tear the child down.
@@ -1113,6 +1167,8 @@ pub(super) fn build_revived(record: &TaskRecord, timestamp: String) -> TaskRecor
     revived.failure_reason = None;
     revived.awaiting_input = None;
     revived.provisional_exit = None;
+    // A new run replaces any marker an earlier epoch left: that prompt belonged to the ended run.
+    revived.revive_delivery_uncertain = None;
     revived.status = TaskStatus::Running;
     revived.residency_state = ResidencyState::Resident;
     revived.updated_at = timestamp;

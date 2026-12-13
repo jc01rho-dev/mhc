@@ -633,8 +633,8 @@ impl WorkpoolAdmission for ManagerWorkpoolAdmission {
                         return;
                     }
                     Ok(SendOutcome::Uncertain { reason, .. }) => {
-                        // The revival may have landed: the worker owns its slot now (`transferred`)
-                        // and recovery never replays it, so only the admission fails uncertain.
+                        // The prompt may have landed: the worker keeps its slot and the item is
+                        // marked delivery-uncertain downstream, never retried automatically.
                         request.event(event(
                             request.as_ref(),
                             crate::workpool::types::WorkpoolEventKind::AdmissionFailed,
