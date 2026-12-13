@@ -18,6 +18,8 @@ pub const TOOL_CHILD_PLACEMENTS: [&str; 5] = [
     "offload",
     "terminal",
 ];
+/// `retire_session { durableSessionId }`: retires a session held only as a file, without opening it (senpi#7702).
+pub const RETIRE_SESSION_CAPABILITY: &str = "retire_session";
 /// `unload_session` and `session_parked.reason` (senpi#3225).
 pub const UNLOAD_SESSION_CAPABILITY: &str = "unload_session";
 /// `unload_session { deliveries: "refuse" }` and `pending.deliveries` on its `work_pending` refusal (senpi#7004).

@@ -875,6 +875,12 @@ pub enum RpcCommandBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retire: Option<bool>,
     },
+    /// Retire a session held only as a file, without opening it (senpi#7702, capability `retire_session`): the
+    /// transcript's durable header alone is enough, under the identity's own lock.
+    RetireSession {
+        #[serde(rename = "durableSessionId")]
+        durable_session_id: Value,
+    },
     ListSessions {
         #[serde(rename = "include_workers", skip_serializing_if = "Option::is_none")]
         include_workers: Option<bool>,

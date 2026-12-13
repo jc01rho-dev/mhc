@@ -1050,6 +1050,7 @@ impl HostCore {
             crate::host_capabilities::UNLOAD_SESSION_DRY_RUN_CAPABILITY,
             crate::host_capabilities::CLIENT_IDENTITY_CAPABILITY,
             crate::host_capabilities::FIND_SESSION_CAPABILITY,
+            crate::host_capabilities::RETIRE_SESSION_CAPABILITY,
             crate::host_capabilities::OPEN_SESSION_FORK_CAPABILITY,
             DETACH_CONNECTION_CAPABILITY,
             MEMORY_WRITE_DENY_CAPABILITY,
@@ -2716,6 +2717,14 @@ impl HostCore {
                 };
                 self.set_session_context(connection, command.id.clone(), session_id, patch)
                     .await;
+            }
+            crate::rpc_types::RpcCommandBody::RetireSession { durable_session_id } => {
+                self.retire_session_by_durable_id(
+                    connection,
+                    command.id.clone(),
+                    durable_session_id,
+                )
+                .await;
             }
             crate::rpc_types::RpcCommandBody::CloseSession { retire } => {
                 let retire = retire.unwrap_or(false);
@@ -4741,6 +4750,63 @@ impl HostCore {
         .await;
         Ok(data)
     }
+    /// senpi#7702: `retire_session { durableSessionId }` retires a session held only as a file, without opening it:
+    /// the transcript's durable header alone is enough, under the identity's own lock, so no host restores it again.
+    async fn retire_session_by_durable_id(
+        &self,
+        connection: Option<&str>,
+        id: Option<String>,
+        durable_session_id: Value,
+    ) {
+        let command = serde_json::json!({ "durableSessionId": durable_session_id });
+        let found = crate::host_session_find::find_session(
+            Some(self.options.agent_dir.as_path()),
+            &self.list_rows(true).await,
+            &serde_json::json!({"type":"find_session","durableSessionId": command["durableSessionId"],"id":id}),
+        )
+        .await;
+        let Some(session_path) = found["data"]["found"]["sessionPath"].as_str() else {
+            // The lookup's own refusal (`invalid_argument`, `ambiguous`, a store fault) is the answer: nothing retired.
+            let refusal = serde_json::json!({
+                "id": id,
+                "type": "response",
+                "command": "retire_session",
+                "success": false,
+                "error": found.get("error").cloned().unwrap_or(serde_json::json!("retire_session needs durableSessionId, the session's own id.")),
+                "errorCode": found.get("errorCode").cloned().unwrap_or(serde_json::json!(crate::rpc_types::RPC_ERROR_INVALID_ARGUMENT)),
+            });
+            self.respond_record(connection, "", refusal);
+            return;
+        };
+        let session_path = session_path.to_owned();
+        let answered = maho_core::session_retirement::retire_session(
+            &self.options.agent_dir,
+            Some(&session_path),
+            maho_core::session_retirement::RetirementReason::Requested,
+        )
+        .await;
+        self.respond_record(
+            connection,
+            "",
+            match answered {
+                Ok(_) => serde_json::json!({
+                    "id": id,
+                    "type": "response",
+                    "command": "retire_session",
+                    "success": true,
+                    "data": {"sessionPath": session_path, "retired": true},
+                }),
+                Err(fault) => serde_json::json!({
+                    "id": id,
+                    "type": "response",
+                    "command": "retire_session",
+                    "success": false,
+                    "error": fault.to_string(),
+                }),
+            },
+        );
+    }
+
     /// Records a session's retirement (senpi#7577 `close_session { retire: true }`): from the transcript's durable
     /// header alone, under the identity's own lock, so no host restores it again.
     async fn record_retirement(&self, session_path: &str) -> Result<(), String> {
