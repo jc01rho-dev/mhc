@@ -196,9 +196,20 @@ async fn inline_local_images_with(
     let mut images = HashMap::<String, Vec<u8>>::new();
     let mut read_bytes = 0u64;
     for path in &unique {
-        let Ok(mut file) = tokio::fs::File::open(file_path_for(path)).await else {
+        let resolved = file_path_for(path);
+        // A path that is a FIFO, socket or device would block `open` until a writer appears, forever for a page
+        // render nobody cancels: the type is judged before the descriptor exists (senpi#2840 review).
+        if !tokio::fs::metadata(&resolved)
+            .await
+            .is_ok_and(|info| info.is_file())
+        {
+            continue;
+        }
+        let Ok(mut file) = tokio::fs::File::open(&resolved).await else {
             continue;
         };
+        // The path may have been replaced between the check and the open, so the descriptor itself must still be a
+        // regular file before anything is read through it.
         if !file.metadata().await.is_ok_and(|info| info.is_file()) {
             continue;
         }
@@ -274,6 +285,36 @@ mod tests {
                 size_bytes: cap + 1,
             }
         );
+    }
+
+    /// senpi#2840 review: `open` on a FIFO blocks until a writer appears. The type check must run first, so a page
+    /// naming a pipe is answered at once instead of parking the render. Bounded, so a regression fails here rather
+    /// than hanging the suite.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_named_pipe_is_skipped_without_opening_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pipe = dir.path().join("slow.png");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .expect("mkfifo");
+        assert!(
+            made.success(),
+            "mkfifo must succeed for this test to mean anything"
+        );
+        let html = format!(r#"<img src="{}">"#, pipe.display());
+
+        let (out, missing) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            inline_local_images(&html),
+        )
+        .await
+        .expect("a pipe is judged by its type, never opened")
+        .expect("inlined");
+
+        assert_eq!(out, html, "the pipe keeps its path");
+        assert_eq!(missing, vec![pipe.display().to_string()]);
     }
 
     #[tokio::test]

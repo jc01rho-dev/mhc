@@ -297,6 +297,87 @@ async fn each_selected_skill_root_is_reported_once_however_many_skills_it_holds(
 }
 
 #[tokio::test]
+async fn skills_from_a_second_root_keep_their_own_provenance_and_first_seen_order() {
+    // senpi#4215: one entry per (kind, selectedRoot, projectRoot), in first-seen order, each keeping every field —
+    // two skills of the same selected root share one entry even when their own provenance differs.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut settings = settings(false);
+    let selected_root = dir.path().join("agent/skills");
+    let auto_root = dir.path().join(".agents/skills");
+    for name in ["alpha", "beta"] {
+        skill_file(&selected_root, name, "", &[]);
+    }
+    for name in ["gamma", "delta"] {
+        skill_file(&auto_root, name, "", &[]);
+    }
+    let mut values = Settings::new();
+    values.insert("skills".into(), json!(["skills"]));
+    settings
+        .set(SettingsScope::Global, &values)
+        .expect("settings");
+    let manager = manager(&dir, &mut settings, Arc::new(FakeRunner::default()));
+    // When
+    let paths = manager.resolve(None).await.expect("resolve");
+    // Then
+    let roots = &paths.skill_roots;
+    let selected = selected_root.to_string_lossy().into_owned();
+    let auto = auto_root.to_string_lossy().into_owned();
+    assert_eq!(
+        roots
+            .iter()
+            .filter(|root| root.selected_root == selected)
+            .count(),
+        1,
+        "two skills of one selected root never produce two entries: {roots:?}"
+    );
+    assert_eq!(
+        roots
+            .iter()
+            .filter(|root| root.selected_root == auto)
+            .count(),
+        1,
+        "a second root keeps its own entry: {roots:?}"
+    );
+    // First-seen order follows the skills themselves, and every entry keeps the fields it was resolved with.
+    let order: Vec<&str> = roots
+        .iter()
+        .map(|root| root.selected_root.as_str())
+        .collect();
+    let first_seen: Vec<String> = paths
+        .skills
+        .iter()
+        .filter(|resource| resource.enabled)
+        .filter_map(|resource| resource.metadata.skill_provenance.as_ref())
+        .map(|provenance| provenance.selected_root.clone())
+        .collect();
+    let expected: Vec<&str> = first_seen
+        .iter()
+        .fold(Vec::new(), |mut unique: Vec<&str>, root| {
+            if !unique.contains(&root.as_str()) {
+                unique.push(root.as_str());
+            }
+            unique
+        });
+    assert_eq!(order, expected, "first-seen order of the skills themselves");
+    assert_eq!(order.len(), 2, "exactly one entry per root: {roots:?}");
+    // Every entry keeps the kind its own root resolved with, and a project root.
+    for root in roots {
+        assert_eq!(
+            root.kind,
+            crate::skill_access::select_skill_root(
+                &root.selected_root,
+                crate::source_info::SourceScope::Project,
+                &dir.path().to_string_lossy(),
+                true,
+            )
+            .kind,
+            "the entry keeps the kind its root resolved with: {root:?}"
+        );
+        assert!(root.project_root.is_some(), "{root:?}");
+    }
+}
+
+#[tokio::test]
 async fn builtin_rows_when_global_overrides_ignore_plain_entries_and_prioritize_exclusions() {
     // Given
     let dir = tempfile::tempdir().expect("tempdir");
