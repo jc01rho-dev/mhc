@@ -5351,6 +5351,24 @@ impl AgentSession {
                     AgentSession { inner }.refresh_lifecycle();
                 }
             }));
+        // senpi#7610: read at admission, so a reloaded runner hears it, and emitted detached like every other
+        // event a handler may await in.
+        let admitted_session = session.clone();
+        let _admitted = session.external_admission.on_admitted(Arc::new(
+            move |delivery_id: &str, text: &str| {
+                let session = admitted_session.clone();
+                let delivery_id = delivery_id.to_owned();
+                let text = text.to_owned();
+                session.spawn_session_task(async move {
+                    let mut runner = session.extension_runner.lock().await.clone();
+                    if let Some(runner) = runner.as_mut() {
+                        let _ = runner
+                            .emit_external_message_admitted(delivery_id, text)
+                            .await;
+                    }
+                });
+            },
+        ));
         lock(&session.lifecycle).release_restore_barrier();
         session.install_agent_next_turn_refresh();
         session.install_pending_inputs();
@@ -6286,12 +6304,14 @@ impl AgentSession {
             &self.holds(),
             self.requires_human_continuation(),
         );
-        let admitted = self.external_admission.admit_with_holds(
+        let admitted = self.external_admission.admit_with_position(
             input,
             editor,
             self.is_streaming(),
             &held_by,
             accept,
+            &lock(&self.engine_turn_hold).peer_delivery_ids(),
+            self.peer_delivery_cap(),
             |message, lane| {
                 let custom = serde_json::from_value(message)
                     .map_err(|e| format!("invalid external message: {e}"))?;
@@ -7484,6 +7504,31 @@ impl AgentSession {
 
     /// senpi `_stopEngineTurn`: an engine-originated turn that would exceed the engine-wide bound is not
     /// started; the stop is recorded (best effort), emitted and shown (senpi#2967).
+    /// senpi `_peerDeliveryCap`: the cap a peer delivery's turn would meet now (senpi#7138), counted as
+    /// `stop_engine_turn_with_release` will count it: a delivery that releases an unattended hold is the released turn,
+    /// outside the resume window.
+    fn peer_delivery_cap(&self) -> Option<Value> {
+        let history = self.with_session_manager(|manager| {
+            manager.reduce_history(&crate::engine_turn_limit::ENGINE_TURN_HISTORY)
+        });
+        let settings = self.with_settings_manager(|manager| manager.get_engine_turn_settings());
+        let bound = |value: i64| usize::try_from(value).unwrap_or(0);
+        let limits = crate::engine_turn_limit::EngineTurnLimits {
+            max_per_user_input: bound(settings.max_per_user_input),
+            max_tool_free_per_minute: bound(settings.max_tool_free_per_minute),
+            max_per_resume_window: None,
+        };
+        let now = maho_ai::utils::diagnostics::now_ms();
+        let starts = lock(&self.engine_turn_starts).clone();
+        crate::engine_turn_limit::engine_turn_stop(&history, now, &limits, &starts).map(|stop| {
+            serde_json::json!({
+                "reason": stop.reason.as_str(),
+                "sinceUserInput": stop.since_user_input,
+                "toolFreeInWindow": stop.tool_free_in_window,
+            })
+        })
+    }
+
     fn stop_engine_turn_with_release(&self, custom_type: &str, released: bool) -> bool {
         use crate::engine_turn_limit::{
             ENGINE_TURN_LIMIT_ENTRY_TYPE, ENGINE_TURN_LIMIT_EVENT, EngineTurnStopReason,

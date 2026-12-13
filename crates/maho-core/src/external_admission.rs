@@ -13,12 +13,17 @@ struct InputState {
 }
 /// senpi `onEmitted` listener: told the delivery id whose transcript entry was just written.
 pub type EmittedListener = Arc<dyn Fn(&str) + Send + Sync>;
+/// senpi `onAdmitted` listener (senpi#7610): told the delivery a turn may now take, at admission and before any turn
+/// does. Once per delivery id; never for a refused one.
+pub type AdmittedListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct ExternalAdmission {
     input: Arc<Mutex<InputState>>,
     ledger: Arc<Mutex<AdmissionLedger>>,
     emitted_listeners: Arc<Mutex<Vec<(u64, EmittedListener)>>>,
     next_emitted_listener: Arc<std::sync::atomic::AtomicU64>,
+    admitted_listeners: Arc<Mutex<Vec<(u64, AdmittedListener)>>>,
+    next_admitted_listener: Arc<std::sync::atomic::AtomicU64>,
 }
 /// Removes an `on_emitted` listener when dropped.
 pub struct EmittedSubscription {
@@ -239,6 +244,24 @@ impl ExternalAdmission {
         accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
         deliver: impl FnOnce(Value, &str) -> Result<(), String>,
     ) -> Result<Value, String> {
+        self.admit_with_position(input, editor, busy, held_by, accept, &[], None, deliver)
+    }
+
+    /// `admit_with_holds` plus the two facts an admission receipt needs (senpi#7588/#7628/#7138): `held_peer_deliveries`
+    /// is the line of peer deliveries the session holds now, oldest first, and `engine_turn_cap` is the cap that
+    /// would keep a start from opening a run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_with_position(
+        &self,
+        input: &Value,
+        editor: &Value,
+        busy: bool,
+        held_by: &[String],
+        accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        held_peer_deliveries: &[String],
+        engine_turn_cap: Option<Value>,
+        deliver: impl FnOnce(Value, &str) -> Result<(), String>,
+    ) -> Result<Value, String> {
         let gate = self.gate(editor);
         self.release_restored();
         let mut l = self
@@ -249,6 +272,7 @@ impl ExternalAdmission {
             return Err(reason.clone());
         }
         let id = input["delivery_id"].as_str().ok_or("missing delivery id")?;
+        let already_pending = l.pending.contains_key(id);
         let result = |kind: &str, epoch: u64| json!({"kind":kind,"turn_epoch":epoch});
         // A placeholder lane is this caller's own atomic reservation (see
         // `reserve_admission`). Re-evaluate the ownership predicate NOW, under this same
@@ -268,7 +292,16 @@ impl ExternalAdmission {
                 return Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned());
             }
         } else if l.holds(id) {
-            return Ok(result("already_admitted", l.epoch));
+            let position = position_of(id, held_peer_deliveries, &l);
+            let mut answer = result("already_admitted", l.epoch);
+            // A sender retrying a delivery it can no longer see still learns where it sits (senpi#7588).
+            answer["queue_position"] = position;
+            return Ok(answer);
+        }
+        // Every entry point shares the cap, and nothing is written past it, so the sender keeps the delivery
+        // (senpi#7628): a paused session holds at most `MAX_HELD_PEER_DELIVERIES` peer deliveries.
+        if held_peer_deliveries.len() >= crate::engine_turn_hold_notices::MAX_HELD_PEER_DELIVERIES {
+            return Ok(result("held_deliveries_full", l.epoch));
         }
         if gate["can_admit"] != true {
             return Ok(result("held_draft", l.epoch));
@@ -280,7 +313,22 @@ impl ExternalAdmission {
             return Ok(result("turn_conflict", l.epoch));
         }
         let busy = busy || l.pending.values().any(|p| p == "start");
-        let (kind, lane, pending_lane, held) = if !busy && input["whenIdle"] != "queue" {
+        // A delivery start whose run has not begun yet: input that would start a turn joins it, as a prompt joins a
+        // pending prompt start, so messages sent together reach an idle session in one turn (senpi#7461).
+        let pending_start_turn = (l.epoch > 0
+            && l.pending
+                .values()
+                .any(|lane| lane == "start" || lane == "capped" || lane == "held"))
+        .then(|| l.epoch + 1);
+        // A start a cap would keep from opening a run is recorded without one, and the sender is told which cap
+        // stopped it (senpi#7138): it is neither busy nor joined.
+        let capped = !busy
+            && input["whenIdle"] != "queue"
+            && held_by.is_empty()
+            && engine_turn_cap.is_some();
+        let (kind, lane, pending_lane, held) = if capped {
+            ("held", "start", "followUp", true)
+        } else if !busy && input["whenIdle"] != "queue" {
             if held_by.is_empty() {
                 ("started", "start", "start", false)
             } else {
@@ -297,17 +345,42 @@ impl ExternalAdmission {
             } else {
                 input["deliverAs"].as_str().unwrap_or("followUp")
             };
-            ("queued", queued_lane, queued_lane, false)
+            // Not busy, but a delivery start's run has not begun: this input rides that run's first request instead of
+            // opening a turn of its own, so messages sent together arrive in one turn (senpi#7461).
+            if !busy && input["whenIdle"] != "queue" && pending_start_turn.is_some() {
+                ("joined", "steer", "steer", false)
+            } else {
+                ("queued", queued_lane, queued_lane, false)
+            }
         };
         let message = delivery_message(input);
         l.pending.insert(id.into(), pending_lane.into());
         let epoch = l.epoch;
+        let position = position_of(id, held_peer_deliveries, &l);
         drop(l);
         deliver(message, lane)?;
+        // senpi `admit`: a delivery that entered the pending set is announced once, at admission (senpi#7610).
+        if !already_pending {
+            self.announce_admitted(id, input["text"].as_str().unwrap_or_default());
+        }
         if held {
-            Ok(json!({"kind": "held", "holds": held_by, "turn_epoch": epoch}))
+            let mut answer = json!({"kind": "held", "holds": held_by, "turn_epoch": epoch});
+            if capped {
+                answer["holds"] = json!([]);
+                answer["engine_turn_cap"] = engine_turn_cap.clone().unwrap_or(Value::Null);
+            }
+            answer["queue_position"] = position;
+            Ok(answer)
         } else {
-            Ok(result(kind, epoch))
+            let mut answer = result(kind, epoch);
+            answer["queue_position"] = position;
+            // A joined input is answered with the turn it joined, not the epoch read before it (senpi#7461/#7478).
+            if kind == "joined"
+                && let Some(turn) = pending_start_turn
+            {
+                answer["turn_epoch"] = json!(turn);
+            }
+            Ok(answer)
         }
     }
     /// Whether a queued (not started) delivery is still held: neither written, handled, nor cleared.
@@ -431,6 +504,36 @@ impl ExternalAdmission {
             id,
         }
     }
+
+    /// senpi `onAdmitted` (senpi#7610): a delivery entered the runtime (started, queued, steered or held), reported
+    /// once per id and never for a refusal. Listeners run with no ledger lock held, so one may read the ledger.
+    pub fn on_admitted(&self, listener: AdmittedListener) -> EmittedSubscription {
+        let id = self
+            .next_admitted_listener
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.admitted_listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((id, listener));
+        EmittedSubscription {
+            listeners: Arc::downgrade(&self.admitted_listeners),
+            id,
+        }
+    }
+
+    /// Tells every `on_admitted` listener that `delivery_id` entered the runtime with `text`.
+    fn announce_admitted(&self, delivery_id: &str, text: &str) {
+        let listeners: Vec<AdmittedListener> = self
+            .admitted_listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(_, listener)| Arc::clone(listener))
+            .collect();
+        for listener in listeners {
+            listener(delivery_id, text);
+        }
+    }
     pub fn observe_persisted(&self, message: &Value) {
         let emitted = {
             let mut l = self
@@ -500,6 +603,22 @@ impl ExternalAdmission {
         l.pending.retain(|_, lane| lane == "start");
     }
 }
+/// senpi `position(id)`: the 1-based place of `id` in the delivery line, or `null` when it is not there. The line is
+/// the held deliveries a resume takes, oldest first, then the pending ones, with a held delivery keeping its place
+/// where `pending` no longer has it (senpi#7588). Only the selected place is reported, never another sender's identity.
+fn position_of(id: &str, held_peer_deliveries: &[String], ledger: &AdmissionLedger) -> Value {
+    let mut ordered: Vec<&str> = held_peer_deliveries.iter().map(String::as_str).collect();
+    for pending in ledger.pending.keys() {
+        if !ordered.contains(&pending.as_str()) {
+            ordered.push(pending);
+        }
+    }
+    match ordered.iter().position(|candidate| *candidate == id) {
+        Some(index) => json!(index + 1),
+        None => Value::Null,
+    }
+}
+
 pub fn delivery_message(input: &Value) -> Value {
     let mut details = json!({"delivery_id":input["delivery_id"],"source":"session_control","deliverAs":input["deliverAs"]});
     for k in ["sender", "display_text"] {

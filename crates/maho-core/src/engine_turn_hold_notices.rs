@@ -5,6 +5,19 @@
 
 use serde_json::{Map, Value, json};
 
+/// The most peer deliveries a paused session holds (senpi#7628): past it every entry point refuses with
+/// `held_deliveries_full` and the delivery stays with its sender.
+pub const MAX_HELD_PEER_DELIVERIES: usize = 64;
+const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
+
+/// The `delivery_id` a held peer delivery carries, as `external_admission::delivery_id_of` reads it.
+fn delivery_id_of(message: &Value) -> Option<&str> {
+    (message.get("role").and_then(Value::as_str) == Some("custom")
+        && message.get("customType").and_then(Value::as_str) == Some(SESSION_CONTROL_DELIVERY_TYPE))
+    .then(|| message.get("details")?.get("delivery_id")?.as_str())
+    .flatten()
+}
+
 pub type AppendEntry = Box<dyn Fn(&str, Value) -> Result<(), String> + Send + Sync>;
 pub type WarnFn = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -45,6 +58,17 @@ pub struct EngineTurnHoldNotices {
 }
 
 impl EngineTurnHoldNotices {
+    /// senpi `peerDeliveryIds`: the distinct peer deliveries held now, oldest first. The order a resume takes them in,
+    /// and what `MAX_HELD_PEER_DELIVERIES` bounds (senpi#7588).
+    pub fn peer_delivery_ids(&self) -> Vec<String> {
+        self.wakes
+            .iter()
+            .filter(|(source, _)| source == SESSION_CONTROL_DELIVERY_TYPE)
+            .flat_map(|(_, wake)| wake.items.iter())
+            .filter_map(|(_, message)| delivery_id_of(message).map(str::to_owned))
+            .collect()
+    }
+
     pub fn new(entries: &[Value], append: AppendEntry, warn: WarnFn) -> Self {
         let mut this = Self {
             wakes: Vec::new(),

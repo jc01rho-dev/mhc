@@ -905,11 +905,12 @@ pub enum EventKind {
     ProviderStreamEvent,
     AgentBeforeSettle,
     SessionControlWake,
+    ExternalMessageAdmitted,
     ToolActivated,
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -960,6 +961,7 @@ impl EventKind {
         Self::ProviderStreamEvent,
         Self::AgentBeforeSettle,
         Self::SessionControlWake,
+        Self::ExternalMessageAdmitted,
         Self::ToolActivated,
         Self::HeldWakesReleased,
     ];
@@ -1015,6 +1017,7 @@ impl EventKind {
             Self::ProviderStreamEvent => "provider_stream_event",
             Self::AgentBeforeSettle => "agent_before_settle",
             Self::SessionControlWake => "session_control_wake",
+            Self::ExternalMessageAdmitted => "external_message_admitted",
             Self::ToolActivated => "tool_activated",
             Self::HeldWakesReleased => "held_wakes_released",
         }
@@ -3686,6 +3689,13 @@ pub enum ExtensionEvent {
     ToolActivated {
         tool_names: Vec<String>,
     },
+    /// senpi `ExternalMessageAdmittedEvent` (senpi#7610): a delivery another session sent was admitted into this
+    /// runtime (started, queued, steered or held), emitted at admission, before any turn takes it. Once per delivery
+    /// id, never for a refused delivery. It carries only the delivery's id and the text the model will read.
+    ExternalMessageAdmitted {
+        delivery_id: String,
+        text: String,
+    },
     /// Sources released by real input or an explicit Resume; handlers revalidate current state.
     HeldWakesReleased {
         sources: BTreeMap<String, u32>,
@@ -3744,6 +3754,7 @@ impl ExtensionEvent {
             Self::ProviderStreamEvent { .. } => EventKind::ProviderStreamEvent,
             Self::AgentBeforeSettle { .. } => EventKind::AgentBeforeSettle,
             Self::SessionControlWake { .. } => EventKind::SessionControlWake,
+            Self::ExternalMessageAdmitted { .. } => EventKind::ExternalMessageAdmitted,
             Self::ToolActivated { .. } => EventKind::ToolActivated,
             Self::HeldWakesReleased { .. } => EventKind::HeldWakesReleased,
         }
