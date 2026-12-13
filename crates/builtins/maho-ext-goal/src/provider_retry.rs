@@ -63,6 +63,22 @@ pub fn provider_retry_delay_ms(attempt: u32, retry_at: Option<i64>, now: i64) ->
     PROVIDER_RETRY_CAP_MS.min(PROVIDER_RETRY_BASE_MS.saturating_mul(1_i64 << (attempt - 2).min(40)))
 }
 
+/// The turn ended on a provider refusing for a usage or rate limit, not on an outage (senpi#4085). An
+/// OpenAI-compatible adapter reports a bare 429 as a status-only diagnostic (`unknown` + 429); that status is
+/// still a limit. (`isLimitRefusal` in upstream provider-retry.ts.)
+pub fn is_limit_refusal(messages: &[AgentMessage]) -> bool {
+    let Some(diagnostic) = crate::last_assistant_message::last_assistant_message(messages)
+        .and_then(|message| message.provider_diagnostic.as_ref())
+    else {
+        return false;
+    };
+    matches!(
+        diagnostic.category,
+        ProviderDiagnosticCategory::RateLimit | ProviderDiagnosticCategory::Quota
+    ) || (diagnostic.category == ProviderDiagnosticCategory::Unknown
+        && diagnostic.http_status == Some(429))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
