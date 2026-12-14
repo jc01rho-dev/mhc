@@ -297,6 +297,7 @@ async fn live_opt_out_gates_feature_and_summary_emissions() {
         &api,
         ExtensionEvent::ToolResult(ToolResultEvent {
             tool_call_id: "goal".into(),
+            parent_tool_call_id: None,
             tool_name: "create_goal".into(),
             input: json!({}),
             content: Vec::new(),
