@@ -1248,7 +1248,6 @@ async fn a_reported_tool_result_carries_the_calling_id_as_its_parent() {
                     .push(result.parent_tool_call_id.clone());
             }
             Box::pin(async move { Ok(EventResult::None) })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
         }) as ExtensionHandler
     };
     let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);
@@ -1288,7 +1287,6 @@ async fn a_context_reports_a_tool_result_through_the_runner_client_path() {
                 ));
             }
             Box::pin(async move { Ok(EventResult::None) })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
         }) as ExtensionHandler
     };
     let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);
@@ -1339,7 +1337,7 @@ async fn a_context_from_a_retired_session_refuses_to_report_a_tool_result() {
             Box::pin(async move {
                 *ran.lock().unwrap() = true;
                 Ok(EventResult::None)
-            }) as std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>>
+            })
         }) as ExtensionHandler
     };
     let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);

@@ -445,7 +445,6 @@ pub fn register_kibitzer_hooks(
                                     session_id,
                                     &KibitzerToolResultEvent {
                                         tool_call_id: &tool_call_id,
-                                        parent_tool_call_id: None,
                                         tool_name: &tool_name,
                                         input: &input,
                                         content: &content,
