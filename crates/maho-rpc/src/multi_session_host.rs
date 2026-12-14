@@ -12527,7 +12527,11 @@ mod tests {
             if secret {
                 frame["secret"] = true.into();
             }
-            core.handle(Some("x"), &frame.to_string()).await.unwrap();
+            // An answer reaches its session's binding under the answering connection's scope, as the host routes it.
+            CURRENT_CONNECTION
+                .scope(Some("x".to_owned()), binding.handle(&frame))
+                .await
+                .unwrap();
             let refused = reply_to(&mut other, frame_id).await;
             assert_eq!(refused["success"], false, "{refused}");
             assert_eq!(
@@ -12541,13 +12545,15 @@ mod tests {
                 "the prompt stays pending"
             );
         }
-        core.handle(
-            Some("c"),
-            &serde_json::json!({"id":"c-answer","type":"extension_ui_response","uiRequestId":request_id,"sessionId":handle,"confirmed":true})
-                .to_string(),
-        )
-        .await
-        .unwrap();
+        CURRENT_CONNECTION
+            .scope(
+                Some("c".to_owned()),
+                binding.handle(
+                    &serde_json::json!({"id":"c-answer","type":"extension_ui_response","uiRequestId":request_id,"sessionId":handle,"confirmed":true}),
+                ),
+            )
+            .await
+            .unwrap();
         assert!(
             confirmation.await,
             "the designated answerer's answer resolves the prompt"
