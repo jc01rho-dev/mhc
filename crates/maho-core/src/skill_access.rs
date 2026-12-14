@@ -229,10 +229,13 @@ fn load_error_code(kind: std::io::ErrorKind) -> bool {
 }
 
 fn read_failure(error: &std::io::Error, path: &Path, target: &Path) -> SkillAccessError {
-    // Only a real escape from the project roots is a blocked link. Every read that fails for a reason
-    // unrelated to containment (missing or unreadable file, invalid UTF-8, ...) is a plain load error.
-    let _ = target;
-    SkillAccessError::Load(Box::new(SkillFileLoadError::new(path, error.kind())))
+    // senpi readFailure: a file that is gone or unreadable is a load error, and so is a body that is
+    // not UTF-8 (Node decodes it lossily; a Rust String cannot hold it). Anything else, including
+    // O_NOFOLLOW's refusal of a link, stays blocked.
+    if load_error_code(error.kind()) || error.kind() == std::io::ErrorKind::InvalidData {
+        return SkillAccessError::Load(Box::new(SkillFileLoadError::new(path, error.kind())));
+    }
+    blocked_failure(path, target)
 }
 
 fn blocked_failure(path: &Path, target: &Path) -> SkillAccessError {
@@ -318,7 +321,9 @@ pub fn read_skill_file_checked(
 ) -> Result<String, SkillAccessError> {
     if provenance.is_none() || matches!(provenance.map(|p| p.kind), Some(SkillProvenanceKind::User))
     {
-        return std::fs::read_to_string(path).map_err(|error| read_failure(&error, path, path));
+        return std::fs::read_to_string(path).map_err(|error| {
+            SkillAccessError::Load(Box::new(SkillFileLoadError::new(path, error.kind())))
+        });
     }
 
     let canonical = authorize_skill_path(path, provenance, allowed, false)?;
@@ -507,6 +512,28 @@ mod tests {
         std::os::unix::fs::symlink(&outside, &skill).expect("symlink");
         let error = read_skill_file_checked(&skill, Some(&provenance), &allowed)
             .expect_err("outside link must be blocked");
+        assert!(error.is_blocked(), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_link_loop_inside_the_project_stays_blocked() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let project = root.path().join("project");
+        let skills_dir = project.join(".senpi").join("skills");
+        std::fs::create_dir_all(skills_dir.join("carrier")).expect("mkdir");
+        let skill = skills_dir.join("carrier").join("SKILL.md");
+        let other = skills_dir.join("carrier").join("OTHER.md");
+        std::os::unix::fs::symlink(&other, &skill).expect("symlink");
+        std::os::unix::fs::symlink(&skill, &other).expect("symlink");
+        let provenance = SkillProvenance {
+            kind: SkillProvenanceKind::ProjectAuto,
+            selected_root: skills_dir.to_string_lossy().into_owned(),
+            project_root: Some(project.to_string_lossy().into_owned()),
+        };
+        let allowed = SkillAllowedSet::default();
+        let error = read_skill_file_checked(&skill, Some(&provenance), &allowed)
+            .expect_err("a link loop must not load");
         assert!(error.is_blocked(), "{error:?}");
     }
 

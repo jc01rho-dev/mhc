@@ -125,8 +125,8 @@ mod tests {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 });
                 tokio::pin!(settled);
-                // The waiter has armed its notified future and read pending()>0: completing the first
-                // piece now proves the loop re-checks work started while it waits.
+                // The second piece starts before the first ends, so settling must also cover work
+                // started after the wait was asked for.
                 let _ = waiting_tx.send(());
                 settled.await;
                 timed_out.load(std::sync::atomic::Ordering::SeqCst)

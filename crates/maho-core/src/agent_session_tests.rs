@@ -22556,41 +22556,23 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
         .expect("handler bounded")
         .expect("handler started");
     session.release_held_extension_handlers_now();
-    // The terminal record must not land before the settle deadline passes while the handler runs.
-    let watcher_session = session.clone();
-    let watcher_dropped = std::sync::Arc::clone(&handler_dropped);
-    let idle_seen = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-            let entries = watcher_session.with_session_manager(|manager| manager.entries());
-            if tool_call_work_order(&entries).contains(&"lifecycle:done") {
-                break;
-            }
-            if watcher_dropped.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-        }
-        true
-    });
-    tokio::task::yield_now().await;
-    assert!(!idle_seen.is_finished());
-    let settled_at = tokio::time::Instant::now();
-    tokio::time::advance(std::time::Duration::from_millis(
-        maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS + 1,
-    ))
-    .await;
-    assert!(idle_seen.await.expect("watcher kept polling"));
-    assert!(
-        tokio::time::Instant::now()
-            >= settled_at
-                + std::time::Duration::from_millis(
-                    maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS,
-                ),
-        "settle deadline elapsed before the record landed"
-    );
-    let _ = release_tx.send(());
+    let settle =
+        std::time::Duration::from_millis(maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS);
+    let released_at = tokio::time::Instant::now();
+    // Paused time moves only when every task is idle, so waking here means the run already waits
+    // on the settle deadline, which is still a millisecond away.
+    tokio::time::sleep(settle - std::time::Duration::from_millis(1)).await;
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert!(tool_call_work_order(&entries).is_empty(), "{entries:?}");
+    assert!(!handler_dropped.load(std::sync::atomic::Ordering::SeqCst));
+    tokio::time::timeout(std::time::Duration::from_secs(30), prompt)
+        .await
+        .expect("run bounded")
+        .expect("prompt task")
+        .expect("prompt");
+    assert!(tokio::time::Instant::now() >= released_at + settle);
     assert!(handler_dropped.load(std::sync::atomic::Ordering::SeqCst));
-    prompt.await.expect("prompt task").expect("prompt");
+    let _ = release_tx.send(());
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["lifecycle:done"]);
 }
