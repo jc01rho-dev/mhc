@@ -1038,6 +1038,22 @@ pub enum ProviderDiagnosticCategory {
     Unknown,
 }
 
+impl ProviderDiagnosticCategory {
+    /// The serde wire value (`snake_case`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::RateLimit => "rate_limit",
+            Self::Quota => "quota",
+            Self::ContextLimit => "context_limit",
+            Self::InvalidRequest => "invalid_request",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::Network => "network",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderDiagnosticEvidence {
@@ -1283,6 +1299,16 @@ pub enum UsageLimitScope {
     Model,
 }
 
+impl UsageLimitScope {
+    /// The wire value (`model` binds one model, `account` the whole provider).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Model => "model",
+        }
+    }
+}
+
 /// Redaction-safe cause: a provider limit projected as user-facing advice, or a model id its route
 /// does not serve (`model_config`, never retried or fallen back).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1292,6 +1318,13 @@ pub enum AssistantErrorCause {
     UsageLimit { scope: UsageLimitScope },
     #[serde(rename = "model_config")]
     ModelConfig { model: String },
+    /// The provider needs a new sign-in from these local account labels; distinct from credentials it rejected
+    /// (senpi#7214).
+    #[serde(rename = "sign_in_required")]
+    SignInRequired {
+        #[serde(rename = "accountNames", default)]
+        account_names: Vec<String>,
+    },
 }
 
 /// When the agent loop asked for a response and when it streamed (Unix ms), stamped on the final

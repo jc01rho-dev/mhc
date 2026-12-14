@@ -176,6 +176,12 @@ pub async fn import_moved_session_with_sent(
             .map_err(|e| e.to_string())?;
         return Ok(target);
     }
+    // A move this device never readied is declined as such before the bundle or the folder is judged (senpi#3680).
+    options
+        .ledger
+        .refuse_unreadied(&manifest.move_id)
+        .await
+        .map_err(|e| e.to_string())?;
     if let Err(error) = verify_bundle_with_sent_async(options.bundle_dir, &manifest, sent).await {
         options
             .ledger

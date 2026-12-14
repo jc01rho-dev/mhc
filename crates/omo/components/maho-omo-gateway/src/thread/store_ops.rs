@@ -541,6 +541,7 @@ fn row_from_record(record: &SqlRow) -> DeliveryRow {
             root_id: String::new(),
             hop: 0,
             delivery_id: String::new(),
+            notice: None,
         });
     DeliveryRow {
         delivery_id: row_str(record, "delivery_id"),
@@ -1412,6 +1413,7 @@ fn enqueue_with_hop(
                 root_id: placement.root_id.clone(),
                 hop: placement.hop,
                 delivery_id: request.delivery_id.clone(),
+                notice: request.notice.clone(),
             },
             body: request.body.clone(),
             bytes,
@@ -2037,6 +2039,10 @@ pub fn intake(ctx: &StoreContext, request: &IntakeRequest) -> Result<IntakeOutco
         || !is_durable_id(&record.delivery_id)
         || !is_durable_id(&record.session_id)
         || !(1..=i64::MAX).contains(&record.chain_count)
+        || request
+            .notice
+            .as_deref()
+            .is_some_and(|notice| !is_durable_id(notice))
     {
         return Ok(intake_refused(
             "invalid_arguments",
@@ -2121,6 +2127,7 @@ pub fn intake(ctx: &StoreContext, request: &IntakeRequest) -> Result<IntakeOutco
         },
         endpoint_kind: None,
         collapse_key: None,
+        notice: request.notice.clone(),
     };
     // A repeat whose receipt expired but whose row is still stored answers from that row: the receipt's argument hash
     // would have answered the same, so the ledger key alone decides it.

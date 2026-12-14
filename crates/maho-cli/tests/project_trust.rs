@@ -116,10 +116,13 @@ async fn first_decided_extension_wins_and_failures_become_warnings() {
             remember: Some(true)
         })
     );
-    assert_eq!(
-        warnings,
-        ["Extension \"<inline:failing>\" project_trust error: boom"]
-    );
+    assert_eq!(warnings.len(), 1);
+    let warning = &warnings[0];
+    assert!(warning.contains("failing"), "{warning}");
+    assert!(warning.contains("boom"), "{warning}");
+    assert!(warning.contains("debug.log"), "{warning}");
+    assert!(!warning.contains('\\'), "{warning}");
+    assert!(!warning.contains("/home/"), "{warning}");
 }
 
 #[tokio::test]
