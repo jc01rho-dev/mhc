@@ -149,12 +149,11 @@ pub fn written_prompt_digest(
 
 /// Deliveries admitted in this process and not necessarily written yet, per route and durable session
 /// (senpi `admittedHere`, senpi#7490). A delivery the engine let go unwritten drops its note.
-static ADMITTED_HERE: OnceLock<
-    Mutex<HashMap<String, (String, HashMap<String, DeliveryAdmission>)>>,
-> = OnceLock::new();
+type AdmittedHere = HashMap<String, (String, HashMap<String, DeliveryAdmission>)>;
 
-fn admitted_here() -> &'static Mutex<HashMap<String, (String, HashMap<String, DeliveryAdmission>)>>
-{
+static ADMITTED_HERE: OnceLock<Mutex<AdmittedHere>> = OnceLock::new();
+
+fn admitted_here() -> &'static Mutex<AdmittedHere> {
     ADMITTED_HERE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -280,10 +279,12 @@ pub enum AdmitError {
 
 type PendingResult = Option<Result<Value, AdmitError>>;
 
+type PendingMap = HashMap<String, (String, tokio::sync::watch::Receiver<PendingResult>)>;
+
 #[derive(Default)]
 struct LedgerState {
     records: HashMap<String, ClientAdmissionRecord>,
-    pending: HashMap<String, (String, tokio::sync::watch::Receiver<PendingResult>)>,
+    pending: PendingMap,
     restoring: bool,
     turn_outcome: Option<EffectOutcome>,
     turn_aborted_by: Option<EffectActor>,
