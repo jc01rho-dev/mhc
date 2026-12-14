@@ -287,6 +287,7 @@ pub fn provider_failure_of(
                 ProviderFailure {
                     category: ProviderFailureCategory::PolicyRefusal,
                     provider: last.provider.clone(),
+                    account_names: None,
                     model: Some(last.model.clone()),
                     selected_provider: None,
                     selected_model: None,
