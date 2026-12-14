@@ -230,6 +230,9 @@ impl ExternalAdmission {
         self.admit_with_holds(input, editor, busy, &[], None, deliver)
     }
 
+    /// One admission id space per session (senpi#7490): the caller (the RPC layer) reads the
+    /// prompt/delivery book before this call and answers a prompt's id reuse here; a delivery
+    /// re-admitted under a prompt's id is refused `id_conflict` by the caller before reaching here.
     pub fn admit_with_holds(
         &self,
         input: &Value,
@@ -339,6 +342,14 @@ impl ExternalAdmission {
         } else {
             Ok(result(kind, epoch))
         }
+    }
+    /// senpi `holdsDelivery` (admission-id-book.ts): the engine still holds the delivery - pending or emitted.
+    pub fn holds_delivery(&self, delivery_id: &str) -> bool {
+        let l = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        l.pending.contains_key(delivery_id) || l.emitted.contains(delivery_id)
     }
     /// Whether a queued (not started) delivery is still held: neither written, handled, nor cleared.
     pub fn holds_queued(&self, delivery_id: &str) -> bool {
@@ -541,6 +552,27 @@ pub fn delivery_message(input: &Value) -> Value {
     }
     json!({"role":"custom","customType":SESSION_CONTROL_DELIVERY_TYPE,"content":input["text"],"display":true,"details":details,"timestamp":chrono::Utc::now().timestamp_millis()})
 }
+/// senpi `messageDigest` (admission-id-book.ts, senpi#7490): sha256 hex of the text and images JSON.
+/// Kept here beside the delivery ledger; `maho-rpc`'s book uses the same digest for prompts.
+pub fn message_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let payload = json!({"text": text, "images": []});
+    hex::encode(Sha256::digest(payload.to_string().as_bytes()))
+}
+
+/// senpi `rawDeliveryId` (admission-id-book.ts, senpi#7490): strip an origin prefix from a ledger key.
+pub fn raw_delivery_id(ledger_id: &str) -> &str {
+    if let Some(rest) = ledger_id.strip_prefix("rpc:local/") {
+        return rest;
+    }
+    if let Some(rest) = ledger_id.strip_prefix("device:")
+        && let Some(slash) = rest.find('/')
+    {
+        return &rest[slash + 1..];
+    }
+    ledger_id
+}
+
 pub fn delivery_id_of(message: &Value) -> Option<&str> {
     (message["role"] == "custom"
         && message["customType"] == SESSION_CONTROL_DELIVERY_TYPE

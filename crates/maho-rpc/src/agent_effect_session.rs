@@ -115,6 +115,10 @@ impl EffectSession for AgentEffectSession {
         self.route.clone()
     }
 
+    fn holds_delivery(&self, ledger_id: &str) -> bool {
+        self.session.external_admission().holds_delivery(ledger_id)
+    }
+
     fn entries(&self) -> Vec<Value> {
         self.session
             .with_session_manager(|manager| manager.entries())

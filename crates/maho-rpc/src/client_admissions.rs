@@ -16,8 +16,211 @@ use crate::effect_status::project_admission;
 use crate::session_effect_status::note_session_effect;
 use futures::future::BoxFuture;
 use serde_json::Value;
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+/// senpi `messageDigest` (admission-id-book.ts, senpi#7490): the digest two admissions under one id are
+/// compared by - the message text and its images.
+pub fn message_digest(text: &str, images: Option<&[Value]>) -> String {
+    let mut payload = serde_json::Map::new();
+    payload.insert("text".to_owned(), Value::String(text.to_owned()));
+    let imgs: Vec<Value> = images
+        .map(|list| {
+            list.iter()
+                .map(|image| {
+                    let mut out = serde_json::Map::new();
+                    for key in ["type", "data", "mimeType"] {
+                        if let Some(value) = image.get(key) {
+                            out.insert(key.into(), value.clone());
+                        }
+                    }
+                    Value::Object(out)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    payload.insert("images".to_owned(), Value::Array(imgs));
+    hex::encode(Sha256::digest(
+        serde_json::to_string(&Value::Object(payload))
+            .unwrap_or_default()
+            .as_bytes(),
+    ))
+}
+
+/// One admission book entry for a delivery (senpi `DeliveryAdmission`, senpi#7490).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryAdmission {
+    pub digest: String,
+    pub started: bool,
+    pub turn_id: Option<String>,
+    pub ledger_id: String,
+    pub written: bool,
+}
+
+/// senpi `rawDeliveryId` (admission-id-book.ts): strip an origin prefix from a ledger key.
+fn raw_delivery_id(ledger_id: &str) -> &str {
+    if let Some(rest) = ledger_id.strip_prefix("rpc:local/") {
+        return rest;
+    }
+    if let Some(rest) = ledger_id.strip_prefix("device:")
+        && let Some(slash) = rest.find('/')
+    {
+        return &rest[slash + 1..];
+    }
+    ledger_id
+}
+
+/// senpi `writtenAdmission` (admission-id-book.ts): the admission a written delivery's message answers with.
+fn written_admission(ledger_id: &str, content: &str, started: bool) -> DeliveryAdmission {
+    DeliveryAdmission {
+        digest: message_digest(content, None),
+        started,
+        turn_id: None,
+        ledger_id: ledger_id.to_owned(),
+        written: true,
+    }
+}
+
+/// The deliveries a transcript holds, by raw id (senpi `writtenDeliveriesOf`, senpi#7490): held notices
+/// stay queued, a written delivery is started unless a held notice already answered for the id.
+pub fn written_deliveries_of(entries: &[Value]) -> HashMap<String, DeliveryAdmission> {
+    let mut book: HashMap<String, DeliveryAdmission> = HashMap::new();
+    for entry in entries {
+        if entry["type"] == "custom" && entry["customType"] == "session-notice" {
+            for (ledger_id, message) in
+                maho_core::engine_turn_hold_notices::held_notice_peer_deliveries(&entry["data"])
+            {
+                let id = raw_delivery_id(&ledger_id).to_owned();
+                if book.contains_key(&id) {
+                    continue;
+                }
+                if let Some(content) = message["content"].as_str() {
+                    book.insert(id, written_admission(&ledger_id, content, false));
+                }
+            }
+        } else if entry["type"] == "custom_message"
+            && entry["customType"]
+                == maho_core::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE
+            && maho_core::extensions::session_control_types::is_session_control_delivery_details(
+                &entry["details"],
+            )
+        {
+            let ledger_id = entry["details"]["delivery_id"].as_str().unwrap_or_default();
+            let id = raw_delivery_id(ledger_id).to_owned();
+            let already_started = book.get(&id).is_some_and(|prior| prior.started);
+            if !already_started && let Some(content) = entry["content"].as_str() {
+                book.insert(id, written_admission(ledger_id, content, true));
+            }
+        }
+    }
+    book
+}
+
+/// The prompt a transcript records under an id (senpi `writtenPromptsOf`, senpi#7490): newest record wins.
+pub fn written_prompt_digest(
+    entries: &[Value],
+    durable_session_id: &str,
+    id: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let mut found = None;
+    for entry in entries {
+        if entry["type"] != "custom" || entry["customType"] != CLIENT_ADMISSION_ENTRY {
+            continue;
+        }
+        let Some(record) = parse_client_admission_record(&entry["data"]) else {
+            continue;
+        };
+        if record.durable_session_id != durable_session_id
+            || record.host_minted == Some(true)
+            || record.client_message_id != id
+        {
+            continue;
+        }
+        // mhc records carry no message digest or turn id; the fingerprint stands in for the digest so a
+        // prompt known only from the transcript still answers for its id (senpi#7490).
+        found = Some((
+            Some(record.fingerprint.clone()),
+            record.client_turn_id.clone(),
+        ));
+    }
+    found
+}
+
+/// Deliveries admitted in this process and not necessarily written yet, per route and durable session
+/// (senpi `admittedHere`, senpi#7490). A delivery the engine let go unwritten drops its note.
+static ADMITTED_HERE: OnceLock<
+    Mutex<HashMap<String, (String, HashMap<String, DeliveryAdmission>)>>,
+> = OnceLock::new();
+
+fn admitted_here() -> &'static Mutex<HashMap<String, (String, HashMap<String, DeliveryAdmission>)>>
+{
+    ADMITTED_HERE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// senpi `noteDeliveryAdmitted` (senpi#7490): note a first admission under a raw id; first wins.
+pub fn note_delivery_admitted(
+    route: &str,
+    durable_session_id: &str,
+    id: &str,
+    admission: DeliveryAdmission,
+) {
+    let mut map = admitted_here()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = map
+        .entry(route.to_owned())
+        .or_insert_with(|| (durable_session_id.to_owned(), HashMap::new()));
+    if entry.0 != durable_session_id {
+        *entry = (durable_session_id.to_owned(), HashMap::new());
+    }
+    entry.1.entry(id.to_owned()).or_insert(admission);
+}
+
+/// senpi `deliveryUnder` (senpi#7490): the delivery admitted under `id` - noted in this process while
+/// the engine still holds it, else from the transcript. A note the engine let go unwritten drops.
+pub fn delivery_under(
+    route: &str,
+    durable_session_id: &str,
+    holds: impl Fn(&str) -> bool,
+    id: &str,
+    written: &HashMap<String, DeliveryAdmission>,
+) -> Option<DeliveryAdmission> {
+    let noted = {
+        let mut map = admitted_here()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match map.get_mut(route) {
+            Some((durable, deliveries)) if *durable == durable_session_id => {
+                match deliveries.get(id) {
+                    Some(admission) if holds(&admission.ledger_id) => Some(admission.clone()),
+                    Some(_) => {
+                        deliveries.shift_remove(id);
+                        None
+                    }
+                    None => None,
+                }
+            }
+            Some((durable, deliveries)) => {
+                *durable = durable_session_id.to_owned();
+                deliveries.clear();
+                None
+            }
+            None => None,
+        }
+    };
+    noted.or_else(|| written.get(id).cloned())
+}
+
+/// Forget a route's noted deliveries (senpi keys them by the session object; a disposed session's
+/// notes go with it).
+pub fn forget_delivery_notes(route: &str) {
+    admitted_here()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(route);
+}
 
 /// The client (and abort effect) an `abortedBy` names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,6 +429,7 @@ impl ClientAdmissions {
     /// The host unloaded the session behind `route`.
     pub fn forget(route: &str) {
         registry().remove(route);
+        forget_delivery_notes(route);
     }
 
     /// Restored input keeps its place ahead of anything delivered after the ledger opened.
@@ -511,6 +715,57 @@ impl ClientAdmissions {
             )
         });
         let fingerprint = client_input_fingerprint(command);
+        // senpi#7490: one admission id space per session. A delivery admitted under this raw id answers
+        // here - the same message is that admission in the prompt's words, a different one the conflict -
+        // and nothing runs. Read before the reservation below, so the two stay one synchronous step.
+        if !host_minted {
+            let entries = self.session.entries_of_types(&["custom", "custom_message"]);
+            let written = written_deliveries_of(&entries);
+            if let Some(delivery) = delivery_under(
+                &self.session.effect_route(),
+                &self.durable_session_id,
+                |ledger_id| self.session.holds_delivery(ledger_id),
+                &client_message_id,
+                &written,
+            ) {
+                // Compare by message digest: the delivery's text (and images) against this command's.
+                let message = command["message"].as_str().unwrap_or_default();
+                let images = command["images"].as_array().map(Vec::as_slice);
+                if delivery.digest != message_digest(message, images) {
+                    return Err(AdmitError::Conflict(ClientMessageIdConflict {
+                        client_message_id: client_message_id.clone(),
+                    }));
+                }
+                let disposition = if delivery.started {
+                    AdmissionDisposition::Started
+                } else {
+                    AdmissionDisposition::Queued
+                };
+                let state = if delivery.started {
+                    AdmissionState::Completed { outcome: None }
+                } else {
+                    AdmissionState::Queued {
+                        prepared: PreparedAdmissionInput {
+                            client_message_id: Some(client_message_id.clone()),
+                            client_turn_id: client_turn_id.clone(),
+                            text: message.to_owned(),
+                            images: None,
+                            mode: crate::client_admission_record::PreparedInputMode::FollowUp,
+                            enqueue_order: 0.0,
+                        },
+                    }
+                };
+                return Ok(Some(admission_snapshot(&ClientAdmissionRecord {
+                    client_message_id: client_message_id.clone(),
+                    client_turn_id: client_turn_id.clone(),
+                    durable_session_id: self.durable_session_id.clone(),
+                    fingerprint: fingerprint.clone(),
+                    disposition,
+                    host_minted: None,
+                    state,
+                })));
+            }
+        }
         let conflict = || {
             AdmitError::Conflict(ClientMessageIdConflict {
                 client_message_id: client_message_id.clone(),
@@ -823,6 +1078,84 @@ mod tests {
     fn start(hooks: AdmissionHooks) -> BoxFuture<'static, Result<AdmissionDisposition, String>> {
         assert!(hooks.accepted(AdmissionDisposition::Started).is_some());
         async { Ok(AdmissionDisposition::Started) }.boxed()
+    }
+
+    #[tokio::test]
+    async fn a_prompt_reusing_a_written_deliverys_id_answers_as_that_delivery() {
+        let (_fake, session) = session("ca-book-written");
+        let durable = session.durable_session_id();
+        // A written delivery under raw id X (ledger key rpc:local/X).
+        session.append_custom_entry("x", json!(null)); // flush prior type if any
+        let fake_entries = _fake.entries.lock().unwrap();
+        drop(fake_entries);
+        // Append directly: custom_message entry with session_control_delivery details.
+        _fake.entries.lock().unwrap().push(json!({
+            "type":"custom_message",
+            "customType":"session_control_delivery",
+            "content":"hello delivery",
+            "details":{"delivery_id":"rpc:local/X","source":"session_control","deliverAs":"followUp"}
+        }));
+        let ledger = ClientAdmissions::for_session(&session).await;
+        let same = ledger
+            .admit(
+                &json!({"type":"prompt","message":"hello delivery","clientMessageId":"X"}),
+                |_| -> BoxFuture<'static, Result<AdmissionDisposition, String>> {
+                    panic!("a duplicate of a written delivery never delivers")
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same["clientMessageId"], "X");
+        assert_eq!(same["disposition"], "started");
+        assert_eq!(same["state"], "completed");
+        let different = ledger
+            .admit(
+                &json!({"type":"prompt","message":"other text","clientMessageId":"X"}),
+                start,
+            )
+            .await;
+        assert!(matches!(different, Err(AdmitError::Conflict(_))));
+        let _ = durable;
+        ClientAdmissions::forget("ca-book-written");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_reusing_a_held_notice_deliverys_id_answers_queued() {
+        let (fake, session) = session("ca-book-held");
+        fake.entries.lock().unwrap().push(json!({
+            "type":"custom",
+            "customType":"session-notice",
+            "data":{"notices":[{
+                "producer":"session_control_delivery",
+                "message":{"customType":"session_control_delivery","content":"held text","details":{"delivery_id":"device:phone/D1","source":"session_control","deliverAs":"followUp"}}
+            }]}
+        }));
+        let ledger = ClientAdmissions::for_session(&session).await;
+        let same = ledger
+            .admit(
+                &json!({"type":"prompt","message":"held text","clientMessageId":"D1"}),
+                |_| -> BoxFuture<'static, Result<AdmissionDisposition, String>> {
+                    panic!("a duplicate of a held delivery never delivers")
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same["disposition"], "queued");
+        assert_eq!(same["state"], "queued");
+        ClientAdmissions::forget("ca-book-held");
+    }
+
+    #[test]
+    fn message_digest_matches_the_upstream_shape() {
+        // sha256 of {"text":"hi","images":[]}
+        let expected = hex::encode(sha2::Digest::digest(br#"{"text":"hi","images":[]}"#));
+        assert_eq!(message_digest("hi", None), expected);
+        assert_eq!(
+            maho_core::external_admission::message_digest("hi"),
+            expected
+        );
     }
 
     #[tokio::test]

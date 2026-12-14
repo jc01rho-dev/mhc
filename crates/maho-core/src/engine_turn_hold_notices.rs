@@ -363,6 +363,46 @@ impl EngineTurnHoldNotices {
     }
 }
 
+/// senpi `peerMessageDeliveryId` (engine-turn-hold-notices.ts, senpi#7490): the ledger id a peer message carries.
+pub fn peer_message_delivery_id(message: &Value) -> Option<&str> {
+    if message["customType"]
+        != crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE
+    {
+        return None;
+    }
+    if !crate::extensions::session_control_types::is_session_control_delivery_details(
+        &message["details"],
+    ) {
+        return None;
+    }
+    message["details"]["delivery_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+}
+
+/// senpi `heldNoticePeerDeliveries` (senpi#7490): the `(ledgerId, message)` pairs a `session-notice` payload holds.
+pub fn held_notice_peer_deliveries(data: &Value) -> Vec<(String, Value)> {
+    let notices: Vec<&Value> = data["notices"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_else(|| vec![data]);
+    let mut out = Vec::new();
+    for notice in notices {
+        if notice["producer"]
+            != crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE
+        {
+            continue;
+        }
+        let Some(message) = notice.get("message") else {
+            continue;
+        };
+        if let Some(id) = peer_message_delivery_id(message) {
+            out.push((id.to_owned(), message.clone()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
