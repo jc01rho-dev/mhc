@@ -55,7 +55,61 @@ fn accepted_shim_banner_prefixes() -> &'static Vec<String> {
 pub fn has_generated_shim_banner(content: &str) -> bool {
     accepted_shim_banner_prefixes()
         .iter()
-        .any(|prefix| content.starts_with(prefix))
+        .any(|prefix| content.starts_with(prefix.as_str()))
+}
+
+/// Whether the file is one this product's seed step wrote (senpi#7625). The seed writes exactly one re-export, so
+/// any other specifier - a relative `./x.js`, a bare name - belongs to the person who wrote the file, and the
+/// default-extension loader, the seed step and the config-reload change filter all leave that file alone. mhc's seed
+/// names its in-binary default with `builtin:<id>` instead of senpi's `file:` URL; both are the seed's own forms.
+pub fn is_generated_shim(content: &str) -> bool {
+    seeded_shim_specifier(content).is_some_and(|specifier| {
+        specifier.starts_with("file://") || specifier.starts_with("builtin:")
+    })
+}
+
+/// The single `export { default } from "<specifier>";` line after the banner, when nothing else follows it.
+/// The banner line is skipped up to its own line break (not assumed to be the file's first `\n`), and any
+/// blank lines a multi-line historical banner or an extra newline left behind are skipped too: without
+/// that, such a shim would look like a user extension.
+fn seeded_shim_specifier(content: &str) -> Option<String> {
+    let banner = accepted_shim_banner_prefixes()
+        .iter()
+        .find(|prefix| content.starts_with(prefix.as_str()))?;
+    // The prefix stops at the brand's period; the banner's own line continues to its first line break.
+    let after_prefix = &content[banner.len()..];
+    let body = &after_prefix[after_prefix.find('\n')? + 1..];
+    let body = skip_blank_lines(body);
+    let line = body
+        .strip_suffix("\r\n")
+        .or_else(|| body.strip_suffix('\n'))
+        .unwrap_or(body);
+    const HEAD: &str = "export { default } from \"";
+    let rest = line.strip_prefix(HEAD)?;
+    let (specifier, tail) = rest.split_once('"')?;
+    if field_is_clean(specifier) && tail == ";" {
+        Some(specifier.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Every leading blank line (a bare `\r\n` or `\n`) removed.
+fn skip_blank_lines(mut body: &str) -> &str {
+    loop {
+        match body
+            .strip_prefix("\r\n")
+            .or_else(|| body.strip_prefix('\n'))
+        {
+            Some(rest) => body = rest,
+            None => return body,
+        }
+    }
+}
+
+/// A specifier or target with no line break or stray control character in it.
+fn field_is_clean(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(char::is_control)
 }
 
 #[cfg(test)]
@@ -104,5 +158,60 @@ mod tests {
                 .iter()
                 .all(|prefix| prefix.ends_with('.'))
         );
+    }
+
+    /// senpi test `2765-stale-generated-extension-shims.test.ts` (senpi#7625): only the seed step's own re-export is
+    /// a generated shim, so a relative specifier is the user's own extension wherever the loader runs.
+    #[test]
+    fn only_a_seed_specifier_reexport_is_a_generated_shim() {
+        let file = format!(
+            "{banner}export {{ default }} from \"file:///other/files.js\";\n",
+            banner = generated_shim_banner()
+        );
+        assert!(is_generated_shim(&file));
+        let builtin = build_native_shim("diff");
+        assert!(is_generated_shim(&builtin));
+        let relative = format!(
+            "{banner}export {{ default }} from \"./my-diff.js\";\n",
+            banner = generated_shim_banner()
+        );
+        assert!(!is_generated_shim(&relative));
+        let bare = format!(
+            "{banner}export {{ default }} from \"some-package\";\n",
+            banner = generated_shim_banner()
+        );
+        assert!(!is_generated_shim(&bare));
+    }
+
+    fn build_native_shim(id: &str) -> String {
+        format!(
+            "{banner}export {{ default }} from \"builtin:{id}\";\n",
+            banner = generated_shim_banner()
+        )
+    }
+
+    /// senpi#7625 review (LOW): a seed whose banner is followed by a blank line (a multi-line historical
+    /// banner, or an extra newline) is still the seed's own shim, never the person's extension.
+    #[test]
+    fn a_banner_followed_by_a_blank_line_is_still_a_generated_shim() {
+        let banner = generated_shim_banner();
+        let blank = format!("{banner}\nexport {{ default }} from \"builtin:diff\";\n");
+        assert!(is_generated_shim(&blank));
+        let crlf = format!(
+            "{}export {{ default }} from \"file:///x/diff.js\";\r\n",
+            banner.replace('\n', "\r\n")
+        );
+        assert!(is_generated_shim(&crlf));
+    }
+
+    #[test]
+    fn a_shim_with_extra_code_is_the_users_own_extension() {
+        let extra = format!(
+            "{banner}export {{ default }} from \"file:///x/diff.js\";\nexport const mine = 1;\n",
+            banner = generated_shim_banner()
+        );
+        assert!(!is_generated_shim(&extra));
+        assert!(!is_generated_shim("export default function () {}\n"));
+        assert!(!is_generated_shim(&generated_shim_banner()));
     }
 }

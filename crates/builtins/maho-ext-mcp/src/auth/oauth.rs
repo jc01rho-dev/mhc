@@ -381,7 +381,8 @@ pub async fn assert_authorization_response_issuer(
     provider: &McpOAuthProvider,
     iss: Option<&str>,
 ) -> Result<(), OAuthRequestError> {
-    let server = &provider.store.server_name;
+    // Owned, so the mutable `consume_state` below is not blocked by a borrow of the provider.
+    let server = provider.store.server_name.clone();
     let flow = |message: String| {
         OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::NeedsAuth,
@@ -530,22 +531,82 @@ pub async fn complete_authorization(
     redirect: &str,
     client: &reqwest::Client,
 ) -> Result<(), OAuthRequestError> {
-    // The issuer is checked BEFORE any server-supplied error text is read, so a mix-up response
-    // cannot speak for another authorization server. `parse_redirect` then trusts the already
-    // validated value.
-    let iss = authorization_response_issuer(redirect, &provider.store.server_name)?;
-    assert_authorization_response_issuer(provider, iss.as_deref()).await?;
-    let (code, state, _) = parse_redirect(redirect, &provider.store.server_name, |_| Ok(()))?;
-    if !provider.consume_state(state.as_deref()) {
+    let (code, iss) = parse_redirect(provider, redirect).await?;
+    finish_authorization(provider, &code, iss.as_deref(), client).await
+}
+/// The paste flow's answer (senpi#7859): an answer with a missing or unknown state is discarded and the pending state
+/// stays valid for the right answer; the issuer is then checked before any server-supplied `error` is believed, and a
+/// refusal shows the server's own reason.
+async fn parse_redirect(
+    provider: &mut McpOAuthProvider,
+    redirect: &str,
+) -> Result<(String, Option<String>), OAuthRequestError> {
+    // Owned, so the mutable `consume_state` below is not blocked by a borrow of the provider.
+    let server = provider.store.server_name.clone();
+    let flow = |message: String| {
+        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::NeedsAuth,
+            message,
+        )))
+    };
+    let url = url::Url::parse(redirect.trim()).map_err(|_| {
+        flow(format!(
+            "MCP server {server} received a malformed redirect URL; paste the full http://127.0.0.1/... address from your browser."
+        ))
+    })?;
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.to_string())
+    };
+    if !provider.consume_state(param("state").as_deref()) {
         return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::StateMismatch,
             format!(
-                "MCP server {} authorization state did not match (possible CSRF or a stale/replayed link); restart with /mcp auth-start.",
-                provider.store.server_name
+                "MCP server {server} authorization state did not match (possible CSRF or a stale/replayed link); paste the redirect of the current sign-in, or restart with /mcp auth-start {server}."
             ),
         ))));
     }
-    finish_authorization(provider, &code, iss.as_deref(), client).await
+    let iss = param("iss");
+    assert_authorization_response_issuer(provider, iss.as_deref()).await?;
+    if let Some(error) = param("error") {
+        return Err(authorization_denied(
+            &server,
+            &error,
+            param("error_description").as_deref(),
+        ));
+    }
+    let code = param("code").filter(|value| !value.is_empty()).ok_or_else(|| {
+        flow(format!(
+            "MCP server {server} redirect URL has no authorization code; ensure you copied the entire address."
+        ))
+    })?;
+    Ok((code, iss))
+}
+
+/// RFC 6749 section 4.1.2.1: the authorization server refused the sign-in; its error and description are shown.
+pub fn authorization_denied(
+    server: &str,
+    error: &str,
+    description: Option<&str>,
+) -> OAuthRequestError {
+    let code = super::oauth_errors::bounded_oauth_text(error);
+    let detail = description
+        .map(super::oauth_errors::bounded_oauth_text)
+        .unwrap_or_default();
+    let failure = OAuthFlowError::new(
+        OAuthFailureKind::AuthorizationDenied,
+        format!(
+            "MCP server {server} sign-in was refused by its authorization server ({code}){}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ),
+    )
+    .with_oauth_code(code.clone(), Some(detail.as_str()));
+    OAuthRequestError::Flow(Box::new(failure))
 }
 pub async fn finish_authorization(
     provider: &McpOAuthProvider,
@@ -756,7 +817,6 @@ pub fn logout(provider: &McpOAuthProvider) -> Result<(), OAuthRequestError> {
     provider.store.clear()?;
     Ok(())
 }
-/// `(code, state, iss)`. `trust` checks the RFC 9207 `iss` before any server-supplied error text is exposed.
 /// The `iss` of an authorization response, read without trusting anything else in the URL. The
 /// caller checks it before any server-supplied error text is exposed (RFC 9207 mix-up defense).
 pub fn authorization_response_issuer(
@@ -774,35 +834,6 @@ pub fn authorization_response_issuer(
         .query_pairs()
         .find(|(key, _)| key == "iss")
         .map(|(_, value)| value.to_string()))
-}
-pub fn parse_redirect(
-    input: &str,
-    server: &str,
-    trust: impl FnOnce(Option<&str>) -> Result<(), OAuthRequestError>,
-) -> Result<(String, Option<String>, Option<String>), OAuthRequestError> {
-    let flow = |message: String| {
-        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
-            OAuthFailureKind::NeedsAuth,
-            message,
-        )))
-    };
-    let url=url::Url::parse(input.trim()).map_err(|_|flow(format!("MCP server {server} received a malformed redirect URL; paste the full http://127.0.0.1/... address from your browser.")))?;
-    let params = url.query_pairs().collect::<Vec<_>>();
-    let first = |name: &str| {
-        params
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.to_string())
-    };
-    let iss = first("iss");
-    trust(iss.as_deref())?;
-    if let Some(error) = first("error") {
-        return Err(flow(format!(
-            "MCP server {server} authorization failed: {error}"
-        )));
-    }
-    let code=first("code").filter(|value|!value.is_empty()).ok_or_else(||flow(format!("MCP server {server} redirect URL has no authorization code; ensure you copied the entire address.")))?;
-    Ok((code, first("state"), iss))
 }
 pub fn is_rejected_authorization_code(message: &str) -> bool {
     let message = message.to_lowercase();

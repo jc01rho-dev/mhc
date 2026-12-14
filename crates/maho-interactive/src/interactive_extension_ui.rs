@@ -138,6 +138,8 @@ pub enum UiRequest {
     /// senpi `resetExtensionUI`, queued by the before-session-invalidate hook so it lands ahead of
     /// the replacement session's own UI registrations.
     ResetExtensionUi,
+    /// senpi `onError: (error) => this.showExtensionError(error)`: an extension failure, shown as a notice.
+    ExtensionError(maho_ext_api::ExtensionError),
 }
 
 pub struct InteractiveExtensionUi {

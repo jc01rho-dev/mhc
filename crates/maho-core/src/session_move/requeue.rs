@@ -10,7 +10,7 @@ pub async fn requeue_input(file: &Path, move_id: &str, texts: &[String]) -> Resu
         let mut cursor = records.iter().filter_map(|e| e["data"]["cursor"].as_u64()).max().unwrap_or(0);
         let lifetime = uuid::Uuid::new_v4().to_string();
         for (index, text) in texts.iter().enumerate() {
-            let id = format!("move:{move_id}:{index}");
+            let id = format!("{}{move_id}:{index}", crate::pending_input_session::MOVE_REQUEUE_ID_PREFIX);
             let fingerprint = hex::encode(Sha256::digest(json!(["followUp",text,[]]).to_string().as_bytes()));
             if let Some(record) = records.iter().find(|e| e["data"]["input"]["clientMessageId"] == id) {
                 if record["data"]["input"]["fingerprint"] != fingerprint { return Err(format!("client_message_id_conflict: {id}")); }

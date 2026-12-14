@@ -3,6 +3,7 @@ use crate::errors::{McpError, McpErrorKind, has_status_word};
 use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OAuthFailureKind {
+    AuthorizationDenied,
     S256Unsupported,
     NeedsAuth,
     InvalidGrant,
