@@ -9716,7 +9716,6 @@ async fn agent_end_failure_names_the_selected_model_of_an_active_fallback() {
         original_selector: "faux/faux-2".to_owned(),
         original_thinking_level: None,
         last_applied_thinking_level: None,
-        pinned_by_refusal: false,
         pinned_by_billing: false,
         pinned: false,
     });
@@ -11371,6 +11370,164 @@ async fn the_usage_limit_refusal_is_recorded_with_the_stated_reset() {
     );
 }
 
+/// senpi#7870 HIGH 1: the turn's own refusal. A prompt turn that ends because the account is spent (the model
+/// answers with the account limit) must record the refusal together with the instant the controller holds, so a
+/// client reads `errorCode` and `errorData.resetsAt` off that same episode - and it must survive the follow-up
+/// lookup through the advice text.
+#[tokio::test]
+async fn a_controller_refused_turn_records_the_stated_reset_for_prompt() {
+    let (session, provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    assert!(
+        session
+            .retry_fallback
+            .lock()
+            .await
+            .as_mut()
+            .expect("controller")
+            .is_provider_spent("faux"),
+        "the account must be spent for this turn to be refused by the controller"
+    );
+    // From here the turn is refused without any compaction resolver involvement. The next prompt still ends on
+    // the account limit, and the refusal it left is what a binding reads back.
+    session.clear_usage_limit_refusal_for_test();
+    // spent_account_session consumed its only queued faux response; queue the same account-limit error so this
+    // prompt ends on the account limit (otherwise faux returns "No more faux responses queued" and no refusal is
+    // recorded).
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(SPENT_ACCOUNT_LIMIT.to_owned()),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("another try", Default::default()),
+    )
+    .await
+    .expect("bounded account-limited turn")
+    .ok();
+    let refusal = session
+        .last_usage_limit_refusal()
+        .expect("the refusal this turn ended on");
+    let now = session.fallback_now();
+    let resets_at = refusal
+        .resets_at
+        .expect("the controller's recorded instant must reach the refusal");
+    assert!(
+        (resets_at as f64 - (now + 5.0 * 3_600_000.0)).abs() < 60_000.0,
+        "resets_at {resets_at} should be five hours past {now}"
+    );
+    let looked_up = session
+        .usage_limit_refusal_for(&refusal.message)
+        .expect("the advice names the refusal");
+    assert_eq!(looked_up.resets_at, Some(resets_at));
+    assert_eq!(looked_up.message, refusal.message);
+}
+
+/// senpi#7870 HIGH 1: the turn's own refusal. A prompt turn that ends because the account is spent (the model
+/// answers with the account limit) must record the refusal together with the instant the controller holds, so a
+/// client reads `errorCode` and `errorData.resetsAt` off that same episode - not only when the compaction resolver
+/// happened to be the one that refused.
+#[tokio::test]
+async fn a_turn_refused_by_the_account_limit_records_the_stated_reset() {
+    use maho_ai::providers::faux::{
+        FauxAssistantMessageOptions, FauxModelDefinition, RegisterFauxProviderOptions,
+        faux_assistant_message, faux_provider,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(vec![FauxModelDefinition {
+            id: "primary".to_owned(),
+            context_window: Some(1_000_000),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        faux_assistant_message(
+            "",
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(SPENT_ACCOUNT_LIMIT.to_owned()),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    session
+        .agent
+        .set_model(provider.get_model(Some("primary")).expect("model"));
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({"enabled":false}),
+        )]))
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("hit the account limit", Default::default()),
+    )
+    .await
+    .expect("bounded account-limited turn")
+    .ok();
+    let refusal = session
+        .last_usage_limit_refusal()
+        .expect("the turn's own refusal is recorded");
+    let now = session.fallback_now();
+    let resets_at = refusal
+        .resets_at
+        .expect("the stated instant reaches the refusal");
+    assert!(
+        (resets_at as f64 - (now + 5.0 * 3_600_000.0)).abs() < 60_000.0,
+        "resets_at {resets_at} should be five hours past {now}"
+    );
+    // And a client that only has the advice string reads the same refusal.
+    let looked_up = session
+        .usage_limit_refusal_for(&refusal.message)
+        .expect("the advice names the refusal");
+    assert_eq!(looked_up.resets_at, Some(resets_at));
+}
+
+/// A refused follow-up that names no instant in its text still answers the instant the controller holds: the
+/// early-return in `usage_limit_refusal_for` prefers the recording, so the code and the reset travel together.
+#[tokio::test]
+async fn the_recorded_instant_survives_a_repromoted_advice_text() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    let now = session.fallback_now();
+    let recorded = session
+        .record_usage_limit_refusal(advice, Some(now + 7_200_000.0))
+        .expect("recorded");
+    assert_eq!(
+        session.usage_limit_refusal_for(advice).expect("recorded"),
+        recorded
+    );
+}
+
 /// A guessed hold states no instant, so the refusal carries none: a client is never told a time the provider
 /// did not give (senpi#7870).
 #[test]
@@ -11387,7 +11544,88 @@ fn a_guessed_hold_carries_no_reset_instant() {
     );
 }
 
-/// senpi 3131-spent-account.test.ts "uses the held target for %s compaction without calling the spent/// provider" (manual and pre-prompt): a spent account whose transcript holds a downswitch summarizes on
+/// A refusal read from the failure string alone carries that string verbatim, so a caller comparing `message` with
+/// the error it passed in always sees them equal. Neither a stated nor a guessed advice invents an instant here:
+/// with no recorded episode, the shape names the refusal but proves no reset.
+#[tokio::test]
+async fn a_refusal_read_from_the_string_alone_keeps_the_text_verbatim() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    // This case is the string alone: no live episode is on record.
+    session.clear_usage_limit_refusal_for_test();
+    let stated = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    let guessed = "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    for error in [stated, guessed] {
+        let refusal = session
+            .usage_limit_refusal_for(error)
+            .expect("the advice shape names the refusal");
+        assert_eq!(refusal.message, error);
+        assert_eq!(refusal.resets_at, None);
+    }
+    // Anything that is not the advice shape is not a refusal.
+    assert!(
+        session
+            .usage_limit_refusal_for("Authentication failed for \"faux\".")
+            .is_none()
+    );
+}
+
+/// MEDIUM: an episode's recorded instant must not answer a later episode. "(resets in 5 hours)" is the same text
+/// every time, so a hold that already passed is dropped rather than reported as this turn's reset.
+#[tokio::test]
+async fn an_expired_recording_never_answers_a_later_episode() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    let now = session.fallback_now();
+    // An instant already past is the previous episode's, whatever the text says.
+    session
+        .record_usage_limit_refusal(advice, Some(now - 1_000.0))
+        .expect("recorded");
+    let refusal = session
+        .usage_limit_refusal_for(advice)
+        .expect("the advice shape still names the code");
+    assert_eq!(refusal.resets_at, None, "a stale instant is never reported");
+    assert_eq!(refusal.message, advice);
+    // A live instant is this episode's and is reported.
+    session
+        .record_usage_limit_refusal(advice, Some(now + 3_600_000.0))
+        .expect("recorded");
+    assert_eq!(
+        session
+            .usage_limit_refusal_for(advice)
+            .expect("the recorded refusal")
+            .resets_at,
+        Some((now + 3_600_000.0) as i64)
+    );
+}
+
+/// A served turn is not a refusal: the record must not survive it, so the next failure cannot inherit the code.
+#[tokio::test]
+async fn a_served_turn_clears_the_recorded_refusal() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    let now = session.fallback_now();
+    session
+        .record_usage_limit_refusal(advice, Some(now + 3_600_000.0))
+        .expect("recorded");
+    assert!(session.last_usage_limit_refusal().is_some());
+    // A new turn starts a new episode.
+    session.clear_usage_limit_refusal_for_test();
+    assert!(session.last_usage_limit_refusal().is_none());
+    // The code is still recoverable from the text; only the instant is gone.
+    assert_eq!(
+        session
+            .usage_limit_refusal_for(advice)
+            .expect("the advice shape")
+            .resets_at,
+        None
+    );
+}
+
+/// senpi 3131-spent-account.test.ts "uses the held target for %s compaction without calling the spent
+/// provider" (manual and pre-prompt): a spent account whose transcript holds a downswitch summarizes on
 /// the held target, and the spent primary is never called.
 async fn held_target_compacts_without_calling_the_spent_provider(pre_prompt: bool) {
     use maho_ai::providers::faux::{
@@ -14237,8 +14475,7 @@ async fn compaction_success_event_precedes_completed_extension_hook() {
         original_selector: "faux/primary".to_owned(),
         original_thinking_level: None,
         last_applied_thinking_level: None,
-        pinned_by_refusal: true,
-        pinned_by_billing: false,
+        pinned_by_billing: true,
         pinned: true,
     });
     session.compact(None).await.expect("compaction");
@@ -14256,8 +14493,9 @@ async fn compaction_success_event_precedes_completed_extension_hook() {
         .state
         .as_ref()
         .expect("fallback remains for never policy");
-    assert!(!fallback.pinned_by_refusal);
-    assert!(!fallback.pinned);
+    // senpi#7989: compaction releases no pin any more; a billing pin holds the fallback whatever it rewrites.
+    assert!(fallback.pinned_by_billing);
+    assert!(fallback.pinned);
 }
 
 #[tokio::test]
@@ -14953,9 +15191,9 @@ fn pre_output_refusal() -> maho_ai::types::AssistantMessage {
     )
 }
 
-/// A faux session on `faux/faux-1` (with `faux/faux-2` as its refusal fallback when `fallback`)
-/// whose overflow compactions summarize through an inline extension, so every faux response
-/// answers a turn and none is spent on a summary.
+/// A faux session on `faux/faux-1` (with `faux/faux-2` in its chain when `fallback`) whose
+/// compactions summarize through an inline extension, so every faux response answers a turn and none
+/// is spent on a summary.
 async fn refusal_recovery_session(
     responses: Vec<maho_ai::types::AssistantMessage>,
     fallback: bool,
@@ -14963,9 +15201,8 @@ async fn refusal_recovery_session(
     refusal_recovery_session_with_history(responses, fallback, true).await
 }
 
-/// `history` seeds one earlier user turn. A compaction keeps a recent slice and summarizes the rest,
-/// so a branch holding only the prompt has no boundary to cut at: that is the session too small to
-/// compact, and it is the case the refusal fallback exists for.
+/// `history` seeds one earlier user turn, the boundary a compaction needs: a branch holding only the
+/// prompt has nothing to cut at.
 async fn refusal_recovery_session_with_history(
     responses: Vec<maho_ai::types::AssistantMessage>,
     fallback: bool,
@@ -15084,140 +15321,112 @@ fn record_refusal_recovery(
     (log, subscription)
 }
 
-/// The classifier scores the whole context, so a pre-output refusal compacts and reruns the turn
-/// like an overflow instead of resending the same context through the retry loop.
+/// senpi 7989-policy-refusal-turn-scoped-fallback.test.ts: a policy refusal ends its turn. Nothing is
+/// compacted, nothing retried, no fallback takes the turn, and the next message is answered on the same
+/// model because the refused exchange left the context.
 #[tokio::test]
-async fn a_pre_output_refusal_compacts_and_reruns_the_turn() {
+async fn a_policy_refusal_ends_the_turn_without_compacting_retrying_or_falling_back() {
     let session = refusal_recovery_session(
         vec![
             pre_output_refusal(),
             maho_ai::providers::faux::faux_assistant_message("answered", Default::default()),
         ],
-        false,
+        true,
     )
     .await;
     let (log, _subscription) = record_refusal_recovery(&session);
+    // Each prompt spends one faux response, and the title request would take one of them.
+    let no_title = || PromptOptions {
+        session_title_prompt: Some(SessionTitlePrompt::Disabled),
+        ..Default::default()
+    };
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        session.prompt(&"x".repeat(5000), Default::default()),
+        session.prompt(&"x".repeat(5000), no_title()),
     )
     .await
-    .expect("bounded recovery")
+    .expect("bounded turn")
     .expect("prompt");
-    assert_eq!(*lock(&log), (vec![None], 0, 0));
+    // No compaction ended, no retry started, no fallback applied on the refusal's own turn.
+    assert_eq!(*lock(&log), (vec![], 0, 0));
+    assert_eq!(session.model().id, "faux-1");
+    // senpi `_refreshFinalizedContext` (senpi#7989): the live agent context is rebuilt from the projection,
+    // which leaves the refused turn out, while the session file keeps it.
+    let live = session.messages();
+    assert!(
+        live.iter().all(|message| {
+            message.role() != "user" || user_message_text(message) != "x".repeat(5000)
+        }),
+        "the refused input must not stay in the live context: {live:?}"
+    );
+    assert!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .any(|entry| entry["message"]["role"] == "user"),
+        "the transcript keeps the refused turn"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("a second task", no_title()),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("prompt");
     assert_eq!(
         session.get_last_assistant_text().as_deref(),
         Some("answered")
     );
-}
-
-/// A refusal on a session too small to compact ends with the refusal message when no fallback is
-/// configured, never with the compaction error.
-#[tokio::test]
-async fn a_refusal_too_small_to_compact_ends_with_the_refusal_message() {
-    let session =
-        refusal_recovery_session_with_history(vec![pre_output_refusal()], false, false).await;
-    let (log, _subscription) = record_refusal_recovery(&session);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt("hi", Default::default()),
-    )
-    .await
-    .expect("bounded recovery")
-    .expect("prompt");
-    let log = lock(&log);
-    assert_eq!(
-        log.0.last().cloned().flatten().as_deref(),
-        Some(REFUSAL_RECOVERY_FAILED_MESSAGE)
+    // The refused turn's input is gone from the live context; the earlier, unrelated turn stays.
+    let second = session.messages();
+    let user_texts = second
+        .iter()
+        .filter(|message| message.role() == "user")
+        .map(user_message_text)
+        .collect::<Vec<_>>();
+    assert!(
+        !user_texts.iter().any(|text| text.starts_with("xxxx")),
+        "the refused input is replayed: {user_texts:?}"
     );
+    assert_eq!(user_texts.last().map(String::as_str), Some("a second task"));
+    // One guard: `Mutex` is not reentrant, and two `lock` calls in one statement would deadlock.
+    let log = lock(&log);
     assert_eq!((log.1, log.2), (0, 0));
 }
 
-/// A refusal on a session too small to compact goes straight to the configured fallback.
+/// senpi#7989: a policy-refused turn never reaches the model again, and `will_retry` never announces a
+/// retry for one.
 #[tokio::test]
-async fn a_refusal_too_small_to_compact_walks_the_configured_fallback() {
-    let session = refusal_recovery_session_with_history(
-        vec![
-            pre_output_refusal(),
-            maho_ai::providers::faux::faux_assistant_message("rescued", Default::default()),
-        ],
-        true,
-        false,
-    )
-    .await;
-    let (log, _subscription) = record_refusal_recovery(&session);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt("hi", Default::default()),
-    )
-    .await
-    .expect("bounded recovery")
-    .expect("prompt");
-    assert_eq!(lock(&log).2, 1);
-    assert_eq!(
-        session.get_last_assistant_text().as_deref(),
-        Some("rescued")
-    );
-}
-
-/// Refusal recovery spends the overflow rungs: two compact-and-retries, then the refusal message,
-/// with no same-context resend through the retry loop in between.
-#[tokio::test]
-async fn a_persistent_pre_output_refusal_stops_after_the_overflow_rungs() {
+async fn a_policy_refusal_is_never_retried_and_its_exchange_leaves_the_context() {
     let session = refusal_recovery_session(
         vec![
             pre_output_refusal(),
-            pre_output_refusal(),
-            pre_output_refusal(),
-        ],
-        false,
-    )
-    .await;
-    let (log, _subscription) = record_refusal_recovery(&session);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt(&"x".repeat(5000), Default::default()),
-    )
-    .await
-    .expect("bounded recovery")
-    .expect("prompt");
-    assert_eq!(
-        *lock(&log),
-        (
-            vec![None, None, Some(REFUSAL_RECOVERY_FAILED_MESSAGE.to_owned())],
-            0,
-            0
-        )
-    );
-}
-
-/// Spent rungs hand a still-refused turn to a configured refusal fallback, the retry `will_retry`
-/// announced, instead of ending the episode with the refusal message.
-#[tokio::test]
-async fn a_refusal_the_rungs_cannot_clear_walks_the_configured_fallback() {
-    let session = refusal_recovery_session(
-        vec![
-            pre_output_refusal(),
-            pre_output_refusal(),
-            pre_output_refusal(),
-            maho_ai::providers::faux::faux_assistant_message("rescued", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("answered", Default::default()),
         ],
         true,
     )
     .await;
-    assert!(session.will_retry(Some(&pre_output_refusal())).await);
-    let (log, _subscription) = record_refusal_recovery(&session);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt(&"x".repeat(5000), Default::default()),
-    )
-    .await
-    .expect("bounded recovery")
-    .expect("prompt");
-    assert_eq!(*lock(&log), (vec![None, None], 1, 1));
-    assert_eq!(
-        session.get_last_assistant_text().as_deref(),
-        Some("rescued")
+    assert!(!session.will_retry(Some(&pre_output_refusal())).await);
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role":"user","content":"flagged request","timestamp":1}));
+        manager
+            .append_message(serde_json::to_value(pre_output_refusal()).expect("refusal message"));
+    });
+    let context = session.with_session_manager(|manager| {
+        crate::session_manager::build_session_context(&manager.entries(), None)
+    });
+    // The transcript keeps both messages; the model context carries neither.
+    let texts = context
+        .messages
+        .iter()
+        .filter_map(|message| message.get("content").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>();
+    assert!(!texts.contains(&"flagged request"), "{texts:?}");
+    assert!(
+        context
+            .messages
+            .iter()
+            .all(|message| message.get("stopReason").is_none())
     );
 }
 

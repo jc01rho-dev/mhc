@@ -135,6 +135,17 @@ pub struct ThreadResultSummary {
     pub worktree: Option<ThreadWorktree>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<ThreadToolFailure>>,
+    /// The session that opened this thread (#15221 row 25), when this device's store knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<ThreadCreatedBy>,
+}
+
+/// Who opened a thread (#15221 row 25): the opener's thread, and its device when known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCreatedBy {
+    pub thread: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 /// A send's delivery kind, in FAP's names (#16509): `steer` joined the running turn, `new_turn` started one,
@@ -264,6 +275,10 @@ pub struct ThreadListOk {
     /// Set when the account alias registry could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aliases_unavailable: Option<String>,
+    /// Why who-opened-which is missing, when this device's store could not be read: never a failed listing
+    /// (#15221 row 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parentage_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -292,6 +307,15 @@ pub struct ThreadReadOk {
     /// Why this device's waiting follow-ups could not be listed; the read itself stays whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_turns_error: Option<String>,
+    /// The session that opened this thread (#15221 row 25), when this device's store knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<ThreadCreatedBy>,
+    /// The thread's one metadata value (#15221 row 25), when this device's store holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    /// Why the opener and metadata could not be read; the read itself stays whole (#15221 row 25).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parentage_error: Option<String>,
 }
 
 /// One follow-up waiting for its own turn (FAP, #15871): its promised id and the delivery that carries it.
