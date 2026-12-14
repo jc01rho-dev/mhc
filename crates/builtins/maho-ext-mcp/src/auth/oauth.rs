@@ -556,6 +556,7 @@ pub async fn assert_authorization_response_issuer(
         ))),
     }
 }
+#[derive(Debug)]
 pub struct BeginAuthResult {
     pub authorized: bool,
     pub authorization_url: Option<url::Url>,
