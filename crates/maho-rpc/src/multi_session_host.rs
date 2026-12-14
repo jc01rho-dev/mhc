@@ -3180,6 +3180,88 @@ impl HostCore {
                 .await;
                 self.respond_record(connection, "", answer);
             }
+            // senpi#7107 `session-router-extension-read.ts`: a session-less observing read of extension state.
+            // It is handed to a LOADED session's runner as an unattached read. A named session must already be
+            // open; without a name the oldest open session answers, in the registry's open order, so the choice
+            // is stable. A parked or unknown session is refused rather than reopened, and the read joins no
+            // connection to it.
+            crate::rpc_types::RpcCommandBody::ReadExtensionState { name, data, .. } => {
+                let registry = self.registry.lock().await;
+                let target = command
+                    .session_id
+                    .clone()
+                    .or_else(|| registry.oldest_open_session_id());
+                let entry = target.as_deref().and_then(|id| registry.get(id));
+                let session = entry
+                    .filter(|entry| {
+                        !entry.speculative
+                            && entry.close.state == crate::session_registry::RpcSessionState::Open
+                    })
+                    .and_then(|entry| entry.runtime.as_ref())
+                    .map(|runtime| runtime.session().clone());
+                drop(registry);
+                let kind = "read_extension_state";
+                let Some(session) = session else {
+                    self.refuse(
+                        connection,
+                        command.id.clone(),
+                        kind,
+                        crate::rpc_types::RPC_ERROR_EXTENSION_RUNTIME_UNAVAILABLE,
+                        serde_json::json!({}),
+                        command.session_id.clone(),
+                    );
+                    return Ok(());
+                };
+                if name.trim().is_empty() {
+                    self.error(
+                        connection,
+                        command.id.clone(),
+                        kind,
+                        "Extension RPC request name cannot be empty",
+                        command.session_id.clone(),
+                    );
+                    return Ok(());
+                }
+                // `sessionNamed` is the caller's choice, not the host's: an unnamed read of a `session`-scoped
+                // handler is refused instead of being answered for a session nobody picked.
+                let session_named = command.session_id.is_some();
+                match session
+                    .extension_runner_read_observable(
+                        name,
+                        data.clone().unwrap_or(serde_json::Value::Null),
+                        session_named,
+                    )
+                    .await
+                {
+                    Ok(value) => self.success(
+                        connection,
+                        command.id.clone(),
+                        kind,
+                        Some(value),
+                        command.session_id.clone(),
+                    ),
+                    // A typed refusal (`unknown_observable_request`, `ambiguous_observable_request`, an unbound
+                    // runner's `extension_runtime_unavailable`) keeps its code. Any other failure is the handler's
+                    // own error and is answered as the classic binding answers it, never as an unavailable runtime.
+                    Err(error) => match error.code.as_deref() {
+                        Some(code) => self.refuse(
+                            connection,
+                            command.id.clone(),
+                            kind,
+                            code,
+                            serde_json::json!({"detail": error.message, "reason": code}),
+                            command.session_id.clone(),
+                        ),
+                        None => self.error(
+                            connection,
+                            command.id.clone(),
+                            kind,
+                            error.message,
+                            command.session_id.clone(),
+                        ),
+                    },
+                }
+            }
             _ => {
                 let Some(session_id) = command.session_id.clone() else {
                     self.error(
@@ -12563,6 +12645,135 @@ mod dormant_tests {
         let rows = list(scene).await;
         let row = listed(&rows, ID).into_iter().next().expect("listed");
         row["sessionId"].as_str().expect("handle").to_owned()
+    }
+
+    // senpi rpc-retire-session.test.ts (oh-my-openagent#15268): `retire_session { durableSessionId }` retires a
+    // session this host holds only as a file, without opening it. Nothing runs it and it is not parked, so the file
+    // is the only thing that names it; the verb must find it there, record the marker and leave the bytes alone.
+    #[tokio::test]
+    async fn a_file_only_session_is_retired_without_being_opened_or_parked() {
+        let mut scene = scene();
+        let before = std::fs::read_to_string(&scene.session).expect("session file");
+        assert!(
+            scene
+                .core
+                .registry
+                .lock()
+                .await
+                .list_sessions(true)
+                .is_empty(),
+            "nothing hosts it yet"
+        );
+        assert!(parks(&scene).await.is_empty(), "nothing parks it either");
+
+        let retired = send(
+            &mut scene,
+            &serde_json::json!({"id":"ret","type":"retire_session","durableSessionId":ID}),
+        )
+        .await;
+
+        assert_eq!(retired["success"], true, "{retired}");
+        assert_eq!(retired["command"], "retire_session");
+        assert_eq!(retired["data"]["alreadyRetired"], false);
+        assert_eq!(retired["data"]["retirement"]["reason"], "requested");
+        // The marker is the whole retire: the file is not opened into a session and its bytes stay as they were.
+        assert_eq!(
+            std::fs::read_to_string(&scene.session).expect("session file"),
+            before
+        );
+        assert!(
+            scene
+                .core
+                .registry
+                .lock()
+                .await
+                .list_sessions(true)
+                .is_empty(),
+            "the retire opened nothing"
+        );
+        let recorded = maho_core::session_retirement::read_session_retirement(&scene.agent, ID)
+            .expect("read marker")
+            .expect("retired");
+        assert_eq!(recorded.reason.as_str(), "requested");
+
+        // A repeat answers the first record instead of writing a second one.
+        let again = send(
+            &mut scene,
+            &serde_json::json!({"id":"ret2","type":"retire_session","durableSessionId":ID}),
+        )
+        .await;
+        assert_eq!(again["success"], true, "{again}");
+        assert_eq!(again["data"]["alreadyRetired"], true);
+        assert_eq!(again["data"]["retirement"], retired["data"]["retirement"]);
+
+        // The retirement is what refuses the ordinary open and what `find_session` reports.
+        let found = send(
+            &mut scene,
+            &serde_json::json!({"id":"find","type":"find_session","durableSessionId":ID}),
+        )
+        .await;
+        assert_eq!(found["data"]["found"]["open"], false, "{found}");
+        assert_eq!(
+            found["data"]["found"]["retirement"]["reason"], "requested",
+            "{found}"
+        );
+        let refused = {
+            let command = serde_json::json!({"id":"open","type":"open_session","sessionPath":scene.session,"cwd":scene.cwd});
+            send(&mut scene, &command).await
+        };
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["errorCode"], "session_retired", "{refused}");
+    }
+
+    // senpi rpc-retire-session.test.ts: an unknown id and a blank one are refused and record nothing, so a caller
+    // cannot retire a session by naming one this host does not have.
+    #[tokio::test]
+    async fn an_unknown_or_blank_id_retires_nothing() {
+        let mut scene = scene();
+        let other = "0197f6e4-4cf9-7f44-a2d8-f8f7f49ee9d7";
+        for (id, code) in [(other, "session_not_found"), ("", "invalid_argument")] {
+            let answer = send(
+                &mut scene,
+                &serde_json::json!({"id":"ret","type":"retire_session","durableSessionId":id}),
+            )
+            .await;
+            assert_eq!(answer["success"], false, "{answer}");
+            assert_eq!(answer["errorCode"], code, "{answer}");
+        }
+        assert_eq!(
+            maho_core::session_retirement::read_session_retirement(&scene.agent, other)
+                .expect("read marker"),
+            None
+        );
+        assert!(
+            std::path::Path::new(&scene.session).exists(),
+            "the file is left in place"
+        );
+    }
+
+    // senpi rpc-retire-session.test.ts: a session this host has open is refused `session_live` and records nothing;
+    // the caller closes it with `close_session { retire: true }` instead.
+    #[tokio::test]
+    async fn a_hosted_session_is_refused_session_live() {
+        let mut scene = scene();
+        let opened = {
+            let command = serde_json::json!({"id":"o","type":"open_session","sessionPath":scene.session,"cwd":scene.cwd});
+            send(&mut scene, &command).await
+        };
+        assert_eq!(opened["success"], true, "{opened}");
+
+        let refused = send(
+            &mut scene,
+            &serde_json::json!({"id":"ret","type":"retire_session","durableSessionId":ID}),
+        )
+        .await;
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(refused["errorCode"], "session_live", "{refused}");
+        assert_eq!(
+            maho_core::session_retirement::read_session_retirement(&scene.agent, ID)
+                .expect("read marker"),
+            None
+        );
     }
 
     // senpi#8094: a retained session parked, then retired by id, leaves the listing and its park at once.

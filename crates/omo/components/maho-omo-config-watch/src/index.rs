@@ -322,6 +322,7 @@ impl Extension for ConfigWatchComponent {
             }),
             maho_ext_api::ExtensionHandlerOptions {
                 preview_safe: true,
+                policy_safe: false,
                 mutates_messages: None,
                 tools: None,
             },

@@ -78,6 +78,7 @@ pub mod retained_message_projection;
 pub mod retained_message_safety;
 pub mod retry_fallback;
 pub mod schedule;
+pub mod session_grants;
 pub mod session_manager;
 pub mod session_resident_store;
 pub mod session_title_generator;
@@ -209,6 +210,7 @@ pub mod session_summary;
 pub mod session_summary_cache;
 pub mod session_summary_lru;
 pub mod session_thinking_memory;
+pub mod session_torn_line;
 pub mod session_transcript_file;
 pub mod session_transcript_journal;
 pub mod session_work_barrier;
@@ -390,6 +392,7 @@ pub(crate) mod test_support {
 
 /// The session's live background set (senpi#7862): detached eval cells and background bash sessions.
 pub mod background_set;
+pub mod engine_only_env;
 pub mod extensions;
 pub mod external_admission;
 pub mod file_lock;

@@ -207,12 +207,64 @@ pub async fn managed_pool(
     settings: &ProviderSettings,
     host: &BTreeMap<String, String>,
     request: Option<&BTreeMap<String, String>>,
+    agent_dir: &Path,
 ) -> anyhow::Result<Option<ManagedPool>> {
     use maho_ai::auth::types::Credential;
     let mut credential = store.read(PROVIDER_ID, None).await?;
     let environment = merge_request_auth_environment(host, request);
     let read_env = |name: &str| environment.get(name).cloned();
     let empty = crate::accounts::empty_credential();
+    // senpi#5594: a stale pre-#4436 writer can overwrite auth.json and drop CLI slots. Re-link from the
+    // per-dir records of this agent dir before reading accounts, and persist the repaired credential when it
+    // changed.
+    let snapshot_repair =
+        if let Some(oauth) = credential.as_ref().and_then(|value| value.as_oauth()) {
+            crate::claude_cli_account_dir::relink_credential_after_stale_write(agent_dir, oauth)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+    if let Some(snapshot_repair) = snapshot_repair {
+        // The snapshot above only says that something is to repair. The write recomputes the re-link from the
+        // credential the store holds under its lock, so what another session committed since the read (a rotated
+        // token, a sign-out, a new login) is kept, and nothing is written when that already repaired it.
+        let locked_dir = agent_dir.to_path_buf();
+        let persisted = store
+            .modify(
+                PROVIDER_ID,
+                Box::new(move |current| {
+                    Box::pin(async move {
+                        let Some(oauth) = current.as_ref().and_then(|value| value.as_oauth())
+                        else {
+                            return Ok(None);
+                        };
+                        let repaired =
+                            crate::claude_cli_account_dir::relink_credential_after_stale_write(
+                                &locked_dir,
+                                oauth,
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                        Ok::<_, anyhow::Error>(repaired.map(Credential::OAuth))
+                    })
+                }),
+                None,
+            )
+            .await;
+        credential = match persisted {
+            Ok(latest) => latest,
+            Err(_) => Some(Credential::OAuth(snapshot_repair)),
+        };
+    }
+    // Backfill missing per-dir records for healthy signed-in CLI accounts (best-effort).
+    if let Some(oauth) = credential.as_ref().and_then(|value| value.as_oauth())
+        && let Ok(slots) = crate::accounts::stored_slots(oauth)
+    {
+        let _ = crate::claude_cli_account_dir::backfill_account_links(agent_dir, &slots).await;
+    }
     let mut accounts = crate::accounts::list_accounts(
         credential
             .as_ref()
@@ -564,7 +616,8 @@ mod tests {
             &serde_json::Value::Null,
             &BTreeMap::new(),
         );
-        let pool = managed_pool(&store, &settings, &environment, None)
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        let pool = managed_pool(&store, &settings, &environment, None, agent_dir.path())
             .await
             .expect("pool")
             .expect("managed");
@@ -645,7 +698,7 @@ mod tests {
             )
             .await
             .expect("seed");
-        let pool = managed_pool(&store, &settings_default(), &environment, None)
+        let pool = managed_pool(&store, &settings_default(), &environment, None, temp.path())
             .await
             .expect("pool")
             .expect("managed");
@@ -815,16 +868,29 @@ mod tests {
             )
             .await
             .expect("seed");
-        let error = managed_pool(&store, &settings_default(), &BTreeMap::new(), None)
-            .await
-            .err()
-            .expect("refused");
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        let error = managed_pool(
+            &store,
+            &settings_default(),
+            &BTreeMap::new(),
+            None,
+            agent_dir.path(),
+        )
+        .await
+        .err()
+        .expect("refused");
         assert!(error.to_string().starts_with("claude_account_unusable:"));
         assert!(
-            managed_pool(&store, &settings("ambient"), &BTreeMap::new(), None)
-                .await
-                .expect("explicit ambient")
-                .is_none()
+            managed_pool(
+                &store,
+                &settings("ambient"),
+                &BTreeMap::new(),
+                None,
+                agent_dir.path(),
+            )
+            .await
+            .expect("explicit ambient")
+            .is_none()
         );
     }
     fn settings_default() -> ProviderSettings {
@@ -1037,5 +1103,216 @@ mod tests {
                 )),
             }
         }
+    }
+
+    const MAIN_DIR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SECOND_DIR: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fn signed_out_cli_slot(name: &str, dir_id: &str) -> AccountSlot {
+        AccountSlot {
+            name: name.into(),
+            store: Some(crate::accounts::AccountStore::ClaudeCli),
+            dir_id: Some(dir_id.into()),
+            sign_in_required: Some(crate::accounts::SignInRequiredReason::LegacySignInRetired),
+            ..Default::default()
+        }
+    }
+    fn stored_credential(accounts: Vec<AccountSlot>) -> maho_ai::auth::types::Credential {
+        maho_ai::auth::types::Credential::OAuth(crate::accounts::empty_credential().with_extra(
+            "accounts",
+            serde_json::to_value(accounts).expect("accounts"),
+        ))
+    }
+    async fn record_account_dir(agent_dir: &Path, dir_id: &str, name: &str) {
+        std::fs::create_dir_all(
+            crate::claude_cli_account_dir::account_dir_for(agent_dir, dir_id).expect("account dir"),
+        )
+        .expect("create account dir");
+        crate::claude_cli_account_dir::write_account_link(
+            agent_dir,
+            &crate::claude_cli_account_dir::AccountDirLink {
+                dir_id: dir_id.into(),
+                name: name.into(),
+                signed_in_at: serde_json::Number::from(5),
+                display_name: None,
+            },
+        )
+        .await
+        .expect("record");
+    }
+    fn stored_names(credential: Option<maho_ai::auth::types::Credential>) -> Vec<String> {
+        let oauth = credential
+            .and_then(maho_ai::auth::types::Credential::into_oauth)
+            .expect("oauth credential");
+        crate::accounts::stored_slots(&oauth)
+            .expect("slots")
+            .into_iter()
+            .map(|slot| slot.name)
+            .collect()
+    }
+    #[tokio::test]
+    async fn a_stale_writers_drop_is_relinked_from_the_given_agent_dir_and_persisted() {
+        use maho_ai::auth::{credential_store::InMemoryCredentialStore, types::CredentialStore};
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        record_account_dir(agent_dir.path(), SECOND_DIR, "second").await;
+        let seeded = stored_credential(vec![signed_out_cli_slot("main", MAIN_DIR)]);
+        let store = InMemoryCredentialStore::new();
+        store
+            .modify(
+                PROVIDER_ID,
+                Box::new(move |_| Box::pin(async move { Ok(Some(seeded)) })),
+                None,
+            )
+            .await
+            .expect("seed");
+        let pool = managed_pool(
+            &store,
+            &settings_default(),
+            &BTreeMap::new(),
+            None,
+            agent_dir.path(),
+        )
+        .await
+        .expect("pool")
+        .expect("managed");
+        let listed: Vec<_> = pool
+            .accounts
+            .iter()
+            .map(|slot| slot.name.as_str())
+            .collect();
+        assert_eq!(listed, ["main", "second"]);
+        assert_eq!(
+            stored_names(store.read(PROVIDER_ID, None).await.expect("read")),
+            ["main", "second"]
+        );
+    }
+    struct StaleReadStore {
+        snapshot: maho_ai::auth::types::Credential,
+        held: maho_ai::auth::credential_store::InMemoryCredentialStore,
+    }
+    type ModifyFn = Box<
+        dyn FnOnce(
+                Option<maho_ai::auth::types::Credential>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = anyhow::Result<Option<maho_ai::auth::types::Credential>>,
+                        > + Send,
+                >,
+            > + Send,
+    >;
+    #[async_trait::async_trait]
+    impl maho_ai::auth::types::CredentialStore for StaleReadStore {
+        async fn read(
+            &self,
+            _: &str,
+            _: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<maho_ai::auth::types::Credential>> {
+            Ok(Some(self.snapshot.clone()))
+        }
+        async fn list(
+            &self,
+            options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Vec<maho_ai::auth::types::CredentialInfo>> {
+            self.held.list(options).await
+        }
+        async fn modify(
+            &self,
+            provider_id: &str,
+            f: ModifyFn,
+            options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<maho_ai::auth::types::Credential>> {
+            self.held.modify(provider_id, f, options).await
+        }
+        async fn modify_or_delete(
+            &self,
+            provider_id: &str,
+            f: ModifyFn,
+            options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<Option<maho_ai::auth::types::Credential>> {
+            self.held.modify_or_delete(provider_id, f, options).await
+        }
+        async fn delete(
+            &self,
+            provider_id: &str,
+            options: Option<maho_ai::auth::types::AuthOperationOptions>,
+        ) -> anyhow::Result<()> {
+            self.held.delete(provider_id, options).await
+        }
+    }
+    #[tokio::test]
+    async fn the_relink_is_computed_from_what_the_store_holds_not_from_the_read_snapshot() {
+        use maho_ai::auth::{credential_store::InMemoryCredentialStore, types::CredentialStore};
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        record_account_dir(agent_dir.path(), SECOND_DIR, "second").await;
+        let snapshot = stored_credential(vec![signed_out_cli_slot("main", MAIN_DIR)]);
+        let committed_meanwhile = stored_credential(vec![
+            signed_out_cli_slot("main", MAIN_DIR),
+            AccountSlot {
+                name: "late".into(),
+                access: "late-access".into(),
+                refresh: "late-refresh".into(),
+                expires: 1.0e12,
+                source: AccountSource::Login,
+                ..Default::default()
+            },
+        ]);
+        let held = InMemoryCredentialStore::new();
+        held.modify(
+            PROVIDER_ID,
+            Box::new(move |_| Box::pin(async move { Ok(Some(committed_meanwhile)) })),
+            None,
+        )
+        .await
+        .expect("seed");
+        let store = StaleReadStore { snapshot, held };
+        managed_pool(
+            &store,
+            &settings_default(),
+            &BTreeMap::new(),
+            None,
+            agent_dir.path(),
+        )
+        .await
+        .expect("pool");
+        assert_eq!(
+            stored_names(store.held.read(PROVIDER_ID, None).await.expect("read")),
+            ["main", "late", "second"]
+        );
+    }
+    #[tokio::test]
+    async fn a_healthy_claude_cli_account_gets_its_dir_record_when_the_pool_loads() {
+        use maho_ai::auth::{credential_store::InMemoryCredentialStore, types::CredentialStore};
+        let agent_dir = tempfile::tempdir().expect("agent dir");
+        let dir = crate::claude_cli_account_dir::account_dir_for(agent_dir.path(), MAIN_DIR)
+            .expect("account dir");
+        std::fs::create_dir_all(&dir).expect("create account dir");
+        let healthy = AccountSlot {
+            sign_in_required: None,
+            ..signed_out_cli_slot("main", MAIN_DIR)
+        };
+        let seeded = stored_credential(vec![healthy]);
+        let store = InMemoryCredentialStore::new();
+        store
+            .modify(
+                PROVIDER_ID,
+                Box::new(move |_| Box::pin(async move { Ok(Some(seeded)) })),
+                None,
+            )
+            .await
+            .expect("seed");
+        managed_pool(
+            &store,
+            &settings_default(),
+            &BTreeMap::new(),
+            None,
+            agent_dir.path(),
+        )
+        .await
+        .expect("pool");
+        let record: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(".senpi-account.json")).expect("record"),
+        )
+        .expect("record json");
+        assert_eq!(record["name"], "main");
     }
 }
