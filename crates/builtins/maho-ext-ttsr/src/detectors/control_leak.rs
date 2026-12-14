@@ -483,7 +483,7 @@ mod tests {
     fn a_dsml_tag_leaks_after_one_occurrence_outside_a_quotation() {
         let detector = create_control_leak_detector();
         let mut state = detector.create_state();
-        let tag = "<\u{ff5f}DSML\u{ff5f}invoke name=\"read\">";
+        let tag = "<｜DSML｜invoke name=\"read\">";
         for unit in tag.encode_utf16() {
             detector.check_delta(
                 &mut state,

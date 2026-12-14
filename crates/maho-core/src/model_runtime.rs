@@ -4851,6 +4851,7 @@ mod tests {
         })
         .expect("provider");
         let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
             providers: Some(vec![provider]),
             auth_path: Some(dir.path().join("auth.json")),
             agent_dir: Some(dir.path().to_path_buf()),
@@ -4940,6 +4941,7 @@ mod tests {
         })
         .expect("provider");
         let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
             providers: Some(vec![provider]),
             auth_path: Some(dir.path().join("auth.json")),
             agent_dir: Some(dir.path().to_path_buf()),
@@ -4973,6 +4975,87 @@ mod tests {
         while let Ok(Some(_)) = stream.next().await {}
         check(stream.result().await.expect("simple result"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "{id}");
+    }
+
+    #[tokio::test]
+    async fn a_disabled_provider_fails_on_every_runtime_path_without_a_call() {
+        // The second case reaches the provider only through its legacy spelling.
+        for model_provider in ["chatgpt-subscription", "openai-codex"] {
+            assert_disabled_provider_blocks_every_runtime_path(model_provider).await;
+        }
+    }
+
+    async fn assert_disabled_provider_blocks_every_runtime_path(model_provider: &str) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{"disabledProviders":["chatgpt-subscription"]}"#,
+        )
+        .expect("models config");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let model = Model {
+            id: "some-model".into(),
+            upstream_model_id: None,
+            provider: model_provider.into(),
+            api: "openai-completions".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            ..maho_ai::providers::faux::faux_provider(Default::default())
+                .expect("faux provider")
+                .get_model(None)
+                .expect("model")
+        };
+        let provider = maho_ai::models::create_provider(maho_ai::models::CreateProviderOptions {
+            id: model_provider.into(),
+            name: None,
+            base_url: None,
+            headers: None,
+            auth: None,
+            models: vec![model.clone()],
+            fetch_models: None,
+            restore_models: None,
+            filter_models: None,
+            api: maho_ai::models::ProviderApi::Single(std::sync::Arc::new(CountingStreams(
+                calls.clone(),
+            ))),
+            images: IndexMap::new(),
+        })
+        .expect("provider");
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
+            providers: Some(vec![provider]),
+            auth_path: Some(dir.path().join("auth.json")),
+            agent_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .expect("model runtime");
+        runtime
+            .credentials
+            .set(
+                model_provider,
+                Some(serde_json::json!({"type":"api_key","key":"k"})),
+            )
+            .expect("seed");
+        let context = Context::default();
+        let check = |message: maho_ai::types::AssistantMessage| {
+            assert_eq!(message.stop_reason, maho_ai::types::StopReason::Error);
+            let error = message.error_message.expect("message");
+            assert!(error.contains("is disabled in models.json"), "{error}");
+        };
+        check(
+            runtime
+                .complete(&model, &context, None)
+                .await
+                .expect("stream result"),
+        );
+        let stream = runtime.stream_simple(&model, &context, None);
+        while let Ok(Some(_)) = stream.next().await {}
+        check(stream.result().await.expect("simple result"));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{model_provider}"
+        );
     }
 
     #[tokio::test]

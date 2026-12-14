@@ -49,12 +49,12 @@ enum ParserMode {
 
 /// senpi `DSML_MARKER`: the fullwidth vertical bar wrapping the DSML tag family.
 const DSML_MARKER: [u16; 6] = [
-    0xff5f,
+    0xff5c,
     b'D' as u16,
     b'S' as u16,
     b'M' as u16,
     b'L' as u16,
-    0xff5f,
+    0xff5c,
 ];
 #[derive(Default)]
 pub struct CandidateParser {
@@ -320,20 +320,20 @@ mod tests {
     /// senpi#4621: a DeepSeek DSML tag parses as its own family, open or closed, and ends at the marker.
     #[test]
     fn a_dsml_tag_is_its_own_family() {
-        let invoke = parse("<\u{ff5f}DSML\u{ff5f}invoke name=\"read\">");
+        let invoke = parse("<｜DSML｜invoke name=\"read\">");
         // The marker alone is the token - senpi slices from past `<｜` to the end of the buffer, so the name is the
         // rest of the marker. The tag name and its attributes follow as ordinary text.
         assert!(
-            matches!(&invoke[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="DSML\u{ff5f}" && token.text=="<\u{ff5f}DSML\u{ff5f}"),
+            matches!(&invoke[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="DSML｜" && token.text=="<｜DSML｜"),
             "{invoke:?}"
         );
-        let close = parse("</\u{ff5f}DSML\u{ff5f}invoke>");
+        let close = parse("</｜DSML｜invoke>");
         assert!(
-            matches!(&close[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="DSML\u{ff5f}" && token.text=="</\u{ff5f}DSML\u{ff5f}"),
+            matches!(&close[0], CandidateOutcome::Token { token } if token.family==TokenFamily::Dsml && token.name=="DSML｜" && token.text=="</｜DSML｜"),
             "{close:?}"
         );
         // A broken marker is ground text, never a token.
-        let broken = parse("<\u{ff5f}DSX>ordinary markup");
+        let broken = parse("<｜DSX>ordinary markup");
         assert!(
             broken
                 .iter()
