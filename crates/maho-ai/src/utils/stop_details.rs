@@ -10,6 +10,17 @@ static ANTHROPIC_POLICY_REFUSAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)This request triggered restrictions on .+? and was blocked under Anthropic's Usage Policy\b")
         .unwrap_or_else(|e| panic!("{e}"))
 });
+/// The safeguards notice Claude Code reports as an API-error frame ("'<model>'s safeguards flagged
+/// this message", "Cyber safeguards flagged this session"), senpi#7989.
+static SAFEGUARDS_REFUSAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)\bsafeguards flagged this (?:message|session)\b")
+        .unwrap_or_else(|e| panic!("{e}"))
+});
+/// OpenAI's cyber-flag wording for a content-policy block delivered as error text (senpi#3898).
+static CYBER_FLAG_REFUSAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)\bflagged for possible cybersecurity risk\b")
+        .unwrap_or_else(|e| panic!("{e}"))
+});
 
 /// Error text of an OpenAI-compatible `finish_reason: content_filter` stop.
 pub const CONTENT_FILTER_STOP_MESSAGE: &str = "Provider finish_reason: content_filter";
@@ -29,7 +40,18 @@ pub fn is_pre_output_refusal(message: &AssistantMessage) -> bool {
         })
 }
 
-/// Returns true when an assistant response represents a refusal or sensitive stop.
+/// The provider error wording of a policy block delivered without typed stop details (senpi#7989).
+pub fn message_has_policy_refusal_wording(text: &str) -> bool {
+    ANTHROPIC_POLICY_REFUSAL_PATTERN.is_match(text)
+        || SAFEGUARDS_REFUSAL_PATTERN.is_match(text)
+        || CYBER_FLAG_REFUSAL_PATTERN.is_match(text)
+}
+
+/// Returns true when an assistant response is a provider policy refusal: the model declined the
+/// content, which no retry or other model recovers (senpi#7989). Only provider stop/error fields are
+/// read, never message content or tool output: typed stop details decide first; the wording is matched
+/// only in the error text of a provider error, so a reply or tool result that quotes it is never a
+/// refusal, and a locally-marked failure is never a classifier's.
 pub fn is_classifier_refusal(message: &AssistantMessage) -> bool {
     if message.stop_reason != StopReason::Error && message.stop_reason != StopReason::ToolUse {
         return false;
@@ -40,10 +62,15 @@ pub fn is_classifier_refusal(message: &AssistantMessage) -> bool {
     ) {
         return true;
     }
-    message
-        .error_message
-        .as_deref()
-        .is_some_and(|text| ANTHROPIC_POLICY_REFUSAL_PATTERN.is_match(text))
+    let Some(text) = message.error_message.as_deref() else {
+        return false;
+    };
+    if message.stop_reason != StopReason::Error
+        || message.failure_source == Some(crate::types::AssistantFailureSource::Local)
+    {
+        return false;
+    }
+    message_has_policy_refusal_wording(text)
 }
 
 #[cfg(test)]
@@ -167,6 +194,52 @@ mod tests {
             None,
         );
         assert!(is_classifier_refusal(&refusal));
+    }
+
+    /// senpi packages/ai stop-details.ts (senpi#7989): the safeguards notice and OpenAI's cyber-flag
+    /// wording arrive as untyped error text and are still policy refusals.
+    #[test]
+    fn recognizes_the_safeguards_notice_and_the_cyber_flag_wording() {
+        for text in [
+            "Cyber safeguards flagged this message. (invalid_request)",
+            "claude's safeguards flagged this session",
+            "This request was flagged for possible cybersecurity risk.",
+        ] {
+            let refusal = message(StopReason::Error, Some(text), None);
+            assert!(is_classifier_refusal(&refusal), "{text}");
+        }
+    }
+
+    /// senpi#7989: the wording is matched only in the error text of a provider error. A tool-use stop
+    /// carrying the words, and a locally-marked failure, are never classifier refusals.
+    #[test]
+    fn the_wording_never_turns_a_tool_use_stop_or_a_local_failure_into_a_refusal() {
+        let tool_use = message(
+            StopReason::ToolUse,
+            Some("Cyber safeguards flagged this message."),
+            None,
+        );
+        assert!(!is_classifier_refusal(&tool_use));
+        let mut local = tool_use;
+        local.stop_reason = StopReason::Error;
+        local.failure_source = Some(crate::types::AssistantFailureSource::Local);
+        assert!(!is_classifier_refusal(&local));
+        let mut provider = local;
+        provider.failure_source = None;
+        assert!(is_classifier_refusal(&provider));
+    }
+
+    /// senpi#7989 (7989-policy-wording-provider-fields-only.test.ts): a complete reply whose text quotes the
+    /// safeguards notice is ordinary content, never a refusal.
+    #[test]
+    fn a_reply_quoting_the_wording_is_not_a_refusal() {
+        let reply = message(
+            StopReason::Stop,
+            Some("The log line reads: Cyber safeguards flagged this message."),
+            None,
+        );
+        assert!(!is_classifier_refusal(&reply));
+        assert!(!is_pre_output_refusal(&reply));
     }
 
     #[test]

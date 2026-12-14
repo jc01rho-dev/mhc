@@ -40,7 +40,7 @@ async fn faux_registered_component_preserves_idle_prompt_and_provider_reply() {
 }
 
 #[tokio::test]
-async fn native_non_fable_refusal_falls_back_without_architect_injection() {
+async fn native_non_fable_refusal_never_falls_back_so_no_architect_injection() {
     use maho_ai::providers::faux::*;
     use maho_ext_api::*;
     use std::sync::{Arc, Mutex};
@@ -155,10 +155,12 @@ async fn native_non_fable_refusal_falls_back_without_architect_injection() {
     session.emit_session_shutdown(SessionReason::Quit).await;
     session.dispose().await;
     result.expect("bounded fallback").expect("prompt");
-    assert_eq!(selected, "faux-2");
+    // senpi#7989: a policy refusal never falls back, so the session stays on the refusing model, the
+    // refusal ends the turn, and no `model_select` (hence no architect injection) can follow it.
+    assert_eq!(selected, "faux-1");
     let events = events.lock().expect("events");
     assert!(events.contains(&EventKind::MessageEnd));
-    assert!(events.contains(&EventKind::ModelSelect));
+    assert!(!events.contains(&EventKind::ModelSelect));
     assert!(!messages.iter().any(|message| {
         serde_json::to_value(message)
             .expect("message")

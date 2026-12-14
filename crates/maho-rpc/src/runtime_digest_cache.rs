@@ -6,8 +6,15 @@
 //! Identity is the real path, size, modification and change time in nanoseconds, device and inode. ctime matters:
 //! a same-size in-place rewrite that restores the old mtime (`tar`, `cp -p`, `rsync --inplace`) keeps size, mtime and
 //! inode, but ctime moves on every write and cannot be set back from userland, so it is the one timestamp a
-//! preserved-mtime replacement cannot fake. The cache is one owner-only file; one that is missing, unreadable,
-//! foreign or malformed is ignored and rewritten, never trusted.
+//! preserved-mtime replacement cannot fake.
+//!
+//! That identity alone does not prove the contents unchanged: a filesystem stamps times from a coarse clock (a kernel
+//! tick, or a whole second or two on some filesystems), so a same-size rewrite in place within one tick keeps every
+//! field, inode included (senpi#7961). A digest is therefore only remembered, and only served, for a file whose later
+//! of mtime and ctime is more than [`SETTLE_NS`] old (git's "racily clean" rule): any later write stamps a newer
+//! ctime, so a settled identity can no longer hide a change. A freshly written file is simply digested every time
+//! until it settles. The cache is one owner-only file; one that is missing, unreadable, foreign or malformed is
+//! ignored and rewritten, never trusted.
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +23,8 @@ use std::path::{Path, PathBuf};
 const SCHEMA: u64 = 2;
 /// Bounds the file: a cache entry per distinct runtime file identity, the oldest dropped past this.
 const MAX_ENTRIES: usize = 4_096;
+/// Older than the coarsest common timestamp granularity (2 s on FAT), so a settled file's next write moves its ctime.
+const SETTLE_NS: i128 = 2_000_000_000;
 
 pub struct RuntimeDigestCache {
     path: PathBuf,
@@ -26,9 +35,17 @@ pub struct RuntimeDigestCache {
     fresh: Vec<(String, String)>,
     fresh_keys: HashSet<String>,
     changed: bool,
+    /// Judges whether a file has settled; tests pass a later clock to stand for a later host start.
+    now: fn() -> std::time::SystemTime,
 }
 
-fn identity_of(file: &Path) -> std::io::Result<String> {
+struct Identity {
+    key: String,
+    /// Last changed before the racy window, so its key cannot outlive a change to its contents.
+    settled: bool,
+}
+
+fn identity_of(file: &Path, now: std::time::SystemTime) -> std::io::Result<Identity> {
     let real = std::fs::canonicalize(file)?;
     let metadata = std::fs::metadata(&real)?;
     #[cfg(unix)]
@@ -58,7 +75,7 @@ fn identity_of(file: &Path) -> std::io::Result<String> {
         0u64,
         0u64,
     );
-    Ok(json!([
+    let key = json!([
         real.to_string_lossy(),
         metadata.len().to_string(),
         mtime_ns.to_string(),
@@ -66,7 +83,16 @@ fn identity_of(file: &Path) -> std::io::Result<String> {
         dev.to_string(),
         ino.to_string(),
     ])
-    .to_string())
+    .to_string();
+    let now_ns = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i128::try_from(elapsed.as_nanos()).unwrap_or(i128::MAX)
+        });
+    Ok(Identity {
+        key,
+        settled: mtime_ns.max(ctime_ns) < now_ns - SETTLE_NS,
+    })
 }
 
 fn is_digest(text: &str) -> bool {
@@ -114,6 +140,11 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
 impl RuntimeDigestCache {
     /// The cache kept at `path`; anything there that is not this schema is ignored.
     pub fn open(path: &Path) -> Self {
+        Self::open_with_clock(path, std::time::SystemTime::now)
+    }
+
+    /// [`Self::open`] with the clock that judges whether a file has settled.
+    pub fn open_with_clock(path: &Path, now: fn() -> std::time::SystemTime) -> Self {
         let raw = std::fs::read(path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -126,6 +157,7 @@ impl RuntimeDigestCache {
             fresh: Vec::new(),
             fresh_keys: HashSet::new(),
             changed: false,
+            now,
         }
     }
 
@@ -137,20 +169,24 @@ impl RuntimeDigestCache {
 
     /// The SHA-256 hex digest of `file`'s contents, from the cache while its identity is unchanged.
     pub fn digest(&mut self, file: &Path) -> std::io::Result<String> {
-        let key = identity_of(file)?;
-        let cached = self.known_index.get(&key).cloned().or_else(|| {
-            self.fresh
-                .iter()
-                .find(|(fresh, _)| *fresh == key)
-                .map(|(_, digest)| digest.clone())
-        });
+        let Identity { key, settled } = identity_of(file, (self.now)())?;
+        let cached = if settled {
+            self.known_index.get(&key).cloned().or_else(|| {
+                self.fresh
+                    .iter()
+                    .find(|(fresh, _)| *fresh == key)
+                    .map(|(_, digest)| digest.clone())
+            })
+        } else {
+            None
+        };
         if let Some(cached) = cached {
             self.remember(key, &cached);
             return Ok(cached);
         }
         let digest = file_sha256(file)?;
         // A file that moved while it was read is digested again on the next start, never cached here.
-        if identity_of(file)? == key {
+        if settled && identity_of(file, (self.now)())?.key == key {
             self.remember(key, &digest);
             self.changed = true;
         }
@@ -235,6 +271,16 @@ mod tests {
         hex::encode(Sha256::digest(text.as_bytes()))
     }
 
+    /// A host start an hour after the files were written: long past any filesystem's timestamp granularity.
+    fn an_hour_later() -> std::time::SystemTime {
+        std::time::SystemTime::now() + std::time::Duration::from_secs(3_600)
+    }
+
+    /// A host start at the epoch: no file has settled by then, so every file stands inside the racy window.
+    fn inside_the_racy_window() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH
+    }
+
     /// A cache whose digests are only ever served from the file: proves a hit read nothing.
     fn poison(cache: &Path) {
         let mut raw: Value =
@@ -251,7 +297,7 @@ mod tests {
     fn a_file_whose_identity_is_unchanged_is_served_from_the_cache_without_reading_it_again() {
         let scratch = scratch();
         std::fs::write(&scratch.file, "build one").expect("write");
-        let mut first = RuntimeDigestCache::open(&scratch.cache);
+        let mut first = RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later);
         assert_eq!(
             first.digest(&scratch.file).expect("digest"),
             sha("build one")
@@ -260,7 +306,7 @@ mod tests {
 
         poison(&scratch.cache);
         assert_eq!(
-            RuntimeDigestCache::open(&scratch.cache)
+            RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later)
                 .digest(&scratch.file)
                 .expect("digest"),
             "f".repeat(64)
@@ -283,7 +329,7 @@ mod tests {
     fn a_replace_in_place_with_the_same_size_is_digested_again() {
         let scratch = scratch();
         std::fs::write(&scratch.file, "build one").expect("write");
-        let mut first = RuntimeDigestCache::open(&scratch.cache);
+        let mut first = RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later);
         first.digest(&scratch.file).expect("digest");
         assert!(first.save());
         poison(&scratch.cache);
@@ -296,7 +342,63 @@ mod tests {
             .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))
             .expect("set mtime");
         assert_eq!(
-            RuntimeDigestCache::open(&scratch.cache)
+            RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later)
+                .digest(&scratch.file)
+                .expect("digest"),
+            sha("build two")
+        );
+    }
+
+    // senpi#7961: a coarse-clock filesystem stamps both writes with the same mtime, and a truncating write in place
+    // keeps path, size, device and inode too. Pinning the mtime reproduces that tick on any filesystem; the ctime
+    // cannot be pinned, so this holds by the racy window, not by the ctime key.
+    #[cfg(unix)]
+    #[test]
+    fn a_same_size_rewrite_within_one_timestamp_tick_is_digested_again() {
+        use std::os::unix::fs::MetadataExt;
+        let scratch = scratch();
+        let tick = std::time::SystemTime::now();
+        let write_at_tick = |text: &str| {
+            std::fs::write(&scratch.file, text).expect("write");
+            std::fs::File::options()
+                .write(true)
+                .open(&scratch.file)
+                .expect("open")
+                .set_modified(tick)
+                .expect("pin mtime");
+        };
+        write_at_tick("build one");
+        let mut running =
+            RuntimeDigestCache::open_with_clock(&scratch.cache, inside_the_racy_window);
+        assert_eq!(
+            running.digest(&scratch.file).expect("digest"),
+            sha("build one")
+        );
+        assert!(
+            !running.save(),
+            "a file inside the racy window is never remembered"
+        );
+        let before = std::fs::metadata(&scratch.file).expect("stat");
+
+        write_at_tick("build two");
+        let after = std::fs::metadata(&scratch.file).expect("stat");
+        assert_eq!(
+            (after.ino(), after.len(), after.mtime(), after.mtime_nsec()),
+            (
+                before.ino(),
+                before.len(),
+                before.mtime(),
+                before.mtime_nsec()
+            )
+        );
+
+        assert_eq!(
+            running.digest(&scratch.file).expect("digest"),
+            sha("build two")
+        );
+        // A later start, whose window has closed, also digests it again: the first run never remembered it.
+        assert_eq!(
+            RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later)
                 .digest(&scratch.file)
                 .expect("digest"),
             sha("build two")
@@ -315,7 +417,7 @@ mod tests {
             .expect("stat")
             .modified()
             .expect("mtime");
-        let mut first = RuntimeDigestCache::open(&scratch.cache);
+        let mut first = RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later);
         first.digest(&scratch.file).expect("digest");
         assert!(first.save());
         poison(&scratch.cache);
@@ -339,7 +441,7 @@ mod tests {
         );
 
         assert_eq!(
-            RuntimeDigestCache::open(&scratch.cache)
+            RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later)
                 .digest(&scratch.file)
                 .expect("digest"),
             sha("build two"),
@@ -351,7 +453,7 @@ mod tests {
     fn a_corrupt_or_foreign_cache_file_is_ignored_and_the_file_digested_itself() {
         let scratch = scratch();
         std::fs::write(&scratch.file, "build one").expect("write");
-        let mut seed = RuntimeDigestCache::open(&scratch.cache);
+        let mut seed = RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later);
         seed.digest(&scratch.file).expect("digest");
         assert!(seed.save());
 
@@ -362,7 +464,7 @@ mod tests {
         ] {
             std::fs::write(&scratch.cache, content).expect("write cache");
             assert_eq!(
-                RuntimeDigestCache::open(&scratch.cache)
+                RuntimeDigestCache::open_with_clock(&scratch.cache, an_hour_later)
                     .digest(&scratch.file)
                     .expect("digest"),
                 sha("build one")

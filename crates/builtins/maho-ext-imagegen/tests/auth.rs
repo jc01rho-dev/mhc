@@ -185,3 +185,163 @@ async fn headers_only_pin_falls_through_without_synthesizing_authorization() {
         BTreeMap::from([("X-Route".into(), "route".into())])
     );
 }
+
+fn session_gateway() -> Model {
+    serde_json::from_value(serde_json::json!({"provider":"my-gateway","id":"gpt-image-1","name":"gpt-image-1","api":"openai-responses","baseUrl":"https://gateway.example.test/v1","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":4096,"maxTokens":1024})).expect("gateway model")
+}
+fn session_call(provider: &str, session_id: &str) -> (String, Option<String>) {
+    (provider.to_owned(), Some(session_id.to_owned()))
+}
+
+/// Records each gateway auth resolution as (provider, `Some(session id)` for the session-scoped
+/// call or `None` for the session-less one).
+#[derive(Default)]
+struct SessionRegistry(std::sync::Mutex<Vec<(String, Option<String>)>>);
+impl SessionRegistry {
+    fn record(&self, model: &Model, session_id: Option<&str>) -> AuthFuture<'_> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((model.provider.clone(), session_id.map(str::to_owned)));
+        Box::pin(async {
+            Ok(Some(Credentials {
+                api_key: Some("gateway-key".into()),
+                headers: BTreeMap::new(),
+                base_url: None,
+            }))
+        })
+    }
+}
+impl ImageGenAuthRegistry for SessionRegistry {
+    fn stored_openai_is_api_key(&self) -> bool {
+        false
+    }
+    fn get_all(&self) -> Vec<Model> {
+        vec![session_gateway()]
+    }
+    fn get_provider_auth(&self, _: &str) -> AuthFuture<'_> {
+        Box::pin(async { Ok(None) })
+    }
+    fn get_api_key_and_headers<'a>(&'a self, model: &'a Model) -> AuthFuture<'a> {
+        self.record(model, None)
+    }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        session_id: &'a str,
+    ) -> AuthFuture<'a> {
+        self.record(model, Some(session_id))
+    }
+}
+
+/// Upstream `auxiliary-auth-session-slot.test.ts` "image generation resolves a gateway's key for the
+/// calling session" (senpi#3924).
+#[tokio::test]
+async fn image_generation_resolves_a_gateway_key_for_the_calling_session() {
+    let registry = SessionRegistry::default();
+
+    assert!(
+        matches!(resolve_image_gen_auth_for_session(&registry,&BTreeMap::new(),Some("session-imagegen")).await,ImageGenAuthResolution::Configured {provider_id:Some(provider),api_key,..} if provider=="my-gateway" && api_key=="gateway-key")
+    );
+    assert_eq!(
+        *registry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        [session_call("my-gateway", "session-imagegen")]
+    );
+}
+
+/// The host registry seen through an extension context: records each auth resolution as
+/// (provider, `Some(session id)` or `None`).
+#[derive(Default)]
+struct SessionModelRegistry(std::sync::Mutex<Vec<(String, Option<String>)>>);
+impl SessionModelRegistry {
+    fn record(
+        &self,
+        model: &Model,
+        session_id: Option<&str>,
+    ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::ResolvedRequestAuth> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((model.provider.clone(), session_id.map(str::to_owned)));
+        Box::pin(async {
+            Ok(maho_ext_api::ResolvedRequestAuth {
+                ambient: false,
+                request_time_auth: false,
+                auth: maho_ai::models::ProviderAuthResult {
+                    api_key: Some("gateway-key".into()),
+                    ..Default::default()
+                },
+                extra_body: None,
+                upstream_model_id: None,
+                service_tier: None,
+                env: None,
+            })
+        })
+    }
+}
+impl maho_ext_api::ModelRegistry for SessionModelRegistry {
+    fn get_all(&self) -> Vec<Model> {
+        vec![session_gateway()]
+    }
+    fn get_available(&self) -> Vec<Model> {
+        self.get_all()
+    }
+    fn find(&self, _: &str, _: &str) -> Option<Model> {
+        None
+    }
+    fn has_configured_auth(&self, _: &Model) -> bool {
+        true
+    }
+    fn get_api_key_for_provider<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn get_stored_credential_type(
+        &self,
+        _: &str,
+    ) -> Result<Option<maho_ai::auth::types::CredentialType>, maho_ext_api::ExtensionFailure> {
+        Ok(None)
+    }
+    fn get_api_key_and_headers<'a>(
+        &'a self,
+        model: &'a Model,
+    ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::ResolvedRequestAuth> {
+        self.record(model, None)
+    }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        session_id: &'a str,
+    ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::ResolvedRequestAuth> {
+        self.record(model, Some(session_id))
+    }
+}
+
+/// senpi#3924 (imagegen index.ts / tool.ts, openai-image-gen index.ts): the context resolver used
+/// by every builtin call site resolves the gateway's key for the context's own session.
+#[tokio::test]
+async fn context_auth_resolves_the_gateway_key_for_the_context_session() {
+    let _state = crate::support::GlobalStateGuard::acquire(None).await;
+    let registry = std::sync::Arc::new(SessionModelRegistry::default());
+    let ctx = crate::support::context(std::path::Path::new("/tmp"), registry.clone());
+
+    let resolution = resolve_context_image_gen_auth(&ctx)
+        .await
+        .expect("context auth");
+
+    assert!(
+        matches!(resolution,ImageGenAuthResolution::Configured {provider_id:Some(ref provider),ref api_key,..} if provider=="my-gateway" && api_key=="gateway-key")
+    );
+    assert_eq!(
+        *registry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        [session_call("my-gateway", "session")]
+    );
+}

@@ -14,11 +14,29 @@ use maho_ai::types::{
 /// credential that served a response moments before, so the provider refused this request rather than the
 /// key (senpi#2491) — or `sign_in_required`, a local sign-in the provider needs before any key can work
 /// (senpi#7214).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderFailureCategory {
     Diagnostic(Category),
+    PolicyRefusal,
     RequestRefused,
+    /// A local sign-in the provider needs before any key can work (senpi#7214).
     SignInRequired,
+    #[default]
+    #[allow(dead_code)]
+    Unclassified,
+}
+
+impl ProviderFailureCategory {
+    /// The `agent_end.failure.category` wire value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Diagnostic(category) => category.as_str(),
+            Self::PolicyRefusal => "policy_refusal",
+            Self::RequestRefused => "request_refused",
+            Self::SignInRequired => "sign_in_required",
+            Self::Unclassified => "unknown",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +62,12 @@ pub struct ProviderFailure {
 
 fn known_detail(category: ProviderFailureCategory) -> Option<(&'static str, &'static str)> {
     let category = match category {
+        ProviderFailureCategory::PolicyRefusal => {
+            return Some((
+                "the model declined this request under its provider's usage policy",
+                "rephrase the request; it is left out of later requests, so the conversation can continue",
+            ));
+        }
         ProviderFailureCategory::RequestRefused => {
             return Some((
                 "the provider refused this request, but the same key worked moments ago, so it may still be valid",
@@ -57,6 +81,7 @@ fn known_detail(category: ProviderFailureCategory) -> Option<(&'static str, &'st
             ));
         }
         ProviderFailureCategory::Diagnostic(category) => category,
+        ProviderFailureCategory::Unclassified => return None,
     };
     Some(match category {
         Category::Auth => (
@@ -106,14 +131,20 @@ fn iso_string(epoch_ms: i64) -> Option<String> {
     Some(instant.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
 }
 
+/// senpi `refusesProvider`: an `auth` failure rules out its provider for the rest of the fallback walk: every
+/// other model of that provider goes through the same credential (senpi#7832), and a request-level refusal of a
+/// key that served moments ago (senpi#2491) is no better. A fallback to another provider can still help.
+pub fn refuses_provider(message: &maho_ai::types::AssistantMessage) -> bool {
+    message
+        .provider_diagnostic
+        .as_ref()
+        .and_then(sanitize_provider_diagnostic)
+        .is_some_and(|diagnostic| diagnostic.category == Category::Auth)
+}
+
 /// An `auth` failure on a credential that served a response moments before: the request was refused, not the key.
 pub fn is_request_level_refusal(message: &maho_ai::types::AssistantMessage) -> bool {
-    message.credential_served_recently == Some(true)
-        && message
-            .provider_diagnostic
-            .as_ref()
-            .and_then(sanitize_provider_diagnostic)
-            .is_some_and(|diagnostic| diagnostic.category == Category::Auth)
+    message.credential_served_recently == Some(true) && refuses_provider(message)
 }
 
 /// The provider and model a turn was meant to run on.
@@ -248,14 +279,34 @@ pub fn provider_failure_of(
     {
         // A local sign-in requirement is not the provider rejecting these credentials (senpi#7214).
         Some(failure) => failure,
-        None => describe_provider_failure(
-            sanitized.as_ref(),
-            &last.provider,
-            DescribeOptions {
-                model: Some(&last.model),
-                request_refused: is_request_level_refusal(last),
-            },
-        ),
+        None => {
+            if maho_ai::utils::stop_details::is_classifier_refusal(last) {
+                // senpi#7989: a policy refusal is the model's answer, reported ahead of any diagnostic.
+                let (reason, action) =
+                    known_detail(ProviderFailureCategory::PolicyRefusal).unwrap_or(("", ""));
+                ProviderFailure {
+                    category: ProviderFailureCategory::PolicyRefusal,
+                    provider: last.provider.clone(),
+                    model: Some(last.model.clone()),
+                    selected_provider: None,
+                    selected_model: None,
+                    http_status: sanitized.as_ref().and_then(|d| d.http_status),
+                    code: sanitized.as_ref().and_then(|d| d.code.clone()),
+                    resets_at: sanitized.as_ref().and_then(|d| d.resets_at),
+                    reason: reason.to_owned(),
+                    action: action.to_owned(),
+                }
+            } else {
+                describe_provider_failure(
+                    sanitized.as_ref(),
+                    &last.provider,
+                    DescribeOptions {
+                        model: Some(&last.model),
+                        request_refused: is_request_level_refusal(last),
+                    },
+                )
+            }
+        }
     };
     if let Some(selected) = selected
         && (selected.provider != last.provider || selected.model != last.model)
@@ -295,6 +346,51 @@ mod tests {
             resets_at,
             account_pool: None,
         }
+    }
+
+    /// senpi `refusesProvider` (senpi#7832): any `auth` diagnostic rules out its provider for the rest
+    /// of the fallback walk, whether the key served moments ago or not; a rate limit or no diagnostic
+    /// leaves the provider usable.
+    #[test]
+    fn an_auth_diagnostic_refuses_the_provider_rate_limit_and_absence_do_not() {
+        // A sanitizer-valid auth diagnostic: a bare 429/structured-status Auth is contradictory
+        // evidence the sanitizer drops, so the fixture mints one the adapter could really mint.
+        let auth = ProviderDiagnostic {
+            category: Category::Auth,
+            http_status: Some(401),
+            code: None,
+            evidence: ProviderDiagnosticEvidence::StructuredStatus,
+            resets_at: None,
+            account_pool: None,
+        };
+        fn message(
+            diagnostic: Option<ProviderDiagnostic>,
+            served_recently: Option<bool>,
+        ) -> maho_ai::types::AssistantMessage {
+            let mut message = maho_ai::providers::faux::faux_assistant_message(
+                "",
+                maho_ai::providers::faux::FauxAssistantMessageOptions {
+                    stop_reason: Some(maho_ai::types::StopReason::Error),
+                    ..Default::default()
+                },
+            );
+            message.provider_diagnostic = diagnostic;
+            message.credential_served_recently = served_recently;
+            message
+        }
+        assert!(refuses_provider(&message(Some(auth.clone()), None)));
+        assert!(refuses_provider(&message(Some(auth.clone()), Some(true))));
+        assert!(!refuses_provider(&message(
+            Some(diagnostic(Category::RateLimit, None)),
+            None
+        )));
+        assert!(!refuses_provider(&message(None, None)));
+        // The request-level refinement still needs the served-recently mark.
+        assert!(is_request_level_refusal(&message(
+            Some(auth.clone()),
+            Some(true)
+        )));
+        assert!(!is_request_level_refusal(&message(Some(auth), None)));
     }
 
     #[test]
@@ -363,6 +459,40 @@ mod tests {
         assert_eq!(
             failure.action,
             "send the message again or choose another model; if it keeps failing, re-authenticate gw"
+        );
+    }
+
+    /// senpi#7989: a policy refusal is reported ahead of any diagnostic, as `policy_refusal`, and its
+    /// action says the refused exchange is left out so the conversation can go on.
+    #[test]
+    fn a_policy_refusal_is_reported_ahead_of_the_diagnostic() {
+        let refused = maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::Error),
+                error_message: Some("The model refused to complete the request".to_owned()),
+                stop_details: Some(maho_ai::types::AssistantStopDetails::Refusal {
+                    explanation: None,
+                }),
+                ..Default::default()
+            },
+        );
+        let failure = provider_failure_of(
+            &[maho_agent::types::AgentMessage::Llm(
+                maho_ai::types::Message::Assistant(std::sync::Arc::new(refused)),
+            )],
+            None,
+        )
+        .expect("failure");
+        assert_eq!(failure.category.as_str(), "policy_refusal");
+        assert_eq!(
+            failure.reason,
+            "the model declined this request under its provider's usage policy"
+        );
+        assert!(
+            failure.action.starts_with("rephrase the request"),
+            "{}",
+            failure.action
         );
     }
 }
