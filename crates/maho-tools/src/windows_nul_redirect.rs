@@ -142,7 +142,9 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             || (escape_end != Some(i)
                 && (chars[i - 1].is_whitespace()
                     || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')')));
+        // Inside `[[ ... ]]`, `case` and `esac` are operands, never reserved words.
         if word_at_i == "case"
+            && bracket_depth == 0
             && at_word_start
             && chars.get(i + 4).is_some_and(|c| c.is_whitespace())
             && in_command_position(&chars, i, &[])
@@ -153,6 +155,7 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             continue;
         }
         if word_at_i == "esac"
+            && bracket_depth == 0
             && at_word_start
             && !case_stacks.is_empty()
             && chars.get(i + 4).is_none_or(|c| ends_redirect_target(*c))
@@ -312,6 +315,18 @@ mod tests {
             (
                 "echo $([[ $w == case ]] && echo ok)#x 2>nul",
                 "echo $([[ $w == case ]] && echo ok)#x 2>/dev/null",
+            ),
+            (
+                "echo $([[ a == b && case == $w ]] && echo ok)#x 2>nul",
+                "echo $([[ a == b && case == $w ]] && echo ok)#x 2>/dev/null",
+            ),
+            (
+                "echo $([[ ! case == $w ]] && echo ok)#x 2>nul",
+                "echo $([[ ! case == $w ]] && echo ok)#x 2>/dev/null",
+            ),
+            (
+                "echo $(case $x in a) [[ a == b || esac == $w ]] ;; b) echo hi ;; esac)#x 2>nul",
+                "echo $(case $x in a) [[ a == b || esac == $w ]] ;; b) echo hi ;; esac)#x 2>/dev/null",
             ),
             (
                 "if true; then case $x in a) true ;; esac; fi; echo $(pwd)#x 2>nul",
