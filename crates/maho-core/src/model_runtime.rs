@@ -5038,6 +5038,15 @@ mod tests {
                 Some(serde_json::json!({"type":"api_key","key":"k"})),
             )
             .expect("seed");
+        // The consent gate runs before the disabled gate on every runtime path
+        // (`stream` / `stream_simple_with_transforms`), and `chatgpt-subscription`
+        // is consent-gated, so record consent first: only then does the request
+        // reach the disabled check this case is about.
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"providerRiskConsent":{"chatgpt-subscription":"2026-01-01T00:00:00.000Z"}}"#,
+        )
+        .expect("consent settings");
         let context = Context::default();
         let check = |message: maho_ai::types::AssistantMessage| {
             assert_eq!(message.stop_reason, maho_ai::types::StopReason::Error);
