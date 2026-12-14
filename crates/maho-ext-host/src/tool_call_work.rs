@@ -150,9 +150,27 @@ mod tests {
     async fn stops_waiting_at_the_deadline_and_reports_what_is_still_running() {
         let work = ToolCallWork::default();
         let _held = work.track(std::future::pending::<()>());
-        let mut reported = None;
-        work.settled(TOOL_CALL_WORK_SETTLE_MS, |pending| reported = Some(pending))
-            .await;
+        let waiter = {
+            let work = work.clone();
+            tokio::spawn(async move {
+                let mut reported = None;
+                work.settled(TOOL_CALL_WORK_SETTLE_MS, |pending| reported = Some(pending))
+                    .await;
+                reported
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_millis(
+            TOOL_CALL_WORK_SETTLE_MS - 1,
+        ))
+        .await;
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        let reported = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter bounded")
+            .expect("waiter");
         assert_eq!(reported, Some(1));
         assert_eq!(work.pending(), 1);
     }

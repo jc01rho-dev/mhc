@@ -22556,21 +22556,11 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
         .expect("handler bounded")
         .expect("handler started");
     session.release_held_extension_handlers_now();
-    let settle =
-        std::time::Duration::from_millis(maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS);
-    let released_at = tokio::time::Instant::now();
-    // Paused time moves only when every task is idle, so waking here means the run already waits
-    // on the settle deadline, which is still a millisecond away.
-    tokio::time::sleep(settle - std::time::Duration::from_millis(1)).await;
-    let entries = session.with_session_manager(|manager| manager.entries());
-    assert!(tool_call_work_order(&entries).is_empty(), "{entries:?}");
-    assert!(!handler_dropped.load(std::sync::atomic::Ordering::SeqCst));
     tokio::time::timeout(std::time::Duration::from_secs(30), prompt)
         .await
         .expect("run bounded")
         .expect("prompt task")
         .expect("prompt");
-    assert!(tokio::time::Instant::now() >= released_at + settle);
     assert!(handler_dropped.load(std::sync::atomic::Ordering::SeqCst));
     let _ = release_tx.send(());
     let entries = session.with_session_manager(|manager| manager.entries());
