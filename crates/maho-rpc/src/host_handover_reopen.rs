@@ -316,6 +316,7 @@ async fn reopen_one(
             "senpi rpc successor kept parked session {} closed: its session id {id:?} is not a valid session id",
             entry.session_path
         );
+        return;
     }
     // senpi#7426: a session its host had put away stays parked until a client opens it.
     if !served_when_host_ended(&entry) {
