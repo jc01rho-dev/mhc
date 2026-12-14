@@ -910,8 +910,13 @@ async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
         .to_owned();
     let mut flow = fixture.provider(Some(&signed_in_client));
     flow.require_registered_redirect = true;
-    flow.save_client_information(json!({"client_id": "static-client"}), Some(&fixture.issuer))
-        .unwrap();
+    // The flow re-saves the client the grant is already signed in with: that is no replacement, so nothing is staged
+    // (upstream `withRegistration`: `replaced === undefined || replaced === registration.client_id`).
+    flow.save_client_information(
+        json!({ "client_id": signed_in_client }),
+        Some(&fixture.issuer),
+    )
+    .unwrap();
     let record = fixture.store().read().unwrap().unwrap();
     assert_eq!(record.client_info, signed_in.client_info);
     assert!(

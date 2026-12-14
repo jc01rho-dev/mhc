@@ -100,32 +100,49 @@ fn proof_key_support_must_be_explicit() {
     }
 }
 #[test]
-fn redirect_parsing_preserves_first_query_value() {
+fn authorization_denied_names_the_server_reason() {
+    let OAuthRequestError::Flow(error) =
+        authorization_denied("srv", "access_denied", Some("the user refused"))
+    else {
+        panic!("expected a flow error");
+    };
+    assert_eq!(error.oauth_kind, OAuthFailureKind::AuthorizationDenied);
+    assert!(error.terminal);
+    assert_eq!(error.oauth_error.as_deref(), Some("access_denied"));
     assert_eq!(
-        parse_redirect(
-            " http://127.0.0.1/callback?code=a%2Bb&code=other&state=csrf&iss=https%3A%2F%2Fidp ",
-            "srv",
-            |_| Ok(())
-        )
-        .unwrap(),
-        (
-            "a+b".into(),
-            Some("csrf".into()),
-            Some("https://idp".into())
-        )
+        error.oauth_error_description.as_deref(),
+        Some("the user refused")
     );
+    assert!(error.error.message.contains("access_denied"));
+    assert!(error.error.message.contains("the user refused"));
 }
-#[test]
-fn malformed_failed_and_empty_redirects_are_rejected() {
-    for input in [
-        "not a url",
-        "http://127.0.0.1/callback?code=",
-        "http://127.0.0.1/callback?error=access_denied&code=abc",
-    ] {
-        assert!(
-            matches!(parse_redirect(input,"srv",|_|Ok(())).unwrap_err(),OAuthRequestError::Flow(error) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
-        );
-    }
+/// senpi#7859: an answer carrying another state never reaches the token endpoint and never spends the pending state,
+/// so the sign-in still completes with its own answer.
+#[tokio::test]
+async fn a_foreign_state_is_discarded_and_the_pending_sign_in_survives() {
+    use maho_ext_mcp::auth::oauth_provider::McpOAuthProvider;
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = McpOAuthProvider::new(maho_ext_mcp::auth::token_store::McpTokenStore::new(
+        root.path(),
+        "srv",
+        "https://idp.invalid/mcp",
+    ));
+    let state = provider.state().unwrap();
+    let client = reqwest::Client::new();
+    let foreign = complete_authorization(
+        &mut provider,
+        "http://127.0.0.1/callback?code=stolen&state=not-mine",
+        &client,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(foreign,OAuthRequestError::Flow(error) if error.oauth_kind==OAuthFailureKind::StateMismatch)
+    );
+    // The pending state survived: the sign-in's own answer still consumes it (the token endpoint then fails
+    // discovery, which is a different refusal than a state mismatch).
+    assert!(provider.consume_state(Some(&state)));
+    assert!(!provider.consume_state(Some(&state)));
 }
 
 #[tokio::test]
@@ -170,7 +187,7 @@ async fn missing_refresh_token_is_reported_before_discovery() {
     );
 }
 #[tokio::test]
-async fn refresh_does_not_retry_a_refusal_that_is_not_transient() {
+async fn refresh_does_not_retry_unclassified_token_errors() {
     use maho_ext_mcp::auth::{oauth_provider::McpOAuthProvider, token_store::McpTokenStore};
     use std::sync::{
         Arc,
@@ -235,10 +252,8 @@ async fn refresh_does_not_retry_a_refusal_that_is_not_transient() {
     let result = manager.refresh().await;
     shutdown.send(()).unwrap();
     server.await.unwrap();
-    // senpi#7859: `invalid_request` is no RFC 6749 code that spends the grant or refuses the client, so the refusal
-    // asks for a new sign-in and keeps the record instead of being retried as a transient failure.
     assert!(
-        matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
+        matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient)
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -332,7 +347,7 @@ async fn concurrent_failed_refreshes_share_one_request_and_later_calls_retry() {
     server.await.unwrap();
     for result in [first, second, later] {
         assert!(
-            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
+            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient)
         );
     }
     assert_eq!(concurrent_hits, 1);

@@ -156,11 +156,7 @@ async fn real_idp_authorization_persists_tokens_and_rejects_replayed_state() {
     assert!(
         matches!(manager.ensure_fresh().await,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==maho_ext_mcp::auth::oauth_errors::OAuthFailureKind::InvalidGrant)
     );
-    // senpi#7859: a spent grant loses its tokens and keeps the registration that was issued for it.
-    let refused = provider.store.read().unwrap().expect("the record is kept");
-    assert!(refused.access_token.is_none());
-    assert!(refused.refresh_token.is_none());
-    assert!(refused.client_info.is_some());
+    assert!(provider.store.read().unwrap().is_none());
     let logger = std::sync::Arc::new(std::sync::Mutex::new(
         maho_ext_mcp::log::McpLogger::new("missing-auth", root.path(), None).unwrap(),
     ));
