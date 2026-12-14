@@ -318,7 +318,7 @@ impl ExternalAdmission {
             l.pending.insert(id.into(), "notice".into());
             let epoch = l.epoch;
             drop(l);
-            self.notes_remove(&id);
+            self.notes_remove(id);
             // senpi's `retain` removes the pending lane when custody refuses: a delivery left pending would be
             // answered `already_admitted` forever with nothing to write it (senpi#7964).
             if let Err(error) = deliver(message, "notice") {
@@ -355,7 +355,7 @@ impl ExternalAdmission {
         l.pending.insert(id.into(), pending_lane.into());
         let epoch = l.epoch;
         drop(l);
-        self.notes_remove(&id);
+        self.notes_remove(id);
         deliver(message, lane)?;
         self.note_admitted(id, input, matches!(kind, "started" | "steered"));
         if held {
