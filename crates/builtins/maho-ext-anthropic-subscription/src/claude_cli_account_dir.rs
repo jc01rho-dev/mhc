@@ -408,6 +408,32 @@ pub async fn relink_after_stale_write(
     accounts
 }
 
+/// Credential-level relink (senpi#5594): when a stale legacy writer dropped CLI account refs,
+/// re-link from per-dir records and return the repaired credential only when it actually changed.
+pub async fn relink_credential_after_stale_write(
+    agent_dir: &Path,
+    credential: &maho_ai::auth::types::OAuthCredential,
+) -> anyhow::Result<Option<maho_ai::auth::types::OAuthCredential>> {
+    let accounts = crate::accounts::stored_slots(credential)?;
+    let signed_out = accounts.iter().any(|slot| {
+        slot.is_claude_cli()
+            && slot.sign_in_required == Some(SignInRequiredReason::LegacySignInRetired)
+    });
+    if !signed_out {
+        return Ok(None);
+    }
+    let links = read_account_links(agent_dir).await;
+    let (accounts, changed) = relink_account_dirs(accounts, &links);
+    if !changed {
+        return Ok(None);
+    }
+    let mut repaired = credential.clone();
+    repaired
+        .extra
+        .insert("accounts".to_owned(), serde_json::to_value(&accounts)?);
+    Ok(Some(repaired))
+}
+
 /// `path` with its parent's links resolved, so `~/.claude/projects` and the same entry reached through a linked home
 /// compare equal even while the entry itself is missing (a dangling `CLAUDE.md` link).
 fn resolved_location(path: &Path) -> PathBuf {
