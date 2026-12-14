@@ -670,10 +670,7 @@ async fn a_challenge_url_that_does_not_answer_falls_back_to_the_well_known_path(
 #[tokio::test]
 async fn a_401_on_the_modern_transport_names_the_metadata_the_next_sign_in_reads() {
     use maho_ext_mcp::{
-        modern::{
-            era::{ProbeHttpRequest, ProbeHttpResponse},
-            http_fetch::modern_http_fetch,
-        },
+        modern::{era::ProbeHttpRequest, http_fetch::modern_http_fetch},
         transport_sdk::McpTransportSpec,
     };
     use std::collections::BTreeMap;
@@ -685,7 +682,10 @@ async fn a_401_on_the_modern_transport_names_the_metadata_the_next_sign_in_reads
     };
     let request = ProbeHttpRequest {
         body: r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.into(),
-        headers: BTreeMap::new(),
+        headers: BTreeMap::from([(
+            "Content-Type".to_owned(),
+            "application/json".to_owned(),
+        )]),
     };
     let response = modern_http_fetch(&spec, None, request, Duration::from_secs(5), false)
         .await
@@ -922,7 +922,7 @@ async fn client_credentials_sends_the_metadata_resource_and_configured_scopes_on
         .lock()
         .expect("test fixture")
         .replace(vec!["meta:one".into(), "meta:two".into()]);
-    client_credentials_grant(&mut provider, &client)
+    client_credentials_grant(&provider, &client)
         .await
         .expect("test fixture");
     let form = next_form(&mut fixture).await;

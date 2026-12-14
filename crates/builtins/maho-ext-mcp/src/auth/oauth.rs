@@ -738,7 +738,7 @@ pub async fn finish_authorization(
         .and_then(|record| record.authorization_resource);
     // The resource named by the authorization request is what the exchange sends. A value recorded by this flow
     // is itself the metadata-verbatim value when the metadata named one, so it is not re-stamped as discovered here.
-    let (resource, named_by_metadata) = match recorded {
+    let (resource, _named_by_metadata) = match recorded {
         Some(resource) => (resource, false),
         None => request_resource(
             &provider.store.server_url,
@@ -908,7 +908,7 @@ pub async fn client_credentials_grant(
     if let Some(scopes) = provider.effective_scopes() {
         form.push(("scope".into(), scopes.join(" ")));
     }
-    let (resource, named_by_metadata) = request_resource(
+    let (resource, _named_by_metadata) = request_resource(
         &provider.store.server_url,
         &info,
         None,
