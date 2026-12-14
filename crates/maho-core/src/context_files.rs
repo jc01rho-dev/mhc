@@ -295,6 +295,7 @@ mod tests {
         let limits = ContextFileLimits {
             max_bytes_per_file: Some(1200.0),
             max_total_bytes: Some(2400.0),
+            ..ContextFileLimits::default()
         };
         let limited = apply_context_file_limits(vec![user, project], limits);
 
@@ -339,6 +340,7 @@ mod tests {
         let limits = ContextFileLimits {
             max_bytes_per_file: Some(2048.0),
             max_total_bytes: Some(2500.0),
+            ..ContextFileLimits::default()
         };
         let limited =
             apply_context_file_limits(vec![file("/far", far), file("/near", near)], limits);
