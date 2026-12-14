@@ -1782,6 +1782,29 @@ pub trait ExtensionContextActions: Send + Sync {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
         Ok(())
     }
+    /// senpi `ctx.resolveSecretForFill` (senpi#7945): resolve a secret reference for a browser fill through
+    /// the session's registered resolvers. The value is added to the session scrub before this returns.
+    /// Meant for the eval kernel's fill bridge only: the value must go to the browser field, never into a
+    /// tool result. A host without resolvers answers `unavailable`.
+    fn resolve_secret_for_fill(
+        &self,
+        _request: crate::secret_fill::SecretFillRequest,
+        _signal: Option<AbortSignal>,
+    ) -> ExtensionFuture<'static, crate::secret_fill::SecretFillResolution> {
+        Box::pin(async {
+            Ok(crate::secret_fill::SecretFillResolution::Refused(
+                crate::secret_fill::SecretResolutionCode::Resolver(
+                    crate::secret_fill::SecretResolverCode::Unavailable,
+                ),
+            ))
+        })
+    }
+    /// The session's filled-secret scrub (senpi#7945): `resolve_secret_for_fill` adds every value to it, and
+    /// the session scrubs every agent event, message and tool result with it. `None` when the host has none,
+    /// in which case nothing is resolved.
+    fn filled_secret_scrub(&self) -> Option<crate::secret_fill::FilledSecretScrub> {
+        None
+    }
     fn set_approved_monitor_parent(
         &self,
         _tool_call_id: &str,
@@ -2850,6 +2873,24 @@ impl ExtensionContext {
         match self.actions() {
             Ok(actions) => actions.apply_fast_mode(enabled, self.clone()),
             Err(error) => Box::pin(async move { Err(error) }),
+        }
+    }
+    /// senpi `ctx.resolveSecretForFill` (senpi#7945). A host that binds no context actions answers
+    /// `unavailable`, never a value.
+    pub fn resolve_secret_for_fill(
+        &self,
+        request: crate::secret_fill::SecretFillRequest,
+        signal: Option<AbortSignal>,
+    ) -> ExtensionFuture<'static, crate::secret_fill::SecretFillResolution> {
+        match self.actions() {
+            Ok(actions) => actions.resolve_secret_for_fill(request, signal),
+            Err(_) => Box::pin(async {
+                Ok(crate::secret_fill::SecretFillResolution::Refused(
+                    crate::secret_fill::SecretResolutionCode::Resolver(
+                        crate::secret_fill::SecretResolverCode::Unavailable,
+                    ),
+                ))
+            }),
         }
     }
     pub fn abort(&self, source: Option<AbortSource>) -> Result<(), ExtensionFailure> {
@@ -5291,6 +5332,8 @@ struct RuntimeState {
     tool_generation: u64,
     extension_tool_executors: BTreeMap<(String, String), ExtensionToolExecutor>,
     eval_handle_host: Option<SharedEvalHandleHost>,
+    /// `registerSecretResolver` registrations (senpi#7945), resolved through `ctx.resolve_secret_for_fill`.
+    secret_resolvers: crate::secret_fill::SecretResolvers,
 }
 pub type LiveCommandRegistrations = (
     Vec<RegisteredCommand>,
@@ -5322,6 +5365,10 @@ struct RegistrationPending {
     tool_renderers: BTreeMap<String, BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
     erased_tool_renderers: BTreeMap<String, BTreeMap<String, Arc<dyn ErasedToolRenderers>>>,
     eval_handle_host: Option<SharedEvalHandleHost>,
+    /// Prefixes this loading extension staged (senpi#7945): registering one twice in the same load fails at once,
+    /// and a load that fails leaves no resolver behind because nothing was committed.
+    secret_prefixes: std::collections::BTreeSet<String>,
+    secret_resolvers: Vec<crate::secret_fill::SecretResolverRegistration>,
 }
 enum ProviderRegistrationChange {
     Register(ProviderRegistration, String),
@@ -5433,6 +5480,9 @@ impl ExtensionRuntime {
                 state.tool_generation += 1;
                 if let Some(host) = pending.eval_handle_host {
                     state.eval_handle_host = Some(host);
+                }
+                for registration in pending.secret_resolvers {
+                    state.secret_resolvers.register(registration)?;
                 }
             }
             for change in pending.providers {
@@ -5599,6 +5649,51 @@ impl ExtensionRuntime {
             .eval_handle_host
             .clone())
     }
+    /// The runtime's secret resolvers (senpi#7945): what `ctx.resolveSecretForFill` dispatches to.
+    pub fn secret_resolvers(
+        &self,
+    ) -> Result<crate::secret_fill::SecretResolvers, ExtensionFailure> {
+        self.assert_active()?;
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .secret_resolvers
+            .clone())
+    }
+    /// `pi.registerSecretResolver` (senpi#7945). A loading extension stages the registration, so an extension
+    /// that fails to load leaves no resolver behind; a prefix staged twice by that same load fails at once.
+    pub fn register_secret_resolver(
+        &self,
+        path: &str,
+        registration: crate::secret_fill::SecretResolverRegistration,
+    ) -> Result<(), ExtensionFailure> {
+        self.assert_active()?;
+        {
+            let mut pending = self
+                .registration_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pending) = pending.as_mut() {
+                crate::secret_fill::validate_secret_prefix(&registration.prefix)?;
+                if !pending.secret_prefixes.insert(registration.prefix.clone()) {
+                    return Err(crate::secret_fill::SecretResolverConflict {
+                        prefix: registration.prefix.clone(),
+                        owner: path.into(),
+                        extension_path: path.into(),
+                    }
+                    .to_failure());
+                }
+                pending.secret_resolvers.push(registration);
+                return Ok(());
+            }
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .secret_resolvers
+            .register(registration)
+    }
     pub fn provide_eval_handle_host(
         &self,
         host: SharedEvalHandleHost,
@@ -5676,6 +5771,8 @@ impl ExtensionRuntime {
         state.extension_tool_executors.clear();
         state.tool_generation += 1;
         state.eval_handle_host = None;
+        // A reload rebinds the runner, so resolvers registered by the retired generation leave with it.
+        state.secret_resolvers = crate::secret_fill::SecretResolvers::new();
         state.live_mcp_servers.clear();
         state.live_message_renderers.clear();
         state.live_entry_renderers.clear();
@@ -6149,6 +6246,19 @@ impl ExtensionApi {
         if let Err(error) = self.runtime.provide_eval_handle_host(host) {
             std::panic::panic_any(error);
         }
+    }
+    /// `pi.registerSecretResolver` (senpi#7945): the resolver for one secret reference prefix, so a browser
+    /// library in the eval kernel can fill a field by reference without the value reaching the model.
+    ///
+    /// # Errors
+    /// Refuses a malformed prefix and a prefix another extension already owns. A loading extension stages
+    /// the registration, so an extension that fails to load leaves no resolver behind.
+    pub fn register_secret_resolver(
+        &mut self,
+        registration: crate::secret_fill::SecretResolverRegistration,
+    ) -> Result<(), ExtensionFailure> {
+        self.runtime
+            .register_secret_resolver(&self.registered.identity.path, registration)
     }
     /// Adds figures read only when a memory report is requested.
     ///

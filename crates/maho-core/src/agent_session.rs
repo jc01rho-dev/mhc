@@ -1248,6 +1248,9 @@ pub struct AgentSessionInner {
     model_registry: ModelRegistry,
     state: Mutex<AgentSessionState>,
     extension_runner: tokio::sync::Mutex<Option<ExtensionRunner>>,
+    /// senpi `_secretScrub` (senpi#7945): secrets this session filled by reference. Outlives extension
+    /// reloads, which rebind the runner, so a value filled by one generation stays masked afterwards.
+    secret_scrub: maho_ext_api::FilledSecretScrub,
     boundary_context_changed: AtomicBool,
     /// Bumped each time a runner is installed, so a renderer snapshot keyed on it (with the
     /// runtime's tool generation) is rebuilt only when the bound runner or its tools change.
@@ -2274,6 +2277,48 @@ impl maho_ext_api::ExtensionSessionSettings for SessionExtensionActions {
 impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn assert_active(&self) -> Result<(), maho_ext_api::ExtensionFailure> {
         self.session().map(|_| ())
+    }
+    fn filled_secret_scrub(&self) -> Option<maho_ext_api::FilledSecretScrub> {
+        self.session()
+            .ok()
+            .map(|session| session.secret_scrub.clone())
+    }
+    /// senpi `ctx.resolveSecretForFill` (senpi#7945): answer through the session's registered resolvers.
+    /// The value joins the session scrub before this returns, so no later output of the session carries it.
+    fn resolve_secret_for_fill(
+        &self,
+        request: maho_ext_api::SecretFillRequest,
+        signal: Option<maho_ext_api::AbortSignal>,
+    ) -> maho_ext_api::ExtensionFuture<'static, maho_ext_api::SecretFillResolution> {
+        let session = self.session();
+        Box::pin(async move {
+            let Ok(session) = session else {
+                return Ok(maho_ext_api::SecretFillResolution::Refused(
+                    maho_ext_api::SecretResolutionCode::Resolver(
+                        maho_ext_api::SecretResolverCode::Unavailable,
+                    ),
+                ));
+            };
+            let resolvers = match session
+                .extension_runner
+                .lock()
+                .await
+                .as_ref()
+                .map(|runner| runner.runtime.secret_resolvers())
+            {
+                Some(Ok(resolvers)) => resolvers,
+                _ => {
+                    return Ok(maho_ext_api::SecretFillResolution::Refused(
+                        maho_ext_api::SecretResolutionCode::Resolver(
+                            maho_ext_api::SecretResolverCode::Unavailable,
+                        ),
+                    ));
+                }
+            };
+            Ok(resolvers
+                .resolve(&request, Some(&session.secret_scrub), signal)
+                .await)
+        })
     }
     fn apply_fast_mode(
         &self,
@@ -5135,6 +5180,7 @@ impl AgentSession {
                 model_registry,
                 state: Mutex::new(state),
                 extension_runner: tokio::sync::Mutex::new(None),
+                secret_scrub: maho_ext_api::FilledSecretScrub::new(),
                 boundary_context_changed: AtomicBool::new(false),
                 extension_runner_epoch: AtomicU64::new(0),
                 handler_turn_scope: Arc::new(AtomicU64::new(0)),
@@ -5454,6 +5500,9 @@ impl AgentSession {
 
     async fn process_agent_event_inner(&self, mut event: maho_agent::types::AgentEvent) {
         use maho_agent::types::AgentEvent;
+        // senpi `_handleAgentEvent`: before any listener, the transcript or agent state reads it, the event's
+        // message is the state's own object, so it is scrubbed in place (senpi#7945).
+        self.secret_scrub.scrub_agent_event(&mut event);
         let mut recovery = self.observe_recovery(&event);
         let _persistence = if let AgentEvent::MessageEnd { message } = &event {
             let id = uuid::Uuid::new_v4();
@@ -21007,6 +21056,13 @@ impl AgentSession {
         is_error: bool,
     ) -> Option<maho_agent::types::AfterToolCallResult> {
         let original_details = result.details.clone();
+        // senpi `_emitAfterToolCallHooks` (senpi#7945): tool_result handlers (memory capture among them) read
+        // the input and result before any agent event carries them. The result is the session's own object, so
+        // it is scrubbed in place; the input is the caller's own object, so hooks get a scrubbed copy.
+        let mut scrubbed_result = result.clone();
+        self.secret_scrub.scrub_tool_result(&mut scrubbed_result);
+        let result = scrubbed_result;
+        let args = self.secret_scrub.masked(&args);
         let mut guard = self.extension_runner.lock().await.clone();
         let original_content = result.content.clone();
         let structured_content = result.structured_content.clone();

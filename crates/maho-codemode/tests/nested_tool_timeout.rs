@@ -262,6 +262,7 @@ async fn cell_receives_a_typed_nested_tool_timeout_reply_without_a_schema_hint()
     let mut handler = CellHandler::new(
         builder,
         CellBridgeRuntime {
+            resolve_secret_for_fill: None,
             completion_handles: Arc::new(Default::default()),
             eval_handle_host: None,
             owner_session_id: None,

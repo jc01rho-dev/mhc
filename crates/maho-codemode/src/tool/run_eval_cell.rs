@@ -16,6 +16,28 @@ use maho_ai::utils::abort::{AbortController, AbortReason};
 use maho_ext_api::AgentToolResult;
 use std::sync::{Arc, Mutex};
 
+/// The cell's fill-by-reference hook: the owning session's `ctx.resolveSecretForFill`. A cell without an
+/// owning session (a detached test run) carries none, so the reserved fill tool answers `unavailable`.
+fn secret_fill_hook(
+    invocation: &EvalCellInvocation,
+) -> Option<crate::bridges::reserved_dispatch::SecretFillResolver> {
+    let context = invocation.context.as_ref()?;
+    let session_manager = Arc::clone(&context.session_manager);
+    Some(Arc::new(move |request, signal| {
+        let session_manager = Arc::clone(&session_manager);
+        Box::pin(async move {
+            match session_manager.extension_context_actions() {
+                Some(actions) => actions.resolve_secret_for_fill(request, signal).await,
+                None => Ok(maho_ext_api::SecretFillResolution::Refused(
+                    maho_ext_api::SecretResolutionCode::Resolver(
+                        maho_ext_api::SecretResolverCode::Unavailable,
+                    ),
+                )),
+            }
+        })
+    }))
+}
+
 pub async fn run_eval_cell(
     options: Arc<CreateEvalToolOptions>,
     invocation: EvalCellInvocation,
@@ -248,6 +270,8 @@ pub async fn run_eval_cell(
             eval_handle_host: options.eval_handle_host.clone(),
             owner_session_id: invocation.owner_session_id.clone(),
             completion_handles: options.completion_handles.clone(),
+            // senpi `cell-reserved-dispatch.ts`: only this route carries the session's fill hook.
+            resolve_secret_for_fill: secret_fill_hook(&invocation),
             deliver_reply: Arc::new(move |reply| {
                 let _ = reply_kernel.deliver_tool_reply(reply);
             }),
