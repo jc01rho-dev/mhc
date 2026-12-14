@@ -374,7 +374,7 @@ pub async fn park_without_work(daemon_dir: &Path, read: &HandoverParkedEntry) ->
         return false;
     }
     let mut plain = read.clone();
-    plain.live = None;
+    plain.live = Some(false);
     write_entry_file(daemon_dir, &plain).is_ok()
 }
 

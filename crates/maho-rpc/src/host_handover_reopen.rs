@@ -43,7 +43,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// reopen; an absent or false flag is a plain park (idle sweep/unload) and stays this generation and every later
 /// one until a client opens or prompts it.
 pub fn served_when_host_ended(entry: &HandoverParkedEntry) -> bool {
-    entry.live == Some(true)
+    entry.live != Some(false)
 }
 /// The per-entry parked-session record.
 pub trait HandoverParkedStore: Send + Sync {
@@ -215,7 +215,7 @@ pub async fn reopen_handover_parked_sessions(
         report(
             parked
                 .iter()
-                .filter(|entry| entry.live == Some(true))
+                .filter(|entry| entry.live != Some(false))
                 .count(),
         );
         for entry in parked {
@@ -257,7 +257,7 @@ pub async fn reopen_handover_parked_sessions(
             .await
             .iter()
             .filter(|entry| {
-                entry.live == Some(true) && !counters.unreadable.contains(&entry.session_path)
+                entry.live != Some(false) && !counters.unreadable.contains(&entry.session_path)
             })
             .count();
         report(remaining);
@@ -537,7 +537,7 @@ mod tests {
         }
         fn park_without_work(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool> {
             let plain = HandoverParkedEntry {
-                live: None,
+                live: Some(false),
                 ..read.clone()
             };
             let path = plain.session_path.clone();
@@ -555,6 +555,7 @@ mod tests {
     fn entry(path: &str) -> HandoverParkedEntry {
         HandoverParkedEntry {
             session_path: path.into(),
+            live: Some(true),
             ..Default::default()
         }
     }
