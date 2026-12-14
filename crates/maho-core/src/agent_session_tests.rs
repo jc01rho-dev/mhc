@@ -22572,8 +22572,10 @@ async fn tracked_tool_call_work_holds_the_terminal_record_until_it_settles() {
     assert_eq!(tool_call_work_order(&entries), ["marker"]);
     work_tx.send(()).expect("tracked work still waiting");
     tracked.await.expect("tracked work");
-    // The settle task the run's end started is ready now; a paused sleep resolves only once it ran.
-    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    // Idle waits for the settle the run's end started, so the record has landed when it returns.
+    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
+        .await
+        .expect("idle bounded");
     assert!(tokio::time::Instant::now() < before_the_run + settle);
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
@@ -22611,6 +22613,12 @@ async fn tracked_tool_call_work_past_the_settle_deadline_lets_the_terminal_recor
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
     assert_eq!(work.pending(), 1);
+    // The run's settle already gave up on the stuck work: idle does not wait another deadline for it.
+    let idle_from = tokio::time::Instant::now();
+    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
+        .await
+        .expect("idle bounded");
+    assert!(tokio::time::Instant::now() < idle_from + settle);
 }
 
 #[tokio::test(start_paused = true)]

@@ -1262,6 +1262,9 @@ pub struct AgentSessionInner {
     /// nothing is held, so a later run's hold is never released by an earlier run's settle.
     lifecycle_awaits_tool_call_work: AtomicU64,
     lifecycle_tool_call_work_generation: AtomicU64,
+    /// Turns true once the newest run's hold released and its record landed, so idle waits on that settle
+    /// (one deadline, counted from the run's end) instead of starting its own.
+    lifecycle_tool_call_work_released: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     boundary_context_changed: AtomicBool,
     /// Bumped each time a runner is installed, so a renderer snapshot keyed on it (with the
     /// runtime's tool generation) is rebuilt only when the bound runner or its tools change.
@@ -5154,6 +5157,7 @@ impl AgentSession {
                 tool_call_work: Mutex::new(None),
                 lifecycle_awaits_tool_call_work: AtomicU64::new(0),
                 lifecycle_tool_call_work_generation: AtomicU64::new(0),
+                lifecycle_tool_call_work_released: Mutex::new(None),
                 boundary_context_changed: AtomicBool::new(false),
                 extension_runner_epoch: AtomicU64::new(0),
                 handler_turn_scope: Arc::new(AtomicU64::new(0)),
@@ -24757,10 +24761,14 @@ impl AgentSession {
             .wait_for_settled(|| self.agent.wait_for_idle())
             .await;
         // What extension work started inside this run's tool calls writes lands before its terminal record (senpi#5470).
-        // The tracker is read from its own lock, never the runner lock: a tool_call approval wait may hold that
-        // lock past the settle deadline.
-        // The run's end already started the settle that gates its terminal record and warns past the deadline;
-        // idle waits on the same work, bounded by the same deadline.
+        // A run that ended holding that work already settles it from its end: idle waits for that settle and its
+        // record, under the same deadline. The tracker is read from its own lock, never the runner lock: a
+        // tool_call approval wait may hold that lock past the settle deadline.
+        let released = lock(&self.lifecycle_tool_call_work_released).clone();
+        if let Some(mut released) = released {
+            let _ = released.wait_for(|released| *released).await;
+            return;
+        }
         let tool_call_work = lock(&self.tool_call_work).clone();
         if let Some(tool_call_work) = tool_call_work
             && tool_call_work.pending() > 0
@@ -24783,6 +24791,7 @@ impl AgentSession {
         else {
             self.lifecycle_awaits_tool_call_work
                 .store(0, Ordering::SeqCst);
+            *lock(&self.lifecycle_tool_call_work_released) = None;
             return;
         };
         let generation = self
@@ -24791,6 +24800,8 @@ impl AgentSession {
             + 1;
         self.lifecycle_awaits_tool_call_work
             .store(generation, Ordering::SeqCst);
+        let (released_tx, released_rx) = tokio::sync::watch::channel(false);
+        *lock(&self.lifecycle_tool_call_work_released) = Some(released_rx);
         let session = self.clone();
         tokio::spawn(async move {
             let logger = session.session_logger.clone();
@@ -24817,6 +24828,7 @@ impl AgentSession {
             {
                 session.refresh_lifecycle();
             }
+            let _ = released_tx.send(true);
         });
     }
 
