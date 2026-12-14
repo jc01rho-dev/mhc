@@ -15,7 +15,7 @@ pub const THREAD_MESSAGE_MAX_BYTES: usize = 32_768;
 
 const DELIVERY_MODES: [&str; 3] = ["auto", "steer", "follow_up"];
 
-const KNOWN_FIELDS: [&str; 14] = [
+const KNOWN_FIELDS: [&str; 15] = [
     "thread",
     "device",
     "alias",
@@ -24,6 +24,7 @@ const KNOWN_FIELDS: [&str; 14] = [
     "worktree",
     "fork_from",
     "skills",
+    "metadata",
     "model",
     "reasoning",
     "permission_preset",
@@ -59,7 +60,7 @@ const MEANT: &[(&str, &[&str])] = &[
 ];
 
 /// A `thread_create` call's arguments, checked against `ThreadCreateParams`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThreadCreateInput {
     pub thread: Option<String>,
     pub device: Option<String>,
@@ -69,6 +70,8 @@ pub struct ThreadCreateInput {
     pub worktree: Option<WorktreeRequest>,
     pub fork_from: Option<String>,
     pub skills: Option<Vec<String>>,
+    /// One JSON value stored with the new thread (at most 4 KB as JSON; checked in `control/create.rs`).
+    pub metadata: Option<Value>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub permission_preset: Option<String>,
@@ -263,6 +266,11 @@ impl ThreadCreateInput {
             worktree: worktree(object)?,
             fork_from: text(object, "fork_from", 0, usize::MAX)?,
             skills: skills(object)?,
+            // `"metadata": null` is no metadata, like a missing field, so it never stores a null value.
+            metadata: object
+                .get("metadata")
+                .filter(|value| !value.is_null())
+                .cloned(),
             model: text(object, "model", 3, usize::MAX)?,
             reasoning: one_of(object, "reasoning", &THINKING_LEVELS)?,
             permission_preset: one_of(object, "permission_preset", PERMISSION_PRESETS)?,
@@ -395,6 +403,12 @@ pub fn thread_create_parameters() -> Value {
     );
     put("skills", skills_property());
     put(
+        "metadata",
+        json!({
+            "description": "One JSON value stored with the new thread and shown by thread_read (tool.thread_read() in an eval cell); omo never reads it. At most 4096 bytes as JSON; a larger value is refused metadata_too_large and nothing is created. Only for a new thread.",
+        }),
+    );
+    put(
         "model",
         string_property(
             "Model the new thread runs on, as an exact provider/id of the device it is created on (listed by thread_set_model, which is tool.thread_set_model() in an eval cell); the session is created on it, and a model that device cannot run refuses the create with model_not_found and opens nothing. Default: that device's own default. Only for a new thread.",
@@ -502,6 +516,16 @@ mod tests {
     }
 
     #[test]
+    fn a_null_metadata_is_no_metadata_and_a_value_is_kept() {
+        let absent = ThreadCreateInput::parse(&json!({ "name": "x", "metadata": null }))
+            .expect("null metadata parses");
+        assert_eq!(absent.metadata, None);
+        let kept = ThreadCreateInput::parse(&json!({ "name": "x", "metadata": { "role": "qa" } }))
+            .expect("metadata parses");
+        assert_eq!(kept.metadata, Some(json!({ "role": "qa" })));
+    }
+
+    #[test]
     fn a_brief_passed_as_message_is_refused_naming_prompt() {
         let refused = ThreadCreateInput::parse(&json!({ "name": "x", "message": "build it" }))
             .expect_err("refused");
@@ -509,7 +533,7 @@ mod tests {
         let details = refused.details.expect("details");
         assert_eq!(details["field"], "message");
         assert_eq!(details["suggestion"], "prompt");
-        assert_eq!(details["accepted"].as_array().map(Vec::len), Some(14));
+        assert_eq!(details["accepted"].as_array().map(Vec::len), Some(15));
         assert!(refused.message.contains("did you mean \"prompt\""));
     }
 

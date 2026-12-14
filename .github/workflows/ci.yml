@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, "verify/**"]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 concurrency:
@@ -35,14 +36,24 @@ env:
   # the PINS.md row.
 
 jobs:
+  # Lightweight checks run first in every run: under runner-queue pressure they
+  # used to wait as long as the heavy jobs. Heavy jobs start once deny and pins
+  # pass; license-audit and sync-script do not gate them (their own jobs still
+  # report, in parallel). deny and pins are required status checks on main, so
+  # a red there blocks the merge directly; the all-checks gate below also fails
+  # unless both passed, so a skipped heavy job can never read as green.
   clippy:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    needs: [deny, pins]
+    if: ${{ !cancelled() && needs.deny.result == 'success' && needs.pins.result == 'success' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           cache-key: clippy
+          need-senpi: "false"
+          need-search-tools: "false"
       - name: cargo fmt
         run: cargo fmt --all --check
       - name: cargo clippy
@@ -54,11 +65,15 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    needs: [deny, pins]
+    if: ${{ !cancelled() && needs.deny.result == 'success' && needs.pins.result == 'success' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
           cache-key: build
+          need-senpi: "false"
+          need-search-tools: "false"
       - name: build mhc binary
         run: cargo build -p maho-cli --locked
       - name: disk usage
@@ -70,6 +85,8 @@ jobs:
   mit-profile:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    needs: [deny, pins]
+    if: ${{ !cancelled() && needs.deny.result == 'success' && needs.pins.result == 'success' }}
     env:
       CARGO_DENY_VERSION: "0.20.2"
     steps:
@@ -139,6 +156,8 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    needs: [deny, pins]
+    if: ${{ !cancelled() && needs.deny.result == 'success' && needs.pins.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -278,4 +297,21 @@ jobs:
         run: git clone --filter=blob:none https://github.com/code-yeongyu/senpi.git /tmp/senpi
       - name: check pins
         run: bun tools/check-pins.mjs --ancestry /tmp/senpi
+
+  # Fails unless deny and pins passed, so a skipped heavy job (denied by its
+  # needs gate) can never satisfy a required check by being skipped.
+  light-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [deny, pins]
+    if: ${{ always() }}
+    steps:
+      - name: gate
+        run: |
+          if [ "${{ needs.deny.result }}" = "success" ] && [ "${{ needs.pins.result }}" = "success" ]; then
+            echo "light checks passed"
+          else
+            echo "light checks did not pass: deny=${{ needs.deny.result }} pins=${{ needs.pins.result }}" >&2
+            exit 1
+          fi
 

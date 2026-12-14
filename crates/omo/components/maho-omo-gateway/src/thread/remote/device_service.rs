@@ -106,6 +106,28 @@ fn listing_names_device(
             .is_some_and(|states| states.contains_key(device))
 }
 
+/// The engine record one remote send carries over the relay: `steer` names its turn, and a sub-session notice
+/// (#15221 row 25) rides as `notice`, which the receiving device's service hands its consumer with the record.
+pub fn engine_record(
+    kind: &str,
+    message: &str,
+    turn_id: Option<i64>,
+    notice: Option<&str>,
+) -> Value {
+    let mut record = json!({ "type": kind, "message": message });
+    if let Some(map) = record.as_object_mut() {
+        if kind == "steer"
+            && let Some(turn_id) = turn_id
+        {
+            map.insert("expectedTurnId".into(), Value::String(turn_id.to_string()));
+        }
+        if let Some(notice) = notice {
+            map.insert("notice".into(), Value::String(notice.to_owned()));
+        }
+    }
+    record
+}
+
 /// #14358: a command the other device refused `attach_required` ran nothing there: this device's attach is dropped and
 /// made again, and the record is sent once more; a second refusal is the answer.
 async fn command_reattaching(
@@ -254,14 +276,7 @@ async fn send(
         };
 
         let build_record = |kind: &str, turn_id: Option<i64>| -> Value {
-            let mut record = json!({ "type": kind, "message": message });
-            if kind == "steer"
-                && let Some(turn_id) = turn_id
-                && let Some(map) = record.as_object_mut()
-            {
-                map.insert("expectedTurnId".into(), Value::String(turn_id.to_string()));
-            }
-            record
+            engine_record(kind, &message, turn_id, options.notice.as_deref())
         };
 
         let mut outcome = match command_reattaching(

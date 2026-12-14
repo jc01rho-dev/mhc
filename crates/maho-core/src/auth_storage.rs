@@ -1577,6 +1577,54 @@ impl AuthStorage {
         }
     }
 
+    /// senpi#7407 `deleteLogin`: removes the provider's credential only while it still carries `login_id`, compared
+    /// under the store's write lock. `false` when the stored sign-in is another one (or none): nothing changed.
+    pub fn delete_login(&self, provider_id: &str, login_id: &str) -> Result<bool, String> {
+        // senpi#7815: a linked store is the owner's — `logout` refuses it, and so must this path, or a sign-out
+        // confirmed against the owner's sign-in would delete the owner's credential.
+        self.refuse_linked()?;
+        let mut cached = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        type Applied = ((AuthStorageData, bool), Option<String>);
+        let apply = |current: Option<&str>| -> Result<Applied, String> {
+            let (mut data, _, _) = Self::parse_storage_content(current)?;
+            if data
+                .get(provider_id)
+                .and_then(|credential| credential.get("loginId"))
+                .and_then(Value::as_str)
+                != Some(login_id)
+            {
+                return Ok(((data, false), None));
+            }
+            data.remove(provider_id);
+            let serialized = serialize_auth_data(&data);
+            Ok(((data, true), Some(serialized)))
+        };
+        let outcome = match &self.storage {
+            AuthStorageBackend::File(backend) => backend.with_lock(apply),
+            AuthStorageBackend::InMemory(backend) => backend.with_lock(apply),
+        };
+        match outcome {
+            Ok((data, deleted)) => {
+                *cached = data;
+                drop(cached);
+                if deleted {
+                    self.remove_runtime_api_key(provider_id);
+                }
+                Ok(deleted)
+            }
+            Err(error) => {
+                self.errors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(error.clone());
+                Err(error)
+            }
+        }
+    }
+
     /// Atomically appends a completed OAuth login to the provider's credential pool.
     /// The receipt is returned only after the serialized auth.json write succeeds.
     pub async fn append_oauth_account(
@@ -1883,10 +1931,30 @@ impl AuthStorage {
         Ok(results)
     }
 
+    /// `login` with this installation's device id handed to the flow (senpi#7133: Sign in with ChatGPT names it
+    /// over RPC as the TUI does, instead of failing with "requires a device ID").
+    pub async fn login_with_device_id(
+        &self,
+        provider_id: &str,
+        callbacks: Arc<dyn OAuthLoginCallbacks>,
+        device_id: Option<String>,
+    ) -> Result<(), String> {
+        self.login_inner(provider_id, callbacks, device_id).await
+    }
+
     pub async fn login(
         &self,
         provider_id: &str,
         callbacks: Arc<dyn OAuthLoginCallbacks>,
+    ) -> Result<(), String> {
+        self.login_inner(provider_id, callbacks, None).await
+    }
+
+    async fn login_inner(
+        &self,
+        provider_id: &str,
+        callbacks: Arc<dyn OAuthLoginCallbacks>,
+        device_id: Option<String>,
     ) -> Result<(), String> {
         let dynamic = self
             .extension_oauth_providers
@@ -1904,17 +1972,29 @@ impl AuthStorage {
         let signal = callbacks
             .signal()
             .unwrap_or_else(|| AbortController::new().signal());
-        let interaction = ProviderAuthInteraction::new(
-            signal.clone(),
-            Arc::new(LegacyInteraction { callbacks, signal }),
-        );
+        let interaction = match device_id {
+            Some(device_id) => ProviderAuthInteraction::new(
+                signal.clone(),
+                Arc::new(LegacyInteraction {
+                    callbacks,
+                    signal: signal.clone(),
+                }),
+            )
+            .with_device_id(device_id),
+            None => ProviderAuthInteraction::new(
+                signal.clone(),
+                Arc::new(LegacyInteraction { callbacks, signal }),
+            ),
+        };
         let before = self.get(provider_id);
         let credential = oauth
             .login(&interaction)
             .await
             .map_err(|err| err.to_string())?;
-        let val =
-            serde_json::to_value(Credential::OAuth(credential)).map_err(|err| err.to_string())?;
+        // senpi#7407: every sign-in stores a fresh `loginId`, as `login_api_key` does, so `get_auth_providers`
+        // carries one on OAuth rows too and `logout { expectedLoginId }` can confirm it.
+        let credential = maho_ai::auth::pool::login_id::stamp_login(Credential::OAuth(credential));
+        let val = serde_json::to_value(credential).map_err(|err| err.to_string())?;
         self.set(provider_id, Some(val))?;
         if let Some(auth_path) = self.auth_path.as_deref()
             && let Some(parent) = Path::new(auth_path).parent()

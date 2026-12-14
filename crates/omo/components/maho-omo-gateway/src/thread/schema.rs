@@ -402,6 +402,22 @@ pub static GATEWAY_MIGRATIONS: &[&[&str]] = &[
         "ALTER TABLE deliveries ADD COLUMN reserved_turn_epoch INTEGER",
         "ALTER TABLE session_meta ADD COLUMN turn_epoch_issued INTEGER",
     ],
+    // v18 (#15221 row 25): the sub-session ledger. A creation row names the devices of both ends (hints only: rows are
+    // keyed by durable ids, so a store restored under a new device id still resolves) and the opener it was handed over
+    // from; the opener's device and the hosting device each hold the row. `thread_metadata` is one opaque JSON value per
+    // thread, at most 4 KB, which the product stores and never reads.
+    &[
+        "ALTER TABLE thread_creations ADD COLUMN creator_device TEXT",
+        "ALTER TABLE thread_creations ADD COLUMN created_device TEXT",
+        "ALTER TABLE thread_creations ADD COLUMN handed_over_from TEXT",
+        "CREATE INDEX IF NOT EXISTS thread_creations_created ON thread_creations (created_durable_id, created_at)",
+        "CREATE TABLE IF NOT EXISTS thread_metadata (\n      durable_id TEXT PRIMARY KEY,\n      value_json TEXT NOT NULL CHECK (length(CAST(value_json AS BLOB)) <= 4096),\n      updated_by TEXT,\n      updated_at INTEGER NOT NULL\n    )",
+    ],
+    // v19 (#15221 row 25): which outside send's notice a session already passed on to its opener, so a repeat or a cycle of
+    // openers ends. Its own step, after the ledger's: a store that reached v18 gains only this table.
+    &[
+        "CREATE TABLE IF NOT EXISTS subsession_notices (\n      durable_id TEXT NOT NULL,\n      notice_id TEXT NOT NULL,\n      seen_at INTEGER NOT NULL,\n      PRIMARY KEY (durable_id, notice_id)\n    )",
+    ],
 ];
 
 /// Migration indexes (0-based) that rebuild a table to widen a CHECK, with the table they rebuild: `migrate` runs them
@@ -419,10 +435,12 @@ pub fn gateway_table_rebuild(index: usize) -> Option<&'static str> {
 /// Per migration (same index as `GATEWAY_MIGRATIONS`): the oldest gateway schema whose code may keep reading and writing
 /// a store this step has reached (omo#14382). Steps up to v14 predate the floor and claim nothing beyond their own
 /// version; v15 widens `mode_effective` with `start`, which a v14 reader reports as the lane name it is, and v16 adds the
-/// nullable `collapse_key`, which v14 writers leave NULL. Only a binary that reads the floor relies on it: binaries
+/// nullable `collapse_key`, which v14 writers leave NULL. v18 adds nullable creation columns and a table older code never
+/// reads, and v19 a table only the notice walk reads. Only a binary that reads the floor relies on it: binaries
 /// released before it refuse every store newer than their own schema whatever floor it carries.
-const GATEWAY_READER_FLOORS: [i64; 17] =
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14];
+const GATEWAY_READER_FLOORS: [i64; 19] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, 14,
+];
 
 /// The `gateway_meta` key the reader floor is stored under.
 pub const GATEWAY_READER_FLOOR_KEY: &str = "reader_floor";
@@ -453,6 +471,8 @@ pub const GATEWAY_TABLES: &[&str] = &[
     "extension_schema",
     "extension_objects",
     "thread_creations",
+    "thread_metadata",
+    "subsession_notices",
     "extension_registrations",
     "toolkit_replay_receipts",
     "woken_sessions",
@@ -468,7 +488,7 @@ mod tests {
 
     #[test]
     fn every_step_is_non_empty_and_the_count_is_the_supported_version() {
-        assert_eq!(GATEWAY_MIGRATIONS.len(), 17);
+        assert_eq!(GATEWAY_MIGRATIONS.len(), 19);
         for (index, step) in GATEWAY_MIGRATIONS.iter().enumerate() {
             assert!(!step.is_empty(), "step {index} is empty");
         }
@@ -476,6 +496,8 @@ mod tests {
         assert_eq!(gateway_table_rebuild(14), Some("deliveries"));
         assert_eq!(gateway_table_rebuild(15), None);
         assert_eq!(gateway_table_rebuild(16), None);
+        assert_eq!(gateway_table_rebuild(17), None);
+        assert_eq!(gateway_table_rebuild(18), None);
     }
 
     #[test]
@@ -486,17 +508,19 @@ mod tests {
             .collect();
         assert_eq!(
             floors,
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14]
+            vec![
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14, 14
+            ]
         );
     }
 
     #[test]
     fn a_newer_store_is_refused_with_its_code() {
-        let error = GatewaySchemaVersionError::new(18, 17, "Gateway");
+        let error = GatewaySchemaVersionError::new(20, 19, "Gateway");
         assert_eq!(error.code(), "gateway_schema_too_new");
         assert_eq!(
             error.to_string(),
-            "Gateway schema 18 is newer than this binary's supported version 17."
+            "Gateway schema 20 is newer than this binary's supported version 19."
         );
     }
 }

@@ -40,7 +40,10 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
-# Mirrors the workspace lints with unsafe_code = "deny": windows_job.rs / windows_breakaway.rs call Win32 Job Object APIs.
+# Cargo will not inherit workspace lints and override one in the same manifest, so the workspace lint
+# set is restated here with only unsafe_code relaxed to deny: `group_ownership.rs`'s macOS libproc probe and
+# `windows_job.rs` / `windows_breakaway.rs` call FFI under a module-scoped allow. `scripts/check-workspace-lints.py`
+# fails when the workspace lint set changes without this restatement following it.
 [lints.rust]
 unsafe_code = "deny"
 
