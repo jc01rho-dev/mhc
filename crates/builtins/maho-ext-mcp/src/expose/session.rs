@@ -155,16 +155,9 @@ async fn build_catalog(
     let timeout = request_timeout(server);
     if let Some(cached) = &entry.cached_catalog {
         let client = entry.connection.client().ok();
-        let modern = cached.modern
-            || client
-                .as_ref()
-                .is_some_and(|client| crate::modern::request::is_modern_mcp_client(client));
         return cached
             .tools
             .iter()
-            .filter(|tool| {
-                !modern || crate::modern::tool_schema::has_supported_modern_tool_schemas(tool)
-            })
             .map(|tool| catalog_entry(entry, server, settings, tool, timeout, client.clone()))
             .collect();
     }
