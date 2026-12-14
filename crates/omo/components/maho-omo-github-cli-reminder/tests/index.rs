@@ -30,6 +30,7 @@ fn with_enabled(enabled: bool) -> ExtensionApi {
 fn tool_result(tool_name: &str, input: JsonValue) -> ExtensionEvent {
     ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "tc-1".into(),
+        parent_tool_call_id: None,
         tool_name: tool_name.into(),
         input,
         content: vec![ToolContent::text("ok")],

@@ -1394,8 +1394,35 @@ async fn run_prompt_command(
                 error_data,
             ));
         }
+        if let Err(error) = &result
+            && let Some(response) = usage_limit_refusal_response(session, command, "prompt", error)
+        {
+            return Some(response);
+        }
         Some(command_response(session, command, "prompt", result))
     }
+}
+/// senpi#7843/#7870: a refusal no account can serve answers its `errorCode`, and the reset the provider stated
+/// as `errorData.resetsAt` when there is one, so a client can tell a definite refusal from a lost frame and say
+/// when the limit lifts.
+fn usage_limit_refusal_response(
+    session: &AgentSession,
+    command: &RpcCommand,
+    kind: &str,
+    error: &str,
+) -> Option<RpcResponse> {
+    let refusal = session.usage_limit_refusal_for(error)?;
+    let error_data = refusal
+        .resets_at
+        .map(|resets_at| serde_json::json!({ "resetsAt": resets_at }));
+    Some(command_response_coded(
+        session,
+        command,
+        kind,
+        Err(error.to_owned()),
+        Some(maho_core::retry_fallback::usage_limit::AccountUsageLimitRefusal::CODE),
+        error_data,
+    ))
 }
 fn command_response(
     session: &AgentSession,
@@ -1612,13 +1639,22 @@ async fn handle_session_command_with_sink(
                 Ok(None)
             });("set_thinking_level",result)
         },
-        RpcCommandBody::Compact{custom_instructions}=>("compact",session.compact(custom_instructions.as_deref()).await.map(|result|{
-            let mut value=serde_json::json!({"summary":result.summary,"firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before});
-            if let Some(tokens)=result.estimated_tokens_after{value["estimatedTokensAfter"]=tokens.into();}
-            if let Some(usage)=result.usage{value["usage"]=serde_json::json!(usage);}
-            if let Some(details)=result.details{value["details"]=details;}
-            Some(value)
-        })),
+        RpcCommandBody::Compact{custom_instructions}=>("compact",{
+            let result=session.compact(custom_instructions.as_deref()).await;
+            // senpi#7843/#7870: a usage-limit refusal answers its code and the stated reset, not a bare failure.
+            if let Err(error)=&result
+                && let Some(response)=usage_limit_refusal_response(session,command,"compact",error)
+            {
+                return Some(response);
+            }
+            result.map(|result|{
+                let mut value=serde_json::json!({"summary":result.summary,"firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before});
+                if let Some(tokens)=result.estimated_tokens_after{value["estimatedTokensAfter"]=tokens.into();}
+                if let Some(usage)=result.usage{value["usage"]=serde_json::json!(usage);}
+                if let Some(details)=result.details{value["details"]=details;}
+                Some(value)
+            })
+        }),
         RpcCommandBody::GetAvailableModels=>{let models=session.model_registry().get_available().into_iter().map(|model|{let mut value=serde_json::json!(model);value["supportedThinkingLevels"]=serde_json::json!(maho_core::thinking_levels::get_supported_thinking_levels(&model));value}).collect::<Vec<_>>();("get_available_models",Ok(Some(serde_json::json!({"models":models}))))},
         RpcCommandBody::SetModel{provider,model_id}=>{
             let model=session.model_registry().get_available().into_iter().find(|model|&model.provider==provider&&&model.id==model_id);
@@ -2773,9 +2809,10 @@ impl RpcConnectionHandler {
             mode: Some(maho_ext_api::ExtensionMode::Rpc),
             on_error: Some(std::sync::Arc::new(
                 move |error: &maho_ext_api::ExtensionError| {
-                    (sink)(
-                        serde_json::json!({"type":"extension_error","extensionPath":error.extension_path,"event":error.event,"error":error.error}),
-                    );
+                    (sink)(crate::extension_error_event::extension_error_event(
+                        error,
+                        &maho_core::extensions::error_notice::display_debug_log_path(),
+                    ));
                 },
             )),
             shutdown_handler: Some(std::sync::Arc::new(move || match &shutdown_handler {
@@ -6289,6 +6326,98 @@ mod client_message_id_wire_tests {
                 client_message_id, ..
             } => assert_eq!(client_message_id.as_deref(), Some("sl:C1:1.3")),
             other => panic!("expected a steer, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod usage_limit_refusal_tests {
+    use super::*;
+
+    fn command(kind: &str) -> RpcCommand {
+        // `prompt` requires a message; `compact`'s only field is optional.
+        let body = match kind {
+            "prompt" => serde_json::json!({"id":"ul","type":kind,"message":"hi"}),
+            _ => serde_json::json!({"id":"ul","type":kind}),
+        };
+        serde_json::from_value(body).expect("command decodes")
+    }
+
+    /// senpi#7843 (row 128) and senpi#7870 (row 22): a refusal no account can serve answers
+    /// `errorCode: "account_usage_limit"`, and the reset the provider stated as `errorData.resetsAt`
+    /// so a client tells a definite refusal from a lost frame and says when the limit lifts.
+    #[tokio::test]
+    async fn a_usage_limit_refusal_answers_its_code_and_the_stated_reset() {
+        let session = new_session_tests::session();
+        let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+        // The refusal a turn ended on, recorded with its stated instant.
+        let recorded = session
+            .record_usage_limit_refusal(advice, Some(1_800_000_000_000.0))
+            .expect("the advice is a usage-limit refusal");
+        assert_eq!(recorded.resets_at, Some(1_800_000_000_000));
+        for kind in ["prompt", "compact"] {
+            let response = serde_json::to_value(
+                usage_limit_refusal_response(&session, &command(kind), kind, advice)
+                    .expect("a typed refusal"),
+            )
+            .expect("wire");
+            assert_eq!(response["success"], false, "{response}");
+            assert_eq!(response["command"], kind);
+            assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+            assert_eq!(
+                response["errorData"]["resetsAt"], 1_800_000_000_000i64,
+                "{response}"
+            );
+            assert_eq!(response["error"], advice);
+        }
+        // The same advice with no stated instant: the code still travels, the data does not.
+        let session = new_session_tests::session();
+        let guessed = "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+        let response = serde_json::to_value(
+            usage_limit_refusal_response(&session, &command("prompt"), "prompt", guessed)
+                .expect("a typed refusal"),
+        )
+        .expect("wire");
+        assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+        // A guessed hold states no instant, so `errorData` is absent rather than an empty object.
+        assert!(
+            response["errorData"].is_null()
+                && !response.as_object().unwrap().contains_key("errorData"),
+            "{response}"
+        );
+        // An unrelated failure keeps its bare response.
+        assert!(
+            usage_limit_refusal_response(
+                &session,
+                &command("prompt"),
+                "prompt",
+                "Authentication failed for \"faux\"."
+            )
+            .is_none()
+        );
+    }
+
+    /// A refusal read from the advice text alone answers in the text verbatim: `message == error` holds, so a
+    /// client comparing the two never sees a re-phrased advice (senpi#7870).
+    #[tokio::test]
+    async fn a_text_only_refusal_carries_the_text_verbatim() {
+        let session = new_session_tests::session();
+        for advice in [
+            "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.",
+            "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.",
+        ] {
+            let response = serde_json::to_value(
+                usage_limit_refusal_response(&session, &command("prompt"), "prompt", advice)
+                    .expect("the advice names the refusal"),
+            )
+            .expect("wire");
+            assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+            assert_eq!(response["error"], advice, "{response}");
+            // The text alone states no instant, so no data rides along.
+            assert!(
+                !response.as_object().unwrap().contains_key("errorData"),
+                "{response}"
+            );
         }
     }
 }

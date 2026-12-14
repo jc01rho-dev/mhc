@@ -48,7 +48,8 @@ pub use files::automount_realpath::{
 };
 pub use files::automount_trigger::{
     AutomountTriggerGuard, AutomountTriggerLookup, ReadMountViewFn, answer_automount_triggers_from,
-    automount_trigger_path, create_automount_trigger_lookup, realpath_under_automount,
+    automount_trigger_path, automount_trigger_path_sync, create_automount_trigger_lookup,
+    darwin_default_mount_view, default_trigger_view, realpath_under_automount,
 };
 pub use files::bounded_realpath::{
     RESOLUTION_DEADLINE, RESOLUTION_DEADLINE_MS, ResolutionTimedOut,
@@ -61,6 +62,9 @@ pub use files::mount_table::{
     unmounted_automount_path,
 };
 pub use files::path_lock::{FileMutationLock, acquire_file_mutation_lock, mutation_queue_key};
+pub use files::privacy_protected::{
+    ProtectedDirs, WalkGuard, current_privacy_protected_dirs, privacy_protected_dirs, walk_guard,
+};
 pub use files::realpath_without_open::{realpath_without_open, realpath_without_open_strict};
 pub use limits::{DEFAULT_LIMITS, Limits};
 pub use local::{LocalMachineOpsOptions, MachineOps, create_local_machine_ops};

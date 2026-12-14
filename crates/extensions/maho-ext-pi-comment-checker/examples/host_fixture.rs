@@ -130,6 +130,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let event = ToolResultEvent {
         tool_call_id: "write-1".into(),
+        parent_tool_call_id: None,
         tool_name: "write".into(),
         input: serde_json::json!({"path":file,"content":text}),
         content: vec![ToolContent::text("write completed")],
@@ -214,6 +215,7 @@ mod tests {
         let original = ToolContent::text("original output");
         let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
             tool_call_id: "call".into(),
+            parent_tool_call_id: None,
             tool_name: tool.into(),
             input,
             content: vec![original.clone()],

@@ -85,6 +85,7 @@ async fn test_no_markers_provided_defaults_to_empty_and_does_not_format() {
 
     let event = ToolResultEvent {
         tool_call_id: "1".into(),
+        parent_tool_call_id: None,
         tool_name: "write".into(),
         input: json!({ "filePath": "a.ts" }),
         content: vec![],
