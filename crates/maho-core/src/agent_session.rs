@@ -24845,9 +24845,13 @@ impl AgentSession {
     }
 
     /// Marks this generation as having started its `session_shutdown` (senpi `shutdownStarted = true`), so a later
-    /// `dispose()` / retirement does not start a second one for the same generation.
+    /// `dispose()` / retirement does not start a second one for the same generation. A session with no bound runner yet
+    /// (generation 0) marks nothing: the first runner it binds still gets its own delivery.
     fn mark_session_shutdown_started(&self) {
-        let epoch = self.extension_runner_epoch.load(Ordering::SeqCst).max(1);
+        let epoch = self.extension_runner_epoch.load(Ordering::SeqCst);
+        if epoch == 0 {
+            return;
+        }
         let mut started = self.session_shutdown_started_epoch.load(Ordering::SeqCst);
         while started < epoch {
             match self.session_shutdown_started_epoch.compare_exchange(
@@ -24873,10 +24877,14 @@ impl AgentSession {
             let guard = self.extension_runner.lock().await;
             (
                 guard.clone(),
-                self.extension_runner_epoch.load(Ordering::SeqCst).max(1),
+                self.extension_runner_epoch.load(Ordering::SeqCst),
             )
         };
-        runner.as_ref()?;
+        // No bound runner, or a generation 0 that never had one: nothing to deliver to.
+        let runner = runner?;
+        if epoch == 0 {
+            return None;
+        }
         let mut started = self.session_shutdown_started_epoch.load(Ordering::SeqCst);
         loop {
             if started >= epoch {
@@ -24888,7 +24896,7 @@ impl AgentSession {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
-                Ok(_) => return runner,
+                Ok(_) => return Some(runner),
                 Err(actual) => started = actual,
             }
         }
