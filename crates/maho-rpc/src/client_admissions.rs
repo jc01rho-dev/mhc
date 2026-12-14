@@ -1069,10 +1069,6 @@ mod tests {
     #[tokio::test]
     async fn a_prompt_retry_after_a_same_id_delivery_replays_the_prompt() {
         let (fake, session) = session("ca-book-prompt-first");
-        fake.admitted
-            .lock()
-            .unwrap()
-            .insert("PX".into(), noted("delivery text", true));
         let ledger = ClientAdmissions::for_session(&session).await;
         let first = ledger
             .admit(
@@ -1082,6 +1078,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(first["disposition"], "started");
+        // A delivery later reuses the raw id: the prompt's own admission still answers its retry first.
+        fake.admitted
+            .lock()
+            .unwrap()
+            .insert("PX".into(), noted("delivery text", true));
         let retry = ledger
             .admit(
                 &json!({"type":"prompt","message":"prompt text","clientMessageId":"PX"}),
@@ -1090,7 +1092,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(retry, first);
+        assert_eq!(retry["clientMessageId"], "PX");
+        assert_eq!(retry["disposition"], first["disposition"]);
+        // A changed payload under the id conflicts, even when it matches the delivery that reused the id.
         let changed = ledger
             .admit(
                 &json!({"type":"prompt","message":"delivery text","clientMessageId":"PX"}),

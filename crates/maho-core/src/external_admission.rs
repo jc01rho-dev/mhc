@@ -1099,6 +1099,28 @@ mod id_space_tests {
         );
         admission.observe_refused(&delivery_message(&input), "refused".into());
         assert_eq!(admission.delivery_note("R"), None);
+        assert!(
+            !admission
+                .ledger
+                .lock()
+                .expect("ledger")
+                .notes
+                .contains_key("rpc:local/R"),
+            "a refused delivery takes its note with it"
+        );
+        {
+            // The ledger lets the id go (a settled run clears its failures), and a release path that does not
+            // touch notes has left a stale one behind.
+            let mut ledger = admission.ledger.lock().expect("ledger");
+            ledger.failed.clear();
+            ledger.notes.insert(
+                "rpc:local/R".into(),
+                DeliveryNote {
+                    digest: message_digest("stale", None),
+                    started: true,
+                },
+            );
+        }
 
         assert_eq!(
             admit_text(&admission, "rpc:local/R", "second", true)["kind"],
