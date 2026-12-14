@@ -1038,6 +1038,22 @@ pub enum ProviderDiagnosticCategory {
     Unknown,
 }
 
+impl ProviderDiagnosticCategory {
+    /// The serde wire value (`snake_case`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::RateLimit => "rate_limit",
+            Self::Quota => "quota",
+            Self::ContextLimit => "context_limit",
+            Self::InvalidRequest => "invalid_request",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::Network => "network",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderDiagnosticEvidence {
@@ -1281,6 +1297,16 @@ fn finish_provider_diagnostic(value: &ProviderDiagnostic) -> Option<ProviderDiag
 pub enum UsageLimitScope {
     Account,
     Model,
+}
+
+impl UsageLimitScope {
+    /// The wire value (`model` binds one model, `account` the whole provider).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Model => "model",
+        }
+    }
 }
 
 /// Redaction-safe cause: a provider limit projected as user-facing advice, or a model id its route

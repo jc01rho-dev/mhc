@@ -997,6 +997,75 @@ fn session_switch_failure(
         },
     }
 }
+/// The `account_remove` success data for an already-committed removal: `{ next }` when the next account could be
+/// named, and no data when `next` is unnamed or its lookup failed (senpi#7912 review: the lookup is best-effort).
+fn account_remove_data(
+    next: Result<Option<serde_json::Value>, String>,
+) -> Option<serde_json::Value> {
+    next.ok()
+        .flatten()
+        .map(|next| serde_json::json!({ "next": next }))
+}
+/// senpi#7912 `nextAccountAfterRemoval`: what `account_remove` names as taking over the session's next turn on
+/// `provider`: `Some({ name })`, `Some(null)` when no remaining account could serve it, or `None` when the provider's
+/// own lane picks among several accounts per request, so nothing can be named ahead of it.
+async fn account_remove_next(
+    session: &AgentSession,
+    provider: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    use maho_core::model_runtime::SessionNextAccount;
+    let registry = session.model_registry();
+    let repository = maho_core::credential_pool::state_store::CredentialSlotRepository::new(
+        &maho_core::credential_pool::state_store::credential_pool_state_path(&session.agent_dir()),
+    );
+    // A failure listing the remaining accounts (broken pool sidecar) must not fail the removal that already
+    // committed: the caller treats any error here as "no next named" (senpi#7912 review).
+    let remaining = match maho_core::credential_accounts::get_credential_accounts(
+        &registry.auth_storage,
+        provider,
+        &|key| std::env::var(key).ok(),
+        &repository,
+        maho_ai::utils::diagnostics::now_ms().max(0) as u64,
+    )
+    .await
+    {
+        Ok(remaining) => remaining,
+        Err(error) => return Err(error),
+    };
+    if remaining.is_empty() {
+        return Ok(Some(serde_json::Value::Null));
+    }
+    // A single stored account is what the request authenticates as when the stream no longer rotates; a single
+    // blocked one leaves no account that could serve the next turn, so it answers `next: null` like an empty pool.
+    let only = match remaining.as_slice() {
+        [account] if !account.blocked => Some(serde_json::json!({"name":account.name})),
+        [_account] => Some(serde_json::Value::Null),
+        _ => None,
+    };
+    let current = session.model();
+    let model = if current.provider == provider {
+        Some(current)
+    } else {
+        registry
+            .get_all()
+            .into_iter()
+            .find(|model| model.provider == provider)
+    };
+    let Some(model) = model else {
+        return Ok(only);
+    };
+    Ok(
+        match session
+            .model_runtime()
+            .session_next_account(&model, &session.session_id())
+            .await?
+        {
+            SessionNextAccount::Account(name) => Some(serde_json::json!({"name":name})),
+            SessionNextAccount::NoAccount => Some(serde_json::Value::Null),
+            SessionNextAccount::NotRotated => only,
+        },
+    )
+}
 fn coded_error(command: &RpcCommand, kind: &str, error: String, code: &str) -> RpcResponse {
     RpcResponse {
         id: command.id.clone(),
@@ -1670,6 +1739,8 @@ async fn handle_session_command_with_sink(
                 // senpi connection-handler.ts `get_auth_providers`: `...storedKeyHint(...)` and `...(origin ? { origin } : {})`.
                 if let Some(hint)=maho_core::verify_api_key::stored_key_hint(auth_type,registry.auth_storage.get(&info.id).as_ref()){provider["keyHint"]=hint.into();}
                 if let Some(origin)=registry.get_provider_origin(&info.id).and_then(|origin|serde_json::to_value(origin).ok()){provider["origin"]=origin;}
+                // senpi#7407: the stored sign-in's random, non-secret id, sent back as `logout.expectedLoginId`.
+                if let Some(login_id)=registry.auth_storage.get(&info.id).as_ref().and_then(|credential|credential.get("loginId")).and_then(serde_json::Value::as_str){provider["loginId"]=login_id.into();}
                 provider
                 }).collect::<Vec<_>>())
             }).map_err(|error|error.to_string());
@@ -1681,6 +1752,7 @@ async fn handle_session_command_with_sink(
             let controller=maho_ai::utils::abort::AbortController::new();
             if let Some(previous)=active_logins.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(provider.clone(),controller.clone()){previous.abort(None);}
             let provider=provider.clone();let storage=session.model_registry().auth_storage.clone();let mut runtime=session.model_registry().model_runtime.clone();let active_logins=active_logins.clone();let event_sink=sink.clone();let ui=ui.unwrap_or_else(||std::sync::Arc::new(crate::connection_handler::RpcExtensionUi::new(event_sink.clone(),Default::default(),Default::default(),Vec::new())));
+            let agent_dir=session.agent_dir();
             tokio::spawn(async move{
                 let settled=maho_ai::utils::abort::AbortController::new();
                 let combined=maho_ai::utils::abort::AbortController::new();
@@ -1692,7 +1764,12 @@ async fn handle_session_command_with_sink(
                 let combined_for_settled=combined.clone();
                 let _settled_listener=settled_signal.add_abort_listener(move |_|combined_for_settled.abort(None));
                 let callbacks=std::sync::Arc::new(crate::login_prompts::RpcLoginPromptCallbacks::with_sink(combined_signal,provider.clone(),event_sink.clone(),ui));
-                let result=storage.login(&provider,callbacks).await;
+                // senpi#7133: a sign-in started over RPC names this installation, as the TUI does.
+                // senpi#7133 review: a device-ID I/O failure must not be masked as the flow's own
+                // "requires a device ID" refusal — name the cause in the terminal `auth_login_end`.
+                let device_id=maho_ai::cli::get_or_create_device_id_in(std::path::Path::new(&agent_dir));
+                let device_id=match device_id{Ok(device_id)=>Some(device_id),Err(error)=>{event_sink(serde_json::json!({"type":"auth_login_end","provider":provider,"success":false,"error":format!("could not create this installation's device ID: {error}")}));settled.abort(None);let mut logins=active_logins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);if logins.get(&provider).is_some_and(|current|current.signal().same_signal(&controller.signal())){logins.remove(&provider);}return;}};
+                let result=storage.login_with_device_id(&provider,callbacks,device_id).await;
                 if result.is_ok(){let _=runtime.refresh(Default::default()).await;}
                 if provider=="anthropic-subscription"&&result.is_ok(){maho_core::emit_provider_accounts_changed(&provider);}
                 let mut end=serde_json::json!({"type":"auth_login_end","provider":provider,"success":result.is_ok()});
@@ -1710,14 +1787,26 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::LoginApiKey{provider,key,region}=>{
             let registered=session.model_runtime().get_provider(provider);
-            let credential=crate::api_key_login_credential::api_key_login_credential(registered.as_deref(),key,region.as_deref()).await.and_then(|credential|serde_json::to_value(maho_ai::auth::types::Credential::ApiKey(credential)).map_err(|error|error.to_string()));
+            // Every sign-in stores a fresh `loginId` (senpi `stampLogin`), the id `get_auth_providers` shows (senpi#7407).
+            let credential=crate::api_key_login_credential::api_key_login_credential(registered.as_deref(),key,region.as_deref()).await.and_then(|credential|serde_json::to_value(maho_ai::auth::pool::login_id::stamp_login(maho_ai::auth::types::Credential::ApiKey(credential))).map_err(|error|error.to_string()));
             let result=credential.and_then(|credential|session.model_registry().auth_storage.set(provider,Some(credential)).map(|()|{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});None}));
             ("login_api_key",result)
         },
-        RpcCommandBody::Logout{provider}=>{
+        RpcCommandBody::Logout{provider,expected_login_id}=>{
+            let storage=&session.model_registry().auth_storage;
+            // senpi#7407: with `expectedLoginId` only that sign-in is signed out, compared under the store's write lock;
+            // any other stored sign-in (or none) is refused as `stale_login` and nothing changes.
             // senpi#7815: a sign-out of a linked store is refused with the `linked_signin` error code, so the
             // client re-reads and asks again elsewhere; other failures travel uncoded, as before.
-            match session.model_registry().auth_storage.logout(provider) {
+            let signed_out=match expected_login_id{
+                Some(expected)=>match storage.delete_login(provider,expected){
+                    Ok(false)=>return Some(coded_error(command,"logout",format!("The {provider} sign-in changed since it was shown; nothing was signed out"),"stale_login")),
+                    Ok(true)=>Ok(()),
+                    Err(error)=>Err(error),
+                },
+                None=>storage.logout(provider),
+            };
+            match signed_out {
                 Ok(())=>{let registry=session.model_registry();let mut runtime=registry.model_runtime.clone();tokio::spawn(async move{let _=runtime.refresh(Default::default()).await;});("logout",Ok(None))}
                 Err(error) if maho_core::linked_sign_in::is_linked_sign_in_refusal(&error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"logout".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error,error_code:Some(maho_core::linked_sign_in::LINKED_SIGN_IN_CODE.into()),error_data:default_error_data(session,"logout")}}),
                 Err(error)=>("logout",Err(error)),
@@ -1741,7 +1830,9 @@ async fn handle_session_command_with_sink(
         },
         RpcCommandBody::AccountRemove{provider,name}=>{
             match session.model_registry().remove_credential_account(provider,name,&session.agent_dir()).await {
-                Ok(())=>("account_remove",Ok(None)),
+                // senpi#7912: the removal already committed, so a failure to name the next account must not
+                // flip a successful removal into a failure — `next` is simply omitted (senpi#7912 review).
+                Ok(())=>("account_remove",Ok(account_remove_data(account_remove_next(session,provider).await))),
                 // Refused before anything was removed; the code lets a client tell why without reading the message
                 // (senpi#7900).
                 Err(error)=>match account_remove_refusal_code(&error) {
@@ -3457,16 +3548,9 @@ pub(crate) mod test_support {
     #[cfg(unix)]
     pub(crate) use crate::session_held::test_support::plant_foreign_holder;
 }
-/// The typed code of an `account_remove` refusal made before anything changed (senpi#7900): the account is not
-/// stored, or the environment owns it.
+/// The typed code of an `account_remove` refusal made before anything changed (senpi#7900, senpi#7815).
 fn account_remove_refusal_code(error: &str) -> Option<&'static str> {
-    if error.starts_with(maho_core::credential_accounts::CREDENTIAL_ACCOUNT_NOT_FOUND_PREFIX) {
-        Some("account_not_found")
-    } else if error.starts_with("Environment provider account cannot be removed: ") {
-        Some("env_account")
-    } else {
-        None
-    }
+    maho_core::credential_accounts::account_remove_refusal_code(error)
 }
 
 #[cfg(test)]
@@ -4643,9 +4727,17 @@ mod new_session_tests {
         assert_eq!(response["command"], "login_api_key");
         assert_eq!(response["success"], true);
         assert!(response.get("data").is_none());
+        // senpi#7407: every sign-in stores a fresh `loginId`; the rest of the credential is unchanged.
+        let stored = session.model_registry().auth_storage.get("fixture");
+        let login_id = stored
+            .as_ref()
+            .and_then(|credential| credential.get("loginId"))
+            .and_then(|login_id| login_id.as_str())
+            .expect("a login id is stamped");
+        assert!(uuid::Uuid::parse_str(login_id).is_ok(), "{login_id}");
         assert_eq!(
-            session.model_registry().auth_storage.get("fixture"),
-            Some(serde_json::json!({"type":"api_key","key":"secret"}))
+            stored,
+            Some(serde_json::json!({"type":"api_key","key":"secret","loginId":login_id}))
         );
     }
     #[tokio::test]
@@ -4751,13 +4843,21 @@ mod new_session_tests {
         )
         .unwrap();
         assert_eq!(ok["success"], true);
+        let credential = sess
+            .model_registry()
+            .auth_storage
+            .get("kimi-coding")
+            .expect("credential");
+        assert_eq!(credential["type"], "api_key");
+        assert_eq!(credential["key"], "sk-kimi-synthetic");
         assert_eq!(
-            sess.model_registry().auth_storage.get("kimi-coding"),
-            Some(serde_json::json!({
-                "type": "api_key",
-                "key": "sk-kimi-synthetic",
-                "env": { "KIMI_CODE_REGION": "global" }
-            }))
+            credential["env"],
+            serde_json::json!({ "KIMI_CODE_REGION": "global" })
+        );
+        assert!(
+            credential["loginId"]
+                .as_str()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
         );
     }
     #[tokio::test]
@@ -5072,6 +5172,24 @@ mod new_session_tests {
             Some("env_account")
         );
         assert_eq!(account_remove_refusal_code("disk full"), None);
+    }
+    /// senpi#7912 (review MEDIUM): a failed `next` lookup leaves the committed removal successful with `next`
+    /// omitted; a named or null `next` is carried as-is.
+    #[test]
+    fn account_remove_data_omits_next_when_its_lookup_fails() {
+        assert_eq!(
+            account_remove_data(Err("Is a directory (os error 21)".into())),
+            None
+        );
+        assert_eq!(account_remove_data(Ok(None)), None);
+        assert_eq!(
+            account_remove_data(Ok(Some(serde_json::Value::Null))),
+            Some(serde_json::json!({"next": null}))
+        );
+        assert_eq!(
+            account_remove_data(Ok(Some(serde_json::json!({"name":"b"})))),
+            Some(serde_json::json!({"next": {"name":"b"}}))
+        );
     }
     #[tokio::test]
     async fn account_reset_unblocks_named_account_and_validates_selectors() {
