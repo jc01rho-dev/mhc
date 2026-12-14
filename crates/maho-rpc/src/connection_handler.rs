@@ -1984,6 +1984,18 @@ async fn handle_session_command_with_sink(
                 Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"extension_request".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:error.message,error_code:error.code,error_data:default_error_data(session,"extension_request")}}),
             }}
         },
+        RpcCommandBody::ReadExtensionState{name,data,..}=>{
+            let name=name.trim();
+            if name.is_empty(){("read_extension_state",Err("Extension RPC request name cannot be empty".into()))}
+            else {
+                // A classic binding answers one session, so a `session`-scoped handler is always named here.
+                match session.extension_runner_read_observable(name,data.clone().unwrap_or(serde_json::Value::Null),true).await{
+                    Ok(value)=>("read_extension_state",Ok(Some(value))),
+                    // `unknown_observable_request` / `ambiguous_observable_request` travel as `errorCode`.
+                    Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"read_extension_state".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:error.message,error_code:error.code,error_data:default_error_data(session,"read_extension_state")}}),
+                }
+            }
+        },
         RpcCommandBody::SetClientInfo{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"set_client_info".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Success{data:None}}),
         RpcCommandBody::GetProtocolInfo=>{
             // Classic connection-handler `get_protocol_info`: the same identity as the multi host, `mode:"classic"`.
@@ -4692,6 +4704,44 @@ mod new_session_tests {
             response["error"],
             "Extension RPC request name cannot be empty"
         );
+    }
+    // senpi#7107: a classic binding answers `read_extension_state` for its one session; an empty name is
+    // refused, and a name nothing registered as observable is typed `unknown_observable_request`.
+    #[tokio::test]
+    async fn read_extension_state_refuses_empty_and_unobservable_names() {
+        let empty = serde_json::to_value(
+            handle_session_command(
+                &session(),
+                &serde_json::from_value(
+                    serde_json::json!({"id":"r1","type":"read_extension_state","name":"  "}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty["command"], "read_extension_state");
+        assert_eq!(empty["success"], false);
+        assert_eq!(empty["error"], "Extension RPC request name cannot be empty");
+        // This session has no extension runner bound, so the unknown name is refused by the reader itself.
+        let unknown = serde_json::to_value(
+            handle_session_command(
+                &session(),
+                &serde_json::from_value(serde_json::json!({
+                    "id":"r2",
+                    "type":"read_extension_state",
+                    "name":"probe.write",
+                    "observe":true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unknown["command"], "read_extension_state");
+        assert_eq!(unknown["success"], false);
     }
     #[tokio::test]
     async fn unserved_owner_memory_requests_are_typed_memory_unavailable() {

@@ -1464,6 +1464,25 @@ impl RpcClient {
         )
         .await
     }
+    /// Read an extension's observable state without attaching (senpi#7107 `readExtensionState`). Without
+    /// `session_id` the host's oldest loaded session answers, and only a handler registered with
+    /// `observe: "device"` may.
+    pub async fn read_extension_state(
+        &self,
+        name: &str,
+        data: Option<Value>,
+        session_id: Option<&str>,
+    ) -> RpcClientResult<Value> {
+        let mut request =
+            serde_json::json!({"type": "read_extension_state", "name": name, "observe": true});
+        if let Some(data) = data {
+            request["data"] = data;
+        }
+        if let Some(session_id) = session_id {
+            request["sessionId"] = session_id.into();
+        }
+        self.request_value(request, true).await
+    }
     /// Every provider the session can sign in to, with its auth status; never a credential (senpi#7900).
     pub async fn get_auth_providers(&self) -> RpcClientResult<Value> {
         self.request_value(serde_json::json!({"type": "get_auth_providers"}), true)

@@ -3140,6 +3140,84 @@ fn bus_panics_are_isolated_and_invalidation_unsubscribes() {
 }
 
 #[tokio::test]
+async fn observable_reads_reach_only_registered_observable_handlers() {
+    // senpi#7107 `read_observable_extension_state`: only a handler registered with `{ observe }` is
+    // reachable, the handler is called with no request context, and a `session`-scoped one needs a named
+    // session. Registration goes through the public API, so the scope proves the producer that stores it.
+    let probe = |reply: &'static str| -> ExtensionRpcRequestHandler {
+        Arc::new(move |data: JsonValue| {
+            Box::pin(async move { Ok(JsonValue::String(format!("{reply}:{data}"))) })
+        })
+    };
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("probe", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    api.rpc_handle_with_observe(
+        "probe.device",
+        probe("device"),
+        Some(ExtensionRpcObserveScope::Device),
+    )
+    .unwrap();
+    api.rpc_handle_with_observe(
+        "probe.session",
+        probe("session"),
+        Some(ExtensionRpcObserveScope::Session),
+    )
+    .unwrap();
+    // Registered without an observe scope: reached by `extension_request` only.
+    api.rpc_handle("probe.write", probe("write")).unwrap();
+    let runner = runner(vec![api.registered]);
+
+    // A device-scoped read answers without a named session.
+    assert_eq!(
+        runner
+            .read_observable_state("probe.device", JsonValue::Bool(true), false)
+            .await
+            .unwrap(),
+        JsonValue::String("device:true".into())
+    );
+    // A session-scoped one is refused when the host, not the caller, chose the session.
+    let unnamed = runner
+        .read_observable_state("probe.session", JsonValue::Null, false)
+        .await
+        .unwrap_err();
+    assert_eq!(unnamed.code.as_deref(), Some(OBSERVABLE_AMBIGUOUS_REQUEST));
+    // ... and answers the session it names.
+    assert_eq!(
+        runner
+            .read_observable_state("probe.session", JsonValue::Null, true)
+            .await
+            .unwrap(),
+        JsonValue::String("session:null".into())
+    );
+    // A handler not registered as observable, and an unknown name, are refused identically, so the read
+    // cannot be used to find the handlers only `extension_request` reaches.
+    for name in ["probe.write", "probe.missing"] {
+        assert_eq!(
+            runner
+                .read_observable_state(name, JsonValue::Null, true)
+                .await
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some(OBSERVABLE_UNKNOWN_REQUEST),
+            "{name}"
+        );
+    }
+    // The same names stay reachable through `extension_request`.
+    assert_eq!(
+        runner
+            .handle_rpc_request("probe.write", JsonValue::Null)
+            .await
+            .unwrap(),
+        JsonValue::String("write:null".into())
+    );
+}
+
+#[tokio::test]
 async fn rpc_requests_require_one_owner_and_an_active_runtime() {
     let mut a = extension("a", EventKind::AgentStart, none());
     a.rpc_handlers.insert(

@@ -1595,6 +1595,53 @@ impl ExtensionRunner {
             .and_then(|live| live.get(name).cloned())
             .or_else(|| extension.rpc_handlers.get(name).cloned())
     }
+    /// One extension's observe scope for `name`, live first, mirroring `extension_rpc_handler`.
+    fn extension_rpc_observe_scope(
+        &self,
+        extension: &LoadedExtension,
+        name: &str,
+    ) -> Option<maho_ext_api::ExtensionRpcObserveScope> {
+        self.runtime
+            .live_rpc_observe_scopes(&extension.identity.path)
+            .and_then(|live| live.get(name).copied())
+            .or_else(|| extension.rpc_observe_scopes.get(name).copied())
+    }
+    /// `read_extension_state` (senpi#7107 `readObservableExtensionState`): an observing read of extension
+    /// state. It reaches only a handler its extension registered as observable, and calls it with no request
+    /// context whatever the caller holds, so the handler gets no owner and no `admit` to start an effect with.
+    /// A handler that is not observable is refused exactly like an unknown name, so the read cannot be used to
+    /// find the handlers only `extension_request` reaches. `session_named` is false when the host chose the
+    /// session; a `session`-scoped answer is then refused instead of being given for a session nobody picked.
+    pub async fn read_observable_state(
+        &self,
+        name: &str,
+        data: JsonValue,
+        session_named: bool,
+    ) -> Result<JsonValue, ExtensionFailure> {
+        self.runtime.assert_active()?;
+        let name = name.trim();
+        let matches = self.extensions.iter().filter_map(|extension| {
+            Some((
+                self.extension_rpc_observe_scope(extension, name)?,
+                self.extension_rpc_handler(extension, name)?,
+            ))
+        });
+        let mut matches = matches;
+        let Some((scope, handler)) = matches.next() else {
+            return Err(maho_ext_api::observable_read_refusal(name, false));
+        };
+        if matches.next().is_some() {
+            return Err(ExtensionFailure::new(format!(
+                "Multiple extension RPC request handlers registered: {name}"
+            )));
+        }
+        if scope == maho_ext_api::ExtensionRpcObserveScope::Session && !session_named {
+            return Err(maho_ext_api::observable_read_refusal(name, true));
+        }
+        let result = handler(data).await?;
+        self.runtime.assert_active()?;
+        Ok(result)
+    }
     pub fn create_context(&self) -> Result<ExtensionContext, ExtensionFailure> {
         self.create_context_for_extension(None)
     }

@@ -206,6 +206,21 @@ impl RpcSessionRegistry {
         self.next_handle += 1;
         format!("rpc-{}", self.next_handle)
     }
+    /// The oldest OPEN session of this registry (senpi#7107 `registry.list().find(row => row.status === "open")`):
+    /// handles are `rpc-<n>` in open order, so the numerically smallest open handle is the oldest. Speculative
+    /// entries, sessions still opening and closing ones never answer.
+    pub fn oldest_open_session_id(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| !entry.speculative && entry.close.state == RpcSessionState::Open)
+            .min_by_key(|(handle, _)| {
+                handle
+                    .strip_prefix("rpc-")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX)
+            })
+            .map(|(handle, _)| handle.clone())
+    }
     fn size_changed(&self) {
         if let Some(hook) = &self.on_size_change {
             hook(self.size());

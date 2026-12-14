@@ -47,6 +47,9 @@ pub const RPC_ERROR_SESSION_CLOSING: &str = "session_closing";
 pub const RPC_ERROR_SESSION_PATH_IN_USE: &str = "session_path_in_use";
 pub const RPC_ERROR_SESSION_RESERVATION_LIMIT: &str = "session_reservation_limit";
 pub const RPC_ERROR_MISSING_SESSION_ID: &str = "missing_session_id";
+/// A `read_extension_state` no loaded session can answer (senpi#7107): the host never loads or reopens one
+/// for it.
+pub const RPC_ERROR_EXTENSION_RUNTIME_UNAVAILABLE: &str = "extension_runtime_unavailable";
 pub const RPC_ERROR_MULTI_SESSION_DISABLED: &str = "multi_session_disabled";
 pub const RPC_ERROR_INVALID_PATH: &str = "invalid_path";
 pub const RPC_ERROR_OPEN_FAILED: &str = "open_failed";
@@ -531,6 +534,16 @@ pub enum RpcCommandBody {
         name: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         data: Option<Value>,
+    },
+    /// An observing read of extension state (senpi#7107): reaches only a handler registered with
+    /// `observe`, never attaches, and without `sessionId` is answered by the oldest loaded session.
+    ReadExtensionState {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+        /// Accepted for wire parity; the read is observing whether or not it is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observe: Option<bool>,
     },
     GetAuthProviders,
     LoginStart {
