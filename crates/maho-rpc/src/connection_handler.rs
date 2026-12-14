@@ -3385,16 +3385,6 @@ impl RpcConnectionHandler {
             self.local_replacements
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let result = handle_input_line_with_login_state(
-            &self.session,
-            line,
-            Some(self.ui.out.clone()),
-            Some(self.active_logins.clone()),
-            Some(self.ui.clone()),
-            Some(&self.last_abort_source),
-            true,
-        )
-        .await;
         let person_input = self.person_input_for(connection, parsed.as_ref());
         let result = crate::multi_session_host::CURRENT_PERSON_INPUT
             .scope(
@@ -3406,6 +3396,7 @@ impl RpcConnectionHandler {
                     Some(self.active_logins.clone()),
                     Some(self.ui.clone()),
                     Some(&self.last_abort_source),
+                    true,
                 ),
             )
             .await;
