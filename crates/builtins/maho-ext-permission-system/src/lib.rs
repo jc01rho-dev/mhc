@@ -32,7 +32,7 @@ pub mod wildcard;
 
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
-    ExtensionFailure, FlagType, FlagValue, ToolCallEvent, ToolCallEventResult,
+    ExtensionFailure, FlagType, FlagValue, ToolCallEvent, ToolCallEventResult, ToolSessionManager,
 };
 use std::sync::{
     Arc, Mutex,
@@ -433,9 +433,26 @@ mod tests {
     use std::sync::Arc;
 
     struct NoopSession;
-    impl SessionManager for NoopSession {
+    impl ToolSessionManager for NoopSession {
         fn session_id(&self) -> &str {
             "sess-267"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl SessionManager for NoopSession {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            vec![]
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            vec![]
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
         }
     }
     struct NoopUi;
@@ -497,6 +514,9 @@ mod tests {
         fn find(&self, _: &str, _: &str) -> Option<maho_ext_api::Model> {
             None
         }
+        fn get_auth_status(&self, _: &str) -> maho_ext_api::ProviderAuthStatus {
+            maho_ext_api::ProviderAuthStatus::default()
+        }
         fn has_configured_auth(&self, _: &maho_ext_api::Model) -> bool {
             false
         }
@@ -543,7 +563,12 @@ mod tests {
 
     fn setup_policy_with_ask_rule() -> PolicyState {
         // A rule that forces an Ask for bash so the approval path is exercised.
-        let rules = vec![types::Rule::new("bash", "*", types::Action::Ask)];
+        let rules = vec![types::Rule {
+            preset: false,
+            permission: "bash".into(),
+            pattern: "*".into(),
+            action: types::Action::Ask,
+        }];
         let registry =
             parsers::create_builtin_parser_registry_in(std::path::Path::new("/tmp/agent"));
         let policy = SessionPolicy {
@@ -600,7 +625,12 @@ mod tests {
     /// Row 267: an allowed action still passes in a refuse-approvals session.
     #[tokio::test]
     async fn approvals_refuse_context_allows_an_allowed_action() {
-        let rules = vec![types::Rule::new("bash", "*", types::Action::Allow)];
+        let rules = vec![types::Rule {
+            preset: false,
+            permission: "bash".into(),
+            pattern: "*".into(),
+            action: types::Action::Allow,
+        }];
         let registry =
             parsers::create_builtin_parser_registry_in(std::path::Path::new("/tmp/agent"));
         let policy = SessionPolicy {
