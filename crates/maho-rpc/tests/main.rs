@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! Single integration-test binary for this crate: each file under tests/ is one module, so
 //! the crate links one test executable instead of one per file.
 
@@ -17,6 +19,8 @@ mod connection_queue;
 mod ensure_endpoint;
 #[path = "extension_dialogs.rs"]
 mod extension_dialogs;
+#[path = "handoff_preflight.rs"]
+mod handoff_preflight;
 #[path = "host_handoff.rs"]
 mod host_handoff;
 #[path = "host_memory_timer.rs"]

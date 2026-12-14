@@ -734,6 +734,17 @@ struct AvailabilityState {
     busy_retry_pending: bool,
 }
 
+/// What [`ModelRuntime::session_next_account`] can say about a session's next turn on a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionNextAccount {
+    /// The stream does not rotate this provider: its lane picks the account per request.
+    NotRotated,
+    /// The account the rotation stream picks first.
+    Account(String),
+    /// No account the stream lists could serve the turn (all blocked).
+    NoAccount,
+}
+
 #[derive(Clone)]
 pub struct ModelRuntime {
     models: Models,
@@ -1908,6 +1919,136 @@ impl ModelRuntime {
         }
         self.get_auth_for_model_unchecked(model, overrides).await
     }
+    /// Auth for a request a session sends outside the rotation stream (compaction, /btw, look-at, cache keepalive):
+    /// the key belongs to the account the session's own turns use, so a pooled provider resolves the slot the stream
+    /// would pick for this session; without a pool, or when the stream would not rotate either, it is `get_auth(model)`.
+    pub async fn get_session_auth(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<Option<AuthResolution>, ModelsError> {
+        let overrides = self.session_slot_auth(model, session_id).await?;
+        self.get_auth_for_model(model, &overrides).await
+    }
+    async fn session_slot_auth(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<AuthResolutionOverrides, ModelsError> {
+        let Some(slot) = self.session_slot(model, session_id).await? else {
+            return Ok(AuthResolutionOverrides::default());
+        };
+        let mut overrides = AuthResolutionOverrides::default();
+        if slot.lane == crate::credential_pool::rotation_stream::RotationLane::Env {
+            overrides.api_key = slot.env_key.clone();
+            overrides.env_slot_name = Some(slot.slot.name.clone());
+        } else {
+            overrides.slot_name = Some(slot.slot.name.clone());
+        }
+        Ok(overrides)
+    }
+    async fn session_slot(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<Option<crate::credential_pool::rotation_stream::RotationSlot>, ModelsError> {
+        use crate::credential_pool::selection_order::{
+            AccountStrategy, HeadroomPreference, SelectionState,
+        };
+        use crate::credential_pool::session_slot::{
+            SlotPickPolicy, order_rotation_slots, pick_rotation_slot, remember_headroom_account,
+            remembered_headroom_account, session_slot_candidates,
+        };
+        // The stream's own admission check, so a provider the stream would not rotate costs nothing beyond getAuth.
+        let request = maho_ai::types::ProviderRequestOptions::default();
+        let Some(context) = self.could_rotate_credentials(model, &request) else {
+            return Ok(None);
+        };
+        let Some(sources) = context.sources(&model.provider).await else {
+            return Ok(None);
+        };
+        let slots = sources
+            .list_without_leases()
+            .await
+            .map_err(|message| ModelsError::new(ModelsErrorCode::Auth, message))?;
+        let strategy = sources.policy.account_strategy;
+        let use_affinity =
+            crate::credential_pool::rotation_stream::policy_affinity(&sources.policy);
+        let now = crate::credential_pool::rotation_stream::now_ms_pub();
+        let state = SelectionState::process();
+        // The stream prefers an account with headroom and remembers that move per session (omo#9234), and under
+        // round-robin holds this session's turn (omo#10146); reading the same limits, memory and turn keeps this the
+        // stream's own first pick.
+        let turn = if strategy == Some(AccountStrategy::RoundRobin) {
+            let pinned = sources
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.pinned.clone())
+                .is_some();
+            Some(if pinned {
+                state.turns.peek(&sources.provider_id, Some(session_id))
+            } else {
+                state.turns.session(&sources.provider_id, Some(session_id))
+            })
+        } else {
+            None
+        };
+        let remembered = if use_affinity {
+            remembered_headroom_account(&sources.repository, &sources.provider_id, session_id)
+        } else {
+            None
+        };
+        let policy = SlotPickPolicy {
+            affinity_key: session_id.to_owned(),
+            use_affinity,
+            order: sources
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.order.clone()),
+            strategy,
+            round_robin_offset: turn.as_ref().map_or(0, |turn| turn.offset),
+            headroom: Some(HeadroomPreference {
+                provider: sources.provider_id.clone(),
+                limits: state.limits.snapshot(),
+                now: now as i64,
+                preferred_account: turn.as_ref().and_then(|turn| turn.account()),
+                headroom_memory: remembered,
+            }),
+        };
+        let candidates = match session_slot_candidates(&slots, now, Some(&sources.provider_id)) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                // The stream refuses before its first attempt; a refusal is not a pick, so it does not hold a
+                // turn or remember a headroom move.
+                return Err(ModelsError::new(ModelsErrorCode::Auth, error.detail));
+            }
+        };
+        let Some(slot) = pick_rotation_slot(&candidates, &policy) else {
+            return Ok(None);
+        };
+        if slot.slot.pinned {
+            // Upstream never takes a round-robin turn for a pinned pick, and a pin is never a headroom move.
+            return Ok(Some(slot));
+        }
+        // The stream's own bookkeeping: a round-robin pick is held on the session's turn; otherwise a pick headroom
+        // moved off the first account in order, among the same candidates, is remembered for the session.
+        if let Some(turn) = &turn {
+            turn.hold(&slot.slot.name);
+        } else if use_affinity
+            && order_rotation_slots(&candidates, &policy)
+                .first()
+                .map(|first| first.slot.name.as_str())
+                != Some(slot.slot.name.as_str())
+        {
+            remember_headroom_account(
+                &sources.repository,
+                &sources.provider_id,
+                session_id,
+                &slot.slot.name,
+            );
+        }
+        Ok(Some(slot))
+    }
     /// Un-gated `get_auth_for_model`, only for CLI auth diagnostics (SD-4).
     pub async fn get_auth_for_model_unchecked(
         &self,
@@ -2338,6 +2479,34 @@ impl ModelRuntime {
             .filter_map(|account| account.get("name")?.as_str().map(str::to_owned))
             .collect();
         (!matches.is_empty()).then_some(matches)
+    }
+
+    /// senpi#7912 `getSessionNextAccount`: the account this session's next turn on `model` starts on, the rotation
+    /// stream's own first pick over the accounts that are not blocked (the pin, else the pool's order, strategy,
+    /// round-robin turn and headroom), previewed without taking a turn.
+    pub async fn session_next_account(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<SessionNextAccount, String> {
+        let request = maho_ai::types::ProviderRequestOptions::default();
+        let Some(rotation) = self.could_rotate_credentials(model, &request) else {
+            return Ok(SessionNextAccount::NotRotated);
+        };
+        let Some(sources) = rotation.sources(&model.provider).await else {
+            return Ok(SessionNextAccount::NotRotated);
+        };
+        let now = maho_ai::utils::diagnostics::now_ms().max(0) as u64;
+        let available = sources
+            .list_without_leases()
+            .await?
+            .into_iter()
+            .filter(|slot| crate::credential_pool::failover::is_available(&slot.slot, now))
+            .collect::<Vec<_>>();
+        Ok(match sources.preview_pick(&available, session_id) {
+            Some(slot) => SessionNextAccount::Account(slot.slot.name),
+            None => SessionNextAccount::NoAccount,
+        })
     }
 
     fn could_rotate_credentials(
@@ -2799,6 +2968,7 @@ impl RotationContext {
         };
         RotationPolicy {
             affinity: policy.affinity,
+            account_strategy: policy.account_strategy,
             cooldown_base_ms: policy.cooldown_base_ms.map(|ms| ms as u64),
             cooldown_cap_ms: policy.cooldown_cap_ms.map(|ms| ms as u64),
             slots: policy
@@ -4526,6 +4696,100 @@ mod tests {
         let sidecar = std::fs::read_to_string(dir.path().join("credential-pool-state.json"))
             .expect("sidecar written");
         assert!(sidecar.contains("auth_error"));
+    }
+
+    /// The session path keeps the stream's own bookkeeping (omo#9234, omo#10146): a pick headroom moved off the
+    /// first account in order is remembered for the session, except under round-robin, where the turn holds it.
+    #[tokio::test]
+    async fn session_auth_remembers_a_headroom_move_only_where_the_stream_would() {
+        for (strategy, remembered) in [("fill-first", Some("b")), ("round-robin", None)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let provider_id = format!("session-headroom-{strategy}");
+            let model = Model {
+                id: "sol".into(),
+                provider: provider_id.clone(),
+                api: "openai-completions".into(),
+                base_url: "http://localhost/v1".into(),
+                ..maho_ai::providers::faux::faux_provider(Default::default())
+                    .expect("faux provider")
+                    .get_model(None)
+                    .expect("model")
+            };
+            let provider =
+                maho_ai::models::create_provider(maho_ai::models::CreateProviderOptions {
+                    id: provider_id.clone(),
+                    name: None,
+                    base_url: None,
+                    headers: None,
+                    auth: None,
+                    models: vec![model.clone()],
+                    fetch_models: None,
+                    restore_models: None,
+                    filter_models: None,
+                    api: maho_ai::models::ProviderApi::Single(std::sync::Arc::new(KeyedStreams(
+                        std::sync::Arc::default(),
+                    ))),
+                    images: IndexMap::new(),
+                })
+                .expect("valid pool provider");
+            let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+                providers: Some(vec![provider]),
+                agent_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            })
+            .expect("model runtime");
+            std::fs::write(
+                dir.path().join("settings.json"),
+                format!(
+                    r#"{{"providerRiskConsent":{{"{provider_id}:rotation":"2026-01-01T00:00:00.000Z"}}}}"#
+                ),
+            )
+            .expect("settings");
+            *runtime.config.write().unwrap() = ModelConfig::parse(
+                &format!(
+                    r#"{{"providers":{{"{provider_id}":{{"credentials":{{"accountStrategy":"{strategy}"}}}}}}}}"#
+                ),
+                "fixture",
+            );
+            runtime
+                .credentials
+                .set(
+                    &provider_id,
+                    Some(serde_json::json!({"type":"api_key","key":"a","accounts":[
+                        {"name":"a","key":"a"},{"name":"b","key":"b"}]})),
+                )
+                .expect("seed");
+            crate::credential_pool::selection_order::SelectionState::process()
+                .limits
+                .record(
+                    &provider_id,
+                    "a",
+                    &[crate::subscription_limits::limit_windows::LimitWindow {
+                        id: "quota".into(),
+                        label: "5h".into(),
+                        window_minutes: None,
+                        used_percent: 99.0,
+                        resets_at: None,
+                    }],
+                    chrono::Utc::now(),
+                );
+
+            runtime
+                .get_session_auth(&model, "session")
+                .await
+                .expect("session auth");
+
+            assert_eq!(
+                crate::credential_pool::session_slot::remembered_headroom_account(
+                    &runtime.pool_repository,
+                    &provider_id,
+                    "session",
+                )
+                .as_deref(),
+                remembered,
+                "{strategy}"
+            );
+        }
     }
 
     /// Counts provider calls so a gated request can prove nothing was contacted.

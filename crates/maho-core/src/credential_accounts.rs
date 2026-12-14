@@ -536,6 +536,24 @@ pub async fn get_credential_accounts_with_active(
 
 pub const CREDENTIAL_ACCOUNT_NOT_FOUND_PREFIX: &str = "Provider account not found: ";
 pub const CREDENTIAL_ACCOUNT_NOT_FOUND_CODE: &str = "account_not_found";
+/// The removal refusal for an account the environment defines (senpi#7900 `env_account`).
+pub const ENV_ACCOUNT_REMOVE_PREFIX: &str = "Environment provider account cannot be removed: ";
+pub const ENV_ACCOUNT_CODE: &str = "env_account";
+
+/// senpi#7900 `CredentialAccountRemoveError.code` (and senpi#7815 `linked_signin`): the code of a refusal made
+/// before anything changed — the account is not stored, the environment owns it, or the sign-in store is linked
+/// from another account's agent dir. `None` for any other failure.
+pub fn account_remove_refusal_code(error: &str) -> Option<&'static str> {
+    if error.starts_with(CREDENTIAL_ACCOUNT_NOT_FOUND_PREFIX) {
+        Some(CREDENTIAL_ACCOUNT_NOT_FOUND_CODE)
+    } else if error.starts_with(ENV_ACCOUNT_REMOVE_PREFIX) {
+        Some(ENV_ACCOUNT_CODE)
+    } else if crate::linked_sign_in::is_linked_sign_in_refusal(error) {
+        Some(crate::linked_sign_in::LINKED_SIGN_IN_CODE)
+    } else {
+        None
+    }
+}
 
 pub async fn reset_credential_account(
     storage: &AuthStorage,
@@ -795,12 +813,10 @@ pub(crate) async fn remove_credential_account_guarded(
 ) -> Result<String, String> {
     let accounts = get_credential_accounts(storage, provider, env, repository, now).await?;
     let Some(account) = accounts.iter().find(|account| account.name == name) else {
-        return Err(format!("Provider account not found: {name}"));
+        return Err(format!("{CREDENTIAL_ACCOUNT_NOT_FOUND_PREFIX}{name}"));
     };
     if account.source == CredentialAccountSource::Env {
-        return Err(format!(
-            "Environment provider account cannot be removed: {name}"
-        ));
+        return Err(format!("{ENV_ACCOUNT_REMOVE_PREFIX}{name}"));
     }
     admit()?;
     let Some(current) = storage.get(provider) else {
@@ -812,14 +828,10 @@ pub(crate) async fn remove_credential_account_guarded(
             .map_err(|_| "Invalid stored ChatGPT credential".to_owned())?;
         remove_slot(Some(pool), name)
             .map(|mut remaining| {
-                if let Some(order) = remaining
-                    .extra
-                    .get_mut("order")
-                    .and_then(Value::as_array_mut)
-                {
+                if let Some(order) = remaining.order.as_mut() {
                     order.retain(|entry| entry != name);
                     if order.is_empty() {
-                        remaining.extra.remove("order");
+                        remaining.order = None;
                     }
                 }
                 serde_json::to_value(remaining.to_stored_credential())
@@ -1750,6 +1762,16 @@ mod tests {
             .await
             .expect_err("error");
         assert_eq!(error, "Environment provider account cannot be removed: env");
+        // senpi#7900: the refusal carries its code.
+        assert_eq!(account_remove_refusal_code(&error), Some("env_account"));
+        let missing = remove_credential_account(&store, "anthropic", "ghost", &env, &repo, 0)
+            .await
+            .expect_err("error");
+        assert_eq!(
+            account_remove_refusal_code(&missing),
+            Some("account_not_found")
+        );
+        assert_eq!(account_remove_refusal_code("disk full"), None);
     }
 
     #[tokio::test]

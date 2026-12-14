@@ -1131,6 +1131,10 @@ pub struct ResourcesDiscoverResult {
     pub prompt_paths: Vec<ResourceDiscoverEntry>,
     pub theme_paths: Vec<ResourceDiscoverEntry>,
     pub hook_paths: Vec<ResourceDiscoverEntry>,
+    /// Names of the only skills to list, whatever their source (senpi#7777): default roots, packages, the CLI,
+    /// any extension's `skill_paths`. Every list returned narrows the set (their intersection); each reload starts
+    /// from none.
+    pub skill_allow_list: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveredResources {
@@ -1138,7 +1142,33 @@ pub struct DiscoveredResources {
     pub prompt_paths: Vec<DiscoveredResourceEntry>,
     pub theme_paths: Vec<DiscoveredResourceEntry>,
     pub hook_paths: Vec<DiscoveredResourceEntry>,
+    /// The intersection of every `resources_discover` handler's skill allow-list; `None` lists every skill
+    /// (senpi#7777).
+    pub skill_allow_list: Option<Vec<String>>,
 }
+/// A skill allow-list after one more extension returned `next` (senpi `narrowSkillAllowList`, senpi#7777): each list
+/// can only narrow the set, so the result is the intersection with what was there (`next` itself when nothing was).
+pub fn narrow_skill_allow_list(current: Option<&[String]>, next: &[String]) -> Vec<String> {
+    let mut narrowed = Vec::new();
+    match current {
+        None => {
+            for name in next {
+                if !narrowed.contains(name) {
+                    narrowed.push(name.clone());
+                }
+            }
+        }
+        Some(current) => {
+            for name in current {
+                if next.contains(name) && !narrowed.contains(name) {
+                    narrowed.push(name.clone());
+                }
+            }
+        }
+    }
+    narrowed
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Theme {
     pub name: Option<String>,
@@ -1349,6 +1379,17 @@ pub trait ModelRegistry: Send + Sync {
         &'a self,
         model: &'a Model,
         _slot_name: Option<&'a str>,
+    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
+        self.get_api_key_and_headers(model)
+    }
+    /// senpi `getApiKeyAndHeaders(model, { sessionId })` (senpi#3924): auth for a provider call a session makes outside
+    /// its turns (compaction, /btw, look-at, cache keepalive, web search, image generation), resolved as the account
+    /// that session's turns use. The default resolves as for a session-less caller; the production registry overrides
+    /// it.
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        _session_id: &'a str,
     ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
         self.get_api_key_and_headers(model)
     }
@@ -1605,11 +1646,14 @@ pub struct LoadedHookSources {
     pub pre_session_hook_source_paths: Vec<PathBuf>,
     pub runtime_hook_source_paths: Vec<PathBuf>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FallbackRevertPolicy {
+    #[default]
+    Turn,
     CooldownExpiry,
     Never,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryFallbackSettings {
     pub model_fallback: bool,
@@ -1975,6 +2019,11 @@ pub struct ExtensionUiDialogOptions {
     pub ephemeral: bool,
     pub signal: Option<AbortSignal>,
     pub timeout_ms: Option<u64>,
+    /// Stable ids for the choices of a `select`, in the same order as the labels (senpi `optionIds`, senpi#1783): a
+    /// login's provider ids travel with the display labels, so a client answers with either. Empty when the dialog
+    /// offers none, and never an RPC field then. Boxed as a slice: these options ride inside UI request enums, and
+    /// the collection inline would make every variant that large.
+    pub option_ids: Option<Box<[String]>>,
     /// The tool call this dialog is about (senpi `dialogCall`), absent for a dialog that is not a
     /// permission request.
     pub tool_call_id: Option<String>,
@@ -4323,6 +4372,8 @@ pub enum DeliverAs {
     Steer,
     FollowUp,
     NextTurn,
+    /// A delivery written without ever starting or adding a turn (senpi#7964).
+    Notice,
 }
 #[derive(Clone, Debug, Default)]
 pub struct SendMessageOptions {
@@ -7431,6 +7482,8 @@ pub enum AgentSessionEvent {
         to: String,
         chain_key: String,
         reason: String,
+        /// `turn`: the fallback ends with this turn; `session`: an opted-in revert policy keeps it (senpi#7989).
+        scope: String,
         /// Set when a usage limit caused the switch: `Model` binds one model, `Account` the whole provider.
         limit: Option<maho_ai::types::UsageLimitScope>,
     },

@@ -206,6 +206,15 @@ pub fn stream_anthropic_subscription(
                 .or(options.stream.session_id.as_deref())
         });
         let account_fallback = crate::settings::account_fallback(&deps.settings);
+        // omo#10146: an invalid `accountStrategy` fails the turn, and that refusal wins over an earlier pool
+        // failure, as senpi loads the settings before the pool.
+        let account_strategy = match crate::settings::account_strategy(&deps.settings) {
+            Ok(strategy) => strategy,
+            Err(error) => {
+                pool_error = Some(error);
+                None
+            }
+        };
         // The effective `env` of the settings files this stream's queries load (senpi#2988 item 4): a lifetime set
         // there is what Claude Code will actually use, so the pin must see it. Resolved once per stream.
         let settings_env = crate::claude_settings_env::resolve_query_settings_env(
@@ -319,6 +328,7 @@ pub fn stream_anthropic_subscription(
                 account_fallback: Some(account_fallback),
                 preferred_account: preferred_account.as_deref(),
                 account_order: pool.account_order.as_deref(),
+                account_strategy,
                 model: Some(&model.id),
                 ..Default::default()
             });
@@ -352,7 +362,10 @@ pub fn stream_anthropic_subscription(
                     );
                     let mut slot = if let Some(slot) = retry_account.take() {
                         slot
-                    } else if failover.accounts.len() > 1 && !rotation_consented {
+                    } else if failover.accounts.len() > 1
+                        && !rotation_consented
+                        && pool_error.is_none()
+                    {
                         let accounts = &failover.accounts;
                         let pin = cli_pin.as_deref().or(pool.pinned_account.as_deref());
                         pin.and_then(|name| accounts.iter().find(|s| s.name == name))
@@ -735,6 +748,14 @@ pub fn stream_anthropic_subscription(
                 mapper.output.error_message = Some(message);
                 mapper.output.provider_diagnostic =
                     crate::provider_diagnostic::pool_refusal_diagnostic(&error);
+                // A local sign-in requirement travels as its own cause, never as rejected credentials
+                // (senpi#7214): the client then says `sign_in_required` with the accounts that need it.
+                if !aborted
+                    && let Some(required) =
+                        error.downcast_ref::<crate::sign_in_again::ClaudeSignInRequiredError>()
+                {
+                    mapper.output.error_cause = Some(required.cause());
+                }
                 crate::cold_seed_budget::mark_cold_seed_overflow(
                     &mut mapper.output,
                     context_window,
