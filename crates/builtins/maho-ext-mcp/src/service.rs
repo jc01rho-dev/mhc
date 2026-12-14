@@ -1814,9 +1814,10 @@ impl McpService {
         for result in results {
             result?;
         }
-        // senpi#7271 (service.ts `whenAttachSettled`): disposal waits for the startup continuations still in flight, then
-        // for the registrations they queued, under one disposal deadline; the wait is abandoned, not skipped, when the
-        // deadline passes.
+        // senpi#7271 (service.ts `whenAttachSettled`): disposal waits for the startup continuations still in flight,
+        // within the disposal deadline; the wait is abandoned, not skipped, when the deadline passes. The registrations
+        // those continuations queue first take this service's lock, which disposal holds (index.rs disposes under it), so
+        // waiting for them could only spend the deadline; they run once disposal returns.
         let deadline = std::time::Duration::from_millis(
             crate::startup_race::resolve_mcp_deferred_dispose_timeout_ms(
                 self.session_env
@@ -1824,13 +1825,7 @@ impl McpService {
                     .map(String::as_str),
             ),
         );
-        let started = tokio::time::Instant::now();
-        if self.deferred.wait(deadline).await == crate::startup_race::McpStartupRaceResult::Settled
-        {
-            self.deferred_registration
-                .wait(deadline.saturating_sub(started.elapsed()))
-                .await;
-        }
+        self.deferred.wait(deadline).await;
         self.output_artifacts.cleanup()?;
         self.config = None;
         self.agent_dir = None;

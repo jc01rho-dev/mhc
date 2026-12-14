@@ -697,11 +697,12 @@ async fn dispose_waits_for_a_pending_startup_continuation_before_it_returns() {
     registry.dispose().await.unwrap();
 }
 
-/// senpi#7271 (service.ts `whenAttachSettled`): one disposal deadline covers the startup continuations and the
-/// registrations they queued. A continuation that settles 400ms in leaves the pending registration the rest of the
-/// deadline, never a deadline of its own, and disposal gives up on it and returns when the deadline passes.
+/// senpi#7271 (service.ts `whenAttachSettled`): disposal waits for the startup continuations within the disposal
+/// deadline, never for the registrations they queued: those first take the service lock, which disposal holds (index.rs
+/// disposes under it), so waiting for one could only spend the deadline. A continuation that settles 400ms in ends the
+/// wait there, with a registration still pending.
 #[tokio::test(start_paused = true)]
-async fn dispose_shares_one_deadline_between_startup_work_and_registrations() {
+async fn dispose_waits_for_startup_work_but_not_for_the_registrations_it_queued() {
     use maho_ext_mcp::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV;
     let root = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
@@ -732,9 +733,9 @@ async fn dispose_shares_one_deadline_between_startup_work_and_registrations() {
     service.dispose().await.unwrap();
     let waited = started.elapsed();
     assert!(
-        waited >= std::time::Duration::from_millis(1000)
-            && waited < std::time::Duration::from_millis(1400),
-        "disposal waits out one deadline in total: {waited:?}"
+        waited >= std::time::Duration::from_millis(400)
+            && waited < std::time::Duration::from_millis(1000),
+        "disposal waits for the startup work only: {waited:?}"
     );
     registry.dispose().await.unwrap();
 }
@@ -743,14 +744,24 @@ fn rekey_secret(tag: &str, generation: usize) -> String {
     format!("synthetic/{tag} rekey {generation}")
 }
 
+/// Where a reconnect through re-keys starts.
+#[derive(Clone, Copy)]
+enum ReconnectStart {
+    /// The startup connect failed, so the reconnect's own attempt connects and meets the first re-key. An HTTP
+    /// server's connection is shared, and a connected shared one is renewed without a new `initialize`.
+    Failed,
+    /// The credential was rotated before the reconnect started.
+    Stale,
+}
+
 /// One manual reconnect through credential re-keys (senpi#7650/#7655/#7663): an eager HTTP server whose
 /// `Authorization` comes from a `$file` reference. Once the reconnect starts, the stub rotates that file each time it
-/// answers an `initialize`, `rekeys` times, so every re-key lands inside a connect the reconnect waits on. With
-/// `stale`, the credential is rotated before the reconnect starts. Returns the outcome, the `Authorization` of every
-/// `initialize` the reconnect caused, and the credential that is current at the end.
+/// answers an `initialize`, `rekeys` times, so every re-key lands inside a connect the reconnect waits on. Returns the
+/// outcome, the `Authorization` of every `initialize` the reconnect caused, and the credential that is current at the
+/// end.
 async fn reconnect_through_rekeys(
     tag: &str,
-    stale: bool,
+    start: ReconnectStart,
     rekeys: usize,
 ) -> (
     Result<(), maho_ext_mcp::service::McpServiceError>,
@@ -770,6 +781,7 @@ async fn reconnect_through_rekeys(
     let remaining = Arc::new(AtomicUsize::new(0));
     let generation = Arc::new(AtomicUsize::new(0));
     let initializes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let refuse_startup = matches!(start, ReconnectStart::Failed);
     let stub = {
         let (tag, key, armed, remaining, generation, initializes) = (
             tag.to_owned(),
@@ -781,7 +793,7 @@ async fn reconnect_through_rekeys(
         );
         crate::reference_support::HeaderStub::start_with(move |authorization| {
             if !armed.load(Ordering::SeqCst) {
-                return;
+                return !refuse_startup;
             }
             initializes
                 .lock()
@@ -796,6 +808,7 @@ async fn reconnect_through_rekeys(
                 let next = generation.fetch_add(1, Ordering::SeqCst) + 1;
                 std::fs::write(&key, rekey_secret(&tag, next)).expect("rotate key");
             }
+            true
         })
         .await
     };
@@ -815,8 +828,8 @@ async fn reconnect_through_rekeys(
         .attach_session(agent.path(), agent.path(), &BTreeMap::new(), true, &[])
         .await
         .expect("attach");
-    service.connect_server("fx").await.expect("connect");
-    // The startup connect of the attach has settled, so no `initialize` of the setup reaches the stub's count.
+    // The attach's startup connect has settled (connected, or refused for `Failed`), so no `initialize` of the setup
+    // reaches the record.
     assert_eq!(
         service
             .deferred_attach()
@@ -824,7 +837,7 @@ async fn reconnect_through_rekeys(
             .await,
         maho_ext_mcp::startup_race::McpStartupRaceResult::Settled
     );
-    if stale {
+    if matches!(start, ReconnectStart::Stale) {
         generation.store(1, Ordering::SeqCst);
         std::fs::write(&key, rekey_secret(tag, 1)).expect("rotate key");
     }
@@ -842,11 +855,13 @@ async fn reconnect_through_rekeys(
     (result, seen, current)
 }
 
-/// senpi#7655/#7663: a re-key that lands while the reconnect's own attempt is in flight retires the connection it
-/// acted on; the reconnect follows the connection that is current and acts on it with the rotated credential.
+/// senpi#7655/#7663: a manual reconnect of a server whose startup connect failed connects in its own attempt; a re-key
+/// that lands during that attempt retires the connection it acted on, so the reconnect follows the connection that is
+/// current and acts on it with the rotated credential.
 #[tokio::test]
 async fn reconnect_follows_a_rekey_that_lands_during_its_attempt() {
-    let (result, seen, current) = reconnect_through_rekeys("7655-live", false, 1).await;
+    let (result, seen, current) =
+        reconnect_through_rekeys("7655-live", ReconnectStart::Failed, 1).await;
     result.unwrap();
     assert_eq!(current, rekey_secret("7655-live", 1));
     assert_eq!(
@@ -861,7 +876,8 @@ async fn reconnect_follows_a_rekey_that_lands_during_its_attempt() {
 /// budget, so two re-keys during the reconnect are still followed to the live connection.
 #[tokio::test]
 async fn reconnect_of_a_stale_connection_keeps_its_whole_rekey_budget() {
-    let (result, seen, current) = reconnect_through_rekeys("7650-budget", true, 2).await;
+    let (result, seen, current) =
+        reconnect_through_rekeys("7650-budget", ReconnectStart::Stale, 2).await;
     result.unwrap();
     assert_eq!(current, rekey_secret("7650-budget", 3));
     assert_eq!(seen.last(), Some(&current), "{seen:?}");
@@ -871,7 +887,8 @@ async fn reconnect_of_a_stale_connection_keeps_its_whole_rekey_budget() {
 /// way back.
 #[tokio::test]
 async fn reconnect_gives_up_after_three_rekeys_in_a_row() {
-    let (result, seen, current) = reconnect_through_rekeys("7650-bound", true, 3).await;
+    let (result, seen, current) =
+        reconnect_through_rekeys("7650-bound", ReconnectStart::Stale, 3).await;
     let Err(error) = result else {
         panic!("a reconnect whose credentials keep re-keying must not report success: {seen:?}");
     };

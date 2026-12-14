@@ -51,11 +51,14 @@ pub struct HeaderStub {
 
 impl HeaderStub {
     pub async fn start() -> Self {
-        Self::start_with(|_| {}).await
+        Self::start_with(|_| true).await
     }
 
-    /// `start`, calling `on_initialize` with the `Authorization` of every `initialize` request before it is answered.
-    pub async fn start_with(on_initialize: impl Fn(Option<&str>) + Send + Sync + 'static) -> Self {
+    /// `start`, asking `on_initialize` with the `Authorization` of every `initialize` request whether to answer it; a
+    /// refused `initialize` gets a JSON-RPC error, so that connect fails.
+    pub async fn start_with(
+        on_initialize: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let authorizations = Arc::new(Mutex::new(Vec::new()));
         let observed = authorizations.clone();
         let on_initialize = Arc::new(on_initialize);
@@ -82,7 +85,9 @@ impl HeaderStub {
                     }
                     let result = match method {
                         "initialize" => {
-                            on_initialize(authorization.as_deref());
+                            if !on_initialize(authorization.as_deref()) {
+                                return Json(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"fixture refuses this initialize"}})).into_response();
+                            }
                             json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"reference","version":"1"}})
                         }
                         _ => json!({"tools":[],"resources":[],"prompts":[]}),
