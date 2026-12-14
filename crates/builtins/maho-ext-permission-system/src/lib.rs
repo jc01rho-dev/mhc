@@ -83,6 +83,7 @@ async fn authorize_tool_call(
     counter: &AtomicU64,
     event: &ToolCallEvent,
     ctx: &ExtensionContext,
+    opener_refuses_approvals: bool,
 ) -> Result<Option<ToolCallEventResult>, ExtensionFailure> {
     let home = home_dir()?;
     // The parser may call back into the host (definition resolver, custom permission parsers): run it unlocked.
@@ -174,7 +175,9 @@ async fn authorize_tool_call(
                 state,
                 id: Some(request.id.clone()),
             };
-            let reply = if ctx.has_ui {
+            // Row 267 / senpi `opener-approvals.ts`: `open_session.context.approvals="refuse"` declares that
+            // nobody answers this session's prompts, so an Ask is refused (never prompted) even when a UI is bound.
+            let reply = if ctx.has_ui && !opener_refuses_approvals {
                 // A "Deny" refuses every other pending request of the session too (`PermissionService::reply`).
                 let other_pending = lock_state(state).as_ref().map_or(0, |policy| {
                     policy
@@ -211,6 +214,16 @@ async fn authorize_tool_call(
     }
     Ok(None)
 }
+const REFUSE_APPROVALS_CONTEXT_KEY: &str = "approvals";
+const REFUSE_APPROVALS_CONTEXT_VALUE: &str = "refuse";
+
+fn context_refuses_approvals(profile: &maho_ext_api::ExtensionSessionProfile) -> bool {
+    profile
+        .session_context
+        .get(REFUSE_APPROVALS_CONTEXT_KEY)
+        .is_some_and(|value| value == REFUSE_APPROVALS_CONTEXT_VALUE)
+}
+
 pub struct PermissionSystem;
 impl Extension for PermissionSystem {
     fn register(&self, api: &mut ExtensionApi) {
@@ -220,6 +233,10 @@ impl Extension for PermissionSystem {
             Some("Set permission rules (format: tool=action or tool:pattern=action)".into()),
         );
         api.register_flag("permission-preset",FlagType::String{default:None},Some("Set permission preset (guarded, full-access, workspace, accept-edits, auto, read-only, or ask)".into()));
+        // senpi `opener-approvals.ts` / row 267: `open_session.context.approvals="refuse"` declares
+        // that nobody answers this session's prompts, so an Ask is refused (never prompted) even when
+        // the session has a UI. The label is frozen in the open-time session profile.
+        let opener_refuses_approvals = context_refuses_approvals(&api.profile);
         let state: PolicyState = Arc::new(Mutex::new(None));
         let counter = Arc::new(AtomicU64::new(0));
         // senpi#7687: deny rules reach every entry grep, find, glob and ls walk; before session_start
@@ -265,7 +282,10 @@ impl Extension for PermissionSystem {
             }),
             Arc::new(move |event, ctx| {
                 let (state, counter) = (Arc::clone(&ask_state), Arc::clone(&ask_counter));
-                Box::pin(async move { authorize_tool_call(&state, &counter, &event, ctx).await })
+                Box::pin(async move {
+                    authorize_tool_call(&state, &counter, &event, ctx, opener_refuses_approvals)
+                        .await
+                })
             }),
         );
         let retirement: Arc<Mutex<Option<dispatch::DispatchRetirement>>> =
@@ -334,7 +354,9 @@ impl Extension for PermissionSystem {
                         authorizer.as_ref(),
                     )
                     .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                    if let Some(blocked) = authorize_tool_call(&state, &counter, event, ctx).await?
+                    if let Some(blocked) =
+                        authorize_tool_call(&state, &counter, event, ctx, opener_refuses_approvals)
+                            .await?
                     {
                         return Ok(EventResult::ToolCall(blocked));
                     }
@@ -396,5 +418,230 @@ impl Extension for PermissionSystem {
                 })
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maho_ext_api::types::*;
+    use maho_ext_api::{
+        ExtensionSessionProfile, ExtensionUi, ExtensionUiDialogOptions, ModelRegistry,
+        SessionManager, ToolCallEvent, UiFuture,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct NoopSession;
+    impl SessionManager for NoopSession {
+        fn session_id(&self) -> &str {
+            "sess-267"
+        }
+    }
+    struct NoopUi;
+    impl ExtensionUi for NoopUi {
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: ComponentFactory,
+            _: CustomUiOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::JsonValue> {
+            Box::pin(async { Err(maho_ext_api::ExtensionFailure::new("no ui")) })
+        }
+        fn theme(&self) -> maho_ext_api::Theme {
+            maho_ext_api::Theme::default()
+        }
+    }
+    struct NoModels;
+    impl ModelRegistry for NoModels {
+        fn get_all(&self) -> Vec<maho_ext_api::Model> {
+            vec![]
+        }
+        fn get_available(&self) -> Vec<maho_ext_api::Model> {
+            vec![]
+        }
+        fn find(&self, _: &str, _: &str) -> Option<maho_ext_api::Model> {
+            None
+        }
+        fn has_configured_auth(&self, _: &maho_ext_api::Model) -> bool {
+            false
+        }
+        fn get_api_key_for_provider<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    fn base_context() -> maho_ext_api::ExtensionContext {
+        maho_ext_api::ExtensionContext {
+            ui: Arc::new(NoopUi),
+            mode: maho_ext_api::ExtensionMode::Print,
+            has_ui: true,
+            cwd: std::path::PathBuf::from("/tmp/project"),
+            agent_dir: std::path::PathBuf::from("/tmp/agent"),
+            session_manager: Arc::new(NoopSession),
+            model_registry: Arc::new(NoModels),
+            model: None,
+            thinking_level: None,
+            service_tier: None,
+            effective_service_tier: None,
+            scoped_models: Vec::new(),
+            goal_store_file: None,
+            loaded_extension_paths: Vec::new(),
+            signal: None,
+            steering_signal: None,
+            is_idle_fn: Arc::new(|| true),
+            wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+            is_project_trusted_fn: Arc::new(|| false),
+            is_compacting_fn: Arc::new(|| false),
+            get_system_prompt_fn: Arc::new(|| String::new()),
+            get_system_prompt_options_fn: Arc::new(maho_ext_api::BuildSystemPromptOptions::default),
+            registered_mcp_servers: Vec::new(),
+            update_tool_hook_status: None,
+            idle_coordinator: None,
+            logger: None,
+            defer_macrotask: None,
+            compaction_signal: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn setup_policy_with_ask_rule() -> PolicyState {
+        // A rule that forces an Ask for bash so the approval path is exercised.
+        let rules = vec![types::Rule::new("bash", "*", types::Action::Ask)];
+        let registry =
+            parsers::create_builtin_parser_registry_in(std::path::Path::new("/tmp/agent"));
+        let policy = SessionPolicy {
+            service: service::PermissionService::with_preset(
+                rules,
+                Vec::new(),
+                events::PermissionEventEmitter::default(),
+                None,
+            )
+            .with_store_paths(
+                std::path::Path::new("/tmp/agent"),
+                std::path::Path::new("/tmp/project"),
+            ),
+            registry,
+            preset_bound: false,
+            initial_approved: 0,
+            cwd: std::path::PathBuf::from("/tmp/project"),
+        };
+        Arc::new(Mutex::new(Some(policy)))
+    }
+
+    fn bash_event() -> ToolCallEvent {
+        ToolCallEvent {
+            tool_name: "bash".into(),
+            tool_call_id: "call-1".into(),
+            parent_tool_call_id: None,
+            input: serde_json::json!({"command": "echo hi"}),
+        }
+    }
+
+    /// Row 267 / senpi `opener-approvals.ts`: `open_session.context.approvals="refuse"` declares that
+    /// nobody answers this session's prompts, so an Ask is refused (never prompted) even with a UI.
+    #[tokio::test]
+    async fn approvals_refuse_context_blocks_an_ask_even_with_ui() {
+        let state = setup_policy_with_ask_rule();
+        let counter = AtomicU64::new(0);
+        let ctx = base_context();
+        assert!(ctx.has_ui, "precondition: UI is bound");
+        let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, true)
+            .await
+            .expect("no extension failure")
+            .expect("ask must be blocked");
+        assert_eq!(result.block, Some(true));
+        let reason = result.reason.unwrap_or_default();
+        let lower = reason.to_lowercase();
+        assert!(
+            lower.contains("permission required")
+                || lower.contains("denied")
+                || lower.contains("reject"),
+            "refusal reason must explain the denied permission, got: {reason}"
+        );
+    }
+
+    /// Row 267: an allowed action still passes in a refuse-approvals session.
+    #[tokio::test]
+    async fn approvals_refuse_context_allows_an_allowed_action() {
+        let rules = vec![types::Rule::new("bash", "*", types::Action::Allow)];
+        let registry =
+            parsers::create_builtin_parser_registry_in(std::path::Path::new("/tmp/agent"));
+        let policy = SessionPolicy {
+            service: service::PermissionService::with_preset(
+                rules,
+                Vec::new(),
+                events::PermissionEventEmitter::default(),
+                None,
+            )
+            .with_store_paths(
+                std::path::Path::new("/tmp/agent"),
+                std::path::Path::new("/tmp/project"),
+            ),
+            registry,
+            preset_bound: false,
+            initial_approved: 0,
+            cwd: std::path::PathBuf::from("/tmp/project"),
+        };
+        let state: PolicyState = Arc::new(Mutex::new(Some(policy)));
+        let counter = AtomicU64::new(0);
+        let ctx = base_context();
+        let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, true)
+            .await
+            .expect("no extension failure");
+        assert!(
+            result.is_none(),
+            "an explicitly allowed action must pass even when approvals are refused"
+        );
+    }
+
+    #[test]
+    fn approvals_context_flag_detected() {
+        let mut profile = ExtensionSessionProfile::default();
+        assert!(!context_refuses_approvals(&profile));
+        profile
+            .session_context
+            .insert("approvals".into(), "refuse".into());
+        assert!(context_refuses_approvals(&profile));
+        profile
+            .session_context
+            .insert("approvals".into(), "allow".into());
+        assert!(!context_refuses_approvals(&profile));
     }
 }
