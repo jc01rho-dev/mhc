@@ -10449,61 +10449,81 @@ impl AgentSession {
             Some(self.model().provider.as_str()),
             Some(reason),
         );
-        let native_preparation = prepare_compaction(
+        let mut native_preparation = prepare_compaction(
             &entries,
             &settings,
             reason == "overflow",
             allow_summary_only,
         );
+        // senpi#7495, mirroring senpi#2925 on the post-turn automatic routes: when one tool-heavy turn fills the window
+        // inside keepRecentTokens on a small-window model, split the turn with keepRecentTokens 0 instead of stopping.
+        if native_preparation.is_none()
+            && keep_recent_tokens_override.is_none()
+            && matches!(reason, "threshold" | "overflow")
+            && settings.keep_recent_tokens > 0
+        {
+            let split_settings = crate::compaction::settings::CompactionSettings {
+                keep_recent_tokens: 0,
+                ..settings
+            };
+            if let Some(split) = prepare_compaction(
+                &entries,
+                &split_settings,
+                reason == "overflow",
+                allow_summary_only,
+            ) {
+                native_preparation = Some(split);
+                resolved.keep_recent_tokens = 0;
+            }
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let mut preparation = native_preparation.clone();
-        // senpi `_requestOwnerCompaction` (senpi#3354): manual compaction with an empty native preparation asks a
-        // registered compaction owner to serve it through the normal precomputed path before the refusal stands.
-        let mut owner_compaction: Option<CompactionResult> = None;
-        if preparation.is_none()
+        // senpi `_requestOwnerCompaction` (senpi#3354, review of #5560): a manual or extension compaction with an empty
+        // native preparation asks a registered compaction owner to serve it. The owner is asked inside the compaction
+        // lifecycle (after `compaction_start`, under its request id and signal), so its result passes the same
+        // staleness checks; with no owner registered the native refusal stands before anything starts.
+        let owner_requested = preparation.is_none()
             && matches!(reason, "manual" | "extension")
-            && let Some(result) = self
-                .request_owner_compaction(
-                    &entries,
-                    if entries
-                        .last()
-                        .is_some_and(|entry| entry["type"] == "compaction")
-                    {
-                        "already-compacted"
-                    } else {
-                        "too-small"
-                    },
-                    instructions,
-                )
-                .await?
+            && self
+                .has_extension_handlers(maho_ext_api::EventKind::SessionCompactRequested)
+                .await;
+        // Custom entries (lifecycle bookkeeping) are extension state, not context: an already-compacted branch is
+        // judged by its last other entry.
+        let native_outcome = if entries
+            .iter()
+            .rev()
+            .find(|entry| entry["type"] != "custom")
+            .is_some_and(|entry| entry["type"] == "compaction")
         {
-            owner_compaction = Some(result);
-            if preparation.is_none() {
-                preparation = crate::compaction::compaction::prepare_compaction(
-                    &entries,
-                    &settings,
-                    reason == "overflow",
-                    true,
-                );
-            }
+            "already-compacted"
+        } else {
+            "too-small"
+        };
+        if owner_requested {
+            preparation = crate::compaction::compaction::prepare_compaction(
+                &entries,
+                &settings,
+                reason == "overflow",
+                true,
+            );
         }
         // The owner's result runs as a precomputed compaction when even the summary-only preparation is empty:
         // upstream passes no preparation then, and the parts of this flow that read one see an empty stand-in.
-        let preparation = match (preparation, owner_compaction.as_ref()) {
-            (Some(preparation), _) => Some(preparation),
-            (None, Some(owner)) => Some(crate::compaction::compaction::CompactionPreparation {
-                first_kept_entry_id: owner.first_kept_entry_id.clone(),
+        let preparation = match preparation {
+            Some(preparation) => Some(preparation),
+            None if owner_requested => Some(crate::compaction::compaction::CompactionPreparation {
+                first_kept_entry_id: String::new(),
                 messages_to_summarize: Vec::new(),
                 source_messages: Vec::new(),
                 turn_prefix_messages: Vec::new(),
                 turn_prefix_source_messages: Vec::new(),
                 is_split_turn: false,
-                tokens_before: owner.tokens_before,
+                tokens_before: 0,
                 previous_summary: None,
                 file_ops: Default::default(),
                 settings,
             }),
-            (None, None) => None,
+            None => None,
         };
         let Some(preparation) = preparation else {
             let error = if entries
@@ -10569,6 +10589,44 @@ impl AgentSession {
         let mut rejection_reason = None;
         let mut accepted_entry = None;
         let execution = async {
+            let owner_compaction: Option<CompactionResult> = if owner_requested {
+                let served = self
+                    .request_owner_compaction(
+                        &entries,
+                        native_outcome,
+                        reason,
+                        instructions,
+                        &request_id,
+                        extension_signal.clone(),
+                    )
+                    .await?;
+                if extension_signal.is_aborted() {
+                    controller.abort();
+                }
+                // An abort or a newer compaction while the owner was pending is reported as such, never as the
+                // native refusal.
+                signal
+                    .throw_if_aborted()
+                    .map_err(|error| error.to_string())?;
+                if !self
+                    .state()
+                    .compaction_lifecycle
+                    .is_current(&request_id, &controller)
+                {
+                    return Err("Compaction cancelled".to_owned());
+                }
+                let Some(served) = served else {
+                    return Err(if native_outcome == "already-compacted" {
+                        "Already compacted"
+                    } else {
+                        "Nothing to compact (session too small)"
+                    }
+                    .to_owned());
+                };
+                Some(served)
+            } else {
+                None
+            };
             // senpi agent-session.ts:10160: resolved before session_before_compact, so a spent account with
             // no usable alternate fails compaction before any hook or summary request.
             let compaction_model = self.resolve_compaction_model(&self.model())?;
@@ -10683,7 +10741,7 @@ impl AgentSession {
                 } else {
                     Vec::new()
                 };
-            let (mut result, from_extension) = if let Some(result) = owner_compaction.clone() {
+            let (mut result, from_extension) = if let Some(result) = owner_compaction {
                 (result, true)
             } else {
                 match before {
@@ -13974,24 +14032,28 @@ impl AgentSession {
         Ok(Some(stay(skipped_models)))
     }
 
-    /// senpi `_requestOwnerCompaction` (senpi#3354): manual compaction with an empty native preparation asks a
-    /// registered compaction owner to serve it; the first handler returning a compaction wins.
+    /// senpi `_requestOwnerCompaction` (senpi#3354): a manual or extension compaction with an empty native
+    /// preparation asks a registered compaction owner to serve it, inside the compaction lifecycle under its
+    /// request id and signal; the first handler returning a compaction wins.
     async fn request_owner_compaction(
         &self,
         entries: &[serde_json::Value],
         native_outcome: &'static str,
+        reason: &str,
         instructions: Option<&str>,
+        request_id: &str,
+        signal: maho_ext_api::AbortSignal,
     ) -> Result<Option<crate::compaction::compaction::CompactionResult>, String> {
-        if !self
-            .has_extension_handlers(maho_ext_api::EventKind::SessionCompactRequested)
-            .await
-        {
-            return Ok(None);
-        }
         let event = maho_ext_api::ExtensionEvent::SessionCompactRequested(
             maho_ext_api::SessionCompactRequestedEvent {
-                reason: "manual",
+                reason: if reason == "extension" {
+                    "extension"
+                } else {
+                    "manual"
+                },
+                request_id: request_id.to_owned(),
                 native_outcome,
+                signal,
                 branch_entries: entries
                     .iter()
                     .cloned()
