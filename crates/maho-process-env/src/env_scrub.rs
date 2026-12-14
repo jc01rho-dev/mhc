@@ -312,9 +312,12 @@ mod tests {
         reset_engine_only_env_for_tests();
         assert!(!engine_only_env_is_active());
         let untouched = env(&["X_SECRET_SOCKET", "PATH"]);
-        let mut env = untouched.clone();
-        withhold_registered(&mut env);
-        assert_eq!(env, untouched, "nothing registered, nothing withheld");
+        let mut untouched_env = untouched.clone();
+        withhold_registered(&mut untouched_env);
+        assert_eq!(
+            untouched_env, untouched,
+            "nothing registered, nothing withheld"
+        );
 
         set_engine_only_env(
             vec![
@@ -326,9 +329,12 @@ mod tests {
         // A second registration cannot shorten the list (senpi's shared registry reads it once).
         set_engine_only_env(Vec::new(), false);
         assert!(engine_only_env_is_active());
-        let mut env = env(&["X_SECRET_SOCKET", "SENPI_ENGINE_ONLY_ENV", "KEEP"]);
-        withhold_registered(&mut env);
-        assert_eq!(env.keys().map(String::as_str).collect::<Vec<_>>(), ["KEEP"]);
+        let mut registered = env(&["X_SECRET_SOCKET", "SENPI_ENGINE_ONLY_ENV", "KEEP"]);
+        withhold_registered(&mut registered);
+        assert_eq!(
+            registered.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["KEEP"]
+        );
         reset_engine_only_env_for_tests();
     }
 }

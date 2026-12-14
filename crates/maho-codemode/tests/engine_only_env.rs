@@ -29,15 +29,8 @@ impl OutputExecuteTool for Executor {
 /// keeps the rest, and leaves the engine's env alone": a cell sees neither the name the launch declared
 /// engine-only nor the list variable, keeps an unrelated variable, and the engine's own environment keeps the
 /// name (`process.env.X_SECRET_SOCKET` is `SECRET` in the upstream test).
-/// The registry is process-global and its first write wins, so the probe registers before anything else in
-/// this binary can.
-static ENGINE_ONLY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[tokio::test]
 async fn engine_only_names_never_reach_the_eval_child() {
-    let _lock = ENGINE_ONLY_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     maho_process_env::env_scrub::set_engine_only_env(
         vec![
             "X_SECRET_SOCKET".to_owned(),
@@ -91,9 +84,10 @@ async fn engine_only_names_never_reach_the_eval_child() {
         "the engine's own environment keeps the name"
     );
 }
+
 /// The same test's isolation half: an engine-only launch forces `process` isolation over a worker setting and
-/// a worker environment flag. The decision is taken from an explicit flag here, so the assertion does not
-/// depend on when the probe above registered the list (tests in one binary run concurrently).
+/// a worker environment flag. The decision is taken from an explicit flag here, so it holds whether or not
+/// the probe above has registered its list yet (tests in one binary run concurrently).
 #[test]
 fn a_launch_declared_list_forces_process_isolation_over_a_worker_setting() {
     use maho_codemode::config::feature_settings::{
@@ -105,18 +99,18 @@ fn a_launch_declared_list_forces_process_isolation_over_a_worker_setting() {
         },
         ..Default::default()
     };
-    let env: Environment = [(
+    let isolation_env: Environment = [(
         JS_ISOLATION_ENVIRONMENT_FLAG.to_owned(),
         "worker".to_owned(),
     )]
     .into_iter()
     .collect();
     assert_eq!(
-        resolve_js_isolation_with(&settings, &env, true),
+        resolve_js_isolation_with(&settings, &isolation_env, true),
         JsIsolation::Process
     );
     assert_eq!(
-        resolve_js_isolation_with(&settings, &env, false),
+        resolve_js_isolation_with(&settings, &isolation_env, false),
         JsIsolation::Worker,
         "without a launch-declared list the worker setting stands"
     );
