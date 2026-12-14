@@ -92,10 +92,15 @@ impl EngineTurnHoldNotices {
                     }
                 }
                 Some("session-notices-consumed") => {
-                    let ids: Vec<&str> = data
+                    let ids: Vec<String> = data
                         .get("noticeIds")
                         .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
                         .unwrap_or_default();
                     for (_, wake) in this.wakes.iter_mut() {
                         forget(wake, &ids);
