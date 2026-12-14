@@ -1038,6 +1038,8 @@ pub struct ExtensionRunner {
     handler_turn_scope: Option<handler_budget::HandlerTurnScope>,
     reported_invalid_handler_budget: Arc<std::sync::atomic::AtomicBool>,
     held_handler_waits: Arc<handler_budget::HeldHandlerWaits>,
+    /// Tool hook and tool event handlers still running for the current run's tool calls (senpi#5470).
+    pub tool_call_work: crate::tool_call_work::ToolCallWork,
 }
 /// senpi `QUEUED_LIFECYCLE_EVENTS` plus the boundary events `emitBoundary` walks under the same budget.
 const fn is_budgeted_event(kind: EventKind) -> bool {
@@ -1124,6 +1126,7 @@ impl ExtensionRunner {
             handler_turn_scope: None,
             reported_invalid_handler_budget: Arc::default(),
             held_handler_waits: Arc::default(),
+            tool_call_work: crate::tool_call_work::ToolCallWork::default(),
         }
     }
     pub fn from_static(extensions: Vec<Box<dyn Extension>>, context: ExtensionContext) -> Self {
@@ -2466,6 +2469,12 @@ impl ExtensionRunner {
     ) -> Result<EventResult, ExtensionFailure> {
         self.runtime.assert_active()?;
         let kind = event.kind();
+        let is_tool_call_event = matches!(
+            kind,
+            EventKind::ToolExecutionStart
+                | EventKind::ToolExecutionUpdate
+                | EventKind::ToolExecutionEnd
+        );
         if kind == EventKind::SessionShutdown {
             return Box::pin(self.dispatch_session_shutdown(event)).await;
         }
@@ -2475,14 +2484,21 @@ impl ExtensionRunner {
         for (path, handler) in self.handlers(kind) {
             let context = self.create_context_for_extension(Some(&path))?;
             let handled = if let Some((budget, waits, scope)) = &budgeted {
-                let outcome = handler_budget::run_budgeted_handler(
-                    &path,
-                    kind.as_str(),
-                    *budget,
-                    Some((waits.as_ref(), *scope)),
-                    self.handler_stall_listener.as_ref(),
-                    handler(&mut event, &context),
-                )
+                let outcome = {
+                    let handler_future = handler(&mut event, &context);
+                    handler_budget::run_budgeted_handler(
+                        &path,
+                        kind.as_str(),
+                        *budget,
+                        Some((waits.as_ref(), *scope)),
+                        self.handler_stall_listener.as_ref(),
+                        if is_tool_call_event {
+                            self.tool_call_work.track(handler_future)
+                        } else {
+                            handler_future
+                        },
+                    )
+                }
                 .await;
                 match outcome {
                     handler_budget::BudgetedHandlerOutcome::Settled(result) => result,
@@ -2491,6 +2507,11 @@ impl ExtensionRunner {
                         self.report_stopped_handler(&path, kind, verdict, *budget);
                         continue;
                     }
+                }
+            } else if is_tool_call_event {
+                {
+                    let handler_future = handler(&mut event, &context);
+                    self.tool_call_work.track(handler_future).await
                 }
             } else {
                 handler(&mut event, &context).await
@@ -3427,7 +3448,10 @@ impl ExtensionRunner {
             // No deadline: a tool_call handler may hold an approval prompt open. The turn's abort still ends
             // the wait, and the tool then does not run (senpi#7069).
             let waited = tool_hook_wait::wait_for_tool_hook(
-                handler(&mut current, &context),
+                {
+                    let handler_future = handler(&mut current, &context);
+                    self.tool_call_work.track(handler_future)
+                },
                 tool_hook_wait::running_turn_signal(&context),
                 0,
             )
@@ -3503,7 +3527,10 @@ impl ExtensionRunner {
                 std::env::var(name).ok()
             });
             let waited = tool_hook_wait::wait_for_tool_hook(
-                handler(&mut current, &context),
+                {
+                    let handler_future = handler(&mut current, &context);
+                    self.tool_call_work.track(handler_future)
+                },
                 tool_hook_wait::running_turn_signal(&context),
                 timeout_ms,
             )

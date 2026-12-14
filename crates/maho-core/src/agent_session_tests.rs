@@ -23308,6 +23308,228 @@ mod request_prefix_admission {
     }
 }
 
+// senpi#5470: tool-call extension work still tracked when a run ends settles before the run's
+// terminal lifecycle record lands. A handler the host stops waiting on is dropped at once (native
+// difference), so it never holds the record back.
+fn tool_call_work_order(entries: &[Value]) -> Vec<&str> {
+    entries
+        .iter()
+        .filter(|entry| entry["type"] == "custom")
+        .filter_map(|entry| match entry["customType"].as_str() {
+            Some("marker") => Some("marker"),
+            Some("session-lifecycle") if entry["data"]["state"] == "done" => Some("lifecycle:done"),
+            _ => None,
+        })
+        .collect()
+}
+
+fn gated_tool_end_session() -> (
+    AgentSession,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    assistant.stop_reason = StopReason::ToolUse;
+    assistant.content = vec![maho_ai::types::ContentBlock::ToolCall(
+        maho_ai::types::ToolCall {
+            id: "parent".into(),
+            name: "work".into(),
+            arguments: Map::new(),
+            ..Default::default()
+        },
+    )];
+    let session = retry_session(
+        vec![
+            assistant,
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+        ],
+        0,
+    );
+    session.register_tool_definition(
+        test_definition("work"),
+        empty_source_info(),
+        test_tool("work"),
+    );
+    session.set_active_tools_by_name(vec!["work".into()]);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:tool-call-work>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let marker_session = session.weak_accessor();
+    let started = std::sync::Arc::new(std::sync::Mutex::new(Some(started_tx)));
+    let release = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct FiredOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for FiredOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let handler_dropped = std::sync::Arc::clone(&dropped);
+    extension.handlers.insert(
+        maho_ext_api::EventKind::ToolExecutionEnd,
+        vec![Arc::new(move |_, _| {
+            let started = started.lock().expect("started").take();
+            let release = release.lock().expect("release").take();
+            let session = marker_session.clone();
+            let on_drop = FiredOnDrop(std::sync::Arc::clone(&handler_dropped));
+            Box::pin(async move {
+                let _fired_on_drop = on_drop;
+                if let Some(started) = started {
+                    let _ = started.send(());
+                }
+                if let Some(release) = release {
+                    let _ = release.await;
+                }
+                if let Some(session) = session() {
+                    session.with_session_manager_mut(|manager| {
+                        manager.append_custom("marker", None);
+                    });
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    let runner = ExtensionRunner::new(
+        vec![extension],
+        Default::default(),
+        Default::default(),
+        test_extension_context(&session),
+    );
+    let bound = session.clone();
+    futures::executor::block_on(async move {
+        bound.set_extension_runner(runner).await;
+    });
+    (session, started_rx, release_tx, dropped)
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
+    let (session, started_rx, release_tx, _dropped) = gated_tool_end_session();
+    let pending = session.extension_runner_snapshot();
+    let prompt_session = session.clone();
+    let prompt =
+        tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+        .await
+        .expect("handler bounded")
+        .expect("handler started");
+    assert_eq!(pending.expect("bound runner").tool_call_work.pending(), 1);
+    let _ = release_tx.send(());
+    prompt.await.expect("prompt task").expect("prompt");
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tracked_tool_call_work_holds_the_terminal_record_until_it_settles() {
+    let (session, started_rx, release_tx, _dropped) = gated_tool_end_session();
+    let work = session
+        .extension_runner_snapshot()
+        .expect("bound runner")
+        .tool_call_work;
+    let (work_tx, work_rx) = tokio::sync::oneshot::channel::<()>();
+    let tracked = tokio::spawn(work.track(async move {
+        let _ = work_rx.await;
+    }));
+    let before_the_run = tokio::time::Instant::now();
+    let prompt_session = session.clone();
+    let prompt =
+        tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+        .await
+        .expect("handler bounded")
+        .expect("handler started");
+    let _ = release_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(30), prompt)
+        .await
+        .expect("run bounded")
+        .expect("prompt task")
+        .expect("prompt");
+    let settle =
+        std::time::Duration::from_millis(maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS);
+    // Paused time moves only when every task is idle, so waking here means the ended run is parked
+    // on the tracked work, at most half way to its settle deadline, with its terminal record held back.
+    tokio::time::sleep_until(before_the_run + settle / 2).await;
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker"]);
+    work_tx.send(()).expect("tracked work still waiting");
+    tracked.await.expect("tracked work");
+    // Idle waits for the settle the run's end started, so the record has landed when it returns.
+    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
+        .await
+        .expect("idle bounded");
+    assert!(tokio::time::Instant::now() < before_the_run + settle);
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tracked_tool_call_work_past_the_settle_deadline_lets_the_terminal_record_land() {
+    let (session, started_rx, release_tx, _dropped) = gated_tool_end_session();
+    let work = session
+        .extension_runner_snapshot()
+        .expect("bound runner")
+        .tool_call_work;
+    let _held = work.track(std::future::pending::<()>());
+    let settle =
+        std::time::Duration::from_millis(maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS);
+    // The run ends after this instant, so its settle deadline is at least `settle` past it.
+    let before_the_run = tokio::time::Instant::now();
+    let prompt_session = session.clone();
+    let prompt =
+        tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+        .await
+        .expect("handler bounded")
+        .expect("handler started");
+    let _ = release_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(30), prompt)
+        .await
+        .expect("run bounded")
+        .expect("prompt task")
+        .expect("prompt");
+    tokio::time::sleep_until(before_the_run + settle - std::time::Duration::from_millis(1)).await;
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker"]);
+    tokio::time::sleep(settle).await;
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
+    assert_eq!(work.pending(), 1);
+    // The run's settle already gave up on the stuck work: idle does not wait another deadline for it.
+    let idle_from = tokio::time::Instant::now();
+    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
+        .await
+        .expect("idle bounded");
+    assert!(tokio::time::Instant::now() < idle_from + settle);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_end_handler_left_running_does_not_hold_back_the_terminal_record() {
+    let (session, started_rx, release_tx, handler_dropped) = gated_tool_end_session();
+    let prompt_session = session.clone();
+    let prompt =
+        tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+        .await
+        .expect("handler bounded")
+        .expect("handler started");
+    session.release_held_extension_handlers_now();
+    tokio::time::timeout(std::time::Duration::from_secs(30), prompt)
+        .await
+        .expect("run bounded")
+        .expect("prompt task")
+        .expect("prompt");
+    assert!(handler_dropped.load(std::sync::atomic::Ordering::SeqCst));
+    let _ = release_tx.send(());
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["lifecycle:done"]);
+}
+
 // senpi#8003 blocked by history (row 56), ported from
 // test/suite/regressions/8003-blocked-by-history-session.test.ts.
 
