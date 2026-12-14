@@ -39,6 +39,12 @@ impl std::fmt::Display for ReopenError {
     }
 }
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// senpi#7426 `servedWhenHostEnded`: only a park written while its session was loaded counts as this watch's to
+/// reopen; an absent or false flag is a plain park (idle sweep/unload) and stays this generation and every later
+/// one until a client opens or prompts it.
+pub fn served_when_host_ended(entry: &HandoverParkedEntry) -> bool {
+    entry.live == Some(true)
+}
 /// The per-entry parked-session record.
 pub trait HandoverParkedStore: Send + Sync {
     /// Every park, a claimed one that a host which died mid-reopen left behind included.
@@ -57,6 +63,9 @@ pub trait HandoverParkedStore: Send + Sync {
     /// Puts a claimed park back as a park (a reopen that failed or was deferred, a draining host, senpi#3485),
     /// unless an explicit close removed it meanwhile or a newer park took its place.
     fn restore(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, ()>;
+    /// Rewrites a park as the plain park of a session its host had already put away (senpi#7776), unless the park
+    /// changed since `read`. Returns whether it rewrote.
+    fn park_without_work(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool>;
 }
 /// Opens one parked session on this host, refusing with a [`ReopenError`].
 pub type ParkedSessionOpener<'a> =
@@ -161,6 +170,18 @@ pub async fn reopen_handover_parked_sessions(
     let mut saw_any_park = false;
     let mut waited_on_predecessor = false;
     let mut final_pass = false;
+    // senpi#7609 / #7776: the classifier reads the scheduled prompts and the park facts from the agent's
+    // retirement store directory.
+    let mut classify = {
+        let dir = holder
+            .as_ref()
+            .and_then(|holder| holder.agent_dir.as_ref())
+            .cloned();
+        match dir {
+            Some(dir) => crate::host_handover_resume_fact::ParkClassifier::new(&dir),
+            None => crate::host_handover_resume_fact::ParkClassifier::new(std::path::Path::new("/")),
+        }
+    };
     let report = |pending: usize| {
         if let Some(holder) = holder
             && let Some(on_progress) = holder.on_progress
@@ -191,7 +212,7 @@ pub async fn reopen_handover_parked_sessions(
             return;
         }
         let parked = inherited_parks(store, holder).await;
-        report(parked.len());
+        report(parked.iter().filter(|entry| entry.live == Some(true)).count());
         for entry in parked {
             saw_any_park = true;
             // senpi#7577: a retired session is never restored - its park is cleared instead of reopened. A
@@ -230,6 +251,7 @@ pub async fn reopen_handover_parked_sessions(
                 &mut attempts,
                 &mut held_polls,
                 &mut unreadable,
+                &mut classify,
                 holder,
             )
             .await;
@@ -239,7 +261,7 @@ pub async fn reopen_handover_parked_sessions(
         let remaining = inherited_parks(store, holder)
             .await
             .iter()
-            .filter(|entry| !unreadable.contains(&entry.session_path))
+            .filter(|entry| entry.live == Some(true) && !unreadable.contains(&entry.session_path))
             .count();
         report(remaining);
         if holder.is_some_and(ReopenHolder::reopening_stopped) {
@@ -278,6 +300,7 @@ async fn reopen_one(
     attempts: &mut HashMap<String, u32>,
     held_polls: &mut HashMap<String, u32>,
     unreadable: &mut HashSet<String>,
+    classify: &mut crate::host_handover_resume_fact::ParkClassifier,
     holder: Option<&ReopenHolder<'_>>,
 ) {
     if let Some(status) = terminal_task_status(&entry) {
@@ -310,6 +333,30 @@ async fn reopen_one(
     }
     if unreadable.contains(&entry.session_path) {
         return;
+    }
+    // senpi#7426: a session its host had put away stays parked until a client opens it.
+    if !served_when_host_ended(&entry) {
+        return;
+    }
+    // senpi#7609 / #7776: a live park is reopened only when its records on disk show work to resume, or cannot
+    // prove there is none. Any other one is rewritten as a plain park, as if its host had idle-swept it.
+    let identity = format!(
+        "{}\u{0}{}\u{0}{}",
+        entry.session_path,
+        entry.parked_by.as_deref().unwrap_or_default(),
+        entry.durable_session_id.as_deref().unwrap_or_default()
+    );
+    let id = entry
+        .durable_session_id
+        .clone()
+        .or_else(|| parked_header_id(&entry.session_path));
+    match classify.classify(&entry.session_path, id.as_deref(), &identity) {
+        crate::host_handover_resume_fact::ParkClassification::NoWork => {
+            store.park_without_work(&entry).await;
+            return;
+        }
+        crate::host_handover_resume_fact::ParkClassification::Unclassified(_) => {}
+        crate::host_handover_resume_fact::ParkClassification::Work => {}
     }
     // senpi#4791: the claim sets the park aside in the same locked step that proves it is still the park this pass
     // read (the whole record), so an explicit close or a re-park between the read and the open cannot be reopened
@@ -482,6 +529,22 @@ mod tests {
                 if entries.iter().all(|other| other.session_path != path) {
                     entries.push(park);
                 }
+            })
+        }
+        fn park_without_work(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool> {
+            let plain = HandoverParkedEntry {
+                live: None,
+                ..read.clone()
+            };
+            let path = plain.session_path.clone();
+            Box::pin(async move {
+                let mut entries = locked(&self.entries);
+                let Some(position) = entries.iter().position(|park| park.session_path == path)
+                else {
+                    return false;
+                };
+                entries[position] = plain;
+                true
             })
         }
     }

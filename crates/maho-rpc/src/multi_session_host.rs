@@ -887,6 +887,11 @@ impl HostCore {
         // choices its open named.
         entry = crate::host_handover_parked_open::complete_parked_entry(entry, live);
         entry.parked_by = Some(crate::protocol_identity::host_instance_id().to_owned());
+        // senpi#7020 / senpi#7776: a handoff park records that the session was LOADED when this host ended, which is
+        // what lets the successor's watch reopen it at all. Every other park is one the host had already put away.
+        if self.is_draining() {
+            entry.live = Some(true);
+        }
         Some(entry)
     }
     /// Writes one park record, awaited before the drain proceeds (senpi `recordHandoverParkedSession`).

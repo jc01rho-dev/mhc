@@ -86,6 +86,11 @@ pub struct HandoverParkedEntry {
     /// generation (senpi#3485). Absent on entries an older generation wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_by: Option<String>,
+    /// senpi#7020 / senpi#7776: the session was LOADED when its host ended, so it is this watch's to reopen. An
+    /// absent flag is a park the host had already put away (an idle sweep, an unload): it stays parked on this
+    /// generation and every later one, and loads when a client opens or prompts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
 }
 
 const PERMISSION_PRESET_NAMES: [&str; 7] = [
@@ -350,6 +355,29 @@ pub async fn clear_parked_session_if_unchanged(daemon_dir: &Path, read: &Handove
     }
 }
 
+/// `parkWithoutWork` (senpi#7776): rewrites a live park as the plain park a host that had already put the session
+/// away leaves, so this generation and every later one leave it parked until a client loads it. The rewrite is
+/// conditional on the park still being the one the watch read, like every other park mutation.
+pub async fn park_without_work(daemon_dir: &Path, read: &HandoverParkedEntry) -> bool {
+    let _guard = MUTATIONS.lock().await;
+    let file = entry_file(daemon_dir, &read.session_path);
+    let recorded = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let unchanged = recorded
+        .and_then(|recorded| {
+            let read = serde_json::to_value(read).ok()?;
+            Some(recorded == read)
+        })
+        .unwrap_or(false);
+    if !unchanged {
+        return false;
+    }
+    let mut plain = read.clone();
+    plain.live = None;
+    write_entry_file(daemon_dir, &plain).is_ok()
+}
+
 /// `dropHandoverParkedSessionIfFileGone`.
 pub async fn drop_handover_parked_session_if_file_gone(daemon_dir: &Path, session_path: &str) {
     if Path::new(session_path).exists() {
@@ -402,6 +430,11 @@ impl HandoverParkedStore for FileHandoverParkedStore {
         Box::pin(
             async move { restore_handover_parked_claim(&self.daemon_dir, &session_path).await },
         )
+    }
+    fn park_without_work(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool> {
+        let dir = self.daemon_dir.clone();
+        let read = read.clone();
+        Box::pin(async move { park_without_work(&dir, &read).await })
     }
 }
 
