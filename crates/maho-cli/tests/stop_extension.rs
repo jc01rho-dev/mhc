@@ -480,7 +480,7 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
     }
     let ctx = maho_ext_api::ExtensionContext {
         ui: Arc::new(Ui),
-        mode: maho_ext_api::ExtensionMode::Interactive,
+        mode: maho_ext_api::ExtensionMode::Tui,
         has_ui: true,
         cwd: std::env::temp_dir(),
         agent_dir: std::env::temp_dir(),
