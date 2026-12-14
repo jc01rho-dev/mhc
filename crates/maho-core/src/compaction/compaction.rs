@@ -10,8 +10,9 @@
 
 use super::overflow_retry::{
     SummarizationOverflowExhaustedError, allow_overflow_retry, bound_summarization_input,
-    shrink_summarization_input_for_overflow_retry,
+    estimate_serialized_tokens, shrink_summarization_input_for_overflow_retry,
 };
+use super::summarization_input_text::serialize_summarization_input;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -337,18 +338,24 @@ impl RequestPrefix {
     /// The prefix's own token estimate, counted exactly as the provider request carries it. The prefix is moved
     /// into the estimated request, so its system prompt and tool schemas are not copied a second time.
     pub fn estimate_tokens(self) -> u64 {
-        let Self {
-            system_prompt,
-            tools,
-        } = self;
-        maho_ai::utils::estimate::estimate_context_tokens(&Context {
-            active_tool_names: None,
-            system_prompt: (!system_prompt.is_empty()).then_some(system_prompt),
-            messages: Vec::new(),
-            tools: (!tools.is_empty()).then_some(tools),
-        })
-        .tokens
+        estimate_request_prefix_tokens(self)
     }
+}
+
+/// Tokens the request prefix adds to a provider request, measured as the request itself serializes
+/// it (senpi#3159).
+pub fn estimate_request_prefix_tokens(request_prefix: RequestPrefix) -> u64 {
+    let RequestPrefix {
+        system_prompt,
+        tools,
+    } = request_prefix;
+    maho_ai::utils::estimate::estimate_context_tokens(&Context {
+        active_tool_names: None,
+        system_prompt: (!system_prompt.is_empty()).then_some(system_prompt),
+        messages: Vec::new(),
+        tools: (!tools.is_empty()).then_some(tools),
+    })
+    .tokens
 }
 
 /// The context a request carries when no trusted provider usage measured it (senpi#3159): the
@@ -771,18 +778,22 @@ pub fn find_cut_point(
             .filter(|(position, _)| weighted[entry_offsets[local] + position])
             .map(|(_, message)| estimate_cut_point_tokens(message) as i64)
             .sum();
-        if message_tokens != 0 {
-            accumulated_tokens += message_tokens;
-            if accumulated_tokens >= keep_recent_tokens {
-                match cut_points
-                    .iter()
-                    .find(|cut_point| **cut_point >= index as usize)
-                {
-                    Some(found) => cut_index = *found,
-                    None => cut_index = *cut_points.last().expect("cut points are non-empty"),
-                }
-                break;
+        // Keeping nothing cuts at the newest cut point; a weightless failed attempt must not
+        // pull it back (senpi#8308).
+        if message_tokens == 0 && keep_recent_tokens > 0 {
+            index -= 1;
+            continue;
+        }
+        accumulated_tokens += message_tokens;
+        if accumulated_tokens >= keep_recent_tokens {
+            match cut_points
+                .iter()
+                .find(|cut_point| **cut_point >= index as usize)
+            {
+                Some(found) => cut_index = *found,
+                None => cut_index = *cut_points.last().expect("cut points are non-empty"),
             }
+            break;
         }
         index -= 1;
     }
@@ -1369,21 +1380,18 @@ pub async fn generate_summary_with_usage(
     let bounds_history = source_context.is_none() && model.context_window > 0;
     let wrappers =
         "<conversation>\n\n</conversation>\n\n<previous-summary>\n\n</previous-summary>\n\n";
-    let prompt_tokens = (format!(
+    let prompt_tokens = estimate_serialized_tokens(&format!(
         "{}{}{}{}",
         super::utils::SUMMARIZATION_SYSTEM_PROMPT,
         base_prompt,
         transformed.1.as_deref().unwrap_or_default(),
         wrappers
-    )
-    .encode_utf16()
-    .count() as u64)
-        .div_ceil(4);
+    ));
     let mut summarized = transformed.0.clone();
     let serialized =
         super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
     if bounds_history
-        && (serialized.encode_utf16().count() as u64).div_ceil(4) + prompt_tokens + max_tokens
+        && estimate_serialized_tokens(&serialized) + prompt_tokens + max_tokens
             > model.context_window
     {
         summarized = bound_summarization_input(&summarized, model.context_window, prompt_tokens);
@@ -1393,15 +1401,10 @@ pub async fn generate_summary_with_usage(
     let response = loop {
         let mut prompt_text = String::new();
         if source_context.is_none() {
-            let text =
-                super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
-            let omitted = transformed.0.len() - summarized.len();
-            let note = if omitted > 0 {
-                format!("<omitted-history messages=\"{omitted}\" />\n")
-            } else {
-                String::new()
-            };
-            prompt_text = format!("<conversation>\n{note}{text}\n</conversation>\n\n");
+            // Bounding drops messages from the summary for good: each gap is marked where it is,
+            // so the summary records it instead of silently losing it (senpi#4079).
+            let text = serialize_summarization_input(&transformed.0, &summarized);
+            prompt_text = format!("<conversation>\n{text}\n</conversation>\n\n");
             if let Some(previous) = &transformed.1 {
                 prompt_text.push_str(&format!(
                     "<previous-summary>\n{previous}\n</previous-summary>\n\n"
@@ -1609,14 +1612,11 @@ pub async fn generate_turn_prefix_summary(
         )
     });
     let bounds_turn = source_context.is_none() && model.context_window > 0;
-    let prompt_tokens = (format!(
+    let prompt_tokens = estimate_serialized_tokens(&format!(
         "{}# Conversation\n\n\n# Instructions\n{}",
         super::utils::SUMMARIZATION_SYSTEM_PROMPT,
         TURN_PREFIX_SUMMARIZATION_PROMPT
-    )
-    .encode_utf16()
-    .count() as u64)
-        .div_ceil(4);
+    ));
     let provider_messages = if source_context.is_none() {
         match &request.transform_context {
             Some(transform) => transform(messages.to_vec(), request.signal.clone()).await?,
@@ -1629,7 +1629,7 @@ pub async fn generate_turn_prefix_summary(
     let serialized =
         super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
     if bounds_turn
-        && (serialized.encode_utf16().count() as u64).div_ceil(4) + prompt_tokens + max_tokens
+        && estimate_serialized_tokens(&serialized) + prompt_tokens + max_tokens
             > model.context_window
     {
         summarized = bound_summarization_input(&summarized, model.context_window, prompt_tokens);
@@ -1640,17 +1640,8 @@ pub async fn generate_turn_prefix_summary(
         let prompt_text = if source_context.is_some() {
             SOURCE_CONTEXT_TURN_PREFIX_SUMMARIZATION_PROMPT.to_owned()
         } else {
-            let text =
-                super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
-            let omitted = provider_messages.len() - summarized.len();
-            let note = if omitted > 0 {
-                format!("<omitted-history messages=\"{omitted}\" />\n")
-            } else {
-                String::new()
-            };
-            format!(
-                "# Conversation\n{note}{text}\n\n# Instructions\n{TURN_PREFIX_SUMMARIZATION_PROMPT}"
-            )
+            let text = serialize_summarization_input(&provider_messages, &summarized);
+            format!("# Conversation\n{text}\n\n# Instructions\n{TURN_PREFIX_SUMMARIZATION_PROMPT}")
         };
         let cached = source_context.is_some();
         let options = create_summarization_options(
@@ -2630,6 +2621,61 @@ mod tests {
             assert!(last_prompt(&calls[1].0).len() < last_prompt(&calls[0].0).len());
             assert!(last_prompt(&calls[0].0).contains("<omitted-history messages="));
         }
+    }
+
+    #[tokio::test]
+    async fn a_cjk_previous_summary_counts_toward_the_first_request_budget() {
+        let mut model = summary_model();
+        model.context_window = 20_000;
+        model.max_tokens = 4_000;
+        let captured: Captured = Mutex::new(Vec::new());
+        let texts = Mutex::new(vec!["digest"]);
+        let stream_fn = |_: &Model, context: &Context, options: SimpleStreamOptions| {
+            canned_stream(&captured, &texts, context, options)
+        };
+        let request = SummarizationRequest {
+            model: &model,
+            api_key: None,
+            headers: None,
+            env: None,
+            signal: None,
+            extra_body: None,
+            thinking_level: None,
+            stream_fn: Some(&stream_fn as &SummarizationStreamFn<'_>),
+            transform_context: None,
+            retry: None,
+            callbacks: None,
+            session_id: None,
+            summarization_max_duration_ms: None,
+        };
+        // By characters the previous summary and the eleven turns fit with the output budget; weighed
+        // for CJK they do not, so the first request has to be bounded already.
+        let previous = "\u{d55c}".repeat(8_000);
+        let messages: Vec<Value> = (0..11)
+            .flat_map(|turn| {
+                [
+                    user(&"a".repeat(4_000)),
+                    assistant_text(&format!("answer {turn}")),
+                ]
+            })
+            .collect();
+        let result = generate_summary_with_usage(
+            &messages,
+            5_000,
+            None,
+            Some(previous.as_str()),
+            None,
+            None,
+            &request,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        let calls = captured.lock().expect("captured");
+        assert_eq!(calls.len(), 1, "the first request already fits");
+        assert!(
+            last_prompt(&calls[0].0).contains("<omitted-history messages="),
+            "the CJK previous summary leaves less room for history"
+        );
     }
 
     #[tokio::test]
