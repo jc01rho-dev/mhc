@@ -19399,6 +19399,9 @@ impl AgentSession {
                     .map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
                 let rewrite = runner.emit_tool_result(maho_ext_api::ToolResultEvent {
                     tool_call_id: prepared.id, tool_name: prepared.name, input, content,
+                    // The same issuing call the `tool_call` hook above names, so a handler reads the nesting on both
+                    // sides of the call (senpi#7232: `parentToolCallId`).
+                    parent_tool_call_id: NESTED_TOOL_SCOPE.try_with(|scope| scope.0.clone()).ok(),
                     details: Some(result.details.clone()), is_error: result.is_error.unwrap_or(false), usage: result.usage,
                 }).await.map_err(|error| error.to_string())?;
                 if let Some(rewrite) = rewrite {
@@ -21404,6 +21407,7 @@ impl AgentSession {
             runner
                 .emit_tool_result(maho_ext_api::ToolResultEvent {
                     tool_call_id: tool_call.id,
+                    parent_tool_call_id: None,
                     tool_name: tool_call.name,
                     input: args,
                     content,
@@ -24134,7 +24138,10 @@ impl AgentSession {
     ///
     /// GAP: upstream also installs the store's queue port on the agent, publishes `pending_input_update`, and
     /// admits identified steer/follow-up input into the store (`_enqueueQueuedInput`); core's queue entry points
-    /// carry no client id yet, so nothing here admits into the store and the port stays uninstalled.
+    /// carry no client id yet, so nothing here admits into the store and the port stays uninstalled. For the same
+    /// reason `restore_requeued` (senpi#6481, input a move put back is queued when the session opens) is not bound
+    /// here: no port marks a restored input delivered and `clear_queue` records no clear, so every reopen would queue
+    /// and send the same input again.
     fn install_pending_inputs(&self) {
         let weak = Arc::downgrade(&self.inner);
         let next_weak = weak.clone();
@@ -24149,6 +24156,7 @@ impl AgentSession {
                 }),
                 on_change: None,
                 journal: None,
+                restore_requeued: None,
                 client_message_id_of: Arc::new(|_| None),
             },
         );

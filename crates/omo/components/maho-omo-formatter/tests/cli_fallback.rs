@@ -45,6 +45,7 @@ async fn test_cli_fallback_degrades_when_binary_cannot_be_spawned_in_best_effort
 
     let event = ToolResultEvent {
         tool_call_id: "1".into(),
+        parent_tool_call_id: None,
         tool_name: "write".into(),
         input: json!({ "filePath": file_path.to_string_lossy().into_owned() }),
         content: vec![],
@@ -101,6 +102,7 @@ async fn test_cli_fallback_reports_error_in_required_mode() {
 
     let event = ToolResultEvent {
         tool_call_id: "1".into(),
+        parent_tool_call_id: None,
         tool_name: "write".into(),
         input: json!({ "filePath": file_path.to_string_lossy().into_owned() }),
         content: vec![],
