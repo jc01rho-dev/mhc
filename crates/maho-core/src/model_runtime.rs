@@ -4823,6 +4823,7 @@ mod tests {
     #[tokio::test]
     async fn consentless_impersonating_provider_fails_on_every_runtime_path_without_a_call() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let model = Model {
             id: "fixture".into(),
@@ -4912,6 +4913,7 @@ mod tests {
 
     async fn assert_gate_blocks_every_runtime_path(id: &str, upstream_model_id: Option<&str>) {
         let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let model = Model {
             id: id.into(),
