@@ -98,6 +98,7 @@ async fn account_keyed_blocks_survive_token_refresh_and_login_retires_slot_healt
         last_success_at: None,
         credential_revision: Some(rev_initial.account.clone()),
         lease: None,
+        refused_grant: false,
     };
     assert_eq!(
         applicable_stored_state(Some(&rate_limited), &rev_refreshed),
@@ -112,6 +113,7 @@ async fn account_keyed_blocks_survive_token_refresh_and_login_retires_slot_healt
         last_success_at: None,
         credential_revision: Some(rev_initial.material.clone()),
         lease: None,
+        refused_grant: false,
     };
     assert_eq!(
         applicable_stored_state(Some(&token_rejected), &rev_initial),

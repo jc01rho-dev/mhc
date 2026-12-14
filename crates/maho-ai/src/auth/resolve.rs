@@ -286,6 +286,15 @@ pub fn oauth_refresh_models_error(error: &RefreshError, provider_id: &str) -> Mo
             "auth",
             format!("OAuth credential for {provider_id} changed account during refresh"),
         ),
+        // senpi#7221: the token endpoint explicitly refused the grant, so the account needs a new sign-in and the
+        // pool holds it without a deadline instead of re-probing the same dead token.
+        RefreshError::RefusedGrant(detail) => ModelsError::new(
+            "auth",
+            with_cause_detail(
+                &format!("OAuth refresh grant refused for {provider_id}"),
+                Some(detail),
+            ),
+        ),
         RefreshError::Store(detail) | RefreshError::Aborted(detail) => ModelsError::new(
             "auth",
             with_cause_detail(
