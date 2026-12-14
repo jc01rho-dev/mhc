@@ -9,9 +9,9 @@ use maho_ai::types::{Model, ModelThinkingLevel};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Outage classes only: a provider policy refusal never falls back (senpi#7989), so it is no reason to.
 pub enum FallbackReason {
     Transient,
-    Refusal,
     HardError,
     Billing,
 }
@@ -36,7 +36,6 @@ pub struct ActiveFallbackState {
     pub original_selector: String,
     pub original_thinking_level: Option<ModelThinkingLevel>,
     pub last_applied_thinking_level: Option<ModelThinkingLevel>,
-    pub pinned_by_refusal: bool,
     pub pinned_by_billing: bool,
     pub pinned: bool,
 }
@@ -107,32 +106,10 @@ mod tests {
             SelectorCooldowns::new(|| 0.0, || 0.0).expect("cooldowns"),
         )
     }
+    /// senpi#7989 removed the refusal pin and its release on compaction: a staying policy still holds a
+    /// billing pin across a compaction, and there is no refusal contribution left to clear.
     #[tokio::test]
-    async fn refusal_pin_releases_on_compaction_and_restores_primary() {
-        let mut controller = staying_controller();
-        assert!(
-            controller
-                .try_fallback(FallbackReason::Refusal, Default::default())
-                .await
-                .expect("fallback")
-        );
-        assert!(
-            !controller
-                .maybe_restore_primary(FallbackBoundary::Turn)
-                .await
-                .expect("restore")
-        );
-        assert!(controller.notify_compaction_applied());
-        assert!(
-            controller
-                .maybe_restore_primary(FallbackBoundary::Turn)
-                .await
-                .expect("restore")
-        );
-        assert_eq!(controller.deps.current.0.id, "a");
-    }
-    #[tokio::test]
-    async fn billing_pin_never_releases_on_compaction() {
+    async fn billing_pin_holds_across_a_compaction_under_a_staying_policy() {
         let mut controller = staying_controller();
         assert!(
             controller
@@ -140,7 +117,6 @@ mod tests {
                 .await
                 .expect("fallback")
         );
-        assert!(!controller.notify_compaction_applied());
         assert!(controller.state.as_ref().expect("state").pinned_by_billing);
         controller.cooldowns.clear_all();
         assert!(
@@ -650,7 +626,6 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
                 .as_ref()
                 .map(|s| super::pin::PinProvenance {
                     original_selector: s.original_selector.clone(),
-                    pinned_by_refusal: s.pinned_by_refusal,
                     pinned_by_billing: s.pinned_by_billing,
                     pinned: s.pinned,
                 })
@@ -671,7 +646,6 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
                 .and_then(|s| s.original_thinking_level)
                 .or(current_thinking),
             last_applied_thinking_level: Some(thinking),
-            pinned_by_refusal: pin.pinned_by_refusal,
             pinned_by_billing: pin.pinned_by_billing,
             pinned: pin.pinned,
         });
@@ -736,28 +710,6 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         if let Some(state) = &mut self.state {
             state.last_applied_thinking_level = None;
         }
-    }
-    pub fn notify_compaction_applied(&mut self) -> bool {
-        let Some(state) = &mut self.state else {
-            return false;
-        };
-        let was = state.pinned;
-        state.pinned_by_refusal = false;
-        state.pinned = state.pinned_by_billing;
-        if !was || state.pinned {
-            return false;
-        }
-        let (chain_key, original) = (state.chain_key.clone(), state.original_selector.clone());
-        self.deps.log(
-            FallbackLogLevel::Info,
-            "refusal_pin_released",
-            &[
-                ("chainKey", Some(chain_key.as_str())),
-                ("originalSelector", Some(original.as_str())),
-                ("trigger", Some("compaction")),
-            ],
-        );
-        true
     }
     pub fn clear_for_manual_model_change(&mut self, model: &Model) {
         let selector = format_selector(model, None);
