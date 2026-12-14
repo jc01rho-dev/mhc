@@ -933,13 +933,16 @@ mod admitted_tests {
     }
 
     /// A start a cap keeps from opening a run is recorded under the `capped` lane and names its cap, so the sender
-    /// knows why nothing started and where the delivery waits (senpi#7138). Nothing is delivered and no run opens.
+    /// knows why nothing started and where the delivery waits (senpi#7138). The cap keeps the RUN from opening, not the
+    /// message from being written: it is still delivered, as a start, and answered `held`.
     #[test]
-    fn a_capped_start_names_its_cap_and_delivers_nothing() {
+    fn a_capped_start_names_its_cap_and_opens_no_run() {
         let admission = ExternalAdmission::default();
         admission.begin_turn();
         let cap = json!({"reason":"engine_turn_cap","limit":1});
         let first = json!({"delivery_id":"d1","text":"one","deliverAs":"followUp"});
+        let written = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&written);
         let capped = admission
             .admit_with_position(
                 &first,
@@ -949,13 +952,21 @@ mod admitted_tests {
                 None,
                 &[],
                 Some(cap.clone()),
-                |_, _| panic!("a capped start opens no run"),
+                move |_, lane| {
+                    recorded.lock().unwrap().push(lane.to_owned());
+                    Ok(())
+                },
             )
             .expect("capped");
         assert_eq!(capped["kind"], "held");
         assert_eq!(capped["holds"], json!([]));
         assert_eq!(capped["engine_turn_cap"], cap);
         assert_eq!(capped["queue_position"], 1);
+        assert_eq!(
+            *written.lock().unwrap(),
+            vec!["start".to_owned()],
+            "written as a start: the cap withholds the run, not the message"
+        );
 
         // It stays held under its own lane until the turn settles, then queues behind the next turn instead of
         // vanishing.
