@@ -95,9 +95,12 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
 pub async fn run(mut parsed: Args) -> Result<(), String> {
     super::setup::register_builtin_apis();
     // senpi#7901: read the launch's engine-only names once, before any child can be spawned, so every
-    // scrub path in this process withholds them (not only the SDK's tool options).
+    // scrub path in this process withholds them (not only the SDK's tool options). Read the two
+    // list variables directly (never `std::env::vars()`, which panics on a non-UTF-8 entry).
     {
-        let launch_env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        let launch_env: std::collections::HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
         if maho_core::engine_only_env::engine_only_env_active(&launch_env) {
             maho_process_env::env_scrub::set_engine_only_names(
                 maho_core::engine_only_env::engine_only_env_names(&launch_env),

@@ -75,10 +75,16 @@ pub fn engine_only_names() -> &'static [String] {
     ENGINE_ONLY_NAMES.get().map(Vec::as_slice).unwrap_or(&[])
 }
 
-/// Remove secret-looking variables from `env`, keeping the `passthrough` names.
+/// Remove secret-looking variables from `env`, keeping the `passthrough` names, and always withhold
+/// the launch's engine-only names (senpi#7901) even when the caller passes no passthrough list.
 pub fn scrub_secrets(env: &mut BTreeMap<String, String>, passthrough: &[String]) {
     env.retain(|key, _| !is_secret_key(key, passthrough));
-    // senpi#7901: the launch's engine-only names never reach a model-run child.
+    withhold_registered(env);
+}
+
+/// Withholds the centrally registered engine-only names. Safe to call unconditionally; a no-op when no
+/// launch registered names.
+pub fn withhold_registered(env: &mut BTreeMap<String, String>) {
     withhold_names(env, engine_only_names());
 }
 

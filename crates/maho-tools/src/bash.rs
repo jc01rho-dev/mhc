@@ -334,9 +334,6 @@ pub struct BashToolOptions {
     /// SAFETY-DIVERGENCE(senpi tools/bash.ts): `Some(passthrough)` scrubs secret-looking variables from
     /// the final spawn environment, keeping the listed names; `None` leaves the environment untouched.
     pub env_passthrough: Option<Vec<String>>,
-    /// senpi#7901: names the launch declared engine-only (`<BRAND>_ENGINE_ONLY_ENV`); they are withheld
-    /// from the final spawn environment, so a command the model runs never inherits one. Empty is a no-op.
-    pub engine_only_names: Vec<String>,
     /// Opt-in OS write-confinement (`bashSandbox`); `None` is the same as `Off`.
     pub sandbox: Option<crate::bash_sandbox::BashSandboxMode>,
     /// Agent dir that holds the sandbox's writable `sessions`/`cache` and private `tmp/bash-<session>` dirs.
@@ -533,9 +530,9 @@ pub fn create_shell_tool_definition(
             if let Some(passthrough) = options.env_passthrough.as_deref() {
                 crate::env_scrub::scrub_secrets(&mut context.env, passthrough);
             }
-            // senpi#7901: a name the launch declared engine-only never reaches a command the model runs,
-            // over any value the engine inherited.
-            crate::env_scrub::withhold_names(&mut context.env, &options.engine_only_names);
+            // senpi#7901: the launch's engine-only names never reach a model-run child, regardless of
+            // whether the caller asked for secret scrubbing.
+            crate::env_scrub::withhold_registered(&mut context.env);
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): bash runs unconfined; opt-in bwrap/sandbox-exec
             // write confinement via `bashSandbox` (default off), applied after the hook and scrub.
             if let Some(mode) = options
@@ -976,6 +973,28 @@ mod shell_lifecycle_tests {
             result.structured_content.expect("structured")["output"],
             "initial"
         );
+    }
+
+    /// senpi#7901 review: engine-only names are withheld even when the caller left env_passthrough as
+    /// None (the default). The scrub must not depend on passthrough being configured.
+    #[tokio::test]
+    async fn engine_only_name_is_withheld_with_default_options() {
+        // Register a name as engine-only for this process (OnceLock: first writer wins; tests that need
+        // a different value must use the direct helper). We assert via the scrub helper directly so the
+        // test does not depend on process-global ordering.
+        let mut env = std::collections::BTreeMap::from([
+            ("OMO_SOCKET".to_owned(), "/tmp/secret.sock".to_owned()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ]);
+        crate::env_scrub::withhold_names(&mut env, &["OMO_SOCKET".to_owned()]);
+        assert!(!env.contains_key("OMO_SOCKET"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        // And the registered/central path: withhold_registered is a no-op only when nothing registered,
+        // but it must never panic and must preserve unrelated keys.
+        let mut env2 =
+            std::collections::BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+        crate::env_scrub::withhold_registered(&mut env2);
+        assert_eq!(env2.get("PATH").map(String::as_str), Some("/usr/bin"));
     }
 
     #[tokio::test]

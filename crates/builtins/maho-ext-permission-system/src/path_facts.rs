@@ -11,8 +11,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+/// How long a caller waits for one path probe before failing closed. A wedged mount must not block
+/// the host forever (senpi#7574 / review: the worker can hang in canonicalize).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What a decision needs to know about one path, gathered off the caller's thread.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -21,8 +26,10 @@ pub struct PathFacts {
     pub identity: Option<String>,
     /// The resolved canonical path, when it resolved.
     pub canonical: Option<PathBuf>,
-    /// The probe could not answer (permission denied, a mount that does not respond, or a broken
-    /// worker): the caller fails closed.
+    /// Whether the volume holding the path folds case (NTFS/HFS+/default macOS). Computed on the worker.
+    pub folds_case: bool,
+    /// The probe could not answer (permission denied, a mount that does not respond, a timeout, or a
+    /// broken worker): the caller fails closed.
     pub unresolved: bool,
 }
 
@@ -33,23 +40,40 @@ struct Request {
     reply: Sender<PathFacts>,
 }
 
-type Worker = Mutex<Sender<Request>>;
+#[derive(Default)]
+struct WorkerState {
+    sender: Option<Sender<Request>>,
+    generation: u64,
+}
 
-static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
+static WORKER: OnceLock<Mutex<WorkerState>> = OnceLock::new();
 
-/// The shared worker's sender, started on first use. `None` when the worker thread could not start:
-/// every caller then fails closed.
-fn worker() -> Option<&'static Worker> {
-    WORKER
-        .get_or_init(|| {
-            let (sender, receiver) = channel::<Request>();
-            std::thread::Builder::new()
-                .name("maho-path-identity".to_owned())
-                .spawn(move || serve(&receiver))
-                .ok()
-                .map(|_| Mutex::new(sender))
-        })
-        .as_ref()
+fn worker_state() -> &'static Mutex<WorkerState> {
+    WORKER.get_or_init(|| Mutex::new(WorkerState::default()))
+}
+
+fn spawn_worker() -> Option<(Sender<Request>, u64)> {
+    let mut state = worker_state().lock().ok()?;
+    if let Some(sender) = state.sender.clone() {
+        return Some((sender, state.generation));
+    }
+    let (sender, receiver) = channel::<Request>();
+    std::thread::Builder::new()
+        .name("maho-path-identity".to_owned())
+        .spawn(move || serve(&receiver))
+        .ok()?;
+    state.generation = state.generation.saturating_add(1);
+    state.sender = Some(sender.clone());
+    Some((sender, state.generation))
+}
+
+fn mark_wedged(generation: u64) {
+    if let Ok(mut state) = worker_state().lock() {
+        if state.generation == generation {
+            // Drop the sender so the wedged worker's receiver closes once its blocked probe returns.
+            state.sender = None;
+        }
+    }
 }
 
 fn serve(receiver: &Receiver<Request>) {
@@ -65,18 +89,21 @@ fn probe(path: &Path) -> PathFacts {
     match std::fs::canonicalize(path) {
         Ok(canonical) => PathFacts {
             identity: Some(identity_of(&canonical)),
+            folds_case: volume_folds_case(&canonical),
             canonical: Some(canonical),
             unresolved: false,
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => PathFacts {
             identity: None,
             canonical: None,
+            folds_case: false,
             unresolved: false,
         },
         // Any other failure is an unknown identity: the caller fails closed.
         Err(_) => PathFacts {
             identity: None,
             canonical: None,
+            folds_case: false,
             unresolved: true,
         },
     }
@@ -96,22 +123,101 @@ fn identity_of(canonical: &Path) -> String {
     canonical.to_string_lossy().into_owned()
 }
 
+/// Whether the volume holding `path` opens a name under another case. Computed on the worker thread
+/// so no caller-side probe touches the filesystem.
+fn volume_folds_case(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        return true;
+    }
+    #[cfg(not(windows))]
+    {
+        for ancestor in path.ancestors() {
+            let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
+                continue;
+            };
+            let name = name.to_string_lossy();
+            let lower = name.to_lowercase();
+            let swapped = if lower == name {
+                name.to_uppercase()
+            } else {
+                lower
+            };
+            if swapped == name {
+                continue;
+            }
+            let (Ok(identity), Ok(other)) = (
+                lstat_identity(&ancestor.to_string_lossy()),
+                lstat_identity(&parent.join(&swapped).to_string_lossy()),
+            ) else {
+                return false;
+            };
+            return identity == other;
+        }
+        false
+    }
+}
+
+fn lstat_identity(path: &str) -> std::io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no inode identity",
+        ))
+    }
+}
+
+/// Wait for one probe answer, failing closed when the worker is wedged or gone.
+fn recv_or_unresolved(
+    answers: Receiver<PathFacts>,
+    timeout: Duration,
+    generation: u64,
+) -> Option<PathFacts> {
+    match answers.recv_timeout(timeout) {
+        Ok(facts) => Some(facts),
+        Err(RecvTimeoutError::Timeout) => {
+            // The probe is stuck (a mount that does not answer). Mark the worker wedged so the next
+            // caller spawns a fresh one, and fail closed for this path.
+            mark_wedged(generation);
+            Some(PathFacts {
+                unresolved: true,
+                ..PathFacts::default()
+            })
+        }
+        Err(RecvTimeoutError::Disconnected) => Some(PathFacts {
+            unresolved: true,
+            ..PathFacts::default()
+        }),
+    }
+}
+
 /// The facts for `path`, probed on the worker thread.
 ///
 /// The caller's thread waits for the answer but performs no filesystem call itself. A worker that never
-/// started, or one that dropped the request, answers `None` and the caller must fail closed.
+/// started, or one that dropped the request, answers `None` and the caller must fail closed. A probe
+/// that does not answer within the bound fails closed and the wedged worker is replaced.
 pub fn path_facts(path: &Path) -> Option<PathFacts> {
-    let worker = worker()?;
+    let (sender, generation) = spawn_worker()?;
     let (reply, answers) = channel();
     let request = Request {
         path: path.to_path_buf(),
         reply,
     };
-    worker.lock().ok()?.send(request).ok()?;
-    answers.recv().ok()
+    sender.send(request).ok()?;
+    recv_or_unresolved(answers, PROBE_TIMEOUT, generation)
 }
 
-/// The facts for many paths in one worker round trip, keyed by the path as given.
+/// The facts for many paths, keyed by the path as given. Each probe is bounded independently; a wedged
+/// probe fails closed for that path and a fresh worker serves the next one.
 pub fn path_facts_for<'a>(
     paths: impl IntoIterator<Item = &'a Path>,
 ) -> BTreeMap<PathBuf, Option<PathFacts>> {
@@ -162,5 +268,26 @@ mod tests {
                 .values()
                 .all(|facts| facts.as_ref().is_some_and(|f| !f.unresolved))
         );
+    }
+
+    /// A probe that never answers must not block the caller: the bound expires and the answer is a
+    /// fail-closed "unresolved" fact. No sleep: the sender is never written to, so the timeout is the
+    /// only thing that resolves the wait.
+    #[test]
+    fn a_wedged_probe_fails_closed_instead_of_blocking_forever() {
+        let (_sender, answers) = channel::<PathFacts>();
+        let facts = recv_or_unresolved(answers, Duration::from_millis(20), u64::MAX)
+            .expect("timeout yields a fact");
+        assert!(facts.unresolved, "a stuck probe fails closed: {facts:?}");
+        assert!(facts.canonical.is_none());
+    }
+
+    /// A worker whose sender was dropped answers unresolved (fail closed), not a hang.
+    #[test]
+    fn a_disconnected_worker_fails_closed() {
+        let (sender, answers) = channel::<PathFacts>();
+        drop(sender);
+        let facts = recv_or_unresolved(answers, Duration::from_millis(20), 0).expect("fact");
+        assert!(facts.unresolved);
     }
 }

@@ -342,12 +342,11 @@ pub fn session_policy_error(
     context: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Option<String> {
     let context = context?;
-    if let Some(value) = context
-        .get(APPROVALS_CONTEXT_KEY)
-        .filter(|value| value.as_str() != APPROVALS_REFUSE)
-    {
+    if let Some(value) = context.get(APPROVALS_CONTEXT_KEY) {
+        // senpi#7889: the key is recognized, but this host does not yet wire it to the permission
+        // service, so accepting it would silently fail open. Refuse explicitly until enforcement exists.
         return Some(format!(
-            "context {APPROVALS_CONTEXT_KEY} must be \"{APPROVALS_REFUSE}\", got \"{value}\"."
+            "context {APPROVALS_CONTEXT_KEY} is not supported by this host (got \"{value}\")."
         ));
     }
     if let Some(value) = context
@@ -797,6 +796,21 @@ mod tests {
             .is_err()
         );
     }
+    /// senpi#7889 (row 267): approvals=refuse is recognized but not wired to PermissionService in this
+    /// host, so it must be refused explicitly (fail-closed) rather than accepted and ignored.
+    #[test]
+    fn approvals_refuse_is_rejected_until_wired() {
+        let error = policy(&[("approvals", "refuse")]).expect("must be rejected until wired");
+        assert!(error.contains("approvals"), "{error}");
+        assert!(error.contains("not supported"), "{error}");
+        // a nonsense value is also rejected
+        assert!(policy(&[("approvals", "allow")]).is_some());
+        assert!(
+            session_context_error(Some(&json!({"approvals":"refuse"}))).is_none(),
+            "shape itself is a string; policy gate rejects it"
+        );
+    }
+
     #[test]
     fn effect_tools_accepts_only_deny() {
         assert_eq!(

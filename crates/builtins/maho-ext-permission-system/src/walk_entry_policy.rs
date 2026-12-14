@@ -85,7 +85,10 @@ pub fn excludes(
         return true;
     }
     let spellings = walk_entry_spellings(walked, facts.canonical.as_deref(), cwd);
-    let canonical = facts.canonical.as_deref().map(canonical_identity);
+    let canonical = facts.canonical.as_ref().map(|path| CanonicalIdentity {
+        path: path.to_string_lossy().into_owned(),
+        folds_case: facts.folds_case,
+    });
     walk_permissions(tool).iter().any(|permission| {
         service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
     })
@@ -189,4 +192,59 @@ fn volume_folds_case(path: &Path) -> bool {
         return identity == other;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::PermissionEventEmitter;
+
+    fn deny_read(path: &str) -> PermissionService {
+        PermissionService::new(
+            vec![crate::types::Rule {
+                permission: "read".to_owned(),
+                pattern: path.to_owned(),
+                action: Action::Deny,
+                preset: false,
+            }],
+            vec![],
+            PermissionEventEmitter::default(),
+        )
+    }
+
+    /// A missing path is not "unresolved" (ENOENT is a known answer) so it is judged by spelling,
+    /// not blanket-denied as an unresolvable identity.
+    #[test]
+    fn a_missing_path_is_judged_by_spelling() {
+        let dir = tempfile::tempdir().expect("dir");
+        let missing = dir.path().join("nope.txt");
+        let service = deny_read(&missing.to_string_lossy());
+        assert!(excludes(&service, &missing, Some(dir.path()), "grep"));
+    }
+
+    /// A path the probe cannot resolve (broken worker answer simulated via unresolved fact path) is
+    /// fail-closed. We exercise the real code path by pointing at a name whose parent is a regular
+    /// file, which makes canonicalize fail with ENOTDIR (not ENOENT) => unresolved => deny.
+    #[test]
+    fn an_unresolvable_identity_fails_closed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("afile");
+        std::fs::write(&file, "x").expect("write");
+        // "<file>/child" => canonicalize returns ENOTDIR, treated as unresolved by probe()
+        let impossible = file.join("child");
+        let allow_all = PermissionService::new(
+            vec![crate::types::Rule {
+                permission: "read".to_owned(),
+                pattern: "*".to_owned(),
+                action: Action::Allow,
+                preset: false,
+            }],
+            vec![],
+            PermissionEventEmitter::default(),
+        );
+        assert!(
+            excludes(&allow_all, &impossible, Some(dir.path()), "grep"),
+            "unresolvable must be excluded"
+        );
+    }
 }

@@ -111,8 +111,8 @@ impl PermissionService {
     pub fn decide(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         let inner = self.decide_inner(permission, pattern, options);
         // senpi `open_session.context.approvals="refuse"`: this session has no approver, so a call that
-        // would otherwise ask or be allowed is refused outright instead of waiting for one.
-        if self.approvals_refuse && inner.action != Action::Deny {
+        // would ask is refused outright instead of hanging; an allow stays allowed and a deny stays denied.
+        if self.approvals_refuse && inner.action == Action::Ask {
             return Decision {
                 action: Action::Deny,
                 rules: inner.rules,
@@ -599,28 +599,77 @@ mod refuse_approvals_tests {
     use crate::types::{Action, Rule, Ruleset};
 
     /// senpi `open_session.context.approvals = "refuse"`: a no-approver session refuses a call its preset
-    /// would otherwise ask about (and one it would allow), while a call already denied stays denied.
+    /// would ask about, but an explicitly allowed call stays allowed and a denied call stays denied.
     #[test]
-    fn a_refuse_approvals_service_refuses_every_other_decision() {
-        let allow_all: Ruleset = vec![Rule {
-            permission: "*".to_owned(),
-            pattern: "*".to_owned(),
-            action: Action::Allow,
-            preset: false,
-        }];
+    fn a_refuse_approvals_service_refuses_only_asks() {
+        let rules: Ruleset = vec![
+            Rule {
+                permission: "bash".to_owned(),
+                pattern: "echo *".to_owned(),
+                action: Action::Allow,
+                preset: false,
+            },
+            Rule {
+                permission: "bash".to_owned(),
+                pattern: "rm *".to_owned(),
+                action: Action::Deny,
+                preset: false,
+            },
+            Rule {
+                permission: "bash".to_owned(),
+                pattern: "*".to_owned(),
+                action: Action::Ask,
+                preset: false,
+            },
+        ];
         let mut service = PermissionService::new(
-            allow_all,
+            rules,
             Ruleset::new(),
             crate::events::PermissionEventEmitter::default(),
         );
-        assert!(!service.approvals_refused());
+        // before binding: allow/ask/deny as configured
+        assert_eq!(
+            service
+                .decide("bash", "echo hi", &DecisionOptions::default())
+                .action,
+            Action::Allow
+        );
+        assert_eq!(
+            service
+                .decide("bash", "git status", &DecisionOptions::default())
+                .action,
+            Action::Ask
+        );
+        assert_eq!(
+            service
+                .decide("bash", "rm -rf /", &DecisionOptions::default())
+                .action,
+            Action::Deny
+        );
+
         service.refuse_approvals();
         assert!(service.approvals_refused());
-        let decision = service.decide("bash", "*", &DecisionOptions::default());
+        // allow stays allowed, ask becomes deny, deny stays deny
         assert_eq!(
-            decision.action,
+            service
+                .decide("bash", "echo hi", &DecisionOptions::default())
+                .action,
+            Action::Allow,
+            "allowed stays allowed"
+        );
+        assert_eq!(
+            service
+                .decide("bash", "git status", &DecisionOptions::default())
+                .action,
             Action::Deny,
-            "a call the preset allows is still refused with no approver"
+            "ask is refused"
+        );
+        assert_eq!(
+            service
+                .decide("bash", "rm -rf /", &DecisionOptions::default())
+                .action,
+            Action::Deny,
+            "deny stays denied"
         );
     }
 }
