@@ -6370,7 +6370,7 @@ impl AgentSession {
                     details.insert("ticketId".to_owned(), Value::String(ticket.clone()));
                     message["details"] = Value::Object(details.clone());
                     let release_ticket = |session: &AgentSession| {
-                        let _ = session.with_work_obligations(|registry| {
+                        session.with_work_obligations(|registry| {
                             let _ = registry.cancel(&ticket);
                             registry.end_delivery(&ticket);
                         });
@@ -6422,7 +6422,7 @@ impl AgentSession {
                         release_ticket(self);
                         return Err(format!("delivery_not_persisted: {error}"));
                     }
-                    return Ok(());
+                    Ok(())
                 }
             },
         );
