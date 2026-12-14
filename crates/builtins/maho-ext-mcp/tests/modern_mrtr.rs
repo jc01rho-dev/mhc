@@ -1131,7 +1131,8 @@ async fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_lo
         }
     })];
 
-    let (_conn, client, origin, root) = connect_mrtr(&server, Some(MrtrUi::default_ui())).await;
+    let (_conn, client, origin, _root) = connect_mrtr(&server, Some(MrtrUi::default_ui())).await;
+    let mut messages = client.notifications.subscribe();
     let _ = client
         .request_with_options(
             "tools/call",
@@ -1143,13 +1144,44 @@ async fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_lo
         .expect("callTool succeeds");
 
     // senpi#7883: an open operation's log reaches the logger; the private one never does. The stub answers the open
-    // request with `OPEN_SERVER_LOG_MARKER` and the request carrying `inputResponses` with the private canary. The
-    // connection writes each line to `<server>.log` in the agent dir before the next line can replace it.
-    let log_path = root.path().join("fixture.log");
-    let ring = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert!(ring.contains("OPEN_SERVER_LOG_MARKER"), "{ring}");
-    assert!(!ring.contains("CANARY"), "{ring}");
+    // request with `OPEN_SERVER_LOG_MARKER` and the request carrying `inputResponses` with the private canary, which
+    // reaches the logger only in its suppressed form.
+    let logged = delivered_server_log_params(&mut messages);
+    assert!(
+        logged
+            .iter()
+            .any(|params| params["data"] == "OPEN_SERVER_LOG_MARKER"),
+        "{logged:?}"
+    );
+    assert!(
+        logged
+            .iter()
+            .any(|params| params["data"] == "MCP server diagnostic suppressed."),
+        "{logged:?}"
+    );
+    assert!(
+        logged
+            .iter()
+            .all(|params| !params.to_string().contains("CANARY")),
+        "{logged:?}"
+    );
     server.close();
+}
+
+/// The params of every `notifications/message` already delivered to `messages`, a subscription to the stream the
+/// connection's server logger consumes (`ServerConnection::subscribe_client`) taken before the call. A modern request
+/// delivers its server messages there before its reply returns, so none is still in flight once the call has finished,
+/// while the logger writes them from its own task.
+fn delivered_server_log_params(
+    messages: &mut tokio::sync::broadcast::Receiver<Value>,
+) -> Vec<Value> {
+    let mut logged = Vec::new();
+    while let Ok(message) = messages.try_recv() {
+        if message["method"] == "notifications/message" {
+            logged.push(message["params"].clone());
+        }
+    }
+    logged
 }
 
 /// Upstream `connection.client.listTools()` then `connection.client.callTool({ name: "fixture" })`.
@@ -1184,8 +1216,9 @@ async fn carries_the_log_level_in_each_modern_requests_meta_and_never_sends_logg
         "method": "notifications/message",
         "params": {"level": "warning", "logger": "fixture", "data": "OPEN_SERVER_LOG_MARKER"}
     })];
-    let (_conn, client, origin, root) =
+    let (_conn, client, origin, _root) =
         connect_mrtr_at_log_level(&server, None, Some(LogLevel::Warning)).await;
+    let mut messages = client.notifications.subscribe();
     list_and_call_the_fixture_tool(&client, origin).await;
 
     let seen = server.seen.lock().unwrap().clone();
@@ -1217,8 +1250,16 @@ async fn carries_the_log_level_in_each_modern_requests_meta_and_never_sends_logg
             .all(|request| request["params"]["_meta"].get(LOG_LEVEL_KEY).is_none()),
         "{seen:?}"
     );
-    let ring = std::fs::read_to_string(root.path().join("fixture.log")).unwrap_or_default();
-    assert!(ring.contains("OPEN_SERVER_LOG_MARKER"), "{ring}");
+    // D-26: an open operation's server log reaches the server logger with its text, level and logger name.
+    let logged = delivered_server_log_params(&mut messages);
+    assert!(
+        logged.iter().any(|params| {
+            params["data"] == "OPEN_SERVER_LOG_MARKER"
+                && params["level"] == "warning"
+                && params["logger"] == "fixture"
+        }),
+        "{logged:?}"
+    );
     server.close();
 }
 
