@@ -43,6 +43,8 @@ pub struct GrepToolInput {
     pub skip: Option<f64>,
     #[serde(default, deserialize_with = "crate::json_usize::option_u32")]
     pub timeout_ms: Option<u32>,
+    /// Continue the ordered walk after the last covered file of an incomplete search.
+    pub resume: Option<String>,
     pub hidden: Option<bool>,
     pub gitignore: Option<bool>,
 }
@@ -87,6 +89,13 @@ pub struct GrepToolDetails {
     pub version: u8,
     pub engine: String,
     pub status: String,
+    /// False when a timeout or a coverage gap left candidate files unsearched; `status` is then "partial".
+    pub complete: bool,
+    /// Pass as `resume` to continue a timed-out walk after its last covered file; None when there is nothing to resume.
+    pub resume: Option<String>,
+    /// The `resume` this call continued from, if any.
+    pub resumed_after: Option<String>,
+    pub timeout_ms: u32,
     pub cwd: String,
     pub paths: Vec<String>,
     pub matches: Vec<GrepToolMatch>,
@@ -103,8 +112,8 @@ pub struct GrepToolDetails {
 }
 fn scan_value(scan: &GrepEngineResult) -> Value {
     json!({"counts":{"matches":scan.counts.matches,"files":scan.counts.files,"exact":scan.counts.exact},"filesSearched":scan.files_searched,
-        "limitReached":scan.limit_reached,"perFileLimitReached":scan.per_file_limit_reached,"skippedOversized":scan.skipped_oversized,
-        "prefixSearched":scan.prefix_searched,"skippedBinary":scan.skipped_binary,"missingPaths":scan.missing_paths,
+        "filesTotal":scan.files_total,"resumeAfter":scan.resume_after,
+        "limitReached":scan.limit_reached,"perFileLimitReached":scan.per_file_limit_reached,"skippedBinary":scan.skipped_binary,"missingPaths":scan.missing_paths,
         "warnings":scan.warnings.iter().map(|w| json!({"path":w.path,"code":w.code,"message":w.message})).collect::<Vec<_>>(),
         "timedOut":scan.timed_out,"elapsedMs":scan.elapsed_ms,"effectivePattern":scan.effective_pattern,"patternKind":scan.pattern_kind,"regexEngine":scan.regex_engine})
 }
@@ -180,6 +189,12 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
                     "limit must be a positive integer".into(),
                 ));
             }
+            if input.resume.as_deref() == Some("") {
+                return Err(ToolError::Message(
+                    "resume must be a non-empty string".into(),
+                ));
+            }
+            let timeout_ms = input.timeout_ms.unwrap_or(30000);
             let (limit, requested_skip) = (
                 limit.min(f64::from(u32::MAX)) as u32,
                 requested_skip.min(f64::from(u32::MAX)) as u32,
@@ -276,7 +291,8 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
                 context_before: Some(before),
                 context_after: Some(after),
                 max_columns: Some(500),
-                timeout_ms: Some(input.timeout_ms.unwrap_or(30000)),
+                timeout_ms: Some(timeout_ms),
+                resume_after: input.resume.clone(),
                 line_start,
                 line_end,
                 mode: Some(mode),
@@ -289,6 +305,10 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
             if !single_file {
                 let mut first = request.clone();
                 first.mode = Some(GrepMode::Files);
+                // Keep part of the budget so a walk that times out still leaves time to read the files it found.
+                if mode != GrepMode::Files {
+                    first.timeout_ms = Some(timeout_ms.saturating_sub((timeout_ms / 10).min(3000)));
+                }
                 // Excluded files would take page slots, so a filtered walk lists every match first.
                 first.max_count = walk
                     .is_none()
@@ -330,12 +350,14 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
                         .map(|p| cwd.join(p).to_string_lossy().into_owned())
                         .collect();
                 }
+                // The walk already applied the cursor; reading named files must not re-apply it.
+                second.resume_after = None;
                 second.max_count_per_file = if mode == GrepMode::Content {
                     Some(cap + 1)
                 } else {
                     None
                 };
-                second.timeout_ms = Some(input.timeout_ms.unwrap_or(30000).saturating_sub(
+                second.timeout_ms = Some(timeout_ms.saturating_sub(
                     u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
                 ));
                 let mut result = search_pattern(second, &call.signal)
@@ -418,6 +440,25 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
                     .collect();
             }
             let had_preselection = preselection.is_some();
+            // Files the walk matched but a timed-out second phase never read stay visible, listed by path.
+            let unread: Vec<String> =
+                if had_preselection && result.timed_out && mode != GrepMode::Files {
+                    let read = result.resume_after.as_deref();
+                    selected
+                        .iter()
+                        .filter(|path| {
+                            read.is_none_or(|read| super::rg::paths::path_order(path, read).is_gt())
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            // Everything up to the cursor has been reported; a full page resumes after its last file.
+            let walk_phase = preselection.as_ref().map_or_else(
+                || (result.timed_out, result.resume_after.clone()),
+                |walked| (walked.timed_out, walked.resume_after.clone()),
+            );
             let mut scan = preselection.unwrap_or_else(|| result.clone());
             scan.missing_paths = missing;
             scan.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -428,7 +469,17 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
             if result.timed_out && had_preselection {
                 scan.warnings.extend(result.warnings.iter().cloned());
             }
-            let partial = scan.timed_out || scan.prefix_searched > 0 || scan.skipped_oversized > 0;
+            for path in unread {
+                file_matches.push(FileMatch { path, count: None });
+            }
+            let partial = scan.timed_out;
+            let resume = if more && scan.timed_out {
+                selected.last().cloned()
+            } else if walk_phase.0 {
+                walk_phase.1.or_else(|| input.resume.clone())
+            } else {
+                None
+            };
             let engine = if scan.regex_engine == "pcre2"
                 || std::env::var("SENPI_GREP_ENGINE").as_deref() == Ok("rg")
             {
@@ -449,6 +500,10 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
                     "noMatch"
                 }
                 .into(),
+                complete: !partial,
+                resume,
+                resumed_after: input.resume.clone(),
+                timeout_ms,
                 cwd: request.cwd,
                 paths,
                 match_count: if mode == GrepMode::Files {
@@ -477,7 +532,7 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
     });
     let mut tool = ToolDefinition::new(
         "grep",
-        "Search file contents with tool.grep({ pattern, path }) inside eval. Supports regex/literal patterns, file pages with skip, context, count/files modes, and structured results. Respects .gitignore.",
+        "Search file contents with tool.grep({ pattern, path }) inside eval. Supports regex/literal patterns, file pages with skip, context, count/files modes, and structured results. Respects .gitignore. A search that timed out or could not cover every file is never a no-match answer: its first line starts with INCOMPLETE, states why and how many candidate files were searched, and details.complete is false; pass the resume value it gives as resume (same pattern and path) to continue the ordered walk after the last file it covered.",
         json!({"type":"object","properties":{"pattern":{"type":"string"},"path":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"limit":{"type":"number"},"skip":{"type":"number"}},"required":["pattern"]}),
         execute,
     );
@@ -491,6 +546,7 @@ pub fn create_grep_tool_definition(cwd: PathBuf, options: GrepToolOptions) -> To
         tool.parameters["properties"][name] = json!({"type":"number"});
     }
     tool.parameters["properties"]["type"] = json!({"type":"string"});
+    tool.parameters["properties"]["resume"] = json!({"type":"string"});
     tool.parameters["properties"]["mode"] =
         json!({"type":"string","enum":["content","count","files"]});
     tool.prompt_guidelines = Some(vec!["Use tool.grep for content search instead of rg/grep in a shell; paginate with skip and narrow with glob/path when a page is full".into()]);
