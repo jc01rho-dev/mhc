@@ -621,7 +621,7 @@ pub async fn release_session(
                         move_id,
                     )
                     .await
-                    .map_err(ReleaseWriteError::Other)?;
+                    .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
                 let mut combined = prior.clone();
                 combined.extend(dropped.user_messages.iter().cloned());
                 if !dropped.user_messages.is_empty() {
@@ -636,7 +636,7 @@ pub async fn release_session(
                         &combined,
                     )
                     .await
-                    .map_err(ReleaseWriteError::Other)?;
+                    .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
                 }
                 owed = ReleaseDropped {
                     deliveries: dropped.deliveries.clone(),
@@ -654,7 +654,7 @@ pub async fn release_session(
                     &dropped.user_messages,
                 )
                 .await
-                .map_err(ReleaseWriteError::Other)?;
+                .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
                 owed = dropped.clone();
             } else {
                 owed = dropped.clone();

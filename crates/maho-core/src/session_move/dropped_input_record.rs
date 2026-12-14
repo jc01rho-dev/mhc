@@ -116,7 +116,7 @@ pub async fn read_dropped_input_record(
         None => return Ok(Vec::new()),
     };
     let path = dropped_input_record_path(session_file, move_id)
-        .map_err(|e| DroppedInputRecordError::unreadable(e))?;
+        .map_err(DroppedInputRecordError::unreadable)?;
     let raw_text = match tokio::fs::read_to_string(&path).await {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
