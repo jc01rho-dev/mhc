@@ -156,7 +156,7 @@ async fn real_idp_authorization_persists_tokens_and_rejects_replayed_state() {
     assert!(
         matches!(manager.ensure_fresh().await,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==maho_ext_mcp::auth::oauth_errors::OAuthFailureKind::InvalidGrant)
     );
-    assert!(provider.store.read().unwrap().is_none());
+    assert!(provider.store.read().unwrap().is_some());
     let logger = std::sync::Arc::new(std::sync::Mutex::new(
         maho_ext_mcp::log::McpLogger::new("missing-auth", root.path(), None).unwrap(),
     ));

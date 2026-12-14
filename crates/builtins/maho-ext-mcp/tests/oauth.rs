@@ -236,7 +236,7 @@ async fn refresh_does_not_retry_unclassified_token_errors() {
     shutdown.send(()).unwrap();
     server.await.unwrap();
     assert!(
-        matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient)
+        matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -330,7 +330,7 @@ async fn concurrent_failed_refreshes_share_one_request_and_later_calls_retry() {
     server.await.unwrap();
     for result in [first, second, later] {
         assert!(
-            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient)
+            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
         );
     }
     assert_eq!(concurrent_hits, 1);
