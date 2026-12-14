@@ -754,11 +754,15 @@ enum ReconnectStart {
     Stale,
 }
 
-/// One manual reconnect through credential re-keys (senpi#7650/#7655/#7663): an eager HTTP server whose
-/// `Authorization` comes from a `$file` reference. Once the reconnect starts, the stub rotates that file each time it
-/// answers an `initialize`, `rekeys` times, so every re-key lands inside a connect the reconnect waits on. Returns the
-/// outcome, the `Authorization` of every `initialize` the reconnect caused, and the credential that is current at the
-/// end.
+fn rekey_env_name(tag: &str) -> String {
+    format!("MCP_REKEY_{}_TOKEN", tag.replace('-', "_"))
+}
+
+/// One manual reconnect through credential re-keys (senpi#7650/#7655/#7663): an eager HTTP bearer server
+/// (`bearerTokenEnv`), so the credential identity `credentialsCurrent` reads is the token, not a file reference.
+/// Once the reconnect starts, the stub rotates the token each time it answers an `initialize`, `rekeys` times, so
+/// every re-key lands inside a connect the reconnect waits on. Returns the outcome, the `Authorization` of every
+/// `initialize` the reconnect caused, and the credential that is current at the end.
 async fn reconnect_through_rekeys(
     tag: &str,
     start: ReconnectStart,
@@ -770,22 +774,17 @@ async fn reconnect_through_rekeys(
 ) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let agent = tempfile::tempdir().expect("agent dir");
-    let key = agent.path().join("key");
-    std::fs::write(&key, rekey_secret(tag, 0)).expect("write key");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).expect("key mode");
-    }
+    let env_name = rekey_env_name(tag);
+    let session_env = BTreeMap::from([(env_name.clone(), rekey_secret(tag, 0))]);
     let armed = Arc::new(AtomicBool::new(false));
     let remaining = Arc::new(AtomicUsize::new(0));
     let generation = Arc::new(AtomicUsize::new(0));
     let initializes = Arc::new(std::sync::Mutex::new(Vec::new()));
     let refuse_startup = matches!(start, ReconnectStart::Failed);
     let stub = {
-        let (tag, key, armed, remaining, generation, initializes) = (
+        let (tag, env_name, armed, remaining, generation, initializes) = (
             tag.to_owned(),
-            key.clone(),
+            env_name.clone(),
             armed.clone(),
             remaining.clone(),
             generation.clone(),
@@ -806,7 +805,7 @@ async fn reconnect_through_rekeys(
                 .is_ok()
             {
                 let next = generation.fetch_add(1, Ordering::SeqCst) + 1;
-                std::fs::write(&key, rekey_secret(&tag, next)).expect("rotate key");
+                std::env::set_var(&env_name, rekey_secret(&tag, next));
             }
             true
         })
@@ -815,8 +814,7 @@ async fn reconnect_through_rekeys(
     std::fs::write(
         agent.path().join("mcp.json"),
         serde_json::json!({"mcpServers":{"fx":{
-            "type":"http","url":stub.url,"auth":false,
-            "headers":{"Authorization":{"$file":key}},
+            "type":"http","url":stub.url,"bearerTokenEnv":env_name,
             "exposure":"direct","lifecycle":"eager","connectTimeoutMs":5000,"startupTimeoutMs":30000
         }}})
         .to_string(),
@@ -825,7 +823,7 @@ async fn reconnect_through_rekeys(
     let registry = Arc::new(HostMcpRegistry::default());
     let mut service = McpService::new(registry.clone(), 7655);
     service
-        .attach_session(agent.path(), agent.path(), &BTreeMap::new(), true, &[])
+        .attach_session(agent.path(), agent.path(), &session_env, true, &[])
         .await
         .expect("attach");
     // The attach's startup connect has settled (connected, or refused for `Failed`), so no `initialize` of the setup
@@ -839,7 +837,7 @@ async fn reconnect_through_rekeys(
     );
     if matches!(start, ReconnectStart::Stale) {
         generation.store(1, Ordering::SeqCst);
-        std::fs::write(&key, rekey_secret(tag, 1)).expect("rotate key");
+        std::env::set_var(&env_name, rekey_secret(tag, 1));
     }
     remaining.store(rekeys, Ordering::SeqCst);
     armed.store(true, Ordering::SeqCst);
