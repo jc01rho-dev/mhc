@@ -807,7 +807,7 @@ mod tests {
         let holder = successor(Some(agent_dir));
         tokio::time::pause();
         reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
-        assert_eq!(locked(&opened).as_slice(), [path.clone()]);
+        assert_eq!(locked(&opened).as_slice(), std::slice::from_ref(&path));
         assert!(locked(&store.entries).is_empty());
         assert_eq!(locked(&store.cleared).as_slice(), [path]);
     }
