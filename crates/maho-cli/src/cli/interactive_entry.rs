@@ -92,10 +92,8 @@ fn clear_resume_record_on_exit(
     signal_exit: bool,
     resume_reporter: &mut Option<maho_tui::program_resume_reporter::ProgramResumeReporter>,
 ) {
-    if !signal_exit {
-        if let Some(reporter) = resume_reporter.as_mut() {
-            reporter.clear();
-        }
+    if !signal_exit && let Some(reporter) = resume_reporter.as_mut() {
+        reporter.clear();
     }
 }
 
