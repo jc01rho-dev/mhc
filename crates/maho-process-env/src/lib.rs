@@ -23,9 +23,4 @@ pub fn apply(current: &HashMap<String, String>, next: &HashMap<String, String>) 
     }
 }
 
-/// Remove one process-environment variable (startup-only; single-threaded caller).
-pub fn remove_var(key: &str) {
-    std::env::remove_var(key);
-}
-
 pub mod env_scrub;

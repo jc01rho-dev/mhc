@@ -121,9 +121,6 @@ pub async fn run(
     let theme_setting = theme_setting.or_else(|| parsed.grok_neo.then(|| "grok-night".to_owned()));
     let (theme, registered_themes) =
         resolve_interactive_startup_theme(&session, parsed, theme_setting.as_deref()).await?;
-    // senpi#7494: take the OSC 7577 resume token once and remove it from the process environment before
-    // this session starts MCP/provider/extension children. The reporter (if any) owns the terminal writes.
-    let resume_token = maho_tui::program_resume_reporter::take_program_resume_token();
     let mut terminal = maho_interactive::tui_renderer::create_process_terminal();
     let host = Rc::new(EditorHost {
         rows: Cell::new(usize::from(terminal.rows())),
@@ -391,49 +388,6 @@ pub async fn run(
     ) {
         mode.show_warning(&notice);
     }
-    // senpi#7494 (row 239): report the current session to a supporting terminal via OSC 7577.
-    // Token was already removed from the process environment at startup (take_program_resume_token).
-    let app_command = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_owned))
-        .unwrap_or_else(|| "maho".to_owned());
-    let mut resume_reporter = resume_token.map(|token| {
-        maho_tui::program_resume_reporter::ProgramResumeReporter::new(
-            token,
-            std::process::id(),
-            || {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0)
-            },
-            |sequence| {
-                maho_tui::process_stdio::stdout_write(sequence);
-            },
-        )
-    });
-    let mut last_resume_session_file: Option<String> = None;
-    let mut sync_resume =
-        |mode: &maho_interactive::interactive_mode::InteractiveMode,
-         reporter: &mut Option<maho_tui::program_resume_reporter::ProgramResumeReporter>,
-         last: &mut Option<String>,
-         refresh: bool| {
-            let Some(reporter) = reporter.as_mut() else {
-                return;
-            };
-            let session_file = mode.host_session_file().map(std::path::PathBuf::from);
-            let cwd = std::path::PathBuf::from(mode.host_cwd());
-            let target = maho_tui::program_resume_reporter::program_resume_target(
-                &app_command,
-                session_file.as_deref(),
-                &cwd,
-            );
-            let changed = *last != mode.host_session_file();
-            if changed {
-                *last = mode.host_session_file();
-            }
-            reporter.sync(target.as_ref(), refresh || changed);
-        };
     let mut progress_active = false;
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
@@ -451,8 +405,6 @@ pub async fn run(
         if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
         let clock = std::time::Instant::now();
-        // senpi#7494: initial report once the session is ready (refresh on resume).
-        sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, true);
         let parked_wake = std::sync::Arc::new(ParkedWake::default());
         let parked_waker = std::task::Waker::from(parked_wake.clone());
         let mut installed_native_renderers = Vec::new();
@@ -462,7 +414,6 @@ pub async fn run(
         let mut last_size = (terminal.columns(), terminal.rows());
         let mut last_rebuild_ms = 0_u64;
         let mut right_click_target: Option<Rc<RefCell<dyn Component>>> = None;
-        let mut signal_exit = false;
         while !mode.shutdown_requested {
             #[cfg(unix)]
             {
@@ -470,7 +421,6 @@ pub async fn run(
                 let (terminate, hangup) = &mut signals;
                 if terminate.poll_recv(&mut context).is_ready() || hangup.poll_recv(&mut context).is_ready() {
                     crate::utils::shell::kill_tracked_detached_children();
-                    signal_exit = true;
                     mode.shutdown_requested = true;
                     break;
                 }
@@ -638,8 +588,6 @@ pub async fn run(
             screen.set_fullscreen_wheel_scroll_lines(mode.fullscreen_wheel_scroll_lines());
             mode.poll_terminal_theme(&mut screen, &mut terminal);
             mode.pump_turn().await;
-            // senpi#7494: keep OSC 7577 resume record in sync (session file may change on switch/new/resume).
-            sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, false);
             // senpi `showHardwareCursor` / `clearOnShrink` (re-applied on settings changes), the
             // OSC 9;4 progress indicator and the window title.
             let (show_hardware_cursor, clear_on_shrink, _) = mode.terminal_settings();
@@ -726,13 +674,6 @@ pub async fn run(
     }.await;
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
-    // Clear the terminal resume command on explicit user exit. Abnormal exits (hangup/SIGTERM/crash)
-    // do not reach this point, so the resume hint remains available for recovery.
-    if mode.shutdown_requested {
-        if let Some(reporter) = resume_reporter.as_mut() {
-            reporter.clear();
-        }
-    }
     mode.dispose_session_control().await;
     // senpi `shutdown`: drain in-flight Kitty key release events before stopping, so escape
     // sequences cannot leak to the parent shell over slow SSH (signal and interactive quit alike).

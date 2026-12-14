@@ -3521,7 +3521,7 @@ impl InteractiveMode {
     /// Remote-authoritative synchronous reads. When a shared host is mounted these come from the
     /// mirrored `RpcSessionState`; otherwise from the local session. A mounted host never reads the
     /// stale local value, so the view follows the remote.
-    pub fn host_cwd(&self) -> String {
+    fn host_cwd(&self) -> String {
         self.with_remote_state(|state| state.cwd.clone())
             .flatten()
             .unwrap_or_else(|| self.session.cwd())
@@ -3581,7 +3581,7 @@ impl InteractiveMode {
         }
     }
 
-    pub fn host_session_file(&self) -> Option<String> {
+    fn host_session_file(&self) -> Option<String> {
         match self.with_remote_state(|state| state.session_file.clone()) {
             Some(file) => file,
             None => self.session.session_file(),
