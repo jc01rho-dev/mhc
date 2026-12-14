@@ -2859,21 +2859,6 @@ impl DefaultPackageManager<'_> {
             });
         // An implicit skill directory (including a symlink target) can stall in readdir/open.
         // Keep that filesystem wait off the shared host's RPC executor.
-        let context_limits = self.settings_manager.get_context_files_limits();
-        let users_agent_dir_only = context_limits
-            .as_ref()
-            .is_some_and(|limits| limits.agent_dir_only);
-        // `stopAt` is resolved against cwd (as `loadProjectContextFiles` resolves it against the
-        // process cwd), then matched component-wise below.
-        let skills_stop_at = context_limits
-            .and_then(|limits| limits.stop_at.clone())
-            .map(|stop| {
-                crate::paths::lexical_resolve(&crate::paths::resolve_path(
-                    &stop,
-                    &cwd,
-                    &crate::paths::PathInputOptions::default(),
-                ))
-            });
         tokio::task::spawn_blocking(move || {
             let mut locations = Vec::new();
             // senpi#8324: an untrusted project still brings its plain instruction-text skills; a
