@@ -86,11 +86,7 @@ impl CodemodeSessionManager {
             options.session_env.as_ref(),
         );
         // senpi#7901: an eval kernel environment never carries a name the launch declared engine-only.
-        {
-            let mut withheld: std::collections::BTreeMap<_, _> = environment.drain().collect();
-            maho_process_env::env_scrub::withhold_registered(&mut withheld);
-            environment.extend(withheld);
-        }
+        maho_process_env::env_scrub::withhold_registered(&mut environment);
         // SAFETY-DIVERGENCE(senpi tools/bash.ts): scrub the final eval kernel env after the overlay merge.
         if let Some(passthrough) = options.settings.env_passthrough.as_deref() {
             let mut scrubbed: std::collections::BTreeMap<_, _> = environment.drain().collect();

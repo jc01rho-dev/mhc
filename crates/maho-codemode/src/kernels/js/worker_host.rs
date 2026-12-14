@@ -36,12 +36,7 @@ pub fn withhold_engine_only_env(
     env: &mut std::collections::HashMap<String, String>,
     names: &[String],
 ) {
-    if names.is_empty() {
-        return;
-    }
-    let mut withheld: std::collections::BTreeMap<_, _> = env.drain().collect();
-    maho_process_env::env_scrub::withhold_names(&mut withheld, names);
-    env.extend(withheld);
+    maho_process_env::env_scrub::withhold_names(env, names);
 }
 
 pub fn error_from_bridge(error: &Value) -> ProcessError {

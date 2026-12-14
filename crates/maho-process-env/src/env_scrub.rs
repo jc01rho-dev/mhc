@@ -116,8 +116,35 @@ pub fn engine_only_env_is_active() -> bool {
 }
 
 /// Withhold the registered engine-only names from `env`; a no-op when the launch registered none.
-pub fn withhold_registered(env: &mut BTreeMap<String, String>) {
+pub fn withhold_registered<M: EnvMap>(env: &mut M) {
     withhold_names(env, &engine_only_names());
+}
+
+/// The map operations the withholding needs, so one rule serves a `BTreeMap` (the shell and bash paths)
+/// and a `HashMap` (the tool child and the eval kernels): neither type can be spelled over the other.
+pub trait EnvMap {
+    /// Every name the map holds.
+    fn env_names(&self) -> Vec<String>;
+    /// Removes `name`; a name it does not hold is a no-op.
+    fn env_remove(&mut self, name: &str);
+}
+
+impl EnvMap for BTreeMap<String, String> {
+    fn env_names(&self) -> Vec<String> {
+        self.keys().cloned().collect()
+    }
+    fn env_remove(&mut self, name: &str) {
+        self.remove(name);
+    }
+}
+
+impl EnvMap for std::collections::HashMap<String, String> {
+    fn env_names(&self) -> Vec<String> {
+        self.keys().cloned().collect()
+    }
+    fn env_remove(&mut self, name: &str) {
+        self.remove(name);
+    }
 }
 
 /// Removes every name a launch declared engine-only from a child environment (senpi#7901), so a child the
@@ -127,25 +154,28 @@ pub fn withhold_registered(env: &mut BTreeMap<String, String>) {
 ///
 /// On Windows a name is matched ASCII case-insensitively, because that is how the OS matches an
 /// environment name: a declared `OMO_SOCKET` must also remove an inherited `Omo_Socket`.
-pub fn withhold_names(env: &mut BTreeMap<String, String>, names: &[String]) {
+pub fn withhold_names<M: EnvMap>(env: &mut M, names: &[String]) {
     withhold_names_on(env, names, cfg!(windows));
 }
 
 /// [`withhold_names`] with the platform comparison made explicit, so a test can exercise the Windows
 /// rule on any host.
-pub fn withhold_names_on(env: &mut BTreeMap<String, String>, names: &[String], windows: bool) {
+pub fn withhold_names_on<M: EnvMap>(env: &mut M, names: &[String], windows: bool) {
     if names.is_empty() {
         return;
     }
-    env.retain(|key, _| {
-        !names.iter().any(|name| {
+    for key in env.env_names() {
+        let withheld = names.iter().any(|name| {
             if windows {
-                name.eq_ignore_ascii_case(key)
+                name.eq_ignore_ascii_case(&key)
             } else {
-                name == key
+                *name == key
             }
-        })
-    });
+        });
+        if withheld {
+            env.env_remove(&key);
+        }
+    }
 }
 
 #[cfg(test)]
