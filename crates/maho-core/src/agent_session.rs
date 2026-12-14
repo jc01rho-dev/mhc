@@ -6356,48 +6356,75 @@ impl AgentSession {
                 // unload even if the first turn never wrote the brief. The ticket rides on the carrier so the
                 // write, the queue and the replay all name the same custody.
                 {
-                    let ticket = self.retain_external_delivery(&message).map_err(|error| {
-                        format!("delivery_not_persisted: Could not retain delivery: {error}")
-                    })?;
+                    // senpi#7513 review: the details shape is validated BEFORE custody is retained, so a
+                    // malformed carrier can never leak a ticket; and once retained, every failure below
+                    // releases the ticket again, answering exactly `delivery_not_persisted: ...` so the
+                    // sender's retry contract is the same on every lane.
                     let mut details = message["details"]
                         .as_object()
                         .cloned()
-                        .ok_or("delivery details are not an object")?;
+                        .ok_or("delivery_not_persisted: delivery details are not an object")?;
+                    let ticket = self.retain_external_delivery(&message).map_err(|error| {
+                        format!("delivery_not_persisted: Could not retain delivery: {error}")
+                    })?;
                     details.insert("ticketId".to_owned(), Value::String(ticket));
-                    message["details"] = Value::Object(details);
-                }
-                let custom = serde_json::from_value(message)
-                    .map_err(|e| format!("invalid external message: {e}"))?;
-                let result = self
-                    .send_custom_message_content_inner(
-                        custom,
-                        maho_ext_api::SendMessageOptions {
-                            trigger_turn: lane == "start",
-                            deliver_as: Some(if notice {
-                                maho_ext_api::DeliverAs::Notice
-                            } else if lane == "steer" {
-                                maho_ext_api::DeliverAs::Steer
-                            } else {
-                                maho_ext_api::DeliverAs::FollowUp
-                            }),
-                        },
-                    )
-                    .map_err(|e| e.message);
-                // senpi `port.note` is fire-and-forget: a failed write is logged, not answered to the sender, since
-                // custody already owns the delivery and a restart still writes it (senpi#7964).
-                if notice {
-                    if let Err(error) = &result {
-                        self.session_logger.warn(
-                            "external_notice_write_failed",
-                            Some(&serde_json::Map::from_iter([(
-                                "error".to_owned(),
-                                Value::String(error.clone()),
-                            )])),
-                        );
+                    message["details"] = Value::Object(details.clone());
+                    let release_ticket = |session: &AgentSession| {
+                        let _ = session.with_work_obligations(|registry| {
+                            let _ = registry.cancel(&ticket);
+                            registry.end_delivery(&ticket);
+                        });
+                    };
+                    let custom = match serde_json::from_value::<
+                        maho_agent::harness::messages::CustomMessage,
+                    >(message.clone())
+                    {
+                        Ok(custom) => custom,
+                        Err(error) => {
+                            release_ticket(self);
+                            return Err(format!(
+                                "delivery_not_persisted: invalid external message: {error}"
+                            ));
+                        }
+                    };
+                    let result = self
+                        .send_custom_message_content_inner(
+                            custom,
+                            maho_ext_api::SendMessageOptions {
+                                trigger_turn: lane == "start",
+                                deliver_as: Some(if notice {
+                                    maho_ext_api::DeliverAs::Notice
+                                } else if lane == "steer" {
+                                    maho_ext_api::DeliverAs::Steer
+                                } else {
+                                    maho_ext_api::DeliverAs::FollowUp
+                                }),
+                            },
+                        )
+                        .map_err(|e| e.message);
+                    // senpi `port.note` is fire-and-forget: a failed write is logged, not answered, since
+                    // custody still owns the delivery and a restart writes it (senpi#7964). Every other
+                    // lane's failure releases the ticket and answers `delivery_not_persisted`, so no
+                    // unpersisted delivery replays after a restart.
+                    if notice {
+                        if let Err(error) = &result {
+                            self.session_logger.warn(
+                                "external_notice_write_failed",
+                                Some(&serde_json::Map::from_iter([(
+                                    "error".to_owned(),
+                                    Value::String(error.clone()),
+                                )])),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if let Err(error) = result {
+                        release_ticket(self);
+                        return Err(format!("delivery_not_persisted: {error}"));
                     }
                     return Ok(());
                 }
-                result
+                unreachable!("admission closure returns above")
             },
         );
         // While a blocking question waits, a delivery admitted into the run is offered to input handlers with
@@ -23293,7 +23320,20 @@ impl AgentSession {
             .collect()
     }
 
-    fn release_queued_deliveries(&self, _tickets: &[String], _cause: &str) {}
+    /// Release the custody of queued deliveries a clear/interrupt removed unwritten (senpi#7513 review):
+    /// each ticket is cancelled and its delivery ended, so no retained copy replays after the sender was
+    /// told the delivery cleared. A ticket already consumed by a written brief is left alone.
+    fn release_queued_deliveries(&self, tickets: &[String], _cause: &str) {
+        if tickets.is_empty() {
+            return;
+        }
+        self.with_work_obligations(|registry| {
+            for ticket in tickets {
+                let _ = registry.cancel(ticket);
+                registry.end_delivery(ticket);
+            }
+        });
+    }
 
     /// senpi `_recordQueuedInput`: the queued record at revision 1, under the id the store admitted it with or a
     /// newly minted one.
@@ -23849,26 +23889,53 @@ impl AgentSession {
     /// queued never pins the session; its sender redelivers it (oh-my-openagent#14169). senpi#7513: a delivery
     /// whose custody was retained before its positive receipt is not handed back - it stays queued and its
     /// admission pending, and replays after the unload even if no turn wrote it.
+    /// What a queued-delivery take does with a custody-retained (ticketed) carrier (senpi#7513 review):
+    /// an unload keeps it queued so custody replays it on the reopen, while an interrupt/clear removes
+    /// it (a delivery an aborted run left queued never pins the session) and releases its custody, so a
+    /// send waiting on it settles as cleared instead of hanging.
     pub fn take_queued_deliveries(&self) {
+        self.take_queued_deliveries_mode(true);
+    }
+
+    /// `take_queued_deliveries_for_unload` (senpi#7513 review): the unload hand-back - ticketed carriers
+    /// stay queued and admitted (custody replays them), unticketed ones leave unwritten.
+    pub fn take_queued_deliveries_for_unload(&self) {
+        self.take_queued_deliveries_mode(false);
+    }
+
+    fn take_queued_deliveries_mode(&self, interrupt: bool) {
         let removed: Vec<AgentMessage> = self
             .agent
             .peek_queued_messages(true)
             .into_iter()
             .filter(|queued| queued_delivery_id(queued).is_some())
             .collect();
-        // senpi#7513: a delivery retained in custody before its positive receipt survives the unload - it
-        // replays on the reopen even if no turn wrote it - so only unticketed carriers are handed back here.
-        // Ticketed carriers stay queued (their custody replays them); unticketed ones leave as before.
-        let (ticketed, handed_back): (Vec<_>, Vec<_>) = removed
+        // Compute what's handed back BEFORE partitioning (senpi#7513 review LOW 5): in interrupt mode every
+        // queued delivery carrier leaves and its custody releases (so waiting sends settle as cleared); in
+        // unload mode only unticketed carriers leave, ticketed ones stay queued and replay from custody.
+        let (ticketed, unticketed): (Vec<_>, Vec<_>) = removed
             .into_iter()
             .partition(|message| message_ticket(message).is_some());
+        let (handed_back, kept_ids): (Vec<AgentMessage>, Vec<String>) = if interrupt {
+            (
+                ticketed.iter().chain(unticketed.iter()).cloned().collect(),
+                Vec::new(),
+            )
+        } else {
+            (
+                unticketed.clone(),
+                ticketed.iter().filter_map(queued_delivery_id).collect(),
+            )
+        };
+        // Custody to release is exactly the handed-back carriers' tickets, computed before any removal.
+        let tickets: Vec<String> = handed_back.iter().filter_map(message_ticket).collect();
         for message in &handed_back {
             self.agent.remove_queued_message(message);
         }
-        let kept_ids: Vec<String> = ticketed.iter().filter_map(queued_delivery_id).collect();
+        if interrupt {
+            self.release_queued_deliveries(&tickets, "cleared");
+        }
         let removed: Vec<AgentMessage> = handed_back;
-        let tickets: Vec<String> = removed.iter().filter_map(message_ticket).collect();
-        self.release_queued_deliveries(&tickets, "cleared");
         // A removed carrier is never written: every send waiting on it settles now as cleared (senpi#4106), unless
         // its message is already in the transcript, where its own append settles it.
         for message in removed {

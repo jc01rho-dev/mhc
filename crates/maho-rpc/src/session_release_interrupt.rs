@@ -79,6 +79,12 @@ pub trait ReleasableSession: Send + Sync {
     /// as `clear_queue` does (its custody released, a send waiting on it failed, its admission dropped), leaving the
     /// user's queued input in place. An interrupt does this once the aborted work settled (senpi#6971).
     fn take_queued_deliveries(&self) {}
+    /// The unload hand-back (senpi#7513 review): ticketed carriers stay queued and replay from custody on
+    /// the reopen; only unticketed ones leave unwritten. Defaults to the interrupt take for sessions that
+    /// hold no custody.
+    fn take_queued_deliveries_for_unload(&self) {
+        self.take_queued_deliveries()
+    }
     /// `whenQueueClearRecorded()`.
     async fn when_queue_clear_recorded(&self);
     fn session_id(&self) -> String;
@@ -222,7 +228,9 @@ pub async fn abort_and_settle_within(
 /// redelivers it to the next owner, as `take_queued_input` does for a release. Returns the ids that left the ledger.
 fn hand_back_unwritten_deliveries(session: &dyn ReleasableSession) -> Vec<String> {
     let admitted_before = session.admission_pending();
-    session.take_queued_deliveries();
+    // senpi#7513 review: the unload settle hands back unticketed carriers only; ticketed ones stay
+    // queued and replay from custody on the reopen (the one unload path).
+    session.take_queued_deliveries_for_unload();
     let still_admitted: HashSet<String> = session.admission_pending().into_iter().collect();
     admitted_before
         .into_iter()

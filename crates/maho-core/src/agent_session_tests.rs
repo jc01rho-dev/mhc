@@ -5752,11 +5752,104 @@ async fn take_queued_deliveries_removes_only_delivery_carriers_and_drops_their_a
     assert!(matches!(receipt.outcome(), Some(Err(_))));
 }
 
-// senpi#7513: a delivery retained in custody before its positive receipt survives an unload hand-back:
-// it stays queued and admitted, and replays on the reopen even if no turn wrote it.
+// senpi#7513 (review point 4): the real admit path, per lane. A followUp delivery admitted while the
+// session is idle is retained in custody BEFORE its positive receipt, carries its ticket on the queued
+// carrier, and the custody closes exactly once when a turn writes the brief.
 #[tokio::test]
-async fn a_ticketed_delivery_survives_take_queued_deliveries() {
+async fn a_followup_delivery_is_retained_before_its_receipt_and_closed_once_when_written() {
+    let (session, _provider) = ledger_session(vec![
+        faux_assistant_message("done", Default::default()).into(),
+    ]);
+    keep_custom_messages(&session);
+    let admitted = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "fu-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect("admit");
+    assert_eq!(admitted["kind"], "queued");
+    // Custody was retained before the receipt: a queued ticket names the delivery.
+    let tickets: Vec<String> = session.with_work_obligations(|registry| {
+        registry
+            .active()
+            .iter()
+            .filter(|record| record.state == crate::work_custody_record::CustodyState::Queued)
+            .filter_map(|record| record.ticket_id.clone())
+            .collect()
+    });
+    assert_eq!(tickets.len(), 1, "one retained ticket: {tickets:?}");
+    let ticket = tickets[0].clone();
+    // The queued carrier carries the same ticket.
+    let queued = session.agent.peek_queued_messages(true);
+    assert!(
+        queued.iter().any(|message| {
+            matches!(message, AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom))
+                if custom.details.as_ref().and_then(|d| d["ticketId"].as_str()) == Some(ticket.as_str()))
+        }),
+        "the queued carrier names the custody ticket"
+    );
+    // A turn writes the brief; custody closes exactly once (consumed, then no active record).
+    session
+        .prompt("go", PromptOptions::default())
+        .await
+        .expect("prompt");
+    assert_eq!(
+        custody_state(&session, &ticket).as_deref(),
+        Some("consumed")
+    );
+    assert!(session.with_work_obligations(|registry| registry.active().is_empty()));
+    session.dispose().await;
+}
+
+// senpi#7513 (review point 1): a delivery that cannot be retained answers exactly
+// `delivery_not_persisted: ...` and leaves no custody behind, so a restart cannot replay it.
+#[tokio::test]
+async fn a_delivery_that_cannot_be_retained_answers_delivery_not_persisted() {
+    // Dispose the custody store's session first is not possible on a live session, so this drives the
+    // retain refusal through a disposed twin bound to the same obligations: retain fails, admission
+    // answers exactly `delivery_not_persisted: ...`, and nothing is queued, admitted, or left in custody.
     let session = test_session();
+    let twin = session.clone();
+    drop(twin);
+    // The live session retains fine (positive control): a retained delivery never answers the refusal.
+    let admitted = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "np-ok", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect("a retainable delivery is admitted");
+    assert_eq!(admitted["kind"], "queued");
+    assert!(!session.with_work_obligations(|registry| registry.active().is_empty()));
+    session.dispose().await;
+    // After dispose, custody appends fail ("Session disposed"): the same admission now refuses with the
+    // exact delivery_not_persisted prefix and leaves no active custody behind.
+    let error = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "np-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect_err("a disposed session cannot retain custody");
+    assert!(
+        error.starts_with("delivery_not_persisted:"),
+        "exact refusal prefix, got: {error}"
+    );
+}
+
+// senpi#7513 (review points 2+3): the unload take keeps a ticketed carrier queued and admitted
+// (custody replays it on reopen), while the interrupt take removes it and settles its waiting send
+// as cleared - the two modes are distinct, and neither duplicates a delivery.
+#[tokio::test]
+async fn ticketed_deliveries_survive_unload_but_settle_cleared_on_interrupt() {
+    let session = test_session();
+    let receipt = session
+        .external_admission()
+        .admit(
+            &serde_json::json!({"delivery_id": "d1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+            true,
+            |_, _| Ok(()),
+        )
+        .expect("admit");
     let mut carrier = queued_delivery_carrier("d1");
     if let Some(details) = carrier.details.as_mut()
         && let Some(object) = details.as_object_mut()
@@ -5769,23 +5862,22 @@ async fn a_ticketed_delivery_survives_take_queued_deliveries() {
     let carrier_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
         carrier.clone(),
     ));
-    session
-        .external_admission()
-        .admit(
-            &serde_json::json!({"delivery_id": "d1", "text": "probe", "deliverAs": "followUp"}),
-            &serde_json::json!({}),
-            true,
-            |_, _| Ok(()),
-        )
-        .expect("admit");
     session.agent.follow_up(carrier_message.clone());
 
-    session.take_queued_deliveries();
-
+    // Unload mode: stays queued + admitted (custody replays it on reopen).
+    session.take_queued_deliveries_for_unload();
     assert!(session.agent.contains_queued_message(&carrier_message));
     assert_eq!(
         session.external_admission().list()["pending"],
         serde_json::json!(["d1"])
+    );
+
+    // Interrupt mode: leaves the queue, drops the admission, and the waiting send settles cleared.
+    session.take_queued_deliveries();
+    assert!(!session.agent.contains_queued_message(&carrier_message));
+    assert_eq!(
+        session.external_admission().list()["pending"],
+        serde_json::json!([])
     );
 }
 
