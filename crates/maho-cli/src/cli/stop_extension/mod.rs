@@ -3,10 +3,7 @@
 
 use std::sync::Arc;
 
-use maho_ext_api::{
-    Extension, ExtensionApi, ExtensionContext, ExtensionFailure, NotificationType,
-    SessionStopReport,
-};
+use maho_ext_api::{Extension, ExtensionApi, NotificationType, SessionStopReport};
 
 pub const STOP_USAGE: &str = "Usage: /stop all - end the goal, every monitor (persistent ones included), background shells and child tasks, so nothing resumes or comes back after a restart.";
 const LABEL_MAX: usize = 60;
@@ -91,18 +88,6 @@ pub fn format_stop_report(report: &SessionStopReport) -> String {
     lines.join("\n")
 }
 
-/// `/stop all`: end the turn in flight first, so it cannot arm a monitor or spawn a child after the owners were
-/// stopped, then stop every owner and print what each one answered.
-pub async fn stop_all_for_user(
-    ctx: &ExtensionContext,
-) -> Result<SessionStopReport, ExtensionFailure> {
-    if !ctx.is_idle() {
-        ctx.abort(Some(maho_ext_api::AbortSource::User))?;
-        ctx.wait_for_idle().await;
-    }
-    ctx.stop_session("user").await
-}
-
 #[derive(Default, Debug)]
 pub struct StopExtension;
 
@@ -118,7 +103,7 @@ impl Extension for StopExtension {
                         ctx.ui.notify(STOP_USAGE, NotificationType::Warning);
                         return Ok(());
                     }
-                    match stop_all_for_user(ctx).await {
+                    match ctx.stop_session("user").await {
                         Ok(report) => {
                             let severity = if report.failed() {
                                 NotificationType::Warning
