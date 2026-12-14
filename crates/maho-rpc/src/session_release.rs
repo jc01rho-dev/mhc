@@ -608,57 +608,8 @@ pub async fn release_session(
                 .emit_session_move(move_id, &dir)
                 .await
                 .map_err(ReleaseWriteError::Other)?;
-            let session_file = std::path::Path::new(&first.session_path);
-            let sealed_prior = {
-                let entries =
-                    maho_core::session_manager::load_entries_from_file(&first.session_path);
-                maho_core::session_move::extension_state::sealed_attempt(&entries, move_id)
-            };
-            if let Some(prior_attempt) = sealed_prior.as_deref() {
-                let prior =
-                    maho_core::session_move::dropped_input_record::read_dropped_input_record(
-                        session_file,
-                        move_id,
-                    )
-                    .await
-                    .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
-                let mut combined = prior.clone();
-                combined.extend(dropped.user_messages.iter().cloned());
-                if !dropped.user_messages.is_empty() {
-                    let owner = maho_core::session_move::dropped_input_record::DroppedInputOwner {
-                        session_id: began.session_id.clone(),
-                        attempt: prior_attempt.to_owned(),
-                    };
-                    maho_core::session_move::dropped_input_record::write_dropped_input_record(
-                        session_file,
-                        move_id,
-                        &owner,
-                        &combined,
-                    )
-                    .await
-                    .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
-                }
-                owed = ReleaseDropped {
-                    deliveries: dropped.deliveries.clone(),
-                    user_messages: combined,
-                };
-            } else if !dropped.user_messages.is_empty() {
-                let owner = maho_core::session_move::dropped_input_record::DroppedInputOwner {
-                    session_id: began.session_id.clone(),
-                    attempt: state_attempt.clone(),
-                };
-                maho_core::session_move::dropped_input_record::write_dropped_input_record(
-                    session_file,
-                    move_id,
-                    &owner,
-                    &dropped.user_messages,
-                )
-                .await
-                .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
-                owed = dropped.clone();
-            } else {
-                owed = dropped.clone();
-            }
+            // senpi#7262: the dropped-input record is written inside `claim_and_release`, after its
+            // mismatch/attached/busy checks pass, so a refused move never touches the session file.
             Some(state_attempt)
         } else {
             None
@@ -733,6 +684,65 @@ async fn claim_and_release(
         data.extend(taken.clone().unwrap_or_default());
         return Ok(refusal(id, busy_code(&still_busy), Some(data)));
     }
+    // senpi#7262: the dropped-input reclaim runs only now that every refusal check above has passed, so a
+    // refused move never touches the session file. A move an earlier release already sealed re-owns its
+    // record to that attempt and merges this attempt's input into it; a fresh move writes this attempt's.
+    let owed_owned: ReleaseDropped;
+    let owed = if command.reason_str() == Some("move") {
+        let move_id = command.move_id.as_str().unwrap_or_default();
+        let session_file = std::path::Path::new(&ready.session_path);
+        let sealed_prior = {
+            let entries = maho_core::session_manager::load_entries_from_file(&ready.session_path);
+            maho_core::session_move::extension_state::sealed_attempt(&entries, move_id)
+        };
+        if let Some(prior_attempt) = sealed_prior.as_deref() {
+            let prior = maho_core::session_move::dropped_input_record::read_dropped_input_record(
+                session_file,
+                move_id,
+            )
+            .await
+            .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
+            let mut combined = prior.clone();
+            combined.extend(dropped.user_messages.iter().cloned());
+            if !dropped.user_messages.is_empty() {
+                let owner = maho_core::session_move::dropped_input_record::DroppedInputOwner {
+                    session_id: began.session_id.clone(),
+                    attempt: prior_attempt.to_owned(),
+                };
+                maho_core::session_move::dropped_input_record::write_dropped_input_record(
+                    session_file,
+                    move_id,
+                    &owner,
+                    &combined,
+                )
+                .await
+                .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
+            }
+            owed_owned = ReleaseDropped {
+                deliveries: dropped.deliveries.clone(),
+                user_messages: combined,
+            };
+        } else {
+            if !dropped.user_messages.is_empty() {
+                let owner = maho_core::session_move::dropped_input_record::DroppedInputOwner {
+                    session_id: began.session_id.clone(),
+                    attempt: state_attempt.unwrap_or_default().to_owned(),
+                };
+                maho_core::session_move::dropped_input_record::write_dropped_input_record(
+                    session_file,
+                    move_id,
+                    &owner,
+                    &dropped.user_messages,
+                )
+                .await
+                .map_err(|error| ReleaseWriteError::Other(error.to_string()))?;
+            }
+            owed_owned = dropped.clone();
+        }
+        &owed_owned
+    } else {
+        owed
+    };
     // From here to the close claim nothing awaits: a drain pass still running admits nothing more, so a delivery
     // it had not admitted stays with its sender and reaches the next owner.
     let move_already_sealed = command.reason_str() == Some("move") && {
@@ -770,14 +780,13 @@ async fn claim_and_release(
     // On disk or not at all: a failed write leaves no entry a later append could chain onto. A move an
     // earlier release of the same move already sealed is re-answered (senpi#3962's asked-again release):
     // the seal already on the file stands, and writing a second one would be refused.
-    if !move_already_sealed {
-        if let Err(cause) = ready
+    if !move_already_sealed
+        && let Err(cause) = ready
             .session
             .append_custom_entry(SESSION_RELEASED_ENTRY_TYPE, Value::Object(entry))
-        {
-            ready.session.admission_reopen();
-            return Err(cause);
-        }
+    {
+        ready.session.admission_reopen();
+        return Err(cause);
     }
     *sealed = true;
     if !port
