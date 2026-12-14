@@ -668,10 +668,12 @@ pub async fn release_session(
             command,
             &began,
             interrupted,
-            &dropped,
+            &ReleaseDroppedFacts {
+                dropped: &dropped,
+                owed: &owed,
+            },
             state_attempt.as_deref(),
             &mut sealed,
-            &owed,
         )
         .await
     }
@@ -696,6 +698,13 @@ pub async fn release_session(
     answer
 }
 
+/// The dropped-input facts `claim_and_release` reports: what the interrupt took, and what a move still owes
+/// the next owner (senpi#7262). Grouped so the release seam stays within clippy's argument budget.
+struct ReleaseDroppedFacts<'a> {
+    dropped: &'a ReleaseDropped,
+    owed: &'a ReleaseDropped,
+}
+
 /// The final check and the release. After an interrupt every refusal carries `interrupted`, `dropped` and `taken_from`:
 /// the queues were already emptied, so what they held must reach the caller whatever the answer.
 async fn claim_and_release(
@@ -703,11 +712,12 @@ async fn claim_and_release(
     command: &ReleaseSessionCommand,
     began: &BeganOn,
     interrupted: bool,
-    dropped: &ReleaseDropped,
+    facts: &ReleaseDroppedFacts<'_>,
     state_attempt: Option<&str>,
     sealed: &mut bool,
-    owed: &ReleaseDropped,
 ) -> Result<Value, ReleaseWriteError> {
+    let dropped = facts.dropped;
+    let owed = facts.owed;
     let id = command.id.as_deref();
     let taken = taken_data(interrupted, dropped, began);
     let ready = match releasable(port, command, taken.as_ref(), Began::On(began)).await {
