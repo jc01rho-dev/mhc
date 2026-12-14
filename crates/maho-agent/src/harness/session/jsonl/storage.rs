@@ -22,7 +22,6 @@ use super::io::{
     serialize_jsonl_transaction,
 };
 use super::legacy_v3::LegacyV3Source;
-use super::line_byte_ranges::LineByteRanges;
 use super::types::{JSONL_STORAGE_VERSION, JsonlStorageHeader, JsonlStorageOptions};
 
 fn split_complete_lines(content: &str) -> (Vec<&str>, bool) {
@@ -55,10 +54,6 @@ pub struct JsonlStorage {
     path: String,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     header: JsonlStorageHeader,
-    /// senpi#7445 (ledger row 169): where each line of the file sits, as byte offsets from the file's
-    /// first byte, so one entry's body can be fetched by byte range instead of the session holding every
-    /// long string resident. Kept true as this storage appends.
-    line_ranges: std::sync::Mutex<LineByteRanges>,
     backing: std::sync::Mutex<JsonlBacking>,
     state: std::sync::Mutex<InMemoryStorageState>,
     lifecycle: std::sync::Mutex<StorageLifecycle>,
@@ -82,47 +77,6 @@ impl JsonlStorage {
         &self.header
     }
 
-    /// senpi#7445 (ledger row 169): where each line of the file sits, with byte offsets from the file's
-    /// first byte, so a caller can fetch one entry's body by byte range from the file instead of the
-    /// session holding every long string resident. Covers the file as opened plus every line this
-    /// storage has appended since.
-    pub fn line_byte_ranges(&self) -> LineByteRanges {
-        self.line_ranges.lock().expect("jsonl line ranges").clone()
-    }
-
-    /// The text of line `index` read back from the file, when the index covers it.
-    ///
-    /// The read is the whole file through the injected filesystem: the basis of every offset is that
-    /// file's first byte, and no partial-read capability exists here. What stays small is what the
-    /// session holds - an index of ranges - not the read a caller asks for.
-    pub async fn line_text(
-        &self,
-        index: usize,
-        context: &Context,
-    ) -> Result<Option<String>, SessionError> {
-        let range = {
-            let ranges = self.line_ranges.lock().expect("jsonl line ranges");
-            ranges.get(index)
-        };
-        let Some(range) = range else {
-            return Ok(None);
-        };
-        let content = self
-            .file_system
-            .read_text_file(&self.path, context)
-            .await
-            .map_err(|error| {
-                SessionError::new(
-                    SessionErrorKind::Io,
-                    format!(
-                        "Failed to read JSONL storage {}: {}",
-                        self.path, error.message
-                    ),
-                )
-            })?;
-        Ok(content.get(range).map(str::to_owned))
-    }
-
     pub fn is_legacy_v3(&self) -> bool {
         matches!(
             *self.backing.lock().expect("jsonl backing"),
@@ -141,7 +95,6 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header: header.clone(),
-            line_ranges: std::sync::Mutex::new(LineByteRanges::default()),
             backing: std::sync::Mutex::new(JsonlBacking::V4),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
@@ -174,22 +127,6 @@ impl JsonlStorage {
             .lock()
             .expect("jsonl state")
             .apply_validated(&prepared.writes);
-        // senpi#7445 (ledger row 169): index the file this call just published, on the same basis a load
-        // uses (byte offsets from its first byte), so a line written at create time is addressable too.
-        let published = storage
-            .file_system
-            .read_text_file(&storage.path, context)
-            .await
-            .map_err(|error| {
-                SessionError::new(
-                    SessionErrorKind::Io,
-                    format!(
-                        "Failed to read JSONL storage {}: {}",
-                        storage.path, error.message
-                    ),
-                )
-            })?;
-        *storage.line_ranges.lock().expect("jsonl line ranges") = LineByteRanges::of(&published);
         Ok(storage)
     }
 
@@ -230,7 +167,6 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header,
-            line_ranges: std::sync::Mutex::new(LineByteRanges::default()),
             backing: std::sync::Mutex::new(JsonlBacking::V3(source.clone())),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
@@ -255,10 +191,6 @@ impl JsonlStorage {
             &format!("Failed to read JSONL storage {}", options.path),
         )?;
         let (lines, torn) = split_complete_lines(&content);
-        // senpi#7445 (ledger row 169): index where each line of the file sits, in byte offsets from the
-        // file's first byte, so a later read can fetch one entry's body by range instead of the session
-        // holding every long string resident.
-        let line_ranges = LineByteRanges::of(&content);
         if header.storage_version != JSONL_STORAGE_VERSION {
             return Err(SessionError::new(
                 SessionErrorKind::Io,
@@ -273,7 +205,6 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header: header.clone(),
-            line_ranges: std::sync::Mutex::new(line_ranges),
             backing: std::sync::Mutex::new(JsonlBacking::V4),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
@@ -352,13 +283,6 @@ impl JsonlStorage {
                     .await,
                 &format!("Failed to append JSONL storage {}", self.path),
             )?;
-            // senpi#7445 review (ledger row 169): the index follows the writer, so an entry appended after
-            // the load is addressable on exactly the basis the loaded lines are: byte offsets from the
-            // file's first byte, the new line starting where the covered bytes end.
-            self.line_ranges
-                .lock()
-                .expect("jsonl line ranges")
-                .append_line(line.len());
         }
         let stats = self
             .state
@@ -424,22 +348,6 @@ impl JsonlStorage {
             .lock()
             .expect("jsonl state")
             .apply_validated(&committed_writes);
-        // The upgrade rewrote the file from its header, so the old index no longer names this file's lines.
-        // Rebuild it from the file that now exists, on the same basis as a load: offsets from its first byte.
-        let rewritten = self
-            .file_system
-            .read_text_file(&self.path, context)
-            .await
-            .map_err(|error| {
-                SessionError::new(
-                    SessionErrorKind::Io,
-                    format!(
-                        "Failed to read JSONL storage {}: {}",
-                        self.path, error.message
-                    ),
-                )
-            })?;
-        *self.line_ranges.lock().expect("jsonl line ranges") = LineByteRanges::of(&rewritten);
         *self.backing.lock().expect("jsonl backing") = JsonlBacking::V4;
         Ok(CommitResult {
             first_seq: prepared.result.first_seq + 1,

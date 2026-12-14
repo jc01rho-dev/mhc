@@ -118,6 +118,7 @@ pub mod cursor_history_admission;
 pub mod edited_assistant_message;
 pub mod edited_user_message;
 pub mod engine_build_identity;
+pub mod engine_only_env;
 pub mod engine_paused;
 pub mod engine_socket_flag;
 pub mod engine_turn_hold;
