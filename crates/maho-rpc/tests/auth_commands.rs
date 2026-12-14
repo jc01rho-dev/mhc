@@ -1055,3 +1055,186 @@ fn a_stop_with_keep_queued_runs_the_persons_queued_input_next() {
         .join()
         .unwrap();
 }
+
+/// senpi#7985: a prompt a person's connection queues behind the running turn (`streamingBehavior`) is kept by a Stop
+/// with `keepQueued` like a person's steer or follow-up, and runs next.
+// Like the test above, the kept run drives full turns, so it runs on a large-stack thread.
+#[test]
+fn a_queued_person_prompt_is_kept_by_a_stop_with_keep_queued() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use std::sync::atomic::AtomicUsize;
+
+                    // The first provider call hangs (publishes nothing) until the Stop aborts it; later calls answer
+                    // at once. The call count is read once the kept run's own request started.
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let first_started = Arc::new(tokio::sync::Notify::new());
+                    let second_started = Arc::new(tokio::sync::Notify::new());
+                    let stream_fn: maho_agent::types::StreamFn = {
+                        let calls = calls.clone();
+                        let first_started = first_started.clone();
+                        let second_started = second_started.clone();
+                        Arc::new(move |_model, _context, _options| {
+                            let index = calls.fetch_add(1, Ordering::SeqCst);
+                            if index == 0 {
+                                first_started.notify_one();
+                            } else if index == 1 {
+                                second_started.notify_one();
+                            }
+                            let stream = maho_ai::types::AssistantMessageEventStream::assistant();
+                            let message =
+                                maho_ai::providers::faux::faux_assistant_message("answered", Default::default());
+                            stream.push(maho_ai::types::AssistantMessageEvent::Start {
+                                partial: message.clone(),
+                            });
+                            if index != 0 {
+                                stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                                    reason: maho_ai::types::DoneReason::Stop,
+                                    message,
+                                });
+                            }
+                            stream
+                        })
+                    };
+
+                    let temp = tempfile::tempdir().expect("root");
+                    let session = make_session(temp.path()).await;
+                    session.agent().set_stream_function(stream_fn);
+                    // A Stop the stopped run has not finished answers early through the connection's output.
+                    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+                    let handler = RpcConnectionHandler::create(
+                        session.clone(),
+                        Arc::new(move |record| {
+                            let _sent = out_tx.send(record);
+                        }),
+                        vec!["interactive_user".to_owned()],
+                    )
+                    .await;
+                    let declared = send(
+                        &handler,
+                        json!({"id":"client","type":"set_client_info","width":80,"capabilities":["interactive_user"]}),
+                    )
+                    .await;
+                    assert_eq!(declared["success"], true, "{declared}");
+                    let input_handler =
+                        RpcConnectionHandler::create(session.clone(), Arc::new(|_| {}), Vec::new()).await;
+                    let declared = send(
+                        &input_handler,
+                        json!({"id":"inputs","type":"set_client_info","width":80,"capabilities":["person_inputs"]}),
+                    )
+                    .await;
+                    assert_eq!(declared["success"], true, "{declared}");
+
+                    // The first turn starts and hangs on its provider call.
+                    let hang_line =
+                        json!({"id":"p","type":"prompt","message":"hang","clientMessageId":"hung-input"})
+                            .to_string();
+                    let hung = handler.handle_input_line(&hang_line);
+                    let control = async {
+                        tokio::time::timeout(std::time::Duration::from_secs(10), first_started.notified())
+                            .await
+                            .expect("the first turn started");
+
+                        // The person's prompt queues behind the running turn instead of starting one.
+                        let queue_line = json!({"id":"q","type":"prompt","message":"run me next","streamingBehavior":"followUp","clientMessageId":"kept-prompt","origin":"person"}).to_string();
+                        let queued = input_handler.handle_input_line(&queue_line).await;
+                        assert!(queued.is_ok(), "{queued:?}");
+
+                        let stop_line =
+                            json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}).to_string();
+                        let stopped = match handler.handle_input_line(&stop_line).await.expect("dispatch") {
+                            Some(line) => serde_json::from_str::<Value>(&line).expect("JSON response"),
+                            None => loop {
+                                let record = tokio::time::timeout(std::time::Duration::from_secs(10), out_rx.recv())
+                                    .await
+                                    .expect("the stop answered")
+                                    .expect("connection output open");
+                                if record["type"] == "response" && record["id"] == "stop" {
+                                    break record;
+                                }
+                            },
+                        };
+                        assert_eq!(stopped["success"], true, "{stopped}");
+                        assert_eq!(
+                            stopped["data"]["keptClientMessageIds"],
+                            json!(["kept-prompt"])
+                        );
+
+                        // The kept run starts with the queued prompt: its own provider request.
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            second_started.notified(),
+                        )
+                        .await
+                        .expect("the kept run started");
+                        tokio::time::timeout(std::time::Duration::from_secs(10), session.wait_for_idle())
+                            .await
+                            .expect("the kept run settles");
+                    };
+                    let (hung_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        tokio::join!(hung, control)
+                    })
+                    .await
+                    .expect("prompt and stop settle");
+                    assert!(hung_result.is_ok(), "{hung_result:?}");
+                    assert_eq!(calls.load(Ordering::SeqCst), 2);
+                    input_handler.dispose().await;
+                    handler.dispose().await;
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// senpi#7985: the typed entry (a host session's) refuses `keepQueued` with `clearQueue` as the line entry does, with
+/// the same `errorData` reason, before anything is aborted.
+#[tokio::test]
+async fn the_typed_abort_refuses_keep_queued_with_clear_queue_and_names_the_reason() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let command: maho_rpc::rpc_types::RpcCommand = serde_json::from_value(
+        json!({"id":"c","type":"abort","clearQueue":true,"keepQueued":true}),
+    )
+    .expect("command");
+    let response = serde_json::to_value(
+        maho_rpc::connection_handler::handle_session_command(&session, &command)
+            .await
+            .expect("answered"),
+    )
+    .expect("JSON response");
+    assert_eq!(response["success"], false, "{response}");
+    assert_eq!(response["errorCode"], "keep_queued_conflict", "{response}");
+    assert_eq!(response["errorData"]["reason"], "clear_queue", "{response}");
+}
+
+/// senpi#7985: an idle session has no run for a Stop to end, so an `interrupt` Stop with `keepQueued` interrupts
+/// nothing and names no kept input.
+#[tokio::test]
+async fn an_interrupt_stop_with_keep_queued_on_an_idle_session_keeps_nothing() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let command: maho_rpc::rpc_types::RpcCommand = serde_json::from_value(
+        json!({"id":"i","type":"interrupt","intent":"stop","keepQueued":true}),
+    )
+    .expect("command");
+    let response = serde_json::to_value(
+        maho_rpc::connection_handler::handle_session_command(&session, &command)
+            .await
+            .expect("answered"),
+    )
+    .expect("JSON response");
+    assert_eq!(response["success"], true, "{response}");
+    assert_eq!(response["data"]["interrupted"], false, "{response}");
+    assert_eq!(
+        response["data"]["keptClientMessageIds"],
+        json!([]),
+        "{response}"
+    );
+}

@@ -328,8 +328,9 @@ async fn abort(
     if stop && !interactive {
         return failure(command.get("id"), "abort", STOP_REQUIRES_INTERACTIVE_CLIENT);
     }
-    // senpi#7985: a Stop with `keepQueued` keeps the person's queued input and names it in the answer.
-    if stop && command["keepQueued"] == true && command["clearQueue"] == true {
+    // senpi#7985: `keepQueued` cannot be combined with `clearQueue`, a Stop or not; a Stop with `keepQueued`
+    // keeps the person's queued input and names it in the answer.
+    if command["keepQueued"] == true && command["clearQueue"] == true {
         return failure(
             command.get("id"),
             "abort",
@@ -338,25 +339,20 @@ async fn abort(
     }
     let keep_person = stop && command["keepQueued"] == true;
     let session = context.session.clone();
-    // The dispatch decides the kept inputs; the answer waits for that decision (senpi#7985).
-    let (kept_tx, kept_rx) =
-        tokio::sync::oneshot::channel::<maho_core::agent_session::KeptPersonInput>();
-    let kept_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(kept_tx)));
-    let kept_tx_for_stop = kept_cell.clone();
+    // The dispatch decides the kept inputs and hands their ids over once decided; the answer waits for that.
+    let (kept_tx, kept_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
     let dispatch: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
         // The abort completes on its own; a host reports a failure out of band and never waits on it.
         if stop {
-            if keep_person {
-                let input = session.keep_person_queued_through_stop();
-                if let Some(tx) = kept_tx_for_stop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    let _sent = tx.send(input);
-                }
+            let kept = keep_person.then(|| session.keep_person_queued_through_stop());
+            if let Some(kept) = &kept {
+                let _sent = kept_tx.send(kept.client_message_ids.clone());
             }
             session.stop().await;
+            // The kept input starts once the Stop's own work is done, never before it (senpi#7985).
+            if let Some(kept) = kept {
+                (kept.release)();
+            }
         } else {
             session.abort().await;
         }
@@ -371,55 +367,19 @@ async fn abort(
         }
         tokio::spawn(dispatch);
         let data = if keep_person {
-            let input = kept_rx.await.ok();
-            let ids = input
-                .as_ref()
-                .map(|input| input.client_message_ids.clone())
-                .unwrap_or_default();
-            if let Some(input) = input {
-                (input.release)();
-            }
-            Some(json!({"keptClientMessageIds": ids}))
+            // A dispatch that never ran drops its sender: nothing was kept.
+            Some(json!({"keptClientMessageIds": kept_rx.await.unwrap_or_default()}))
         } else {
             None
         };
         return success(command.get("id"), "abort", data);
     };
-    let mut kept_rx = Some(kept_rx);
-    let release_cell = std::sync::Arc::new(std::sync::Mutex::new(
-        None::<maho_core::agent_session::KeptPersonInput>,
-    ));
-    let release_for_decided = release_cell.clone();
-    let decided: Box<dyn FnOnce() -> Value + Send> = Box::new(move || {
-        // Blocking recv is safe: run_abort_dispatched evaluates this only after the dispatch ran.
-        let input = match kept_rx.take() {
-            Some(rx) => rx.blocking_recv().ok(),
-            None => None,
-        };
-        let ids = input
-            .as_ref()
-            .map(|input| input.client_message_ids.clone())
-            .unwrap_or_default();
-        *release_for_decided
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = input;
-        json!({"keptClientMessageIds": ids})
+    // Awaited only where the dispatch runs: a replayed abort dispatches nothing, so it decides no kept input.
+    let decided: Option<futures::future::BoxFuture<'static, Value>> = keep_person.then(|| {
+        Box::pin(async move { json!({"keptClientMessageIds": kept_rx.await.unwrap_or_default()}) })
+            as futures::future::BoxFuture<'static, Value>
     });
-    let answer = maho_rpc::effect_commands::run_abort_dispatched(
-        &effects,
-        command,
-        dispatch,
-        keep_person.then_some(decided),
-    )
-    .await;
-    if let Some(input) = release_cell
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-    {
-        (input.release)();
-    }
-    answer
+    maho_rpc::effect_commands::run_abort_dispatched(&effects, command, dispatch, decided).await
 }
 
 /// `get_effect_status`: the host's ledger read, served once this session has an effect ledger.

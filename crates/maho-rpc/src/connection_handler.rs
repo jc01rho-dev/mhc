@@ -1268,6 +1268,11 @@ async fn run_prompt_command(
                     }
                 }),
                 source: Some(maho_ext_api::InputSource::Rpc),
+                // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
+                // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it when the prompt queues.
+                person_started: crate::multi_session_host::CURRENT_PERSON_INPUT
+                    .try_with(|person| *person)
+                    .unwrap_or(false),
                 ..Default::default()
             })
         })();
@@ -1489,7 +1494,7 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::Abort{keep_queued,intent,clear_queue,..}=>{
             // senpi#7985: `keepQueued` cannot be combined with `clearQueue`; with `intent: "stop"` the person's
             // queued input runs next and the answer names it.
-            if *keep_queued==Some(true)&&*clear_queue==Some(true){return Some(coded_error(command,"abort","keep_queued_conflict: keepQueued cannot be combined with clearQueue".into(),"keep_queued_conflict"));}
+            if *keep_queued==Some(true)&&*clear_queue==Some(true){return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"abort".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"keep_queued_conflict: keepQueued cannot be combined with clearQueue".into(),error_code:Some("keep_queued_conflict".into()),error_data:Some(serde_json::json!({"reason":"clear_queue"}))}});}
             let is_stop=intent.as_deref()==Some("stop");
             let mut kept_ids:Vec<String>=Vec::new();
             let kept=if is_stop&&*keep_queued==Some(true){

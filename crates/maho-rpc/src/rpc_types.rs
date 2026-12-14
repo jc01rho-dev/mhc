@@ -403,8 +403,8 @@ pub enum RpcCommandBody {
         intent: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         background: Option<String>,
-        /// As on `abort`; refused with `intent: "stop"` (senpi#7861).
-        /// With `intent: "stop"` the person's queued input runs next (`stop_keep_person_queued`, senpi#7985).
+        /// As on `abort`; with `intent: "stop"` the person's queued input runs next (`stop_keep_person_queued`,
+        /// senpi#7985).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_queued: Option<bool>,
     },

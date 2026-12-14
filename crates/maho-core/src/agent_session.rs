@@ -364,6 +364,13 @@ pub struct KeptPersonInput {
     pub release: Box<dyn FnOnce() + Send>,
 }
 
+/// A queued input taken out of the agent's native queue for the length of a kept run, with the record it belongs to.
+struct ParkedQueued {
+    queued_id: String,
+    mode: StreamingBehavior,
+    message: AgentMessage,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct QueuedInput {
     pub text: String,
@@ -389,8 +396,9 @@ pub struct ClearedQueue {
 
 #[derive(Clone, Debug, Default)]
 pub struct QueuedInputOptions {
-    /// senpi#7985: a person started this input (a TUI submit, or RPC input attributed to the user), so a Stop
-    /// with `keepQueued` keeps it for the next turn.
+    /// senpi#7985: a person started this RPC input (its connection declared `interactive_user`, or marked it
+    /// `origin: "person"`), so a Stop with `keepQueued` keeps it for the next turn. A TUI submit needs no flag: its
+    /// source says a person started it (`person_started_input`).
     pub person_started: bool,
     pub enqueue_order: Option<u64>,
     pub source: Option<InputSource>,
@@ -490,6 +498,9 @@ pub struct PromptOptions {
     pub input_origin: Option<InputOrigin>,
     /// If the message ends up queued, it goes ahead of the input already waiting (senpi#3785).
     pub ahead: bool,
+    /// senpi#7985: RPC input attributed to the user (its connection declared `interactive_user`, or marked it
+    /// `origin: "person"`), so a Stop with `keepQueued` keeps it when this prompt queues behind the running turn.
+    pub person_started: bool,
 }
 
 /// Who started an input, classified once at its entry point (senpi input-origin.ts).
@@ -515,6 +526,16 @@ pub type HumanInputListener = Arc<dyn Fn(&HumanInputAdmittedEvent) + Send + Sync
 
 fn is_human_input(source: Option<InputSource>) -> bool {
     input_origin_of(source) == InputOrigin::Person
+}
+
+/// senpi `inputAttributionOf` is `"user"`: a person started this input. RPC input is the user's only when its
+/// connection is attributed to the user (`rpc_user`); an extension's never is; every other source (a TUI submit) is.
+fn person_started_input(source: Option<InputSource>, rpc_user: bool) -> bool {
+    match source {
+        Some(InputSource::Rpc) => rpc_user,
+        Some(InputSource::Extension) => false,
+        Some(InputSource::Interactive | InputSource::SessionControl) | None => true,
+    }
 }
 
 fn prompt_kind(options: &PromptOptions) -> HumanInputKind {
@@ -7656,31 +7677,6 @@ impl AgentSession {
         sources.push((message.clone(), source));
     }
 
-    /// Marks the just-queued input a person started (senpi `inputPersonStarted`): the newest queued input with
-    /// `client_message_id`, or the queue's tail when it carried none.
-    fn mark_queued_person_started(&self, client_message_id: Option<&str>) {
-        let queued_id = {
-            let state = self.state();
-            let found = client_message_id.and_then(|id| {
-                state
-                    .queued_input_order
-                    .iter()
-                    .rev()
-                    .find(|input| input.client_message_id.as_deref() == Some(id))
-                    .map(|input| input.queued_id.clone())
-            });
-            found.or_else(|| {
-                state
-                    .queued_input_order
-                    .last()
-                    .map(|input| input.queued_id.clone())
-            })
-        };
-        if let Some(queued_id) = queued_id {
-            self.state().person_queued_ids.insert(queued_id);
-        }
-    }
-
     fn take_input_source(&self, message: &AgentMessage) -> Option<InputSource> {
         let mut sources = lock(&self.user_input_sources);
         let index = sources
@@ -8560,6 +8556,7 @@ impl AgentSession {
                     QueuedInputOptions {
                         source: options.source,
                         from_prompt: true,
+                        person_started: options.person_started,
                         submitted_text: Some(submitted_text.to_owned()),
                         expand_prompt_templates: options.expand_prompt_templates,
                         unknown_command_as_text: options.unknown_command_as_text,
@@ -8677,7 +8674,7 @@ impl AgentSession {
             let mode = options
                 .streaming_behavior
                 .unwrap_or(StreamingBehavior::Steer);
-            self.queue_expanded_input(
+            let queued_id = self.queue_expanded_input(
                 text,
                 images,
                 mode,
@@ -8686,6 +8683,9 @@ impl AgentSession {
                 options.client_message_id.clone(),
                 options.ahead,
             );
+            if person_started_input(options.source, options.person_started) {
+                self.state().person_queued_ids.insert(queued_id);
+            }
             heap_future(|| {
                 self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
                     input_id,
@@ -9311,6 +9311,7 @@ impl AgentSession {
                     streaming_behavior: Some(mode),
                     source: options.source,
                     human_input_reported: true,
+                    person_started: options.person_started,
                     ..Default::default()
                 },
             ))
@@ -9373,7 +9374,7 @@ impl AgentSession {
             return Err(rejection.to_string());
         }
         let text = expanded;
-        self.queue_expanded_input(
+        let queued_id = self.queue_expanded_input(
             text,
             images,
             mode,
@@ -9382,8 +9383,8 @@ impl AgentSession {
             options.client_message_id.clone(),
             options.ahead,
         );
-        if options.person_started {
-            self.mark_queued_person_started(options.client_message_id.as_deref());
+        if person_started_input(options.source, options.person_started) {
+            self.state().person_queued_ids.insert(queued_id);
         }
         self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
             input_id,
@@ -9403,7 +9404,7 @@ impl AgentSession {
         source: Option<InputSource>,
         client_message_id: Option<String>,
         ahead: bool,
-    ) {
+    ) -> String {
         let enqueue_order = enqueue_order.or_else(|| ahead.then(|| self.order_ahead_of_queued()));
         let queued_id =
             self.record_queued_input(&text, mode, enqueue_order, client_message_id.clone(), None);
@@ -9411,7 +9412,7 @@ impl AgentSession {
         self.remember_input_source(&message, Some(source.unwrap_or(InputSource::Interactive)));
         self.state()
             .queued_messages
-            .push((queued_id, message.clone()));
+            .push((queued_id.clone(), message.clone()));
         let defer = {
             let state = self.state();
             state.prompt_start_pending && state.post_compaction_assistant_generation.is_some()
@@ -9465,6 +9466,7 @@ impl AgentSession {
             }
         }
         self.emit_queue_update();
+        queued_id
     }
 
     pub async fn steer(
@@ -9555,13 +9557,23 @@ impl AgentSession {
 
     /// senpi#7985 `_canRunKeptQueue`: the kept person input may run when nothing is streaming, no run is
     /// active, no automatic hold is live beyond the Stop's own, no human continuation is required, and the
-    /// agent still holds queued messages.
+    /// agent still holds queued messages, a person's among them.
     fn can_run_kept_person_queue(&self) -> bool {
         !self.is_streaming()
             && !self.agent_run_active.load(Ordering::SeqCst)
             && !self.automatic_input_hold_live_after_stop()
             && !self.requires_human_continuation()
             && self.agent.has_queued_messages()
+            && self.person_input_queued()
+    }
+
+    /// Whether a person's input is still queued (senpi `personQueued()`): delivered, removed and cleared input is not.
+    fn person_input_queued(&self) -> bool {
+        let state = self.state();
+        state
+            .queued_input_order
+            .iter()
+            .any(|input| state.person_queued_ids.contains(&input.queued_id))
     }
 
     /// Whether an automatic hold other than the Stop's own `session_hold/stop` is live. A person's RPC Stop also
@@ -9583,25 +9595,36 @@ impl AgentSession {
         if !self.can_run_kept_person_queue() {
             return;
         }
-        let parked = self.park_non_person_queued();
-        self.human_input_admitted(HumanInputKind::FollowUp);
         let session = self.clone();
         let guard = self.work_barrier.begin();
         tokio::spawn(async move {
-            let _ = session.continue_kept_person_queue().await;
-            drop(guard);
+            let parked = session.continue_kept_person_queue().await;
+            // Back in the queue before the barrier settles, so whoever waits for idle finds it queued again.
             session.restore_parked_queued(parked);
+            drop(guard);
         });
     }
 
     /// The kept run's continuation: `continue_session_internal` without its admission revalidation refusing
-    /// automatic work, which the Stop's own hold would trip.
-    async fn continue_kept_person_queue(&self) -> Result<(), String> {
+    /// automatic work, which the Stop's own hold would trip. Decided under admission, after what the pre-check saw may
+    /// have run, left or changed while this waited for it; returns what it parked, for the caller to put back.
+    async fn continue_kept_person_queue(&self) -> Vec<ParkedQueued> {
         let _admission = self.prompt_admission.lock().await;
+        if !self.can_run_kept_person_queue() {
+            return Vec::new();
+        }
         let _work = self.work_barrier.begin();
-        self.state().user_aborted = false;
         self.agent_run_active.store(true, Ordering::SeqCst);
         self.hydrate_runtime_messages_for_run_offloaded().await;
+        // Parked after the last await, so nothing queued while this waited runs through the Stop's hold.
+        let parked = self.park_non_person_queued();
+        // Nothing of the person's left to run: no human input to admit, and no continuation of an empty queue.
+        if !self.person_input_queued() || !self.agent.has_queued_messages() {
+            self.agent_run_active.store(false, Ordering::SeqCst);
+            return parked;
+        }
+        self.human_input_admitted(HumanInputKind::FollowUp);
+        self.state().user_aborted = false;
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
         if let Err(error) = self
@@ -9611,58 +9634,87 @@ impl AgentSession {
         {
             self.settle_refused_continuation(error);
             self.agent_run_active.store(false, Ordering::SeqCst);
-            return Err(error.to_string());
+            return parked;
         }
-        self.finish_provider_turn().await?;
-        self.flush_pending_bash_messages();
-        Ok(())
+        if self.finish_provider_turn().await.is_ok() {
+            self.flush_pending_bash_messages();
+        }
+        parked
     }
 
-    /// Takes every non-person queued input out of the native queue; returns what was parked, in order.
-    fn park_non_person_queued(&self) -> Vec<(StreamingBehavior, AgentMessage)> {
+    /// Takes every non-person queued input out of the native queue; returns what was parked, in arrival order. The
+    /// stopped turn is over, so a person's steer is their next input like a follow-up: when one is queued, the person's
+    /// inputs all go through the follow-up queue in the order they arrived, which the kept run takes, not steers first.
+    fn park_non_person_queued(&self) -> Vec<ParkedQueued> {
+        let (person_ids, mut queued) = {
+            let state = self.state();
+            let queued: Vec<(u64, ParkedQueued)> = state
+                .queued_input_order
+                .iter()
+                .filter_map(|input| {
+                    state
+                        .queued_messages
+                        .iter()
+                        .find(|(queued_id, _)| *queued_id == input.queued_id)
+                        .map(|(_, message)| {
+                            (
+                                input.enqueue_order,
+                                ParkedQueued {
+                                    queued_id: input.queued_id.clone(),
+                                    mode: input.mode,
+                                    message: message.clone(),
+                                },
+                            )
+                        })
+                })
+                .collect();
+            (state.person_queued_ids.clone(), queued)
+        };
+        queued.sort_by_key(|(enqueue_order, _)| *enqueue_order);
         let mut parked = Vec::new();
-        let state = self.state();
-        let person_ids: std::collections::HashSet<String> = state.person_queued_ids.clone();
-        let messages: Vec<(String, AgentMessage)> = state
-            .queued_input_order
-            .iter()
-            .filter_map(|input| {
-                state
-                    .queued_messages
-                    .iter()
-                    .find(|(queued_id, _)| *queued_id == input.queued_id)
-                    .map(|(_, message)| (input.queued_id.clone(), message.clone()))
-            })
-            .collect();
-        drop(state);
-        for (queued_id, message) in messages {
-            if person_ids.contains(&queued_id) {
-                continue;
+        let mut person = Vec::new();
+        for (_, entry) in queued {
+            if person_ids.contains(&entry.queued_id) {
+                person.push(entry);
+            } else if self.agent.remove_queued_message(&entry.message) {
+                parked.push(entry);
             }
-            if self.agent.remove_queued_message(&message) {
-                parked.push((message.clone(), queued_id));
+        }
+        if person
+            .iter()
+            .any(|entry| entry.mode == StreamingBehavior::Steer)
+        {
+            let mut in_arrival_order = Vec::new();
+            for entry in person {
+                if self.agent.remove_queued_message(&entry.message) {
+                    in_arrival_order.push(entry.message);
+                }
+            }
+            for message in in_arrival_order {
+                self.agent.follow_up(message);
             }
         }
         parked
-            .into_iter()
-            .map(|(message, queued_id)| {
-                let mode = self
-                    .state()
-                    .queued_input_order
-                    .iter()
-                    .find(|input| input.queued_id == queued_id)
-                    .map_or(StreamingBehavior::FollowUp, |input| input.mode);
-                (mode, message)
-            })
-            .collect()
     }
 
-    /// Puts parked queued input back after the kept run, at its original place.
-    fn restore_parked_queued(&self, parked: Vec<(StreamingBehavior, AgentMessage)>) {
-        for (mode, message) in parked {
-            match mode {
-                StreamingBehavior::Steer => self.agent.steer(message),
-                StreamingBehavior::FollowUp => self.agent.follow_up(message),
+    /// Puts parked queued input back after the kept run, ahead of whatever queued meanwhile, unless it left the queue
+    /// in the meantime: what a clear or a session replacement dropped must not come back (senpi `stillQueued`).
+    fn restore_parked_queued(&self, parked: Vec<ParkedQueued>) {
+        let still_queued: Vec<ParkedQueued> = {
+            let state = self.state();
+            parked
+                .into_iter()
+                .filter(|entry| {
+                    state.queued_messages.iter().any(|(queued_id, message)| {
+                        *queued_id == entry.queued_id && *message == entry.message
+                    })
+                })
+                .collect()
+        };
+        for entry in still_queued.into_iter().rev() {
+            match entry.mode {
+                StreamingBehavior::Steer => self.agent.steer_with(entry.message, true),
+                StreamingBehavior::FollowUp => self.agent.follow_up_with(entry.message, true),
             }
         }
         self.emit_queue_update();
@@ -9903,7 +9955,15 @@ impl AgentSession {
         } else if self.agent_run_active.load(Ordering::SeqCst) {
             // senpi abort(): an Esc that joined an open agent_end boundary returns at once; a boundary
             // handler that holds the run is still released after the grace, without abort() waiting for it.
-            tokio::spawn(self.wait_for_idle_after_abort());
+            // The run a person's Stop ended is over once it settles, so its kept input is told then (senpi#7985).
+            let settled = self.wait_for_idle_after_abort();
+            let session = self.clone();
+            tokio::spawn(async move {
+                settled.await;
+                session.note_stopped_run_ended();
+            });
+        } else {
+            self.note_stopped_run_ended();
         }
     }
 
@@ -10068,8 +10128,12 @@ impl AgentSession {
             self.emit(AgentSessionEvent::SessionAbort);
         }
         self.release_queued_deliveries(&self.queued_delivery_tickets(), "aborted");
-        // senpi#7985: a kept person input of a person's Stop runs once this run ended and the Stop released it.
-        // Taken, not read: only the run this Stop ended counts, never a later abort of the same session.
+        self.note_stopped_run_ended();
+    }
+
+    /// senpi#7985: a kept person input of a person's Stop runs once the run it ended settled and the Stop released
+    /// it. Taken, not read: only the run this Stop ended counts, never a later abort of the same session.
+    fn note_stopped_run_ended(&self) {
         if let Some(pending) = lock(&self.stop_kept_person_input).take() {
             pending.run_ended();
         }
@@ -23631,6 +23695,7 @@ impl AgentSession {
                     }
                     state.queued_input_order.remove(index);
                     state.queued_messages.retain(|(id, _)| id != queued_id);
+                    state.person_queued_ids.remove(queued_id);
                     QueuedInputChange::Removed
                 }
             }
@@ -23731,6 +23796,7 @@ impl AgentSession {
             follow_up = std::mem::take(&mut state.follow_up_messages);
             ordered = std::mem::take(&mut state.queued_input_order);
             state.queued_messages.clear();
+            state.person_queued_ids.clear();
             state.post_compaction_deferred_steering_messages.clear();
             state.post_compaction_deferred_follow_up_messages.clear();
             if abort_will_follow && (!steering.is_empty() || !follow_up.is_empty()) {
@@ -25406,6 +25472,7 @@ fn forget_queued_input(state: &mut AgentSessionState, index: usize) {
     state
         .queued_messages
         .retain(|(queued_id, _)| *queued_id != delivered.queued_id);
+    state.person_queued_ids.remove(&delivered.queued_id);
     state.delivered_queued_ids.push_back(delivered.queued_id);
     if state.delivered_queued_ids.len() > 256 {
         state.delivered_queued_ids.pop_front();
