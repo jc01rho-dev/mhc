@@ -352,13 +352,6 @@ fn mcp_document_named(name: &str) -> maho_ext_tool_search::engine::document::Too
         registration_id: format!("mcp:docs/{name}"),
     }
 }
-fn mcp_docs_tool(name: &str) -> ToolInfo {
-    let mut tool = read_docs_tool();
-    tool.name = name.into();
-    tool.label = name.into();
-    tool.allow_lazy_activation = true;
-    tool
-}
 #[derive(Default)]
 struct TestSessionActions {
     active: std::sync::Mutex<Vec<String>>,
