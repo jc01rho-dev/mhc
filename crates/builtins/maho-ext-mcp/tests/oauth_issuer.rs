@@ -30,6 +30,8 @@ struct Idp {
     reject_registration: bool,
     registrations: usize,
     requests: Vec<(String, String)>,
+    token_error: Option<String>,
+    token_scope: Option<String>,
 }
 type Shared = Arc<Mutex<Idp>>;
 
@@ -59,6 +61,20 @@ async fn handle(State(idp): State<Shared>, uri: Uri, body: String) -> Response {
             json!({"client_id":format!("registered-{}",idp.registrations),"redirect_uris":[]}),
         )
         .into_response();
+    }
+    if path.ends_with("/token") {
+        if let Some(error) = idp.token_error.clone() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":error,"error_description":"refused"})),
+            )
+                .into_response();
+        }
+        let mut tokens = serde_json::json!({"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer"});
+        if let Some(scope) = idp.token_scope.clone() {
+            tokens["scope"] = serde_json::Value::String(scope);
+        }
+        return Json(tokens).into_response();
     }
     Json(json!({"access_token":"new-access","refresh_token":"new-refresh","token_type":"Bearer"}))
         .into_response()
@@ -857,6 +873,121 @@ async fn a_second_flow_does_not_replace_the_verifier_the_approving_sign_in_redee
         .expect("the exchange carries a verifier");
     assert_eq!(verifier, own);
     assert_ne!(verifier, other_verifier);
+}
+
+/// A refused code's own RFC 6749 error is the answer, not "invalid_client" inside free text: a refused client is
+/// dropped, a transient refusal keeps the verifier spent but the signed-in grant intact (senpi#7859).
+#[tokio::test]
+async fn a_refused_exchange_answers_with_the_servers_own_error() {
+    let fixture = fixture().await;
+    let mut provider = fixture.provider(Some("static-client"));
+    let begin = begin_authorization(&mut provider, &fixture.client)
+        .await
+        .unwrap();
+    let state = begin
+        .authorization_url
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    fixture.set(|idp| idp.token_error = Some("invalid_client".into()));
+    let refused = complete_authorization(
+        &mut provider,
+        &format!("http://127.0.0.1:8123/callback?code=code&state={state}"),
+        &fixture.client,
+    )
+    .await;
+    match refused {
+        Err(OAuthRequestError::Flow(error)) => {
+            assert_eq!(error.oauth_kind, OAuthFailureKind::ExpiredCode);
+            assert_eq!(error.oauth_error.as_deref(), None);
+            assert!(
+                error.error.message.contains(
+                    "authorization server refused the authorization code (invalid_client: refused)"
+                ),
+                "{}",
+                error.error.message
+            );
+        }
+        other => panic!("expected the server's own refusal, got {other:?}"),
+    }
+    assert!(provider.code_verifier().is_err(), "a refused code is spent");
+}
+
+/// senpi#7859: a successful exchange stamps the granted scope normalized (sorted, deduped) and spends the verifier
+/// in the same write, so the refresh scope carries forward when a later response names none.
+#[tokio::test]
+async fn a_completed_exchange_stamps_the_normalized_granted_scope() {
+    let fixture = fixture().await;
+    fixture.set(|idp| idp.token_scope = Some("read write read".into()));
+    let mut provider = fixture.provider(Some("static-client"));
+    let begin = begin_authorization(&mut provider, &fixture.client)
+        .await
+        .unwrap();
+    let state = begin
+        .authorization_url
+        .unwrap()
+        .query_pairs()
+        .find(|(key, _)| key == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    complete_authorization(
+        &mut provider,
+        &format!("http://127.0.0.1:8123/callback?code=code&state={state}"),
+        &fixture.client,
+    )
+    .await
+    .unwrap();
+    let record = fixture.store().read().unwrap().unwrap();
+    assert_eq!(record.scope.as_deref(), Some("read write"));
+    assert_eq!(record.refresh_scope.as_deref(), Some("read write"));
+    assert!(record.code_verifier.is_none() && record.authorization_flow.is_none());
+    assert!(record.authorization.is_some());
+}
+
+/// senpi#6339 refreshed under a staged client: the staged flow presents no refresh token, so a background refresh
+/// by another provider keeps using the signed-in client and grant until the exchange completes.
+#[tokio::test]
+async fn a_background_refresh_never_presents_a_refresh_token_under_a_staged_client() {
+    let fixture = fixture().await;
+    sign_in_registered(&fixture).await;
+    let signed_in = fixture.store().read().unwrap().unwrap();
+    let signed_in_client = signed_in
+        .client_info
+        .as_ref()
+        .and_then(|info| info.get("client_id"))
+        .and_then(serde_json::Value::as_str)
+        .expect("the sign-in registered a client")
+        .to_owned();
+    let mut staged_flow = fixture.provider(Some(&signed_in_client));
+    staged_flow.require_registered_redirect = true;
+    let mut staged =
+        json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]});
+    staged["issuer"] = serde_json::Value::String(fixture.issuer.clone());
+    staged_flow
+        .save_client_information(staged.clone(), Some(&fixture.issuer))
+        .unwrap();
+
+    expire_soon(&fixture, |_| {});
+    let manager = McpRefreshManager::new(Arc::new(staged_flow), fixture.client.clone());
+    let before = refresh_requests(&fixture);
+    assert!(manager.ensure_fresh().await.unwrap().is_some());
+    assert_eq!(
+        refresh_requests(&fixture),
+        before + 1,
+        "the background refresh presented the signed-in refresh token under the signed-in client"
+    );
+    let token_body = fixture
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|(_, body)| body.contains("grant_type=refresh_token"))
+        .map(|(_, body)| body)
+        .expect("the refresh request");
+    assert!(!token_body.contains("staged-client"), "{token_body}");
 }
 
 /// senpi#7827: a spent flow's verifier is not redeemable again, and the exchange leaves stored tokens alone.

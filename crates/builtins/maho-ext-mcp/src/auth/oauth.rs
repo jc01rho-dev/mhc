@@ -1,4 +1,7 @@
-use super::oauth_errors::{OAuthFailureKind, OAuthFlowError};
+use super::oauth_errors::{
+    OAuthFailureKind, OAuthFlowError, describe_oauth_error, oauth_error_code_is_invalid_grant,
+    oauth_error_is_rejected_client, oauth_error_kind_for_code,
+};
 use super::{
     oauth_provider::{CredentialScope, McpOAuthProvider, OAuthTokens, ProviderError},
     oauth_refresh::assert_s256_supported,
@@ -697,39 +700,94 @@ pub async fn finish_authorization(
                     Some(issuer.as_str()),
                 )
                 .await?;
-            // The answer is redeemed: its verifier and flow record are spent, and a client it staged replaces the
-            // signed-in one (senpi#6339).
-            provider.promote_staged_client().await?;
+            // The answer is redeemed: its verifier and flow record are spent here, and a staged client was
+            // promoted in the same write when its tokens were saved (senpi#6339). Re-promoting would not change
+            // the record, and clearing the verifier again would only clear the spent flow.
+            if !unstaged_client(&staged, &client_info) {
+                provider.promote_staged_client().await?;
+            }
             provider
                 .invalidate_credentials_async(CredentialScope::Verifier)
                 .await?;
             Ok(())
         }
-        Err(OAuthRequestError::Flow(error))
-            if error.oauth_kind == OAuthFailureKind::InvalidGrant =>
-        {
-            // A refused code is spent; a refused client cannot sign in again. Stored tokens are another grant's.
-            if error.error.message.contains("invalid_client")
-                || error.error.message.contains("unauthorized_client")
-            {
-                provider
-                    .invalidate_credentials_async(CredentialScope::Client)
-                    .await?;
-            }
-            provider
-                .invalidate_credentials_async(CredentialScope::Verifier)
-                .await?;
-            Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
-                OAuthFailureKind::ExpiredCode,
-                format!(
-                    "MCP server {} authorization code was rejected or expired; restart with /mcp auth-start {}.",
-                    provider.store.server_name, provider.store.server_name
-                ),
-            ))))
-        }
-        Err(error) => Err(error),
+        Err(error) => Err(exchange_refusal(provider, error)),
     }
 }
+/// What a refused authorization-code exchange leaves behind (senpi#7859): a refused code is spent, so its verifier
+/// and flow record are dropped; a refused client cannot sign in again, so it is dropped too, unless it was this
+/// flow's staged registration being dropped leaves the signed-in grant in place (senpi#6339 `dropStagedCredentials`).
+/// Stored tokens of another grant are another flow's and survive either way.
+/// Whether the client this flow exchanged with is its staged registration (senpi#6339 dropStagedCredentials): a staged
+/// client's refusal drops only the staged record, while the signed-in grant survive. The promoted-in-the-same-write save handles the success case, and this function only names the
+/// comparison once.
+fn unstaged_client(staged: &Option<Value>, client_info: &Value) -> bool {
+    staged.as_ref().is_some_and(|info| {
+        info.get("client_id").and_then(Value::as_str)
+            == client_info.get("client_id").and_then(Value::as_str)
+    })
+}
+
+async fn exchange_refusal(
+    provider: &McpOAuthProvider,
+    error: OAuthRequestError,
+) -> OAuthRequestError {
+    let refused = |error: &OAuthRequestError| {
+        matches!(
+            error,
+            OAuthRequestError::Flow(flow) if oauth_error_code_is_invalid_grant(flow)
+        )
+    };
+    if !refused(&error) {
+        return error;
+    }
+    let server = provider.store.server_name.clone();
+    let client_refused = matches!(
+        &error,
+        OAuthRequestError::Flow(flow) if oauth_error_is_rejected_client(flow)
+    );
+    if client_refused {
+        provider
+            .invalidate_credentials_async(CredentialScope::Client)
+            .await
+            .ok();
+    }
+    provider
+        .invalidate_credentials_async(CredentialScope::Verifier)
+        .await
+        .ok();
+    OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+        OAuthFailureKind::ExpiredCode,
+        format!(
+            "MCP server {} authorization server refused the authorization code ({}); restart with /mcp auth-start {}.",
+            server,
+            describe_oauth_error(match &error {
+                OAuthRequestError::Flow(flow) => flow,
+                _ => unreachable!("refused caller narrowed to a flow error"),
+            }),
+            server
+        ),
+    )))
+}
+
+/// The authorization server answered the token request with a non-success status (senpi#7859).
+fn token_endpoint_error(_status: reqwest::StatusCode, body: &Value) -> OAuthRequestError {
+    let code = body
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("token_error");
+    let description = body
+        .get("error_description")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty());
+    let kind = oauth_error_kind_for_code(code);
+    OAuthRequestError::Flow(Box::new(
+        OAuthFlowError::new(kind, code).with_oauth_code(code, description),
+    ))
+}
+
+/// The RFC 6749 section 5.2 `error` values that end a grant: the code (or grant) is dead, so a retry presents a
+/// dead code again (senpi#7859). Every other error code is the authorization server's `Transient` answer.
 pub async fn request_tokens(
     client: &reqwest::Client,
     info: &OAuthServerInfo,
@@ -803,25 +861,7 @@ pub async fn request_tokens(
     let status = response.status();
     let body = response.json::<Value>().await?;
     if !status.is_success() {
-        let code = body
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("token_error");
-        let kind = if [
-            "invalid_grant",
-            "invalid_token",
-            "invalid_client",
-            "unauthorized_client",
-        ]
-        .contains(&code)
-        {
-            OAuthFailureKind::InvalidGrant
-        } else {
-            OAuthFailureKind::Transient
-        };
-        return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
-            kind, code,
-        ))));
+        return Err(token_endpoint_error(status, &body));
     }
     Ok(serde_json::from_value(body)?)
 }

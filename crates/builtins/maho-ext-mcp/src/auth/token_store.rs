@@ -53,6 +53,22 @@ pub struct McpStoredAuth {
     /// Authorization server that issued the grant (senpi#4194); refresh tokens are presented only to it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,
+    /// Granted scopes, normalized (senpi#7859): a normalized scope travels with the grant binding the
+    /// refresh/staged rules compare, so an inherited refresh token is not kept across a scope change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// The scope this grant refreshes under (senpi#7859): a fresh authorization's granted scope, inherited on
+    /// refresh when the response names none, so a narrowed refresh cannot silently widen the binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_scope: Option<String>,
+    /// The grant's authorization proof (senpi#7859): its opaque id joins the binding two grant attributes are
+    /// compared by, so a renewal cannot inherit a predecessor refresh token across authorization changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<serde_json::Value>,
+    /// Scopes a 403 insufficient_scope challenge asked for (senpi#7859): the next sign-in requests them with the
+    /// granted scope, and a successful authorization clears them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_up_scope: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
