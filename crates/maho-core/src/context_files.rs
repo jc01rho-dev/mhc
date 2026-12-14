@@ -15,11 +15,16 @@ pub const DEFAULT_CONTEXT_FILES_MAX_TOTAL_BYTES: usize = 128 * 1024;
 const MIN_USEFUL_BYTES: usize = 1024;
 
 /// Size limits for AGENTS.md / CLAUDE.md context files (`contextFiles.*` settings).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ContextFileLimits {
     pub max_bytes_per_file: Option<f64>,
     pub max_total_bytes: Option<f64>,
+    /// senpi `contextFiles.agentDirOnly` (#7561): keep every instruction file from the home directory
+    /// out of a run that brings its own agent dir, so an embedding host's files are the only ones read.
+    pub agent_dir_only: bool,
+    /// senpi `contextFiles.stopAt` (#7561): the ancestor walk stops at this directory instead of `/`.
+    pub stop_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

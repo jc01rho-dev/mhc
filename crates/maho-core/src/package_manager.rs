@@ -2833,21 +2833,38 @@ impl DefaultPackageManager<'_> {
         let cwd = self.cwd.clone();
         // An implicit skill directory (including a symlink target) can stall in readdir/open.
         // Keep that filesystem wait off the shared host's RPC executor.
+        let users_agent_dir_only = self
+            .settings_manager
+            .get_context_files_limits()
+            .is_some_and(|limits| limits.agent_dir_only);
+        let skills_stop_at = self
+            .settings_manager
+            .get_context_files_limits()
+            .and_then(|limits| limits.stop_at.clone());
         tokio::task::spawn_blocking(move || {
             let mut locations = Vec::new();
             // senpi#8324: an untrusted project still brings its plain instruction-text skills; a
             // skill that can run code or widen tools waits for trust, and is reported with why.
             // Every other kind in the project config dir stays trust-gated below.
             locations.push((project_base.clone(), SourceScope::Project, None));
-            for path in collect_ancestor_agents_skill_dirs(&cwd, trusted)
-                .into_iter()
-                .filter(|path| path != &user_agents)
-            {
-                locations.push((
-                    parent_path(&path),
-                    SourceScope::Project,
-                    Some(SkillDiscoveryMode::Agents),
-                ));
+            // senpi#7561 (ledger row 190): with `contextFiles.agentDirOnly` on, the ancestor `.agents/skills`
+            // walk does not even begin, and `contextFiles.stopAt` bounds it where it does run.
+            if !users_agent_dir_only {
+                for path in collect_ancestor_agents_skill_dirs(&cwd, trusted)
+                    .into_iter()
+                    .filter(|path| path != &user_agents)
+                    .filter(|path| {
+                        skills_stop_at
+                            .as_deref()
+                            .is_none_or(|stop_at| path.starts_with(stop_at))
+                    })
+                {
+                    locations.push((
+                        parent_path(&path),
+                        SourceScope::Project,
+                        Some(SkillDiscoveryMode::Agents),
+                    ));
+                }
             }
             // The pinned legacy .pi discovery is independent of the current config-dir trust gate.
             if legacy != project_base {

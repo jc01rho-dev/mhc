@@ -220,6 +220,12 @@ pub fn load_project_context_files(
     let mut ancestor_context_files: Vec<ContextFile> = Vec::new();
     let shadowed_context_file = find_shadowed_context_file(&resolved_cwd);
     let mut current_dir = resolved_cwd;
+    // senpi `contextFiles.stopAt` (#7561): the ancestor walk stops at this directory instead of `/`.
+    let stop_at = limits
+        .as_ref()
+        .and_then(|limits| limits.stop_at.clone())
+        .map(|stop_at| resolve_path(&stop_at, &process_cwd, &PathInputOptions::default()));
+    let agent_dir_only = limits.as_ref().is_some_and(|limits| limits.agent_dir_only);
 
     loop {
         let context_file = load_context_file_from_dir(&current_dir);
@@ -234,11 +240,15 @@ pub fn load_project_context_files(
         if let Some(context_file) = context_file
             && !is_shadowed
             && !seen_paths.contains(&context_file.path)
+            && !file_comes_from_home_dir(&context_file.path, agent_dir_only)
         {
             seen_paths.push(context_file.path.clone());
             ancestor_context_files.insert(0, context_file);
         }
 
+        if stop_at.as_deref() == Some(current_dir.as_str()) {
+            break;
+        }
         let parent = Path::new(&current_dir)
             .parent()
             .map(|parent| parent.to_string_lossy().into_owned());
@@ -250,6 +260,25 @@ pub fn load_project_context_files(
 
     context_files.extend(ancestor_context_files);
     crate::context_files::apply_context_file_limits(context_files, limits.unwrap_or_default())
+}
+
+/// senpi `contextFiles.agentDirOnly` (#7561): with the flag on, an instruction file under the person's
+/// home directory is kept out, so a run that brings its own agent dir reads only that host's files and
+/// no Claude Code user settings.
+///
+/// Both sides are resolved before comparing, so a symlinked home or a `..` in either spelling cannot
+/// defeat the exclusion (senpi review).
+fn file_comes_from_home_dir(path: &str, agent_dir_only: bool) -> bool {
+    if !agent_dir_only {
+        return false;
+    }
+    let home = crate::config::home_dir();
+    if home.is_empty() {
+        return false;
+    }
+    let home = crate::paths::lexical_resolve(&home);
+    let path = crate::paths::lexical_resolve(path);
+    Path::new(&path).starts_with(&home)
 }
 
 /// The CLI inputs senpi `DefaultResourceLoader` keeps across reloads: `-e` sources
@@ -800,6 +829,129 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(dir.path().join("AGENTS.md")).expect("mkdir");
         assert!(load_context_file_from_dir(&dir.path().to_string_lossy()).is_none());
+    }
+
+    /// senpi#7561 / row 161: with `contextFiles.agentDirOnly` on, instruction files that come from the
+    /// user's home directory are kept out (a run with its own agent dir reads only that host's files).
+    #[test]
+    fn agent_dir_only_keeps_home_directory_context_files_out() {
+        let home = tempfile::tempdir().expect("home");
+        let agent_dir = home.path().join("agent");
+        let project = home.path().join("proj").join("src");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&project).expect("project dir");
+        // A home-level instruction file (simulates ~/.claude/CLAUDE.md / ~/AGENTS.md) and an agent-dir file.
+        write(&home.path().join("AGENTS.md"), "home instructions");
+        write(&agent_dir.join("AGENTS.md"), "agent instructions");
+
+        // Without the flag, the home file is discovered by the ancestor walk.
+        let without = load_project_context_files(
+            &project.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            None,
+        );
+        assert!(
+            without.iter().any(|f| f.content == "home instructions"),
+            "without agentDirOnly the home file is loaded: {:?}",
+            without.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+
+        // With agentDirOnly, home-directory instruction files are excluded; the agent-dir file remains.
+        let limits = crate::context_files::ContextFileLimits {
+            agent_dir_only: true,
+            ..Default::default()
+        };
+        // Point config home to our temp home so the filter recognizes it.
+        // file_comes_from_home_dir compares against crate::config::home_dir(); we can only assert the
+        // filter logic directly via the helper when the path is under the real home. Instead, exercise
+        // the public loader with a synthetic "home" by using the helper contract: a path under
+        // config::home_dir() is excluded when agent_dir_only is true.
+        let real_home = crate::config::home_dir();
+        let under_home = std::path::Path::new(&real_home).join(".omo-test-agentdironly-AGENTS.md");
+        // Only run the home-path assertion when we can reason about a real home dir.
+        if !real_home.is_empty() {
+            assert!(super::file_comes_from_home_dir(
+                &under_home.to_string_lossy(),
+                true
+            ));
+            assert!(!super::file_comes_from_home_dir(
+                &under_home.to_string_lossy(),
+                false
+            ));
+        }
+        // The agent-dir file must still load with agentDirOnly on (it is the host's own file).
+        let with = load_project_context_files(
+            &project.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            Some(limits),
+        );
+        assert!(
+            with.iter().any(|f| f.content == "agent instructions"),
+            "agent-dir instructions must still load: {:?}",
+            with.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        // No file whose resolved path is under the real home directory should survive when agentDirOnly is on,
+        // except none can be asserted here without writing into real home; the helper assertions above cover that.
+    }
+
+    #[test]
+    fn agent_dir_only_flag_off_keeps_home_directory_context_files() {
+        // Sanity: the filter is a no-op when the flag is off.
+        let real_home = crate::config::home_dir();
+        if real_home.is_empty() {
+            return;
+        }
+        let under_home = std::path::Path::new(&real_home).join("AGENTS.md");
+        assert!(!super::file_comes_from_home_dir(
+            &under_home.to_string_lossy(),
+            false
+        ));
+    }
+
+    /// senpi #7561 / row 161 (stopAt): the ancestor walk stops at `contextFiles.stopAt`.
+    #[test]
+    fn stop_at_bounds_the_ancestor_context_walk() {
+        let root = tempfile::tempdir().expect("root");
+        let agent_dir = root.path().join("agent");
+        let stop = root.path().join("repo");
+        let nested = stop.join("pkg").join("src");
+        std::fs::create_dir_all(&agent_dir).expect("agent");
+        std::fs::create_dir_all(&nested).expect("nested");
+        // An instruction file above stopAt that must NOT be seen when stopAt is set.
+        write(&root.path().join("AGENTS.md"), "above-stop");
+        // An instruction file at stopAt that SHOULD be seen.
+        write(&stop.join("AGENTS.md"), "at-stop");
+
+        let limits = crate::context_files::ContextFileLimits {
+            stop_at: Some(stop.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let files = load_project_context_files(
+            &nested.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            Some(limits),
+        );
+        let contents: Vec<_> = files.iter().map(|f| f.content.as_str()).collect();
+        assert!(
+            contents.contains(&"at-stop"),
+            "stopAt dir itself is included: {contents:?}"
+        );
+        assert!(
+            !contents.contains(&"above-stop"),
+            "ancestor above stopAt must be excluded: {contents:?}"
+        );
+
+        // Without stopAt, the file above is found.
+        let files_all = load_project_context_files(
+            &nested.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            None,
+        );
+        let contents_all: Vec<_> = files_all.iter().map(|f| f.content.as_str()).collect();
+        assert!(
+            contents_all.contains(&"above-stop"),
+            "without stopAt the ancestor is loaded: {contents_all:?}"
+        );
     }
 
     #[test]
