@@ -11376,7 +11376,7 @@ async fn the_usage_limit_refusal_is_recorded_with_the_stated_reset() {
 /// lookup through the advice text.
 #[tokio::test]
 async fn a_controller_refused_turn_records_the_stated_reset_for_prompt() {
-    let (session, _provider) =
+    let (session, provider) =
         spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
     assert!(
         session
@@ -11391,6 +11391,20 @@ async fn a_controller_refused_turn_records_the_stated_reset_for_prompt() {
     // From here the turn is refused without any compaction resolver involvement. The next prompt still ends on
     // the account limit, and the refusal it left is what a binding reads back.
     session.clear_usage_limit_refusal_for_test();
+    // spent_account_session consumed its only queued faux response; queue the same account-limit error so this
+    // prompt ends on the account limit (otherwise faux returns "No more faux responses queued" and no refusal is
+    // recorded).
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(SPENT_ACCOUNT_LIMIT.to_owned()),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
         session.prompt("another try", Default::default()),
