@@ -73,41 +73,49 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
         }
         // Track arithmetic contexts before redirect handling. `$((` pushes one arithmetic marker;
         // the two closing parens leave in one step below.
-        if (ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'('))
-            || (ch == '(' && chars.get(i + 1) == Some(&'('))
-        {
-            arithmetic_depth += 1;
-            paren_stack.push(ch == '$');
+        if ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') {
+            arithmetic_depth = 1;
+            paren_stack.push(true);
+            last_close_was_expansion = false;
+            out.extend(&chars[i..i + 3]);
+            i += 3;
+            continue;
+        }
+        if ch == '(' && chars.get(i + 1) == Some(&'(') {
+            arithmetic_depth = 1;
+            paren_stack.push(false);
             last_close_was_expansion = false;
             out.extend(&chars[i..i + 2]);
             i += 2;
             continue;
         }
-        if arithmetic_depth > 0 && ch == ')' && chars.get(i + 1) == Some(&')') {
-            arithmetic_depth = arithmetic_depth.saturating_sub(1);
-            if let Some(entry) = paren_stack.pop() {
+        if arithmetic_depth > 0 {
+            // Inside `$((...))` / `((...))` a `>` compares, it never redirects: nothing here reaches
+            // the redirect scan. `arithmetic_depth` counts open parens, the opening pair as one.
+            if ch == ')' && arithmetic_depth == 1 && chars.get(i + 1) == Some(&')') {
+                arithmetic_depth = 0;
+                let entry = paren_stack.pop().unwrap_or(false);
                 last_close_was_expansion = entry;
+                out.extend(&chars[i..i + 2]);
+                i += 2;
+                continue;
             }
-            out.extend(&chars[i..i + 2]);
-            i += 2;
-            continue;
-        }
-        if arithmetic_depth > 0 && ch == '(' {
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if arithmetic_depth > 0 && ch == ')' {
-            arithmetic_depth = arithmetic_depth.saturating_sub(1);
-            if let Some(entry) = paren_stack.pop() {
-                last_close_was_expansion = entry;
+            if ch == '(' {
+                arithmetic_depth += 1;
+            } else if ch == ')' && arithmetic_depth > 1 {
+                arithmetic_depth -= 1;
             }
             out.push(ch);
             i += 1;
             continue;
         }
         let word_at_i: String = chars[i..(i + 4).min(chars.len())].iter().collect();
-        if word_at_i == "case" && chars.get(i + 4).is_some_and(|c| c.is_whitespace()) {
+        let at_word_start =
+            i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ';' | '&' | '|' | '(');
+        if word_at_i == "case"
+            && at_word_start
+            && chars.get(i + 4).is_some_and(|c| c.is_whitespace())
+        {
             case_depth += 1;
             out.extend(chars[i..i + 4].iter());
             i += 4;
