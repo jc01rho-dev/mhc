@@ -539,7 +539,8 @@ impl SessionPendingInputs {
             })
             .await
         {
-            Ok(()) => {}
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error.to_string()),
             Err(error) => return Err(error.to_string()),
         }
         remove_native();
