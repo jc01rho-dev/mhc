@@ -103,6 +103,45 @@ fn mode_selection_respects_explicit_protocols_and_terminal_state() {
         AppMode::Print
     );
 }
+
+/// senpi#7556 review (MEDIUM): the startup stall notice is armed from this resolved mode, never from a
+/// second scan of the process argv. An argv that carries `--mode rpc` but resolves to print/json (a
+/// `-p` prompt, an untrusted non-terminal) must leave the notice unarmed, or a silent print run would
+/// print RPC stall lines.
+#[test]
+fn only_a_resolved_rpc_mode_is_a_stdio_rpc_launch_the_notice_may_arm_for() {
+    let rpc = Args {
+        mode: Some(Mode::Rpc),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_app_mode(&rpc, false, false),
+        AppMode::Rpc,
+        "a resolved rpc launch arms the notice"
+    );
+
+    // `--mode rpc -p hello` is still RPC in this port's parser (the explicit protocol wins), so the
+    // case that must *not* arm is a mode that resolves elsewhere: a plain print run with the flag's
+    // spelling present in argv neither.
+    let print = Args {
+        print: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_app_mode(&print, true, true),
+        AppMode::Print,
+        "a print launch never arms the rpc stall notice"
+    );
+    let json = Args {
+        mode: Some(Mode::Json),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_app_mode(&json, true, true),
+        AppMode::Json,
+        "a json launch never arms the rpc stall notice"
+    );
+}
 #[test]
 fn empty_print_or_json_run_is_a_usage_error() {
     // senpi#3521: print/json에서 프롬프트가 없으면 빈 성공이 아니라 usage 오류다.

@@ -16028,7 +16028,7 @@ impl AgentSession {
         let events = self.telemetry_callers_verdict().events;
         self.with_settings_manager(|manager| {
             crate::telemetry_consent::telemetry_permitted(
-                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                crate::telemetry::is_install_telemetry_enabled(manager, None, None),
                 events,
             )
         })
@@ -16039,7 +16039,7 @@ impl AgentSession {
         let attribution = self.telemetry_callers_verdict().attribution;
         self.with_settings_manager(|manager| {
             crate::telemetry_consent::telemetry_permitted(
-                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                crate::telemetry::is_install_telemetry_enabled(manager, None, None),
                 attribution,
             )
         })

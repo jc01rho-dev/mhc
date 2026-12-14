@@ -445,6 +445,55 @@ pub struct OwnedRotationSources {
     pub policy: RotationPolicy,
 }
 
+impl OwnedRotationSources {
+    /// The pick policy a request with `affinity_key` uses: this pool's order and strategy, the round-robin `turn`
+    /// it starts from and the headroom preference over the reported usage.
+    fn slot_pick_policy(
+        &self,
+        affinity_key: &str,
+        turn: Option<&crate::credential_pool::round_robin_state::RoundRobinSession>,
+        remembered: Option<String>,
+        state: SelectionState<'_>,
+    ) -> SlotPickPolicy {
+        SlotPickPolicy {
+            affinity_key: affinity_key.to_owned(),
+            use_affinity: policy_affinity(&self.policy),
+            order: self
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.order.clone()),
+            strategy: self.policy.account_strategy,
+            round_robin_offset: turn.map_or(0, |turn| turn.offset),
+            headroom: Some(HeadroomPreference {
+                provider: self.provider_id.clone(),
+                limits: state.limits.snapshot(),
+                now: now_ms() as i64,
+                preferred_account: turn.and_then(
+                    crate::credential_pool::round_robin_state::RoundRobinSession::account,
+                ),
+                headroom_memory: remembered,
+            }),
+        }
+    }
+
+    /// senpi#7912: the slot a session's next request would start on, picked exactly as the stream picks but without
+    /// taking a round-robin turn or remembering a headroom move.
+    pub fn preview_pick(
+        &self,
+        candidates: &[RotationSlot],
+        affinity_key: &str,
+    ) -> Option<RotationSlot> {
+        let state = SelectionState::process();
+        let turn = (self.policy.account_strategy == Some(AccountStrategy::RoundRobin))
+            .then(|| state.turns.peek(&self.provider_id, Some(affinity_key)));
+        let remembered = policy_affinity(&self.policy)
+            .then(|| remembered_headroom_account(&self.repository, &self.provider_id, affinity_key))
+            .flatten();
+        let policy = self.slot_pick_policy(affinity_key, turn.as_ref(), remembered, state);
+        pick_rotation_slot(candidates, &policy)
+    }
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -584,9 +633,6 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
             .collect();
         let state = SelectionState::process();
         let turn = self.rotation_turn(state.turns);
-        let held = turn
-            .as_ref()
-            .and_then(crate::credential_pool::round_robin_state::RoundRobinSession::account);
         let remembered = if self.has_session && policy_affinity(&self.sources.policy) {
             remembered_headroom_account(
                 &self.sources.repository,
@@ -596,24 +642,9 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
         } else {
             None
         };
-        let policy = SlotPickPolicy {
-            affinity_key: self.affinity_key.clone(),
-            use_affinity: policy_affinity(&self.sources.policy),
-            order: self
-                .sources
-                .credential
-                .as_ref()
-                .and_then(|credential| credential.order.clone()),
-            strategy: self.sources.policy.account_strategy,
-            round_robin_offset: turn.as_ref().map_or(0, |turn| turn.offset),
-            headroom: Some(HeadroomPreference {
-                provider: self.sources.provider_id.clone(),
-                limits: state.limits.snapshot(),
-                now: now_ms() as i64,
-                preferred_account: held.clone(),
-                headroom_memory: remembered.clone(),
-            }),
-        };
+        let policy =
+            self.sources
+                .slot_pick_policy(&self.affinity_key, turn.as_ref(), remembered, state);
         let winner = pick_rotation_slot(&rotation, &policy)?;
         if let Some(turn) = &turn {
             if !winner.slot.pinned {
@@ -1109,6 +1140,55 @@ mod tests {
                 .is_err()
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// senpi#7912: the next-account preview names the stream's own pick under the pool's strategy, and previewing
+    /// takes no round-robin turn (the process-wide turns are keyed by this test's own provider id).
+    #[tokio::test]
+    async fn a_preview_names_the_streams_own_round_robin_pick_without_taking_a_turn() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run: RunRotationAttempt =
+            std::sync::Arc::new(move |_| Box::pin(async move { std::future::pending().await }));
+        let sources = || OwnedRotationSources {
+            provider_id: "preview-round-robin".into(),
+            credential: Some(credential(&[("a", "first"), ("b", "second")], None)),
+            env: std::sync::Arc::new(|_| None),
+            repository: std::sync::Arc::new(repository(&tmp)),
+            policy: RotationPolicy {
+                account_strategy: Some(AccountStrategy::RoundRobin),
+                ..RotationPolicy::default()
+            },
+        };
+        let slots = sources().list_without_leases().await.expect("slots");
+        let candidates: Vec<RunSlot> = slots.iter().map(|slot| slot.slot.clone()).collect();
+        let mut picks = Vec::new();
+        for key in ["s1", "s2"] {
+            let previewed = sources()
+                .preview_pick(&slots, key)
+                .map(|slot| slot.slot.name);
+            assert_eq!(
+                sources()
+                    .preview_pick(&slots, key)
+                    .map(|slot| slot.slot.name),
+                previewed,
+                "a preview takes no turn"
+            );
+            let host = RotationHost {
+                sources: sources(),
+                affinity_key: key.into(),
+                has_session: true,
+                run_attempt: run.clone(),
+                slots: slots.clone(),
+                target: maho_ai::types::AssistantMessageEventStream::assistant(),
+                signal: maho_ai::utils::abort::AbortController::new().signal(),
+                pool_limited_until: None,
+            };
+            let picked = crate::credential_pool::failover::FailoverHost::select(&host, &candidates)
+                .map(|slot| slot.name);
+            assert_eq!(previewed, picked, "{key}");
+            picks.push(picked.expect("a pick"));
+        }
+        assert_eq!(picks, ["a", "b"], "round-robin spreads the two sessions");
     }
 
     #[test]
