@@ -546,7 +546,7 @@ mod tests {
             wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
             is_project_trusted_fn: Arc::new(|| false),
             is_compacting_fn: Arc::new(|| false),
-            get_system_prompt_fn: Arc::new(|| String::new()),
+            get_system_prompt_fn: Arc::new(String::new),
             get_system_prompt_options_fn: Arc::new(maho_ext_api::BuildSystemPromptOptions::default),
             registered_mcp_servers: Vec::new(),
             update_tool_hook_status: None,
