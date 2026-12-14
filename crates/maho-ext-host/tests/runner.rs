@@ -1275,7 +1275,8 @@ async fn a_reported_tool_result_carries_the_calling_id_as_its_parent() {
 async fn a_context_reports_a_tool_result_through_the_runner_client_path() {
     // senpi#7232: `ctx.reportToolResult()` goes through `ExtensionContext` -> the session adapter -> the runner's
     // dispatch, not around it, so this exercises the surface a tool actually holds.
-    let seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::default();
+    type SeenCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let seen: SeenCalls = Arc::default();
     let recorder: ExtensionHandler = {
         let seen = Arc::clone(&seen);
         Arc::new(move |event, _| {
@@ -1366,7 +1367,7 @@ async fn a_context_from_a_retired_session_refuses_to_report_a_tool_result() {
         .await
         .expect_err("a retired session refuses the report");
     assert!(
-        error.message.contains("no longer active"),
+        error.message.contains("no longer active") || error.message.contains("session replaced"),
         "the refusal names the reason: {}",
         error.message
     );

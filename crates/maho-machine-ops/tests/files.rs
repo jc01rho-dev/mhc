@@ -735,18 +735,29 @@ async fn the_synchronous_answer_uses_the_default_map_then_the_settled_view() {
         view
     };
     let _guard = maho_machine_ops::answer_automount_triggers_from(mounted_net, Default::default());
-    // Before the read: the default map still names `/net` as a trigger.
+    let has_default_map = maho_machine_ops::default_trigger_view(std::env::consts::OS).is_some();
+    // Before the read: macOS has the default map so it names `/net` as a trigger; other platforms assume no
+    // automount until a read settles (senpi#7557).
     assert_eq!(
         maho_machine_ops::automount_trigger_path_sync("/net/host/share"),
-        Some("/net/host/share".to_owned()),
-        "the default map answers before the first read, without probing the path"
+        if has_default_map {
+            Some("/net/host/share".to_owned())
+        } else {
+            None
+        },
+        "before the first read the answer comes from the platform default, without probing the path"
     );
     // One awaited lookup settles the view the synchronous answer then reads.
-    assert!(
-        maho_machine_ops::automount_trigger_path("/net/host/share")
-            .await
-            .is_some()
-    );
+    if has_default_map {
+        assert!(
+            maho_machine_ops::automount_trigger_path("/net/host/share")
+                .await
+                .is_some()
+        );
+    } else {
+        // Force a settle on platforms with no default map.
+        let _ = maho_machine_ops::automount_trigger_path("/net/host/share").await;
+    }
     assert_eq!(
         maho_machine_ops::automount_trigger_path_sync("/net/host/share"),
         None,
