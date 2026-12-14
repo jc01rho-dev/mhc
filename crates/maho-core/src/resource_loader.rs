@@ -203,6 +203,18 @@ pub fn load_project_context_files(
     agent_dir: &str,
     limits: Option<crate::context_files::ContextFileLimits>,
 ) -> crate::context_files::ContextFiles {
+    let home = crate::config::home_dir();
+    // The user's home for the `agentDirOnly` exclusion. A pure-core body so a fixture can inject a
+    // temporary home and see the real-home file skipped (the HOME env var is never mutated).
+    load_project_context_files_from_home(cwd, agent_dir, limits, &home)
+}
+
+pub(crate) fn load_project_context_files_from_home(
+    cwd: &str,
+    agent_dir: &str,
+    limits: Option<crate::context_files::ContextFileLimits>,
+    home: &str,
+) -> crate::context_files::ContextFiles {
     let process_cwd = std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -240,13 +252,19 @@ pub fn load_project_context_files(
         if let Some(context_file) = context_file
             && !is_shadowed
             && !seen_paths.contains(&context_file.path)
-            && !file_comes_from_home_dir(&context_file.path, agent_dir_only)
+            && !file_comes_from_home_dir(&context_file.path, agent_dir_only, home)
         {
             seen_paths.push(context_file.path.clone());
             ancestor_context_files.insert(0, context_file);
         }
 
-        if stop_at.as_deref() == Some(current_dir.as_str()) {
+        // `stopAt` names the last directory the walk visits. Both sides are lexical-normalised
+        // absolute paths by construction (`resolve_path`); the file's own dir is its parent path.
+        if stop_at
+            .as_deref()
+            .map(|stop| Path::new(stop) == Path::new(&current_dir))
+            .unwrap_or(false)
+        {
             break;
         }
         let parent = Path::new(&current_dir)
@@ -268,16 +286,14 @@ pub fn load_project_context_files(
 ///
 /// Both sides are resolved before comparing, so a symlinked home or a `..` in either spelling cannot
 /// defeat the exclusion (senpi review).
-fn file_comes_from_home_dir(path: &str, agent_dir_only: bool) -> bool {
-    if !agent_dir_only {
+fn file_comes_from_home_dir(path: &str, agent_dir_only: bool, home: &str) -> bool {
+    if !agent_dir_only || home.is_empty() {
         return false;
     }
-    let home = crate::config::home_dir();
-    if home.is_empty() {
-        return false;
-    }
-    let home = crate::paths::lexical_resolve(&home);
-    let path = crate::paths::lexical_resolve(path);
+    // Both sides are canonicalized when the filesystem can confirm them (a symlinked home must not
+    // defeat the exclusion), falling back to lexical resolution for a path that does not exist yet.
+    let home = crate::paths::canonicalize_path(home);
+    let path = crate::paths::canonicalize_path(path);
     Path::new(&path).starts_with(&home)
 }
 
@@ -831,24 +847,29 @@ mod tests {
         assert!(load_context_file_from_dir(&dir.path().to_string_lossy()).is_none());
     }
 
-    /// senpi#7561 / row 161: with `contextFiles.agentDirOnly` on, instruction files that come from the
-    /// user's home directory are kept out (a run with its own agent dir reads only that host's files).
+    /// senpi#7561 / row 161: with `contextFiles.agentDirOnly` on, an instruction file whose path
+    /// is under the person's HOME is skipped at the loader level (it is still discovered with the
+    /// flag off), while an ancestor of cwd above HOME stays in either way. The home is injected as
+    /// an argument; the HOME environment variable is never mutated.
     #[test]
     fn agent_dir_only_keeps_home_directory_context_files_out() {
-        let home = tempfile::tempdir().expect("home");
-        let agent_dir = home.path().join("agent");
-        let project = home.path().join("proj").join("src");
+        let root = tempfile::tempdir().expect("root");
+        let home = root.path().join("home");
+        let agent_dir = home.join("agent");
+        let project = home.join("proj").join("src");
         std::fs::create_dir_all(&agent_dir).expect("agent dir");
         std::fs::create_dir_all(&project).expect("project dir");
-        // A home-level instruction file (simulates ~/.claude/CLAUDE.md / ~/AGENTS.md) and an agent-dir file.
-        write(&home.path().join("AGENTS.md"), "home instructions");
+        write(&home.join("AGENTS.md"), "home instructions");
         write(&agent_dir.join("AGENTS.md"), "agent instructions");
+        write(&root.path().join("AGENTS.md"), "above-home");
+        let home_str = home.to_string_lossy().into_owned();
 
-        // Without the flag, the home file is discovered by the ancestor walk.
-        let without = load_project_context_files(
+        // Flag off: the ancestor walk loads the file that lives in HOME (and above it).
+        let without = super::load_project_context_files_from_home(
             &project.to_string_lossy(),
             &agent_dir.to_string_lossy(),
             None,
+            &home_str,
         );
         assert!(
             without.iter().any(|f| f.content == "home instructions"),
@@ -856,55 +877,51 @@ mod tests {
             without.iter().map(|f| &f.path).collect::<Vec<_>>()
         );
 
-        // With agentDirOnly, home-directory instruction files are excluded; the agent-dir file remains.
+        // Flag on: the home file is skipped at loader level; cwd's own project file and the
+        // ancestor above HOME carry on loading (they are not under HOME).
         let limits = crate::context_files::ContextFileLimits {
             agent_dir_only: true,
             ..Default::default()
         };
-        // Point config home to our temp home so the filter recognizes it.
-        // file_comes_from_home_dir compares against crate::config::home_dir(); we can only assert the
-        // filter logic directly via the helper when the path is under the real home. Instead, exercise
-        // the public loader with a synthetic "home" by using the helper contract: a path under
-        // config::home_dir() is excluded when agent_dir_only is true.
-        let real_home = crate::config::home_dir();
-        let under_home = std::path::Path::new(&real_home).join(".omo-test-agentdironly-AGENTS.md");
-        // Only run the home-path assertion when we can reason about a real home dir.
-        if !real_home.is_empty() {
-            assert!(super::file_comes_from_home_dir(
-                &under_home.to_string_lossy(),
-                true
-            ));
-            assert!(!super::file_comes_from_home_dir(
-                &under_home.to_string_lossy(),
-                false
-            ));
-        }
-        // The agent-dir file must still load with agentDirOnly on (it is the host's own file).
-        let with = load_project_context_files(
+        write(&project.join("AGENTS.md"), "project instructions");
+        let with = super::load_project_context_files_from_home(
             &project.to_string_lossy(),
             &agent_dir.to_string_lossy(),
             Some(limits),
+            &home_str,
+        );
+        assert!(
+            with.iter().all(|f| f.content != "home instructions"),
+            "agentDirOnly must skip the home file at loader level: {:?}",
+            with.iter().map(|f| &f.path).collect::<Vec<_>>()
         );
         assert!(
             with.iter().any(|f| f.content == "agent instructions"),
-            "agent-dir instructions must still load: {:?}",
+            "the agent-dir file still loads: {:?}",
             with.iter().map(|f| &f.path).collect::<Vec<_>>()
         );
-        // No file whose resolved path is under the real home directory should survive when agentDirOnly is on,
-        // except none can be asserted here without writing into real home; the helper assertions above cover that.
-    }
+        assert!(
+            with.iter().any(|f| f.content == "above-home"),
+            "an ancestor above HOME is not under HOME: {:?}",
+            with.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
 
-    #[test]
-    fn agent_dir_only_flag_off_keeps_home_directory_context_files() {
-        // Sanity: the filter is a no-op when the flag is off.
-        let real_home = crate::config::home_dir();
-        if real_home.is_empty() {
-            return;
-        }
-        let under_home = std::path::Path::new(&real_home).join("AGENTS.md");
+        // The helper contract itself: off never excludes, on excludes under HOME only.
+        let under_home = home.join("AGENTS.md");
+        assert!(super::file_comes_from_home_dir(
+            &under_home.to_string_lossy(),
+            true,
+            &home_str
+        ));
         assert!(!super::file_comes_from_home_dir(
             &under_home.to_string_lossy(),
-            false
+            false,
+            &home_str
+        ));
+        assert!(!super::file_comes_from_home_dir(
+            &root.path().join("AGENTS.md").to_string_lossy(),
+            true,
+            &home_str
         ));
     }
 

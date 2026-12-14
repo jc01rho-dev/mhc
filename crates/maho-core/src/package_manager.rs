@@ -2833,30 +2833,39 @@ impl DefaultPackageManager<'_> {
         let cwd = self.cwd.clone();
         // An implicit skill directory (including a symlink target) can stall in readdir/open.
         // Keep that filesystem wait off the shared host's RPC executor.
-        let users_agent_dir_only = self
-            .settings_manager
-            .get_context_files_limits()
+        let context_limits = self.settings_manager.get_context_files_limits();
+        let users_agent_dir_only = context_limits
+            .as_ref()
             .is_some_and(|limits| limits.agent_dir_only);
-        let skills_stop_at = self
-            .settings_manager
-            .get_context_files_limits()
-            .and_then(|limits| limits.stop_at.clone());
+        // `stopAt` is resolved against cwd (as `loadProjectContextFiles` resolves it against the
+        // process cwd), then matched component-wise below.
+        let skills_stop_at = context_limits
+            .and_then(|limits| limits.stop_at.clone())
+            .map(|stop| {
+                crate::paths::lexical_resolve(&crate::paths::resolve_path(
+                    &stop,
+                    &cwd,
+                    &crate::paths::PathInputOptions::default(),
+                ))
+            });
         tokio::task::spawn_blocking(move || {
             let mut locations = Vec::new();
             // senpi#8324: an untrusted project still brings its plain instruction-text skills; a
             // skill that can run code or widen tools waits for trust, and is reported with why.
             // Every other kind in the project config dir stays trust-gated below.
             locations.push((project_base.clone(), SourceScope::Project, None));
-            // senpi#7561 (ledger row 190): with `contextFiles.agentDirOnly` on, the ancestor `.agents/skills`
+            // senpi#7561 (ledger row 161): with `contextFiles.agentDirOnly` on, the ancestor `.agents/skills`
             // walk does not even begin, and `contextFiles.stopAt` bounds it where it does run.
             if !users_agent_dir_only {
                 for path in collect_ancestor_agents_skill_dirs(&cwd, trusted)
                     .into_iter()
                     .filter(|path| path != &user_agents)
                     .filter(|path| {
+                        // Component-wise: the collected skill dir must lie at or below the stop dir
+                        // (a string prefix would let `/work/mono2` match `/work/mono`).
                         skills_stop_at
                             .as_deref()
-                            .is_none_or(|stop_at| path.starts_with(stop_at))
+                            .is_none_or(|stop_at| std::path::Path::new(path).starts_with(stop_at))
                     })
                 {
                     locations.push((
@@ -3427,6 +3436,43 @@ mod discovery_tests {
         assert_eq!(dirs.len(), 3);
         assert!(dirs[0].replace('\\', "/").ends_with("a/b/.agents/skills"));
         assert!(dirs[2].replace('\\', "/").ends_with("repo/.agents/skills"));
+    }
+
+    /// row 161: the ancestor `.agents/skills` collection is the seam the `agentDirOnly`/`stopAt`
+    /// filters act on (the filters themselves live in `add_auto_resources`): an ancestor skills dir
+    /// above `stopAt` is not under it, and the sibling-prefix directory (`mono2` under `mono`) is
+    /// not matched either.
+    #[test]
+    fn ancestor_skills_collected_for_the_stop_filters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("mono");
+        let sibling = dir.path().join("mono2");
+        let nested = repo.join("pkg").join("src");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::create_dir_all(&sibling).expect("mkdir");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir");
+        write(&repo.join(".agents/skills/above/SKILL.md"), "above");
+        write(&sibling.join(".agents/skills/sib/SKILL.md"), "sib");
+
+        let dirs = collect_ancestor_agents_skill_dirs(&nested.to_string_lossy(), true);
+        let above = repo.join(".agents/skills");
+        assert!(
+            dirs.iter()
+                .any(|d| std::path::Path::new(d) == above.as_path()),
+            "ancestor skills collected: {dirs:?}"
+        );
+        // component-wise containment: a skills dir at the stop directory is kept, one in a
+        // string-prefix sibling (`mono2` vs `mono`) is not.
+        let stop = crate::paths::lexical_resolve(&repo.to_string_lossy());
+        assert!(
+            std::path::Path::new(&above.to_string_lossy()).starts_with(&stop),
+            "the stop dir's own skills dir is kept"
+        );
+        assert!(
+            !std::path::Path::new(&sibling.join(".agents/skills").to_string_lossy())
+                .starts_with(&stop),
+            "mono2 must not match mono"
+        );
     }
 
     #[cfg(unix)]
