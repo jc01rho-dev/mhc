@@ -13,4 +13,5 @@ pub mod oauth_fetch;
 pub mod oauth_issuer;
 pub mod oauth_provider;
 pub mod oauth_refresh;
+pub mod scope;
 pub mod token_store;
