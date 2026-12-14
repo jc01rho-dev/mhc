@@ -1256,7 +1256,10 @@ pub struct AgentSessionInner {
     extension_runner: tokio::sync::Mutex<Option<ExtensionRunner>>,
     /// The bound runner's tool-call work tracker, kept beside the runner so the settle wait reads it
     /// without the runner lock (senpi#5470).
-    tool_call_work: tokio::sync::Mutex<Option<maho_ext_host::tool_call_work::ToolCallWork>>,
+    tool_call_work: Mutex<Option<maho_ext_host::tool_call_work::ToolCallWork>>,
+    /// A run ended with tool-call extension work still running: its terminal lifecycle record waits until
+    /// that work settles or the settle deadline passes (senpi#5470).
+    lifecycle_awaits_tool_call_work: AtomicBool,
     boundary_context_changed: AtomicBool,
     /// Bumped each time a runner is installed, so a renderer snapshot keyed on it (with the
     /// runtime's tool generation) is rebuilt only when the bound runner or its tools change.
@@ -5146,7 +5149,8 @@ impl AgentSession {
                 model_registry,
                 state: Mutex::new(state),
                 extension_runner: tokio::sync::Mutex::new(None),
-                tool_call_work: tokio::sync::Mutex::new(None),
+                tool_call_work: Mutex::new(None),
+                lifecycle_awaits_tool_call_work: AtomicBool::new(false),
                 boundary_context_changed: AtomicBool::new(false),
                 extension_runner_epoch: AtomicU64::new(0),
                 handler_turn_scope: Arc::new(AtomicU64::new(0)),
@@ -5856,6 +5860,11 @@ impl AgentSession {
 
             lock(&self.lifecycle).run_active = false;
             lock(&self.lifecycle_activity).clear();
+            let tool_call_work_pending = lock(&self.tool_call_work)
+                .as_ref()
+                .is_some_and(|work| work.pending() > 0);
+            self.lifecycle_awaits_tool_call_work
+                .store(tool_call_work_pending, Ordering::SeqCst);
             let last = boundary
                 .messages
                 .iter()
@@ -6915,7 +6924,9 @@ impl AgentSession {
             human.clear();
         }
         waits["human"] = json!(human);
-        let running = facts.running || self.external_admission.has_input_work();
+        let running = facts.running
+            || self.external_admission.has_input_work()
+            || self.lifecycle_awaits_tool_call_work.load(Ordering::SeqCst);
         let own = children.reports().into_iter().find(|r| {
             r["childSessionId"] == self.session_id() && ledger.current["taskId"] == r["taskId"]
         });
@@ -20397,7 +20408,7 @@ impl AgentSession {
         }));
         self.state().extension_runner_snapshot = Some(runner.clone());
         self.state().extension_bound_ui = None;
-        *self.tool_call_work.lock().await = Some(runner.tool_call_work.clone());
+        *lock(&self.tool_call_work) = Some(runner.tool_call_work.clone());
         *self.extension_runner.lock().await = Some(runner);
         self.extension_runner_epoch.fetch_add(1, Ordering::SeqCst);
         self.apply_extension_bindings().await;
@@ -24749,7 +24760,7 @@ impl AgentSession {
         // What extension work started inside this run's tool calls writes lands before its terminal record (senpi#5470).
         // The tracker is read from its own lock, never the runner lock: a tool_call approval wait may hold that
         // lock past the settle deadline.
-        let tool_call_work = self.tool_call_work.lock().await.clone();
+        let tool_call_work = lock(&self.tool_call_work).clone();
         if let Some(tool_call_work) = tool_call_work
             && tool_call_work.pending() > 0
         {
@@ -24770,6 +24781,13 @@ impl AgentSession {
                     },
                 )
                 .await;
+        }
+        // The work settled or its deadline passed: the run's terminal record can land now.
+        if self
+            .lifecycle_awaits_tool_call_work
+            .swap(false, Ordering::SeqCst)
+        {
+            self.refresh_lifecycle();
         }
     }
 

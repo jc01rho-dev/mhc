@@ -22557,22 +22557,24 @@ async fn tracked_tool_call_work_holds_the_terminal_record_until_it_settles() {
         .expect("handler bounded")
         .expect("handler started");
     let _ = release_tx.send(());
-    let settle =
-        std::time::Duration::from_millis(maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS);
-    let waiting_since = tokio::time::Instant::now();
-    // Paused time moves only when every task is idle, so waking here means the finished run is parked
-    // on the tracked work, half way to the settle deadline.
-    tokio::time::sleep(settle / 2).await;
-    assert!(!prompt.is_finished());
-    let entries = session.with_session_manager(|manager| manager.entries());
-    assert_eq!(tool_call_work_order(&entries), ["marker"]);
-    work_tx.send(()).expect("tracked work still waiting");
-    tracked.await.expect("tracked work");
     tokio::time::timeout(std::time::Duration::from_secs(30), prompt)
         .await
         .expect("run bounded")
         .expect("prompt task")
         .expect("prompt");
+    let settle =
+        std::time::Duration::from_millis(maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS);
+    let waiting_since = tokio::time::Instant::now();
+    // Paused time moves only when every task is idle, so waking here means the ended run is parked
+    // on the tracked work, half way to the settle deadline, with its terminal record held back.
+    tokio::time::sleep(settle / 2).await;
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker"]);
+    work_tx.send(()).expect("tracked work still waiting");
+    tracked.await.expect("tracked work");
+    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
+        .await
+        .expect("settle bounded");
     assert!(tokio::time::Instant::now() < waiting_since + settle);
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
