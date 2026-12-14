@@ -872,6 +872,8 @@ struct AgentSessionState {
         Option<maho_ext_api::NativeToolSearchInjectionFailureSource>,
     extension_hint_backups: BTreeMap<String, Option<String>>,
     skills: Vec<crate::skills::Skill>,
+    /// The `resources_discover` handlers' skill allow-list for this load (senpi#7777); `None` lists every skill.
+    skill_allow_list: Option<Vec<String>>,
     skill_diagnostics: Vec<crate::diagnostics::ResourceDiagnostic>,
     prompt_diagnostics: Vec<crate::diagnostics::ResourceDiagnostic>,
     theme_diagnostics: Vec<crate::diagnostics::ResourceDiagnostic>,
@@ -1230,6 +1232,10 @@ pub struct AgentSessionInner {
     /// senpi agent_end `failure`: the structured provider failure of the last agent_end, naming the selected
     /// model when the failing request ran on another one (senpi#4328). `None` after a success or an abort.
     last_provider_failure: Mutex<Option<crate::provider_failure::ProviderFailure>>,
+    /// senpi `AccountUsageLimitError` as the last turn left it (senpi#7843, senpi#7870), so a binding that only
+    /// receives the failure as a string can still answer `errorCode: "account_usage_limit"` and `errorData.resetsAt`.
+    last_usage_limit_refusal:
+        Mutex<Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal>>,
     retry_wait: Mutex<Option<crate::retry_wait::RetryWait>>,
     lifecycle_goal: Mutex<Option<Value>>,
     lifecycle_turn_facts: Mutex<Option<Value>>,
@@ -5057,6 +5063,7 @@ impl AgentSession {
             native_tool_search_injection_failure_source: None,
             extension_hint_backups: BTreeMap::new(),
             skills: Vec::new(),
+            skill_allow_list: None,
             skill_diagnostics: Vec::new(),
             prompt_diagnostics: Vec::new(),
             theme_diagnostics: Vec::new(),
@@ -5117,6 +5124,7 @@ impl AgentSession {
                 continued_start: std::sync::atomic::AtomicBool::new(false),
                 lifecycle_disposed: std::sync::atomic::AtomicBool::new(false),
                 last_provider_failure: Mutex::new(None),
+                last_usage_limit_refusal: Mutex::new(None),
                 retry_wait: Mutex::new(None),
                 lifecycle_goal: Mutex::new(None),
                 lifecycle_turn_facts: Mutex::new(None),
@@ -5627,6 +5635,20 @@ impl AgentSession {
                         error_message,
                     },
                 );
+                // senpi `_guardHeldAccount` throws `AccountUsageLimitError(provider, accountError,
+                // accountResetAt(…))`: the refusal a turn ends on carries the instant the controller recorded, not
+                // one re-parsed from prose. Recording it here is what lets `prompt` answer `errorData.resetsAt` for
+                // a turn the controller refused, not only for one the compaction resolver refused (senpi#7870).
+                if crate::retry_fallback::usage_limit::usage_limit_scope_text(error_message)
+                    == Some(maho_ai::types::UsageLimitScope::Account)
+                {
+                    let provider = self.model().provider;
+                    let raw = controller.account_error(&provider);
+                    let resets_at = controller.account_reset_at(&provider);
+                    if raw.is_some() {
+                        self.usage_limit_refusal(&provider, raw.as_deref(), resets_at);
+                    }
+                }
                 self.state().spent_accounts = controller.spent_accounts();
             }
         }
@@ -5634,6 +5656,8 @@ impl AgentSession {
             && message.role() == "user"
         {
             self.state().overflow_recovery_rungs = 0;
+            // A new turn starts a new episode: the previous refusal's code and instant no longer describe it.
+            self.clear_usage_limit_refusal();
             if let Some(controller) = self.retry_fallback.lock().await.as_mut() {
                 controller.reset_turn();
             }
@@ -5892,6 +5916,23 @@ impl AgentSession {
                 &boundary.messages,
                 selected_model.as_ref(),
             );
+            // A turn that was served (or one that ended without an account refusal) is not that refusal: the
+            // recorded episode must not answer the next failure (senpi#7870).
+            if !boundary
+                .messages
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .is_some_and(|message| {
+                    message.stop_reason == StopReason::Error
+                        && !Self::is_local_failure(message)
+                        && crate::retry_fallback::usage_limit::usage_limit_scope_text(
+                            message.error_message.as_deref(),
+                        ) == Some(maho_ai::types::UsageLimitScope::Account)
+                })
+            {
+                self.clear_usage_limit_refusal();
+            }
             self.emit(AgentSessionEvent::AgentEnd {
                 messages: boundary.messages.clone(),
                 aborted,
@@ -6563,6 +6604,60 @@ impl AgentSession {
     /// envelope has no failure field, so subscribers read it here once the end is delivered.
     pub fn last_provider_failure(&self) -> Option<crate::provider_failure::ProviderFailure> {
         lock(&self.last_provider_failure).clone()
+    }
+
+    /// The usage-limit refusal the last turn ended on (senpi `AccountUsageLimitError`), so a binding that only
+    /// sees `prompt`'s string can answer its `errorCode` and `errorData.resetsAt` (senpi#7843, senpi#7870).
+    pub fn last_usage_limit_refusal(
+        &self,
+    ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
+        lock(&self.last_usage_limit_refusal).clone()
+    }
+
+    /// Forgets the recorded refusal. `last_provider_failure` is replaced at every `agent_end`; a refusal is only
+    /// written where one ends a turn, so a served turn and a new turn start must clear it themselves or a client
+    /// would read the previous episode's code (and its possibly past `resetsAt`) from the next failure.
+    fn clear_usage_limit_refusal(&self) {
+        *lock(&self.last_usage_limit_refusal) = None;
+    }
+
+    /// `clear_usage_limit_refusal` for a test that drives the clear path directly.
+    #[cfg(test)]
+    pub(crate) fn clear_usage_limit_refusal_for_test(&self) {
+        self.clear_usage_limit_refusal();
+    }
+
+    /// The refusal a spent account with no route ends a turn with, and the record of it.
+    fn usage_limit_refusal(
+        &self,
+        provider: &str,
+        raw: Option<&str>,
+        resets_at: Option<f64>,
+    ) -> crate::retry_fallback::usage_limit::AccountUsageLimitRefusal {
+        let refusal = crate::retry_fallback::usage_limit::account_usage_limit_refusal(
+            provider, raw, resets_at,
+        );
+        *lock(&self.last_usage_limit_refusal) = Some(refusal.clone());
+        refusal
+    }
+
+    /// Records the refusal a turn ended on, so a binding that only sees the failure as a string still answers
+    /// its `errorCode` and the reset the provider stated (senpi#7843, senpi#7870). The advice is what
+    /// `describe_account_limit` writes; anything else is no refusal and is left unrecorded.
+    pub fn record_usage_limit_refusal(
+        &self,
+        message: &str,
+        resets_at: Option<f64>,
+    ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
+        crate::retry_fallback::usage_limit::account_advice_provider(message)?;
+        let refusal = crate::retry_fallback::usage_limit::AccountUsageLimitRefusal {
+            message: message.to_owned(),
+            resets_at: resets_at
+                .filter(|at| at.is_finite() && *at > 0.0)
+                .map(|at| at as i64),
+        };
+        *lock(&self.last_usage_limit_refusal) = Some(refusal.clone());
+        Some(refusal)
     }
 
     /// Reads the lifecycle; every fact that feeds it raises its own change edge, so a read never writes
@@ -10449,61 +10544,81 @@ impl AgentSession {
             Some(self.model().provider.as_str()),
             Some(reason),
         );
-        let native_preparation = prepare_compaction(
+        let mut native_preparation = prepare_compaction(
             &entries,
             &settings,
             reason == "overflow",
             allow_summary_only,
         );
+        // senpi#7495, mirroring senpi#2925 on the post-turn automatic routes: when one tool-heavy turn fills the window
+        // inside keepRecentTokens on a small-window model, split the turn with keepRecentTokens 0 instead of stopping.
+        if native_preparation.is_none()
+            && keep_recent_tokens_override.is_none()
+            && matches!(reason, "threshold" | "overflow")
+            && settings.keep_recent_tokens > 0
+        {
+            let split_settings = crate::compaction::settings::CompactionSettings {
+                keep_recent_tokens: 0,
+                ..settings
+            };
+            if let Some(split) = prepare_compaction(
+                &entries,
+                &split_settings,
+                reason == "overflow",
+                allow_summary_only,
+            ) {
+                native_preparation = Some(split);
+                resolved.keep_recent_tokens = 0;
+            }
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let mut preparation = native_preparation.clone();
-        // senpi `_requestOwnerCompaction` (senpi#3354): manual compaction with an empty native preparation asks a
-        // registered compaction owner to serve it through the normal precomputed path before the refusal stands.
-        let mut owner_compaction: Option<CompactionResult> = None;
-        if preparation.is_none()
+        // senpi `_requestOwnerCompaction` (senpi#3354, review of #5560): a manual or extension compaction with an empty
+        // native preparation asks a registered compaction owner to serve it. The owner is asked inside the compaction
+        // lifecycle (after `compaction_start`, under its request id and signal), so its result passes the same
+        // staleness checks; with no owner registered the native refusal stands before anything starts.
+        let owner_requested = preparation.is_none()
             && matches!(reason, "manual" | "extension")
-            && let Some(result) = self
-                .request_owner_compaction(
-                    &entries,
-                    if entries
-                        .last()
-                        .is_some_and(|entry| entry["type"] == "compaction")
-                    {
-                        "already-compacted"
-                    } else {
-                        "too-small"
-                    },
-                    instructions,
-                )
-                .await?
+            && self
+                .has_extension_handlers(maho_ext_api::EventKind::SessionCompactRequested)
+                .await;
+        // Custom entries (lifecycle bookkeeping) are extension state, not context: an already-compacted branch is
+        // judged by its last other entry.
+        let native_outcome = if entries
+            .iter()
+            .rev()
+            .find(|entry| entry["type"] != "custom")
+            .is_some_and(|entry| entry["type"] == "compaction")
         {
-            owner_compaction = Some(result);
-            if preparation.is_none() {
-                preparation = crate::compaction::compaction::prepare_compaction(
-                    &entries,
-                    &settings,
-                    reason == "overflow",
-                    true,
-                );
-            }
+            "already-compacted"
+        } else {
+            "too-small"
+        };
+        if owner_requested {
+            preparation = crate::compaction::compaction::prepare_compaction(
+                &entries,
+                &settings,
+                reason == "overflow",
+                true,
+            );
         }
         // The owner's result runs as a precomputed compaction when even the summary-only preparation is empty:
         // upstream passes no preparation then, and the parts of this flow that read one see an empty stand-in.
-        let preparation = match (preparation, owner_compaction.as_ref()) {
-            (Some(preparation), _) => Some(preparation),
-            (None, Some(owner)) => Some(crate::compaction::compaction::CompactionPreparation {
-                first_kept_entry_id: owner.first_kept_entry_id.clone(),
+        let preparation = match preparation {
+            Some(preparation) => Some(preparation),
+            None if owner_requested => Some(crate::compaction::compaction::CompactionPreparation {
+                first_kept_entry_id: String::new(),
                 messages_to_summarize: Vec::new(),
                 source_messages: Vec::new(),
                 turn_prefix_messages: Vec::new(),
                 turn_prefix_source_messages: Vec::new(),
                 is_split_turn: false,
-                tokens_before: owner.tokens_before,
+                tokens_before: 0,
                 previous_summary: None,
                 file_ops: Default::default(),
                 settings,
             }),
-            (None, None) => None,
+            None => None,
         };
         let Some(preparation) = preparation else {
             let error = if entries
@@ -10569,6 +10684,44 @@ impl AgentSession {
         let mut rejection_reason = None;
         let mut accepted_entry = None;
         let execution = async {
+            let owner_compaction: Option<CompactionResult> = if owner_requested {
+                let served = self
+                    .request_owner_compaction(
+                        &entries,
+                        native_outcome,
+                        reason,
+                        instructions,
+                        &request_id,
+                        extension_signal.clone(),
+                    )
+                    .await?;
+                if extension_signal.is_aborted() {
+                    controller.abort();
+                }
+                // An abort or a newer compaction while the owner was pending is reported as such, never as the
+                // native refusal.
+                signal
+                    .throw_if_aborted()
+                    .map_err(|error| error.to_string())?;
+                if !self
+                    .state()
+                    .compaction_lifecycle
+                    .is_current(&request_id, &controller)
+                {
+                    return Err("Compaction cancelled".to_owned());
+                }
+                let Some(served) = served else {
+                    return Err(if native_outcome == "already-compacted" {
+                        "Already compacted"
+                    } else {
+                        "Nothing to compact (session too small)"
+                    }
+                    .to_owned());
+                };
+                Some(served)
+            } else {
+                None
+            };
             // senpi agent-session.ts:10160: resolved before session_before_compact, so a spent account with
             // no usable alternate fails compaction before any hook or summary request.
             let compaction_model = self.resolve_compaction_model(&self.model())?;
@@ -10683,7 +10836,7 @@ impl AgentSession {
                 } else {
                     Vec::new()
                 };
-            let (mut result, from_extension) = if let Some(result) = owner_compaction.clone() {
+            let (mut result, from_extension) = if let Some(result) = owner_compaction {
                 (result, true)
             } else {
                 match before {
@@ -11371,6 +11524,20 @@ impl AgentSession {
         attempts: u32,
     ) -> Option<String> {
         if crate::retry_fallback::usage_limit::usage_limit_scope(message).is_some() {
+            // senpi `_guardHeldAccount` answers an account limit with
+            // `AccountUsageLimitError(provider, accountError, accountResetAt(provider))`. This is where such a
+            // turn's own `prompt` fails, so the refusal is recorded here with the instant the controller holds -
+            // a client then reads `errorCode` and `errorData.resetsAt` off the same episode (senpi#7843, senpi#7870).
+            if crate::retry_fallback::usage_limit::usage_limit_scope(message)
+                == Some(maho_ai::types::UsageLimitScope::Account)
+            {
+                let provider = message.provider.clone();
+                let reset_at = match self.retry_fallback.lock().await.as_mut() {
+                    Some(controller) => controller.account_reset_at(&provider),
+                    None => None,
+                };
+                self.usage_limit_refusal(&provider, message.error_message.as_deref(), reset_at);
+            }
             return crate::retry_fallback::usage_limit::describe_usage_limit_message(message)
                 .error_message;
         }
@@ -13974,24 +14141,28 @@ impl AgentSession {
         Ok(Some(stay(skipped_models)))
     }
 
-    /// senpi `_requestOwnerCompaction` (senpi#3354): manual compaction with an empty native preparation asks a
-    /// registered compaction owner to serve it; the first handler returning a compaction wins.
+    /// senpi `_requestOwnerCompaction` (senpi#3354): a manual or extension compaction with an empty native
+    /// preparation asks a registered compaction owner to serve it, inside the compaction lifecycle under its
+    /// request id and signal; the first handler returning a compaction wins.
     async fn request_owner_compaction(
         &self,
         entries: &[serde_json::Value],
         native_outcome: &'static str,
+        reason: &str,
         instructions: Option<&str>,
+        request_id: &str,
+        signal: maho_ext_api::AbortSignal,
     ) -> Result<Option<crate::compaction::compaction::CompactionResult>, String> {
-        if !self
-            .has_extension_handlers(maho_ext_api::EventKind::SessionCompactRequested)
-            .await
-        {
-            return Ok(None);
-        }
         let event = maho_ext_api::ExtensionEvent::SessionCompactRequested(
             maho_ext_api::SessionCompactRequestedEvent {
-                reason: "manual",
+                reason: if reason == "extension" {
+                    "extension"
+                } else {
+                    "manual"
+                },
+                request_id: request_id.to_owned(),
                 native_outcome,
+                signal,
                 branch_entries: entries
                     .iter()
                     .cloned()
@@ -14398,6 +14569,7 @@ impl AgentSession {
             // resource loader options (package, CLI and auto-discovered resources) for the new cwd.
             if self.state().skills_loaded {
                 self.state().discovered_resources = maho_ext_api::DiscoveredResources::default();
+                self.state().skill_allow_list = None;
                 self.load_resources().await?;
             }
         }
@@ -15437,7 +15609,17 @@ impl AgentSession {
             })
             .collect::<Vec<_>>();
         self.set_resource_security_notices(&security_diagnostics);
+        // senpi `allowedSkills`: a skill allow-list from `resources_discover` gates the listed skills whatever their
+        // source, an extension-contributed one included (senpi#7777).
         let mut state = self.state();
+        let allow_list = state.skill_allow_list.clone();
+        let skills = match &allow_list {
+            None => skills,
+            Some(allow_list) => skills
+                .into_iter()
+                .filter(|skill| allow_list.contains(&skill.name))
+                .collect(),
+        };
         state.prompt_templates = templates;
         state.skills = skills;
         state.skill_diagnostics = diagnostics;
@@ -16272,6 +16454,8 @@ impl AgentSession {
         // reloading a clone re-reads models.json for the session's live catalog.
         self.model_runtime().clone().reload_config().await;
         self.state().discovered_resources = maho_ext_api::DiscoveredResources::default();
+        // Each reload starts from no allow-list (senpi#7777).
+        self.state().skill_allow_list = None;
         let loaded: Result<(), String> = async {
             self.load_resources_with_refresh(true).await?;
             // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not leave
@@ -17450,6 +17634,34 @@ impl AgentSession {
             ));
         }
         None
+    }
+
+    /// senpi `error instanceof AccountUsageLimitError` (senpi#7843, senpi#7870): the refusal `error` names, with
+    /// the reset instant the provider stated. The refusal is recorded where the turn ended on one; a turn that
+    /// ended elsewhere still matches by the account advice's own shape, and then carries no reset.
+    pub fn usage_limit_refusal_for(
+        &self,
+        error: &str,
+    ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
+        if let Some(recorded) = self.last_usage_limit_refusal()
+            && recorded.message == error
+            // A recorded instant already past is the previous episode's: "(resets in 5 hours)" reads the same in
+            // every episode, so only the message cannot tell them apart. A stale instant is never reported.
+            && recorded
+                .resets_at
+                .is_none_or(|at| (at as f64) > self.fallback_now())
+        {
+            return Some(recorded);
+        }
+        // The shape alone proves the code; it proves no instant. Reconstructing the message through
+        // `describe_account_limit` would re-parse already-formatted advice, so the advice is carried verbatim -
+        // which keeps `message == error` exact for a caller that compares them.
+        crate::retry_fallback::usage_limit::account_advice_provider(error).map(|_provider| {
+            crate::retry_fallback::usage_limit::AccountUsageLimitRefusal {
+                message: error.to_owned(),
+                resets_at: None,
+            }
+        })
     }
 
     /// senpi `_refreshCurrentModelFromRegistry`. Assigns the catalog object directly: `set_model`
@@ -21397,7 +21609,12 @@ impl AgentSession {
     fn extend_discovered_resources(&self, mut resources: maho_ext_api::DiscoveredResources) {
         let refresh_prompts = !resources.prompt_paths.is_empty();
         let refresh_skills = !resources.skill_paths.is_empty();
-        let rebuild_prompt = refresh_prompts || refresh_skills || !resources.theme_paths.is_empty();
+        // A list that only narrows still changes which skills are listed (senpi#7777).
+        let narrows_skills = resources.skill_allow_list.is_some();
+        let rebuild_prompt = refresh_prompts
+            || refresh_skills
+            || narrows_skills
+            || !resources.theme_paths.is_empty();
         if !rebuild_prompt && resources.hook_paths.is_empty() {
             return;
         }
@@ -21416,6 +21633,12 @@ impl AgentSession {
             );
         }
         let mut state = self.state();
+        // Every list narrows the set, so a later emission can only take skills away (senpi#7777).
+        if let Some(next) = resources.skill_allow_list.take() {
+            let narrowed =
+                maho_ext_api::narrow_skill_allow_list(state.skill_allow_list.as_deref(), &next);
+            state.skill_allow_list = Some(narrowed);
+        }
         let stored = &mut state.discovered_resources;
         for (existing, additions) in [
             (&mut stored.skill_paths, resources.skill_paths),
@@ -24776,12 +24999,10 @@ impl AgentSession {
         }
         // The account hold, or a gateway upstream hold on this model's vendor (senpi#4577).
         let raw = spent.spent_error(session_model, now);
-        Err(
-            crate::retry_fallback::usage_limit::account_usage_limit_error(
-                &session_model.provider,
-                raw.as_deref(),
-            ),
-        )
+        let resets_at = spent.account_reset_at(&session_model.provider, now);
+        Err(self
+            .usage_limit_refusal(&session_model.provider, raw.as_deref(), resets_at)
+            .message)
     }
 
     fn emit_session_settings_changed(&self) {

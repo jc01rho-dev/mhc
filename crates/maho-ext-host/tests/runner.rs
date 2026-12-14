@@ -1653,6 +1653,48 @@ async fn resources_preserve_scope_origin_and_order() {
     assert_eq!(result.skill_paths[1].extension_path, "a");
 }
 #[tokio::test]
+async fn every_skill_allow_list_narrows_and_none_means_every_skill() {
+    // senpi#7777: the runner hands back the intersection of every handler's list, and no list at all when no
+    // handler sets one, so the session lists every skill.
+    let allow = |list: &'static [&'static str]| -> ExtensionHandler {
+        Arc::new(move |_, _| {
+            Box::pin(async move {
+                Ok(EventResult::ResourcesDiscover(ResourcesDiscoverResult {
+                    skill_allow_list: Some(list.iter().map(|name| (*name).to_owned()).collect()),
+                    ..Default::default()
+                }))
+            })
+        })
+    };
+    let both = runner(vec![
+        extension(
+            "a",
+            EventKind::ResourcesDiscover,
+            allow(&["own-a", "own-b"]),
+        ),
+        extension("b", EventKind::ResourcesDiscover, allow(&["own-b", "x"])),
+    ])
+    .emit_resources_discover("/tmp".into(), SessionReason::Startup)
+    .await
+    .unwrap();
+    assert_eq!(both.skill_allow_list, Some(vec!["own-b".to_owned()]));
+
+    let none: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async move {
+            Ok(EventResult::ResourcesDiscover(ResourcesDiscoverResult {
+                skill_paths: vec!["skill".to_string().into()],
+                ..Default::default()
+            }))
+        })
+    });
+    let unset = runner(vec![extension("c", EventKind::ResourcesDiscover, none)])
+        .emit_resources_discover("/tmp".into(), SessionReason::Startup)
+        .await
+        .unwrap();
+    assert_eq!(unset.skill_allow_list, None);
+}
+
+#[tokio::test]
 async fn resource_discovery_records_are_isolated_between_handlers() {
     let mutate: ExtensionHandler = Arc::new(|event, _| {
         Box::pin(async move {

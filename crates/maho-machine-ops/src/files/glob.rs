@@ -92,13 +92,33 @@ fn relative_slash_path(base: &Path, full: &Path) -> String {
 
 /// Walk `search_path` breadth first and collect entries whose name (pattern without `/`) or
 /// `/`-separated relative path matches `pattern`. Skips `.git` and `node_modules`, does not follow
-/// symlinked directories, and stops at `limit` (default 1000).
+/// symlinked directories, never enters a privacy-protected folder below `search_path` (senpi#7562), and
+/// stops at `limit` (default 1000).
 pub async fn local_glob(
     pattern: &str,
     search_path: &Path,
     limit: Option<usize>,
     signal: &CancellationToken,
 ) -> Result<GlobResult, MachineOpError> {
+    local_glob_guarded(
+        pattern,
+        search_path,
+        limit,
+        signal,
+        &crate::files::privacy_protected::current_privacy_protected_dirs(),
+    )
+    .await
+}
+
+/// [`local_glob`] under an explicit protected-folder set, so a test never depends on the host's own home.
+pub async fn local_glob_guarded(
+    pattern: &str,
+    search_path: &Path,
+    limit: Option<usize>,
+    signal: &CancellationToken,
+    protected: &crate::files::privacy_protected::ProtectedDirs,
+) -> Result<GlobResult, MachineOpError> {
+    let guard = crate::files::privacy_protected::walk_guard(search_path, protected);
     let effective_limit = limit.unwrap_or(DEFAULT_LIMIT);
     let matcher = glob_to_regex(pattern.strip_prefix("./").unwrap_or(pattern))?;
     let match_basename = !pattern.contains('/');
@@ -132,7 +152,7 @@ pub async fn local_glob(
                     break 'walk;
                 }
             }
-            if dirent.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+            if dirent.file_type().await.is_ok_and(|kind| kind.is_dir()) && !guard.skips(&full) {
                 pending.push_back(full);
             }
         }
