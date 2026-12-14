@@ -642,6 +642,13 @@ impl ModelsAuth for RuntimeAuth {
                 let Some(oauth) = &provider_auth.oauth else {
                     return Ok(None);
                 };
+                // A signed-out registration owns the provider like any stored credential, but
+                // serves no request (senpi#6884).
+                if maho_ai::auth::pool::slots::is_signed_out_registration(Some(
+                    &PooledCredential::from(Credential::OAuth(credential.clone())),
+                )) {
+                    return Ok(None);
+                }
                 return oauth
                     .check(&self.auth_context(), Some(credential), signal)
                     .await
@@ -867,7 +874,8 @@ impl ModelRuntime {
             .into_iter()
             .map(|p| (p.id().to_owned(), p))
             .collect();
-        let model_network_enabled = options.allow_model_network.unwrap_or(false);
+        let model_network_enabled =
+            model_network_allowed(options.allow_model_network, &crate::config::current_env());
         let model_refresh_timeout_ms = options.model_refresh_timeout_ms.unwrap_or(15_000);
         let runtime = Self {
             models: create_models(Some(CreateModelsOptions {
@@ -898,6 +906,42 @@ impl ModelRuntime {
         runtime.rebuild_providers();
         Ok(runtime)
     }
+    /// senpi `ModelRuntime.startBackgroundCatalogRefresh` (senpi#8097): refresh the catalogs over the network without
+    /// blocking the caller, so ids published after this build reach sessions without /login or /model. `OFFLINE`
+    /// (`--offline`) keeps it off. A refresh past the create-time timeout is reported on stderr and never fails the
+    /// caller. `None` when nothing was started (offline, or no async runtime to run it on).
+    pub fn start_background_catalog_refresh(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.start_background_catalog_refresh_in(&crate::config::current_env())
+    }
+
+    fn start_background_catalog_refresh_in(
+        &self,
+        env: &HashMap<String, String>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        // The runtime's own network permission travels with it (a worker isolate never re-reads the
+        // CLI's --offline): a runtime built without network permission never starts the refresh.
+        if !self.model_network_enabled || crate::brand::env_value("OFFLINE", env).is_some() {
+            return None;
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let mut runtime = self.clone();
+        let timeout_ms = self.model_refresh_timeout_ms;
+        Some(handle.spawn(async move {
+            let refresh = runtime.refresh(ModelsRefreshOptions {
+                allow_network: Some(true),
+                ..Default::default()
+            });
+            if tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), refresh)
+                .await
+                .is_err()
+            {
+                crate::output_guard::maho_write_stderr(&format!(
+                    "Background model catalog refresh failed: timed out after {timeout_ms} ms\n"
+                ));
+            }
+        }))
+    }
+
     /// senpi `ModelRuntime.create`: construct, then (unless `refresh_on_create: false`) restore the
     /// stored catalogs and, when network is allowed and not `OFFLINE`, refresh them within the
     /// create-time timeout.
@@ -1212,7 +1256,9 @@ impl ModelRuntime {
                     snapshot.auth.remove(provider_id);
                 }
             }
-            if credential.is_some() {
+            if credential.as_ref().is_some_and(|credential| {
+                !crate::auth_storage::is_signed_out_registration(credential)
+            }) {
                 snapshot.stored_providers.insert(provider_id.to_owned());
             } else {
                 snapshot.stored_providers.remove(provider_id);
@@ -1361,7 +1407,11 @@ impl ModelRuntime {
                 label: None,
             };
         }
-        if self.credentials.get(id).is_some() {
+        if self
+            .credentials
+            .get(id)
+            .is_some_and(|credential| !crate::auth_storage::is_signed_out_registration(&credential))
+        {
             return AuthStatus {
                 ambient: false,
                 configured: true,
@@ -1611,6 +1661,7 @@ impl ModelRuntime {
         let id = normalize_provider_id(provider_id);
         let signal = maho_ai::utils::abort::operation_signal(options.signal);
         self.enqueue_credential_operation(&id, &signal, async {
+            let before = self.credentials.get(&id);
             self.logout_unsynchronized(
                 &id,
                 slot_id,
@@ -1619,6 +1670,8 @@ impl ModelRuntime {
                 },
             )
             .await?;
+            self.retire_signed_out_slot_health(&id, before.as_ref())
+                .await;
             self.synchronize_credential_state(&id, "logout", &signal)
                 .await
         })
@@ -1644,6 +1697,7 @@ impl ModelRuntime {
         )
         .is_some();
         self.enqueue_credential_operation(&id, &signal, async {
+            let before = self.credentials.get(&id);
             let result = if revoking {
                 self.models
                     .logout_with_options(
@@ -1665,11 +1719,31 @@ impl ModelRuntime {
                 .await?;
                 None
             };
+            self.retire_signed_out_slot_health(&id, before.as_ref())
+                .await;
             self.synchronize_credential_state(&id, "logout", &signal)
                 .await?;
             Ok(result)
         })
         .await
+    }
+
+    /// senpi `retireSignedOutSlotHealth`: a sign-out ends the accounts whose material it cleared, so
+    /// their pool health must not outlive the sign-in it judged (senpi#6644). Health is advisory: a
+    /// busy or unreadable state file never fails the sign-out.
+    async fn retire_signed_out_slot_health(
+        &self,
+        provider_id: &str,
+        before: Option<&serde_json::Value>,
+    ) {
+        let after = self.credentials.get(provider_id);
+        crate::credential_pool::state_store::retire_signed_out_slot_health(
+            self.pool_repository.path(),
+            provider_id,
+            before,
+            after.as_ref(),
+        )
+        .await;
     }
 
     /// senpi `setRuntimeApiKey`: a non-persistent key for this process (`--api-key`), then recompose
@@ -1833,6 +1907,136 @@ impl ModelRuntime {
             return Err(error);
         }
         self.get_auth_for_model_unchecked(model, overrides).await
+    }
+    /// Auth for a request a session sends outside the rotation stream (compaction, /btw, look-at, cache keepalive):
+    /// the key belongs to the account the session's own turns use, so a pooled provider resolves the slot the stream
+    /// would pick for this session; without a pool, or when the stream would not rotate either, it is `get_auth(model)`.
+    pub async fn get_session_auth(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<Option<AuthResolution>, ModelsError> {
+        let overrides = self.session_slot_auth(model, session_id).await?;
+        self.get_auth_for_model(model, &overrides).await
+    }
+    async fn session_slot_auth(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<AuthResolutionOverrides, ModelsError> {
+        let Some(slot) = self.session_slot(model, session_id).await? else {
+            return Ok(AuthResolutionOverrides::default());
+        };
+        let mut overrides = AuthResolutionOverrides::default();
+        if slot.lane == crate::credential_pool::rotation_stream::RotationLane::Env {
+            overrides.api_key = slot.env_key.clone();
+            overrides.env_slot_name = Some(slot.slot.name.clone());
+        } else {
+            overrides.slot_name = Some(slot.slot.name.clone());
+        }
+        Ok(overrides)
+    }
+    async fn session_slot(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<Option<crate::credential_pool::rotation_stream::RotationSlot>, ModelsError> {
+        use crate::credential_pool::selection_order::{
+            AccountStrategy, HeadroomPreference, SelectionState,
+        };
+        use crate::credential_pool::session_slot::{
+            SlotPickPolicy, order_rotation_slots, pick_rotation_slot, remember_headroom_account,
+            remembered_headroom_account, session_slot_candidates,
+        };
+        // The stream's own admission check, so a provider the stream would not rotate costs nothing beyond getAuth.
+        let request = maho_ai::types::ProviderRequestOptions::default();
+        let Some(context) = self.could_rotate_credentials(model, &request) else {
+            return Ok(None);
+        };
+        let Some(sources) = context.sources(&model.provider).await else {
+            return Ok(None);
+        };
+        let slots = sources
+            .list_without_leases()
+            .await
+            .map_err(|message| ModelsError::new(ModelsErrorCode::Auth, message))?;
+        let strategy = sources.policy.account_strategy;
+        let use_affinity =
+            crate::credential_pool::rotation_stream::policy_affinity(&sources.policy);
+        let now = crate::credential_pool::rotation_stream::now_ms_pub();
+        let state = SelectionState::process();
+        // The stream prefers an account with headroom and remembers that move per session (omo#9234), and under
+        // round-robin holds this session's turn (omo#10146); reading the same limits, memory and turn keeps this the
+        // stream's own first pick.
+        let turn = if strategy == Some(AccountStrategy::RoundRobin) {
+            let pinned = sources
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.pinned.clone())
+                .is_some();
+            Some(if pinned {
+                state.turns.peek(&sources.provider_id, Some(session_id))
+            } else {
+                state.turns.session(&sources.provider_id, Some(session_id))
+            })
+        } else {
+            None
+        };
+        let remembered = if use_affinity {
+            remembered_headroom_account(&sources.repository, &sources.provider_id, session_id)
+        } else {
+            None
+        };
+        let policy = SlotPickPolicy {
+            affinity_key: session_id.to_owned(),
+            use_affinity,
+            order: sources
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.order.clone()),
+            strategy,
+            round_robin_offset: turn.as_ref().map_or(0, |turn| turn.offset),
+            headroom: Some(HeadroomPreference {
+                provider: sources.provider_id.clone(),
+                limits: state.limits.snapshot(),
+                now: now as i64,
+                preferred_account: turn.as_ref().and_then(|turn| turn.account()),
+                headroom_memory: remembered,
+            }),
+        };
+        let candidates = match session_slot_candidates(&slots, now, Some(&sources.provider_id)) {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                // The stream refuses before its first attempt; a refusal is not a pick, so it does not hold a
+                // turn or remember a headroom move.
+                return Err(ModelsError::new(ModelsErrorCode::Auth, error.detail));
+            }
+        };
+        let Some(slot) = pick_rotation_slot(&candidates, &policy) else {
+            return Ok(None);
+        };
+        if slot.slot.pinned {
+            // Upstream never takes a round-robin turn for a pinned pick, and a pin is never a headroom move.
+            return Ok(Some(slot));
+        }
+        // The stream's own bookkeeping: a round-robin pick is held on the session's turn; otherwise a pick headroom
+        // moved off the first account in order, among the same candidates, is remembered for the session.
+        if let Some(turn) = &turn {
+            turn.hold(&slot.slot.name);
+        } else if use_affinity
+            && order_rotation_slots(&candidates, &policy)
+                .first()
+                .map(|first| first.slot.name.as_str())
+                != Some(slot.slot.name.as_str())
+        {
+            remember_headroom_account(
+                &sources.repository,
+                &sources.provider_id,
+                session_id,
+                &slot.slot.name,
+            );
+        }
+        Ok(Some(slot))
     }
     /// Un-gated `get_auth_for_model`, only for CLI auth diagnostics (SD-4).
     pub async fn get_auth_for_model_unchecked(
@@ -2725,6 +2929,7 @@ impl RotationContext {
         };
         RotationPolicy {
             affinity: policy.affinity,
+            account_strategy: policy.account_strategy,
             cooldown_base_ms: policy.cooldown_base_ms.map(|ms| ms as u64),
             cooldown_cap_ms: policy.cooldown_cap_ms.map(|ms| ms as u64),
             slots: policy
@@ -2910,6 +3115,12 @@ fn hold_permit(
     });
     forwarded.set_cancellation_task(task);
     forwarded
+}
+
+/// senpi `envValue("OFFLINE") === undefined && options.allowModelNetwork === true`: a runtime fetches catalogs over the
+/// network only when the caller allows it and the process is not offline (senpi#8097).
+fn model_network_allowed(requested: Option<bool>, env: &HashMap<String, String>) -> bool {
+    requested == Some(true) && crate::brand::env_value("OFFLINE", env).is_none()
 }
 
 #[cfg(test)]
@@ -3312,6 +3523,142 @@ mod tests {
         assert_eq!(stored["pinned"], raw["pinned"]);
         assert_eq!(stored["providerMetadata"], raw["providerMetadata"]);
         assert!(stored.get("env").is_none_or(serde_json::Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_registration_reports_unconfigured_also_after_a_restart() {
+        // Given: one signed-in OAuth account beside an API-key provider.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let auth_path = dir.path().join("auth.json");
+        let signed_in = serde_json::json!({
+            "chatgpt-subscription": {
+                "type": "oauth", "access": "access", "refresh": "refresh",
+                "expires": 4102444800000_i64
+            },
+            "openai": {"type": "api_key", "key": "sk-test-6884"}
+        });
+        std::fs::write(&auth_path, signed_in.to_string()).expect("auth.json");
+        // Registering only this provider keeps the availability pass to one provider, offline.
+        let chatgpt = maho_ai::providers::all::builtin_providers()
+            .expect("builtin providers")
+            .into_iter()
+            .find(|provider| provider.id() == "chatgpt-subscription")
+            .expect("chatgpt provider");
+        let open = || {
+            ModelRuntime::create_sync(CreateModelRuntimeOptions {
+                auth_path: Some(auth_path.clone()),
+                providers: Some(vec![chatgpt.clone()]),
+                refresh_on_create: Some(false),
+                ..Default::default()
+            })
+            .expect("runtime")
+        };
+        let runtime = open();
+        assert!(
+            runtime
+                .get_provider_auth_status("chatgpt-subscription")
+                .configured
+        );
+        assert!(
+            runtime
+                .check_auth("chatgpt-subscription", None)
+                .await
+                .expect("check")
+                .is_some()
+        );
+
+        // When: the provider is signed out, leaving its registration behind.
+        runtime
+            .credentials
+            .set(
+                "chatgpt-subscription",
+                Some(serde_json::json!({
+                    "type": "oauth", "access": "", "refresh": "", "expires": 0.0,
+                    "signedOut": true
+                })),
+            )
+            .expect("sign out");
+        assert!(
+            runtime.credentials.get("chatgpt-subscription").is_some(),
+            "the registration is retained"
+        );
+
+        // Then: the provider is unconfigured in this process and in a fresh one, and the api key
+        // provider is untouched.
+        for runtime in [runtime, open()] {
+            runtime
+                .get_available(None)
+                .await
+                .expect("availability pass");
+            assert!(
+                !runtime
+                    .get_provider_auth_status("chatgpt-subscription")
+                    .configured
+            );
+            assert!(!runtime.has_configured_auth("chatgpt-subscription"));
+            assert!(
+                runtime
+                    .check_auth("chatgpt-subscription", None)
+                    .await
+                    .expect("check")
+                    .is_none()
+            );
+            assert!(runtime.get_provider_auth_status("openai").configured);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_stays_configured_while_one_account_is_signed_in() {
+        // Given: a pooled ChatGPT credential with one signed-in account and one signed-out account.
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("runtime");
+        runtime
+            .credentials
+            .set(
+                "chatgpt-subscription",
+                Some(serde_json::json!({
+                    "type": "oauth", "access": "a", "refresh": "r",
+                    "expires": 4102444800000_i64,
+                    "accounts": [
+                        {"name": "work", "access": "a", "refresh": "r", "expires": 4102444800000_i64},
+                        {"name": "home", "access": "", "refresh": "", "expires": 0.0, "signedOut": true}
+                    ]
+                })),
+            )
+            .expect("seed pool");
+        // Then: the signed-in sibling keeps the provider configured.
+        assert!(
+            runtime
+                .get_provider_auth_status("chatgpt-subscription")
+                .configured
+        );
+        assert!(runtime.credentials.has("chatgpt-subscription"));
+
+        // When: the last account signs out too.
+        runtime
+            .credentials
+            .set(
+                "chatgpt-subscription",
+                Some(serde_json::json!({
+                    "type": "oauth", "access": "", "refresh": "", "expires": 0.0,
+                    "signedOut": true,
+                    "accounts": [
+                        {"name": "work", "access": "", "refresh": "", "expires": 0.0, "signedOut": true},
+                        {"name": "home", "access": "", "refresh": "", "expires": 0.0, "signedOut": true}
+                    ]
+                })),
+            )
+            .expect("sign out");
+        // Then: the fully signed-out pool is not configured.
+        assert!(
+            !runtime
+                .get_provider_auth_status("chatgpt-subscription")
+                .configured
+        );
+        assert!(!runtime.credentials.has("chatgpt-subscription"));
     }
 
     fn configured_runtime(text: &str) -> (tempfile::TempDir, ModelRuntime) {
@@ -4312,6 +4659,100 @@ mod tests {
         assert!(sidecar.contains("auth_error"));
     }
 
+    /// The session path keeps the stream's own bookkeeping (omo#9234, omo#10146): a pick headroom moved off the
+    /// first account in order is remembered for the session, except under round-robin, where the turn holds it.
+    #[tokio::test]
+    async fn session_auth_remembers_a_headroom_move_only_where_the_stream_would() {
+        for (strategy, remembered) in [("fill-first", Some("b")), ("round-robin", None)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let provider_id = format!("session-headroom-{strategy}");
+            let model = Model {
+                id: "sol".into(),
+                provider: provider_id.clone(),
+                api: "openai-completions".into(),
+                base_url: "http://localhost/v1".into(),
+                ..maho_ai::providers::faux::faux_provider(Default::default())
+                    .expect("faux provider")
+                    .get_model(None)
+                    .expect("model")
+            };
+            let provider =
+                maho_ai::models::create_provider(maho_ai::models::CreateProviderOptions {
+                    id: provider_id.clone(),
+                    name: None,
+                    base_url: None,
+                    headers: None,
+                    auth: None,
+                    models: vec![model.clone()],
+                    fetch_models: None,
+                    restore_models: None,
+                    filter_models: None,
+                    api: maho_ai::models::ProviderApi::Single(std::sync::Arc::new(KeyedStreams(
+                        std::sync::Arc::default(),
+                    ))),
+                    images: IndexMap::new(),
+                })
+                .expect("valid pool provider");
+            let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+                providers: Some(vec![provider]),
+                agent_dir: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            })
+            .expect("model runtime");
+            std::fs::write(
+                dir.path().join("settings.json"),
+                format!(
+                    r#"{{"providerRiskConsent":{{"{provider_id}:rotation":"2026-01-01T00:00:00.000Z"}}}}"#
+                ),
+            )
+            .expect("settings");
+            *runtime.config.write().unwrap() = ModelConfig::parse(
+                &format!(
+                    r#"{{"providers":{{"{provider_id}":{{"credentials":{{"accountStrategy":"{strategy}"}}}}}}}}"#
+                ),
+                "fixture",
+            );
+            runtime
+                .credentials
+                .set(
+                    &provider_id,
+                    Some(serde_json::json!({"type":"api_key","key":"a","accounts":[
+                        {"name":"a","key":"a"},{"name":"b","key":"b"}]})),
+                )
+                .expect("seed");
+            crate::credential_pool::selection_order::SelectionState::process()
+                .limits
+                .record(
+                    &provider_id,
+                    "a",
+                    &[crate::subscription_limits::limit_windows::LimitWindow {
+                        id: "quota".into(),
+                        label: "5h".into(),
+                        window_minutes: None,
+                        used_percent: 99.0,
+                        resets_at: None,
+                    }],
+                    chrono::Utc::now(),
+                );
+
+            runtime
+                .get_session_auth(&model, "session")
+                .await
+                .expect("session auth");
+
+            assert_eq!(
+                crate::credential_pool::session_slot::remembered_headroom_account(
+                    &runtime.pool_repository,
+                    &provider_id,
+                    "session",
+                )
+                .as_deref(),
+                remembered,
+                "{strategy}"
+            );
+        }
+    }
+
     /// Counts provider calls so a gated request can prove nothing was contacted.
     struct CountingStreams(std::sync::Arc<std::sync::atomic::AtomicUsize>);
     impl maho_ai::types::ProviderStreams for CountingStreams {
@@ -4760,6 +5201,47 @@ mod tests {
                 .expect("available models")
                 .iter()
                 .any(|model| model.id == "sol")
+        );
+    }
+
+    #[test]
+    fn offline_keeps_a_runtime_off_the_network_whatever_the_caller_allows() {
+        let offline: HashMap<String, String> =
+            ["MAHO_OFFLINE", "PI_OFFLINE", "SENPI_OFFLINE", "OMO_OFFLINE"]
+                .into_iter()
+                .map(|name| (name.to_owned(), "1".to_owned()))
+                .collect();
+        let online = HashMap::new();
+        assert!(model_network_allowed(Some(true), &online));
+        assert!(!model_network_allowed(Some(false), &online));
+        assert!(!model_network_allowed(None, &online));
+        assert!(!model_network_allowed(Some(true), &offline));
+    }
+
+    #[tokio::test]
+    async fn the_background_catalog_refresh_never_starts_offline() {
+        let runtime =
+            ModelRuntime::create_sync(CreateModelRuntimeOptions::default()).expect("model runtime");
+        let offline: HashMap<String, String> =
+            ["MAHO_OFFLINE", "PI_OFFLINE", "SENPI_OFFLINE", "OMO_OFFLINE"]
+                .into_iter()
+                .map(|name| (name.to_owned(), "1".to_owned()))
+                .collect();
+        assert!(
+            runtime
+                .start_background_catalog_refresh_in(&offline)
+                .is_none()
+        );
+        // A runtime built without network permission never starts either, even online.
+        let denied = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            allow_model_network: Some(false),
+            ..Default::default()
+        })
+        .expect("model runtime");
+        assert!(
+            denied
+                .start_background_catalog_refresh_in(&HashMap::new())
+                .is_none()
         );
     }
 
@@ -5276,6 +5758,72 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    #[tokio::test]
+    async fn logout_retires_the_slot_health_of_the_account_it_ended() {
+        // Given: a pooled oauth credential of two accounts with health on both.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(&models_path, r#"{"providers":{}}"#).expect("models.json");
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
+            auth_path: Some(dir.path().join("auth.json")),
+            agent_dir: Some(dir.path().to_path_buf()),
+            providers: Some(Vec::new()),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        })
+        .expect("runtime");
+        runtime
+            .credentials
+            .set(
+                "chatgpt-subscription",
+                Some(
+                    serde_json::json!({"type":"oauth","access":"a","refresh":"r","accounts":[
+                    {"name":"work","access":"a","refresh":"r"},
+                    {"name":"personal","access":"b","refresh":"s"}]}),
+                ),
+            )
+            .expect("seed");
+        let repository = crate::credential_pool::state_store::CredentialSlotRepository::new(
+            &dir.path()
+                .join(crate::credential_pool::state_store::CREDENTIAL_POOL_STATE_FILENAME)
+                .to_string_lossy(),
+        );
+        for name in ["work", "personal"] {
+            repository
+                .mutate_slot_state("chatgpt-subscription", "stored", name, |_| {
+                    Some(crate::credential_pool::state_store::CredentialSlotState {
+                        state_version: 0,
+                        blocked_until: Some(2_600_000_000_000),
+                        block_reason: Some(
+                            crate::credential_pool::state_store::BlockReason::RateLimit,
+                        ),
+                        failure_count: None,
+                        last_success_at: None,
+                        credential_revision: None,
+                        lease: None,
+                    })
+                })
+                .await
+                .expect("seed health");
+        }
+
+        // When: one account signs out.
+        runtime
+            .logout("chatgpt-subscription", Some("work"), Default::default())
+            .await
+            .expect("logout");
+
+        // Then: only the ended account lost its verdict, and the provider stays signed in.
+        let health = repository
+            .list_slots("chatgpt-subscription", "stored")
+            .await
+            .expect("health");
+        assert!(!health.contains_key("work"));
+        assert!(health.contains_key("personal"));
+        assert!(runtime.credentials.has("chatgpt-subscription"));
     }
 
     #[test]

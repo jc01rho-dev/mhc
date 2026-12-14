@@ -22,6 +22,10 @@ pub struct McpStoredAuth {
     pub resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<f64>,
+    /// When the token response that set `expires_at` arrived (senpi#7859): `expires_at - obtained_at` is the token
+    /// lifetime the refresh leeway is derived from. Absent on a record written before this field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obtained_at: Option<f64>,
     /// Authorization server that issued the grant (senpi#4194); refresh tokens are presented only to it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issuer: Option<String>,

@@ -268,6 +268,32 @@ mod tests {
         assert_eq!(estimate.tokens, 1 + 2 + 2 + tools_tokens);
     }
 
+    /// senpi#8071 "counts tool schema tokens in fixed-overhead and context budget estimates": the
+    /// pre-usage estimate (no assistant usage yet) counts every declared tool schema.
+    #[test]
+    fn pre_usage_context_estimate_counts_tool_schema_tokens() {
+        let context = Context {
+            system_prompt: None,
+            messages: messages(json!([{"role": "user", "content": "hi", "timestamp": 1}])),
+            tools: Some(vec![
+                serde_json::from_value(json!({
+                    "name": "big_tool",
+                    "description": "desc",
+                    "parameters": {"type": "object", "properties": {"payload": {"type": "string", "description": "x".repeat(40_000)}}}
+                }))
+                .expect("tool"),
+            ]),
+            active_tool_names: None,
+        };
+        let estimate = estimate_context_tokens(&context);
+        assert_eq!(estimate.last_usage_index, None);
+        assert!(
+            estimate.tokens > 9_000,
+            "the tool schema dominates the estimate: {}",
+            estimate.tokens
+        );
+    }
+
     #[test]
     fn context_tokens_with_request_context_usage() {
         let list = messages(json!([

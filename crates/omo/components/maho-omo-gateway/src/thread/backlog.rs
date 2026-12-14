@@ -282,6 +282,7 @@ mod tests {
             root_id: "root-seeded".into(),
             hop: 1,
             delivery_id: id.clone(),
+            notice: None,
         })
         .expect("envelope");
         let state = if held_by.is_some() {

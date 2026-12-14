@@ -260,6 +260,9 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             to: get(record, "to")?,
             chain_key: get(record, "chainKey")?,
             reason: get(record, "reason")?,
+            // senpi#7989 added `scope`; a record written before it had none, and its fallback stayed
+            // on the session the way a staying policy does.
+            scope: get::<String>(record, "scope").unwrap_or_else(|| "session".to_owned()),
             limit: get(record, "limit"),
         }),
         "retry_fallback_exhausted" => Some(E::RetryFallbackExhausted {
@@ -594,6 +597,29 @@ mod tests {
     fn unknown_records_are_ignored() {
         assert!(session_event_from_record(&json!({"type": "not_a_real_event"})).is_none());
         assert!(session_event_from_record(&json!({"no": "type"})).is_none());
+    }
+
+    /// senpi#7989 added `scope` to `retry_fallback_applied`; a record written before it decodes as a
+    /// session-scoped fallback (the only kind there was), rather than being dropped.
+    #[test]
+    fn a_retry_fallback_applied_without_scope_decodes_as_session_scoped() {
+        let record = json!({
+            "type": "retry_fallback_applied",
+            "from": "faux/faux-1",
+            "to": "faux/faux-2",
+            "chainKey": "faux/faux-1",
+            "reason": "transient",
+        });
+        assert!(matches!(
+            session_event_from_record(&record),
+            Some(AgentSessionEvent::RetryFallbackApplied { ref scope, .. }) if scope == "session"
+        ));
+        let mut with_scope = record;
+        with_scope["scope"] = serde_json::Value::String("turn".into());
+        assert!(matches!(
+            session_event_from_record(&with_scope),
+            Some(AgentSessionEvent::RetryFallbackApplied { ref scope, .. }) if scope == "turn"
+        ));
     }
 
     fn model() -> maho_ext_api::Model {

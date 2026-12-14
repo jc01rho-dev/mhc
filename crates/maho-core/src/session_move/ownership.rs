@@ -131,6 +131,21 @@ pub fn header_session_id(entries: &[Value]) -> Option<&str> {
         .as_str()
 }
 
+/// Every session id an ownership entry in these entries names (senpi#5930). A copy or branch inherits the entries of
+/// the sessions it was copied from, so the set names older ids than the header's: copying back under one of them
+/// would make those entries apply again and the copy would refuse every write.
+pub fn ownership_session_ids(entries: &[Value]) -> std::collections::HashSet<String> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.get("type").and_then(Value::as_str) == Some("custom")
+                && is_ownership_entry_type(entry.get("customType").and_then(Value::as_str))
+        })
+        .filter_map(|entry| field(entry.get("data"), "session_id"))
+        .map(str::to_owned)
+        .collect()
+}
+
 pub fn session_ownership(entries: &[Value]) -> SessionOwnership {
     let session_id = header_session_id(entries);
     let mut verdict = SessionOwnership::Writable;

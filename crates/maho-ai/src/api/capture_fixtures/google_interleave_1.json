@@ -238,7 +238,7 @@
  },
  {
   "type": "thinking_delta",
-  "contentIndex": 2,
+  "contentIndex": 0,
   "delta": " more",
   "partial": {
    "role": "assistant",
@@ -318,7 +318,7 @@
  },
  {
   "type": "thinking_end",
-  "contentIndex": 2,
+  "contentIndex": 0,
   "content": "plan more",
   "partial": {
    "role": "assistant",
@@ -557,7 +557,7 @@
  },
  {
   "type": "text_delta",
-  "contentIndex": 5,
+  "contentIndex": 3,
   "delta": " more",
   "partial": {
    "role": "assistant",
@@ -637,7 +637,7 @@
  },
  {
   "type": "text_end",
-  "contentIndex": 5,
+  "contentIndex": 3,
   "content": "answer more",
   "partial": {
    "role": "assistant",

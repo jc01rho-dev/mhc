@@ -1,5 +1,6 @@
 use super::{
     chains::*,
+    controller_types::FallbackBoundary,
     cooldown::{SelectorCooldowns, SelectorFailure},
     expansion::FallbackAuthTiers,
     settings::{FallbackRevertPolicy, ResolvedRetryFallbackSettings},
@@ -8,11 +9,26 @@ use maho_ai::types::{Model, ModelThinkingLevel};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Outage classes only: a provider policy refusal never falls back (senpi#7989), so it is no reason to.
 pub enum FallbackReason {
     Transient,
-    Refusal,
     HardError,
     Billing,
+}
+/// `Turn`: the fallback ends with its turn. `Session`: a staying revert policy keeps it across turns (senpi#7989).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackScope {
+    Turn,
+    Session,
+}
+
+impl FallbackScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Turn => "turn",
+            Self::Session => "session",
+        }
+    }
 }
 #[derive(Debug, Clone)]
 pub struct ActiveFallbackState {
@@ -20,7 +36,6 @@ pub struct ActiveFallbackState {
     pub original_selector: String,
     pub original_thinking_level: Option<ModelThinkingLevel>,
     pub last_applied_thinking_level: Option<ModelThinkingLevel>,
-    pub pinned_by_refusal: bool,
     pub pinned_by_billing: bool,
     pub pinned: bool,
 }
@@ -33,13 +48,14 @@ mod tests {
         current: (Model, Option<ModelThinkingLevel>),
         chains: FallbackChains,
         events: Vec<FallbackEvent>,
+        revert_policy: FallbackRevertPolicy,
     }
     impl RetryFallbackDeps for Deps {
         fn settings(&self) -> ResolvedRetryFallbackSettings {
             ResolvedRetryFallbackSettings {
                 model_fallback: true,
                 chains: self.chains.clone(),
-                revert_policy: FallbackRevertPolicy::CooldownExpiry,
+                revert_policy: self.revert_policy,
             }
         }
         fn models(&self) -> Vec<Model> {
@@ -67,6 +83,12 @@ mod tests {
         }
     }
     fn controller() -> RetryFallbackController<Deps> {
+        controller_with(FallbackRevertPolicy::Turn)
+    }
+    fn staying_controller() -> RetryFallbackController<Deps> {
+        controller_with(FallbackRevertPolicy::CooldownExpiry)
+    }
+    fn controller_with(policy: FallbackRevertPolicy) -> RetryFallbackController<Deps> {
         let mut a = maho_ai::providers::all::get_builtin_models("openai").remove(0);
         a.provider = "p".into();
         a.id = "a".into();
@@ -77,51 +99,29 @@ mod tests {
             current: (a, Some(ModelThinkingLevel::Off)),
             chains: FallbackChains::from([("p/a".into(), vec!["p/b".into()])]),
             events: Vec::new(),
+            revert_policy: policy,
         };
         RetryFallbackController::new(
             deps,
             SelectorCooldowns::new(|| 0.0, || 0.0).expect("cooldowns"),
         )
     }
+    /// senpi#7989 removed the refusal pin and its release on compaction: a staying policy still holds a
+    /// billing pin across a compaction, and there is no refusal contribution left to clear.
     #[tokio::test]
-    async fn refusal_pin_releases_on_compaction_and_restores_primary() {
-        let mut controller = controller();
-        assert!(
-            controller
-                .try_fallback(FallbackReason::Refusal, Default::default())
-                .await
-                .expect("fallback")
-        );
-        assert!(
-            !controller
-                .maybe_restore_primary(FallbackRevertPolicy::CooldownExpiry)
-                .await
-                .expect("restore")
-        );
-        assert!(controller.notify_compaction_applied());
-        assert!(
-            controller
-                .maybe_restore_primary(FallbackRevertPolicy::CooldownExpiry)
-                .await
-                .expect("restore")
-        );
-        assert_eq!(controller.deps.current.0.id, "a");
-    }
-    #[tokio::test]
-    async fn billing_pin_never_releases_on_compaction() {
-        let mut controller = controller();
+    async fn billing_pin_holds_across_a_compaction_under_a_staying_policy() {
+        let mut controller = staying_controller();
         assert!(
             controller
                 .try_fallback(FallbackReason::Billing, Default::default())
                 .await
                 .expect("fallback")
         );
-        assert!(!controller.notify_compaction_applied());
         assert!(controller.state.as_ref().expect("state").pinned_by_billing);
         controller.cooldowns.clear_all();
         assert!(
             !controller
-                .maybe_restore_primary(FallbackRevertPolicy::CooldownExpiry)
+                .maybe_restore_primary(FallbackBoundary::Turn)
                 .await
                 .expect("restore")
         );
@@ -143,7 +143,7 @@ mod tests {
     /// fallback that is itself unusable while the original is not returns early as `fallback-unusable` (senpi#2376).
     #[tokio::test]
     async fn a_limit_rides_the_applied_event_and_a_stranded_fallback_reverts_early() {
-        let mut controller = controller();
+        let mut controller = controller_with(FallbackRevertPolicy::Never);
         assert!(
             controller
                 .try_fallback(
@@ -160,13 +160,14 @@ mod tests {
             controller.deps.events.last(),
             Some(FallbackEvent::Applied {
                 limit: Some(maho_ai::types::UsageLimitScope::Account),
+                scope: FallbackScope::Session,
                 ..
             })
         ));
         // Not stranded and the policy holds the fallback.
         assert!(
             !controller
-                .maybe_restore_primary(FallbackRevertPolicy::Never)
+                .maybe_restore_primary(FallbackBoundary::Turn)
                 .await
                 .expect("restore")
         );
@@ -183,7 +184,7 @@ mod tests {
         );
         assert!(
             controller
-                .maybe_restore_primary(FallbackRevertPolicy::Never)
+                .maybe_restore_primary(FallbackBoundary::Turn)
                 .await
                 .expect("restore")
         );
@@ -191,6 +192,79 @@ mod tests {
             controller.deps.events.last(),
             Some(FallbackEvent::Reverted { stranded: true, .. })
         ));
+        assert_eq!(controller.deps.current.0.id, "a");
+    }
+    /// senpi 7989-policy-refusal-turn-scoped-fallback.test.ts "keeps a transient fallback for its turn only, then
+    /// starts the next turn on the chosen model": the applied event says `turn` and the turn boundary reverts.
+    #[tokio::test]
+    async fn the_turn_policy_applies_with_turn_scope_and_reverts_at_the_boundary() {
+        let mut controller = controller();
+        assert!(
+            controller
+                .try_fallback(
+                    FallbackReason::Transient,
+                    SelectorFailure {
+                        retry_after_ms: None,
+                        error_message: Some("overloaded_error")
+                    }
+                )
+                .await
+                .expect("fallback")
+        );
+        assert!(matches!(
+            controller.deps.events.last(),
+            Some(FallbackEvent::Applied {
+                scope: FallbackScope::Turn,
+                ..
+            })
+        ));
+        // The cooldown still runs: the turn-policy revert does not wait for it.
+        assert!(
+            controller
+                .maybe_restore_primary(FallbackBoundary::Turn)
+                .await
+                .expect("restore")
+        );
+        assert_eq!(controller.deps.current.0.id, "a");
+        assert!(matches!(
+            controller.deps.events.last(),
+            Some(FallbackEvent::Reverted {
+                stranded: false,
+                ..
+            })
+        ));
+    }
+    /// senpi#7989: under the `turn` policy a continuation inside the turn is not a boundary, so it
+    /// must not revert: the session stays on the fallback model until the turn ends.
+    #[tokio::test]
+    async fn the_turn_policy_keeps_the_fallback_at_a_continuation_boundary() {
+        let mut controller = controller();
+        assert!(
+            controller
+                .try_fallback(
+                    FallbackReason::Transient,
+                    SelectorFailure {
+                        retry_after_ms: None,
+                        error_message: Some("overloaded_error")
+                    }
+                )
+                .await
+                .expect("fallback")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        assert!(
+            !controller
+                .maybe_restore_primary(FallbackBoundary::Continuation)
+                .await
+                .expect("continuation")
+        );
+        assert_eq!(controller.deps.current.0.id, "b");
+        assert!(
+            controller
+                .maybe_restore_primary(FallbackBoundary::Turn)
+                .await
+                .expect("restore")
+        );
         assert_eq!(controller.deps.current.0.id, "a");
     }
     /// senpi test/suite/regressions/2491-request-refused.test.ts: a refused provider's candidates are skipped
@@ -250,6 +324,7 @@ mod tests {
                 vec!["gw/gpt-6.1-sol".into()],
             )]),
             events: Vec::new(),
+            revert_policy: FallbackRevertPolicy::Turn,
         };
         let mut controller = RetryFallbackController::new(
             deps,
@@ -287,6 +362,8 @@ pub enum FallbackEvent {
         to: String,
         chain_key: String,
         reason: FallbackReason,
+        /// `turn`: the fallback ends with this turn; `session`: an opted-in revert policy keeps it (senpi#7989).
+        scope: FallbackScope,
         limit: Option<maho_ai::types::UsageLimitScope>,
     },
     /// `stranded`: the fallback itself could not serve (billing or an account limit) while the original could, so
@@ -543,45 +620,59 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         self.deps.switch_model(model, thinking, false).await?;
         self.tried.insert(base_selector(&selector));
         let prior = self.state.take();
-        let refusal = prior.as_ref().is_some_and(|s| s.pinned_by_refusal)
-            || reason == FallbackReason::Refusal;
-        let billing = prior.as_ref().is_some_and(|s| s.pinned_by_billing)
-            || reason == FallbackReason::Billing;
+        let revert_policy = self.deps.settings().revert_policy;
+        let pin = super::pin::pin_after_switch(
+            prior
+                .as_ref()
+                .map(|s| super::pin::PinProvenance {
+                    original_selector: s.original_selector.clone(),
+                    pinned_by_billing: s.pinned_by_billing,
+                    pinned: s.pinned,
+                })
+                .as_ref(),
+            &super::pin::FallbackSwitch {
+                from: &from,
+                from_provider: &current.provider,
+                reason,
+                limit,
+                revert_policy,
+            },
+        );
         self.state = Some(ActiveFallbackState {
             chain_key: key.clone(),
-            original_selector: prior
-                .as_ref()
-                .map_or_else(|| from.clone(), |s| s.original_selector.clone()),
+            original_selector: pin.original_selector.clone(),
             original_thinking_level: prior
                 .as_ref()
                 .and_then(|s| s.original_thinking_level)
                 .or(current_thinking),
             last_applied_thinking_level: Some(thinking),
-            pinned_by_refusal: refusal,
-            pinned_by_billing: billing,
-            pinned: refusal || billing,
+            pinned_by_billing: pin.pinned_by_billing,
+            pinned: pin.pinned,
         });
-        let reason_name = match reason {
-            FallbackReason::Transient => "transient",
-            FallbackReason::Refusal => "refusal",
-            FallbackReason::HardError => "hard-error",
-            FallbackReason::Billing => "billing",
+        let reason_name = reason.as_str();
+        let scope = if revert_policy == FallbackRevertPolicy::Turn {
+            FallbackScope::Turn
+        } else {
+            FallbackScope::Session
         };
-        self.deps.log(
-            FallbackLogLevel::Info,
-            "fallback_applied",
-            &[
-                ("from", Some(from.as_str())),
-                ("to", Some(to.as_str())),
-                ("chainKey", Some(key.as_str())),
-                ("reason", Some(reason_name)),
-            ],
-        );
+        let mut data = vec![
+            ("from", Some(from.as_str())),
+            ("to", Some(to.as_str())),
+            ("chainKey", Some(key.as_str())),
+            ("reason", Some(reason_name)),
+            ("scope", Some(scope.as_str())),
+        ];
+        if let Some(limit) = limit {
+            data.push(("limit", Some(limit.as_str())));
+        }
+        self.deps
+            .log(FallbackLogLevel::Info, "fallback_applied", &data);
         self.deps.emit(FallbackEvent::Applied {
             from,
             to,
             chain_key: key,
             reason,
+            scope,
             limit,
         });
         Ok(true)
@@ -620,28 +711,6 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
             state.last_applied_thinking_level = None;
         }
     }
-    pub fn notify_compaction_applied(&mut self) -> bool {
-        let Some(state) = &mut self.state else {
-            return false;
-        };
-        let was = state.pinned;
-        state.pinned_by_refusal = false;
-        state.pinned = state.pinned_by_billing;
-        if !was || state.pinned {
-            return false;
-        }
-        let (chain_key, original) = (state.chain_key.clone(), state.original_selector.clone());
-        self.deps.log(
-            FallbackLogLevel::Info,
-            "refusal_pin_released",
-            &[
-                ("chainKey", Some(chain_key.as_str())),
-                ("originalSelector", Some(original.as_str())),
-                ("trigger", Some("compaction")),
-            ],
-        );
-        true
-    }
     pub fn clear_for_manual_model_change(&mut self, model: &Model) {
         let selector = format_selector(model, None);
         if self.state.is_some() {
@@ -657,18 +726,35 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     }
     pub async fn maybe_restore_primary(
         &mut self,
-        policy: FallbackRevertPolicy,
+        boundary: FallbackBoundary,
     ) -> Result<bool, String> {
+        let revert_policy = self.deps.settings().revert_policy;
         let Some(state) = self.state.clone() else {
             return Ok(false);
         };
-        if state.pinned {
-            return Ok(false);
-        }
         let models = self.deps.models();
         let Some(selector) = parse_fallback_selector(&state.original_selector, &models) else {
             return Ok(false);
         };
+        // senpi#7989: under `turn` every turn boundary returns to the original whatever its cooldown, while a
+        // continuation inside the turn keeps the fallback.
+        if revert_policy == FallbackRevertPolicy::Turn {
+            if boundary != FallbackBoundary::Turn
+                || !self.deps.is_auth_available(&selector.provider)
+            {
+                return Ok(false);
+            }
+            let Some(model) = models
+                .into_iter()
+                .find(|m| m.provider == selector.provider && m.id == selector.id)
+            else {
+                return Ok(false);
+            };
+            return self.revert_to(model, &state, false).await;
+        }
+        if state.pinned {
+            return Ok(false);
+        }
         if !self.deps.is_auth_available(&selector.provider) {
             return Ok(false);
         }
@@ -678,19 +764,32 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         else {
             return Ok(false);
         };
-        let Some((current, level)) = self.deps.current() else {
-            return Ok(false);
-        };
         // senpi#2376: a fallback that is itself known unusable while the original is not is never where the session
         // rests; that outranks both the cooldown and the policy.
+        let Some((current, _)) = self.deps.current() else {
+            return Ok(false);
+        };
         let stranded =
             self.unusable().is_unusable(&current) && !self.unusable().is_unusable(&model);
         if !stranded
-            && (policy != FallbackRevertPolicy::CooldownExpiry
+            && (revert_policy != FallbackRevertPolicy::CooldownExpiry
                 || self.cooldowns.is_suppressed(&state.original_selector))
         {
             return Ok(false);
         }
+        self.revert_to(model, &state, stranded).await
+    }
+
+    /// senpi controller.ts `revertTo`: the user's own thinking level wins over the one the fallback applied.
+    async fn revert_to(
+        &mut self,
+        model: Model,
+        state: &ActiveFallbackState,
+        stranded: bool,
+    ) -> Result<bool, String> {
+        let Some((current, level)) = self.deps.current() else {
+            return Ok(false);
+        };
         let thinking = if level == state.last_applied_thinking_level {
             state.original_thinking_level.or(level)
         } else {
@@ -710,7 +809,7 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
         );
         self.deps.emit(FallbackEvent::Reverted {
             from,
-            to: state.original_selector,
+            to: state.original_selector.clone(),
             stranded,
         });
         Ok(true)

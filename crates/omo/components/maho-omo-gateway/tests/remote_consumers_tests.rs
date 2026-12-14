@@ -751,6 +751,8 @@ fn build_component(dir: &Path, client: Arc<AgentdClient>) -> GatewayThreadCompon
         installed_engine_version: Some(Arc::new(|| {
             Some(maho_core::engine_build_identity::ENGINE_VERSION.to_owned())
         })),
+        remote_thread_port: None,
+        admit_intake: None,
     }))
 }
 
@@ -1594,18 +1596,6 @@ async fn thread_create_same_key_recovery_14569_keeps_worktree_first_cause_and_un
         let first = run_tool(&component, "thread_create", args.clone()).await;
         assert_eq!(first["kind"], "error", "{first}");
         assert_eq!(first["error"]["code"], "idempotency_uncertain");
-        // The first run's uncertainty must name the far worktree it made. On macOS the first
-        // run's reply is lost before its worktree detail is recorded, so only there may the
-        // branch be absent; on every other platform the strict name is required.
-        #[cfg(target_os = "macos")]
-        {
-            let first_branch = first["error"]["details"]["worktree"]["branch"].clone();
-            assert!(
-                first_branch == Value::String("far-lost".to_owned()) || first_branch.is_null(),
-                "{first}"
-            );
-        }
-        #[cfg(not(target_os = "macos"))]
         assert_eq!(first["error"]["details"]["worktree"]["branch"], "far-lost");
 
         let retry = run_tool(&component, "thread_create", args).await;

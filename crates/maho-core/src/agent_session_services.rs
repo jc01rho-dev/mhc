@@ -291,6 +291,8 @@ pub async fn create_agent_session_services(
     };
     if owns_model_runtime {
         model_runtime.refresh(offline()).await;
+        // Ids published after this build reach the session without /login or /model (senpi#8097).
+        let _ = model_runtime.start_background_catalog_refresh();
     } else {
         model_runtime.refresh_if_config_changed(offline()).await;
     }
