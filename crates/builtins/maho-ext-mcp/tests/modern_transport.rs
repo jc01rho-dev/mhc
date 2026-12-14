@@ -42,6 +42,7 @@ fn transport(url: url::Url) -> ModernHttpTransport {
         json!({}),
         MODERN_PROTOCOL_VERSION.into(),
         None,
+        None,
         Arc::new(|_| {}),
     )
     .unwrap()
@@ -155,4 +156,104 @@ fn configured_protocol_routing_headers_never_reach_the_probe() {
     ]);
     strip_protocol_headers(&mut headers);
     assert_eq!(headers.keys().collect::<Vec<_>>(), ["Authorization"]);
+}
+
+/// senpi#7883 (review MEDIUM 1/5): the log level rides on a request only when the transport was built for a server
+/// that declares `logging`; with no level configured (the transport built for such a server) no `_meta` key is sent,
+/// and a notification never carries one even when a level is configured.
+#[tokio::test]
+async fn the_log_level_rides_on_requests_only_when_the_server_declares_logging() {
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let sink = captured.clone();
+    let router = Router::new().route(
+        "/mcp",
+        post(move |Json(message): Json<Value>| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().unwrap().push(message.clone());
+                if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::OK,
+                        Json(json!({"jsonrpc":"2.0","id":id,"result":{"resultType":"complete","content":[{"type":"text","text":"ok"}]}})),
+                    ));
+                }
+                axum::response::IntoResponse::into_response(axum::http::StatusCode::ACCEPTED)
+            }
+        }),
+    );
+    let (url, stop) = serve(router).await;
+    let on_message = |_: Value| {};
+    let with_level = ModernHttpTransport::new(
+        "fixture",
+        url.clone(),
+        BTreeMap::new(),
+        ModernClientInfo {
+            name: "test".into(),
+            title: None,
+            version: "1".into(),
+        },
+        json!({}),
+        MODERN_PROTOCOL_VERSION.into(),
+        Some("warning".into()),
+        None,
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+    let without_level = ModernHttpTransport::new(
+        "fixture",
+        url.clone(),
+        BTreeMap::new(),
+        ModernClientInfo {
+            name: "test".into(),
+            title: None,
+            version: "1".into(),
+        },
+        json!({}),
+        MODERN_PROTOCOL_VERSION.into(),
+        None,
+        None,
+        Arc::new(|_| {}),
+    )
+    .unwrap();
+
+    with_level
+        .send(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fixture"}}),
+            None,
+            &on_message,
+        )
+        .await
+        .unwrap();
+    with_level
+        .send(
+            &json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"t","progress":1}}),
+            None,
+            &on_message,
+        )
+        .await
+        .unwrap();
+    without_level
+        .send(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fixture"}}),
+            None,
+            &on_message,
+        )
+        .await
+        .unwrap();
+
+    let bodies = captured.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 3, "{bodies:?}");
+    let key = "io.modelcontextprotocol/logLevel";
+    assert_eq!(bodies[0]["params"]["_meta"][key], json!("warning"));
+    assert!(
+        bodies[1]["params"]["_meta"].get(key).is_none(),
+        "a notification asks for nothing: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[2]["params"]["_meta"].get(key).is_none(),
+        "no declared logging, no level: {}",
+        bodies[2]
+    );
+    stop.send(()).unwrap();
 }

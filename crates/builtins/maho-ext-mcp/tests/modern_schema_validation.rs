@@ -4,7 +4,7 @@
 //! stderr seam (`maho_ext_api::diagnostic`).
 
 use axum::{Json, Router, routing::post};
-use maho_ext_api::{AbortSignal, ToolCall, ToolContent, ToolDefinition};
+use maho_ext_api::{AbortSignal, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult};
 use maho_ext_mcp::{
     catalog::{
         McpCatalogCallback, McpCatalogRuntime, McpToolCatalogEntry, cached_mcp_catalog_entries,
@@ -166,31 +166,18 @@ async fn connect(results: Vec<Value>, tools: Option<Vec<Value>>) -> Peer {
 static STDERR_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Warnings {
-    text: Arc<Mutex<String>>,
     previous: Option<maho_tui::process_stdio::StreamWrite>,
     _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 impl Warnings {
+    /// Swaps in a sink (so a warning never reaches the terminal) and holds the process-wide serialization guard.
     async fn capture() -> Self {
         let serial = STDERR_CAPTURE.lock().await;
-        let text = Arc::new(Mutex::new(String::new()));
-        let sink = text.clone();
-        let previous = maho_tui::process_stdio::set_stderr_writer(Arc::new(move |line: &str| {
-            sink.lock().unwrap().push_str(line)
-        }));
+        let previous = maho_tui::process_stdio::set_stderr_writer(Arc::new(|_line: &str| {}));
         Self {
-            text,
             previous: Some(previous),
             _serial: serial,
         }
-    }
-    /// `expect(warn).toHaveBeenCalledWith(expect.stringContaining(needle))`.
-    fn assert_any_contains(&self, needle: &str) {
-        let text = self.text.lock().unwrap().clone();
-        assert!(
-            text.lines().any(|line| line.contains(needle)),
-            "no warning contains {needle:?}: {text:?}"
-        );
     }
 }
 impl Drop for Warnings {
@@ -403,13 +390,16 @@ async fn does_not_require_structured_output_on_an_execution_error() {
     peer.close().await;
 }
 
-async fn drops_only_the_unsupported_definition(schema: Value, code: SchemaErrorCode) {
-    let warnings = Warnings::capture().await;
+/// Upstream `offerableTools`: a live listing leaves out only the tools whose schema cannot be offered, never
+/// their valid siblings. senpi#7229 removes this compile from the cached-catalog read alone, so the catalogue a
+/// session loads while offline keeps every tool and compiles on first use.
+async fn drops_only_the_unsupported_definition_at_discovery(schema: Value, code: SchemaErrorCode) {
+    let _warnings = Warnings::capture().await;
     let peer = connect(
         vec![],
         Some(vec![
             json!({"name": "before", "inputSchema": true}),
-            json!({"name": "unsupported", "inputSchema": schema}),
+            json!({"name": "unsupported", "inputSchema": schema.clone()}),
             json!({"name": "after", "inputSchema": {"type": "object"}}),
         ]),
     )
@@ -428,9 +418,11 @@ async fn drops_only_the_unsupported_definition(schema: Value, code: SchemaErrorC
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
+    // A live listing decides the exclusion itself: the unsupported tool is left out and no sibling follows it.
     assert_eq!(names, ["before", "after"]);
-    warnings.assert_any_contains("unsupported");
-    warnings.assert_any_contains(code.as_str());
+    // The reason is the schema: the same document fails to compile with the code this row expects.
+    let err = compile_modern_schema(&schema).expect_err("unsupported schema");
+    assert_eq!(err.code, code);
     peer.close().await;
 }
 
@@ -438,7 +430,7 @@ async fn drops_only_the_unsupported_definition(schema: Value, code: SchemaErrorC
 /// (draft-04 $schema, MCP_SCHEMA_UNSUPPORTED_DIALECT)
 #[tokio::test]
 async fn drops_only_the_unsupported_definition_at_discovery_draft_04_dialect() {
-    drops_only_the_unsupported_definition(
+    drops_only_the_unsupported_definition_at_discovery(
         json!({"$schema": "http://json-schema.org/draft-04/schema#"}),
         SchemaErrorCode::UnsupportedDialect,
     )
@@ -546,7 +538,7 @@ fn tuple_items_compile_under_2019_09_and_the_drafts_but_dependencies_only_under_
 /// (unknown $schema, MCP_SCHEMA_UNSUPPORTED_DIALECT)
 #[tokio::test]
 async fn drops_only_the_unsupported_definition_at_discovery_unknown_dialect() {
-    drops_only_the_unsupported_definition(
+    drops_only_the_unsupported_definition_at_discovery(
         json!({"$schema": "https://example.invalid/dialect"}),
         SchemaErrorCode::UnsupportedDialect,
     )
@@ -557,7 +549,7 @@ async fn drops_only_the_unsupported_definition_at_discovery_unknown_dialect() {
 /// (remote $ref, MCP_SCHEMA_INVALID)
 #[tokio::test]
 async fn drops_only_the_unsupported_definition_at_discovery_remote_ref() {
-    drops_only_the_unsupported_definition(
+    drops_only_the_unsupported_definition_at_discovery(
         json!({"$ref": "https://example.invalid/schema"}),
         SchemaErrorCode::Invalid,
     )
@@ -568,7 +560,11 @@ async fn drops_only_the_unsupported_definition_at_discovery_remote_ref() {
 /// (type: bogus, MCP_SCHEMA_INVALID)
 #[tokio::test]
 async fn drops_only_the_unsupported_definition_at_discovery_bogus_type() {
-    drops_only_the_unsupported_definition(json!({"type": "bogus"}), SchemaErrorCode::Invalid).await;
+    drops_only_the_unsupported_definition_at_discovery(
+        json!({"type": "bogus"}),
+        SchemaErrorCode::Invalid,
+    )
+    .await;
 }
 
 /// 4191-modern-schema-validation.test.ts: "reports the argument path and keyword so the model can correct a
@@ -638,14 +634,15 @@ async fn uses_the_live_modern_era_for_a_pre_upgrade_cache_without_the_modern_fla
     peer.close().await;
 }
 
-/// 4191-modern-schema-validation.test.ts: "drops invalid cached input and output schemas before tool
-/// registration"
+/// senpi#5402 (`5402-lazy-mcp-schema-compilation.test.ts`): "refuses invalid cached input and output schemas on
+/// use without dispatching or losing valid siblings". senpi#7229 removed the earlier "drops invalid cached input
+/// and output schemas before tool registration" case: a cached catalogue is no longer compiled at registration, so
+/// the invalid tools are offered beside their valid sibling and each is refused when it is first used.
 #[tokio::test]
-async fn drops_invalid_cached_input_and_output_schemas_before_tool_registration() {
-    let warnings = Warnings::capture().await;
+async fn refuses_invalid_cached_input_and_output_schemas_on_use_without_losing_valid_siblings() {
     let agent_dir = tempfile::tempdir().expect("agent dir");
     let peer = connect(
-        vec![],
+        vec![json!({"content": [{"type": "text", "text": "valid sibling"}]})],
         Some(vec![json!({"name": "valid", "inputSchema": true})]),
     )
     .await;
@@ -662,16 +659,87 @@ async fn drops_invalid_cached_input_and_output_schemas_before_tool_registration(
         .remove("fixture")
         .expect("Missing cached catalog");
     let entries = cached_entries(&peer, &cached);
-    let names: Vec<String> = definitions(&entries, &peer.root)
-        .into_iter()
-        .map(|tool| tool.name)
-        .collect();
-    assert_eq!(names, ["mcp_fixture_valid"]);
-    for name in ["invalid-input", "invalid-output"] {
-        warnings.assert_any_contains(name);
-    }
-    warnings.assert_any_contains("MCP_SCHEMA_INVALID");
+    let tools = definitions(&entries, &peer.root);
+    // The cached entries keep every tool, and so do the definitions registration builds from them.
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "mcp_fixture_invalid-input",
+            "mcp_fixture_invalid-output",
+            "mcp_fixture_valid"
+        ]
+    );
+    // The invalid input schema is refused where the model's arguments are validated, naming its own code.
+    let invalid_input = tools
+        .iter()
+        .find(|tool| tool.name == "mcp_fixture_invalid-input")
+        .expect("invalid-input");
+    let refused = validate_tool_arguments(invalid_input, &json!({})).expect_err("refused on use");
+    assert!(
+        refused.to_string().contains("MCP_SCHEMA_INVALID"),
+        "{refused}"
+    );
+    // The invalid output schema is refused on first use, before anything reaches the server (upstream
+    // `executeMcpCatalogEntry` throws `McpToolSchemaError` from the output-schema compile).
+    let invalid_output = entries
+        .iter()
+        .find(|entry| entry.tool == "invalid-output")
+        .expect("invalid-output");
+    let refusal = execute_cached_entry(invalid_output, &peer).await;
+    assert!(refusal.is_err(), "{refusal:?}");
+    assert!(
+        peer.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request["method"] != "tools/call"),
+        "a tool whose schema does not compile never reaches the server"
+    );
+    // The valid sibling still executes; only its own call reaches the server.
+    let valid = entries
+        .iter()
+        .find(|entry| entry.tool == "valid")
+        .expect("valid");
+    let result = execute_cached_entry(valid, &peer)
+        .await
+        .expect("execute valid sibling");
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert!(
+        format!("{result:?}").contains("valid sibling"),
+        "{result:?}"
+    );
+    assert_eq!(
+        peer.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "tools/call")
+            .map(|request| request["params"]["name"].clone())
+            .collect::<Vec<_>>(),
+        [json!("valid")],
+        "only the valid sibling is dispatched"
+    );
     peer.close().await;
+}
+
+/// Register and call one cached entry the way a session does: `build_mcp_tool_definitions` then its `execute`.
+async fn execute_cached_entry(
+    entry: &McpToolCatalogEntry,
+    peer: &Peer,
+) -> Result<ToolResult, ToolError> {
+    let profile = definitions(std::slice::from_ref(entry), &peer.root);
+    let tool = profile.first().expect("one definition per entry");
+    (tool.execute)(ToolCall {
+        id: "cached",
+        params: Value::Object(Map::new()),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
 }
 
 /// 4191-modern-schema-validation.test.ts: "refuses a newly invalid current schema without dispatching or
