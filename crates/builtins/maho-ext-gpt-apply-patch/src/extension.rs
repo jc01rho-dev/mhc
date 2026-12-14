@@ -381,6 +381,7 @@ mod tests {
         ] {
             let event = maho_ext_api::ExtensionEvent::ToolResult(maho_ext_api::ToolResultEvent {
                 tool_call_id: "test".into(),
+                parent_tool_call_id: None,
                 tool_name: name.into(),
                 input: Value::Null,
                 content: vec![],

@@ -585,7 +585,11 @@ pub async fn generate_core_route_compaction(
         && crate::openai_remote_model::is_openai_remote_compaction_model(Some(&model))
     {
         'remote: {
-            let auth = match context.model_registry.get_api_key_and_headers(&model).await {
+            let auth = match context
+                .model_registry
+                .get_api_key_and_headers_for_session(&model, context.session_manager.session_id())
+                .await
+            {
                 Ok(auth) => auth,
                 Err(error) => {
                     fallback(Some(&model.id), &error.message);

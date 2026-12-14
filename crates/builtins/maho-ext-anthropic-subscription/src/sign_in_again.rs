@@ -87,17 +87,31 @@ pub fn sign_in_required_accounts(accounts: &[AccountSlot]) -> Vec<SignInRequired
 pub struct ClaudeSignInRequiredError {
     pub account_names: Vec<String>,
     message: String,
+    cause: maho_ai::types::AssistantErrorCause,
 }
 
 impl ClaudeSignInRequiredError {
     pub fn new(required: &[SignInRequired]) -> Self {
+        let account_names = required
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<Vec<_>>();
         Self {
-            account_names: required.iter().map(|entry| entry.name.clone()).collect(),
+            cause: maho_ai::types::AssistantErrorCause::SignInRequired {
+                account_names: account_names.clone(),
+            },
+            account_names,
             message: format!(
                 "authentication_failed: {}",
                 sign_in_required_message(required)
             ),
         }
+    }
+
+    /// The cause the stream stamps on the turn's final message, so a client reads `sign_in_required` with these
+    /// accounts instead of a rejected credential (senpi#7214).
+    pub fn cause(&self) -> maho_ai::types::AssistantErrorCause {
+        self.cause.clone()
     }
 }
 
@@ -150,6 +164,13 @@ mod tests {
             "authentication_failed: Claude sign-in changed. Sign in again with Claude to keep using: old. Run /login anthropic-subscription. Claude sign-in expired. Sign in again with Claude to keep using: gone, broken. Run /login anthropic-subscription."
         );
         assert!(is_sign_in_again_error(Some(&error.to_string())));
+        // The cause travels with the error so a client reads a sign-in requirement, not a rejected credential.
+        assert_eq!(
+            error.cause(),
+            maho_ai::types::AssistantErrorCause::SignInRequired {
+                account_names: vec!["gone".into(), "broken".into(), "old".into()]
+            }
+        );
         assert_eq!(
             crate::errors::classify_sdk_error(&serde_json::json!(error.to_string())).kind,
             crate::errors::SdkErrorKind::AuthError

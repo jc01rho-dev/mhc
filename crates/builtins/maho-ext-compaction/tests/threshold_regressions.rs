@@ -82,6 +82,9 @@ struct Registry {
     replies: Mutex<VecDeque<Reply>>,
     held: Mutex<Option<(AssistantMessageEventStream, Model)>>,
     tool_names: Mutex<Vec<Vec<String>>>,
+    /// Each auth resolution: `Some(session id)` for the session-scoped call, `None` for the
+    /// session-less one.
+    auth_sessions: Mutex<Vec<Option<String>>>,
 }
 
 impl Registry {
@@ -91,7 +94,28 @@ impl Registry {
             replies: Mutex::new(replies.into()),
             held: Mutex::new(None),
             tool_names: Mutex::new(Vec::new()),
+            auth_sessions: Mutex::new(Vec::new()),
         }
+    }
+
+    fn auth(&self, session_id: Option<&str>) -> ExtensionFuture<'_, ResolvedRequestAuth> {
+        lock(&self.order).push("auth-start".into());
+        lock(&self.auth_sessions).push(session_id.map(str::to_owned));
+        Box::pin(async {
+            Ok(ResolvedRequestAuth {
+                ambient: false,
+                auth: maho_ai::models::ProviderAuthResult {
+                    api_key: Some("test-key".into()),
+                    headers: None,
+                    base_url: None,
+                },
+                extra_body: None,
+                upstream_model_id: None,
+                service_tier: None,
+                env: None,
+                request_time_auth: false,
+            })
+        })
     }
 
     /// senpi `releaseStale`: the held summary resolves unless its request was already cancelled.
@@ -133,22 +157,14 @@ impl ModelRegistry for Registry {
         &'a self,
         _: &'a Model,
     ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
-        lock(&self.order).push("auth-start".into());
-        Box::pin(async {
-            Ok(ResolvedRequestAuth {
-                ambient: false,
-                auth: maho_ai::models::ProviderAuthResult {
-                    api_key: Some("test-key".into()),
-                    headers: None,
-                    base_url: None,
-                },
-                extra_body: None,
-                upstream_model_id: None,
-                service_tier: None,
-                env: None,
-                request_time_auth: false,
-            })
-        })
+        self.auth(None)
+    }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        _: &'a Model,
+        session_id: &'a str,
+    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
+        self.auth(Some(session_id))
     }
     fn stream(
         &self,
@@ -730,6 +746,38 @@ async fn synchronously_applies_compaction_via_apply_compaction_in_before_agent_s
         *lock(&order),
         ["auth-start", "apply-called", "hook-returned"]
     );
+}
+
+/// senpi#3924 (speculative.ts `runExtensionCompaction`): the blocking summary authenticates as the
+/// account the calling session's turns use, never through the session-less call.
+#[tokio::test]
+async fn blocking_compaction_summary_authenticates_as_the_calling_session() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let settings = ResolvedCompactionSettings {
+        keep_recent_tokens: 1,
+        reserve_tokens: 100,
+        ..default_settings()
+    };
+    let actions = Arc::new(Actions::new(settings, 190_000, 200_000, Arc::clone(&order)));
+    let session = Arc::new(Session {
+        actions: Arc::clone(&actions),
+        branch: branch(),
+    });
+    let registry = Arc::new(Registry::new(Arc::clone(&order), Vec::new()));
+    let ctx = context(
+        session,
+        Arc::clone(&registry),
+        Some(anthropic_model("claude-sonnet-4-5", 200_000)),
+    );
+    let api = register(no_tools());
+
+    dispatch(&api, before_agent_start(), &ctx).await;
+
+    assert_eq!(
+        *lock(&registry.auth_sessions),
+        [Some("threshold-regressions".to_owned())]
+    );
+    assert_eq!(lock(&actions.applied).len(), 1);
 }
 
 #[tokio::test]

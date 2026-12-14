@@ -268,6 +268,7 @@ pub async fn ensure_outcome(
         })
         .await?;
     let mut startup = Vec::new();
+    let mut presenter_enrollment = None;
     let (pid, reused) = match ensured {
         crate::host_ensure::EnsuredHost::Refused(reason) => {
             return Ok(refusal(
@@ -295,6 +296,18 @@ pub async fn ensure_outcome(
                 ]),
             ));
         }
+        crate::host_ensure::EnsuredHost::EndpointOccupied { detail } => {
+            return Ok(refusal(
+                false,
+                before.as_ref(),
+                serde_json::Map::from_iter([
+                    ("reason".into(), "endpoint_occupied".into()),
+                    ("socket".into(), socket.into()),
+                    ("detail".into(), detail.into()),
+                    ("startup".into(), startup_answer(&timer, &[])),
+                ]),
+            ));
+        }
         crate::host_ensure::EnsuredHost::ForeignWriter(holder) => {
             let error = crate::host_decision::HostEnsureRefusedError::new(
                 socket,
@@ -311,6 +324,7 @@ pub async fn ensure_outcome(
         crate::host_ensure::EnsuredHost::Reused { pid } => (pid, true),
         crate::host_ensure::EnsuredHost::Started(host) => {
             startup = started_startup(host.startup);
+            presenter_enrollment = host.presenter_enrollment;
             (host.child.id().unwrap_or_default(), false)
         }
         crate::host_ensure::EnsuredHost::HandedOff(host) => {
@@ -368,6 +382,11 @@ pub async fn ensure_outcome(
     }
     payload["action"] = ensure_action(reused, before.as_ref(), host.as_ref()).into();
     payload["reused"] = reused.into();
+    // senpi#4532: a fresh launch that relayed a presenter channel says how its enrollment ended; a reuse, and a
+    // launch without an exchange, say nothing.
+    if let Some(enrollment) = presenter_enrollment {
+        payload["presenterEnrollment"] = enrollment.as_str().into();
+    }
     payload["startup"] = startup_answer(&timer, &startup);
     Ok(HostOutcome {
         exit_code: HOST_EXIT_OK,

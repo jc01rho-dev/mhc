@@ -262,6 +262,71 @@ async fn glob_finds_files_by_pattern_and_search_directory() {
 }
 
 #[tokio::test]
+async fn a_walk_from_home_never_enters_a_macos_privacy_protected_folder() {
+    // senpi#7562: a find or grep from the home directory must not read ~/Downloads (TCC prompts the process).
+    let f = Fixture::create();
+    for directory in ["Downloads", "Library/Mail", "projects"] {
+        std::fs::create_dir_all(f.root.join(directory)).unwrap();
+        std::fs::write(f.root.join(directory).join("match.ts"), "needle").unwrap();
+    }
+    let protected = maho_machine_ops::privacy_protected_dirs("darwin", &f.root);
+    let signal = maho_machine_ops::CancellationToken::new();
+
+    let globbed = maho_machine_ops::files::glob::local_glob_guarded(
+        "*.ts", &f.root, None, &signal, &protected,
+    )
+    .await
+    .unwrap();
+    let mut globbed: Vec<String> = globbed
+        .entries
+        .iter()
+        .map(|entry| {
+            entry
+                .path
+                .strip_prefix(&f.root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    globbed.sort();
+    assert_eq!(
+        globbed,
+        ["dir/a.ts".to_owned(), "projects/match.ts".to_owned()]
+    );
+
+    let grepped = maho_machine_ops::files::grep::local_grep_guarded(
+        &f.root, "needle", None, READ_LIMIT, &signal, &protected,
+    )
+    .await
+    .unwrap();
+    let paths: Vec<_> = grepped.matches.iter().map(|row| row.path.clone()).collect();
+    assert_eq!(paths, [f.root.join("projects").join("match.ts")]);
+}
+
+#[tokio::test]
+async fn a_walk_started_inside_a_protected_folder_still_reads_it() {
+    let f = Fixture::create();
+    std::fs::create_dir_all(f.root.join("Downloads")).unwrap();
+    std::fs::write(f.root.join("Downloads").join("match.ts"), "needle").unwrap();
+    let protected = maho_machine_ops::privacy_protected_dirs("darwin", &f.root);
+    let globbed = maho_machine_ops::files::glob::local_glob_guarded(
+        "*.ts",
+        &f.root.join("Downloads"),
+        None,
+        &maho_machine_ops::CancellationToken::new(),
+        &protected,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        globbed.entries.len(),
+        1,
+        "a search started inside one still reads it"
+    );
+}
+
+#[tokio::test]
 async fn read_max_bytes_does_not_apply_to_glob_stat_and_list() {
     let f = Fixture::create();
     let (files, ctx) = (f.ops.files, f.ctx());
@@ -681,4 +746,86 @@ async fn the_secret_outside_the_root_is_never_touched_by_in_root_operations() {
         .await
         .unwrap();
     assert_eq!(text(&f.outside.join("secret.txt")), SECRET_TEXT);
+}
+
+/// The macOS default map (`/etc/auto_master`) answers every trigger it names, and answers each trigger's own
+/// spelling rather than the `/System/Volumes/Data` alias an unmounted `/home` is resolved through (senpi#7557).
+#[test]
+fn the_macos_default_map_answers_every_trigger_it_names() {
+    let view = maho_machine_ops::darwin_default_mount_view();
+    // `/home` is served through the root alias, so the resolved spelling is what an unmounted path answers with.
+    assert_eq!(
+        maho_machine_ops::unmounted_automount_path("/home/user/state", &view),
+        Some("/System/Volumes/Data/home/user/state".to_owned())
+    );
+    // The other two map entries are plain autofs mounts with no alias: their own path is the answer.
+    assert_eq!(
+        maho_machine_ops::unmounted_automount_path("/net/host/share", &view),
+        Some("/net/host/share".to_owned())
+    );
+    assert_eq!(
+        maho_machine_ops::unmounted_automount_path("/Network/Servers", &view),
+        Some("/Network/Servers".to_owned())
+    );
+    // A path the map does not cover is not an automount trigger.
+    assert_eq!(
+        maho_machine_ops::unmounted_automount_path("/Users/someone/state", &view),
+        None
+    );
+}
+
+/// The default map is macOS only: elsewhere no automount is assumed, so nothing is answered before a read
+/// (senpi#7557). This runs on the build platform, so it pins the split without needing a second target.
+#[test]
+fn only_macos_has_a_trigger_view_before_the_first_read() {
+    assert!(maho_machine_ops::default_trigger_view("darwin").is_some());
+    assert!(maho_machine_ops::default_trigger_view("macos").is_some());
+    for platform in ["linux", "windows", "freebsd", "android", "ios"] {
+        assert!(
+            maho_machine_ops::default_trigger_view(platform).is_none(),
+            "{platform} must not assume an automount"
+        );
+    }
+}
+
+/// Before any mount-table read the synchronous answer comes from the default map, and after one it comes from the
+/// settled view (senpi#7557). The path does not exist, so an answer proves the check never statted it: a probe would
+/// report nothing and park the host instead.
+#[tokio::test]
+async fn the_synchronous_answer_uses_the_default_map_then_the_settled_view() {
+    // A view that says `/net` is mounted: after it settles, `/net` is no longer a trigger.
+    let mounted_net = || async {
+        let mut view = maho_machine_ops::darwin_default_mount_view();
+        view.mounts.retain(|entry| entry.mount_point != "/net");
+        view
+    };
+    let _guard = maho_machine_ops::answer_automount_triggers_from(mounted_net, Default::default());
+    let has_default_map = maho_machine_ops::default_trigger_view(std::env::consts::OS).is_some();
+    // Before the read: macOS has the default map so it names `/net` as a trigger; other platforms assume no
+    // automount until a read settles (senpi#7557).
+    assert_eq!(
+        maho_machine_ops::automount_trigger_path_sync("/net/host/share"),
+        if has_default_map {
+            Some("/net/host/share".to_owned())
+        } else {
+            None
+        },
+        "before the first read the answer comes from the platform default, without probing the path"
+    );
+    // One awaited lookup settles the view the synchronous answer then reads.
+    if has_default_map {
+        assert!(
+            maho_machine_ops::automount_trigger_path("/net/host/share")
+                .await
+                .is_some()
+        );
+    } else {
+        // Force a settle on platforms with no default map.
+        let _ = maho_machine_ops::automount_trigger_path("/net/host/share").await;
+    }
+    assert_eq!(
+        maho_machine_ops::automount_trigger_path_sync("/net/host/share"),
+        None,
+        "after the read, the settled view decides and /net is mounted, still without a probe"
+    );
 }

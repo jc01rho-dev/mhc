@@ -119,6 +119,30 @@ impl SessionWorkObligations {
         ObligationToken { id }
     }
 
+    /// senpi `admitExternal` (senpi#7964): retains an external delivery's custody in one step - queued, with its
+    /// payload, and without opening an engine delivery send - so a crash before the entry is written replays it. A
+    /// transcript refusal can make the admission retryable before its ticket is consumed, so the active record for
+    /// the same key keeps its ticket (senpi's `active.find(...).ticketId ?? randomUUID()`). `None` when the record
+    /// could not be persisted yet, which upstream raises as `ExternalCustodyRefused`.
+    pub fn admit_external(&mut self, key: &str, payload: CustodyPayload) -> Option<String> {
+        let existing = self.active().into_iter().find(|r| r.key == key).cloned();
+        let ticket = existing
+            .as_ref()
+            .and_then(|r| r.ticket_id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut record = existing.unwrap_or_else(|| fresh(key, ObligationKind::Background));
+        record.ticket_id = Some(ticket.clone());
+        record.state = State::Queued;
+        record.payload = Some(payload);
+        record.delivery = None;
+        // Upstream's `install(record, true)`: `requirePersistence` makes a refused write throw instead of leaving
+        // the record merely unpersisted, since a ticket nobody can read back after a restart must not be handed out.
+        let id = record.id.clone();
+        self.install(record);
+        self.store.changed();
+        (!self.unpersisted.contains_key(&id)).then_some(ticket)
+    }
+
     pub fn is_delivery_in_flight(&self, record: &WorkCustodyRecord) -> bool {
         if !record.key.starts_with(ENGINE_DELIVERY_KEY_PREFIX) {
             return false;
@@ -551,6 +575,29 @@ mod tests {
         r.settle_run("run");
         assert_eq!(r.admission(&ticket), TicketAdmission::Closed);
         assert_eq!(r.active_count(), 0.);
+    }
+    /// senpi `admitExternal`: a retained external delivery is queued with its payload in one step, keeps its ticket
+    /// when the same key is admitted again (a retry before consumption), and is not an engine send in flight.
+    #[test]
+    fn admitted_external_delivery_is_queued_with_its_ticket() {
+        let (mut r, data) = registry();
+        let ticket = r.admit_external("delivery:notice:n-1", payload()).unwrap();
+        assert_eq!(r.admission(&ticket), TicketAdmission::Admitted);
+        let record = r.active().into_iter().next().expect("record").clone();
+        assert_eq!(record.state, State::Queued);
+        assert_eq!(record.ticket_id.as_deref(), Some(ticket.as_str()));
+        assert!(record.payload.is_some());
+        assert!(!r.is_delivery_in_flight(&record));
+        assert_eq!(
+            r.admit_external("delivery:notice:n-1", payload())
+                .as_deref(),
+            Some(ticket.as_str())
+        );
+        assert_eq!(r.active_count(), 1.);
+        // Persistence is what makes the ticket trustworthy: a refused write reports it as not retained.
+        data.lock().unwrap().fail = true;
+        assert!(r.admit_external("delivery:notice:n-2", payload()).is_none());
+        assert!(!r.persisted());
     }
     #[test]
     fn persistence_failure_preserves_live_work_and_flush_retries() {

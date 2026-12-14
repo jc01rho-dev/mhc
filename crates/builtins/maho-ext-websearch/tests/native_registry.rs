@@ -77,7 +77,7 @@ async fn auto_routes_use_full_models_skip_failed_seen_route_and_prepend_availabl
             fallback_model: None,
         }],
     };
-    let merged = config_with_native_routes(config, Some(&active), Some(&live), None)
+    let merged = config_with_native_routes(config, Some(&active), Some(&live), None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -219,6 +219,7 @@ async fn active_native_route_searches_on_the_chosen_model_with_the_session_fallb
         Some(&session),
         Some(&live),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -231,6 +232,7 @@ async fn active_native_route_searches_on_the_chosen_model_with_the_session_fallb
         config(Some("claude-haiku-4-5")),
         Some(&session),
         Some(&live),
+        None,
         None,
     )
     .await
@@ -304,4 +306,230 @@ async fn login_less_subscription_entry_falls_through_to_the_native_route() {
         1
     );
     assert_eq!(*registry.calls.lock().expect("auth calls"), ["gpt-5"]);
+}
+
+/// Records each auth resolution as (model id, `Some(session id)` for the session-scoped call or
+/// `None` for the session-less one).
+struct SessionRegistry {
+    models: Vec<Model>,
+    calls: std::sync::Mutex<Vec<(String, Option<String>)>>,
+}
+impl SessionRegistry {
+    fn new(models: Vec<Model>) -> Self {
+        Self {
+            models,
+            calls: Default::default(),
+        }
+    }
+    fn record(
+        &self,
+        model: &Model,
+        session_id: Option<&str>,
+    ) -> ExtensionFuture<'_, ResolvedRequestAuth> {
+        self.calls
+            .lock()
+            .expect("auth call recorder lock")
+            .push((model.id.clone(), session_id.map(str::to_owned)));
+        let api_key = format!("{}-key", model.id);
+        Box::pin(async move {
+            Ok(ResolvedRequestAuth {
+                ambient: false,
+                auth: maho_ai::models::ProviderAuthResult {
+                    api_key: Some(api_key),
+                    headers: None,
+                    base_url: None,
+                },
+                extra_body: None,
+                upstream_model_id: None,
+                service_tier: None,
+                env: None,
+                request_time_auth: false,
+            })
+        })
+    }
+    fn calls(&self) -> Vec<(String, Option<String>)> {
+        self.calls.lock().expect("auth call recorder lock").clone()
+    }
+}
+impl ModelRegistry for SessionRegistry {
+    fn get_all(&self) -> Vec<Model> {
+        self.models.clone()
+    }
+    fn get_available(&self) -> Vec<Model> {
+        self.get_all()
+    }
+    fn find(&self, _: &str, _: &str) -> Option<Model> {
+        None
+    }
+    fn has_configured_auth(&self, _: &Model) -> bool {
+        true
+    }
+    fn get_api_key_for_provider<'a>(&'a self, _: &'a str) -> ExtensionFuture<'a, Option<String>> {
+        Box::pin(async { panic!("provider fallback forbidden") })
+    }
+    fn get_api_key_and_headers<'a>(
+        &'a self,
+        model: &'a Model,
+    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
+        self.record(model, None)
+    }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        session_id: &'a str,
+    ) -> ExtensionFuture<'a, ResolvedRequestAuth> {
+        self.record(model, Some(session_id))
+    }
+}
+
+fn session_call(model: &str, session_id: &str) -> (String, Option<String>) {
+    (model.to_owned(), Some(session_id.to_owned()))
+}
+
+/// Upstream `auxiliary-auth-session-slot.test.ts` "native web search resolves its route's key for
+/// the calling session" (senpi#3924).
+#[tokio::test]
+async fn native_web_search_resolves_its_route_key_for_the_calling_session() {
+    let active = model("gpt-5", "api.openai.com");
+    let registry = std::sync::Arc::new(SessionRegistry::new(vec![]));
+    let live: std::sync::Arc<dyn ModelRegistry> = registry.clone();
+    let config = WebsearchConfig {
+        strategy: RoutingStrategy::Priority,
+        fallback: false,
+        auto: true,
+        native_model: None,
+        providers: vec![],
+    };
+
+    let merged = config_with_native_routes(
+        config,
+        Some(&active),
+        Some(&live),
+        None,
+        Some("session-websearch"),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        registry.calls(),
+        [session_call("gpt-5", "session-websearch")]
+    );
+    assert_eq!(
+        merged.providers[0].config.api_key.as_deref(),
+        Some("gpt-5-key")
+    );
+}
+
+/// Upstream `auxiliary-auth-session-slot.test.ts` "web search entries that rely on a Google login
+/// resolve that login's key for the calling session" (senpi#3924).
+#[tokio::test]
+async fn web_search_entries_relying_on_a_google_login_resolve_its_key_for_the_calling_session() {
+    let gemini: Model = serde_json::from_value(serde_json::json!({"id":"gemini-2.5-flash","name":"gemini-2.5-flash","provider":"google","api":"google-generative-ai","baseUrl":"https://generativelanguage.googleapis.com/v1beta","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":4096,"maxTokens":1024})).expect("valid Google login model fixture");
+    let registry = std::sync::Arc::new(SessionRegistry::new(vec![]));
+    let live: std::sync::Arc<dyn ModelRegistry> = registry.clone();
+    let mut google = SearchProviderConfig::new(SearchProvider::Google);
+    google.id = Some("gem".into());
+    let config = WebsearchConfig {
+        strategy: RoutingStrategy::Priority,
+        fallback: false,
+        auto: false,
+        native_model: None,
+        providers: vec![SearchProviderEntry {
+            config: google,
+            priority: None,
+            weight: None,
+            fallback_model: None,
+        }],
+    };
+
+    let resolved =
+        maho_ext_websearch::websearch::session_login_entries::config_with_session_logins(
+            config,
+            Some(&gemini),
+            Some(&live),
+            None,
+            Some("session-login-search"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        registry.calls(),
+        [session_call("gemini-2.5-flash", "session-login-search")]
+    );
+    assert_eq!(
+        resolved.providers[0].config.api_key.as_deref(),
+        Some("gemini-2.5-flash-key")
+    );
+}
+
+/// The tool's own session (upstream `tool.ts` `ctx?.sessionManager?.getSessionId()`): a search
+/// executed with a tool context resolves its native route's key for that context's session.
+#[tokio::test]
+async fn web_search_tool_threads_its_context_session_into_native_route_auth() {
+    struct ToolSession;
+    impl maho_tools::definition::ToolSessionManager for ToolSession {
+        fn session_id(&self) -> &str {
+            "session-tool"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_tools::definition::ToolContext for ToolSession {
+        fn cwd(&self) -> &std::path::Path {
+            std::path::Path::new("/tmp")
+        }
+        fn model(&self) -> Option<&maho_ext_api::Model> {
+            None
+        }
+        fn thinking_level(&self) -> Option<maho_ext_api::ThinkingLevel> {
+            None
+        }
+        fn session_manager(&self) -> &dyn maho_tools::definition::ToolSessionManager {
+            self
+        }
+        fn goal_store_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    let active = model("gpt-5", "api.openai.com");
+    let registry = std::sync::Arc::new(SessionRegistry::new(vec![]));
+    let live: std::sync::Arc<dyn ModelRegistry> = registry.clone();
+    let config = WebsearchConfig {
+        auto: true,
+        fallback: true,
+        strategy: RoutingStrategy::Priority,
+        native_model: None,
+        providers: vec![],
+    };
+    let tool = maho_ext_websearch::websearch::tool::create_web_search_tool_with_registry(
+        std::sync::Arc::new(move || ConfigLoadResult::Ok {
+            config: config.clone(),
+            source: "fixture".into(),
+        }),
+        Some(active),
+        Some(live),
+        Default::default(),
+    );
+    // The first progress update precedes any network call; failing it stops the search there.
+    let result = (tool.execute)(maho_tools::definition::ToolCall {
+        id: "session-route",
+        params: serde_json::json!({"query":"session account"}),
+        signal: Default::default(),
+        context: Some(&ToolSession),
+        on_update: Some(std::sync::Arc::new(|_| {
+            Err(maho_tools::definition::ToolError::Message(
+                "stop before network".into(),
+            ))
+        })),
+    })
+    .await;
+
+    assert!(
+        matches!(result,Err(maho_tools::definition::ToolError::Message(ref message)) if message=="stop before network"),
+        "{result:?}"
+    );
+    assert_eq!(registry.calls(), [session_call("gpt-5", "session-tool")]);
 }
