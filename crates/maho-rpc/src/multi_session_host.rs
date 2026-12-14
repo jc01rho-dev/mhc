@@ -2698,6 +2698,56 @@ impl HostCore {
                     None,
                 );
             }
+            // senpi#7862 `list_background`: the session's live background work as one set. An observing read: it
+            // answers from the fold the session already keeps and never starts or changes work.
+            crate::rpc_types::RpcCommandBody::ListBackground => {
+                let Some(session_id) = command.session_id.clone() else {
+                    self.refuse(
+                        connection,
+                        command.id.clone(),
+                        "list_background",
+                        "invalid_request",
+                        serde_json::json!({"detail": "list_background names a session"}),
+                        None,
+                    );
+                    return Ok(());
+                };
+                let set = {
+                    let registry = self.registry.lock().await;
+                    registry.get(&session_id).map(|entry| {
+                        entry
+                            .runtime
+                            .as_ref()
+                            .map(|runtime| runtime.session().background_set())
+                    })
+                };
+                match set {
+                    // A retained row (an entry the registry holds with no runtime) has no live work yet: the empty
+                    // set is the truth, not an unknown session.
+                    Some(None) => self.success(
+                        connection,
+                        command.id.clone(),
+                        "list_background",
+                        Some(maho_core::background_set::BackgroundSet::default().to_value()),
+                        Some(session_id),
+                    ),
+                    Some(Some(set)) => self.success(
+                        connection,
+                        command.id.clone(),
+                        "list_background",
+                        Some(set.to_value()),
+                        Some(session_id),
+                    ),
+                    None => self.refuse(
+                        connection,
+                        command.id.clone(),
+                        "list_background",
+                        "unknown_session",
+                        serde_json::json!({"detail": "this host has no loaded session under that id"}),
+                        Some(session_id),
+                    ),
+                }
+            }
             crate::rpc_types::RpcCommandBody::RetireSession { durable_session_id } => {
                 let hosted = self.list_rows(true).await;
                 let answer = crate::retire_session::retire_session(
@@ -9879,6 +9929,67 @@ done"#
         assert_eq!(next(&mut owner).await["type"], "agent_end");
         assert!(!core.attachments.lock().unwrap().owns(Some("observer"), "s"));
     }
+    /// senpi#7782 review 2: `list_background` answers three ways and each is its own reply - a loaded session's
+    /// set, a retained row's empty set, and a missing session id or an unknown session's refusal.
+    #[tokio::test]
+    async fn list_background_answers_a_loaded_retained_or_unknown_session() {
+        let core = idle_core();
+        let mut client = peer(&core, "c");
+        // No session id: a refusal naming what is missing, never an empty set for some other session.
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"n","type":"list_background"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let missing = next(&mut client).await;
+        assert_eq!(missing["success"], false, "{missing}");
+        assert_eq!(missing["errorCode"], "invalid_request");
+        assert_eq!(
+            missing["errorData"]["detail"],
+            "list_background names a session"
+        );
+        // A session id no entry holds: the typed unknown-session refusal.
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"u","type":"list_background","sessionId":"rpc-404"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let unknown = next(&mut client).await;
+        assert_eq!(unknown["success"], false, "{unknown}");
+        assert_eq!(unknown["errorCode"], "unknown_session");
+        // A retained row (an entry with no runtime yet) has no live work: the empty set is the truth.
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let handle = {
+            let admission = core
+                .registry
+                .lock()
+                .await
+                .admit_open(profile, false, 0.0)
+                .unwrap();
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!("a new session should be admitted");
+            };
+            handle
+        };
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"r","type":"list_background","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let retained = next(&mut client).await;
+        assert_eq!(retained["success"], true, "{retained}");
+        assert_eq!(
+            retained["data"],
+            serde_json::json!({"items": []}),
+            "a retained row answers the empty set, not a refusal: {retained}"
+        );
+    }
+
     #[tokio::test]
     async fn a_dropped_connection_gives_up_every_attachment_it_held() {
         let core = idle_core();
