@@ -20669,10 +20669,10 @@ fn background_job(id: &str, stopped: &Arc<Mutex<Vec<String>>>) -> maho_ext_api::
         id: id.clone(),
         description: Some(format!("{id} job")),
         stop: Arc::new(
-            move |turn_id: String| -> maho_ext_api::ExtensionFuture<'static, ()> {
+            move |turn_id: Option<String>| -> maho_ext_api::ExtensionFuture<'static, ()> {
                 let (id, stopped) = (id.clone(), Arc::clone(&stopped));
                 Box::pin(async move {
-                    lock(&stopped).push(format!("{id}@{turn_id}"));
+                    lock(&stopped).push(format!("{id}@{}", turn_id.unwrap_or_default()));
                     Ok::<(), maho_ext_api::ExtensionFailure>(())
                 })
             },

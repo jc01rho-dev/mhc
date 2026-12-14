@@ -197,20 +197,32 @@ pub fn record_challenge(server_url: &str, www_authenticate: Option<&str>) {
 
 /// The `scope` an authorization request carries (MCP spec 2026-07-28 scope selection): an explicit `oauth.scopes`
 /// always replaces the server's offer, and without one the protected resource metadata's `scopes_supported` is
-/// requested instead of nothing. `None` sends no `scope` parameter.
+/// requested instead of nothing (senpi#7875). `offline_access` is added on top only when the authorization server
+/// lists it and a refresh token is wanted (senpi#7855 D-10, row 74). `None` sends no `scope` parameter.
 pub fn authorization_scope(provider: &McpOAuthProvider, info: &OAuthServerInfo) -> Option<String> {
+    // An explicit `oauth.scopes` (or a step-up's escalated set) is what the request carries; main's helper adds
+    // `offline_access` to it when the authorization server offers that (senpi#7855 D-10, row 74).
     if let Some(scopes) = provider.effective_scopes() {
-        return Some(scopes.join(" "));
+        return authorization_scope_for(&scopes, &info.authorization_server_metadata);
     }
-    let supported = info
+    // Without one, the protected resource metadata's own `scopes_supported` is requested instead of nothing
+    // (senpi#7875, row 92), again with `offline_access` on top where the server offers it.
+    let resource_scopes = info
         .resource_metadata
         .get("scopes_supported")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|scope| !scope.is_empty())
-        .collect::<Vec<_>>();
-    (!supported.is_empty()).then(|| supported.join(" "))
+        .and_then(Value::as_array)
+        .map(|scopes| {
+            scopes
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|scope| !scope.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        });
+    authorization_scope_for(
+        resource_scopes.as_deref().unwrap_or(&[]),
+        &info.authorization_server_metadata,
+    )
 }
 /// Sets `resource` on a form: replaces the first occurrence in place, drops later duplicates, else appends.
 pub fn add_resource_param(form: &mut Vec<(String, String)>, resource: &str) {
@@ -1015,4 +1027,74 @@ pub fn is_rejected_authorization_code(message: &str) -> bool {
     message.contains("authorization code invalid")
         || (message.contains("authorization code") && message.contains("used"))
         || message.contains("pkce verification failed")
+}
+
+/// The `scope` query value for an interactive authorization request (senpi#7855, D-10): configured/effective
+/// scopes plus `offline_access` only when the authorization server advertises it for a refresh-token grant.
+fn authorization_scope_for(
+    scopes: &[String],
+    authorization_server_metadata: &Value,
+) -> Option<String> {
+    crate::auth::scope::select_authorization_scope(&crate::auth::scope::AuthorizationScopeInput {
+        scopes_supported: Some(scopes),
+        authorization_server_scopes: crate::auth::scope::scopes_supported(
+            authorization_server_metadata,
+        ),
+        refresh_token_grant: true,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scopes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|scope| (*scope).to_owned()).collect()
+    }
+
+    /// senpi#7855 (row 74): the authorization request asks for `offline_access` only when the server offers it,
+    /// so an OpenID Connect style server can issue refresh tokens; the chosen scope is what begin_authorization
+    /// writes into the URL.
+    #[test]
+    fn the_authorization_scope_requests_offline_access_when_the_server_offers_it() {
+        let offering = serde_json::json!({
+            "scopes_supported": ["openid", "offline_access", "profile"]
+        });
+        assert_eq!(
+            authorization_scope_for(&scopes(&["mcp"]), &offering).as_deref(),
+            Some("mcp offline_access")
+        );
+        // Server does not offer offline_access: scope is sent unchanged.
+        let no_offline = serde_json::json!({
+            "scopes_supported": ["openid", "profile"]
+        });
+        assert_eq!(
+            authorization_scope_for(&scopes(&["mcp"]), &no_offline).as_deref(),
+            Some("mcp")
+        );
+        // No scope to send means no scope parameter at all (never send offline_access alone).
+        assert_eq!(authorization_scope_for(&[], &offering), None);
+    }
+
+    /// The selected scope is written into the authorization URL's `scope` query parameter.
+    #[test]
+    fn the_authorization_url_carries_the_selected_scope() {
+        let offering = serde_json::json!({
+            "scopes_supported": ["openid", "offline_access"]
+        });
+        let scope = authorization_scope_for(&scopes(&["mcp"]), &offering).expect("scope");
+        let mut url = url::Url::parse("https://auth.example.test/authorize").expect("url");
+        url.query_pairs_mut().append_pair("scope", &scope);
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == "scope" && v == "mcp offline_access"),
+            "{pairs:?}"
+        );
+    }
 }
