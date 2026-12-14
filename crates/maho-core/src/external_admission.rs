@@ -273,6 +273,16 @@ impl ExternalAdmission {
         if gate["can_admit"] != true {
             return Ok(result("held_draft", l.epoch));
         }
+        // A notice names no turn: refused before any epoch comparison, or a stale `expected_turn_id` would answer
+        // `turn_conflict` instead of the refusal.
+        if input["deliverAs"] == "notice"
+            && (input.get("expected_turn_id").is_some() || input.get("whenIdle").is_some())
+        {
+            return Err(
+                "a \"notice\" never starts or joins a turn: omit expected_turn_id and whenIdle"
+                    .to_owned(),
+            );
+        }
         if input
             .get("expected_turn_id")
             .is_some_and(|e| e.as_u64() != Some(l.epoch))
@@ -280,6 +290,26 @@ impl ExternalAdmission {
             return Ok(result("turn_conflict", l.epoch));
         }
         let busy = busy || l.pending.values().any(|p| p == "start");
+        // A notice takes no turn (senpi#7964): there is no turn to name, start, join or reserve, so no hold or cap keeps
+        // it. It is written into the transcript without a run - at once on an idle session, at the running run's next
+        // tool boundary otherwise - and the next turn, whatever starts it, reads it.
+        if input["deliverAs"] == "notice" {
+            let message = delivery_message(input);
+            l.pending.insert(id.into(), "notice".into());
+            let epoch = l.epoch;
+            drop(l);
+            // senpi's `retain` removes the pending lane when custody refuses: a delivery left pending would be
+            // answered `already_admitted` forever with nothing to write it (senpi#7964).
+            if let Err(error) = deliver(message, "notice") {
+                self.ledger
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .pending
+                    .shift_remove(id);
+                return Err(error);
+            }
+            return Ok(result("queued", epoch));
+        }
         let (kind, lane, pending_lane, held) = if !busy && input["whenIdle"] != "queue" {
             if held_by.is_empty() {
                 ("started", "start", "start", false)
@@ -501,14 +531,16 @@ impl ExternalAdmission {
             }
         }
     }
-    /// Cleared carriers are no longer held; custody not yet enqueued for recovery still owns its delivery.
+    /// Cleared carriers are no longer held; custody not yet enqueued for recovery still owns its delivery, and a
+    /// notice is in no queue a clear empties: it is still written, so it stays held until then (senpi#7964).
     pub fn drop_queued(&self) {
         self.release_restored();
         let mut l = self
             .ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        l.pending.retain(|_, lane| lane == "start");
+        l.pending
+            .retain(|_, lane| lane == "start" || lane == "notice");
     }
 }
 pub fn delivery_message(input: &Value) -> Value {
@@ -537,6 +569,21 @@ pub fn ledger_lane_for_kind(kind: &str) -> &'static str {
     }
 }
 
+/// A notice delivery (senpi#7964): written into the transcript without a turn, never run as a turn's input. The
+/// message may come back from durable custody on disk, so only its own details decide.
+pub fn is_notice_delivery(message: &serde_json::Value) -> bool {
+    message["customType"] == SESSION_CONTROL_DELIVERY_TYPE
+        && is_session_control_delivery_details(&message["details"])
+        && message["details"]["deliverAs"] == "notice"
+}
+
+/// As [`is_notice_delivery`] over a carrier's typed parts.
+pub fn is_notice_delivery_typed(custom_type: &str, details: Option<&serde_json::Value>) -> bool {
+    custom_type == SESSION_CONTROL_DELIVERY_TYPE
+        && details.is_some_and(|details| {
+            is_session_control_delivery_details(details) && details["deliverAs"] == "notice"
+        })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +602,35 @@ mod tests {
 #[cfg(test)]
 mod delivery_tests {
     use super::*;
+    /// senpi#7964: a notice whose custody refused is not left pending, so the sender's retry is admitted again
+    /// instead of being answered `already_admitted` with nothing left to write it.
+    #[test]
+    fn a_refused_notice_retention_leaves_no_pending_lane() {
+        let admission = ExternalAdmission::default();
+        let input = json!({"delivery_id":"n-1","text":"hi","deliverAs":"notice"});
+        assert_eq!(
+            admission
+                .admit(&input, &json!({}), false, |_, _| Err(
+                    "Could not retain delivery: write refused".into()
+                ))
+                .expect_err("refused"),
+            "Could not retain delivery: write refused"
+        );
+        assert_eq!(
+            admission.list(),
+            json!({"pending": [], "emitted": []}),
+            "no pending lane survives the refusal"
+        );
+        assert_eq!(
+            admission
+                .admit(&input, &json!({}), false, |_, lane| {
+                    assert_eq!(lane, "notice");
+                    Ok(())
+                })
+                .expect("retry")["kind"],
+            "queued"
+        );
+    }
     #[test]
     fn input_holds_fence_delivery_and_epoch_conflicts_do_not_enqueue() {
         let admission = ExternalAdmission::default();

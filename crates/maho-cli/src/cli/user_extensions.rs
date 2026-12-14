@@ -104,7 +104,7 @@ pub(super) fn is_native_extension_path(path: &str) -> bool {
 fn native_resolution(path: &str) -> NativeResolution {
     let file = Path::new(path);
     if std::fs::read_to_string(file)
-        .is_ok_and(|content| maho_core::generated_shim_banner::has_generated_shim_banner(&content))
+        .is_ok_and(|content| maho_core::generated_shim_banner::is_generated_shim(&content))
     {
         return NativeResolution::Provided;
     }

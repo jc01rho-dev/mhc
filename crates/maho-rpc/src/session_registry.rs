@@ -199,6 +199,13 @@ impl RpcSessionRegistry {
             .filter(|entry| !entry.speculative)
             .count()
     }
+    /// senpi `reserveHandle`: a handle a dormant row is listed under, distinct from every open entry's. The entry
+    /// it names later is the one an open of the same path creates, so a client that listed a parked session keeps
+    /// the handle it listed.
+    pub fn reserve_handle(&mut self) -> String {
+        self.next_handle += 1;
+        format!("rpc-{}", self.next_handle)
+    }
     fn size_changed(&self) {
         if let Some(hook) = &self.on_size_change {
             hook(self.size());
@@ -456,10 +463,23 @@ impl RpcSessionRegistry {
     }
     pub fn admit_open_with_policy(
         &mut self,
+        profile: RpcSessionLaunchProfile,
+        retain: bool,
+        now: f64,
+        attach_only: bool,
+    ) -> Result<OpenAdmission, RpcSessionRegistryError> {
+        self.admit_open_under_handle(profile, retain, now, attach_only, None)
+    }
+    /// [`Self::admit_open_with_policy`] with the handle the new entry takes chosen by the caller: a wake of a dormant
+    /// row opens under the handle that row was listed with, so the session a client listed keeps its handle
+    /// (senpi `openUnderDormantHandle`). `None` allocates one, as every other open does.
+    pub fn admit_open_under_handle(
+        &mut self,
         mut profile: RpcSessionLaunchProfile,
         retain: bool,
         now: f64,
         attach_only: bool,
+        reserved_handle: Option<String>,
     ) -> Result<OpenAdmission, RpcSessionRegistryError> {
         validate_profile_paths(&profile)?;
         if let Some(path) = &profile.session_path {
@@ -561,7 +581,7 @@ impl RpcSessionRegistry {
             }
         }
         self.next_handle += 1;
-        let handle = format!("rpc-{}", self.next_handle);
+        let handle = reserved_handle.unwrap_or_else(|| format!("rpc-{}", self.next_handle));
         let opening = crate::session_registry_opening::build_opening_entry(
             crate::session_registry_opening::OpeningInput {
                 profile: &profile,
@@ -734,8 +754,8 @@ impl RpcSessionRegistry {
             if let Some(path)=&entry.session_path{row["sessionPath"]=path.clone().into();}
             if let Some(name)=entry.runtime.as_ref().and_then(|runtime|runtime.session().session_name()){row["name"]=name.into();}
             if let Some(runtime)=&entry.runtime && runtime.session().is_streaming() && let Some(wait)=runtime.session().retry_wait() && let Ok(redacted)=serde_json::to_value(maho_core::retry_wait::redacted_retry_wait(&wait)){row["waiting"]=redacted;}
-            // senpi#7583: a paused session reports why, since when, and how many peer deliveries wait behind the hold.
-            if let Some(runtime)=&entry.runtime && let Some(hold)=crate::session_status_source::live_row_hold(runtime.session()) && let Ok(value)=serde_json::to_value(&hold){row["hold"]=value;}
+            // senpi#7583/#8017: a paused session reports why, since when, and how many peer deliveries wait behind the hold.
+            if let Some(runtime)=&entry.runtime && let Some(hold)=crate::session_row_hold::live_row_hold(runtime.session()){row["hold"]=hold;}
             if include_workers{row["context"]=serde_json::Value::Object(crate::session_context_patch::published_session_context(&entry.identity.context,entry.context_overlay.as_ref()));}
             row
         }).collect()

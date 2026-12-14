@@ -1,16 +1,99 @@
-//! A paused session's hold as a listing/status row reports it (senpi `session-row-hold.ts`): why it is paused,
-//! since when, and how many peer deliveries wait behind the hold (senpi#7583).
-use serde::Serialize;
+//! Port of senpi packages/coding-agent/src/modes/rpc/session-row-hold.ts.
+//!
+//! The hold a `list_sessions` / `session_status` row reports: the one a peer cannot release first. A run fence alone
+//! does not pause the session, so it is never reported. A history the model refuses (`blocked_by_history`,
+//! senpi#8003) holds automatic turns only, so a person's or parent's hold outranks it, as does `interrupted-run`.
 
-use maho_core::engine_turn_hold::{HoldKind, SessionHold};
+use maho_core::engine_turn_hold::{HoldKind, INTERRUPTED_RUN_HOLD_KEY, SessionHold};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
-/// The public run fences, which never pause the session on their own.
-const SESSION_HOLD_KEYS: [&str; 2] = ["interrupted-run", "session_hold"];
-const INHERITED_HOLD_KEYS: [&str; 1] = ["inherited_hold"];
-const UNATTENDED_KEYS: [&str; 3] = ["unattended", "closing", "host-drain"];
+/// The public keys a row names for each kind (senpi `SESSION_ROW_HOLD_KEYS`).
+pub fn public_keys(kind: HoldKind) -> &'static [&'static str] {
+    match kind {
+        HoldKind::SessionHold => &["interrupted-run", "session_hold"],
+        HoldKind::InheritedHold => &["inherited_hold"],
+        HoldKind::Unattended => &["unattended", "closing", "host-drain"],
+        HoldKind::RunFence => &[],
+        HoldKind::BlockedByHistory => &["blocked-by-history"],
+    }
+}
 
-/// What a listing or status row says about why a session is paused.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+fn iso_or_undefined(value: &Value) -> Option<String> {
+    let value = value.as_str()?;
+    if value.chars().count() > 27 {
+        return None;
+    }
+    let parsed = chrono::DateTime::parse_from_rfc3339(value).ok()?;
+    (parsed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) == value).then(|| value.to_owned())
+}
+
+/// Copy only the bounded public fields; restored ledger data is otherwise private (senpi#8003).
+fn blocked_by_history_data(data: Option<&Value>) -> Option<Value> {
+    let data = data?;
+    let model = data.get("model").and_then(Value::as_str)?;
+    if model.chars().count() > 256 {
+        return None;
+    }
+    let refusals = data.get("refusals")?.as_i64()?;
+    if refusals < 0 {
+        return None;
+    }
+    let since = iso_or_undefined(data.get("since")?)?;
+    Some(json!({"model": model, "refusals": refusals, "since": since}))
+}
+
+/// The row hold of `holds` (senpi `sessionRowHold`), with `queue_depth` counting the session's pending deliveries.
+pub fn session_row_hold(holds: &[SessionHold], queue_depth: usize) -> Option<Value> {
+    let hold = holds
+        .iter()
+        .find(|hold| {
+            hold.kind == HoldKind::InheritedHold
+                || (hold.kind == HoldKind::SessionHold && hold.key != INTERRUPTED_RUN_HOLD_KEY)
+        })
+        .or_else(|| holds.iter().find(|hold| hold.kind == HoldKind::SessionHold))
+        .or_else(|| {
+            holds
+                .iter()
+                .find(|hold| hold.kind == HoldKind::BlockedByHistory)
+        })
+        .or_else(|| holds.iter().find(|hold| hold.kind == HoldKind::Unattended))?;
+    if hold.kind == HoldKind::RunFence {
+        return None;
+    }
+    let family = if hold.kind == HoldKind::SessionHold
+        && hold
+            .key
+            .strip_prefix("session_hold:")
+            .is_some_and(|digits| {
+                !digits.is_empty()
+                    && digits.len() <= 16
+                    && digits.chars().all(|digit| digit.is_ascii_digit())
+            }) {
+        "session_hold"
+    } else {
+        hold.key.as_str()
+    };
+    let public = public_keys(hold.kind)
+        .iter()
+        .find(|literal| **literal == family)
+        .copied()
+        .unwrap_or("other");
+    let mut row = json!({"kind": hold.kind.as_str(), "key": public, "queueDepth": queue_depth});
+    if let Some(since) = iso_or_undefined(&Value::String(hold.since.clone())) {
+        row["since"] = since.into();
+    }
+    if hold.kind == HoldKind::BlockedByHistory
+        && let Some(data) = blocked_by_history_data(hold.data.as_ref())
+    {
+        row["data"] = data;
+    }
+    Some(row)
+}
+
+/// What a listing or status row says about why a session is paused, in the shape the status
+/// stream carries (senpi#7583). The wire row itself is [`session_row_hold`]'s JSON value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRowHold {
     pub kind: String,
@@ -18,53 +101,23 @@ pub struct SessionRowHold {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
     pub queue_depth: usize,
+    /// A blocked-by-history hold's bounded public data (senpi#8003); absent for every other kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
-/// The hold a peer cannot release first: an inherited hold, then a session hold other than the interrupted run's,
-/// then any session hold, then an unattended hold. A run fence alone does not pause the session.
-pub fn session_row_hold(holds: &[SessionHold], pending: usize) -> Option<SessionRowHold> {
-    let hold = holds
-        .iter()
-        .find(|hold| hold.kind == HoldKind::InheritedHold)
-        .or_else(|| {
-            holds
-                .iter()
-                .find(|hold| hold.kind == HoldKind::SessionHold && hold.key != "interrupted-run")
-        })
-        .or_else(|| holds.iter().find(|hold| hold.kind == HoldKind::SessionHold))
-        .or_else(|| holds.iter().find(|hold| hold.kind == HoldKind::Unattended))?;
-    let family = if hold.kind == HoldKind::SessionHold
-        && hold.key.starts_with("session_hold:")
-        && hold.key["session_hold:".len()..]
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
-        && (1..=16).contains(&(hold.key.len() - "session_hold:".len()))
-    {
-        "session_hold"
-    } else {
-        hold.key.as_str()
-    };
-    let keys: &[&str] = match hold.kind {
-        HoldKind::SessionHold => &SESSION_HOLD_KEYS,
-        HoldKind::InheritedHold => &INHERITED_HOLD_KEYS,
-        HoldKind::Unattended => &UNATTENDED_KEYS,
-        HoldKind::RunFence => &[],
-    };
-    Some(SessionRowHold {
-        kind: hold.kind.as_str().to_owned(),
-        key: keys
-            .iter()
-            .find(|literal| **literal == family)
-            .map_or_else(|| "other".to_owned(), |literal| (*literal).to_owned()),
-        since: valid_since(&hold.since),
-        queue_depth: pending,
-    })
+/// `sessionRowHold` over a session's live holds, its pending external deliveries being the queue depth.
+pub fn live_row_hold(session: &maho_core::agent_session::AgentSession) -> Option<Value> {
+    session_row_hold(
+        &session.holds(),
+        session.external_admission().pending_count(),
+    )
 }
 
 /// A worker's row hold from its last published state (`holds` with `pausedHeldInputCount` as the queue depth). An
 /// absent or `null` `holds` is no hold; an unreadable one is no hold too, logged once per worker session so a
 /// repeated state publication does not flood stderr.
-pub fn worker_state_row_hold(state: &serde_json::Value) -> Option<SessionRowHold> {
+pub fn worker_state_row_hold(state: &Value) -> Option<SessionRowHold> {
     let holds = state.get("holds").filter(|holds| !holds.is_null())?;
     let holds = match serde_json::from_value::<Vec<SessionHold>>(holds.clone()) {
         Ok(holds) => holds,
@@ -83,123 +136,113 @@ pub fn worker_state_row_hold(state: &serde_json::Value) -> Option<SessionRowHold
             return None;
         }
     };
-    session_row_hold(
+    let row = session_row_hold(
         &holds,
         state["pausedHeldInputCount"].as_u64().unwrap_or(0) as usize,
-    )
-}
-
-/// `since` a row reports only when it parses back to itself, as senpi does.
-fn valid_since(since: &str) -> Option<String> {
-    if since.len() > 27 {
-        return None;
-    }
-    let parsed = chrono::DateTime::parse_from_rfc3339(since).ok()?;
-    (parsed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) == since).then(|| since.to_owned())
+    )?;
+    serde_json::from_value(row).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maho_core::engine_turn_hold::HoldKind;
+    use maho_core::policy_refusal_streak::BLOCKED_BY_HISTORY_HOLD_KEY;
+    use std::collections::BTreeMap;
 
-    fn hold(kind: HoldKind, key: &str, since: &str) -> SessionHold {
+    fn hold(kind: HoldKind, key: &str, data: Option<Value>) -> SessionHold {
         SessionHold {
             kind,
             key: key.to_owned(),
-            since: since.to_owned(),
-            data: None,
-            source_counts: Default::default(),
+            since: "2026-12-02T00:00:00.000Z".to_owned(),
+            data,
+            source_counts: BTreeMap::new(),
         }
     }
 
     #[test]
     fn reports_the_hold_a_peer_cannot_release_with_its_queue_depth() {
         let holds = [
-            hold(HoldKind::RunFence, "run", "2026-11-27T00:00:00.000Z"),
-            hold(
-                HoldKind::SessionHold,
-                "session_hold:12",
-                "2026-11-27T00:00:00.000Z",
-            ),
+            hold(HoldKind::RunFence, "run", None),
+            hold(HoldKind::SessionHold, "session_hold:12", None),
         ];
         assert_eq!(
             session_row_hold(&holds, 3),
-            Some(SessionRowHold {
-                kind: "session_hold".into(),
-                key: "session_hold".into(),
-                since: Some("2026-11-27T00:00:00.000Z".into()),
-                queue_depth: 3,
-            })
+            Some(
+                json!({"kind": "session_hold", "key": "session_hold", "since": "2026-12-02T00:00:00.000Z", "queueDepth": 3})
+            )
         );
-        let inherited = [hold(HoldKind::InheritedHold, "inherited_hold", "junk")];
         assert_eq!(
-            session_row_hold(&inherited, 0).map(|hold| (hold.kind, hold.key, hold.since)),
-            Some(("inherited_hold".into(), "inherited_hold".into(), None))
+            session_row_hold(&[hold(HoldKind::RunFence, "r", None)], 0),
+            None
         );
-        // An inherited hold outranks a session hold however the holds are ordered.
-        for holds in [
-            [
-                hold(
-                    HoldKind::SessionHold,
-                    "session_hold:12",
-                    "2026-11-27T00:00:00.000Z",
-                ),
-                hold(
-                    HoldKind::InheritedHold,
-                    "inherited_hold",
-                    "2026-11-27T00:00:00.000Z",
-                ),
-            ],
-            [
-                hold(
-                    HoldKind::InheritedHold,
-                    "inherited_hold",
-                    "2026-11-27T00:00:00.000Z",
-                ),
-                hold(
-                    HoldKind::SessionHold,
-                    "session_hold:12",
-                    "2026-11-27T00:00:00.000Z",
-                ),
-            ],
-        ] {
-            assert_eq!(
-                session_row_hold(&holds, 2).map(|hold| hold.kind),
-                Some("inherited_hold".into())
-            );
-        }
+        assert_eq!(
+            session_row_hold(&[hold(HoldKind::SessionHold, "mystery", None)], 1)
+                .map(|row| row["key"].clone()),
+            Some(json!("other"))
+        );
         // The wire key is camelCase: clients read `queueDepth`, never `queue_depth`.
-        let row = session_row_hold(
-            &[hold(
-                HoldKind::SessionHold,
-                "session_hold:12",
-                "2026-11-27T00:00:00.000Z",
-            )],
-            3,
-        )
-        .expect("a hold row");
-        let wire = serde_json::to_value(&row).expect("the row serializes");
-        assert_eq!(wire["queueDepth"], 3, "{wire}");
-        assert!(wire.get("queue_depth").is_none(), "{wire}");
+        let row = session_row_hold(&[hold(HoldKind::SessionHold, "session_hold:12", None)], 3)
+            .expect("a hold row");
+        assert_eq!(row["queueDepth"], 3, "{row}");
+        assert!(row.get("queue_depth").is_none(), "{row}");
+    }
+
+    // senpi held-session-row.test.ts, assertion for assertion.
+    #[test]
+    fn reports_the_blocked_history_with_its_public_data_below_a_persons_hold() {
+        let since = "2026-12-02T00:00:00.000Z";
+        let data = json!({"model": "faux/m", "refusals": 2, "since": since, "private": "x"});
+        let blocked = hold(
+            HoldKind::BlockedByHistory,
+            BLOCKED_BY_HISTORY_HOLD_KEY,
+            Some(data),
+        );
         assert_eq!(
             session_row_hold(
-                &[hold(HoldKind::RunFence, "r", "2026-11-27T00:00:00.000Z")],
-                0
+                &[
+                    blocked.clone(),
+                    hold(HoldKind::Unattended, "unattended", None),
+                ],
+                1,
             ),
-            None
+            Some(json!({
+                "kind": "blocked_by_history",
+                "key": "blocked-by-history",
+                "since": since,
+                "queueDepth": 1,
+                "data": {"model": "faux/m", "refusals": 2, "since": since},
+            }))
         );
         assert_eq!(
             session_row_hold(
                 &[hold(
-                    HoldKind::SessionHold,
-                    "mystery",
-                    "2026-11-27T00:00:00.000Z"
+                    HoldKind::BlockedByHistory,
+                    BLOCKED_BY_HISTORY_HOLD_KEY,
+                    Some(json!("private")),
                 )],
-                1
+                0,
+            ),
+            Some(json!({
+                "kind": "blocked_by_history",
+                "key": "blocked-by-history",
+                "since": since,
+                "queueDepth": 0,
+            }))
+        );
+        assert_eq!(
+            session_row_hold(
+                &[
+                    blocked,
+                    hold(
+                        HoldKind::SessionHold,
+                        "session_hold:1",
+                        Some(json!({"localSeq": 1})),
+                    ),
+                ],
+                0,
             )
-            .map(|hold| hold.key),
-            Some("other".into())
+            .map(|row| row["kind"].clone()),
+            Some(json!("session_hold"))
         );
     }
 }

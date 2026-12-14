@@ -199,7 +199,10 @@ fn package_entries_map_to_their_port_beside_the_builtin_and_generated_shims_are_
     let shim = root.path().join("diff.js");
     std::fs::write(
         &shim,
-        maho_core::generated_shim_banner::generated_shim_banner(),
+        format!(
+            "{}export {{ default }} from \"builtin:diff\";\n",
+            maho_core::generated_shim_banner::generated_shim_banner()
+        ),
     )
     .expect("shim");
     let omo_shim = root.path().join("tps.js");
