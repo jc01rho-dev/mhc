@@ -94,6 +94,12 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
 
 pub async fn run(mut parsed: Args) -> Result<(), String> {
     super::setup::register_builtin_apis();
+    // senpi#7901: read the launch's engine-only names once, before this process can start any child, so
+    // every spawn path here withholds them. The first registration wins, as in senpi's shared registry.
+    {
+        let (names, active) = maho_core::engine_only_env::launch_engine_only_env();
+        maho_process_env::env_scrub::set_engine_only_env(names, active);
+    }
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
     // senpi#7556: a stdio RPC client sees nothing until startup ends, so a stall names its last phase on

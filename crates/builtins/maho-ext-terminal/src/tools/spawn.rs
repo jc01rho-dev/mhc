@@ -63,7 +63,20 @@ fn command_options_for_shell(
     options.env = maho_core::utils::shell::get_shell_env()
         .into_iter()
         .collect();
+    // senpi#7901: a native PTY backend starts its child from the real process environment, so an absent env
+    // entry is not enough - every name the launch declared engine-only is unset explicitly.
+    let engine_only = maho_tools::env_scrub::engine_only_names();
+    withhold_engine_only_env(&mut options, &engine_only);
     Ok((options, use_stdin.then(|| format!("{command}\n"))))
+}
+
+/// Unsets every engine-only name the launch declared in a PTY child (`PtySessionOptions::env_remove`), so a
+/// backend that merges overrides over the host environment still withholds them (senpi#7901: senpi hands its
+/// native addon `null` for exactly this). A no-op when the launch declared none.
+pub fn withhold_engine_only_env(options: &mut maho_pty::PtySessionOptions, names: &[String]) {
+    for name in names {
+        options.env_remove.push(name.clone());
+    }
 }
 pub fn describe_exit(exit: Option<&PtyExit>) -> Option<String> {
     let exit = exit?;
@@ -122,6 +135,19 @@ mod tests {
         assert!(path.split(delimiter).any(|entry| entry == bin));
         Ok(())
     }
+    /// senpi#7901: a native PTY backend builds its child from the real process environment, so withholding a
+    /// name from the options' env map cannot unset it; the options must also name it for removal.
+    #[test]
+    fn an_engine_only_name_is_removed_from_the_pty_child() {
+        let mut options = maho_pty::PtySessionOptions::new("/bin/sh".to_owned());
+        withhold_engine_only_env(&mut options, &["X_SECRET_SOCKET".to_owned()]);
+        assert_eq!(options.env_remove, ["X_SECRET_SOCKET".to_owned()]);
+        // A launch that declared nothing leaves the child's environment alone.
+        let mut untouched = maho_pty::PtySessionOptions::new("/bin/sh".to_owned());
+        withhold_engine_only_env(&mut untouched, &[]);
+        assert!(untouched.env_remove.is_empty());
+    }
+
     #[test]
     fn legacy_wsl_bash_uses_stdin_transport() -> std::io::Result<()> {
         let shell = maho_tools::shell::shell_config_for_path("C:\\Windows\\System32\\bash.exe");

@@ -30,6 +30,20 @@ pub fn scrub_host_env(
     }
 }
 
+/// senpi#7901: removes the launch's engine-only names from a kernel's inherited environment, whatever the
+/// caller's `env_passthrough` setting. A no-op when `names` is empty (a launch that declared none).
+pub fn withhold_engine_only_env(
+    env: &mut std::collections::HashMap<String, String>,
+    names: &[String],
+) {
+    if names.is_empty() {
+        return;
+    }
+    let mut withheld: std::collections::BTreeMap<_, _> = env.drain().collect();
+    maho_process_env::env_scrub::withhold_names(&mut withheld, names);
+    env.extend(withheld);
+}
+
 pub fn error_from_bridge(error: &Value) -> ProcessError {
     ProcessError::WorkerFailure {
         message: error["message"]
@@ -137,6 +151,8 @@ impl WorkerHost {
                 maho_ext_api::process_env::vars(),
             );
         scrub_host_env(&mut env, env_passthrough);
+        // senpi#7901: an eval kernel and its children never inherit a name the launch declared engine-only.
+        withhold_engine_only_env(&mut env, &maho_process_env::env_scrub::engine_only_names());
         let process = SubprocessProcess::spawn("bun", &args, cwd, &env)?;
         Ok(Self { mode, process })
     }
