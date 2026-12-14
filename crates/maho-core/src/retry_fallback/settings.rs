@@ -6,8 +6,13 @@ pub type FallbackChains = IndexMap<String, Vec<String>>;
 pub const DEFAULT_HINTED_WAIT_CAP_MS: f64 = 300_000.0;
 pub const DEFAULT_PROBE_BACK_MAX_MS: f64 = 3_600_000.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// When a fallback ends. `Turn` (default): with its turn, so the next turn starts on the chosen model
+/// (senpi#7989). `CooldownExpiry` and `Never` opt into staying: until the primary's cooldown expires
+/// (billing pins hold), or until the user changes models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FallbackRevertPolicy {
+    #[default]
+    Turn,
     CooldownExpiry,
     Never,
 }
@@ -51,14 +56,13 @@ pub fn resolve_retry_fallback_settings(settings: Option<&Value>) -> ResolvedRetr
             .and_then(Value::as_bool)
             .unwrap_or(true),
         chains,
-        revert_policy: if settings
+        revert_policy: match settings
             .and_then(|s| s.get("fallbackRevertPolicy"))
             .and_then(Value::as_str)
-            == Some("never")
         {
-            FallbackRevertPolicy::Never
-        } else {
-            FallbackRevertPolicy::CooldownExpiry
+            Some("never") => FallbackRevertPolicy::Never,
+            Some("cooldown-expiry") => FallbackRevertPolicy::CooldownExpiry,
+            _ => FallbackRevertPolicy::Turn,
         },
     }
 }
@@ -138,6 +142,26 @@ mod tests {
         let resolved = resolve_retry_fallback_settings(Some(&settings));
         assert!(!resolved.model_fallback);
         assert_eq!(resolved.revert_policy, FallbackRevertPolicy::Never);
+    }
+    /// senpi settings.ts `resolveRetryFallbackSettings`: `turn` is the default, both staying policies remain
+    /// opt-ins, and an unrecognized value falls back to the default (senpi#7989).
+    #[test]
+    fn the_revert_policy_defaults_to_turn_and_keeps_both_staying_opt_ins() {
+        let resolve = |value: Value| {
+            resolve_retry_fallback_settings(Some(&json!({"fallbackRevertPolicy":value})))
+                .revert_policy
+        };
+        assert_eq!(
+            resolve_retry_fallback_settings(None).revert_policy,
+            FallbackRevertPolicy::Turn
+        );
+        assert_eq!(resolve(json!("turn")), FallbackRevertPolicy::Turn);
+        assert_eq!(
+            resolve(json!("cooldown-expiry")),
+            FallbackRevertPolicy::CooldownExpiry
+        );
+        assert_eq!(resolve(json!("never")), FallbackRevertPolicy::Never);
+        assert_eq!(resolve(json!("cooldo")), FallbackRevertPolicy::Turn);
     }
     #[test]
     fn invalid_hint_order_resets_both_thresholds() {
