@@ -448,6 +448,7 @@ fn result_event() -> ToolResultEvent {
     ToolResultEvent {
         tool_name: "bash".into(),
         tool_call_id: "call".into(),
+        parent_tool_call_id: None,
         input: JsonValue::Null,
         content: vec![ToolContent::text("base")],
         details: None,
@@ -1049,6 +1050,352 @@ async fn session_before_last_non_cancel_result_wins() {
     };
     assert_eq!(result.reason.as_deref(), Some("b"));
 }
+#[tokio::test]
+async fn a_reported_tool_result_runs_only_the_matching_tool_result_handlers() {
+    // senpi#7232: a tool reports work it already did; the handlers run for it as for a real call's result, under
+    // the id `<calling id>/reported-<n>`, and no tool_call handler is asked.
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let recorder = {
+        let seen = Arc::clone(&seen);
+        move |kind: EventKind| -> ExtensionHandler {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |event, _| {
+                let seen = Arc::clone(&seen);
+                let kind = kind;
+                Box::pin(async move {
+                    match event {
+                        ExtensionEvent::ToolResult(result) if kind == EventKind::ToolResult => {
+                            seen.lock().unwrap().push((
+                                result.tool_call_id.clone(),
+                                result.input["path"].as_str().unwrap_or_default().into(),
+                            ));
+                            Ok(EventResult::ToolResult(ToolResultEventResult {
+                                is_error: Some(false),
+                                ..Default::default()
+                            }))
+                        }
+                        ExtensionEvent::ToolCall(_) => {
+                            seen.lock()
+                                .unwrap()
+                                .push(("tool_call".into(), String::new()));
+                            Ok(EventResult::None)
+                        }
+                        _ => Ok(EventResult::None),
+                    }
+                })
+            })
+        }
+    };
+    let mut runner = runner(vec![
+        extension("a", EventKind::ToolResult, recorder(EventKind::ToolResult)),
+        extension("b", EventKind::ToolCall, recorder(EventKind::ToolCall)),
+    ]);
+    let outcome = report_tool_result_with(
+        &mut runner,
+        "call-7",
+        1,
+        ReportedToolResult {
+            tool_name: "write".into(),
+            input: serde_json::json!({ "path": "notes.md" }),
+            content: vec![ToolContent::text("wrote notes.md")],
+            details: None,
+            is_error: false,
+        },
+    )
+    .await;
+
+    assert_eq!(outcome.tool_call_id, "call-7/reported-1");
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("call-7/reported-1".to_owned(), "notes.md".to_owned())],
+        "no tool_call handler runs for a reported result"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_reported_tool_result_handler_is_listed_and_the_others_still_run() {
+    let ran: Arc<Mutex<Vec<String>>> = Arc::default();
+    let failing: ExtensionHandler = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_, _| {
+            let ran = Arc::clone(&ran);
+            Box::pin(async move {
+                ran.lock().unwrap().push("failing".into());
+                Err(ExtensionFailure::new("handler exploded"))
+            })
+        })
+    };
+    let succeeding: ExtensionHandler = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_, _| {
+            let ran = Arc::clone(&ran);
+            Box::pin(async move {
+                ran.lock().unwrap().push("succeeding".into());
+                Ok(EventResult::None)
+            })
+        })
+    };
+    let mut runner = runner(vec![
+        extension("a", EventKind::ToolResult, failing),
+        extension("b", EventKind::ToolResult, succeeding),
+    ]);
+    let outcome = report_tool_result_with(
+        &mut runner,
+        "call-8",
+        1,
+        ReportedToolResult {
+            tool_name: "write".into(),
+            input: serde_json::json!({}),
+            content: vec![ToolContent::text("wrote")],
+            details: None,
+            is_error: false,
+        },
+    )
+    .await;
+
+    assert_eq!(ran.lock().unwrap().as_slice(), ["failing", "succeeding"]);
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].extension_path, "a");
+    assert!(outcome.failures[0].error.contains("handler exploded"));
+}
+
+#[tokio::test]
+async fn a_reported_tool_result_chains_each_handler_onto_the_previous_one() {
+    // senpi#7232: the reported dispatch is the ordinary `emit_tool_result`, so a handler sees the previous handler's
+    // changes and the next one builds on them instead of each replacing the last.
+    let first: ExtensionHandler = Arc::new(|event, _| {
+        Box::pin(async move {
+            let ExtensionEvent::ToolResult(event) = event else {
+                panic!()
+            };
+            let mut content = event.content.clone();
+            content.push(ToolContent::text("from-a"));
+            Ok(EventResult::ToolResult(ToolResultEventResult {
+                content: Some(content),
+                details: Some(JsonValue::String("a".into())),
+                ..Default::default()
+            }))
+        })
+    });
+    let second: ExtensionHandler = Arc::new(|event, _| {
+        Box::pin(async move {
+            let ExtensionEvent::ToolResult(event) = event else {
+                panic!()
+            };
+            // Sees what the first handler wrote.
+            let mut content = event.content.clone();
+            content.push(ToolContent::text("from-b"));
+            Ok(EventResult::ToolResult(ToolResultEventResult {
+                content: Some(content),
+                is_error: Some(true),
+                ..Default::default()
+            }))
+        })
+    });
+    let mut runner = runner(vec![
+        extension("a", EventKind::ToolResult, first),
+        extension("b", EventKind::ToolResult, second),
+    ]);
+    let outcome = report_tool_result_with(
+        &mut runner,
+        "call-9",
+        1,
+        ReportedToolResult {
+            tool_name: "write".into(),
+            input: serde_json::json!({}),
+            content: vec![ToolContent::text("base")],
+            details: None,
+            is_error: false,
+        },
+    )
+    .await;
+    let result = outcome.result.expect("the handlers changed the result");
+    assert_eq!(
+        result.content,
+        Some(vec![
+            ToolContent::text("base"),
+            ToolContent::text("from-a"),
+            ToolContent::text("from-b")
+        ]),
+        "each handler's content builds on the previous one"
+    );
+    assert_eq!(
+        result.details,
+        Some(JsonValue::String("a".into())),
+        "the first handler's details survive the second handler's content change"
+    );
+    assert_eq!(result.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn a_reported_tool_result_handler_that_changes_nothing_leaves_the_result_none() {
+    // senpi#7232: `result` is undefined when no handler changed anything, so a reporting tool can tell the
+    // difference between "the handlers agreed with the result" and "the handlers rewrote it".
+    let mut runner = runner(vec![extension("a", EventKind::ToolResult, none())]);
+    let outcome = report_tool_result_with(
+        &mut runner,
+        "call-10",
+        1,
+        ReportedToolResult {
+            tool_name: "write".into(),
+            input: serde_json::json!({}),
+            content: vec![ToolContent::text("unchanged")],
+            details: None,
+            is_error: false,
+        },
+    )
+    .await;
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert!(
+        outcome.result.is_none(),
+        "a handler that changed nothing must not manufacture a result: {:?}",
+        outcome.result
+    );
+}
+
+#[tokio::test]
+async fn a_reported_tool_result_carries_the_calling_id_as_its_parent() {
+    // senpi#7232: the event names the call that reported it, so a handler can bind the result to its caller.
+    let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+    let recorder: ExtensionHandler = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |event, _| {
+            let seen = Arc::clone(&seen);
+            if let ExtensionEvent::ToolResult(result) = event {
+                seen.lock()
+                    .unwrap()
+                    .push(result.parent_tool_call_id.clone());
+            }
+            Box::pin(async move { Ok(EventResult::None) })
+        })
+    };
+    let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);
+    report_tool_result_with(
+        &mut runner,
+        "call-11",
+        2,
+        ReportedToolResult {
+            tool_name: "write".into(),
+            input: serde_json::json!({}),
+            content: vec![ToolContent::text("reported")],
+            details: None,
+            is_error: false,
+        },
+    )
+    .await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [Some("call-11".to_owned())],
+        "a reported result names the calling id as its parent"
+    );
+}
+
+#[tokio::test]
+async fn a_context_reports_a_tool_result_through_the_runner_client_path() {
+    // senpi#7232: `ctx.reportToolResult()` goes through `ExtensionContext` -> the session adapter -> the runner's
+    // dispatch, not around it, so this exercises the surface a tool actually holds.
+    type SeenCalls = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let seen: SeenCalls = Arc::default();
+    let recorder: ExtensionHandler = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |event, _| {
+            let seen = Arc::clone(&seen);
+            if let ExtensionEvent::ToolResult(result) = event {
+                seen.lock().unwrap().push((
+                    result.tool_call_id.clone(),
+                    result.parent_tool_call_id.clone(),
+                ));
+            }
+            Box::pin(async move { Ok(EventResult::None) })
+        })
+    };
+    let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    let context = runner.create_context().expect("a bound context");
+    let outcome = context
+        .report_tool_result(
+            "call-ctx",
+            1,
+            ReportedToolResult {
+                tool_name: "write".into(),
+                input: serde_json::json!({ "path": "a.md" }),
+                content: vec![ToolContent::text("wrote a.md")],
+                details: None,
+                is_error: false,
+            },
+        )
+        .await
+        .expect("the context reports the result");
+    assert_eq!(outcome.tool_call_id, "call-ctx/reported-1");
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(
+            "call-ctx/reported-1".to_owned(),
+            Some("call-ctx".to_owned())
+        )],
+        "the handler runs once, under the reported id with the calling id as its parent"
+    );
+}
+
+#[tokio::test]
+async fn a_context_from_a_retired_session_refuses_to_report_a_tool_result() {
+    // senpi#7232 + #3924: a context that outlived its session must not run another session's handlers, and must
+    // not report a result for a session that is no longer the active one.
+    let ran = Arc::new(Mutex::new(false));
+    let recorder: ExtensionHandler = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_, _| {
+            let ran = Arc::clone(&ran);
+            Box::pin(async move {
+                *ran.lock().unwrap() = true;
+                Ok(EventResult::None)
+            })
+        })
+    };
+    let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    let context = runner.create_context().expect("a bound context");
+    runner.invalidate("session replaced");
+    let error = context
+        .report_tool_result(
+            "call-ctx",
+            1,
+            ReportedToolResult {
+                tool_name: "write".into(),
+                input: serde_json::json!({}),
+                content: vec![ToolContent::text("wrote")],
+                details: None,
+                is_error: false,
+            },
+        )
+        .await
+        .expect_err("a retired session refuses the report");
+    assert_eq!(
+        error.message, "This session is no longer active; its tool result cannot be reported",
+        "the session-liveness gate refuses before dispatch"
+    );
+    assert!(
+        !*ran.lock().unwrap(),
+        "no handler may run for a session that is no longer active"
+    );
+}
+
 #[tokio::test]
 async fn tool_result_content_chains() {
     let handler = |text: &'static str| -> ExtensionHandler {

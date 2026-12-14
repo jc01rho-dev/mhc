@@ -188,6 +188,7 @@ async fn content_case(tool: &str, diagnostics: &str, formatted: bool) {
     let original = ToolContent::text("mutation complete");
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "format-call".into(),
+        parent_tool_call_id: None,
         tool_name: tool.into(),
         input: if tool == "apply_patch" {
             json!({"input":"*** Begin Patch\n*** Update File: sample.ts\n@@\n-const value=0\n+const value=1\n*** End Patch"})
@@ -302,6 +303,7 @@ async fn required_formatter_failure_marks_result_and_stops_diagnostics() {
     let original = ToolContent::text("mutation complete");
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "required-format".into(),
+        parent_tool_call_id: None,
         tool_name: "write".into(),
         input: json!({"path":path}),
         content: vec![original.clone()],
@@ -365,6 +367,7 @@ async fn status_case(tool: &str) -> Vec<String> {
     };
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "status".into(),
+        parent_tool_call_id: None,
         tool_name: tool.into(),
         input,
         content: vec![ToolContent::text("ok")],
