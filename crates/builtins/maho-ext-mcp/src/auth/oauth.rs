@@ -84,7 +84,7 @@ pub fn normalize_resource_url(server_url: &str) -> String {
 /// exchange, refresh and client-credentials request. `Some` when the protected resource metadata names one;
 /// metadata naming another origin, or a path that is not a prefix of the server's, is refused (RFC 9728
 /// section 3.3): a token for that audience would be sent to this server. `checkResourceAllowed` upstream:
-/// same origin, and one path a prefix of the other.
+/// same origin, and the metadata's path a prefix of the server's.
 pub fn select_mcp_resource(
     server_url: &str,
     resource_metadata: &Value,
@@ -248,7 +248,7 @@ pub fn reset_discovery_cache() {
     locked(&DISCOVERY_INFLIGHT).clear();
     locked(&CHALLENGE_METADATA).clear();
 }
-/// The configured `oauth.authServerMetadataUrl` is trusted as written, so it must not travel in the clear:
+/// A resource metadata URL a 401 challenge names is fetched as written, so it must not travel in the clear:
 /// https, or http on a loopback host (upstream `trustedMetadataUrl`).
 fn trusted_metadata_url(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|url| {

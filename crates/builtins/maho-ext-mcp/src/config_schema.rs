@@ -247,7 +247,7 @@ impl From<&maho_ext_api::McpServerDeclaration> for ServerConfigWire {
                 client_registration: None,
                 callback_url: None,
                 client_name: None,
-                auth_server_metadata_url: v.auth_server_metadata_url.clone(),
+                auth_server_metadata_url: None,
                 callback_port: v.callback_port,
                 scopes: v.scopes.clone(),
                 client_metadata_url: v.client_metadata_url.clone(),
