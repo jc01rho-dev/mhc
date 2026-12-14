@@ -9075,7 +9075,6 @@ impl AgentSession {
                 .iter()
                 .map(crate::compaction::compaction::estimate_tokens)
                 .sum();
-            self.state().pending_model_switch = None;
             let admitted = self.reduce_for_switch_target(
                 &pending.model,
                 SwitchFitCharge {
@@ -9087,6 +9086,7 @@ impl AgentSession {
                 },
             )?;
             self.assert_model_usable_for_switch(&pending.model, admitted)?;
+            self.state().pending_model_switch = None;
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
@@ -13429,8 +13429,13 @@ impl AgentSession {
             return Ok(());
         }
         let kept = self.switch_kept_first_message_tokens(charge);
-        let (budget, _) =
-            self.model_budget_charged(model, charge.live_context_tokens, false, kept)?;
+        let charged_live = if charge.token_scale.is_some() {
+            let messages = self.with_session_manager(|manager| manager.current_context().messages);
+            self.scaled_transcript_tokens(&messages, charge)
+        } else {
+            charge.live_context_tokens
+        };
+        let (budget, _) = self.model_budget_charged(model, charged_live, false, kept)?;
         if budget.shortfall_tokens == 0 {
             return Ok(());
         }
@@ -13515,12 +13520,16 @@ impl AgentSession {
             },
         };
         let mut entries = self.with_session_manager(|manager| manager.current_branch());
-        let measured = self
-            .with_session_manager(|manager| manager.current_context())
-            .messages
-            .iter()
-            .map(crate::compaction::compaction::estimate_tokens)
-            .sum();
+        let context_messages =
+            self.with_session_manager(|manager| manager.current_context().messages);
+        let measured = if charge.token_scale.is_some() {
+            self.scaled_transcript_tokens(&context_messages, charge)
+        } else {
+            context_messages
+                .iter()
+                .map(crate::compaction::compaction::estimate_tokens)
+                .sum()
+        };
         let token_scale = if charge.downswitch {
             self.switch_charge_scale(charge)
         } else {
@@ -13587,14 +13596,12 @@ impl AgentSession {
                         preview["firstUserMessage"] = pin;
                     }
                     entries.push(preview);
-                    let after: u64 = crate::session_manager::build_session_context(
+                    let preview_messages = crate::session_manager::build_session_context(
                         &entries,
                         Some("__senpi_resume_slice_preview__"),
                     )
-                    .messages
-                    .iter()
-                    .map(crate::compaction::compaction::estimate_tokens)
-                    .sum();
+                    .messages;
+                    let after: u64 = self.scaled_transcript_tokens(&preview_messages, charge);
                     entries.pop();
                     if after.saturating_add(overhead) <= model.context_window {
                         self.with_session_manager_mut(|manager| manager.append_compaction(&summary, id, measured as i64,
@@ -13619,6 +13626,20 @@ impl AgentSession {
             target /= 2;
         }
         Ok(charged(measured))
+    }
+
+    /// Charges a transcript at a stored admission ratio (senpi#3447): summary tokens count at
+    /// face value and every other message scales, like the kept-first-message charge. An
+    /// unstored ratio keeps the plain estimate. Only an explicit `Some` (a held switch) scales —
+    /// a derived ratio is already reflected in the live figure it was charged from.
+    fn scaled_transcript_tokens(&self, messages: &[Value], charge: SwitchFitCharge) -> u64 {
+        match charge.token_scale {
+            Some(scale) => charge_context_tokens(messages, scale),
+            None => messages
+                .iter()
+                .map(crate::compaction::compaction::estimate_tokens)
+                .sum(),
+        }
     }
 
     /// senpi `_recordRejectedModelChange` (#1526): persist the refusal, then emit it.

@@ -21854,10 +21854,10 @@ mod request_prefix_admission {
             .model_budget_charged(&target, charge.live_context_tokens, false, kept)
             .expect("budget");
         assert!(kept > 0);
-        let fixed = budget
-            .required_tokens
-            .saturating_sub(budget.live_context_tokens)
-            .saturating_sub(kept);
+        let (fixed_budget, _) = session
+            .model_budget(&target, 0, false)
+            .expect("fixed budget");
+        let fixed = fixed_budget.required_tokens;
         assert!(kept > fixed);
         assert_eq!(
             budget.shortfall_tokens,
@@ -21867,6 +21867,7 @@ mod request_prefix_admission {
             .assert_model_usable_for_switch(&target, charge)
             .expect_err("kept brief refusal");
         assert!(detail.contains("cannot switch"), "{detail}");
+        assert!(detail.contains("first user message"), "{detail}");
         assert_eq!(session.model().id, "million");
         assert!(session.pending_model_switch().is_none());
     }
@@ -21925,6 +21926,20 @@ mod request_prefix_admission {
             session.kept_first_message_tokens(2.0)
         );
         assert!(session.kept_first_message_tokens(2.0) > session.kept_first_message_tokens(1.0));
+        // A held switch charges the whole transcript at the admitted ratio, not the brief alone.
+        let messages = session.with_session_manager(|m| m.current_context().messages);
+        let scaled = session.scaled_transcript_tokens(
+            &messages,
+            SwitchFitCharge {
+                token_scale: Some(2.0),
+                ..zero_charge
+            },
+        );
+        let unscaled = session.scaled_transcript_tokens(&messages, zero_charge);
+        assert!(
+            scaled > unscaled,
+            "scale 2.0 must raise the transcript charge"
+        );
     }
 }
 
