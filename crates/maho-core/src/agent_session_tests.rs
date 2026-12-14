@@ -20202,6 +20202,10 @@ async fn external_admission_wires_the_admitted_event_and_reports_resend_and_cap(
     );
 
     // senpi#7444: a bound of one engine turn per user input caps the next turn, and the receipt names that cap.
+    // It counts turns the session took, so one is recorded first (upstream `appendHistoricalEngineStarts`).
+    session.with_session_manager_mut(|manager| {
+        manager.append_custom(crate::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE, None)
+    });
     session.with_settings_manager_mut(|manager| {
         manager.apply_overrides(&Map::from_iter([(
             "engineTurns".to_owned(),
