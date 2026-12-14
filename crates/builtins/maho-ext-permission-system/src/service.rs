@@ -63,10 +63,6 @@ pub struct PermissionService {
     emitter: PermissionEventEmitter,
     id_counter: u64,
     preset: Option<ActivePermissionPreset>,
-    /// senpi `open_session.context.approvals = "refuse"`: a session an agent created and nobody attaches
-    /// to refuses every tool call its preset would otherwise ask about, instead of waiting for an
-    /// approver that will never come.
-    approvals_refuse: bool,
 }
 fn target_is_protected_store(target: &str, store: &Path) -> bool {
     let target = Path::new(target);
@@ -88,7 +84,6 @@ impl PermissionService {
         preset: Option<ActivePermissionPreset>,
     ) -> Self {
         Self {
-            approvals_refuse: false,
             pending: Vec::new(),
             persisted_approved_count: Cell::new(approved.len()),
             approved_version: RefCell::new(None),
@@ -109,29 +104,6 @@ impl PermissionService {
     /// and more than 16 spellings or 40 hops asks instead (senpi#4351). Remembered approvals match
     /// only the resolved target, so they cannot override a deny from any spelling.
     pub fn decide(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
-        let inner = self.decide_inner(permission, pattern, options);
-        // senpi `open_session.context.approvals="refuse"`: this session has no approver, so a call that
-        // would ask is refused outright instead of hanging; an allow stays allowed and a deny stays denied.
-        if self.approvals_refuse && inner.action == Action::Ask {
-            return Decision {
-                action: Action::Deny,
-                rules: inner.rules,
-            };
-        }
-        inner
-    }
-
-    /// Binds this service to a session opened with `context.approvals = "refuse"`.
-    pub fn refuse_approvals(&mut self) {
-        self.approvals_refuse = true;
-    }
-
-    /// Whether this service is bound to a no-approver session.
-    pub fn approvals_refused(&self) -> bool {
-        self.approvals_refuse
-    }
-
-    fn decide_inner(&self, permission: &str, pattern: &str, options: &DecisionOptions) -> Decision {
         self.refresh_approved();
         let aliases = options.rule_aliases.clone().unwrap_or_default();
         if permission == "external_directory" {
@@ -590,88 +562,5 @@ impl PermissionService {
     }
     pub fn get_approved(&self) -> Ruleset {
         self.approved.borrow().clone()
-    }
-}
-
-#[cfg(test)]
-mod refuse_approvals_tests {
-    use super::*;
-    use crate::types::{Action, Rule, Ruleset};
-
-    /// senpi `open_session.context.approvals = "refuse"`: a no-approver session refuses a call its preset
-    /// would ask about, but an explicitly allowed call stays allowed and a denied call stays denied.
-    #[test]
-    fn a_refuse_approvals_service_refuses_only_asks() {
-        // Last match wins over the ruleset, so the catch-all stays first and the specific
-        // patterns follow it: `echo hi` ends on the allow, `rm -rf /` on the deny.
-        let rules: Ruleset = vec![
-            Rule {
-                permission: "bash".to_owned(),
-                pattern: "*".to_owned(),
-                action: Action::Ask,
-                preset: false,
-            },
-            Rule {
-                permission: "bash".to_owned(),
-                pattern: "echo *".to_owned(),
-                action: Action::Allow,
-                preset: false,
-            },
-            Rule {
-                permission: "bash".to_owned(),
-                pattern: "rm *".to_owned(),
-                action: Action::Deny,
-                preset: false,
-            },
-        ];
-        let mut service = PermissionService::new(
-            rules,
-            Ruleset::new(),
-            crate::events::PermissionEventEmitter::default(),
-        );
-        // before binding: allow/ask/deny as configured
-        assert_eq!(
-            service
-                .decide("bash", "echo hi", &DecisionOptions::default())
-                .action,
-            Action::Allow
-        );
-        assert_eq!(
-            service
-                .decide("bash", "git status", &DecisionOptions::default())
-                .action,
-            Action::Ask
-        );
-        assert_eq!(
-            service
-                .decide("bash", "rm -rf /", &DecisionOptions::default())
-                .action,
-            Action::Deny
-        );
-
-        service.refuse_approvals();
-        assert!(service.approvals_refused());
-        // allow stays allowed, ask becomes deny, deny stays deny
-        assert_eq!(
-            service
-                .decide("bash", "echo hi", &DecisionOptions::default())
-                .action,
-            Action::Allow,
-            "allowed stays allowed"
-        );
-        assert_eq!(
-            service
-                .decide("bash", "git status", &DecisionOptions::default())
-                .action,
-            Action::Deny,
-            "ask is refused"
-        );
-        assert_eq!(
-            service
-                .decide("bash", "rm -rf /", &DecisionOptions::default())
-                .action,
-            Action::Deny,
-            "deny stays denied"
-        );
     }
 }

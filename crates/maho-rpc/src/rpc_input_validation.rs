@@ -20,10 +20,6 @@ pub const SESSION_CONTEXT_LIMITS: SessionContextLimits = SessionContextLimits {
 /// `memory_write_deny`, `effect_tools_deny`, `tools_exclude`, `supervisor_work_tools`).
 pub const MEMORY_WRITE_CONTEXT_KEY: &str = "memory_write";
 
-/// senpi `open_session.context.approvals`: `"refuse"` refuses every tool call its preset would ask about,
-/// because the session an agent created has nobody attached to answer.
-pub const APPROVALS_CONTEXT_KEY: &str = "approvals";
-pub const APPROVALS_REFUSE: &str = "refuse";
 pub const MEMORY_WRITE_DENY: &str = "deny";
 pub const EFFECT_TOOLS_CONTEXT_KEY: &str = "effect_tools";
 pub const EFFECT_TOOLS_DENY: &str = "deny";
@@ -342,13 +338,6 @@ pub fn session_policy_error(
     context: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Option<String> {
     let context = context?;
-    if let Some(value) = context.get(APPROVALS_CONTEXT_KEY) {
-        // senpi#7889: the key is recognized, but this host does not yet wire it to the permission
-        // service, so accepting it would silently fail open. Refuse explicitly until enforcement exists.
-        return Some(format!(
-            "context {APPROVALS_CONTEXT_KEY} is not supported by this host (got \"{value}\")."
-        ));
-    }
     if let Some(value) = context
         .get(MEMORY_WRITE_CONTEXT_KEY)
         .filter(|value| value.as_str() != MEMORY_WRITE_DENY)
@@ -796,22 +785,6 @@ mod tests {
             .is_err()
         );
     }
-    /// senpi#7889 (row 267): approvals=refuse is recognized but not wired to PermissionService in this
-    /// host, so it must be refused explicitly (fail-closed) rather than accepted and ignored.
-    #[test]
-    fn approvals_refuse_is_rejected_until_wired() {
-        let error = policy(&[("approvals", "refuse")]).expect("must be rejected until wired");
-        assert!(error.contains("approvals"), "{error}");
-        assert!(error.contains("not supported"), "{error}");
-        // a nonsense value is also rejected
-        assert!(policy(&[("approvals", "allow")]).is_some());
-        // The whole-context validator runs the same policy gate, so a well-shaped context is still
-        // refused while the key is unsupported.
-        let context_error = session_context_error(Some(&json!({"approvals":"refuse"})))
-            .expect("policy gate rejects approvals");
-        assert!(context_error.contains("approvals"), "{context_error}");
-    }
-
     #[test]
     fn effect_tools_accepts_only_deny() {
         assert_eq!(
