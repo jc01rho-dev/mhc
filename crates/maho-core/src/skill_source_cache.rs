@@ -3,6 +3,10 @@
 //! Process-wide cache of user SKILL.md reads, validated by the stat the caller already took, so an
 //! edited, replaced, or touched file is read again on the next load (omo#11437). Project skills never
 //! come here; their checked descriptor read stays per load.
+//!
+//! A filesystem that mirrors mtime into ctime cannot distinguish a coarse-clock rewrite from an unchanged
+//! file. Equal stamps are also normal on a newly created file, so equality alone cannot detect it. A zero
+//! change time is treated as unknown and the source is reread instead of kept.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::Metadata;
@@ -14,6 +18,7 @@ use crate::skill_discovery::{SKILL_FRONTMATTER_PREFIX_BYTES, read_skill_markdown
 /// the read before it. As git does for racy index entries, a read is reused only when the file was last
 /// changed well before that read, so no later write can share its stamp. The change time is the later
 /// of mtime and ctime: cp -p, tar, rsync -t and utimes restore an old mtime, and only ctime moves.
+/// A zero change time is not trusted as "settled".
 const RACY_WRITE_WINDOW_MS: f64 = 3000.0;
 
 /// `SkillSourceCacheLimits`.
@@ -21,7 +26,7 @@ const RACY_WRITE_WINDOW_MS: f64 = 3000.0;
 pub struct SkillSourceCacheLimits {
     /// A source larger than this (no closing `---` within the frontmatter prefix) is never kept.
     pub max_entry_bytes: usize,
-    /// Kept sources never exceed this in total; the oldest are dropped first.
+    /// Kept sources never exceed this in total; the least recently read are dropped first.
     pub max_total_bytes: usize,
 }
 
@@ -59,13 +64,18 @@ fn stat_identity(metadata: &Metadata) -> (u64, u64, f64, f64) {
     (0, 0, modified, modified)
 }
 
-/// `statStamp`: `dev:ino:size:mtimeMs:ctimeMs`; also returns the later change time in ms.
-fn stat_stamp(metadata: &Metadata) -> (String, f64) {
+/// `statStamp`: `dev:ino:size:mtimeMs:ctimeMs`; also returns ctime and the later change time in ms.
+fn stat_stamp(metadata: &Metadata) -> (String, f64, f64) {
     let (dev, ino, mtime, ctime) = stat_identity(metadata);
     (
         format!("{dev}:{ino}:{}:{mtime}:{ctime}", metadata.len()),
+        ctime,
         mtime.max(ctime),
     )
+}
+
+fn settled_change_time(ctime_ms: f64, changed_ms: f64, now: f64) -> bool {
+    ctime_ms != 0.0 && changed_ms <= now - RACY_WRITE_WINDOW_MS
 }
 
 fn now_ms() -> f64 {
@@ -77,7 +87,7 @@ fn now_ms() -> f64 {
 #[derive(Default)]
 struct Entries {
     sources: HashMap<String, CachedSkillSource>,
-    /// Insertion order, oldest first.
+    /// Read order, least recently read first.
     order: VecDeque<String>,
     total_bytes: usize,
 }
@@ -112,7 +122,7 @@ impl SkillSourceCache {
     }
 
     pub fn read(&self, file_path: &str, metadata: &Metadata) -> Result<String, std::io::Error> {
-        let (stamp, changed_ms) = stat_stamp(metadata);
+        let (stamp, ctime_ms, changed_ms) = stat_stamp(metadata);
         let mut entries = self
             .entries
             .lock()
@@ -120,13 +130,19 @@ impl SkillSourceCache {
         if let Some(cached) = entries.sources.get(file_path)
             && cached.stamp == stamp
         {
-            return Ok(cached.source.clone());
+            // A hit means the source is the one in active use: move it to the back so cache pressure drops the
+            // least recently read entry first, not the one read first.
+            let source = cached.source.clone();
+            entries.order.retain(|path| path != file_path);
+            entries.order.push_back(file_path.to_owned());
+            return Ok(source);
         }
         let source = read_skill_markdown_source(file_path)?;
         entries.forget(file_path);
         // The local clock judges the file's change time, as in git; a share whose clock runs behind ours by
-        // more than the window can still make a just-written file look settled.
-        if changed_ms > (self.now)() - RACY_WRITE_WINDOW_MS {
+        // more than the window can still make a just-written file look settled. A filesystem that reports a zero
+        // ctime gives no change time to trust, so reread it instead of keeping a source that may already be stale.
+        if !settled_change_time(ctime_ms, changed_ms, (self.now)()) {
             return Ok(source);
         }
         let bytes = source.len();
@@ -284,6 +300,67 @@ mod tests {
             entries
                 .sources
                 .contains_key(&paths[1].to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn a_cache_hit_moves_the_entry_to_the_back_so_pressure_drops_the_least_recently_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Arc::new(AtomicU64::new((now_ms() + 60_000.0) as u64));
+        let limits = SkillSourceCacheLimits {
+            max_entry_bytes: 40,
+            max_total_bytes: 60,
+        };
+        let cache = SkillSourceCache::new(limits, clock(&now));
+        let paths: Vec<_> = ["a.md", "b.md"]
+            .iter()
+            .map(|name| dir.path().join(name))
+            .collect();
+        for path in &paths {
+            write(path, &"y".repeat(35));
+        }
+        let a = paths[0].to_string_lossy().into_owned();
+        let b = paths[1].to_string_lossy().into_owned();
+        let a_meta = std::fs::metadata(&paths[0]).expect("stat");
+        let b_meta = std::fs::metadata(&paths[1]).expect("stat");
+        cache.read(&a, &a_meta).expect("read a");
+        cache.read(&b, &b_meta).expect("read b");
+        // Read a again: it is now the most recently read, so b becomes the eviction candidate.
+        cache.read(&a, &a_meta).expect("read a again");
+        let c = dir.path().join("c.md");
+        write(&c, &"y".repeat(35));
+        let c_key = c.to_string_lossy().into_owned();
+        cache
+            .read(&c_key, &std::fs::metadata(&c).expect("stat"))
+            .expect("read c");
+        let entries = cache.entries.lock().expect("lock");
+        assert!(
+            entries.sources.contains_key(&a),
+            "recently read a must stay"
+        );
+        assert!(entries.sources.contains_key(&c_key), "new c must be kept");
+        assert!(
+            !entries.sources.contains_key(&b),
+            "least recently read b must be dropped first"
+        );
+    }
+
+    #[test]
+    fn a_zero_change_time_is_not_trusted_so_the_source_is_reread() {
+        // A filesystem reports ctime 0 (unknown). The source must not be kept, because a later same-stamp
+        // rewrite would otherwise be served stale.
+        let now = 100_000.0;
+        assert!(
+            !settled_change_time(0.0, now - 60_000.0, now),
+            "zero ctime gives no change time to trust"
+        );
+        assert!(
+            !settled_change_time(42.0, now - 1_000.0, now),
+            "a recent change stays inside the racy window"
+        );
+        assert!(
+            settled_change_time(42.0, now - 60_000.0, now),
+            "an old, known change time is settled"
         );
     }
 }
