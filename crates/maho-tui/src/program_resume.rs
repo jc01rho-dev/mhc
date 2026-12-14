@@ -57,7 +57,11 @@ fn is_reportable_command(argv: &[String]) -> bool {
     let Some(program) = argv.first() else {
         return false;
     };
+    // A bare `.`/`..` names no command; a terminal resuming it would reopen whatever directory it happens to sit in.
     if program.is_empty() || program.starts_with('-') || argv.len() > MAX_ARGV_ELEMENTS {
+        return false;
+    }
+    if matches!(program.as_str(), "." | "..") {
         return false;
     }
     // A relative path would resolve against whatever directory the terminal restarts in.
@@ -75,6 +79,11 @@ fn base64_text(text: &str) -> String {
 /// then sends `clear`, so the terminal does not resume an earlier command in its place).
 pub fn encode_program_resume(report: &ProgramResumeReport, token: &str) -> Option<String> {
     if !is_program_resume_token(token) {
+        return None;
+    }
+    // pid 0 is the kernel scheduler and a negative time is not a clock reading; either would describe a record a
+    // terminal cannot resume.
+    if report.pid() == 0 || report.time() < 0 {
         return None;
     }
     let mut pairs = vec![
@@ -180,6 +189,62 @@ mod tests {
             encode_program_resume(&unreportable(vec!["maho"], Some("relative")), TOKEN).is_none()
         );
         assert!(encode_program_resume(&unreportable(vec!["maho"], Some("/ok")), TOKEN).is_some());
+    }
+
+    #[test]
+    fn the_mac_is_lowercase_sha256_over_body_colon_token() {
+        // The terminal verifies `mac` as sha256(body:token), lowercase hex. Pin it so a change to the hash, its
+        // case, or the separator is caught here rather than by a terminal that rejects every report.
+        let sequence = encode_program_resume(&resume(), TOKEN).expect("sequence");
+        let body = sequence
+            .trim_start_matches("\x1b]7577;")
+            .split(":mac=")
+            .next()
+            .expect("body");
+        let expected = format!("{:x}", Sha256::digest(format!("{body}:{TOKEN}").as_bytes()));
+        assert!(
+            sequence.ends_with(&format!(":mac={expected}\x1b\\")),
+            "{sequence}"
+        );
+        assert_eq!(expected, expected.to_lowercase());
+    }
+
+    #[test]
+    fn the_cwd_is_a_base64_pair_of_its_own() {
+        let sequence = encode_program_resume(&resume(), TOKEN).expect("sequence");
+        let encoded = base64::engine::general_purpose::STANDARD.encode("/work");
+        assert!(sequence.contains(&format!(":cwd={encoded}")), "{sequence}");
+    }
+
+    #[test]
+    fn sixty_five_argv_elements_are_refused() {
+        // The protocol's argv bound is 64 elements; one more is not a command a terminal should resume.
+        let argv: Vec<String> = std::iter::once("/bin/x".to_owned())
+            .chain((0..64).map(|n| n.to_string()))
+            .collect();
+        assert_eq!(argv.len(), 65);
+        let report = ProgramResumeReport::Resume {
+            pid: 1,
+            time: 1,
+            argv,
+            cwd: None,
+        };
+        assert!(encode_program_resume(&report, TOKEN).is_none());
+    }
+
+    #[test]
+    fn a_zero_pid_negative_time_or_dot_program_is_refused() {
+        let with = |pid: u32, time: i64, program: &str| ProgramResumeReport::Resume {
+            pid,
+            time,
+            argv: vec![program.to_owned()],
+            cwd: None,
+        };
+        assert!(encode_program_resume(&with(0, 1, "/bin/x"), TOKEN).is_none());
+        assert!(encode_program_resume(&with(1, -1, "/bin/x"), TOKEN).is_none());
+        assert!(encode_program_resume(&with(1, 1, "."), TOKEN).is_none());
+        assert!(encode_program_resume(&with(1, 1, ".."), TOKEN).is_none());
+        assert!(encode_program_resume(&with(1, 1, "/bin/x"), TOKEN).is_some());
     }
 
     #[test]

@@ -92,7 +92,7 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
     });
 }
 
-pub async fn run(mut parsed: Args) -> Result<(), String> {
+pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
@@ -1270,6 +1270,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     migrations.migrated_auth_providers.clone(),
                     model_fallback_message.clone(),
                     startup_benchmark,
+                    resume_token,
                 )
                 .await
                 .map(|()| 0)

@@ -86,13 +86,13 @@ impl Component for LinesBuffer {
     fn invalidate(&mut self) {}
 }
 
-/// senpi `interactive-mode.ts:7160-7161`: only an explicit user exit (not a signal
-/// shutdown) clears the terminal resume record; signal shutdowns keep it.
+/// senpi `interactive-mode.ts:7160-7161`: only an explicit user exit (not a signal shutdown, and not a failed
+/// exit) clears the terminal resume record; signal shutdowns and error exits keep it.
 fn clear_resume_record_on_exit(
-    signal_exit: bool,
+    keep_record: bool,
     resume_reporter: &mut Option<maho_tui::program_resume_reporter::ProgramResumeReporter>,
 ) {
-    if !signal_exit && let Some(reporter) = resume_reporter.as_mut() {
+    if !keep_record && let Some(reporter) = resume_reporter.as_mut() {
         reporter.clear();
     }
 }
@@ -109,6 +109,9 @@ pub async fn run(
     migrated_providers: Vec<String>,
     model_fallback_message: Option<String>,
     startup_benchmark: bool,
+    // senpi#7494: read and removed from the process environment on the single-threaded entry thread in
+    // `main::run`, before the runtime and any child exist. `None` when the terminal exported no usable token.
+    resume_token: Option<String>,
 ) -> Result<(), String> {
     use maho_interactive::{
         interactive_mode::{InteractiveMode, InteractiveModeOptions},
@@ -132,9 +135,6 @@ pub async fn run(
     let theme_setting = theme_setting.or_else(|| parsed.grok_neo.then(|| "grok-night".to_owned()));
     let (theme, registered_themes) =
         resolve_interactive_startup_theme(&session, parsed, theme_setting.as_deref()).await?;
-    // senpi#7494: take the OSC 7577 resume token once and remove it from the process environment before
-    // this session starts MCP/provider/extension children. The reporter (if any) owns the terminal writes.
-    let resume_token = maho_tui::program_resume_reporter::take_program_resume_token();
     let mut terminal = maho_interactive::tui_renderer::create_process_terminal();
     let host = Rc::new(EditorHost {
         rows: Cell::new(usize::from(terminal.rows())),
@@ -432,16 +432,17 @@ pub async fn run(
             let Some(reporter) = reporter.as_mut() else {
                 return;
             };
-            let session_file = mode.host_session_file().map(std::path::PathBuf::from);
+            // One read per call: the file is the same value the change test and the target use.
+            let session_file = mode.host_session_file().map(str::to_owned);
             let cwd = std::path::PathBuf::from(mode.host_cwd());
             let target = maho_tui::program_resume_reporter::program_resume_target(
                 &app_command,
-                session_file.as_deref(),
+                session_file.as_deref().map(std::path::Path::new),
                 &cwd,
             );
-            let changed = *last != mode.host_session_file();
+            let changed = *last != session_file;
             if changed {
-                *last = mode.host_session_file();
+                *last = session_file;
             }
             reporter.sync(target.as_ref(), refresh || changed);
         };
@@ -737,9 +738,10 @@ pub async fn run(
     }.await;
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
-    // Clear the terminal resume command on explicit user exit. Abnormal exits (hangup/SIGTERM/crash)
-    // do not reach this point, so the resume hint remains available for recovery.
-    clear_resume_record_on_exit(signal_exit, &mut resume_reporter);
+    // Clear the terminal resume command only on an explicit user exit, where the turn ended and the user chose to
+    // stop. A signal exit (hangup/SIGTERM) keeps it, because the record is what a restart resumes; an error exit
+    // keeps it too, so a crashed or failed session can still be reopened rather than losing its resume target.
+    clear_resume_record_on_exit(signal_exit || result.is_err(), &mut resume_reporter);
     mode.dispose_session_control().await;
     // senpi `shutdown`: drain in-flight Kitty key release events before stopping, so escape
     // sequences cannot leak to the parent shell over slow SSH (signal and interactive quit alike).
@@ -1446,7 +1448,7 @@ mod tests {
 
     #[test]
     fn clear_resume_record_on_exit_clears_only_on_user_exit() {
-        // A signal exit keeps the resume record.
+        // A signal or error exit keeps the resume record.
         let reporter = resume_reporter_with_record();
         let mut kept = Some(reporter);
         clear_resume_record_on_exit(true, &mut kept);
