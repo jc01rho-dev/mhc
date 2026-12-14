@@ -1534,52 +1534,74 @@ mod tests {
 
     /// senpi#7221 review: a successful answer must clear a refused grant, otherwise the slot stays unusable with
     /// no reason and no re-probe.
-    #[test]
-    fn a_successful_answer_clears_a_refused_grant() {
-        let mut sources = test_sources();
-        sources.slots = vec![slot("a")];
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        rt.block_on(async {
-            let blocked = block_patch(
-                &CredentialBlock::AuthError {
-                    refused_grant: true,
-                },
-                None,
-                1_000,
-                Some("rev-1"),
-                &sources.policy,
-            );
-            sources
-                .repository
-                .mutate_slot_state("p", "stored", "a", |_| Some(blocked))
-                .await
-                .expect("persist refused grant");
+    #[tokio::test]
+    async fn a_successful_answer_clears_a_refused_grant() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repository = std::sync::Arc::new(repository(&tmp));
+        let sources = OwnedRotationSources {
+            provider_id: "p".into(),
+            credential: Some(credential(&[("a", "first")], None)),
+            env: std::sync::Arc::new(|_| None),
+            repository: repository.clone(),
+            policy: RotationPolicy::default(),
+        };
+        let blocked = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: true,
+            },
+            None,
+            1_000,
+            Some("rev-1"),
+            &sources.policy,
+        );
+        repository
+            .mutate_slot_state("p", "stored", "a", |_| Some(blocked))
+            .await
+            .expect("persist refused grant");
 
-            let mut stream = RotationStream::new(RotationEvent::End, sources.clone());
-            stream
-                .on_success(&RunSlot {
+        let mut host = RotationHost {
+            sources,
+            affinity_key: "affinity".into(),
+            has_session: true,
+            run_attempt: std::sync::Arc::new(move |_| {
+                Box::pin(async move { std::future::pending().await })
+            }),
+            slots: vec![RotationSlot {
+                slot: RunSlot {
                     name: "a".into(),
                     ..RunSlot::default()
-                })
-                .await
-                .expect("on_success");
+                },
+                lane: RotationLane::Stored,
+                env_key: None,
+                env_var_name: None,
+                stored_revision: Some("rev-1".into()),
+                material_revision: None,
+            }],
+            target: maho_ai::types::AssistantMessageEventStream::assistant(),
+            signal: maho_ai::utils::abort::AbortController::new().signal(),
+            pool_limited_until: None,
+        };
+        <RotationHost as crate::credential_pool::failover::FailoverHost>::on_success(
+            &mut host,
+            &RunSlot {
+                name: "a".into(),
+                ..RunSlot::default()
+            },
+        )
+        .await
+        .expect("on_success");
 
-            let state = sources
-                .repository
-                .list_slots("p", "stored")
-                .await
-                .expect("list")
-                .remove("a")
-                .expect("slot state");
-            assert!(!state.refused_grant);
-            assert_eq!(state.block_reason, None);
-            assert_eq!(state.blocked_until, None);
-            assert_eq!(state.failure_count, None);
-            assert!(state.last_success_at.is_some());
-        });
+        let state = repository
+            .list_slots("p", "stored")
+            .await
+            .expect("list")
+            .remove("a")
+            .expect("slot state");
+        assert!(!state.refused_grant);
+        assert_eq!(state.block_reason, None);
+        assert_eq!(state.blocked_until, None);
+        assert_eq!(state.failure_count, None);
+        assert!(state.last_success_at.is_some());
     }
 
     #[test]
