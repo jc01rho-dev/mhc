@@ -18,8 +18,6 @@ pub enum CompactionStatusReason {
     Manual,
     Threshold,
     Overflow,
-    /// An overflow-route compaction started by a refusal before any output, not by context size.
-    Refusal,
     PrePrompt,
     Branch,
     Extension,
@@ -98,7 +96,6 @@ impl StatusIndicator {
             | CompactionStatusReason::Extension => "Compacting context...",
             CompactionStatusReason::Threshold => "Auto-compacting...",
             CompactionStatusReason::Overflow => "Context overflow detected, compacting...",
-            CompactionStatusReason::Refusal => "Refused by the safety classifier, compacting...",
             CompactionStatusReason::PrePrompt => "Compacting before next prompt...",
         };
         let mut s = Self::new(
