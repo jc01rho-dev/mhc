@@ -13423,15 +13423,19 @@ async fn dispose_delivers_session_shutdown_once_before_invalidating() {
             Box::pin(async move {
                 // Re-locking the runner from inside the handler is what a `dispose()` holding the guard would deadlock
                 // on; the session-level flag read is the same reentrancy through a different door.
-                lock(&recorded).push("started");
+                lock(&recorded).push("started".to_owned());
                 let live = session
                     .extension_runner
                     .lock()
                     .await
                     .as_ref()
                     .is_some_and(|runner| runner.runtime.assert_active().is_ok());
-                lock(&recorded).push(if live { "live" } else { "retired" });
-                lock(&recorded).push(event.reason);
+                lock(&recorded).push(if live {
+                    "live".to_owned()
+                } else {
+                    "retired".to_owned()
+                });
+                lock(&recorded).push(format!("{:?}", event.reason));
                 Ok(maho_ext_api::EventResult::None)
             })
         })],
