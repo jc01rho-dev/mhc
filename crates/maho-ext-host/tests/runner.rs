@@ -467,6 +467,7 @@ fn failure() -> ExtensionHandler {
                 class: None,
                 code: None,
                 abort_reason: None,
+                user_facing: None,
             })
         })
     })
@@ -615,11 +616,30 @@ async fn failing_handler_is_isolated_and_reported() {
     assert_eq!(runner.errors.len(), 1);
     assert_eq!(runner.errors[0].event, "before_agent_start");
     assert_eq!(runner.errors[0].stack.as_deref(), Some("test-stack"));
-    println!(
-        "{}; later handler=good; systemPrompt={:?}",
-        format_extension_error_headline(&runner.errors[0]),
-        merged.system_prompt
-    );
+    assert_eq!(runner.errors[0].user_facing, None);
+}
+#[tokio::test]
+async fn a_coded_handler_failure_reaches_the_runner_error_with_its_contract() {
+    let info = UserFacingErrorInfo {
+        code: "QUOTA_EXHAUSTED".into(),
+        message: "The quota is used up.".into(),
+        action: Some("Wait.".into()),
+        docs_url: None,
+    };
+    let coded = info.clone();
+    let handler: ExtensionHandler = Arc::new(move |_, _| {
+        let failure: ExtensionFailure = UserFacingError::new(coded.clone()).into();
+        Box::pin(async move { Err(failure) })
+    });
+    let mut runner = runner(vec![extension(
+        "/ext/coded",
+        EventKind::BeforeAgentStart,
+        handler,
+    )]);
+    runner.emit_before_agent_start(before()).await.unwrap();
+    assert_eq!(runner.errors.len(), 1);
+    assert_eq!(runner.errors[0].event, "before_agent_start");
+    assert_eq!(runner.errors[0].user_facing.as_ref(), Some(&info));
 }
 #[tokio::test]
 async fn stale_context_panic_is_reported_as_handler_error() {
@@ -2442,63 +2462,6 @@ async fn shutdown_keeps_same_extension_handlers_sequential() {
         .unwrap();
     assert_eq!(*order.lock().unwrap(), vec![1, 2]);
 }
-#[test]
-fn extension_error_runtime_with_event() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "<runtime>".into(),
-            event: "title".into(),
-            error: "boom".into(),
-            stack: None
-        }),
-        "Runtime error (title): boom"
-    );
-}
-#[test]
-fn extension_error_runtime_without_event() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "<runtime>".into(),
-            event: "".into(),
-            error: "boom".into(),
-            stack: None
-        }),
-        "Runtime error: boom"
-    );
-}
-#[test]
-fn extension_error_real_extension_framing() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "/ext.ts".into(),
-            event: "tool_call".into(),
-            error: "boom".into(),
-            stack: None
-        }),
-        "Extension \"/ext.ts\" error: boom"
-    );
-}
-#[test]
-fn extension_error_strips_hostile_control_sequences() {
-    let error = ExtensionError { extension_path: "<runtime>".into(), event: "title".into(), error: "Overloaded\u{1b}]52;c;Zm9v\u{7}\u{1b}]0;pwned\u{1b}\\\u{1b}]8;;https://evil\u{7}link\u{1b}]8;;\u{7}\u{1b}[31mred\u{1b}[0m\u{9b}2Jclear\0\u{8}\u{7f}tail".into(), stack: None };
-    assert_eq!(
-        format_extension_error_headline(&error),
-        "Runtime error (title): Overloadedlinkredcleartail"
-    );
-}
-#[test]
-fn extension_error_sanitizes_path_and_event() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "/ext\u{1b}]52;c;Zm9v\u{7}.ts".into(),
-            event: "tool\u{1b}[31m_call".into(),
-            error: "boom".into(),
-            stack: None
-        }),
-        "Extension \"/ext.ts\" error: boom"
-    );
-}
-
 #[tokio::test]
 async fn static_registration_executes_real_extension_traits_in_order() {
     struct Append(&'static str);
@@ -2749,19 +2712,6 @@ fn widgets_support_both_senpi_placements() {
     assert_eq!(WidgetPlacement::default().as_str(), "aboveEditor");
     assert_eq!(WidgetPlacement::BelowEditor.as_str(), "belowEditor");
 }
-#[test]
-fn extension_error_normalizes_carriage_returns_and_spaces() {
-    assert_eq!(
-        format_extension_error_headline(&ExtensionError {
-            extension_path: "/ext.ts".into(),
-            event: "x".into(),
-            error: "a\r\nb\rc\t  d".into(),
-            stack: None
-        }),
-        "Extension \"/ext.ts\" error: a\nb\nc d"
-    );
-}
-
 #[tokio::test]
 async fn model_select_merges_partial_results_and_preserves_null_reset() {
     let model = Model {
@@ -3732,6 +3682,104 @@ async fn failed_async_factory_rolls_back_flags_and_subscriptions() {
     assert_eq!(loaded.extensions.len(), 1);
     assert_eq!(loaded.extensions[0].identity.path, "good");
     assert_eq!(loaded.errors[0].extension_path, "failed");
+}
+
+fn coded_load_info() -> UserFacingErrorInfo {
+    UserFacingErrorInfo {
+        code: "LOAD_NEEDS_LOGIN".into(),
+        message: "Sign in first.".into(),
+        action: Some("Run /login.".into()),
+        docs_url: Some("https://example.com/login".into()),
+    }
+}
+
+fn coded_load_failure(info: &UserFacingErrorInfo) -> ExtensionFailure {
+    let mut failure: ExtensionFailure = UserFacingError::new(info.clone()).into();
+    failure.stack = Some("load-stack".into());
+    failure
+}
+
+#[test]
+fn a_native_factory_panic_keeps_its_contract_and_stack_in_the_load_error() {
+    use maho_ext_host::loader::*;
+    struct Coded(UserFacingErrorInfo);
+    impl Extension for Coded {
+        fn register(&self, _: &mut ExtensionApi) {
+            std::panic::panic_any(coded_load_failure(&self.0));
+        }
+    }
+    struct Plain;
+    impl Extension for Plain {
+        fn register(&self, _: &mut ExtensionApi) {
+            std::panic::panic_any(String::from("plain boom"));
+        }
+    }
+    let info = coded_load_info();
+    let factories = vec![
+        NativeExtensionFactory {
+            path: "coded".into(),
+            source_info: SourceInfo::default(),
+            extension: Box::new(Coded(info.clone())),
+        },
+        NativeExtensionFactory {
+            path: "plain".into(),
+            source_info: SourceInfo::default(),
+            extension: Box::new(Plain),
+        },
+    ];
+    let loaded = load_extensions(
+        factories,
+        Path::new("/tmp"),
+        ExtensionSessionProfile::default(),
+    );
+    assert_eq!(loaded.errors.len(), 2);
+    let coded = &loaded.errors[0];
+    assert_eq!(coded.extension_path, "coded");
+    assert_eq!(coded.event, "load");
+    assert_eq!(coded.user_facing.as_ref(), Some(&info));
+    assert_eq!(coded.stack.as_deref(), Some("load-stack"));
+    assert!(
+        coded
+            .error
+            .ends_with(UserFacingError::new(info.clone()).message())
+    );
+    let plain = &loaded.errors[1];
+    assert_eq!(plain.extension_path, "plain");
+    assert_eq!(plain.user_facing, None);
+    assert_eq!(plain.stack, None);
+    assert!(plain.error.ends_with("plain boom"));
+}
+
+#[tokio::test]
+async fn an_async_factory_failure_keeps_its_contract_and_stack_in_the_load_error() {
+    use maho_ext_host::loader::*;
+    let info = coded_load_info();
+    let coded = info.clone();
+    let factory = NativeAsyncExtensionFactory {
+        path: "coded".into(),
+        source_info: SourceInfo::default(),
+        factory: Arc::new(move |_| {
+            let failure = coded_load_failure(&coded);
+            Box::pin(async move { Err(failure) })
+        }),
+    };
+    let loaded = load_extensions_async(
+        vec![factory],
+        Path::new("/tmp"),
+        ExtensionSessionProfile::default(),
+    )
+    .await;
+    assert_eq!(loaded.errors.len(), 1);
+    let error = &loaded.errors[0];
+    assert_eq!(error.extension_path, "coded");
+    assert_eq!(error.event, "load");
+    assert_eq!(error.user_facing.as_ref(), Some(&info));
+    assert_eq!(error.stack.as_deref(), Some("load-stack"));
+    assert!(
+        error
+            .error
+            .ends_with(UserFacingError::new(info.clone()).message())
+    );
 }
 
 #[test]

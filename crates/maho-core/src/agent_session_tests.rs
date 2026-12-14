@@ -8771,6 +8771,7 @@ async fn bound_error_listener_receives_runner_errors_once() {
         event: "tool_call".to_owned(),
         error: "boom".to_owned(),
         stack: None,
+        user_facing: None,
     };
     session
         .extension_runner
@@ -13568,6 +13569,7 @@ async fn runner_errors_reach_the_bound_error_listener_once() {
         event: "tool_call".to_owned(),
         error: "boom".to_owned(),
         stack: None,
+        user_facing: None,
     };
     if let Some(runner) = session.extension_runner.lock().await.as_mut() {
         runner.emit_error(error.clone());

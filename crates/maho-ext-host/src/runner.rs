@@ -768,6 +768,7 @@ impl ExtensionContextActions for ContextSessionManager {
                         event: "user_activity".into(),
                         error: panic_message(payload.as_ref()),
                         stack: None,
+                        user_facing: None,
                     });
                 }
             }));
@@ -1734,6 +1735,7 @@ impl ExtensionRunner {
             event: kind.as_str().into(),
             error: handler_budget::stopped_handler_error(verdict, budget),
             stack: None,
+            user_facing: None,
         });
     }
     pub fn set_shutdown_quit_budget_resolver(
@@ -1790,12 +1792,7 @@ impl ExtensionRunner {
         self.errors.push(error);
     }
     fn report(&mut self, path: &str, kind: EventKind, error: ExtensionFailure) {
-        self.emit_error(ExtensionError {
-            extension_path: path.into(),
-            event: kind.as_str().into(),
-            error: error.message,
-            stack: error.stack,
-        });
+        self.emit_error(ExtensionError::from_failure(path, kind.as_str(), &error));
     }
     pub fn has_handlers(&self, kind: EventKind) -> bool {
         self.extensions.iter().any(|e| {
@@ -2612,12 +2609,11 @@ impl ExtensionRunner {
                 .run_shutdown(&path, &mut event, &context, &handler, false)
                 .await
             {
-                failures.push(ExtensionError {
-                    extension_path: path.clone(),
-                    event: kind.as_str().into(),
-                    error: error.message.clone(),
-                    stack: error.stack.clone(),
-                });
+                failures.push(ExtensionError::from_failure(
+                    path.clone(),
+                    kind.as_str(),
+                    &error,
+                ));
                 self.report(&path, kind, error);
             }
         }
@@ -3377,6 +3373,7 @@ impl ExtensionRunner {
                         event: EventKind::ToolResult.as_str().into(),
                         error: message,
                         stack: None,
+                        user_facing: None,
                     });
                     continue;
                 }
@@ -3521,20 +3518,6 @@ async fn run_shutdown_handler(
     }
 }
 
-pub fn format_extension_error_headline(error: &ExtensionError) -> String {
-    let path = sanitize_terminal(&error.extension_path);
-    let event = sanitize_terminal(&error.event);
-    let body = sanitize_terminal(&error.error);
-    if path == RUNTIME_EXTENSION_PATH {
-        if event.is_empty() {
-            format!("Runtime error: {body}")
-        } else {
-            format!("Runtime error ({event}): {body}")
-        }
-    } else {
-        format!("Extension \"{path}\" error: {body}")
-    }
-}
 fn sanitize_terminal(text: &str) -> String {
     let mut output = String::new();
     let mut chars = text.chars().peekable();

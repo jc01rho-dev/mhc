@@ -2809,9 +2809,10 @@ impl RpcConnectionHandler {
             mode: Some(maho_ext_api::ExtensionMode::Rpc),
             on_error: Some(std::sync::Arc::new(
                 move |error: &maho_ext_api::ExtensionError| {
-                    (sink)(
-                        serde_json::json!({"type":"extension_error","extensionPath":error.extension_path,"event":error.event,"error":error.error}),
-                    );
+                    (sink)(crate::extension_error_event::extension_error_event(
+                        error,
+                        &maho_core::extensions::error_notice::display_debug_log_path(),
+                    ));
                 },
             )),
             shutdown_handler: Some(std::sync::Arc::new(move || match &shutdown_handler {
