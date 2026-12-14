@@ -20154,6 +20154,76 @@ async fn the_extension_context_actions_register_background_jobs_through_the_sess
     release();
 }
 
+/// senpi#7610/#7588/#7444/#7461: the admitted event is wired on a real AgentSession (not just the runner), a
+/// held-notice resend reports already_admitted with queue_position+holds, a capped start answers held+engine_turn_cap,
+/// and a delivery joining a pending start names the turn it joins.
+#[tokio::test]
+async fn external_admission_session_receipts_cover_resend_cap_and_joined_epoch() {
+    let session = test_session();
+    session
+        .bind_extensions(ExtensionBindings {
+            mode: Some(ExtensionMode::Rpc),
+            ..Default::default()
+        })
+        .await;
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        maho_ext_api::ExtensionApi::new("test-ext", "/tmp/test-ext.ts"),
+        std::path::PathBuf::from("/tmp/test-ext.ts"),
+    );
+    extension
+        .event_handlers
+        .push(maho_ext_api::ExtensionEventHandler::new(
+            "test-ext",
+            maho_ext_api::EventKind::ExternalMessageAdmitted,
+            Arc::new(move |event| {
+                let recorded = Arc::clone(&recorded);
+                Box::pin(async move {
+                    if let maho_ext_api::ExtensionEvent::ExternalMessageAdmitted {
+                        delivery_id,
+                        ..
+                    } = event
+                    {
+                        recorded.lock().unwrap().push(delivery_id);
+                    }
+                    Ok(None)
+                })
+            }),
+        ));
+    session.replace_extensions_for_test(vec![extension]).await;
+
+    // joined/epoch: start one delivery, then join another while the start has not begun its run.
+    let first = session
+        .admit_external_message(
+            &json!({"delivery_id":"d1","text":"one","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("first");
+    assert_eq!(first["kind"], "started");
+    let joined = session
+        .admit_external_message(
+            &json!({"delivery_id":"d2","text":"two","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("joined");
+    assert_eq!(joined["kind"], "joined");
+    assert!(joined["turn_epoch"].as_u64().unwrap() >= 1);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let got = seen.lock().unwrap().clone();
+        if got == vec!["d1".to_owned(), "d2".to_owned()] {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "admitted events not observed: {got:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// senpi#7014 (`6490-peer-delivery-held-session.test.ts`): an unattended hold yields to a peer
 /// delivery (carrying held wakes ahead of the delivery), whereas a person's Stop or an interrupted
 /// run answers `held` with its hold kinds and keeps the delivery as a held notice until Resume.

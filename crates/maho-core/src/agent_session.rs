@@ -6331,7 +6331,7 @@ impl AgentSession {
     /// into an already-moved session. `accept` returning `false` refuses with `Err(code)`.
     /// Error code `admit_external_message_guarded` returns only when the ownership gate
     /// refuses (the session file no longer belongs to this process). Duplicate and closed
-    /// deliveries keep their existing `admit_with_holds` outcomes instead.
+    /// deliveries keep their existing admission outcomes instead.
     pub const CODE_OWNERSHIP_REFUSED: &str = "session_moved_away";
 
     /// `admit_external_message` with an atomic admission-time ownership gate (senpi#6074):
@@ -6385,16 +6385,14 @@ impl AgentSession {
             &self.holds(),
             self.requires_human_continuation(),
         );
-        // Read the held line before admission: the guard must not outlive this statement, because `deliver` below
-        // re-locks the same hold.
-        let held_peer_deliveries = lock(&self.engine_turn_hold).peer_delivery_ids();
+        let hold = &self.engine_turn_hold;
         let admitted = self.external_admission.admit_with_position(
             input,
             editor,
             self.is_streaming(),
             &held_by,
             accept,
-            &held_peer_deliveries,
+            &|| lock(hold).peer_delivery_ids(),
             self.peer_delivery_cap(),
             |message, lane| {
                 let mut message = message;

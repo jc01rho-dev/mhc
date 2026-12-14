@@ -233,24 +233,22 @@ impl ExternalAdmission {
         busy: bool,
         deliver: impl FnOnce(Value, &str) -> Result<(), String>,
     ) -> Result<Value, String> {
-        self.admit_with_holds(input, editor, busy, &[], None, deliver)
+        self.admit_with_position(
+            input,
+            editor,
+            busy,
+            &[],
+            None,
+            &|| Vec::new(),
+            None,
+            deliver,
+        )
     }
 
-    pub fn admit_with_holds(
-        &self,
-        input: &Value,
-        editor: &Value,
-        busy: bool,
-        held_by: &[String],
-        accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
-        deliver: impl FnOnce(Value, &str) -> Result<(), String>,
-    ) -> Result<Value, String> {
-        self.admit_with_position(input, editor, busy, held_by, accept, &[], None, deliver)
-    }
-
-    /// `admit_with_holds` plus the two facts an admission receipt needs (senpi#7588/#7628/#7138): `held_peer_deliveries`
-    /// is the line of peer deliveries the session holds now, oldest first, and `engine_turn_cap` is the cap that
-    /// would keep a start from opening a run.
+    /// Admission with the full receipt context (senpi#7588/#7628/#7138/#7610): `held_by` names the holds that keep a
+    /// start from running now, `held_peer_deliveries` reads the current peer-delivery line under this admission's
+    /// ledger lock so two admissions cannot both pass the cap, and `engine_turn_cap` is the cap that would keep a
+    /// start from opening a run. Every `Ok` receipt carries `queue_position` and `holds`.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_with_position(
         &self,
@@ -259,7 +257,7 @@ impl ExternalAdmission {
         busy: bool,
         held_by: &[String],
         accept: Option<&(dyn Fn() -> bool + Send + Sync)>,
-        held_peer_deliveries: &[String],
+        held_peer_deliveries: &dyn Fn() -> Vec<String>,
         engine_turn_cap: Option<Value>,
         deliver: impl FnOnce(Value, &str) -> Result<(), String>,
     ) -> Result<Value, String> {
@@ -277,6 +275,22 @@ impl ExternalAdmission {
         // the `on_admitted` announcement of the very delivery that is reserving (senpi#7610).
         let already_pending = l.pending.get(id).is_some_and(|lane| !lane.is_empty());
         let result = |kind: &str, epoch: u64| json!({"kind":kind,"turn_epoch":epoch});
+        // Read the held peer-delivery line under the ledger lock so two admissions cannot both observe the same
+        // pre-deliver snapshot and both pass the cap (senpi#7628/#7588).
+        let held_peer_deliveries = held_peer_deliveries();
+        let receipt = |kind: &str,
+                       epoch: u64,
+                       position: Value,
+                       holds: &[String],
+                       engine_turn_cap: Option<Value>| {
+            let mut answer = result(kind, epoch);
+            answer["queue_position"] = position;
+            answer["holds"] = json!(holds);
+            if let Some(cap) = engine_turn_cap {
+                answer["engine_turn_cap"] = cap;
+            }
+            answer
+        };
         // A placeholder lane is this caller's own atomic reservation (see
         // `reserve_admission`). Re-evaluate the ownership predicate NOW, under this same
         // ledger lock and immediately before inserting the real lane: a seal that landed
@@ -288,7 +302,14 @@ impl ExternalAdmission {
             // first caller's payload unchecked (senpi#6074 hijack window): it is an
             // in-progress duplicate.
             let Some(accept) = accept else {
-                return Ok(result("already_admitted", l.epoch));
+                let position = position_of(id, &held_peer_deliveries, &l);
+                return Ok(receipt(
+                    "already_admitted",
+                    l.epoch,
+                    position,
+                    held_by,
+                    None,
+                ));
             };
             if !accept() {
                 l.pending.shift_remove(id);
@@ -298,19 +319,31 @@ impl ExternalAdmission {
             // A delivery held as a notice is still live: after a restart the held notices name it while this
             // process's ledger starts empty, so a resend is answered as already admitted, not held and shown twice
             // (senpi#7588).
-            let position = position_of(id, held_peer_deliveries, &l);
-            let mut answer = result("already_admitted", l.epoch);
-            // A sender retrying a delivery it can no longer see still learns where it sits (senpi#7588).
-            answer["queue_position"] = position;
-            return Ok(answer);
+            let position = position_of(id, &held_peer_deliveries, &l);
+            return Ok(receipt(
+                "already_admitted",
+                l.epoch,
+                position,
+                held_by,
+                None,
+            ));
         }
         // Every entry point shares the cap, and nothing is written past it, so the sender keeps the delivery
         // (senpi#7628): a paused session holds at most `MAX_HELD_PEER_DELIVERIES` peer deliveries.
-        if held_peer_deliveries.len() >= crate::engine_turn_hold_notices::MAX_HELD_PEER_DELIVERIES {
-            return Ok(result("held_deliveries_full", l.epoch));
+        let held_line = held_peer_line_len(&held_peer_deliveries, &l);
+        if held_line >= crate::engine_turn_hold_notices::MAX_HELD_PEER_DELIVERIES {
+            let position = position_of(id, &held_peer_deliveries, &l);
+            return Ok(receipt(
+                "held_deliveries_full",
+                l.epoch,
+                position,
+                &[],
+                None,
+            ));
         }
         if gate["can_admit"] != true {
-            return Ok(result("held_draft", l.epoch));
+            let position = position_of(id, &held_peer_deliveries, &l);
+            return Ok(receipt("held_draft", l.epoch, position, held_by, None));
         }
         // A notice names no turn: refused before any epoch comparison, or a stale `expected_turn_id` would answer
         // `turn_conflict` instead of the refusal.
@@ -326,7 +359,8 @@ impl ExternalAdmission {
             .get("expected_turn_id")
             .is_some_and(|e| e.as_u64() != Some(l.epoch))
         {
-            return Ok(result("turn_conflict", l.epoch));
+            let position = position_of(id, &held_peer_deliveries, &l);
+            return Ok(receipt("turn_conflict", l.epoch, position, &[], None));
         }
         // A run is streaming: the caller's own state, before a pending start is folded in below. That fold is what the
         // rest of this function means by busy, but a start that has not begun its run is not a running turn (senpi#7461).
@@ -336,9 +370,21 @@ impl ExternalAdmission {
         // tool boundary otherwise - and the next turn, whatever starts it, reads it.
         if input["deliverAs"] == "notice" {
             let message = delivery_message(input);
-            l.pending.insert(id.into(), "notice".into());
             let epoch = l.epoch;
+            let position = position_of(id, &held_peer_deliveries, &l);
+            l.pending.insert(id.into(), "notice".into());
+            let listeners: Vec<(u64, AdmittedListener)> = self
+                .admitted_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect();
+            let text = input["text"].as_str().unwrap_or_default().to_owned();
             drop(l);
+            for (_, listener) in &listeners {
+                listener(id, &text);
+            }
             // senpi's `retain` removes the pending lane when custody refuses: a delivery left pending would be
             // answered `already_admitted` forever with nothing to write it (senpi#7964).
             if let Err(error) = deliver(message, "notice") {
@@ -349,7 +395,9 @@ impl ExternalAdmission {
                     .shift_remove(id);
                 return Err(error);
             }
-            return Ok(result("queued", epoch));
+            return Ok(
+                json!({"kind":"queued","turn_epoch":epoch,"queue_position":position,"holds":[]}),
+            );
         }
         // Whether a run is actually open, as opposed to a start that was admitted but has not begun its run yet.
         let run_active = run_streaming;
@@ -394,15 +442,29 @@ impl ExternalAdmission {
             ("queued", queued_lane, queued_lane, false)
         };
         let message = delivery_message(input);
-        l.pending.insert(id.into(), pending_lane.into());
         let epoch = l.epoch;
-        let position = position_of(id, held_peer_deliveries, &l);
-        drop(l);
-        deliver(message, lane)?;
-        // senpi `admit`: a delivery that entered the pending set is announced once, at admission (senpi#7610).
+        let position = position_of(id, &held_peer_deliveries, &l);
+        // The ledger lane is recorded before delivery so a concurrent admission sees this id in the line and cannot
+        // pass the cap on the same snapshot (senpi#7628). The announcement also happens before delivery so it
+        // precedes any turn work the delivery may start (senpi#7610).
+        l.pending.insert(id.into(), pending_lane.into());
         if !already_pending {
-            self.announce_admitted(id, input["text"].as_str().unwrap_or_default());
+            let listeners: Vec<(u64, AdmittedListener)> = self
+                .admitted_listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect();
+            let text = input["text"].as_str().unwrap_or_default().to_owned();
+            drop(l);
+            for (_, listener) in &listeners {
+                listener(id, &text);
+            }
+        } else {
+            drop(l);
         }
+        deliver(message, lane)?;
         if held {
             let mut answer = json!({"kind": "held", "holds": held_by, "turn_epoch": epoch});
             if capped {
@@ -414,6 +476,7 @@ impl ExternalAdmission {
         } else {
             let mut answer = result(kind, epoch);
             answer["queue_position"] = position;
+            answer["holds"] = json!([]);
             // A joined input is answered with the turn it joined, not the epoch read before it (senpi#7461/#7478).
             if kind == "joined"
                 && let Some(turn) = pending_start_turn
@@ -492,7 +555,7 @@ impl ExternalAdmission {
         if !accept() {
             return ReserveOutcome::OwnershipRefused;
         }
-        // Lane placeholder: `admit_with_holds` replaces it below with the real lane,
+        // Lane placeholder: `admit_with_position` replaces it below with the real lane,
         // re-checking `accept` under the ledger lock first (senpi#6074).
         l.pending.insert(delivery_id.to_owned(), String::new());
         ReserveOutcome::Reserved
@@ -647,17 +710,26 @@ impl ExternalAdmission {
             .retain(|_, lane| lane == "start" || lane == "notice");
     }
 }
+fn held_line(held_peer_deliveries: &[String], ledger: &AdmissionLedger) -> Vec<String> {
+    let mut ordered: Vec<String> = held_peer_deliveries.to_vec();
+    for pending in ledger.pending.keys() {
+        if !ordered.iter().any(|id| id == pending) {
+            ordered.push(pending.clone());
+        }
+    }
+    ordered
+}
+
+fn held_line_len(held_peer_deliveries: &[String], ledger: &AdmissionLedger) -> usize {
+    held_line(held_peer_deliveries, ledger).len()
+}
+
 /// senpi `position(id)`: the 1-based place of `id` in the delivery line, or `null` when it is not there. The line is
 /// the held deliveries a resume takes, oldest first, then the pending ones, with a held delivery keeping its place
 /// where `pending` no longer has it (senpi#7588). Only the selected place is reported, never another sender's identity.
 fn position_of(id: &str, held_peer_deliveries: &[String], ledger: &AdmissionLedger) -> Value {
-    let mut ordered: Vec<&str> = held_peer_deliveries.iter().map(String::as_str).collect();
-    for pending in ledger.pending.keys() {
-        if !ordered.contains(&pending.as_str()) {
-            ordered.push(pending);
-        }
-    }
-    match ordered.iter().position(|candidate| *candidate == id) {
+    let ordered = held_line(held_peer_deliveries, ledger);
+    match ordered.iter().position(|candidate| candidate == id) {
         Some(index) => json!(index + 1),
         None => Value::Null,
     }
@@ -756,20 +828,20 @@ mod delivery_tests {
         let admission = ExternalAdmission::default();
         let hold = admission.begin_input(false, false);
         let input = json!({"delivery_id":"d","text":"hi","deliverAs":"steer"});
-        assert_eq!(
-            admission
-                .admit(&input, &json!({}), true, |_, _| panic!("held"))
-                .expect("gate")["kind"],
-            "held_draft"
-        );
+        let held_draft = admission
+            .admit(&input, &json!({}), true, |_, _| panic!("held"))
+            .expect("gate");
+        assert_eq!(held_draft["kind"], "held_draft");
+        assert_eq!(held_draft["queue_position"], Value::Null);
+        assert_eq!(held_draft["holds"], json!([]));
         hold.accepted();
         admission.begin_turn();
-        assert_eq!(
-            admission
-                .admit(&input, &json!({}), true, |_, _| panic!("epoch"))
-                .expect("gate")["kind"],
-            "turn_conflict"
-        );
+        let conflict = admission
+            .admit(&input, &json!({}), true, |_, _| panic!("epoch"))
+            .expect("gate");
+        assert_eq!(conflict["kind"], "turn_conflict");
+        assert_eq!(conflict["queue_position"], Value::Null);
+        assert_eq!(conflict["holds"], json!([]));
         let mut input = input;
         input["expected_turn_id"] = json!(1);
         assert_eq!(
@@ -862,7 +934,7 @@ mod admitted_tests {
                     false,
                     &[],
                     None,
-                    &held,
+                    &|| held.clone(),
                     None,
                     |_, _| panic!("refused")
                 )
@@ -885,21 +957,20 @@ mod admitted_tests {
         let id = admission.reserve_admission("d", || true);
         assert_eq!(id, ReserveOutcome::Reserved);
         let input = json!({"delivery_id":"d","text":"hi","deliverAs":"followUp"});
-        assert_eq!(
-            admission
-                .admit_with_position(
-                    &input,
-                    &json!({}),
-                    false,
-                    &[],
-                    Some(&move || true),
-                    &[],
-                    None,
-                    |_, _| Ok(())
-                )
-                .expect("admit")["kind"],
-            "started"
-        );
+        let admitted = admission
+            .admit_with_position(
+                &input,
+                &json!({}),
+                false,
+                &[],
+                Some(&move || true),
+                &|| Vec::new(),
+                None,
+                |_, _| Ok(()),
+            )
+            .expect("admit");
+        assert_eq!(admitted["kind"], "started");
+        assert_eq!(admitted["holds"], json!([]));
         assert_eq!(*seen.lock().unwrap(), vec!["d".to_owned()]);
     }
 
@@ -949,7 +1020,7 @@ mod admitted_tests {
                 false,
                 &[],
                 None,
-                &[],
+                &|| Vec::new(),
                 Some(cap.clone()),
                 move |_, lane| {
                     recorded.lock().unwrap().push(lane.to_owned());
@@ -977,6 +1048,134 @@ mod admitted_tests {
                 .expect("retry")["kind"],
             "already_admitted"
         );
+    }
+
+    /// (review #4) Every refusal/duplicate receipt carries queue_position and holds.
+    #[test]
+    fn refusal_receipts_carry_queue_position_and_holds() {
+        let admission = ExternalAdmission::default();
+        let hold = admission.begin_input(false, false);
+        let input = json!({"delivery_id":"d","text":"hi","deliverAs":"followUp"});
+        let held_draft = admission
+            .admit(&input, &json!({}), false, |_, _| panic!("held"))
+            .expect("held");
+        assert_eq!(held_draft["kind"], "held_draft");
+        assert_eq!(held_draft["queue_position"], Value::Null);
+        assert_eq!(held_draft["holds"], json!([]));
+        drop(hold);
+
+        admission.begin_turn();
+        let conflict = admission
+            .admit(&input, &json!({}), true, |_, _| panic!("conflict"))
+            .expect("conflict");
+        assert_eq!(conflict["kind"], "turn_conflict");
+        assert_eq!(conflict["queue_position"], Value::Null);
+        assert_eq!(conflict["holds"], json!([]));
+
+        // Full line: held_deliveries_full reports position/holds too.
+        let held: Vec<String> = (0..crate::engine_turn_hold_notices::MAX_HELD_PEER_DELIVERIES)
+            .map(|n| format!("h-{n}"))
+            .collect();
+        let full = admission
+            .admit_with_position(
+                &json!({"delivery_id":"z","text":"x","deliverAs":"followUp"}),
+                &json!({}),
+                false,
+                &[],
+                None,
+                &|| held.clone(),
+                None,
+                |_, _| panic!("full"),
+            )
+            .expect("full");
+        assert_eq!(full["kind"], "held_deliveries_full");
+        assert_eq!(full["queue_position"], Value::Null);
+        assert_eq!(full["holds"], json!([]));
+    }
+
+    /// (review #4/#10) A held-notice resend after restart answers already_admitted with queue_position and holds.
+    #[test]
+    fn held_notice_resend_reports_position_and_holds() {
+        let admission = ExternalAdmission::default();
+        let holds = vec!["session_hold".to_owned()];
+        let held_line = vec!["n-old".to_owned()];
+        let answer = admission
+            .admit_with_position(
+                &json!({"delivery_id":"n-old","text":"again","deliverAs":"notice"}),
+                &json!({}),
+                false,
+                &holds,
+                None,
+                &|| held_line.clone(),
+                None,
+                |_, _| panic!("no redelivery"),
+            )
+            .expect("resend");
+        assert_eq!(answer["kind"], "already_admitted");
+        assert_eq!(answer["queue_position"], 1);
+        assert_eq!(answer["holds"], json!(["session_hold"]));
+    }
+
+    /// (review #6) Two admissions racing on the same snapshot cannot both pass the cap: the ledger lock serializes
+    /// the decision and the pending lane makes the second see a full line.
+    #[test]
+    fn concurrent_admissions_cannot_both_pass_the_cap() {
+        use std::sync::{Arc, Barrier};
+        let admission = Arc::new(ExternalAdmission::default());
+        let held: Vec<String> = (0..(crate::engine_turn_hold_notices::MAX_HELD_PEER_DELIVERIES
+            - 1))
+            .map(|n| format!("h-{n}"))
+            .collect();
+        let barrier = Arc::new(Barrier::new(2));
+        let mut threads = Vec::new();
+        for n in 0..2 {
+            let admission = Arc::clone(&admission);
+            let held = held.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let input =
+                    json!({"delivery_id": format!("d-{n}"), "text":"hi", "deliverAs":"followUp"});
+                barrier.wait();
+                admission
+                    .admit_with_position(
+                        &input,
+                        &json!({}),
+                        false,
+                        &[],
+                        None,
+                        &|| held.clone(),
+                        None,
+                        |_, _| Ok(()),
+                    )
+                    .expect("admit")
+            }));
+        }
+        let results: Vec<Value> = threads
+            .into_iter()
+            .map(|t| t.join().expect("join"))
+            .collect();
+        let kinds: Vec<&str> = results
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k == "held_deliveries_full")
+                .count(),
+            1,
+            "{kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k != "held_deliveries_full")
+                .count(),
+            1,
+            "{kinds:?}"
+        );
+        // The winner occupies the one free slot: total line is exactly the cap.
+        assert_eq!(admission.list()["pending"].as_array().unwrap().len(), 1);
     }
 }
 
@@ -1063,27 +1262,52 @@ mod restored_tests {
         let second = json!({"delivery_id":"d2","text":"hi 2","deliverAs":"followUp"});
         assert_eq!(
             admission
-                .admit_with_holds(&first, &json!({}), false, &holds, None, |_, lane| {
-                    assert_eq!(lane, "start");
-                    Ok(())
-                })
+                .admit_with_position(
+                    &first,
+                    &json!({}),
+                    false,
+                    &holds,
+                    None,
+                    &|| Vec::new(),
+                    None,
+                    |_, lane| {
+                        assert_eq!(lane, "start");
+                        Ok(())
+                    }
+                )
                 .expect("first held"),
             json!({"kind": "held", "holds": ["session_hold"], "turn_epoch": 0, "queue_position": 1})
         );
+        let dup = admission
+            .admit_with_position(
+                &first,
+                &json!({}),
+                false,
+                &holds,
+                None,
+                &|| Vec::new(),
+                None,
+                |_, _| panic!("dup"),
+            )
+            .expect("dup");
+        assert_eq!(dup["kind"], "already_admitted");
+        assert_eq!(dup["holds"], json!(["session_hold"]));
+        assert_eq!(dup["queue_position"], 1);
         assert_eq!(
             admission
-                .admit_with_holds(&first, &json!({}), false, &holds, None, |_, _| panic!(
-                    "dup"
-                ))
-                .expect("dup")["kind"],
-            "already_admitted"
-        );
-        assert_eq!(
-            admission
-                .admit_with_holds(&second, &json!({}), false, &holds, None, |_, lane| {
-                    assert_eq!(lane, "start");
-                    Ok(())
-                })
+                .admit_with_position(
+                    &second,
+                    &json!({}),
+                    false,
+                    &holds,
+                    None,
+                    &|| Vec::new(),
+                    None,
+                    |_, lane| {
+                        assert_eq!(lane, "start");
+                        Ok(())
+                    }
+                )
                 .expect("second held"),
             json!({"kind": "held", "holds": ["session_hold"], "turn_epoch": 0, "queue_position": 2})
         );
@@ -1092,7 +1316,7 @@ mod restored_tests {
     #[test]
     fn a_seal_between_reservation_and_insertion_refuses_and_appends_nothing() {
         // senpi#6074 (HIGH): `accept` is re-evaluated under the ledger lock in
-        // `admit_with_holds` immediately before the real lane replaces the placeholder,
+        // `admit_with_position` immediately before the real lane replaces the placeholder,
         // so a seal landing after `reserve_admission` still refuses the input.
         let admission = ExternalAdmission::default();
         let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1113,11 +1337,19 @@ mod restored_tests {
         };
         let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let delivered_flag = Arc::clone(&delivered);
-        let result =
-            admission.admit_with_holds(&input, &json!({}), false, &[], Some(&accept), |_, _| {
+        let result = admission.admit_with_position(
+            &input,
+            &json!({}),
+            false,
+            &[],
+            Some(&accept),
+            &|| Vec::new(),
+            None,
+            |_, _| {
                 delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
-            });
+            },
+        );
         assert_eq!(
             result,
             Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned())
@@ -1129,7 +1361,7 @@ mod restored_tests {
     #[test]
     fn a_concurrent_duplicate_cannot_hijack_the_reservation_placeholder() {
         // MEDIUM (confirm round): caller A reserves; caller B (same delivery id) reaches
-        // `admit_with_holds` with `accept=None` before A's insertion. B must get
+        // `admit_with_position` with `accept=None` before A's insertion. B must get
         // already_admitted and deliver nothing; A then faces the seal and is refused.
         let admission = ExternalAdmission::default();
         let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1144,11 +1376,23 @@ mod restored_tests {
         );
         let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let delivered_flag = Arc::clone(&delivered);
-        let dup = admission.admit_with_holds(&input, &json!({}), false, &[], None, |_, _| {
-            delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        });
-        assert_eq!(dup.expect("duplicate")["kind"], "already_admitted");
+        let dup = admission.admit_with_position(
+            &input,
+            &json!({}),
+            false,
+            &[],
+            None,
+            &|| Vec::new(),
+            None,
+            |_, _| {
+                delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        let dup = dup.expect("duplicate");
+        assert_eq!(dup["kind"], "already_admitted");
+        assert_eq!(dup["queue_position"], Value::Null);
+        assert_eq!(dup["holds"], json!([]));
         assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
 
         sealed.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1156,11 +1400,19 @@ mod restored_tests {
             let sealed = Arc::clone(&sealed);
             move || !sealed.load(std::sync::atomic::Ordering::SeqCst)
         };
-        let owner =
-            admission.admit_with_holds(&input, &json!({}), false, &[], Some(&accept), |_, _| {
+        let owner = admission.admit_with_position(
+            &input,
+            &json!({}),
+            false,
+            &[],
+            Some(&accept),
+            &|| Vec::new(),
+            None,
+            |_, _| {
                 delivered_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
-            });
+            },
+        );
         assert_eq!(
             owner,
             Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned())
