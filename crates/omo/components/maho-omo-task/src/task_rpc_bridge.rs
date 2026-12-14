@@ -8,7 +8,7 @@ use senpi_task::{
     progress::{ChildProgressTarget, create_child_progress},
     state::{ResidencyState, TaskRecord, TaskStatus},
     tools::{
-        control::{cancel::run_task_cancel, send::run_task_send},
+        control::{cancel::run_task_cancel_as, send::run_task_send},
         output::{
             output::{TaskOutputStatusReads, run_task_output_with_status_reads},
             types::TaskOutputDeps,
@@ -129,8 +129,10 @@ impl TaskRpcBridge {
                 {
                     return Ok(json!({"kind":"not_found","reason":"Task not found."}));
                 }
-                serde_json::to_value(run_task_cancel(self.manager.as_ref(), &input).details)
-                    .map_err(|failure| error(failure.to_string()))
+                serde_json::to_value(
+                    run_task_cancel_as(self.manager.as_ref(), &input, Some(&session)).details,
+                )
+                .map_err(|failure| error(failure.to_string()))
             }
             "omo.task.output" => {
                 let input = match parse_task_output(value) {

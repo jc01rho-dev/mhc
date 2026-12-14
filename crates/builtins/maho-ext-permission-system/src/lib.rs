@@ -455,6 +455,11 @@ mod tests {
         }
     }
     struct NoopUi;
+    /// Review spy: counts how often the permission prompt actually reaches the UI (`select` is the
+    /// method authorize_tool_call uses) and answers "Allow once". With the refuse flag on, no prompt may occur.
+    struct SpyUi {
+        prompts: Arc<std::sync::atomic::AtomicUsize>,
+    }
     impl ExtensionUi for NoopUi {
         fn select<'a>(
             &'a self,
@@ -463,6 +468,54 @@ mod tests {
             _: ExtensionUiDialogOptions,
         ) -> UiFuture<'a, Option<String>> {
             Box::pin(async { None })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: ComponentFactory,
+            _: CustomUiOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::JsonValue> {
+            Box::pin(async { Err(maho_ext_api::ExtensionFailure::new("no ui")) })
+        }
+        fn theme(&self) -> maho_ext_api::Theme {
+            maho_ext_api::Theme::default()
+        }
+    }
+    impl ExtensionUi for SpyUi {
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            self.prompts.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Some("Allow once".to_owned()) })
         }
         fn confirm<'a>(
             &'a self,
@@ -525,8 +578,12 @@ mod tests {
     }
 
     fn base_context() -> maho_ext_api::ExtensionContext {
+        base_context_with_ui(Arc::new(NoopUi))
+    }
+
+    fn base_context_with_ui(ui: Arc<dyn ExtensionUi>) -> maho_ext_api::ExtensionContext {
         maho_ext_api::ExtensionContext {
-            ui: Arc::new(NoopUi),
+            ui,
             mode: maho_ext_api::ExtensionMode::Print,
             has_ui: true,
             cwd: std::path::PathBuf::from("/tmp/project"),
@@ -557,16 +614,19 @@ mod tests {
         }
     }
 
-    fn setup_policy_with_ask_rule() -> PolicyState {
-        // A rule that forces an Ask for bash so the approval path is exercised.
+    fn setup_policy_with_rule(
+        action: types::Action,
+        agent_dir: &std::path::Path,
+        project_dir: &std::path::Path,
+    ) -> PolicyState {
+        // A rule that drives bash to the given decision so the approval path is exercised.
         let rules = vec![types::Rule {
             preset: false,
             permission: "bash".into(),
             pattern: "*".into(),
-            action: types::Action::Ask,
+            action,
         }];
-        let registry =
-            parsers::create_builtin_parser_registry_in(std::path::Path::new("/tmp/agent"));
+        let registry = parsers::create_builtin_parser_registry_in(agent_dir);
         let policy = SessionPolicy {
             service: service::PermissionService::with_preset(
                 rules,
@@ -574,16 +634,20 @@ mod tests {
                 events::PermissionEventEmitter::default(),
                 None,
             )
-            .with_store_paths(
-                std::path::Path::new("/tmp/agent"),
-                std::path::Path::new("/tmp/project"),
-            ),
+            .with_store_paths(agent_dir, project_dir),
             registry,
             preset_bound: false,
             initial_approved: 0,
-            cwd: std::path::PathBuf::from("/tmp/project"),
+            cwd: project_dir.to_path_buf(),
         };
         Arc::new(Mutex::new(Some(policy)))
+    }
+
+    fn setup_policy_with_ask_rule(
+        agent_dir: &std::path::Path,
+        project_dir: &std::path::Path,
+    ) -> PolicyState {
+        setup_policy_with_rule(types::Action::Ask, agent_dir, project_dir)
     }
 
     fn bash_event() -> ToolCallEvent {
@@ -597,11 +661,18 @@ mod tests {
 
     /// Row 267 / senpi `opener-approvals.ts`: `open_session.context.approvals="refuse"` declares that
     /// nobody answers this session's prompts, so an Ask is refused (never prompted) even with a UI.
+    /// The spy UI counts `select` calls: 0 prompts proves the refuse branch was taken (removing it
+    /// would prompt once and let the call through).
     #[tokio::test]
     async fn approvals_refuse_context_blocks_an_ask_even_with_ui() {
-        let state = setup_policy_with_ask_rule();
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
         let counter = AtomicU64::new(0);
-        let ctx = base_context();
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctx = base_context_with_ui(Arc::new(SpyUi {
+            prompts: Arc::clone(&prompts),
+        }));
         assert!(ctx.has_ui, "precondition: UI is bound");
         let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, true)
             .await
@@ -616,36 +687,72 @@ mod tests {
                 || lower.contains("reject"),
             "refusal reason must explain the denied permission, got: {reason}"
         );
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            0,
+            "refuse context must never prompt"
+        );
+    }
+
+    /// Contrast for the test above: without the refuse flag the same Ask DOES prompt (the spy
+    /// answers "Allow once", so the call passes). Proves the spy can observe a prompt.
+    #[tokio::test]
+    async fn approvals_allowed_context_prompts_for_an_ask() {
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state = setup_policy_with_ask_rule(agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctx = base_context_with_ui(Arc::new(SpyUi {
+            prompts: Arc::clone(&prompts),
+        }));
+        assert!(ctx.has_ui, "precondition: UI is bound");
+        let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, false)
+            .await
+            .expect("no extension failure");
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            1,
+            "without the refuse flag the Ask must prompt exactly once"
+        );
+        assert!(
+            result.is_none_or(|r| r.block != Some(true)),
+            "answering Allow once must let the call through"
+        );
+    }
+
+    /// Row 267 (review LOW): a Deny rule still refuses in a refuse-approvals session, without any
+    /// prompt (Deny never prompts).
+    #[tokio::test]
+    async fn approvals_refuse_context_denies_a_deny_rule_without_prompting() {
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state =
+            setup_policy_with_rule(types::Action::Deny, agent_dir.path(), project_dir.path());
+        let counter = AtomicU64::new(0);
+        let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ctx = base_context_with_ui(Arc::new(SpyUi {
+            prompts: Arc::clone(&prompts),
+        }));
+        let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, true)
+            .await
+            .expect("no extension failure")
+            .expect("deny rule must block");
+        assert_eq!(result.block, Some(true));
+        assert_eq!(
+            prompts.load(Ordering::Relaxed),
+            0,
+            "a Deny rule never prompts"
+        );
     }
 
     /// Row 267: an allowed action still passes in a refuse-approvals session.
     #[tokio::test]
     async fn approvals_refuse_context_allows_an_allowed_action() {
-        let rules = vec![types::Rule {
-            preset: false,
-            permission: "bash".into(),
-            pattern: "*".into(),
-            action: types::Action::Allow,
-        }];
-        let registry =
-            parsers::create_builtin_parser_registry_in(std::path::Path::new("/tmp/agent"));
-        let policy = SessionPolicy {
-            service: service::PermissionService::with_preset(
-                rules,
-                Vec::new(),
-                events::PermissionEventEmitter::default(),
-                None,
-            )
-            .with_store_paths(
-                std::path::Path::new("/tmp/agent"),
-                std::path::Path::new("/tmp/project"),
-            ),
-            registry,
-            preset_bound: false,
-            initial_approved: 0,
-            cwd: std::path::PathBuf::from("/tmp/project"),
-        };
-        let state: PolicyState = Arc::new(Mutex::new(Some(policy)));
+        let agent_dir = tempfile::tempdir().expect("agent tempdir");
+        let project_dir = tempfile::tempdir().expect("project tempdir");
+        let state =
+            setup_policy_with_rule(types::Action::Allow, agent_dir.path(), project_dir.path());
         let counter = AtomicU64::new(0);
         let ctx = base_context();
         let result = authorize_tool_call(&state, &counter, &bash_event(), &ctx, true)

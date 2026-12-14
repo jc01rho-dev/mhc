@@ -547,6 +547,10 @@ pub enum RpcCommandBody {
     },
     Logout {
         provider: String,
+        /// A `get_auth_providers` row's `loginId`: sign out only while that sign-in is stored, else `stale_login`
+        /// (senpi#7407).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_login_id: Option<String>,
     },
     GetProviderAccounts {
         provider: String,
@@ -899,6 +903,9 @@ pub enum RpcCommandBody {
         #[serde(rename = "include_workers", skip_serializing_if = "Option::is_none")]
         include_workers: Option<bool>,
     },
+    /// The session's live background work (senpi#7862): detached eval cells and background bash sessions, the work
+    /// that outlives its turn. An observing read: it never refreshes the session's activity.
+    ListBackground,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
