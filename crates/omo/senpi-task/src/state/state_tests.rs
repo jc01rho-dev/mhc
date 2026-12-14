@@ -1296,6 +1296,32 @@ fn run_stats_non_numeric_cost_rejects_record() {
 
 // ---- state/run-pause.test.ts ----
 #[test]
+fn unpause_clears_a_provisional_exit_from_the_paused_epoch() {
+    let mut paused = transition_task_record(
+        &running(),
+        &TaskTransition::Pause {
+            timestamp: ts("pause"),
+        },
+    )
+    .record;
+    paused.provisional_exit = Some(crate::state::ProvisionalExit {
+        observed_at: ts("exit"),
+        run_epoch: paused.notification.run_epoch,
+        code: None,
+        signal: None,
+    });
+    let resumed = transition_task_record(
+        &paused,
+        &TaskTransition::Unpause {
+            timestamp: ts("resume"),
+        },
+    );
+    assert!(resumed.applied);
+    assert_eq!(resumed.record.status, TaskStatus::Running);
+    assert_eq!(resumed.record.provisional_exit, None);
+}
+
+#[test]
 fn pause_and_unpause_preserve_identity_epoch_and_started_at() {
     let before = running();
     let paused = transition_task_record(

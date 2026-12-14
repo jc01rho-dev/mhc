@@ -13,6 +13,7 @@ pub mod import;
 pub mod import_staging;
 pub mod inline_bundle;
 pub mod landed_file;
+pub mod landing_occupied;
 pub mod landing_target;
 pub mod move_landing;
 pub mod move_ledger;

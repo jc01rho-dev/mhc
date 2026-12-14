@@ -684,6 +684,13 @@ async fn claim_and_release(
         data.extend(taken.clone().unwrap_or_default());
         return Ok(refusal(id, busy_code(&still_busy), Some(data)));
     }
+    // The seal records the id of the session it seals, read here after the interrupt's and the staging's awaits, which
+    // may have rewritten it since the first check: a move seals only a plain id (senpi#3680).
+    if command.reason_str() == Some("move") && !is_plain_id_str(&ready.session.session_id()) {
+        let mut data = object(vec![("detail", json!("session_id_not_plain"))]);
+        data.extend(taken.clone().unwrap_or_default());
+        return Ok(refusal(id, RPC_ERROR_RELEASE_UNSUPPORTED, Some(data)));
+    }
     // senpi#7262: the dropped-input reclaim runs only now that every refusal check above has passed, so a
     // refused move never touches the session file. A move an earlier release already sealed re-owns its
     // record to that attempt and merges this attempt's input into it; a fresh move writes this attempt's.
@@ -1663,6 +1670,27 @@ mod tests {
         assert_eq!(
             answer["errorData"]["dropped"]["user_messages"],
             json!(["after the work"])
+        );
+    }
+
+    // senpi#3680: the seal names the session id read after the interrupt's awaits, so that is the one checked; an id
+    // rewritten in place to one that is not plain seals nothing and the staged attempt is abandoned.
+    #[tokio::test]
+    async fn a_move_whose_session_id_stops_being_plain_during_the_interrupt_seals_nothing() {
+        let (fake, command) = interrupting_move();
+        let mut port = port(&fake);
+        port.rewrite_on_prepare = Some("a".repeat(129));
+
+        let answer = release_session(&port, &command).await;
+
+        assert_eq!(code(&answer), RPC_ERROR_RELEASE_UNSUPPORTED, "{answer}");
+        assert_eq!(answer["errorData"]["detail"], json!("session_id_not_plain"));
+        assert_eq!(answer["errorData"]["interrupted"], json!(true));
+        assert!(fake.appended.lock().unwrap().is_empty());
+        assert_eq!(port.torn_down.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *port.discarded.lock().unwrap(),
+            vec!["/staged/m-1".to_owned()]
         );
     }
 
