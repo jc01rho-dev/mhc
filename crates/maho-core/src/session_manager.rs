@@ -2769,8 +2769,7 @@ impl SessionManager {
         let last_compaction = self
             .file_entries
             .iter()
-            .filter(|entry| entry_type(entry) == "compaction")
-            .next_back()
+            .rfind(|entry| entry_type(entry) == "compaction")
             .cloned();
         let Some(compaction) = last_compaction else {
             return;
