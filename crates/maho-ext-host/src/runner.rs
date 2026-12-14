@@ -2703,9 +2703,9 @@ impl ExtensionRunner {
                                 .session_manager
                                 .extension_context_actions()
                                 .and_then(|actions| actions.get_session_grants());
-                            maho_core::session_grants::grant_holds(
+                            maho_ext_api::session_grants::grant_holds(
                                 grants.as_ref(),
-                                maho_core::session_grants::GRANT_EXTENSIONS_PROMPT,
+                                maho_ext_api::session_grants::GRANT_EXTENSIONS_PROMPT,
                             ) || policy_safe
                         };
                         if prompt_held {
