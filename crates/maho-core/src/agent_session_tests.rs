@@ -16074,6 +16074,92 @@ async fn a_model_config_error_is_emitted_once_and_never_retried() {
     );
 }
 
+// senpi#7495: when the whole session lies inside keepRecentTokens, an automatic compaction splits the newest turn
+// (keepRecentTokens 0, as senpi#2925 does on the pre-prompt route) instead of stopping; a manual compaction still
+// refuses.
+#[tokio::test]
+async fn an_automatic_compaction_with_everything_in_the_recent_window_splits_the_newest_turn() {
+    let session = retry_session(Vec::new(), 0);
+    session.with_session_manager_mut(|manager| {
+        for (question, answer) in [
+            ("first task", "first answer"),
+            ("second task", "second answer"),
+        ] {
+            manager.append_message(
+                serde_json::json!({"role":"user","content":question,"timestamp":0}),
+            );
+            manager.append_message(
+                serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                    answer,
+                    Default::default(),
+                ))
+                .expect("assistant"),
+            );
+        }
+    });
+    session.rebuild_session_context().expect("context");
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"keepRecentTokens":100_000,"reserveTokens":0}),
+        )]))
+    });
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:split-turn>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(|event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let model = session.model();
+    let manual = session
+        .compact_for_model_with_retry(None, &model, "manual", false, false, None)
+        .await
+        .expect_err("a manual compaction keeps the configured window");
+    assert_eq!(manual, "Nothing to compact (session too small)");
+    let newest_answer = session.with_session_manager(|manager| {
+        manager
+            .current_branch()
+            .last()
+            .and_then(|entry| entry["id"].as_str().map(str::to_owned))
+            .expect("newest entry")
+    });
+    let automatic = session
+        .compact_for_model_with_retry(None, &model, "threshold", false, false, None)
+        .await
+        .expect("an automatic compaction splits the newest turn");
+    assert_eq!(automatic.first_kept_entry_id, newest_answer);
+    assert_eq!(automatic.summary, "digest");
+}
+
 #[tokio::test]
 async fn successful_overflow_compacts_without_retrying_completed_assistant() {
     let mut completed =
@@ -19695,6 +19781,163 @@ async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty
         "session_before_compact does not run for an owner-served compaction"
     );
     assert_eq!(result.expect("served").summary, "owner summary");
+}
+
+fn owner_compaction_session() -> AgentSession {
+    let session = test_session();
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"hi","timestamp":0}))
+    });
+    let mut model = session.model();
+    model.context_window = 128_000;
+    session.agent.set_model(model);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"reserveTokens":0,"reserveScalingEnabled":false}),
+        )]))
+    });
+    session
+}
+
+/// senpi#3354 (review of #5560): the owner is asked inside the compaction lifecycle, after `compaction_start` and
+/// under its request id, and a branch whose last entry other than bookkeeping is a compaction is already compacted.
+#[tokio::test]
+async fn the_compaction_owner_is_asked_inside_the_lifecycle_and_sees_an_already_compacted_branch() {
+    let session = owner_compaction_session();
+    session.with_session_manager_mut(|manager| {
+        let first = manager.current_branch()[0]["id"]
+            .as_str()
+            .expect("first id")
+            .to_owned();
+        manager.append_compaction("earlier summary", &first, 10, None, None, None);
+        manager.append_custom(
+            "session-lifecycle",
+            Some(serde_json::json!({"bookkeeping":true})),
+        );
+    });
+    let started = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let starts = started.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionStart { request_id, .. } = event {
+            lock(&starts).push(request_id.clone());
+        }
+    }));
+    let asked = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let seen = asked.clone();
+    let seen_starts = started.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:owner-in-lifecycle>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionCompactRequested,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionCompactRequested(request) = event else {
+                panic!("compact requested");
+            };
+            let started_first = lock(&seen_starts).contains(&Some(request.request_id.clone()));
+            lock(&seen).push((request.native_outcome.to_owned(), started_first));
+            let first_kept = request
+                .branch_entries
+                .first()
+                .expect("branch entries")
+                .id
+                .clone();
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(maho_ext_api::CompactionResult {
+                            summary: "owner summary".into(),
+                            first_kept_entry_id: first_kept,
+                            tokens_before: 42,
+                            details: None,
+                        }),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let result = session.compact(None).await;
+    assert_eq!(*lock(&asked), vec![("already-compacted".to_owned(), true)]);
+    assert_eq!(result.expect("served").summary, "owner summary");
+}
+
+/// senpi#3354 (review of #5560): an abort while the owner is pending aborts the compaction and the owner's signal;
+/// it is reported as an abort, never as the native refusal, and records no compaction.
+#[tokio::test]
+async fn an_abort_while_the_compaction_owner_is_pending_is_an_abort_not_a_native_refusal() {
+    let session = owner_compaction_session();
+    let ends = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let captured = ends.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionEnd { aborted, .. } = event {
+            lock(&captured).push(*aborted);
+        }
+    }));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entering = entered.clone();
+    let owner_saw_abort = Arc::new(AtomicBool::new(false));
+    let saw = owner_saw_abort.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:owner-aborted>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionCompactRequested,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionCompactRequested(request) = event else {
+                panic!("compact requested");
+            };
+            let (entering, saw) = (entering.clone(), saw.clone());
+            Box::pin(async move {
+                entering.notify_one();
+                request.signal.cancelled().await;
+                saw.store(request.signal.is_aborted(), Ordering::SeqCst);
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.compact(None), async {
+            entered.notified().await;
+            session.abort_compaction();
+        })
+    })
+    .await
+    .expect("bounded compaction");
+    let error = result.expect_err("aborted");
+    assert!(
+        !error.contains("Nothing to compact") && !error.contains("Already compacted"),
+        "{error}"
+    );
+    assert!(owner_saw_abort.load(Ordering::SeqCst));
+    assert_eq!(lock(&ends).last(), Some(&true));
+    assert!(
+        session
+            .with_session_manager(|manager| manager.current_branch())
+            .iter()
+            .all(|entry| entry["type"] != "compaction")
+    );
 }
 /// senpi#3890: a local failure's OS text can read like a provider's resource-exhausted wording, but the typed
 /// mark gates every model-side classifier: no retry prediction, no overflow compaction.

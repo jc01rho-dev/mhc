@@ -3507,12 +3507,16 @@ pub struct ResourcesDiscoverEvent {
 /// Additive: `session_before_compact` is unchanged (senpi#3354).
 #[derive(Clone, Debug)]
 pub struct SessionCompactRequestedEvent {
-    /// Always `"manual"`: only a manual `/compact` asks an owner (senpi#3354).
+    /// `"manual"` for `/compact` and RPC, `"extension"` for an extension's `ctx.compact()` (senpi#3354).
     pub reason: &'static str,
+    /// The compaction request this event serves; `compaction_start` and `compaction_end` carry the same id.
+    pub request_id: String,
     /// Why native preparation produced nothing: `"already-compacted"` or `"too-small"`.
     pub native_outcome: &'static str,
     pub branch_entries: Vec<SessionEntry>,
     pub custom_instructions: Option<String>,
+    /// Aborted when the compaction is aborted or superseded; an owner stops its own summarization on it.
+    pub signal: AbortSignal,
 }
 
 #[derive(Clone, Debug)]
