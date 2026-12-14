@@ -547,13 +547,7 @@ impl FilledSecretScrub {
             } => {
                 self.scrub_message(message);
                 for result in tool_results.iter_mut() {
-                    let Ok(mut value) = serde_json::to_value(&result.message) else {
-                        continue;
-                    };
-                    self.in_place(&mut value);
-                    if let Ok(scrubbed) = serde_json::from_value(value) {
-                        result.message = scrubbed;
-                    }
+                    self.scrub_tool_result_message(result);
                 }
             }
             AgentEvent::AgentEnd { messages } => {
@@ -595,6 +589,22 @@ impl FilledSecretScrub {
         self.in_place(&mut result.details);
         if let Some(structured) = result.structured_content.as_mut() {
             self.in_place(structured);
+        }
+    }
+
+    /// Scrubs one tool-result message of a `TurnEnd` event, in place: its content blocks, its structured
+    /// details and the names it added (senpi `_handleAgentEvent`, senpi#7945). The whole message is rewritten so
+    /// no field of a new variant is missed.
+    pub fn scrub_tool_result_message(&self, result: &mut maho_ai::types::ToolResultMessage) {
+        if !self.is_active() {
+            return;
+        }
+        let Ok(mut value) = serde_json::to_value(&*result) else {
+            return;
+        };
+        self.in_place(&mut value);
+        if let Ok(scrubbed) = serde_json::from_value(value) {
+            *result = scrubbed;
         }
     }
 }
@@ -1013,5 +1023,64 @@ mod tests {
             serde_json::json!({ "text": FILLED_SECRET_MASK })
         );
         assert_eq!(args, serde_json::json!({ "text": value }));
+    }
+
+    // senpi#7945 `_handleAgentEvent`: a turn-end event's tool result carries the value in its content, its
+    // structured details and the names it added; the event's own copy is the one the transcript sees.
+    #[test]
+    fn a_turn_end_tool_result_is_scrubbed_in_every_field_it_carries() {
+        let value = "sekrit-value";
+        let scrub = FilledSecretScrub::new();
+        scrub.add(value);
+        let mut event = maho_agent::types::AgentEvent::TurnEnd {
+            message: maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::User(
+                maho_ai::types::UserMessage {
+                    content: maho_ai::types::UserContent::Text("plain".into()),
+                    timestamp: 0,
+                    client_message_id: None,
+                },
+            )),
+            tool_results: vec![maho_ai::types::ToolResultMessage {
+                tool_call_id: "call".into(),
+                tool_name: "fill".into(),
+                content: vec![maho_ai::types::ContentBlock::Text(
+                    maho_ai::types::TextContent {
+                        text: format!("typed {value} in"),
+                        audience: None,
+                        text_signature: None,
+                    },
+                )],
+                details: Some(serde_json::json!({ "echo": value })),
+                usage: None,
+                nested_calls: None,
+                added_tool_names: Some(vec![format!("{value}-tool")]),
+                is_error: false,
+                timestamp: 1,
+            }],
+        };
+        scrub.scrub_agent_event(&mut event);
+        let maho_agent::types::AgentEvent::TurnEnd { tool_results, .. } = event else {
+            panic!("still a turn end");
+        };
+        let result = &tool_results[0];
+        assert_eq!(
+            result.content,
+            vec![maho_ai::types::ContentBlock::Text(
+                maho_ai::types::TextContent {
+                    text: format!("typed {FILLED_SECRET_MASK} in"),
+                    audience: None,
+                    text_signature: None,
+                }
+            )]
+        );
+        assert_eq!(
+            result.details,
+            Some(serde_json::json!({ "echo": FILLED_SECRET_MASK }))
+        );
+        assert_eq!(
+            result.added_tool_names,
+            Some(vec![format!("{FILLED_SECRET_MASK}-tool")])
+        );
+        assert!(!result.is_error && result.timestamp == 1);
     }
 }
