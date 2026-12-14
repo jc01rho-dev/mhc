@@ -1206,7 +1206,8 @@ impl Extension for TerminalExtension {
                     let stop_dir = terminal_state_dir(ctx).map(|(_, dir)| dir);
                     Box::pin(async move {
                         let mut stopped: Vec<String> = Vec::new();
-                        let (monitor_ids, file_count, rpc_count) = {
+                        let mut failed = Vec::new();
+                        let (monitor_ids, file_count, rpc_count, command_count) = {
                             let mut monitors = stop_monitors
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1217,14 +1218,17 @@ impl Extension for TerminalExtension {
                                 .collect::<Vec<String>>();
                             let files = monitors.stop_all_files();
                             let rpc = monitors.stop_all_rpc();
-                            monitors.stop_all_commands();
-                            (ids, files, rpc)
+                            let commands = monitors.stop_all_commands();
+                            (ids, files, rpc, commands)
                         };
                         if file_count > 0 {
                             stopped.push(format!("{file_count} file monitor(s)"));
                         }
                         if rpc_count > 0 {
                             stopped.push(format!("{rpc_count} rpc monitor(s)"));
+                        }
+                        if command_count > 0 {
+                            stopped.push(format!("{command_count} command monitor(s)"));
                         }
                         for monitor_id in &monitor_ids {
                             if let Some(dir) = stop_dir.as_ref()
@@ -1233,8 +1237,8 @@ impl Extension for TerminalExtension {
                                         dir, monitor_id,
                                     )
                             {
-                                maho_ext_api::diagnostic(&format!(
-                                    "Could not remove the state dir of {monitor_id}: {error}"
+                                failed.push(format!(
+                                    "remove monitor state dir {monitor_id}: {error}"
                                 ));
                             }
                         }
@@ -1243,13 +1247,12 @@ impl Extension for TerminalExtension {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .size();
                         if let Err(error) = crate::manager::teardown_shared(&stop_manager).await {
-                            return Err(ExtensionFailure::new(error.to_string()));
-                        }
-                        if shell_count > 0 {
+                            failed.push(format!("stop background shells: {error}"));
+                        } else if shell_count > 0 {
                             stopped.push(format!("{shell_count} background shell(s)"));
                         }
                         Ok(EventResult::SessionStop(
-                            maho_ext_api::SessionStopOwnerAnswer { stopped },
+                            maho_ext_api::SessionStopOwnerAnswer { stopped, failed },
                         ))
                     })
                 }),

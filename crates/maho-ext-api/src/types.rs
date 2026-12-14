@@ -3484,6 +3484,8 @@ pub struct SessionStartEvent {
 pub struct SessionStopOwnerAnswer {
     /// Human-readable lines naming what this owner stopped; the report prints them.
     pub stopped: Vec<String>,
+    /// Why this owner could not stop something; a non-empty list marks the whole stop as failed.
+    pub failed: Vec<String>,
 }
 
 /// One `session_stop` handler's answer (senpi#7084): what it stopped, or why it could not.

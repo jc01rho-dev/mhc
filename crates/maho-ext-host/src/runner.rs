@@ -1770,8 +1770,6 @@ impl ExtensionRunner {
             requested.get_or_insert_with(std::time::Instant::now);
         }
     }
-    /// senpi `emitSessionShutdownEvent`: arms the process-exit quit budget only for a `quit` that exits
-    /// the process, then emits when any handler is registered. Returns whether handlers were emitted to.
     /// senpi `stopSession()` (senpi#7084): dispatch `session_stop` to every handler, each bounded by the
     /// `session_shutdown` budget, and collect what each owner answered. A handler that fails, hangs or blows the
     /// budget is recorded as that owner's failure and the other handlers still run; the stop itself never fails
@@ -1816,7 +1814,10 @@ impl ExtensionRunner {
                 match run_stop_session_handler(&mut event, &context, &handler, warn_ms, timeout_ms)
                     .await
                 {
-                    Ok(EventResult::SessionStop(next)) => stopped.extend(next.stopped),
+                    Ok(EventResult::SessionStop(next)) => {
+                        stopped.extend(next.stopped);
+                        failed.extend(next.failed);
+                    }
                     Ok(_) => {}
                     Err(error) => failed.push(error.message),
                 }
@@ -3548,6 +3549,7 @@ struct ShutdownHandlerOptions<'a> {
 
 /// One `session_stop` handler under the `session_shutdown` budget (senpi#7084): a hard abort at `timeout_ms`
 /// through the event's own signal, so a well-behaved handler stops its work instead of being abandoned mid-way.
+/// `warn_ms`/`timeout_ms == 0` disable that threshold.
 async fn run_stop_session_handler(
     event: &mut ExtensionEvent,
     context: &ExtensionContext,
@@ -3555,22 +3557,38 @@ async fn run_stop_session_handler(
     warn_ms: u64,
     timeout_ms: u64,
 ) -> Result<EventResult, ExtensionFailure> {
-    let _ = warn_ms;
     let signal = AbortSignal::default();
     if let ExtensionEvent::SessionStop(stop) = event {
         stop.signal = Some(signal.clone());
     }
     let future = handler(event, context);
     tokio::pin!(future);
+    let warn = tokio::time::sleep(Duration::from_millis(warn_ms));
+    tokio::pin!(warn);
     let cap = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(cap);
-    tokio::select! {
-        result = &mut future => result,
-        () = &mut cap, if timeout_ms > 0 => {
-            signal.abort();
-            Err(ExtensionFailure::new(format!(
-                "session_stop handler timed out after {timeout_ms}ms"
-            )))
+    let mut warned = false;
+    loop {
+        tokio::select! {
+            result = &mut future => return result,
+            () = &mut warn, if !warned && warn_ms > 0 => {
+                warned = true;
+                eprintln!("warning: session_stop handler is still running after {warn_ms}ms");
+            }
+            () = &mut cap, if timeout_ms > 0 => {
+                signal.abort();
+                // Give the handler a moment to observe the abort and return its own error.
+                let grace = tokio::time::sleep(Duration::from_millis(250));
+                tokio::pin!(grace);
+                tokio::select! {
+                    result = &mut future => return result,
+                    () = &mut grace => {
+                        return Err(ExtensionFailure::new(format!(
+                            "session_stop handler timed out after {timeout_ms}ms"
+                        )));
+                    }
+                }
+            }
         }
     }
 }

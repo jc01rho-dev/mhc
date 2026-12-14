@@ -368,6 +368,43 @@ pub fn register(
             }),
         );
     }
+
+    // senpi#7084 / ledger row 16: a full stop ends detached eval cells for good.
+    {
+        let stop_state = state.clone();
+        api.on(
+            EventKind::SessionStop,
+            Arc::new(move |_event, _ctx| {
+                let stop_state = stop_state.clone();
+                Box::pin(async move {
+                    let cells = {
+                        let state = stop_state.lock().expect("extension state");
+                        state.cells.clone()
+                    };
+                    let live = cells.lock().expect("cell manager").live_cells(None, None);
+                    let mut stopped = Vec::new();
+                    let mut failed = Vec::new();
+                    for cell in &live {
+                        match EvalDetachedCellManager::stop(
+                            &cells,
+                            &cell.cell_id,
+                            "Stopped by session stop",
+                        )
+                        .await
+                        {
+                            Ok(_) => stopped.push(format!("eval cell {}", cell.cell_id)),
+                            Err(error) => {
+                                failed.push(format!("eval cell {}: {error}", cell.cell_id));
+                            }
+                        }
+                    }
+                    Ok(EventResult::SessionStop(
+                        maho_ext_api::SessionStopOwnerAnswer { stopped, failed },
+                    ))
+                })
+            }),
+        );
+    }
     let model_host = host.clone();
     let model_state = state.clone();
     let model_proxy = proxy.clone();

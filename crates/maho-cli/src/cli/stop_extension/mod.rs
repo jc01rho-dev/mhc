@@ -66,8 +66,12 @@ pub fn format_stop_report(report: &SessionStopReport) -> String {
         })
         .collect();
     let mut lines = Vec::new();
+    let failed_count: usize = report.owners.iter().map(|owner| owner.failed.len()).sum();
+    if stopped_owners.is_empty() && failed_count == 0 {
+        return "Stopped: nothing was running.".to_owned();
+    }
     if stopped_owners.is_empty() {
-        lines.push("Stopped: nothing was running.".to_owned());
+        lines.push("Stopped: 0 item(s).".to_owned());
     } else {
         let count: usize = stopped_owners.iter().map(|owner| owner.stopped.len()).sum();
         lines.push(format!("Stopped {count} item(s):"));
@@ -80,7 +84,6 @@ pub fn format_stop_report(report: &SessionStopReport) -> String {
             ));
         }
     }
-    let failed_count: usize = report.owners.iter().map(|owner| owner.failed.len()).sum();
     if failed_count > 0 {
         lines.push(format!("Could not stop {failed_count} item(s):"));
         lines.extend(failed_lines);

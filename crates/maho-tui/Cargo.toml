@@ -16,6 +16,7 @@ unwrap_used = "deny"
 
 [dependencies]
 base64 = { workspace = true }
+maho-process-env = { path = "../maho-process-env" }
 crossterm = "=0.29.0"
 dirs = { workspace = true }
 fancy-regex = { workspace = true }

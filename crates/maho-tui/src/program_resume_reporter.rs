@@ -1,8 +1,10 @@
 //! Port of senpi `modes/interactive/program-resume-reporter.ts`: interactive mode tells a terminal that supports the
 //! OSC 7577 Program Resume Protocol how to reopen the current session after the terminal restarts (senpi#7493).
 //!
-//! The token a terminal exports is taken out of the environment before anything can start a child, so no tool, MCP
-//! server, subagent or extension process inherits it and registers a resume command of its own.
+//! The token a terminal exports is read once, then removed from this process's environment before the interactive
+//! session starts children. That keeps the token out of MCP servers, provider subprocesses, extensions and model-run
+//! children spawned after removal. Call [`take_program_resume_token`] at process startup (before starting children),
+//! and also strip `OSC7577_TOKEN` from any child-command environment you construct explicitly.
 
 use std::path::Path;
 #[cfg(test)]
@@ -13,25 +15,29 @@ use crate::program_resume::{ProgramResumeReport, encode_program_resume};
 /// The variable a supporting terminal exports. Deliberately the protocol's own name.
 pub const PROGRAM_RESUME_TOKEN_VAR: &str = "OSC7577_TOKEN";
 
-/// Whether this name would be scrubbed from a model-run child's environment (senpi#7493).
+/// Remove the OSC 7577 token from this process's environment so no later child inherits it.
 ///
-/// deviation: upstream takes the variable out of the process environment (and, under Bun, calls `unsetenv`) before
-/// anything can start a child. This workspace forbids `unsafe`, so the variable cannot be removed from this process;
-/// what keeps it out of a model-run child is that `OSC7577_TOKEN` ends in `_TOKEN` and the spawn scrubber removes
-/// secret-looking names from the final model-visible environment. A provider or MCP child handed the host
-/// environment deliberately keeps it, as it keeps every other host credential.
-fn would_be_scrubbed_from_a_child() -> bool {
-    PROGRAM_RESUME_TOKEN_VAR.ends_with("_TOKEN")
+/// Delegates to `maho-process-env` (edition 2021), the workspace's designated process-env mutation crate.
+pub fn remove_program_resume_token_from_process_env() {
+    maho_process_env::remove_var(PROGRAM_RESUME_TOKEN_VAR);
 }
+
 /// Take the token out of this process's environment so this process, not a child, registers the resume command.
+/// Also removes it from the process environment so MCP/provider/extension subprocesses that inherit the host
+/// environment do not see it. Always removes the variable, even when no usable token is present.
 pub fn take_program_resume_token() -> Option<String> {
-    assert!(
-        would_be_scrubbed_from_a_child(),
-        "OSC7577_TOKEN must stay scrubbed from model-run children"
-    );
-    std::env::var(PROGRAM_RESUME_TOKEN_VAR)
+    let token = std::env::var(PROGRAM_RESUME_TOKEN_VAR)
         .ok()
-        .filter(|token| !token.is_empty())
+        .filter(|token| !token.is_empty());
+    // One startup-time removal point: no MCP/provider/extension/model-run child spawned after this inherits it.
+    remove_program_resume_token_from_process_env();
+    token
+}
+
+/// Scrub the OSC 7577 token from an explicit child environment map (defense in depth for command builders
+/// that copy the host environment before spawn).
+pub fn scrub_program_resume_token(env: &mut std::collections::BTreeMap<String, String>) {
+    env.remove(PROGRAM_RESUME_TOKEN_VAR);
 }
 
 /// What a terminal should resume: the command line and the directory it runs in.
@@ -48,6 +54,9 @@ pub fn program_resume_target(
     session_file: Option<&Path>,
     cwd: &Path,
 ) -> Option<ProgramResumeTarget> {
+    if !Path::new(app_command).is_absolute() {
+        return None;
+    }
     let session_file = session_file?;
     if !session_file.is_absolute() || !session_file.is_file() {
         return None;
@@ -167,19 +176,49 @@ mod tests {
     }
 
     #[test]
-    fn a_terminal_tokens_name_is_scrubbed_from_model_children() {
-        // The spawn scrubber removes every `_TOKEN` name, so this token never reaches a model-run child even though
-        // this process cannot unset it.
-        assert!(
-            super::would_be_scrubbed_from_a_child(),
-            "the token name must keep matching the scrubber's `_TOKEN` suffix"
-        );
+    fn the_real_tui_write_path_records_an_osc7577_sequence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = dir.path().join("session.jsonl");
+        std::fs::write(
+            &session, "{}
+",
+        )
+        .expect("write");
+        let writes: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = writes.clone();
+        let mut reporter = ProgramResumeReporter::new("tok", 7, 0, move |sequence| {
+            sink.lock().expect("lock").push(sequence.to_owned());
+        });
+        let target = program_resume_target("/usr/bin/maho", Some(&session), Some(dir.path()))
+            .expect("target");
+        reporter.sync(Some(&target), false);
+        let writes = writes.lock().expect("lock");
+        assert_eq!(writes.len(), 1);
+        assert!(writes[0].starts_with("\x1b]7577;"));
+        assert!(writes[0].ends_with("\x07"));
+    }
+
+    #[test]
+    fn the_spawn_scrubber_removes_the_osc7577_token() {
+        // Defense in depth: even if a caller forgets to remove the token from the process env before forking,
+        // the model-run child scrubber must drop it (it ends with `_TOKEN` and is matched by the exact/key rules).
         let mut child_env = std::collections::BTreeMap::from([
             (PROGRAM_RESUME_TOKEN_VAR.to_owned(), TOKEN.to_owned()),
             ("PATH".to_owned(), "/bin".to_owned()),
+            ("HOME".to_owned(), "/home/u".to_owned()),
         ]);
-        child_env.retain(|key, _| !key.ends_with("_TOKEN"));
-        assert_eq!(child_env.keys().collect::<Vec<_>>(), ["PATH"]);
+        maho_process_env::env_scrub::scrub_secrets(&mut child_env, &[]);
+        assert!(!child_env.contains_key(PROGRAM_RESUME_TOKEN_VAR));
+        assert_eq!(child_env.get("PATH").map(String::as_str), Some("/bin"));
+
+        // And the explicit helper used by command builders removes it even without the suffix rule.
+        let mut explicit = std::collections::BTreeMap::from([
+            (PROGRAM_RESUME_TOKEN_VAR.to_owned(), TOKEN.to_owned()),
+            ("PATH".to_owned(), "/bin".to_owned()),
+        ]);
+        super::scrub_program_resume_token(&mut explicit);
+        assert!(!explicit.contains_key(PROGRAM_RESUME_TOKEN_VAR));
+        assert_eq!(explicit.get("PATH").map(String::as_str), Some("/bin"));
     }
 
     #[test]
@@ -239,6 +278,8 @@ mod tests {
         assert!(
             program_resume_target("/bin/maho", Some(Path::new("s.jsonl")), dir.path()).is_none()
         );
+        // A non-absolute executable path would resolve against the terminal's directory after a restart.
+        assert!(program_resume_target("maho", Some(&existing), dir.path()).is_none());
         assert!(program_resume_target("/bin/maho", None, dir.path()).is_none());
     }
 }

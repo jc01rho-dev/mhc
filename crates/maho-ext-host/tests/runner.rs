@@ -1047,6 +1047,7 @@ async fn a_full_stop_collects_each_owner_answer_and_lists_a_hung_one_as_failed()
                 stopped.lock().unwrap().push("children".into());
                 Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
                     stopped: vec!["stopped 2 child tasks".into()],
+                    failed: Vec::new(),
                 }))
             })
         })
@@ -1102,6 +1103,7 @@ async fn a_failing_stop_handler_is_listed_and_the_next_owner_still_stops() {
         Box::pin(async {
             Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
                 stopped: vec!["stopped the eval cells".into()],
+                failed: Vec::new(),
             }))
         })
     });

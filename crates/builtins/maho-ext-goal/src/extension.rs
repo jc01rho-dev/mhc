@@ -200,15 +200,17 @@ impl GoalExtension {
                     let reference = Arc::clone(&reference);
                     Box::pin(async move {
                         let reference = reference(context);
-                        let cleared = crate::store::clear_goal(&reference)
-                            .await
-                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                        // Abort before clearing: the abort path may persist/refresh goal state.
                         runtime
                             .event(&ExtensionEvent::SessionAbort, context)
                             .await?;
+                        let cleared = crate::store::clear_goal(&reference)
+                            .await
+                            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                         Ok(EventResult::SessionStop(
                             maho_ext_api::SessionStopOwnerAnswer {
                                 stopped: cleared.then_some("goal".to_owned()).into_iter().collect(),
+                                failed: Vec::new(),
                             },
                         ))
                     })

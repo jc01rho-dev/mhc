@@ -935,6 +935,49 @@ impl Extension for Task {
                         team_bounds: super::task_session::configured_team_bounds(&engine.config)?, load_runtime_state: None,
                     };
                     let manager = engine.manager.clone();
+                    let stop_manager = manager.clone();
+                    let stop_caller = ctx.session_manager.session_id().to_owned();
+                    api.on(
+                        maho_ext_api::EventKind::SessionStop,
+                        Arc::new(move |_event, _ctx| {
+                            let stop_manager = stop_manager.clone();
+                            let stop_caller = stop_caller.clone();
+                            Box::pin(async move {
+                                let records = stop_manager
+                                    .list(&senpi_task::manager::types::ListScope::ParentSession(stop_caller))
+                                    .into_iter()
+                                    .filter(|entry| entry.record.status == senpi_task::state::TaskStatus::Running || entry.record.status == senpi_task::state::TaskStatus::Pending)
+                                    .map(|entry| entry.record.task_id)
+                                    .collect::<Vec<_>>();
+                                let mut stopped = Vec::new();
+                                let mut failed = Vec::new();
+                                for task_id in records {
+                                    match stop_manager.cancel_task(
+                                        &task_id,
+                                        Some("Stopped by session stop"),
+                                        senpi_task::steering::types::CancelOptions {
+                                            abort: senpi_task::steering::types::CancelAbort::Request,
+                                            expected_run_epoch: None,
+                                        },
+                                    ) {
+                                        Ok(senpi_task::steering::types::CancelOutcome::Cancelled { .. }) => {
+                                            stopped.push(format!("task {task_id}"));
+                                        }
+                                        Ok(senpi_task::steering::types::CancelOutcome::NotFound { .. }) => {}
+                                        Ok(other) => {
+                                            failed.push(format!("task {task_id}: {other:?}"));
+                                        }
+                                        Err(error) => {
+                                            failed.push(format!("task {task_id}: {error}"));
+                                        }
+                                    }
+                                }
+                                Ok(maho_ext_api::EventResult::SessionStop(
+                                    maho_ext_api::SessionStopOwnerAnswer { stopped, failed },
+                                ))
+                            })
+                        }),
+                    );
                     let tool_manager = manager.clone();
                     let tool_executor = tokio::runtime::Handle::current();
                     let spawn = senpi_task::tools::task::execute_spec::TaskToolDeps {
