@@ -4,7 +4,7 @@ use super::{
     oauth_refresh::assert_s256_supported,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 // Arc-wrapped payloads keep the error cloneable for the cross-caller refresh
 // single-flight (oauth-refresh.ts shares one in-flight promise with every caller).
