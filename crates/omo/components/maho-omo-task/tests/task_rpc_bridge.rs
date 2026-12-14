@@ -199,6 +199,41 @@ fn every_foreign_control_returns_generic_not_found() {
     }
 }
 #[test]
+fn own_task_controls_are_not_filtered_as_missing() {
+    let f = fixture();
+    let task_id = saved_parent_task(&f, senpi_task::state::TaskStatus::Running);
+    f.bridge.attach();
+    // The foreign-case filter must not swallow an own task: output reads the record, and send
+    // answers a domain outcome instead of the generic missing-task response.
+    let read = f
+        .bridge
+        .request(
+            "omo.task.output",
+            &json!({"task_id": task_id, "mode": "status"}),
+        )
+        .expect("read");
+    assert_ne!(read["kind"], "not_found");
+    assert_eq!(read["kind"], "status");
+    let sent = f
+        .bridge
+        .request("omo.task.send", &json!({"to": task_id, "message": "work"}))
+        .expect("send");
+    assert_ne!(sent, json!({"kind":"not_found","reason":"Task not found."}));
+    // The own-session cancel path reaches the task too: it is cancelled instead of the generic
+    // missing-task response.
+    let cancelled = f
+        .bridge
+        .request("omo.task.cancel", &json!({"task_id": task_id}))
+        .expect("cancel");
+    assert_ne!(
+        cancelled,
+        json!({"kind":"not_found","reason":"Task not found."})
+    );
+    assert_eq!(cancelled["kind"], "cancelled");
+    let saved = f.store.load(&task_id).expect("load").expect("record");
+    assert_eq!(saved.status, senpi_task::state::TaskStatus::Cancelled);
+}
+#[test]
 fn all_controls_fail_closed_when_detached() {
     let f = fixture();
     for name in ["omo.task.send", "omo.task.cancel", "omo.task.output"] {

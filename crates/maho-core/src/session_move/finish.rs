@@ -1,4 +1,5 @@
 //! Sender finalization, including receiver revocation and stable-id input recovery.
+use super::bundle::parse_plain_id;
 use super::move_ledger::MoveStatus;
 use super::move_steps::{MoveStep, move_step};
 use super::ownership::*;
@@ -85,7 +86,18 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, S
             held_this_move: true,
         });
     }
-    let session_id = header_session_id(&entries).unwrap_or_default();
+    if matches!(answer, MoveStatus::Receiving) {
+        return Ok(FinishOutcome {
+            held_this_move: true,
+        });
+    }
+    // Both sealing paths validated this id before `session_released` (senpi#3662); a header that lost it since is
+    // refused before any entry names the session (senpi#3680).
+    let session_id = parse_plain_id(
+        &serde_json::json!(header_session_id(&entries)),
+        "session id",
+    )
+    .map_err(|error| error.to_string())?;
     match answer {
         MoveStatus::Receiving => return Ok(FinishOutcome { held_this_move: true }),
         MoveStatus::Accepted => {
