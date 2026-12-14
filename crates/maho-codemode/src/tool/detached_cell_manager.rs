@@ -338,13 +338,16 @@ impl EvalDetachedCellManager {
             None => format!("Unknown detached eval cell \"{cell_id}\""),
         }
     }
+}
 
-    /// Whether a stop failed because the cell was already gone: `stop` answers with this, not a typed error, and a
-    /// whole-set stop counts a cell another caller already finished as stopped.
-    fn is_unknown_cell(error: &str) -> bool {
-        error.starts_with("Unknown detached eval cell")
-    }
+/// Whether a stop failed because the cell was already gone: `stop` answers with this, not a typed error, and a
+/// Whether a stop failed because the cell was already gone: `stop` answers with this, not a typed error, and a
+/// whole-set stop counts a cell another caller already finished as stopped.
+fn is_unknown_cell(error: &str) -> bool {
+    error.starts_with("Unknown detached eval cell")
+}
 
+impl EvalDetachedCellManager {
     /// Stops every live detached cell (senpi#7862 `eval_cells.stop_all`): a whole-set `background: "stop"` ends the
     /// eval cells too, with or without a running turn. Cells that cannot stop are named with their reason.
     ///
@@ -671,6 +674,13 @@ fn closest_cell_id<'a>(cell_id: &str, known: impl Iterator<Item = &'a str>) -> O
             tied = true;
         }
     }
+    if tied { None } else { best }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
     /// senpi#7862 review 7: a whole-set stop re-reads the live set and answers once it is empty, so a cell another
     /// caller is already stopping is counted as stopped rather than reported as an error. An empty manager answers
     /// the empty pair instead of looping, and a second call after it is still empty.
@@ -691,11 +701,7 @@ fn closest_cell_id<'a>(cell_id: &str, known: impl Iterator<Item = &'a str>) -> O
     /// whole-set stop counts that as the stop it asked for (senpi `Promise.allSettled` with a finished cell).
     #[test]
     fn a_cell_another_caller_already_finished_counts_as_stopped() {
-        assert!(EvalDetachedCellManager::is_unknown_cell(
-            "Unknown detached eval cell \"cell_1\""
-        ));
-        assert!(!EvalDetachedCellManager::is_unknown_cell(
-            "kernel did not answer"
-        ));
+        assert!(is_unknown_cell("Unknown detached eval cell \"cell_1\""));
+        assert!(!is_unknown_cell("kernel did not answer"));
     }
 }
