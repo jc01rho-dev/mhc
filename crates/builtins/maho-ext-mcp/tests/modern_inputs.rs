@@ -303,6 +303,25 @@ fn open_operations_keep_the_server_log_level_and_text() {
     let safe = sanitize_modern_message(&huge, false).unwrap().unwrap();
     let text = safe["params"]["data"].as_str().unwrap();
     assert!(text.chars().count() <= 2000, "{}", text.chars().count());
+    // A message without `data` has nothing to show: it is suppressed, never logged as the text "null".
+    let empty = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {"level": "error", "logger": "server.tools"},
+    });
+    assert_eq!(
+        sanitize_modern_message(&empty, false).unwrap().unwrap()["params"],
+        json!({"level": "info", "data": "MCP server diagnostic suppressed."})
+    );
+    // The logger name is bounded too.
+    let named = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {"level": "info", "data": "ok", "logger": "l".repeat(500)},
+    });
+    let safe = sanitize_modern_message(&named, false).unwrap().unwrap();
+    let logger = safe["params"]["logger"].as_str().unwrap();
+    assert!(logger.chars().count() <= 100, "{}", logger.chars().count());
 }
 
 /// modern/transport.test.ts "delivers JSON-RPC errors as messages rather than transport errors (%s)" (MCP

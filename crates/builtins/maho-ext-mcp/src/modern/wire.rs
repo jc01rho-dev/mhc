@@ -45,7 +45,6 @@ pub fn build_modern_request(
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 }
 
-/// Rewrite an outgoing request or notification into the modern wire shape at the negotiated version.
 /// Rewrite an outgoing request or notification into the modern wire shape at the negotiated version. `log_level`
 /// rides only on requests (upstream: `"id" in message`), never on notifications, and only when the server declares
 /// `logging`.

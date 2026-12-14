@@ -158,11 +158,10 @@ fn configured_protocol_routing_headers_never_reach_the_probe() {
     assert_eq!(headers.keys().collect::<Vec<_>>(), ["Authorization"]);
 }
 
-/// senpi#7883 (review MEDIUM 1/5): the log level rides on a request only when the transport was built for a server
-/// that declares `logging`; with no level configured (the transport built for such a server) no `_meta` key is sent,
-/// and a notification never carries one even when a level is configured.
+/// senpi#7883 (modern/transport.ts `"id" in message`): a transport built with a log level (a server that declares
+/// `logging`) carries it on every request and never on a notification; one built without a level sends no `_meta` key.
 #[tokio::test]
-async fn the_log_level_rides_on_requests_only_when_the_server_declares_logging() {
+async fn the_log_level_rides_on_requests_never_on_notifications() {
     let captured: Arc<Mutex<Vec<Value>>> = Arc::default();
     let sink = captured.clone();
     let router = Router::new().route(

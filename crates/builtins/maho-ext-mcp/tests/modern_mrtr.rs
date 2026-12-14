@@ -17,7 +17,7 @@ use maho_ext_api::AbortSignal;
 use maho_ext_api::*;
 use maho_ext_mcp::modern::request::{DEFAULT_REQUEST_TIMEOUT_MS, mcp_request_with_clock};
 use maho_ext_mcp::{
-    config_schema::{Auth, McpServerConfig, Transport},
+    config_schema::{Auth, LogLevel, McpServerConfig, Transport},
     connection::ServerConnection,
     errors::{McpError, McpErrorKind},
     health::{with_mcp_retriable_failed_send_retry, with_mcp_session_expiry_retry},
@@ -27,6 +27,7 @@ use maho_ext_mcp::{
         elicitation::MrtrInputResponse,
         errors::{McpMrtrError, McpMrtrErrorCode, as_mcp_mrtr_error},
         tools::call_modern_tool,
+        wire::LOG_LEVEL_KEY,
     },
     request_origin::{
         McpRequestOptions, McpRequestOrigin, create_mcp_request_origin, mcp_request_options,
@@ -82,6 +83,10 @@ struct MrtrStub {
     notifications: Arc<Mutex<Vec<Value>>>,
     /// Server-sent events for a request that carries one (`inputResponses`), upstream `script.onRequest`.
     private_notifications: Arc<Mutex<Vec<Value>>>,
+    /// The capabilities `server/discover` answers with.
+    capabilities: Arc<Mutex<Value>>,
+    /// Every request the stub answered, in arrival order (upstream `script.onRequest`).
+    seen: Arc<Mutex<Vec<Value>>>,
     extra_methods: Arc<Mutex<Vec<String>>>,
     hang: Arc<AtomicBool>,
     /// Every recorded application request, in arrival order (upstream `transport.received`).
@@ -100,6 +105,10 @@ impl MrtrStub {
         let sse = Arc::new(Mutex::new(sse));
         let notifications = Arc::new(Mutex::new(Vec::new()));
         let private_notifications = Arc::new(Mutex::new(Vec::new()));
+        let capabilities = Arc::new(Mutex::new(
+            json!({"tools": {}, "resources": {}, "prompts": {}}),
+        ));
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let extra_methods = Arc::new(Mutex::new(Vec::new()));
         let hang = Arc::new(AtomicBool::new(false));
         let (received_tx, received_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -112,6 +121,8 @@ impl MrtrStub {
         let sse_clone = sse.clone();
         let notif_clone = notifications.clone();
         let private_notif_clone = private_notifications.clone();
+        let capabilities_clone = capabilities.clone();
+        let seen_clone = seen.clone();
         let extra_clone = extra_methods.clone();
         let hang_clone = hang.clone();
         let live_clone = live.clone();
@@ -126,6 +137,8 @@ impl MrtrStub {
                 let sse = sse_clone.clone();
                 let notifications = notif_clone.clone();
                 let private_notifications = private_notif_clone.clone();
+                let capabilities = capabilities_clone.clone();
+                let seen = seen_clone.clone();
                 let extra_methods = extra_clone.clone();
                 let hang = hang_clone.clone();
                 let received = received_tx.clone();
@@ -138,6 +151,7 @@ impl MrtrStub {
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     let params = request.get("params").cloned().unwrap_or(Value::Null);
+                    seen.lock().unwrap().push(request.clone());
 
                     if let Some(meta) = params.get("_meta") {
                         let proto_version = meta
@@ -164,11 +178,7 @@ impl MrtrStub {
                             "result": {
                                 "resultType": "complete",
                                 "supportedVersions": ["2026-07-28"],
-                                "capabilities": {
-                                    "tools": {},
-                                    "resources": {},
-                                    "prompts": {}
-                                },
+                                "capabilities": capabilities.lock().unwrap().clone(),
                                 "_meta": {
                                     "io.modelcontextprotocol/serverInfo": {
                                         "name": "synthetic",
@@ -376,6 +386,8 @@ impl MrtrStub {
             output_schema,
             notifications,
             private_notifications,
+            capabilities,
+            seen,
             extra_methods,
             hang,
             received: Arc::new(tokio::sync::Mutex::new(received_rx)),
@@ -598,12 +610,27 @@ async fn connect_mrtr(
     Arc<McpRequestOrigin>,
     tempfile::TempDir,
 ) {
+    connect_mrtr_at_log_level(server, ui, None).await
+}
+
+/// `connect_mrtr` for a server configured with a `logLevel` (senpi#7883).
+async fn connect_mrtr_at_log_level(
+    server: &MrtrStub,
+    ui: Option<Arc<dyn ExtensionUi>>,
+    log_level: Option<LogLevel>,
+) -> (
+    Arc<ServerConnection>,
+    Arc<McpClient>,
+    Arc<McpRequestOrigin>,
+    tempfile::TempDir,
+) {
     let root = tempfile::tempdir().unwrap();
     let config = McpServerConfig {
         enabled: Some(true),
         transport: Some(Transport::Http),
         url: Some(server.url.clone()),
         auth: Some(Auth::Disabled(false)),
+        log_level,
         ..Default::default()
     };
     let connection = ServerConnection::new(
@@ -1122,6 +1149,98 @@ async fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_lo
     let ring = std::fs::read_to_string(&log_path).unwrap_or_default();
     assert!(ring.contains("OPEN_SERVER_LOG_MARKER"), "{ring}");
     assert!(!ring.contains("CANARY"), "{ring}");
+    server.close();
+}
+
+/// Upstream `connection.client.listTools()` then `connection.client.callTool({ name: "fixture" })`.
+async fn list_and_call_the_fixture_tool(client: &McpClient, origin: Arc<McpRequestOrigin>) {
+    for (method, params) in [
+        ("tools/list", json!({})),
+        ("tools/call", json!({"name": "fixture"})),
+    ] {
+        client
+            .request_with_options(
+                method,
+                params,
+                Duration::from_secs(5),
+                &mcp_request_options(Some(origin.clone()), None),
+            )
+            .await
+            .expect(method);
+    }
+}
+
+/// progress-logging.test.ts "carries the log level in each modern request's _meta and never sends logging/setLevel"
+/// (senpi#7883): a modern server that declares `logging` is asked on every request for its messages at the configured
+/// level, never through `logging/setLevel`; the discovery probe asks for nothing, and an open operation's server log
+/// reaches the server logger.
+#[tokio::test]
+async fn carries_the_log_level_in_each_modern_requests_meta_and_never_sends_logging_set_level() {
+    let server = MrtrStub::start(vec![], true).await;
+    *server.capabilities.lock().unwrap() =
+        json!({"tools": {}, "resources": {}, "prompts": {}, "logging": {}});
+    *server.notifications.lock().unwrap() = vec![json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/message",
+        "params": {"level": "warning", "logger": "fixture", "data": "OPEN_SERVER_LOG_MARKER"}
+    })];
+    let (_conn, client, origin, root) =
+        connect_mrtr_at_log_level(&server, None, Some(LogLevel::Warning)).await;
+    list_and_call_the_fixture_tool(&client, origin).await;
+
+    let seen = server.seen.lock().unwrap().clone();
+    let operations: Vec<&Value> = seen
+        .iter()
+        .filter(|request| request["method"] == "tools/list" || request["method"] == "tools/call")
+        .collect();
+    assert!(
+        ["tools/list", "tools/call"].iter().all(|method| operations
+            .iter()
+            .any(|request| request["method"] == *method)),
+        "{seen:?}"
+    );
+    for request in &operations {
+        assert_eq!(
+            request["params"]["_meta"][LOG_LEVEL_KEY],
+            json!("warning"),
+            "{request}"
+        );
+    }
+    assert!(
+        seen.iter()
+            .all(|request| request["method"] != "logging/setLevel"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter()
+            .filter(|request| request["method"] == "server/discover")
+            .all(|request| request["params"]["_meta"].get(LOG_LEVEL_KEY).is_none()),
+        "{seen:?}"
+    );
+    let ring = std::fs::read_to_string(root.path().join("fixture.log")).unwrap_or_default();
+    assert!(ring.contains("OPEN_SERVER_LOG_MARKER"), "{ring}");
+    server.close();
+}
+
+/// progress-logging.test.ts "sends no log level to a modern server without the logging capability" (senpi#7883).
+#[tokio::test]
+async fn sends_no_log_level_to_a_modern_server_without_the_logging_capability() {
+    let server = MrtrStub::start(vec![], true).await;
+    let (_conn, client, origin, _root) =
+        connect_mrtr_at_log_level(&server, None, Some(LogLevel::Warning)).await;
+    list_and_call_the_fixture_tool(&client, origin).await;
+
+    let seen = server.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|request| request["method"] == "tools/call"),
+        "{seen:?}"
+    );
+    for request in &seen {
+        assert!(
+            request["params"]["_meta"].get(LOG_LEVEL_KEY).is_none(),
+            "{request}"
+        );
+    }
     server.close();
 }
 

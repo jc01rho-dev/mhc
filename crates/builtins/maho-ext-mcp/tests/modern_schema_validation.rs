@@ -166,18 +166,31 @@ async fn connect(results: Vec<Value>, tools: Option<Vec<Value>>) -> Peer {
 static STDERR_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Warnings {
+    text: Arc<Mutex<String>>,
     previous: Option<maho_tui::process_stdio::StreamWrite>,
     _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 impl Warnings {
-    /// Swaps in a sink (so a warning never reaches the terminal) and holds the process-wide serialization guard.
     async fn capture() -> Self {
         let serial = STDERR_CAPTURE.lock().await;
-        let previous = maho_tui::process_stdio::set_stderr_writer(Arc::new(|_line: &str| {}));
+        let text = Arc::new(Mutex::new(String::new()));
+        let sink = text.clone();
+        let previous = maho_tui::process_stdio::set_stderr_writer(Arc::new(move |line: &str| {
+            sink.lock().unwrap().push_str(line)
+        }));
         Self {
+            text,
             previous: Some(previous),
             _serial: serial,
         }
+    }
+    /// `expect(warn).toHaveBeenCalledWith(expect.stringContaining(needle))`.
+    fn assert_any_contains(&self, needle: &str) {
+        let text = self.text.lock().unwrap().clone();
+        assert!(
+            text.lines().any(|line| line.contains(needle)),
+            "no warning contains {needle:?}: {text:?}"
+        );
     }
 }
 impl Drop for Warnings {
@@ -394,12 +407,12 @@ async fn does_not_require_structured_output_on_an_execution_error() {
 /// their valid siblings. senpi#7229 removes this compile from the cached-catalog read alone, so the catalogue a
 /// session loads while offline keeps every tool and compiles on first use.
 async fn drops_only_the_unsupported_definition_at_discovery(schema: Value, code: SchemaErrorCode) {
-    let _warnings = Warnings::capture().await;
+    let warnings = Warnings::capture().await;
     let peer = connect(
         vec![],
         Some(vec![
             json!({"name": "before", "inputSchema": true}),
-            json!({"name": "unsupported", "inputSchema": schema.clone()}),
+            json!({"name": "unsupported", "inputSchema": schema}),
             json!({"name": "after", "inputSchema": {"type": "object"}}),
         ]),
     )
@@ -420,9 +433,9 @@ async fn drops_only_the_unsupported_definition_at_discovery(schema: Value, code:
         .collect();
     // A live listing decides the exclusion itself: the unsupported tool is left out and no sibling follows it.
     assert_eq!(names, ["before", "after"]);
-    // The reason is the schema: the same document fails to compile with the code this row expects.
-    let err = compile_modern_schema(&schema).expect_err("unsupported schema");
-    assert_eq!(err.code, code);
+    // Upstream: the skipped tool's server-log line names the tool and the schema's own code.
+    warnings.assert_any_contains("unsupported");
+    warnings.assert_any_contains(code.as_str());
     peer.close().await;
 }
 

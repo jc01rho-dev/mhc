@@ -579,3 +579,31 @@ fn the_local_initialize_answer_reports_no_identity_for_an_anonymous_server() {
             .unwrap();
     assert_eq!(result["serverInfo"], json!({"name": "", "version": ""}));
 }
+
+/// senpi#7883 (dispatch.ts/stdio-probe.ts): the configured log level is requested only from a server whose discovery
+/// declares `logging`; with no declaration, or `false`/`null`, nothing is requested.
+#[test]
+fn the_log_level_is_requested_only_from_a_server_that_declares_logging() {
+    for (capabilities, expected) in [
+        (json!({"tools": {}, "logging": {}}), Some("warning")),
+        (json!({"logging": true}), Some("warning")),
+        (json!({"tools": {}}), None),
+        (json!({"logging": false}), None),
+        (json!({"logging": null}), None),
+    ] {
+        let discovery = json!({"capabilities": capabilities})
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            declared_log_level(&discovery, Some("warning".into())).as_deref(),
+            expected,
+            "{capabilities}"
+        );
+    }
+    let declared = json!({"capabilities": {"logging": {}}})
+        .as_object()
+        .unwrap()
+        .clone();
+    assert_eq!(declared_log_level(&declared, None), None);
+}

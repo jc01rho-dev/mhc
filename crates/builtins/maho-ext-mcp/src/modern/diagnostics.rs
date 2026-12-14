@@ -78,8 +78,8 @@ fn suppressed_message(method: &str) -> Value {
     })
 }
 
-/// Serializes structured log data, cutting the text at `limit` characters so a hostile payload is never copied whole
-/// before the bound applies. A payload that cannot be serialized is nothing to show.
+/// Serializes structured log data as text, keeping at most twice `limit` characters of it for `bound_server_text`, which
+/// applies the final bound. A payload that cannot be serialized is nothing to show.
 fn bounded_json_text(value: &Value, limit: usize) -> String {
     match serde_json::to_string(value) {
         Ok(serialized) => serialized.chars().take(limit.saturating_mul(2)).collect(),
@@ -169,8 +169,8 @@ pub fn sanitize_modern_message(
             let data = params.and_then(|params| params.get("data"));
             let serialized = match data {
                 Some(Value::String(text)) => text.clone(),
-                // Structured data is serialized, never forwarded as an object; a payload already larger than the
-                // bound is cut before it is copied, and the text is redacted by `bound_server_text`.
+                // Structured data is serialized, never forwarded as an object; the text is bounded and redacted by
+                // `bound_server_text`.
                 Some(structured) => bounded_json_text(structured, SERVER_LOG_TEXT_LIMIT),
                 None => return Ok(Some(suppressed_message(method))),
             };

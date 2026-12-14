@@ -33,25 +33,15 @@ pub fn convert_json_schema_to_type_box_with(
         // validates the model's arguments against the exact 2020-12 schema instead of coercing them. A schema that
         // does not compile is reported when it is first used, never here (senpi#5402/#7229): registering the
         // validator must not need a successful compile, or an invalid tool would silently keep the permissive path.
-        let compiled = std::sync::Mutex::new(
-            None::<
-                Result<
-                    crate::modern::tool_schema::ModernSchemaValidator,
-                    crate::modern::tool_schema::McpToolSchemaError,
-                >,
-            >,
-        );
+        let compiled = std::sync::OnceLock::new();
         let source = schema.clone();
         maho_ai::utils::validation::register_tool_argument_validator(
             &parameters,
             std::sync::Arc::new(move |value: &Value| {
-                let mut slot = compiled
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let validator = slot.get_or_insert_with(|| {
-                    crate::modern::tool_schema::compile_modern_schema(&source)
-                });
-                match validator {
+                // `compiled ??=`: compiled once, then every call (concurrent ones included) validates lock-free.
+                match compiled
+                    .get_or_init(|| crate::modern::tool_schema::compile_modern_schema(&source))
+                {
                     Ok(validator) => validator.errors(value),
                     // The refusal carries the schema's own code, so the model and the operator read why.
                     Err(error) => Err(vec![
