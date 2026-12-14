@@ -133,15 +133,8 @@ pub fn parse_activation_markers(messages: &[Value]) -> Vec<ParsedActivationMarke
     }
     markers
 }
-pub fn rehydrate(
-    messages: &[Value],
-    docs: &BTreeMap<String, RehydratableToolSearchDocument>,
-) -> Vec<String> {
-    rehydrate_markers(&parse_activation_markers(messages), docs)
-}
-
-/// `rehydrate` over already-parsed markers (upstream `restoreActivationMarkers`, senpi#7600): the session's fold holds
-/// the markers, so a replay restores from them without re-reading the history.
+/// Replays already-parsed markers (upstream `restoreActivationMarkers`, senpi#7600): the session's fold holds the
+/// markers, so a replay restores from them without re-reading the history.
 pub fn rehydrate_markers(
     markers: &[ParsedActivationMarker],
     docs: &BTreeMap<String, RehydratableToolSearchDocument>,
@@ -207,11 +200,11 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            rehydrate(
-                &[json!(format!(
+            rehydrate_markers(
+                &parse_activation_markers(&[json!(format!(
                     "[tool_search:activated] {} {}",
                     names[0], names[1]
-                ))],
+                ))]),
                 &docs
             ),
             ["\u{10000}", "\u{e000}"]
@@ -266,7 +259,14 @@ mod tests {
                 allow_lazy_activation: None,
             },
         );
-        assert!(rehydrate(&[msg], &docs).is_empty());
-        assert!(rehydrate(&[json!("[tool_search:activated] read")], &docs).is_empty());
+        // The stored registration id is not the one the tool carries now, so ownership fails.
+        assert!(rehydrate_markers(&parse_activation_markers(&[msg]), &docs).is_empty());
+        assert!(
+            rehydrate_markers(
+                &parse_activation_markers(&[json!("[tool_search:activated] read")]),
+                &docs
+            )
+            .is_empty()
+        );
     }
 }

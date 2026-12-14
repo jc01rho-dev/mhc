@@ -293,23 +293,17 @@ pub fn register_session_hooks(
         })
     }));
     // `{ mutatesMessages: false }`: the replay only reads the context, so the host may skip the copy.
+    // Replay from the session's fold (senpi#7600): the session keeps promotions across extension generations and
+    // folds only entries appended since the last scan.
     api.on_with_options(
         maho_ext_api::EventKind::Context,
-        std::sync::Arc::new(move |event, _ctx| {
+        std::sync::Arc::new(move |_event, ctx| {
             let service = service.clone();
             Box::pin(async move {
-                if let maho_ext_api::ExtensionEvent::Context { messages, .. } = event {
-                    let mut service = service.lock().await;
-                    if service.needs_history_scan()? {
-                        let messages = messages
-                            .iter()
-                            .map(serde_json::to_value)
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|error| {
-                                maho_ext_api::ExtensionFailure::new(error.to_string())
-                            })?;
-                        service.maybe_rehydrate_from_history(&messages)?;
-                    }
+                let mut service = service.lock().await;
+                if service.needs_history_scan()? {
+                    let _ = service
+                        .maybe_rehydrate_from_session_history(ctx.session_manager.as_ref())?;
                 }
                 Ok(maho_ext_api::EventResult::None)
             })

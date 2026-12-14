@@ -32,6 +32,8 @@ pub trait HistorySource {
 struct Reduction {
     generation: u64,
     count: usize,
+    initial_fn: usize,
+    add_fn: usize,
     state: Box<dyn Any + Send>,
 }
 
@@ -71,8 +73,10 @@ impl HistoryReductions {
         )
     }
 
-    /// `reduce` for a fold the caller keys itself (senpi#7600): the extension-side fold is a `'static` object whose
-    /// address is its key, so its state is memoized exactly like a core reducer's.
+    /// `reduce` for a fold the caller keys itself (senpi#7600, PR #7602): the extension-side fold is a `'static`
+    /// object whose address is its key, so its state is memoized exactly like a core reducer's. The key addresses the
+    /// state, the `initial`/`add` pair names the fold: two extensions that pass the same key fold separately rather
+    /// than inherit each other's state.
     pub fn reduce_keyed<S: Clone + Send + 'static>(
         &self,
         key: usize,
@@ -82,6 +86,8 @@ impl HistoryReductions {
     ) -> S {
         let generation = source.generation();
         let count = source.count();
+        let initial_fn = initial as usize;
+        let add_fn = add as usize;
         // Taking the memo out first means a fold that panics leaves none behind: the next call starts over.
         let previous = self
             .reductions
@@ -91,24 +97,26 @@ impl HistoryReductions {
         if let Some(previous) = previous
             && previous.generation == generation
             && previous.count <= count
+            && previous.initial_fn == initial_fn
+            && previous.add_fn == add_fn
             && let Ok(state) = previous.state.downcast::<S>()
         {
             let mut state = *state;
             if previous.count == count {
-                self.store(key, generation, count, &state);
+                self.store(key, generation, count, initial_fn, add_fn, &state);
                 return state;
             }
             if let Some(appended) = source.appended_since(previous.count) {
                 for entry in &appended {
                     add(&mut state, entry);
                 }
-                self.store(key, generation, count, &state);
+                self.store(key, generation, count, initial_fn, add_fn, &state);
                 return state;
             }
         }
         let mut state = initial();
         source.visit_all(&mut |entry| add(&mut state, &entry));
-        self.store(key, generation, count, &state);
+        self.store(key, generation, count, initial_fn, add_fn, &state);
         state
     }
 
@@ -117,6 +125,8 @@ impl HistoryReductions {
         key: usize,
         generation: u64,
         count: usize,
+        initial_fn: usize,
+        add_fn: usize,
         state: &S,
     ) {
         self.reductions
@@ -127,6 +137,8 @@ impl HistoryReductions {
                 Reduction {
                     generation,
                     count,
+                    initial_fn,
+                    add_fn,
                     state: Box::new(state.clone()),
                 },
             );
@@ -186,6 +198,39 @@ mod tests {
         source.entries.borrow_mut().push(json!({ "n": 4 }));
         assert_eq!(reductions.reduce(&SUM, &source), 7);
         assert_eq!(source.read_all_calls.get(), 1);
+    }
+
+    fn zero() -> Value {
+        json!(0)
+    }
+
+    fn sum_add(state: &mut Value, entry: &Value) {
+        let total =
+            state.as_i64().unwrap_or(0) + entry.get("n").and_then(Value::as_i64).unwrap_or(0);
+        *state = json!(total);
+    }
+
+    fn count_add(state: &mut Value, _entry: &Value) {
+        *state = json!(state.as_i64().unwrap_or(0) + 1);
+    }
+
+    /// Two extensions may key their folds with the same `usize` (a chosen constant, an address the allocator reuses).
+    /// Both folds produce a `Value`, so a memo addressed only by the key would hand one fold the other's state.
+    #[test]
+    fn one_key_shared_by_two_folds_keeps_their_states_apart() {
+        let source = fake(&[1, 2]);
+        let reductions = HistoryReductions::new();
+        let key = 0xdead_beef;
+        let sum = || reductions.reduce_keyed(key, zero, sum_add, &source);
+        let count = || reductions.reduce_keyed(key, zero, count_add, &source);
+        assert_eq!(sum(), json!(3));
+        assert_eq!(
+            count(),
+            json!(2),
+            "the second fold never inherits the first one's state"
+        );
+        assert_eq!(sum(), json!(3));
+        assert_eq!(count(), json!(2));
     }
 
     #[test]

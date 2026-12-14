@@ -1492,19 +1492,16 @@ pub trait SessionManager: ToolSessionManager {
     }
     /// Folds a keyed, memoized fold over the whole history (senpi#7600): the session keeps the state across
     /// extension generations, so a later replay folds only the entries appended since. `key` addresses the fold's
-    /// state; a host that cannot memoize answers by folding `get_entries()` once.
+    /// state and the fold identity; a host that cannot memoize answers by folding once (no full-history clone).
     fn reduce_history_memoized(
         &self,
         _key: usize,
         initial: fn() -> JsonValue,
         add: fn(&mut JsonValue, &JsonValue),
     ) -> JsonValue {
-        self.get_entries()
-            .iter()
-            .fold(initial(), |mut state, entry| {
-                add(&mut state, &entry.data);
-                state
-            })
+        let mut state = initial();
+        self.for_each_entry(&mut |entry| add(&mut state, &entry.data));
+        state
     }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         None
