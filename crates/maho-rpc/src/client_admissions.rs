@@ -615,7 +615,7 @@ impl ClientAdmissions {
                         .get(&client_message_id)
                         .map(|(_, pending)| pending.clone())
                 };
-                if let Some(pending) = joining {
+                if let Some(mut pending) = joining {
                     let result = pending
                         .wait_for(Option::is_some)
                         .await
