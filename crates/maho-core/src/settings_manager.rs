@@ -2334,9 +2334,9 @@ impl SettingsManager {
         // The saved decision, read fresh. A store that cannot be read fails closed: an unreadable trust
         // file must never open the gate.
         let store = crate::trust_manager::ProjectTrustStore::new(&agent_dir);
-        // The store answers `Some(Some(decision))` for a saved entry, `Some(None)` for none.
+        // The store answers `Some(decision)` for a saved entry and `None` for no entry.
         let untrusted = match store.get(&cwd) {
-            Ok(saved) => saved == Some(Some(false)),
+            Ok(saved) => saved == Some(false),
             Err(_) => true,
         };
         if !untrusted {
