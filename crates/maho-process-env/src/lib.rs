@@ -28,4 +28,10 @@ pub fn remove_var(key: &str) {
     std::env::remove_var(key);
 }
 
+/// Set one process-environment variable (startup-only; single-threaded caller). Edition 2024 makes
+/// `std::env::set_var` unsafe, so a test that must seed a variable calls this instead.
+pub fn set_var(key: &str, value: &str) {
+    std::env::set_var(key, value);
+}
+
 pub mod env_scrub;

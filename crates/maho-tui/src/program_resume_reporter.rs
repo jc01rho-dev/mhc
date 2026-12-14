@@ -149,6 +149,7 @@ impl ProgramResumeReporter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program_resume::MAX_SEQUENCE_BYTES;
     use std::sync::{Arc, Mutex};
 
     const TOKEN: &str = "abcdefghijklmnopqrstuv";
@@ -247,19 +248,19 @@ mod tests {
     #[test]
     fn taking_the_token_reads_it_and_always_removes_the_variable() {
         // Process-isolated: this test owns its own env var, and restores it before returning.
-        let previous = std::env::var_os(PROGRAM_RESUME_TOKEN_VAR);
-        std::env::set_var(PROGRAM_RESUME_TOKEN_VAR, TOKEN);
+        let previous = std::env::var(PROGRAM_RESUME_TOKEN_VAR).ok();
+        maho_process_env::set_var(PROGRAM_RESUME_TOKEN_VAR, TOKEN);
         assert_eq!(super::take_program_resume_token().as_deref(), Some(TOKEN));
         assert!(std::env::var_os(PROGRAM_RESUME_TOKEN_VAR).is_none());
 
         // A malformed token is dropped, and the variable is still removed.
-        std::env::set_var(PROGRAM_RESUME_TOKEN_VAR, "short");
+        maho_process_env::set_var(PROGRAM_RESUME_TOKEN_VAR, "short");
         assert!(super::take_program_resume_token().is_none());
         assert!(std::env::var_os(PROGRAM_RESUME_TOKEN_VAR).is_none());
 
         match previous {
-            Some(value) => std::env::set_var(PROGRAM_RESUME_TOKEN_VAR, value),
-            None => std::env::remove_var(PROGRAM_RESUME_TOKEN_VAR),
+            Some(value) => maho_process_env::set_var(PROGRAM_RESUME_TOKEN_VAR, &value),
+            None => maho_process_env::remove_var(PROGRAM_RESUME_TOKEN_VAR),
         }
     }
 
