@@ -16,7 +16,6 @@ use crate::effect_status::project_admission;
 use crate::session_effect_status::note_session_effect;
 use futures::future::BoxFuture;
 use serde_json::Value;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -196,7 +195,7 @@ pub fn delivery_under(
                 match deliveries.get(id) {
                     Some(admission) if holds(&admission.ledger_id) => Some(admission.clone()),
                     Some(_) => {
-                        deliveries.shift_remove(id);
+                        deliveries.remove(id);
                         None
                     }
                     None => None,
@@ -1150,7 +1149,7 @@ mod tests {
     #[test]
     fn message_digest_matches_the_upstream_shape() {
         // sha256 of {"text":"hi","images":[]}
-        let expected = hex::encode(sha2::Digest::digest(br#"{"text":"hi","images":[]}"#));
+        let expected = hex::encode(Sha256::digest(br#"{"text":"hi","images":[]}"#));
         assert_eq!(message_digest("hi", None), expected);
         assert_eq!(
             maho_core::external_admission::message_digest("hi"),
