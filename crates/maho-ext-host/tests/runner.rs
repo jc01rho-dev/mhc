@@ -1488,6 +1488,75 @@ async fn a_failing_stop_handler_is_listed_and_the_next_owner_still_stops() {
 }
 
 #[tokio::test]
+async fn an_owner_that_stopped_part_of_its_work_is_reported_with_both_sides() {
+    // senpi#7084: a handler answers what it stopped and what it could not; neither side is dropped, and a partial
+    // failure is not promoted to a failure of the whole handler.
+    let partial: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
+                stopped: vec!["1 background shell(s)".into()],
+                failed: vec!["remove monitor state dir m1: permission denied".into()],
+            }))
+        })
+    });
+    let mut runner = runner(vec![extension("terminal", EventKind::SessionStop, partial)]);
+
+    let report = runner.stop_session("user").await;
+
+    assert_eq!(
+        report.owners,
+        [SessionStopOwnerReport {
+            owner: "terminal".into(),
+            stopped: vec!["1 background shell(s)".into()],
+            failed: vec!["remove monitor state dir m1: permission denied".into()]
+        }]
+    );
+    assert!(report.failed());
+}
+
+#[tokio::test]
+async fn a_slow_stop_handler_warns_through_the_warning_listener() {
+    // The handler finishes once the warning was seen, so no timer race decides the outcome: the warning threshold
+    // fires on its own and the hard cap is off.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let waiting: ExtensionHandler = {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_, _| {
+            let gate = Arc::clone(&gate);
+            Box::pin(async move {
+                gate.notified().await;
+                Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
+                    stopped: vec!["stopped the cells".into()],
+                    failed: Vec::new(),
+                }))
+            })
+        })
+    };
+    let mut runner = runner(vec![extension("cells", EventKind::SessionStop, waiting)]);
+    runner.shutdown_warn_ms = 10;
+    runner.shutdown_timeout_ms = 0;
+    let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+    runner.set_warning_listener(Some({
+        let warnings = Arc::clone(&warnings);
+        let gate = Arc::clone(&gate);
+        Arc::new(move |message: &str| {
+            warnings.lock().unwrap().push(message.to_owned());
+            gate.notify_one();
+        })
+    }));
+
+    let report = runner.stop_session("user").await;
+
+    assert_eq!(report.owners[0].stopped, ["stopped the cells"]);
+    let warnings = warnings.lock().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("cells") && warnings[0].contains("10ms"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
 async fn extension_context_stop_session_dispatches_through_the_runner_real_path() {
     // Real path requested by review: ExtensionContext::stop_session -> ContextSessionManager -> runner.
     // During dispatch the runner installs a ContextSessionManager with provider_runner Some(self.clone()).

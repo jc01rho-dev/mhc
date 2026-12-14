@@ -381,26 +381,7 @@ pub fn register(
                         let state = stop_state.lock().expect("extension state");
                         state.cells.clone()
                     };
-                    let live = cells.lock().expect("cell manager").live_cells(None, None);
-                    let mut stopped = Vec::new();
-                    let mut failed = Vec::new();
-                    for cell in &live {
-                        match EvalDetachedCellManager::stop(
-                            &cells,
-                            &cell.cell_id,
-                            "Stopped by session stop",
-                        )
-                        .await
-                        {
-                            Ok(_) => stopped.push(format!("eval cell {}", cell.cell_id)),
-                            Err(error) => {
-                                failed.push(format!("eval cell {}: {error}", cell.cell_id));
-                            }
-                        }
-                    }
-                    Ok(EventResult::SessionStop(
-                        maho_ext_api::SessionStopOwnerAnswer { stopped, failed },
-                    ))
+                    Ok(EventResult::SessionStop(stop_live_cells(&cells).await))
                 })
             }),
         );
@@ -940,6 +921,24 @@ async fn await_completion(
     }
 }
 
+/// A full stop ends every live detached eval cell for good and answers what it stopped and what it could not
+/// (senpi#7084, ledger row 16).
+async fn stop_live_cells(
+    cells: &Arc<Mutex<EvalDetachedCellManager>>,
+) -> maho_ext_api::SessionStopOwnerAnswer {
+    let live = cells.lock().expect("cell manager").live_cells(None, None);
+    let mut answer = maho_ext_api::SessionStopOwnerAnswer::default();
+    for cell in &live {
+        match EvalDetachedCellManager::stop(cells, &cell.cell_id, "Stopped by session stop").await {
+            Ok(_) => answer.stopped.push(format!("eval cell {}", cell.cell_id)),
+            Err(error) => answer
+                .failed
+                .push(format!("eval cell {}: {error}", cell.cell_id)),
+        }
+    }
+    answer
+}
+
 #[cfg(test)]
 mod host_line_tests {
     use super::*;
@@ -1018,6 +1017,48 @@ mod session_stop_tests {
         ExtensionSessionProfile, LoadedExtension, SessionStopEvent, SessionStopOwnerAnswer,
         SourceInfo,
     };
+
+    #[tokio::test]
+    async fn a_full_stop_ends_each_live_detached_cell_and_reports_it() {
+        use tool::types::{EvalLanguage, EvalToolInput};
+        let cells = Arc::new(Mutex::new(EvalDetachedCellManager::new(Default::default())));
+        let input = || EvalToolInput {
+            language: EvalLanguage::Js,
+            code: "1".into(),
+            summary: "check".into(),
+            action: None,
+            timeout: None,
+            on_timeout: None,
+            reset: None,
+            isolate: None,
+        };
+        {
+            let mut manager = cells.lock().expect("cell manager");
+            for id in ["cell-1", "cell-2"] {
+                let cell = manager.create(id.into(), input()).expect("create cell");
+                manager.bind_kernel(
+                    &cell,
+                    Arc::new(|| maho_ext_api::AgentToolResult::text("")),
+                    Arc::new(|| (None, vec![])),
+                );
+                assert!(manager.detach(&cell));
+                manager.mark_running(&cell);
+            }
+            assert_eq!(manager.live_cells(None, None).len(), 2);
+        }
+
+        let answer = stop_live_cells(&cells).await;
+
+        assert_eq!(answer.stopped, ["eval cell cell-1", "eval cell cell-2"]);
+        assert!(answer.failed.is_empty(), "{:?}", answer.failed);
+        assert!(
+            cells
+                .lock()
+                .expect("cell manager")
+                .live_cells(None, None)
+                .is_empty()
+        );
+    }
 
     #[tokio::test]
     async fn session_stop_handler_reports_idle_codemode_state() {

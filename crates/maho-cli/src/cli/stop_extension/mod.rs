@@ -1,5 +1,5 @@
 //! Port of senpi `extensions/builtin/stop/index.ts`: one stop for everything a session owns — `/stop all` for a
-//! person, the `stop_session` tool for the model (senpi#7084, ledger rows 16/18).
+//! person, the `stop_session` tool for the model (senpi#7084, ledger rows 16/17).
 
 use std::sync::Arc;
 
@@ -88,6 +88,46 @@ pub fn format_stop_report(report: &SessionStopReport) -> String {
     lines.join("\n")
 }
 
+/// Whether `/stop` got its one argument.
+pub fn is_stop_all(args: &str) -> bool {
+    args.trim().to_lowercase() == "all"
+}
+
+/// What the person is told once `/stop all` ran: the report, as a warning when some work could not be stopped, or
+/// the reason the stop could not run at all.
+pub fn stop_notification(
+    stop: Result<SessionStopReport, maho_ext_api::ExtensionFailure>,
+) -> (String, NotificationType) {
+    match stop {
+        Ok(report) => {
+            let severity = if report.failed() {
+                NotificationType::Warning
+            } else {
+                NotificationType::Info
+            };
+            (format_stop_report(&report), severity)
+        }
+        Err(error) => (error.message, NotificationType::Error),
+    }
+}
+
+/// The `stop_session` tool's result: the report as text and as details, ending the turn, and an error result when
+/// some work could not be stopped.
+pub fn stop_tool_result(report: &SessionStopReport) -> maho_ext_api::AgentToolResult {
+    maho_ext_api::AgentToolResult {
+        content: vec![maho_ai::types::ContentBlock::text(format_stop_report(
+            report,
+        ))],
+        details: serde_json::to_value(report).unwrap_or(serde_json::Value::Null),
+        structured_content: None,
+        usage: None,
+        nested_calls: None,
+        added_tool_names: None,
+        terminate: Some(true),
+        is_error: Some(report.failed()),
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct StopExtension;
 
@@ -99,21 +139,12 @@ impl Extension for StopExtension {
             None,
             Arc::new(|args, ctx| {
                 Box::pin(async move {
-                    if args.trim().to_lowercase() != "all" {
+                    if !is_stop_all(&args) {
                         ctx.ui.notify(STOP_USAGE, NotificationType::Warning);
                         return Ok(());
                     }
-                    match ctx.stop_session("user").await {
-                        Ok(report) => {
-                            let severity = if report.failed() {
-                                NotificationType::Warning
-                            } else {
-                                NotificationType::Info
-                            };
-                            ctx.ui.notify(&format_stop_report(&report), severity);
-                        }
-                        Err(error) => ctx.ui.notify(&error.message, NotificationType::Error),
-                    }
+                    let (text, severity) = stop_notification(ctx.stop_session("user").await);
+                    ctx.ui.notify(&text, severity);
                     Ok(())
                 })
             }),
@@ -136,18 +167,7 @@ impl Extension for StopExtension {
             Arc::new(move |_id, _params, _signal, _on_update, context| {
                 Box::pin(async move {
                     let report = context.stop_session("agent").await?;
-                    Ok(maho_ext_api::AgentToolResult {
-                        content: vec![maho_ai::types::ContentBlock::text(format_stop_report(
-                            &report,
-                        ))],
-                        details: serde_json::to_value(&report).unwrap_or(serde_json::Value::Null),
-                        structured_content: None,
-                        usage: None,
-                        nested_calls: None,
-                        added_tool_names: None,
-                        terminate: Some(true),
-                        is_error: Some(report.failed()),
-                    })
+                    Ok(stop_tool_result(&report))
                 })
             });
         if let Err(error) = api.register_tool_with_extension_context(definition, execute) {

@@ -1857,8 +1857,18 @@ impl ExtensionRunner {
                     source: source.to_owned(),
                     signal: None,
                 });
-                match run_stop_session_handler(&mut event, &context, &handler, warn_ms, timeout_ms)
-                    .await
+                match run_stop_session_handler(
+                    &mut event,
+                    &context,
+                    &handler,
+                    StopHandlerBudget {
+                        owner: &path,
+                        warn_ms,
+                        timeout_ms,
+                        warning_listener: self.warning_listener.as_ref(),
+                    },
+                )
+                .await
                 {
                     Ok(EventResult::SessionStop(next)) => {
                         stopped.extend(next.stopped);
@@ -1881,6 +1891,8 @@ impl ExtensionRunner {
         report
     }
 
+    /// senpi `emitSessionShutdownEvent`: arms the process-exit quit budget only for a `quit` that exits
+    /// the process, then emits when any handler is registered. Returns whether handlers were emitted to.
     pub async fn emit_session_shutdown_event(
         &mut self,
         event: SessionShutdownEvent,
@@ -3632,17 +3644,31 @@ struct ShutdownHandlerOptions<'a> {
     warning_listener: Option<&'a WarningListener>,
 }
 
-/// One `session_stop` handler under the `session_shutdown` budget (senpi#7084): a hard abort at `timeout_ms`
-/// through the event's own signal, then the owner is reported as failed. A handler that answers after its budget
-/// is spent is still a failure: it did not finish the stop in time, and the remaining owners must not wait for it.
-/// `warn_ms`/`timeout_ms == 0` disable that threshold.
+/// Whose `session_stop` handler runs, the budget it runs under, and where its slow-handler warning goes.
+struct StopHandlerBudget<'a> {
+    owner: &'a str,
+    warn_ms: u64,
+    timeout_ms: u64,
+    warning_listener: Option<&'a WarningListener>,
+}
+
+/// One `session_stop` handler under the `session_shutdown` budget (senpi#7084): at `timeout_ms` the event's own
+/// signal is aborted and the handler's future is dropped at once, with no grace period, and the owner is reported as
+/// failed. A handler that would have answered after that is not waited for, so the remaining owners never wait on it.
+/// `warn_ms`/`timeout_ms == 0` disable that threshold. The still-running warning goes to the runner's warning
+/// listener, never straight to the terminal.
 async fn run_stop_session_handler(
     event: &mut ExtensionEvent,
     context: &ExtensionContext,
     handler: &ExtensionHandler,
-    warn_ms: u64,
-    timeout_ms: u64,
+    budget: StopHandlerBudget<'_>,
 ) -> Result<EventResult, ExtensionFailure> {
+    let StopHandlerBudget {
+        owner,
+        warn_ms,
+        timeout_ms,
+        warning_listener,
+    } = budget;
     let signal = AbortSignal::default();
     if let ExtensionEvent::SessionStop(stop) = event {
         stop.signal = Some(signal.clone());
@@ -3659,13 +3685,15 @@ async fn run_stop_session_handler(
             result = &mut future => return result,
             () = &mut warn, if !warned && warn_ms > 0 => {
                 warned = true;
-                eprintln!("warning: session_stop handler is still running after {warn_ms}ms");
+                if let Some(listener) = warning_listener {
+                    listener(&format!("Extension {owner} is still running its session_stop handler after {warn_ms}ms."));
+                }
             }
             () = &mut cap, if timeout_ms > 0 => {
                 signal.abort();
-                // The budget is spent: the handler is reported as the owner's failure even when it answers
-                // cleanly to the abort, as a cooperative handler does. Its answer is not a stop it completed
-                // within the budget, and the other owners still run (senpi#7084).
+                // The budget is spent: the abort is raised and the future is dropped on return, so the owner is
+                // reported as failed whether or not the handler would have answered, and the other owners still
+                // run (senpi#7084).
                 return Err(ExtensionFailure::new(format!(
                     "session_stop handler timed out after {timeout_ms}ms"
                 )));

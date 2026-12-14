@@ -2943,7 +2943,9 @@ impl ExtensionContext {
         Ok(())
     }
     /// senpi `ctx.stopSession()` (senpi#7084): every `session_stop` handler ends the work it owns, and the
-    /// report names each owner's answer. A failure is listed in the report, never returned as one.
+    /// report names each owner's answer. An owner's failure is listed in the report; the call itself fails only when
+    /// this session cannot be stopped from an extension (the host has no stop support, or the session is no longer
+    /// active).
     pub async fn stop_session(&self, source: &str) -> Result<SessionStopReport, ExtensionFailure> {
         let report = self.actions()?.stop_session(source).await?;
         self.actions()?;
@@ -4080,8 +4082,9 @@ pub enum EventResult {
         result: Option<maho_tools::bash_executor::BashResult>,
     },
     Input(InputEventResult),
-    /// A `session_stop` handler's answer (senpi#7084): the work it stopped. A handler that stops nothing
-    /// returns `None`; a failing one is reported by the host instead.
+    /// A `session_stop` handler's answer (senpi#7084): the work it stopped and the part it could not stop
+    /// (`SessionStopOwnerAnswer::failed`, listed under its owner in the report). A handler that stops nothing
+    /// returns `None`; one that errors, hangs or overruns the budget is reported by the host as that owner's failure.
     SessionStop(SessionStopOwnerAnswer),
 }
 pub type ExtensionHandler = Arc<

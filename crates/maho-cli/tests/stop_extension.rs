@@ -1,6 +1,10 @@
 //! senpi#7084: `/stop all` and the `stop_session` tool.
-use maho_cli::cli::stop_extension::{STOP_USAGE, StopExtension, format_stop_report};
-use maho_ext_api::{Extension, ExtensionApi, LoadedExtension, SessionStopReport};
+use maho_cli::cli::stop_extension::{
+    STOP_USAGE, StopExtension, format_stop_report, is_stop_all, stop_notification, stop_tool_result,
+};
+use maho_ext_api::{
+    Extension, ExtensionApi, ExtensionFailure, LoadedExtension, NotificationType, SessionStopReport,
+};
 
 fn api() -> ExtensionApi {
     let loaded = LoadedExtension::new(
@@ -109,4 +113,82 @@ fn a_long_label_is_shortened_to_the_report_width() {
         "a 200-char label must be shortened: {line}"
     );
     assert!(line.ends_with("...\""), "{line}");
+}
+
+fn owner(name: &str, stopped: &[&str], failed: &[&str]) -> maho_ext_api::SessionStopOwnerReport {
+    maho_ext_api::SessionStopOwnerReport {
+        owner: name.into(),
+        stopped: stopped.iter().map(|item| (*item).to_owned()).collect(),
+        failed: failed.iter().map(|item| (*item).to_owned()).collect(),
+    }
+}
+
+#[test]
+fn only_the_word_all_stops_everything() {
+    assert!(is_stop_all("all"));
+    assert!(is_stop_all("  ALL "));
+    assert!(!is_stop_all(""));
+    assert!(!is_stop_all("goal"));
+    assert!(!is_stop_all("all goal"));
+}
+
+#[test]
+fn a_clean_stop_is_an_info_notice_and_a_partial_one_a_warning() {
+    let clean = SessionStopReport {
+        owners: vec![owner("<builtin:goal>", &["goal"], &[])],
+    };
+    let (text, severity) = stop_notification(Ok(clean));
+    assert!(text.starts_with("Stopped 1 item(s):"), "{text}");
+    assert!(matches!(severity, NotificationType::Info));
+
+    let partial = SessionStopReport {
+        owners: vec![owner(
+            "terminal",
+            &["1 background shell(s)"],
+            &["remove monitor state dir m1: permission denied"],
+        )],
+    };
+    let (text, severity) = stop_notification(Ok(partial));
+    assert!(text.starts_with("Stopped 1 item(s):"), "{text}");
+    assert!(text.contains("Could not stop 1 item(s):"), "{text}");
+    assert!(
+        text.contains("- terminal: remove monitor state dir m1: permission denied"),
+        "{text}"
+    );
+    assert!(matches!(severity, NotificationType::Warning));
+}
+
+#[test]
+fn a_stop_that_cannot_run_is_an_error_notice() {
+    let (text, severity) = stop_notification(Err(ExtensionFailure::new(
+        "This session cannot be stopped from an extension",
+    )));
+    assert_eq!(text, "This session cannot be stopped from an extension");
+    assert!(matches!(severity, NotificationType::Error));
+}
+
+#[test]
+fn the_tool_result_ends_the_turn_and_flags_a_partial_failure() {
+    let partial = SessionStopReport {
+        owners: vec![owner(
+            "terminal",
+            &["1 background shell(s)"],
+            &["stop background shells: exit 1"],
+        )],
+    };
+    let result = stop_tool_result(&partial);
+    assert_eq!(result.terminate, Some(true));
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(result.details["owners"][0]["owner"], "terminal");
+    assert_eq!(
+        result.details["owners"][0]["failed"][0],
+        "stop background shells: exit 1"
+    );
+
+    let clean = SessionStopReport {
+        owners: vec![owner("tasks", &["task t1"], &[])],
+    };
+    let result = stop_tool_result(&clean);
+    assert_eq!(result.terminate, Some(true));
+    assert_eq!(result.is_error, Some(false));
 }
