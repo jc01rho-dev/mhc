@@ -3633,7 +3633,8 @@ struct ShutdownHandlerOptions<'a> {
 }
 
 /// One `session_stop` handler under the `session_shutdown` budget (senpi#7084): a hard abort at `timeout_ms`
-/// through the event's own signal, so a well-behaved handler stops its work instead of being abandoned mid-way.
+/// through the event's own signal, then the owner is reported as failed. A handler that answers after its budget
+/// is spent is still a failure: it did not finish the stop in time, and the remaining owners must not wait for it.
 /// `warn_ms`/`timeout_ms == 0` disable that threshold.
 async fn run_stop_session_handler(
     event: &mut ExtensionEvent,
@@ -3662,17 +3663,12 @@ async fn run_stop_session_handler(
             }
             () = &mut cap, if timeout_ms > 0 => {
                 signal.abort();
-                // Give the handler a moment to observe the abort and return its own error.
-                let grace = tokio::time::sleep(Duration::from_millis(250));
-                tokio::pin!(grace);
-                tokio::select! {
-                    result = &mut future => return result,
-                    () = &mut grace => {
-                        return Err(ExtensionFailure::new(format!(
-                            "session_stop handler timed out after {timeout_ms}ms"
-                        )));
-                    }
-                }
+                // The budget is spent: the handler is reported as the owner's failure even when it answers
+                // cleanly to the abort, as a cooperative handler does. Its answer is not a stop it completed
+                // within the budget, and the other owners still run (senpi#7084).
+                return Err(ExtensionFailure::new(format!(
+                    "session_stop handler timed out after {timeout_ms}ms"
+                )));
             }
         }
     }
