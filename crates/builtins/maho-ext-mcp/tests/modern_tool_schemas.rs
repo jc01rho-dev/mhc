@@ -353,8 +353,9 @@ fn an_invalid_schema_keeps_its_siblings_in_the_catalogue() {
     assert!(compile_modern_schema(&tools[1]["inputSchema"]).is_err());
 }
 
-/// senpi#7229 (review MEDIUM 3): one tool with an unsupported schema does not hide its sibling at catalog build or
-/// exposure time: both are offered, the good one executes, and the bad one is refused on its first use.
+/// senpi#7229 (review MEDIUM 3): a cached catalog whose tool schema cannot compile keeps its sibling entries in
+/// the catalogue, and the good tool still executes — the compile that senpi#7229 moved to first use must not cost
+/// the sibling its place. A live listing still excludes the uncompilable tool (upstream `offerableTools`).
 #[tokio::test]
 async fn a_bad_schema_keeps_its_sibling_offered_and_refuses_the_bad_tool_on_first_use() {
     let tools = vec![
@@ -362,16 +363,28 @@ async fn a_bad_schema_keeps_its_sibling_offered_and_refuses_the_bad_tool_on_firs
         // A tuple `items` is only legal under a draft that declares it; 2020-12 replaced it with `prefixItems`.
         json!({"name":"bad_tool","inputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"array","items":[{"type":"number"}]}}),
     ];
-    let peer = connect(Vec::new(), tools).await;
-    let client = peer.connection.client().expect("client");
-    let entries = collect_tool_catalog("fixture", client, TIMEOUT)
-        .await
-        .expect("collectToolCatalog");
+    let peer = connect(Vec::new(), tools.clone()).await;
+    // The cached-catalog read keeps both: it compiles nothing (senpi#7229).
+    let cache = maho_ext_mcp::catalog_cache::normalize_cache_file(&json!({
+        "version": 1,
+        "servers": {"fixture": {"configHash": "h", "fetchedAt": 1, "modern": true, "tools": tools}},
+    }));
+    assert_eq!(
+        cache.servers["fixture"].tools.len(),
+        2,
+        "the cached catalogue keeps both tools"
+    );
+    let entries = maho_ext_mcp::catalog::cached_tools_to_catalog_entries(
+        "fixture",
+        &cache.servers["fixture"].tools,
+        peer.connection.client().expect("client"),
+        TIMEOUT,
+    );
     let catalogued: Vec<&str> = entries.iter().map(|entry| entry.tool.as_str()).collect();
     assert_eq!(
         catalogued,
         ["good_tool", "bad_tool"],
-        "both tools are in the catalogue"
+        "the cached catalogue offers both"
     );
     let definitions = build_mcp_tool_definitions(
         &entries,
@@ -380,12 +393,16 @@ async fn a_bad_schema_keeps_its_sibling_offered_and_refuses_the_bad_tool_on_firs
         None,
     );
     let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, ["good_tool", "bad_tool"], "both tools are offered");
+    assert_eq!(
+        names,
+        ["mcp_fixture_good_tool", "mcp_fixture_bad_tool"],
+        "both tools are offered"
+    );
 
     // First use of the good tool reaches the server.
     let good = definitions
         .iter()
-        .find(|tool| tool.name == "good_tool")
+        .find(|tool| tool.name == "mcp_fixture_good_tool")
         .expect("good");
     let args = validate_tool_arguments(good, &json!({"a": "hello"})).expect("valid arguments");
     let result = (good.execute)(ToolCall {
@@ -405,7 +422,7 @@ async fn a_bad_schema_keeps_its_sibling_offered_and_refuses_the_bad_tool_on_firs
     // First use of the bad tool is refused before anything reaches the server.
     let bad = definitions
         .iter()
-        .find(|tool| tool.name == "bad_tool")
+        .find(|tool| tool.name == "mcp_fixture_bad_tool")
         .expect("bad");
     let refused = (bad.execute)(ToolCall {
         id: "call-bad",

@@ -403,7 +403,10 @@ async fn does_not_require_structured_output_on_an_execution_error() {
     peer.close().await;
 }
 
-async fn keeps_the_unsupported_definition_at_discovery(schema: Value, code: SchemaErrorCode) {
+/// Upstream `offerableTools`: a live listing leaves out only the tools whose schema cannot be offered, never
+/// their valid siblings. senpi#7229 removes this compile from the cached-catalog read alone, so the catalogue a
+/// session loads while offline keeps every tool and compiles on first use.
+async fn drops_only_the_unsupported_definition_at_discovery(schema: Value, code: SchemaErrorCode) {
     let _warnings = Warnings::capture().await;
     let peer = connect(
         vec![],
@@ -428,8 +431,9 @@ async fn keeps_the_unsupported_definition_at_discovery(schema: Value, code: Sche
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    // senpi#7229: an unsupported schema stays in the catalogue and is refused on first use (compile fails).
-    assert_eq!(names, ["before", "unsupported", "after"]);
+    // A live listing decides the exclusion itself: the unsupported tool is left out and no sibling follows it.
+    assert_eq!(names, ["before", "after"]);
+    // The reason is the schema: the same document fails to compile with the code this row expects.
     let err = compile_modern_schema(&schema).expect_err("unsupported schema");
     assert_eq!(err.code, code);
     peer.close().await;
@@ -439,7 +443,7 @@ async fn keeps_the_unsupported_definition_at_discovery(schema: Value, code: Sche
 /// (draft-04 $schema, MCP_SCHEMA_UNSUPPORTED_DIALECT)
 #[tokio::test]
 async fn drops_only_the_unsupported_definition_at_discovery_draft_04_dialect() {
-    keeps_the_unsupported_definition_at_discovery(
+    drops_only_the_unsupported_definition_at_discovery(
         json!({"$schema": "http://json-schema.org/draft-04/schema#"}),
         SchemaErrorCode::UnsupportedDialect,
     )
@@ -547,7 +551,7 @@ fn tuple_items_compile_under_2019_09_and_the_drafts_but_dependencies_only_under_
 /// (unknown $schema, MCP_SCHEMA_UNSUPPORTED_DIALECT)
 #[tokio::test]
 async fn drops_only_the_unsupported_definition_at_discovery_unknown_dialect() {
-    keeps_the_unsupported_definition_at_discovery(
+    drops_only_the_unsupported_definition_at_discovery(
         json!({"$schema": "https://example.invalid/dialect"}),
         SchemaErrorCode::UnsupportedDialect,
     )
@@ -558,7 +562,7 @@ async fn drops_only_the_unsupported_definition_at_discovery_unknown_dialect() {
 /// (remote $ref, MCP_SCHEMA_INVALID)
 #[tokio::test]
 async fn drops_only_the_unsupported_definition_at_discovery_remote_ref() {
-    keeps_the_unsupported_definition_at_discovery(
+    drops_only_the_unsupported_definition_at_discovery(
         json!({"$ref": "https://example.invalid/schema"}),
         SchemaErrorCode::Invalid,
     )
@@ -569,8 +573,11 @@ async fn drops_only_the_unsupported_definition_at_discovery_remote_ref() {
 /// (type: bogus, MCP_SCHEMA_INVALID)
 #[tokio::test]
 async fn drops_only_the_unsupported_definition_at_discovery_bogus_type() {
-    keeps_the_unsupported_definition_at_discovery(json!({"type": "bogus"}), SchemaErrorCode::Invalid)
-        .await;
+    drops_only_the_unsupported_definition_at_discovery(
+        json!({"type": "bogus"}),
+        SchemaErrorCode::Invalid,
+    )
+    .await;
 }
 
 /// 4191-modern-schema-validation.test.ts: "reports the argument path and keyword so the model can correct a

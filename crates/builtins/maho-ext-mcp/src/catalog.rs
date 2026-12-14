@@ -193,12 +193,12 @@ pub fn cached_mcp_catalog_entries(
         }
         _ => catalog.modern,
     };
+    // senpi#7229: a cached catalog is not compiled while it is read, so an unsupported schema cannot hide its
+    // siblings; the tool is offered and its schema checked on first use (`execute_mcp_catalog_entry`). A live
+    // listing still excludes it (upstream `offerableTools`).
     catalog
         .tools
         .iter()
-        .filter(|tool| {
-            !modern || crate::modern::tool_schema::has_supported_modern_tool_schemas(tool)
-        })
         .map(|tool| McpToolCatalogEntry {
             server: server.into(),
             tool: tool

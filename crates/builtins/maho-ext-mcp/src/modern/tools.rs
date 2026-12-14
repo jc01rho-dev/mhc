@@ -1,7 +1,10 @@
 //! Port of senpi mcp/modern/tools.ts: modern `tools/list` and `tools/call` result contracts.
 use super::{
     errors::{McpMrtrError, McpMrtrErrorCode},
-    tool_schema::{McpToolSchemaError, SchemaErrorCode, compile_modern_schema},
+    tool_schema::{
+        McpToolSchemaError, SchemaErrorCode, compile_modern_schema,
+        has_supported_modern_tool_schemas,
+    },
 };
 use crate::{errors::McpError, request_origin::McpRequestOptions, transport_sdk::McpClient};
 use serde_json::{Map, Value};
@@ -45,9 +48,13 @@ pub async fn list_modern_tools(
             && tool.get("annotations").is_none_or(Value::is_object)
             && tool.get("_meta").is_none_or(Value::is_object)
     };
-    // senpi#7229: keep a tool with an unsupported schema in the catalogue; it is refused on first use.
+    // senpi#7229 touches only the cached-catalog read: a live listing still leaves out the tools whose schema
+    // cannot be offered (upstream `offerableTools`), never their valid siblings.
     let mut kept = Vec::new();
-    for tool in tools.iter() {
+    for tool in tools
+        .iter()
+        .filter(|tool| has_supported_modern_tool_schemas(tool))
+    {
         if !metadata_ok(tool) {
             return Err(invalid());
         }
