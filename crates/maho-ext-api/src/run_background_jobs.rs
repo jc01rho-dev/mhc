@@ -14,11 +14,13 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// The kind of background work a job is; senpi has only `bash`.
+/// The kind of background work a job is: a background bash session, or an eval cell a turn detached (senpi#7986).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
 pub enum RunBackgroundJobKind {
+    #[serde(rename = "bash")]
     Bash,
+    #[serde(rename = "eval_cell")]
+    EvalCell,
 }
 
 /// Ends one job without waking the session and fails with the reason it could not. It takes the id of the

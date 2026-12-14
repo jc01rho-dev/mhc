@@ -103,6 +103,7 @@ async fn callable_eval_uses_each_invocations_model_for_display_images() {
         completion_handles: std::sync::Arc::new(Default::default()),
         eval_handle_host: None,
         owner_session_id: None,
+        register_detached_cell_job: None,
         kernel_manager: Arc::new(Manager(kernel.clone())),
         executor: Arc::new(Executor),
         list_tools: None,

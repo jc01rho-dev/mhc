@@ -133,6 +133,7 @@ async fn real_eval_consumer_retains_live_capability_and_nested_scope_restores_ou
         completion_handles: std::sync::Arc::new(Default::default()),
         eval_handle_host: None,
         owner_session_id: None,
+        register_detached_cell_job: None,
         kernel_manager: Arc::new(Manager(kernel.clone())),
         executor: consumer.clone(),
         list_tools: None,

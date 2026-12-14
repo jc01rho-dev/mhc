@@ -114,16 +114,22 @@ where
             background: nothing(),
         };
     }
-    stop().await;
-    let background = if stops_background {
-        Some(stop_background(turn_id.clone()).await)
-    } else {
-        None
-    };
+    if !stops_background {
+        stop().await;
+        return InterruptOutcome {
+            interrupted: true,
+            turn_id: Some(turn_id),
+            background: None,
+        };
+    }
+    // senpi#7986: the turn's jobs are taken before its abort begins - the abort also ends the eval cells the turn
+    // detached, and a cell it ended first would go unnamed in the answer. Both stops run at once.
+    let stop_background = stop_background(turn_id.clone());
+    let (background, ()) = tokio::join!(stop_background, stop());
     InterruptOutcome {
         interrupted: true,
         turn_id: Some(turn_id),
-        background,
+        background: Some(background),
     }
 }
 
@@ -221,7 +227,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_stop_runs_after_the_turn_stopped_and_names_what_it_stopped() {
+    async fn background_stop_takes_the_turns_jobs_before_its_abort_starts() {
         let log = std::sync::Mutex::new(Vec::new());
         let log = &log;
         let outcome = decide_interrupt(
@@ -245,7 +251,12 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(*log.lock().expect("log"), ["turn", "background of 3"]);
+        // senpi#7986: the turn's jobs are taken before its abort begins (both stops run at once), so a cell the
+        // turn's own abort would end is still stopped and named.
+        assert_eq!(
+            log.lock().expect("log").first().map(String::as_str),
+            Some("background of 3")
+        );
         assert_eq!(
             serde_json::to_value(&outcome).expect("wire"),
             json!({
@@ -256,6 +267,34 @@ mod tests {
                     "failed": []
                 }
             })
+        );
+    }
+
+    /// senpi#7986 (7984-interrupt-names-turn-cells.test.ts): a detached eval cell is stopped and named even though
+    /// the turn's own abort would have ended (and released) it first.
+    #[tokio::test]
+    async fn a_detached_eval_cell_is_stopped_and_named() {
+        let outcome = decide_interrupt(
+            true,
+            "3".into(),
+            None,
+            true,
+            || async {},
+            |_turn_id| async move {
+                RunBackgroundStopOutcome {
+                    stopped: vec![StoppedRunBackgroundJob {
+                        kind: RunBackgroundJobKind::EvalCell,
+                        id: "cell-1".into(),
+                        description: Some("watch the page".into()),
+                    }],
+                    failed: Vec::new(),
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(&outcome).expect("wire")["background"]["stopped"],
+            json!([{"kind": "eval_cell", "id": "cell-1", "description": "watch the page"}])
         );
     }
 
