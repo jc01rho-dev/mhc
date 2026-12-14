@@ -1,3 +1,4 @@
+use maho_core::credential_pool::selection_order::{AccountStrategy, parse_account_strategy};
 use serde_json::{Map, Value};
 use sha2::Digest;
 use std::collections::BTreeMap;
@@ -39,6 +40,8 @@ fn parse(value: &Value) -> Map<String, Value> {
             "compactionOwner" => value
                 .as_str()
                 .is_some_and(|s| ["senpi", "sdk"].contains(&s)),
+            // Kept as written: [`account_strategy`] reports an invalid value instead of ignoring it (omo#10146).
+            "accountStrategy" => true,
             "coldSeedReplay" => value
                 .as_str()
                 .is_some_and(|s| ["frames", "flat"].contains(&s)),
@@ -63,8 +66,23 @@ pub fn load(
             .cloned()
             .unwrap_or(Value::Null)
     };
-    let mut values = parse(&block(global));
-    values.extend(parse(&block(project)));
+    let global_values = parse(&block(global));
+    let project_values = parse(&block(project));
+    // senpi `parseProviderSettings` rejects an invalid strategy in either layer, so a valid project value never hides
+    // an invalid global one.
+    let invalid_strategy = [&global_values, &project_values]
+        .into_iter()
+        .find_map(|layer| {
+            layer.get("accountStrategy").filter(|value| {
+                parse_account_strategy(Some(*value), ACCOUNT_STRATEGY_FIELD).is_err()
+            })
+        })
+        .cloned();
+    let mut values = global_values;
+    values.extend(project_values);
+    if let Some(invalid) = &invalid_strategy {
+        values.insert("accountStrategy".into(), invalid.clone());
+    }
     let mut env = Map::new();
     for (suffix, key) in [
         ("SYSTEM_PROMPT_MODE", "systemPromptMode"),
@@ -115,6 +133,10 @@ pub fn load(
     let env = parse(&Value::Object(env));
     let prompt_mode_from_env = env.contains_key("systemPromptMode");
     values.extend(env);
+    // The env layer has no `accountStrategy`, so an invalid file value cannot be hidden by it.
+    if let Some(invalid) = invalid_strategy {
+        values.insert("accountStrategy".into(), invalid);
+    }
     let resume_mode_source = values
         .contains_key("resumeMode")
         .then(|| resume_mode_source(project, environment));
@@ -192,6 +214,16 @@ pub fn account_fallback(settings: &ProviderSettings) -> bool {
         .get("accountFallback")
         .and_then(Value::as_bool)
         .unwrap_or(true)
+}
+const ACCOUNT_STRATEGY_FIELD: &str = "anthropicSubscriptionProvider.accountStrategy";
+/// `accountStrategy` (omo#10146): how a new session picks its account; absent means cache-affine. A value other than
+/// the three strategy names, in either settings layer, is an error naming the field.
+pub fn account_strategy(settings: &ProviderSettings) -> anyhow::Result<Option<AccountStrategy>> {
+    parse_account_strategy(
+        settings.values.get("accountStrategy"),
+        ACCOUNT_STRATEGY_FIELD,
+    )
+    .map_err(anyhow::Error::msg)
 }
 /// How a cold seed re-sends the history: `frames` seeds it as native turns of a resumed Claude Code transcript
 /// (senpi#1977); `flat` sends the legacy single `<conversation_history>` user message.
@@ -499,6 +531,45 @@ mod tests {
             ),
             "project"
         );
+    }
+    #[test]
+    fn account_strategy_loads_each_name_lets_the_project_win_and_names_the_field_when_invalid() {
+        // omo#10146 "account strategy settings".
+        let layer =
+            |strategy: Value| json!({"anthropicSubscriptionProvider":{"accountStrategy":strategy}});
+        let strategy_of = |global: &Value, project: &Value| {
+            account_strategy(&load(global, project, &BTreeMap::new()))
+        };
+        assert_eq!(strategy_of(&json!({}), &json!({})).expect("unset"), None);
+        for (name, strategy) in [
+            ("cache-affine", AccountStrategy::CacheAffine),
+            ("fill-first", AccountStrategy::FillFirst),
+            ("round-robin", AccountStrategy::RoundRobin),
+        ] {
+            assert_eq!(
+                strategy_of(&layer(json!(name)), &json!({})).expect("valid"),
+                Some(strategy)
+            );
+        }
+        assert_eq!(
+            strategy_of(&layer(json!("fill-first")), &layer(json!("round-robin"))).expect("valid"),
+            Some(AccountStrategy::RoundRobin)
+        );
+        for invalid in [json!("random"), Value::Null, json!(7)] {
+            for (global, project) in [
+                (layer(invalid.clone()), json!({})),
+                (layer(invalid.clone()), layer(json!("fill-first"))),
+                (json!({}), layer(invalid.clone())),
+            ] {
+                let error = strategy_of(&global, &project).expect_err("invalid strategy");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("anthropicSubscriptionProvider.accountStrategy"),
+                    "{error}"
+                );
+            }
+        }
     }
     #[test]
     fn compaction_owner_resolves_with_environment_precedence() {

@@ -88,6 +88,9 @@ pub struct PooledCredential {
     pub accounts: Option<Vec<CredentialSlot>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<String>,
+    /// The user's account order (senpi#3591), applied after the pin; absent means no stated order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<String>>,
     /// Provider-specific credential fields (`enterpriseUrl`, `availableModelIds`, `accountId`,
     /// `scope`, ...). senpi spreads the credential object, so every such field survives a pool
     /// write; this keeps them on the native struct.
@@ -211,6 +214,12 @@ impl PooledCredential {
                     cred.extra
                         .insert("pinned".into(), serde_json::Value::String(pinned.clone()));
                 }
+                if let Some(order) = &self.order {
+                    cred.extra.insert(
+                        "order".into(),
+                        serde_json::to_value(order).unwrap_or_default(),
+                    );
+                }
                 Credential::ApiKey(cred)
             }
             PooledCredentialType::OAuth => {
@@ -232,6 +241,10 @@ impl PooledCredential {
                 if let Some(pinned) = &self.pinned {
                     cred =
                         cred.with_extra("pinned", serde_json::to_value(pinned).unwrap_or_default());
+                }
+                if let Some(order) = &self.order {
+                    cred =
+                        cred.with_extra("order", serde_json::to_value(order).unwrap_or_default());
                 }
                 Credential::OAuth(cred)
             }
@@ -689,6 +702,12 @@ pub fn remove_slot(credential: Option<PooledCredential>, name: &str) -> Option<P
     };
     if next.pinned.as_deref() == Some(name) {
         next.pinned = None;
+    }
+    if let Some(order) = next.order.as_mut() {
+        order.retain(|entry| entry != name);
+        if order.is_empty() {
+            next.order = None;
+        }
     }
     Some(next)
 }
