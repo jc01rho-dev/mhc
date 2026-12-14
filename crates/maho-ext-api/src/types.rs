@@ -1616,11 +1616,14 @@ pub struct LoadedHookSources {
     pub pre_session_hook_source_paths: Vec<PathBuf>,
     pub runtime_hook_source_paths: Vec<PathBuf>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FallbackRevertPolicy {
+    #[default]
+    Turn,
     CooldownExpiry,
     Never,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryFallbackSettings {
     pub model_fallback: bool,
@@ -7451,6 +7454,8 @@ pub enum AgentSessionEvent {
         to: String,
         chain_key: String,
         reason: String,
+        /// `turn`: the fallback ends with this turn; `session`: an opted-in revert policy keeps it (senpi#7989).
+        scope: String,
         /// Set when a usage limit caused the switch: `Model` binds one model, `Account` the whole provider.
         limit: Option<maho_ai::types::UsageLimitScope>,
     },
