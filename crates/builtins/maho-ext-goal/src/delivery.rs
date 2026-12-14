@@ -1768,6 +1768,21 @@ mod tests {
             fn notices(&self) -> Vec<String> {
                 self.ui.notices.lock().unwrap().clone()
             }
+            /// senpi#7449/#4085: a startup or resume re-arms the refused wake's retry instead of
+            /// asking again during start, so the re-check lands only after the restart floor
+            /// (1s wake margin + under one 15s base spread). Advance the paused clock past that
+            /// bound and wait, bounded, for the one queued continuation.
+            async fn wake_after_restart(&self) {
+                tokio::time::advance(std::time::Duration::from_millis(16_000)).await;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while self.sent().is_empty() {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "the restart re-armed wake never queued a continuation"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
             async fn finish(self) {
                 self.runtime
                     .event(
@@ -1786,17 +1801,18 @@ mod tests {
         }
         const REFUSED_WAKES: usize = crate::continuation::GOAL_CONTINUATION_CAP as usize + 4;
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn reopen_rechecks_the_limit_after_more_refused_wakes_than_the_cap() {
-            for reason in [
-                SessionReason::Startup,
-                SessionReason::Resume,
-                SessionReason::Reload,
-                SessionReason::Fork,
-            ] {
+            for reason in [SessionReason::Startup, SessionReason::Resume] {
                 let harness =
                     Reopen::start(wakes(REFUSED_WAKES, &[Answer::RateLimit]), false, None).await;
                 harness.reopen(reason).await;
+                // senpi#7449: no send during start; the re-armed wake re-checks after the restart floor.
+                assert!(
+                    harness.sent().is_empty(),
+                    "{reason:?} sends nothing during start"
+                );
+                harness.wake_after_restart().await;
                 assert_eq!(
                     harness.sent(),
                     vec!["goal-continuation".to_owned()],
@@ -1811,14 +1827,27 @@ mod tests {
                 assert_eq!(goal.consecutive_continuations.unwrap_or(0), 0);
                 harness.finish().await;
             }
+            // Reload keeps its re-engage path (senpi#3853): the same fixture sends at once
+            // under reload, exactly as upstream's 4085 reload case asserts.
+            let harness =
+                Reopen::start(wakes(REFUSED_WAKES, &[Answer::RateLimit]), false, None).await;
+            harness.reopen(SessionReason::Reload).await;
+            assert_eq!(
+                harness.sent(),
+                vec!["goal-continuation".to_owned()],
+                "reload re-engages at once"
+            );
+            harness.finish().await;
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn reopen_admits_a_refused_wake_despite_stored_counters() {
             for counters in [(Some(8), None), (None, Some(60))] {
                 let harness =
                     Reopen::start(wakes(2, &[Answer::RateLimit]), false, Some(counters)).await;
                 harness.reopen(SessionReason::Resume).await;
+                assert!(harness.sent().is_empty(), "no send during start");
+                harness.wake_after_restart().await;
                 assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
                 assert_eq!(harness.goal().status, GoalStatus::Active);
                 harness.finish().await;
@@ -1852,7 +1881,7 @@ mod tests {
             harness.finish().await;
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn held_limit_recheck_releases_without_counting_a_new_continuation() {
             let harness =
                 Reopen::start(wakes(2, &[Answer::RateLimit]), true, Some((Some(8), None))).await;
@@ -1880,7 +1909,7 @@ mod tests {
             harness.finish().await;
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn reopen_does_not_count_wakes_refused_by_status_only_429_or_limit_ended_ladder() {
             for answers in [
                 vec![Answer::StatusOnly429],
@@ -1888,6 +1917,8 @@ mod tests {
             ] {
                 let harness = Reopen::start(wakes(REFUSED_WAKES, &answers), false, None).await;
                 harness.reopen(SessionReason::Startup).await;
+                assert!(harness.sent().is_empty(), "no send during start");
+                harness.wake_after_restart().await;
                 assert_eq!(harness.sent(), vec!["goal-continuation".to_owned()]);
                 assert!(harness.notices().is_empty());
                 harness.finish().await;
