@@ -6933,7 +6933,6 @@ dependencies = [
 name = "maho-tui"
 version = "0.0.0"
 dependencies = [
- "base64 0.22.1",
  "clipboard-win",
  "crossterm",
  "crossterm_winapi",
@@ -6952,7 +6951,6 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
- "sha2",
  "tempfile",
  "tiff",
  "unicode-segmentation",

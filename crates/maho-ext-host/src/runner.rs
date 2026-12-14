@@ -3740,3 +3740,179 @@ fn hook_status_message(path: &str, hook_name: ToolHookName) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod stop_session_tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    struct NoopSession;
+    impl ToolSessionManager for NoopSession {
+        fn session_id(&self) -> &str {
+            "s"
+        }
+        fn session_file(&self) -> Option<&Path> {
+            None
+        }
+    }
+    impl SessionManager for NoopSession {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    struct NoopActions;
+    impl ExtensionActions for NoopActions {}
+    impl ExtensionContextActions for NoopActions {
+        fn get_model(&self) -> Option<Model> {
+            None
+        }
+        fn get_service_tier(&self) -> Option<ServiceTier> {
+            None
+        }
+        fn get_effective_service_tier(&self) -> Option<ServiceTier> {
+            None
+        }
+        fn get_signal(&self) -> Option<maho_ai::utils::abort::AbortSignal> {
+            None
+        }
+        fn get_steering_signal(&self) -> Option<maho_ai::utils::abort::AbortSignal> {
+            None
+        }
+        fn get_thinking_level(&self) -> Option<ThinkingLevel> {
+            None
+        }
+        fn get_scoped_models(&self) -> Vec<ScopedModel> {
+            Vec::new()
+        }
+        fn get_agent_dir(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+        fn is_idle(&self) -> bool {
+            true
+        }
+        fn wait_for_idle(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn is_project_trusted(&self) -> bool {
+            true
+        }
+        fn is_compacting(&self) -> bool {
+            false
+        }
+        fn get_system_prompt(&self) -> String {
+            String::new()
+        }
+        fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+            BuildSystemPromptOptions::default()
+        }
+        fn abort(&self, _: Option<AbortSource>) {}
+        fn has_queued_person_input(&self) -> bool {
+            false
+        }
+        fn todo_turn_end_backstop_enabled(&self) -> bool {
+            false
+        }
+        fn has_pending_messages(&self) -> bool {
+            false
+        }
+        fn shutdown(&self) {}
+        fn get_context_usage(&self) -> Option<ContextUsage> {
+            None
+        }
+        fn get_compaction_settings(&self) -> CompactionSettings {
+            CompactionSettings::default()
+        }
+        fn get_resolved_compaction_settings(&self) -> Option<ResolvedCompactionSettings> {
+            None
+        }
+        fn get_compaction_preparation(&self) -> Option<CompactionPreparationDetails> {
+            None
+        }
+        fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+            None
+        }
+        fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+            0.0
+        }
+        fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+            PromptCacheKeepAliveSettings {
+                enabled: false,
+                ttl: std::time::Duration::from_secs(0),
+            }
+        }
+        fn get_prompt_cache_prefix_request(
+            &self,
+            _: maho_ext_api::PromptCachePrefixRequestOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::PromptCachePrefixResult> {
+            Box::pin(async { Err(ExtensionFailure::new("no")) })
+        }
+        fn get_look_at_settings(&self) -> LookAtSettings {
+            LookAtSettings::default()
+        }
+        fn get_ask_user_settings(&self) -> AskUserSettings {
+            AskUserSettings::default()
+        }
+        fn get_image_settings(&self) -> ImageSettings {
+            ImageSettings::default()
+        }
+        fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+            self
+        }
+        fn compact(&self, _: CompactOptions) {}
+        fn prepare_provider_request(
+            &self,
+            _: Vec<AgentMessage>,
+        ) -> maho_ext_api::ExtensionFuture<'_, ProviderRequestPreparation> {
+            Box::pin(async { Err(ExtensionFailure::new("no")) })
+        }
+        fn get_kill_guard_session_env(
+            &self,
+            base: &BTreeMap<String, String>,
+        ) -> Result<BTreeMap<String, String>, String> {
+            Ok(base.clone())
+        }
+        fn check_reload_veto(&self) -> maho_ext_api::ExtensionFuture<'_, ReloadVetoDecision> {
+            Box::pin(async {
+                Ok(ReloadVetoDecision {
+                    safe: true,
+                    blocking_tools: Vec::new(),
+                })
+            })
+        }
+        fn get_message_revision(&self) -> u64 {
+            0
+        }
+        fn request_reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    impl ExtensionSessionSettings for NoopActions {}
+
+    #[tokio::test]
+    async fn stop_session_without_provider_runner_returns_err() {
+        let manager = ContextSessionManager {
+            session: Arc::new(NoopSession),
+            actions: Arc::new(NoopActions),
+            runtime: ExtensionRuntime::default(),
+            reload: ReloadState::default(),
+            provider_runner: None,
+            errors: Arc::new(|_| {}),
+        };
+        let err = manager.stop_session("tool").await.unwrap_err();
+        assert_eq!(
+            err.message,
+            "This session cannot be stopped from an extension"
+        );
+    }
+}

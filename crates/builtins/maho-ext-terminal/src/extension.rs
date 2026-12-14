@@ -2155,6 +2155,36 @@ mod tests {
     use super::*;
     use maho_ext_api::types::*;
     #[tokio::test]
+    async fn session_stop_handler_reports_idle_terminal_state() -> Result<(), ToolError> {
+        let tmp = std::env::temp_dir();
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("terminal", tmp, SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        TerminalExtension.register(&mut api);
+        let context = crate::tools::monitor::tests::stub(Ok(None));
+        let result = api.registered.handlers[&EventKind::SessionStop][0](
+            &mut ExtensionEvent::SessionStop(SessionStopEvent {
+                source: "user".into(),
+                signal: None,
+            }),
+            &context,
+        )
+        .await
+        .map_err(|error| ToolError::Message(error.to_string()))?;
+        match result {
+            EventResult::SessionStop(answer) => {
+                assert!(answer.stopped.is_empty());
+                assert!(answer.failed.is_empty());
+            }
+            other => panic!("expected SessionStop answer, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn registered_file_monitor_accessor_error_creates_no_registration()
     -> Result<(), ToolError> {
         // Given a real registered ingress and an accessor that fails admission.

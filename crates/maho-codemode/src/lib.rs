@@ -1011,6 +1011,189 @@ mod reload_veto_tests {
 }
 
 #[cfg(test)]
+mod session_stop_tests {
+    use super::*;
+    use maho_ext_api::{
+        EventKind, EventResult, ExtensionApi, ExtensionEvent, ExtensionRuntime,
+        ExtensionSessionProfile, LoadedExtension, SessionStopEvent, SessionStopOwnerAnswer,
+        SourceInfo,
+    };
+
+    #[tokio::test]
+    async fn session_stop_handler_reports_idle_codemode_state() {
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("codemode", std::env::temp_dir(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            maho_ext_api::EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        register(
+            &mut api,
+            CodemodeExtensionOptions {
+                image_sdk: Arc::new(tool::image_resize::PassthroughEvalImageSdk),
+                complete: Arc::new(|_, _| Box::pin(async { Ok(serde_json::json!({})) })),
+                home_dir: std::env::temp_dir(),
+                environment: config::settings::Environment::default(),
+                js_runtime: tool::types::EvalRuntimeInfo {
+                    name: "bun".into(),
+                    version: "test".into(),
+                    path: None,
+                    isolation: None,
+                },
+                env_passthrough: None,
+                kernel_shell_windows: None,
+                kernel_shell_is_file: None,
+            },
+        )
+        .unwrap();
+        struct S;
+        impl maho_ext_api::ToolSessionManager for S {
+            fn session_id(&self) -> &str {
+                "s"
+            }
+            fn session_file(&self) -> Option<&std::path::Path> {
+                None
+            }
+        }
+        impl maho_ext_api::SessionManager for S {
+            fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+                Vec::new()
+            }
+            fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+                Vec::new()
+            }
+            fn get_leaf_id(&self) -> Option<String> {
+                None
+            }
+            fn get_session_name(&self) -> Option<String> {
+                None
+            }
+        }
+        struct R;
+        impl maho_ext_api::ModelRegistry for R {
+            fn get_all(&self) -> Vec<maho_ext_api::Model> {
+                Vec::new()
+            }
+            fn get_available(&self) -> Vec<maho_ext_api::Model> {
+                Vec::new()
+            }
+            fn find(&self, _: &str, _: &str) -> Option<maho_ext_api::Model> {
+                None
+            }
+            fn has_configured_auth(&self, _: &maho_ext_api::Model) -> bool {
+                false
+            }
+            fn get_api_key_for_provider<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        struct Ui;
+        impl maho_ext_api::ExtensionUi for Ui {
+            fn select<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a [String],
+                _: maho_ext_api::ExtensionUiDialogOptions,
+            ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn confirm<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: maho_ext_api::ExtensionUiDialogOptions,
+            ) -> maho_ext_api::UiFuture<'a, bool> {
+                Box::pin(async { false })
+            }
+            fn input<'a>(
+                &'a self,
+                _: &'a str,
+                _: Option<&'a str>,
+                _: maho_ext_api::ExtensionUiDialogOptions,
+            ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+                Box::pin(async { None })
+            }
+            fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
+            fn set_status(&self, _: &str, _: Option<&str>) {}
+            fn set_widget(
+                &self,
+                _: &str,
+                _: Option<maho_ext_api::WidgetContent>,
+                _: maho_ext_api::ExtensionWidgetOptions,
+            ) {
+            }
+            fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+            fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+            fn set_title(&self, _: &str) {}
+            fn paste_to_editor(&self, _: &str) {}
+            fn set_editor_text(&self, _: &str) {}
+            fn get_editor_text(&self) -> String {
+                String::new()
+            }
+            fn custom(
+                &self,
+                _: maho_ext_api::ComponentFactory,
+                _: maho_ext_api::CustomUiOptions,
+            ) -> maho_ext_api::ExtensionFuture<'_, serde_json::Value> {
+                Box::pin(async { Ok(serde_json::Value::Null) })
+            }
+            fn theme(&self) -> maho_ext_api::Theme {
+                maho_ext_api::Theme::default()
+            }
+        }
+        let context = maho_ext_api::ExtensionContext {
+            ui: Arc::new(Ui),
+            mode: maho_ext_api::ExtensionMode::Print,
+            has_ui: false,
+            cwd: std::env::temp_dir(),
+            agent_dir: std::env::temp_dir(),
+            session_manager: Arc::new(S),
+            model_registry: Arc::new(R),
+            model: None,
+            thinking_level: None,
+            service_tier: None,
+            effective_service_tier: None,
+            scoped_models: Vec::new(),
+            goal_store_file: None,
+            loaded_extension_paths: Vec::new(),
+            signal: None,
+            steering_signal: None,
+            is_idle_fn: Arc::new(|| true),
+            wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+            is_project_trusted_fn: Arc::new(|| true),
+            is_compacting_fn: Arc::new(|| false),
+            get_system_prompt_fn: Arc::new(String::new),
+            get_system_prompt_options_fn: Arc::new(maho_ext_api::BuildSystemPromptOptions::default),
+            registered_mcp_servers: Vec::new(),
+            update_tool_hook_status: None,
+            idle_coordinator: None,
+            logger: None,
+            defer_macrotask: None,
+            compaction_signal: Default::default(),
+        };
+        let result = api.registered.handlers[&EventKind::SessionStop][0](
+            &mut ExtensionEvent::SessionStop(SessionStopEvent {
+                source: "user".into(),
+                signal: None,
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+        match result {
+            EventResult::SessionStop(SessionStopOwnerAnswer { stopped, failed }) => {
+                assert!(stopped.is_empty());
+                assert!(failed.is_empty());
+            }
+            other => panic!("expected SessionStop answer, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod completion_cancellation_tests {
     use super::*;
 

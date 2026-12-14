@@ -625,6 +625,49 @@ mod tests {
         assert_eq!(cleared, 2);
     }
     #[tokio::test]
+    async fn session_stop_clears_goal_and_reports_owner_answer() {
+        use maho_ext_api::*;
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let stored = reference.clone();
+        let extension = GoalExtension {
+            reference: Arc::new(move |_| stored.clone()),
+            now: Arc::new(|| 0.0),
+        };
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        extension.register(&mut api);
+        let context = crate::test_context::context();
+        let result = api.registered.handlers[&EventKind::SessionStop][0](
+            &mut ExtensionEvent::SessionStop(SessionStopEvent {
+                source: "user".into(),
+                signal: None,
+            }),
+            &context,
+        )
+        .await
+        .unwrap();
+        match result {
+            EventResult::SessionStop(answer) => {
+                assert_eq!(answer.stopped, vec!["goal".to_owned()]);
+                assert!(answer.failed.is_empty());
+            }
+            other => panic!("expected SessionStop answer, got {other:?}"),
+        }
+        assert!(crate::store::read_goal(&reference).unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn registered_factory_hooks_share_accounting_and_persist_user_abort() {
         use maho_ext_api::*;
         let dir = tempfile::tempdir().unwrap();

@@ -1121,6 +1121,49 @@ async fn a_failing_stop_handler_is_listed_and_the_next_owner_still_stops() {
 }
 
 #[tokio::test]
+async fn extension_context_stop_session_dispatches_through_the_runner_real_path() {
+    // Real path requested by review: ExtensionContext::stop_session -> ContextSessionManager -> runner.
+    // During dispatch the runner installs a ContextSessionManager with provider_runner Some(self.clone()).
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen_handler = Arc::clone(&seen);
+    let call_stop: ExtensionHandler = Arc::new(move |event, ctx| {
+        let seen_handler = Arc::clone(&seen_handler);
+        Box::pin(async move {
+            let ExtensionEvent::TurnStart(_) = event else {
+                return Ok(EventResult::None);
+            };
+            let report = ctx.stop_session("tool").await?;
+            seen_handler
+                .lock()
+                .unwrap()
+                .extend(report.owners.iter().flat_map(|o| o.stopped.clone()));
+            Ok(EventResult::None)
+        })
+    });
+    let stopping: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
+                stopped: vec!["child task 1".into()],
+                failed: Vec::new(),
+            }))
+        })
+    });
+    let mut runner = runner(vec![
+        extension("caller", EventKind::TurnStart, call_stop),
+        extension("tasks", EventKind::SessionStop, stopping),
+    ]);
+    runner
+        .emit_turn_start(TurnStartEvent {
+            turn_index: 0,
+            timestamp: 0,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(seen.lock().unwrap().as_slice(), ["child task 1"]);
+}
+
+#[tokio::test]
 async fn tool_result_content_chains() {
     let handler = |text: &'static str| -> ExtensionHandler {
         Arc::new(move |event, _| {
