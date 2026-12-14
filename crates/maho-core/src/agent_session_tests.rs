@@ -3095,6 +3095,9 @@ async fn a_held_command_that_ran_leaves_custody_before_its_run() {
         path: "held-command-once".into(),
         source_info: empty_source_info(),
         factory: Arc::new(move |api| {
+            // The factory is `Fn`, so each call must clone the counter before the inner `move` closure takes it
+            // (the idiom the neighbouring reload tests use).
+            let counted = counted.clone();
             api.register_command(
                 "note",
                 Some("record a note".into()),
