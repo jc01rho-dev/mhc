@@ -6,13 +6,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::state::TaskStatus;
+use crate::tools::control::caller_session::default_resolve_caller_session_id;
 use crate::tools::control::renderers::{
     ControlCallComponent, ControlLinesComponent, ToolRenderResultOptions, render_task_cancel_call,
     render_task_cancel_result,
 };
 use crate::tools::control::tool_result::tool_result;
 use crate::tools::control::types::{
-    CancelManager, CancelOutcome, CancelResultDetails, CancelToolResult,
+    CallerSessionResolver, CancelManager, CancelOutcome, CancelResultDetails, CancelToolResult,
+    SessionIdCarrier,
 };
 use crate::tools::render::RendererTheme;
 
@@ -79,6 +81,7 @@ pub struct TaskCancelInput {
 #[derive(Clone)]
 pub struct TaskCancelDeps {
     pub manager: Arc<dyn CancelManager>,
+    pub resolve_caller_session_id: Option<CallerSessionResolver>,
 }
 
 /// `task_cancel` from a trusted host call (the RPC bridge, the engine's own tool shell): it names
@@ -103,9 +106,12 @@ pub fn run_task_cancel_as(
         return missing_target_result();
     };
 
+    // Model-facing cancel is scoped only: a missing or empty session is not an unscoped cancel.
     let outcome = match caller_session_id {
-        Some(caller) => manager.cancel_task_as(caller, id_or_name, params.reason.as_deref()),
-        None => CancelOutcome::NotFound {
+        Some(caller) if !caller.trim().is_empty() => {
+            manager.cancel_task_as(caller, id_or_name, params.reason.as_deref())
+        }
+        _ => CancelOutcome::NotFound {
             reason: format!(
                 "Task \"{id_or_name}\" was not cancelled: task_cancel needs the calling session to scope the cancel."
             ),
@@ -203,11 +209,22 @@ pub struct TaskCancelTool {
     pub description: &'static str,
     pub parameters: Value,
     deps: TaskCancelDeps,
+    pub resolve_caller: CallerSessionResolver,
 }
 
 impl TaskCancelTool {
-    pub fn execute(&self, _tool_call_id: &str, params: &TaskCancelInput) -> CancelToolResult {
-        run_task_cancel(self.deps.manager.as_ref(), params)
+    pub fn execute(
+        &self,
+        _tool_call_id: &str,
+        params: &TaskCancelInput,
+        ctx: &dyn SessionIdCarrier,
+    ) -> CancelToolResult {
+        let caller_session_id = (self.resolve_caller)(ctx);
+        run_task_cancel_as(
+            self.deps.manager.as_ref(),
+            params,
+            caller_session_id.as_deref(),
+        )
     }
 
     pub fn render_call<'a>(
@@ -229,11 +246,20 @@ impl TaskCancelTool {
 }
 
 pub fn create_task_cancel_tool(deps: TaskCancelDeps) -> TaskCancelTool {
+    let resolve_caller = deps
+        .resolve_caller_session_id
+        .clone()
+        .unwrap_or_else(default_caller_resolver);
     TaskCancelTool {
         name: TASK_CANCEL_TOOL_NAME,
         label: TASK_CANCEL_TOOL_LABEL,
         description: TASK_CANCEL_DESCRIPTION,
         parameters: task_cancel_params_schema(),
         deps,
+        resolve_caller,
     }
+}
+
+fn default_caller_resolver() -> CallerSessionResolver {
+    Arc::new(default_resolve_caller_session_id)
 }

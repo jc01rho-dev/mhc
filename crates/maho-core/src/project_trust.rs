@@ -4,7 +4,10 @@
 //! runner lives in maho-ext-host (which depends on maho-ext-api, not maho-core), so the event
 //! emission is injected as a callback rather than imported.
 
-use maho_ext_api::{ExtensionFailure, ProjectTrustEventResult, TrustDecision};
+use maho_ext_api::{
+    ExtensionError, ExtensionFailure, ProjectTrustEventResult, RUNTIME_EXTENSION_PATH,
+    TrustDecision,
+};
 
 use crate::config::{app_name, config_dir_name};
 use crate::trust_manager::{
@@ -161,7 +164,15 @@ pub async fn resolve_project_trusted(options: ResolveProjectTrustedOptions<'_>) 
             Ok(None) => {}
             Err(error) => {
                 if let Some(on_error) = options.on_extension_error {
-                    on_error(&format!("Extension project_trust error: {error}"));
+                    on_error(
+                        &crate::extensions::error_notice::report_extension_failure_line(
+                            &ExtensionError::from_failure(
+                                RUNTIME_EXTENSION_PATH,
+                                "project_trust",
+                                &error,
+                            ),
+                        ),
+                    );
                 }
             }
         }

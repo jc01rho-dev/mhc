@@ -2417,11 +2417,22 @@ fn finalize_paths(mut paths: ResolvedPaths) -> ResolvedPaths {
         let mut seen = std::collections::HashSet::new();
         target.retain(|resource| seen.insert(crate::paths::canonicalize_path(&resource.path)));
     }
+    // Every enabled skill under one root carries the same provenance; emit each (kind, selectedRoot, projectRoot)
+    // once, in first-seen order, so no consumer re-walks a root per skill (senpi#4215).
+    let mut seen_skill_roots = std::collections::HashSet::new();
     paths.skill_roots = paths
         .skills
         .iter()
         .filter(|r| r.enabled)
-        .filter_map(|r| r.metadata.skill_provenance.clone())
+        .filter_map(|r| r.metadata.skill_provenance.as_ref())
+        .filter(|provenance| {
+            seen_skill_roots.insert((
+                provenance.kind,
+                provenance.selected_root.clone(),
+                provenance.project_root.clone(),
+            ))
+        })
+        .cloned()
         .collect();
     paths
 }
@@ -2831,6 +2842,21 @@ impl DefaultPackageManager<'_> {
         let project_settings = self.settings_manager.get_project().clone();
         let global_settings = self.settings_manager.get_global().clone();
         let cwd = self.cwd.clone();
+        let context_limits = self.settings_manager.get_context_files_limits();
+        let users_agent_dir_only = context_limits
+            .as_ref()
+            .is_some_and(|limits| limits.agent_dir_only);
+        // `stopAt` is resolved against cwd (as `loadProjectContextFiles` resolves it against the
+        // process cwd), then matched component-wise below.
+        let skills_stop_at = context_limits
+            .and_then(|limits| limits.stop_at.clone())
+            .map(|stop| {
+                crate::paths::lexical_resolve(&crate::paths::resolve_path(
+                    &stop,
+                    &cwd,
+                    &crate::paths::PathInputOptions::default(),
+                ))
+            });
         // An implicit skill directory (including a symlink target) can stall in readdir/open.
         // Keep that filesystem wait off the shared host's RPC executor.
         let context_limits = self.settings_manager.get_context_files_limits();
@@ -3463,12 +3489,11 @@ mod discovery_tests {
         );
         let stop = crate::paths::lexical_resolve(&repo.to_string_lossy());
         assert!(
-            std::path::Path::new(&above.to_string_lossy()).starts_with(&stop),
+            above.as_path().starts_with(&stop),
             "the stop dir's own skills dir is kept"
         );
         assert!(
-            !std::path::Path::new(&sibling.join(".agents/skills").to_string_lossy())
-                .starts_with(&stop),
+            !sibling.join(".agents/skills").starts_with(&stop),
             "mono2 must not match mono"
         );
     }

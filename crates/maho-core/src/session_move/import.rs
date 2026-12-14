@@ -1,6 +1,7 @@
 //! Path-bound import, staged payload checks, and file-authoritative status.
 use super::bundle::*;
 use super::landed_file::{LandedFile, outcome_in, read_landing};
+use super::landing_occupied::{LandingFile, MoveTargetOccupiedError, landing_file};
 use super::move_landing::LandingOutcome;
 use super::move_ledger::{DeclineReason, FailReason, MoveLedger, MoveStatus};
 use super::move_steps::{MoveStep, move_step};
@@ -176,6 +177,12 @@ pub async fn import_moved_session_with_sent(
             .map_err(|e| e.to_string())?;
         return Ok(target);
     }
+    // A move this device never readied is declined as such before the bundle or the folder is judged (senpi#3680).
+    options
+        .ledger
+        .refuse_unreadied(&manifest.move_id)
+        .await
+        .map_err(|e| e.to_string())?;
     if let Err(error) = verify_bundle_with_sent_async(options.bundle_dir, &manifest, sent).await {
         options
             .ledger
@@ -311,17 +318,12 @@ async fn replace_predecessor(
     session_id: &str,
     session_dir: &Path,
 ) -> Result<(), String> {
-    if !super::path_exists(target).await {
-        return Ok(());
-    }
-    let entries = super::entries(target).await;
-    if header_session_id(&entries) != Some(session_id)
-        || session_ownership(&entries) == SessionOwnership::Writable
-    {
-        return Err(format!(
-            "move_target_occupied: a writable session already sits at {}",
-            target.display()
-        ));
+    match landing_file(target, session_id).await? {
+        LandingFile::Free => return Ok(()),
+        LandingFile::Occupied => {
+            return Err(MoveTargetOccupiedError::new(target.display()).to_string());
+        }
+        LandingFile::Predecessor => {}
     }
     let extensions = session_dir.join("extensions");
     if super::path_exists(&extensions).await {
