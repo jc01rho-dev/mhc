@@ -139,7 +139,7 @@ impl Extension for StopExtension {
             None,
             Arc::new(|args, ctx| {
                 Box::pin(async move {
-                    if !is_stop_all(&args) {
+                    if !is_stop_all(args) {
                         ctx.ui.notify(STOP_USAGE, NotificationType::Warning);
                         return Ok(());
                     }
