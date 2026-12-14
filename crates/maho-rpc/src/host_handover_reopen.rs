@@ -39,11 +39,11 @@ impl std::fmt::Display for ReopenError {
     }
 }
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-/// senpi#7426 `servedWhenHostEnded`: only a park written while its session was loaded counts as this watch's to
-/// reopen; an absent or false flag is a plain park (idle sweep/unload) and stays this generation and every later
-/// one until a client opens or prompts it.
+/// senpi#7426 `servedWhenHostEnded`: only a park written while its session was loaded (`live`, senpi#7020) counts as
+/// this watch's to reopen; an absent flag is a plain park (an idle sweep's, an unload's, an older host's) and stays
+/// this generation and every later one until a client opens or prompts it.
 pub fn served_when_host_ended(entry: &HandoverParkedEntry) -> bool {
-    entry.live != Some(false)
+    entry.live == Some(true)
 }
 /// The per-entry parked-session record.
 pub trait HandoverParkedStore: Send + Sync {
@@ -64,7 +64,7 @@ pub trait HandoverParkedStore: Send + Sync {
     /// unless an explicit close removed it meanwhile or a newer park took its place.
     fn restore(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, ()>;
     /// Rewrites a park as the plain park of a session its host had already put away (senpi#7776), unless the park
-    /// changed since `read`. Returns whether it rewrote.
+    /// changed since `read`; a claimed park a dead host left behind is rewritten too. Returns whether it rewrote.
     fn park_without_work(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool>;
 }
 /// Opens one parked session on this host, refusing with a [`ReopenError`].
@@ -168,20 +168,11 @@ pub async fn reopen_handover_parked_sessions(
     let mut saw_any_park = false;
     let mut waited_on_predecessor = false;
     let mut final_pass = false;
-    // senpi#7609 / #7776: the classifier reads the scheduled prompts and the park facts from the agent's
-    // retirement store directory.
-    let mut classify = {
-        let dir = holder
-            .as_ref()
-            .and_then(|holder| holder.agent_dir.as_ref())
-            .cloned();
-        match dir {
-            Some(dir) => crate::host_handover_resume_fact::ParkClassifier::new(&dir),
-            None => {
-                crate::host_handover_resume_fact::ParkClassifier::new(std::path::Path::new("/"))
-            }
-        }
-    };
+    // senpi#7609 / #7776: the classifier reads the scheduled prompts from the agent directory. A watch without one
+    // proves no park idle, so every park it classifies reopens.
+    let mut classify = crate::host_handover_resume_fact::ParkClassifier::new(
+        holder.and_then(|holder| holder.agent_dir.as_deref()),
+    );
     let report = |pending: usize| {
         if let Some(holder) = holder
             && let Some(on_progress) = holder.on_progress
@@ -211,11 +202,12 @@ pub async fn reopen_handover_parked_sessions(
             done();
             return;
         }
+        classify.begin_pass();
         let parked = inherited_parks(store, holder).await;
         report(
             parked
                 .iter()
-                .filter(|entry| entry.live != Some(false))
+                .filter(|entry| served_when_host_ended(entry))
                 .count(),
         );
         for entry in parked {
@@ -229,11 +221,17 @@ pub async fn reopen_handover_parked_sessions(
         }
         // A park kept unreadable (senpi#7626) never leaves the record and never becomes reopenable by waiting:
         // it does not count toward completion, and the header is not read again for a park already classified.
+        // A park classified as having no work is settled, whether or not its rewrite as a plain park landed.
         let remaining = inherited_parks(store, holder)
             .await
             .iter()
             .filter(|entry| {
-                entry.live != Some(false) && !watch.unreadable.contains(&entry.session_path)
+                served_when_host_ended(entry)
+                    && !watch.unreadable.contains(&entry.session_path)
+                    && !matches!(
+                        classify.known(&park_identity(entry)),
+                        Some(crate::host_handover_resume_fact::ParkClassification::NoWork)
+                    )
             })
             .count();
         report(remaining);
@@ -278,6 +276,8 @@ struct WatchState {
     logged_markers: HashSet<(String, std::path::PathBuf)>,
     /// A park whose retirement read found the store itself broken ends this watch (`retirement_store_unavailable`).
     stopped: bool,
+    /// Parks with no work whose rewrite as a plain park did not land, logged once per watch (by session path).
+    unrewritten: HashSet<String>,
 }
 
 async fn reopen_one(
@@ -321,26 +321,6 @@ async fn reopen_one(
     // senpi#7426: a session its host had put away stays parked until a client opens it.
     if !served_when_host_ended(&entry) {
         return;
-    }
-    // senpi#7609 / #7776: a live park is reopened only when its records on disk show work to resume, or cannot
-    // prove there is none. Any other one is rewritten as a plain park, as if its host had idle-swept it.
-    let identity = format!(
-        "{}\u{0}{}\u{0}{}",
-        entry.session_path,
-        entry.parked_by.as_deref().unwrap_or_default(),
-        entry.durable_session_id.as_deref().unwrap_or_default()
-    );
-    let id = entry
-        .durable_session_id
-        .clone()
-        .or_else(|| parked_header_id(&entry.session_path));
-    match classify.classify(&entry.session_path, id.as_deref(), &identity) {
-        crate::host_handover_resume_fact::ParkClassification::NoWork => {
-            store.park_without_work(&entry).await;
-            return;
-        }
-        crate::host_handover_resume_fact::ParkClassification::Unclassified(_) => {}
-        crate::host_handover_resume_fact::ParkClassification::Work => {}
     }
     // senpi#7577: a retired session is never restored - its park is cleared instead of reopened. A park whose
     // identity was never recorded is left to the open below, as it always was: a header that is not durable yet is
@@ -400,6 +380,30 @@ async fn reopen_one(
             }
         }
     }
+    // senpi#7609 / #7776: a live park is reopened only when its records on disk show work to resume, or cannot
+    // prove there is none. Any other one is rewritten as a plain park, as if its host had idle-swept it. This runs
+    // after the retirement check above: a retired session's park is cleared, not kept as a plain park.
+    let identity = park_identity(&entry);
+    let verdict = classify.known(&identity).cloned().unwrap_or_else(|| {
+        let id = entry
+            .durable_session_id
+            .clone()
+            .or_else(|| parked_header_id(&entry.session_path));
+        classify.classify(&entry.session_path, id.as_deref(), &identity)
+    });
+    if verdict == crate::host_handover_resume_fact::ParkClassification::NoWork {
+        // Whether or not the rewrite landed, the watch has nothing to reopen here. One that did not (the park changed
+        // since this pass read it, or could not be written) is read again next pass, and logged once.
+        if !store.park_without_work(&entry).await
+            && watch.unrewritten.insert(entry.session_path.clone())
+        {
+            eprintln!(
+                "senpi rpc successor left parked session {} as it was: its park changed since this pass read it, or could not be rewritten as a plain park",
+                entry.session_path
+            );
+        }
+        return;
+    }
     // senpi#4791: the claim sets the park aside in the same locked step that proves it is still the park this pass
     // read (the whole record), so an explicit close or a re-park between the read and the open cannot be reopened
     // from the stale read. The park is claimed, not deleted: a host that dies during the open leaves it for the next
@@ -446,6 +450,16 @@ async fn reopen_one(
             eprintln!("senpi rpc successor reopen parked session {path} failed: {cause}");
         }
     }
+}
+/// What a watch keeps its verdict of one park under: the path, the host that wrote the park and its durable session.
+/// A park written again for the same path by another writer is a new identity (senpi `parkIdentity`).
+fn park_identity(entry: &HandoverParkedEntry) -> String {
+    format!(
+        "{}\u{0}{}\u{0}{}",
+        entry.session_path,
+        entry.parked_by.as_deref().unwrap_or_default(),
+        entry.durable_session_id.as_deref().unwrap_or_default()
+    )
 }
 /// The park's identity (its recorded durable id, then its transcript's header id) when it is not a valid session id.
 fn unreadable_parked_identity(entry: &HandoverParkedEntry) -> Option<String> {
@@ -502,6 +516,8 @@ mod tests {
         entries: Mutex<Vec<HandoverParkedEntry>>,
         claimed: Mutex<Vec<HandoverParkedEntry>>,
         cleared: Mutex<Vec<String>>,
+        // Set to make every rewrite as a plain park fail, as a park that changed or cannot be written does.
+        refuse_rewrite: AtomicBool,
     }
     fn locked<T>(cell: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         cell.lock()
@@ -573,19 +589,35 @@ mod tests {
                 }
             })
         }
+        // The file store's rewrite: only the park `read`, plain (no `live` flag), and a claimed one is put back in the
+        // record as a park again.
         fn park_without_work(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool> {
-            let plain = HandoverParkedEntry {
-                live: Some(false),
-                ..read.clone()
-            };
-            let path = plain.session_path.clone();
+            let read = read.clone();
             Box::pin(async move {
+                if self.refuse_rewrite.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let plain = HandoverParkedEntry {
+                    live: None,
+                    ..read.clone()
+                };
                 let mut entries = locked(&self.entries);
-                let Some(position) = entries.iter().position(|park| park.session_path == path)
-                else {
+                if let Some(position) = entries
+                    .iter()
+                    .position(|park| park.session_path == read.session_path)
+                {
+                    if entries[position] != read {
+                        return false;
+                    }
+                    entries[position] = plain;
+                    return true;
+                }
+                let mut claimed = locked(&self.claimed);
+                let Some(position) = claimed.iter().position(|park| *park == read) else {
                     return false;
                 };
-                entries[position] = plain;
+                claimed.remove(position);
+                entries.push(plain);
                 true
             })
         }
@@ -659,6 +691,322 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(current.clone());
         assert!(!store.claim(&read).await);
+    }
+
+    const WORK_ID: &str = "76090000-0000-4000-8000-0000000000a1";
+    const LATE_ID: &str = "76090000-0000-4000-8000-0000000000a2";
+
+    // A transcript as a killed host leaves it: the header, then one `session-lifecycle` record in `state` (`done` has
+    // nothing to resume, `running` is a run still to finish).
+    fn transcript(dir: &std::path::Path, name: &str, id: &str, state: &str) -> String {
+        let record = serde_json::json!({
+            "type": "custom",
+            "customType": "session-lifecycle",
+            "data": {
+                "sessionId": id, "state": state, "seq": 2, "epoch": 1, "epochOrigin": "human",
+                "humanInputRevision": 1, "selfSettleEligible": true, "runPaused": false,
+                "since": "2026-11-29T00:00:00.000Z", "role": "root", "rootSessionId": id,
+                "persisted": true, "runActive": false, "epochSealed": true,
+                "waitingOn": {"children": 0, "background": [], "human": []}
+            },
+            "id": "e0000000", "parentId": null, "timestamp": "2026-11-29T00:00:00.000Z"
+        });
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\"}}\n{record}\n"),
+        )
+        .unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn successor(agent_dir: Option<std::path::PathBuf>) -> ReopenHolder<'static> {
+        ReopenHolder {
+            host_instance: "successor".into(),
+            host_socket: None,
+            should_reopen: None,
+            paths: None,
+            on_progress: None,
+            agent_dir,
+        }
+    }
+
+    // senpi#7426: only a park written while its session was loaded is this watch's to reopen. An absent flag is an
+    // idle sweep's or an unload's park: it is neither classified nor reopened, whatever its records say.
+    #[tokio::test]
+    async fn a_plain_park_is_left_alone_even_when_its_records_show_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let absent = transcript(temp.path(), "absent.jsonl", WORK_ID, "running");
+        let unset = transcript(temp.path(), "unset.jsonl", LATE_ID, "running");
+        let mut plain = entry(&absent);
+        plain.live = None;
+        let mut put_away = entry(&unset);
+        put_away.live = Some(false);
+        let store = MemoryStore::default();
+        locked(&store.entries).extend([plain.clone(), put_away.clone()]);
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = successor(Some(agent_dir));
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert!(locked(&opened).is_empty());
+        assert_eq!(locked(&store.entries).as_slice(), [plain, put_away]);
+        assert!(locked(&store.cleared).is_empty());
+    }
+
+    // senpi#7609: a live park whose records show nothing to resume is rewritten as a plain park, not reopened.
+    #[tokio::test]
+    async fn a_live_park_with_nothing_to_resume_is_left_as_a_plain_park() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = transcript(temp.path(), "idle.jsonl", WORK_ID, "done");
+        let store = MemoryStore::default();
+        locked(&store.entries).push(entry(&path));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = successor(Some(agent_dir));
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert!(locked(&opened).is_empty());
+        assert_eq!(
+            locked(&store.entries).as_slice(),
+            [HandoverParkedEntry {
+                live: None,
+                ..entry(&path)
+            }]
+        );
+        assert!(locked(&store.cleared).is_empty());
+    }
+
+    // senpi#7609: a live park with a run still to finish is reopened.
+    #[tokio::test]
+    async fn a_live_park_with_a_run_to_finish_is_reopened() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = transcript(temp.path(), "busy.jsonl", WORK_ID, "running");
+        let store = MemoryStore::default();
+        locked(&store.entries).push(entry(&path));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = successor(Some(agent_dir));
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert_eq!(locked(&opened).as_slice(), [path.clone()]);
+        assert!(locked(&store.entries).is_empty());
+        assert_eq!(locked(&store.cleared).as_slice(), [path]);
+    }
+
+    // senpi#7577: a retired session's park is cleared even when its records show nothing to resume; it is not kept as
+    // a plain park for ever.
+    #[tokio::test]
+    async fn a_retired_live_park_is_cleared_instead_of_left_as_a_plain_park() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let retired = agent_dir.join("retired-sessions");
+        std::fs::create_dir_all(&retired).unwrap();
+        std::fs::write(
+            retired.join(format!("{WORK_ID}.json")),
+            r#"{"version":1,"retiredAt":"2026-12-14T00:00:00.000Z","reason":"requested"}"#,
+        )
+        .unwrap();
+        let path = transcript(temp.path(), "retired.jsonl", WORK_ID, "done");
+        let store = MemoryStore::default();
+        locked(&store.entries).push(entry(&path));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = successor(Some(agent_dir));
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert!(locked(&opened).is_empty());
+        assert!(locked(&store.entries).is_empty());
+        assert_eq!(locked(&store.cleared).as_slice(), [path]);
+    }
+
+    // A park with nothing to resume whose rewrite does not land (it changed since the read, or cannot be written) is
+    // still settled: it does not hold the watch open until its budget ends.
+    #[tokio::test]
+    async fn a_park_whose_rewrite_does_not_land_does_not_hold_the_watch_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = transcript(temp.path(), "idle.jsonl", WORK_ID, "done");
+        let store = MemoryStore::default();
+        store.refuse_rewrite.store(true, Ordering::SeqCst);
+        locked(&store.entries).push(entry(&path));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = successor(Some(agent_dir));
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "settled after {:?}",
+            started.elapsed()
+        );
+        assert!(locked(&opened).is_empty());
+        assert_eq!(locked(&store.entries).as_slice(), [entry(&path)]);
+    }
+
+    // A claimed park a dead host left behind, whose records show nothing to resume, is left as a plain park too: it is
+    // not left claimed for ever.
+    #[tokio::test]
+    async fn a_claimed_park_with_nothing_to_resume_is_left_as_a_plain_park() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = transcript(temp.path(), "idle.jsonl", WORK_ID, "done");
+        let store = MemoryStore::default();
+        locked(&store.claimed).push(entry(&path));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = successor(Some(agent_dir));
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert!(locked(&opened).is_empty());
+        assert!(locked(&store.claimed).is_empty());
+        assert_eq!(
+            locked(&store.entries).as_slice(),
+            [HandoverParkedEntry {
+                live: None,
+                ..entry(&path)
+            }]
+        );
+    }
+
+    // senpi#7609: what the records cannot prove idle counts as work. A scheduled-prompt store with a record that
+    // cannot be read reopens a session whose file shows nothing to resume.
+    #[tokio::test]
+    async fn a_park_is_reopened_when_the_scheduled_prompts_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let pending = agent_dir.join("schedule").join("pending");
+        std::fs::create_dir_all(&pending).unwrap();
+        std::fs::write(pending.join("sch_000000000000.json"), "{not json").unwrap();
+        let path = transcript(temp.path(), "idle.jsonl", WORK_ID, "done");
+        let store = MemoryStore::default();
+        locked(&store.entries).push(entry(&path));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = successor(Some(agent_dir));
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert_eq!(locked(&opened).as_slice(), [path]);
+        assert!(locked(&store.entries).is_empty());
+    }
+
+    // A watch with no agent directory cannot read the scheduled prompts, so it proves no park idle: it reopens what
+    // its file shows nothing to resume for, and reads no directory it was not given.
+    #[tokio::test]
+    async fn a_watch_without_an_agent_dir_reopens_a_park_it_cannot_prove_idle() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = transcript(temp.path(), "idle.jsonl", WORK_ID, "done");
+        let store = MemoryStore::default();
+        locked(&store.entries).push(entry(&path));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, None).await;
+        assert_eq!(locked(&opened).as_slice(), [path]);
+        assert!(locked(&store.entries).is_empty());
+    }
+
+    // senpi#7609: the scheduled prompts are listed once per pass, not once per watch: a prompt scheduled after an
+    // earlier pass listed them still counts for a park that arrives in a later one (a draining predecessor parks its
+    // sessions over time).
+    #[tokio::test]
+    async fn a_prompt_scheduled_after_an_earlier_pass_still_counts_for_a_park_that_arrives_later() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let first = transcript(temp.path(), "first.jsonl", WORK_ID, "done");
+        let late = transcript(temp.path(), "late.jsonl", LATE_ID, "done");
+        let store = MemoryStore::default();
+        locked(&store.entries).push(entry(&first));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            locked(&seen).push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        // `should_reopen` runs at the top of a pass and again once its parks are counted: its second call is the end of
+        // the first pass, where the late park and its prompt appear.
+        let calls = AtomicUsize::new(0);
+        let schedule = agent_dir.clone();
+        let late_park = entry(&late);
+        let should = || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                maho_core::schedule::store::create_scheduled_job(
+                    &maho_core::schedule::store::schedule_dir(&schedule),
+                    maho_core::schedule::store::NewScheduledJob {
+                        session_id: LATE_ID.to_owned(),
+                        session_file: None,
+                        cwd: "/".to_owned(),
+                        prompt: "check the deploy".to_owned(),
+                        due_at: 1_900_000_000_000,
+                        every_ms: None,
+                    },
+                    1_800_000_000_000,
+                )
+                .unwrap();
+                locked(&store.entries).push(late_park.clone());
+            }
+            true
+        };
+        let holder = ReopenHolder {
+            host_instance: "successor".into(),
+            host_socket: None,
+            should_reopen: Some(&should as &(dyn Fn() -> bool + Send + Sync)),
+            paths: None,
+            on_progress: None,
+            agent_dir: Some(agent_dir.clone()),
+        };
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert_eq!(locked(&opened).as_slice(), [late]);
+        assert_eq!(
+            locked(&store.entries).as_slice(),
+            [HandoverParkedEntry {
+                live: None,
+                ..entry(&first)
+            }]
+        );
     }
 
     #[test]

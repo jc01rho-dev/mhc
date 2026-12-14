@@ -373,26 +373,27 @@ pub async fn clear_parked_session_if_unchanged(daemon_dir: &Path, read: &Handove
 }
 
 /// `parkWithoutWork` (senpi#7776): rewrites a live park as the plain park a host that had already put the session
-/// away leaves, so this generation and every later one leave it parked until a client loads it. The rewrite is
-/// conditional on the park still being the one the watch read, like every other park mutation.
+/// away leaves (no `live` flag), so this generation and every later one leave it parked until a client loads it. The
+/// rewrite is conditional on the park still being the one the watch read, compared as typed records like the claim
+/// is. A claimed park a host that died mid-reopen left behind is rewritten too: the plain park takes its place and
+/// the claim ends, so it is not left claimed for ever.
 pub async fn park_without_work(daemon_dir: &Path, read: &HandoverParkedEntry) -> bool {
     let _guard = MUTATIONS.lock().await;
     let file = entry_file(daemon_dir, &read.session_path);
-    let recorded = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let unchanged = recorded
-        .and_then(|recorded| {
-            let read = serde_json::to_value(read).ok()?;
-            Some(recorded == read)
-        })
-        .unwrap_or(false);
-    if !unchanged {
+    let claimed = claimed_file(&file);
+    let claimed_is_read = !file.exists() && stored_entry(&claimed).as_ref() == Some(read);
+    if stored_entry(&file).as_ref() != Some(read) && !claimed_is_read {
         return false;
     }
     let mut plain = read.clone();
-    plain.live = Some(false);
-    write_entry_file(daemon_dir, &plain).is_ok()
+    plain.live = None;
+    if write_entry_file(daemon_dir, &plain).is_err() {
+        return false;
+    }
+    if claimed_is_read {
+        let _ = std::fs::remove_file(&claimed);
+    }
+    true
 }
 
 /// `dropHandoverParkedSessionIfFileGone`.
@@ -860,6 +861,100 @@ mod tests {
         assert_eq!(
             read_handover_parked_sessions(dir.path()).await,
             vec![parked]
+        );
+    }
+
+    // senpi#7776: a live park with no work becomes the plain park an idle sweep leaves: no `live` flag, on disk too.
+    #[tokio::test]
+    async fn a_live_park_without_work_is_rewritten_as_a_plain_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parked = entry("/w/live.jsonl");
+        parked.live = Some(true);
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        let read = read_handover_parked_sessions(dir.path()).await.remove(0);
+        assert_eq!(read.live, Some(true));
+        assert!(park_without_work(dir.path(), &read).await);
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![HandoverParkedEntry {
+                live: None,
+                ..parked
+            }]
+        );
+        let text = std::fs::read_to_string(file_of(dir.path(), "/w/live.jsonl")).unwrap();
+        assert!(
+            !text.contains("\"live\""),
+            "a plain park carries no flag: {text}"
+        );
+    }
+
+    // A park written again, or removed by an explicit close, since the watch read it is not the park to rewrite.
+    #[tokio::test]
+    async fn a_park_that_changed_since_the_read_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parked = entry("/w/changed.jsonl");
+        parked.live = Some(true);
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        let read = read_handover_parked_sessions(dir.path()).await.remove(0);
+        parked.thinking_level = Some("high".into());
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(!park_without_work(dir.path(), &read).await);
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![parked]
+        );
+        clear_handover_parked_session(dir.path(), "/w/changed.jsonl").await;
+        assert!(!park_without_work(dir.path(), &read).await);
+        assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
+    }
+
+    // The comparison is on typed records: a stored park with a field this version does not know is still the park read.
+    #[tokio::test]
+    async fn a_park_with_a_field_this_version_does_not_know_is_still_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_raw(
+            dir.path(),
+            "/future.jsonl",
+            &json!({"sessionPath":"/future.jsonl","retainOnDisconnect":true,"live":true,"hologram":{"depth":3}}),
+        );
+        let read = read_handover_parked_sessions(dir.path()).await;
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].live, Some(true));
+        assert!(park_without_work(dir.path(), &read[0]).await);
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await[0].live,
+            None
+        );
+        assert!(file.exists());
+    }
+
+    // A claimed park a host left behind when it died mid-reopen is rewritten as the plain park, and its claim ends.
+    #[tokio::test]
+    async fn a_claimed_park_without_work_becomes_a_plain_park_and_its_claim_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parked = entry("/w/claimed.jsonl");
+        parked.live = Some(true);
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        assert!(!file_of(dir.path(), "/w/claimed.jsonl").exists());
+        let read = read_handover_parked_sessions(dir.path()).await.remove(0);
+        assert!(park_without_work(dir.path(), &read).await);
+        assert!(!claimed_of(dir.path(), "/w/claimed.jsonl").exists());
+        assert!(file_of(dir.path(), "/w/claimed.jsonl").exists());
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![HandoverParkedEntry {
+                live: None,
+                ..parked
+            }]
         );
     }
 

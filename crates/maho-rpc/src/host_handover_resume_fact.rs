@@ -103,7 +103,8 @@ pub fn lifecycle_needs_resume(facts: &ResumeFacts) -> bool {
 }
 
 /// The facts of the session file's last [`RESUME_FACT_WINDOW_BYTES`]. An I/O failure is the caller's to turn into
-/// an unclassified park; a missing file is that too, as it always was for a park whose transcript is gone.
+/// an unclassified park; a missing file is that too, as it always was for a park whose transcript is gone. A line of
+/// the window that is not JSON is doubt: the window then names no lifecycle record.
 pub fn read_tail_facts(session_path: &str, session_id: &str) -> std::io::Result<TailFacts> {
     let mut file = std::fs::File::open(session_path)?;
     let size = file.metadata()?.len();
@@ -123,7 +124,13 @@ pub fn read_tail_facts(session_path: &str, session_id: &str) -> std::io::Result<
     let mut holds = BTreeMap::new();
     let mut notices = BTreeSet::new();
     for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let Ok(entry) = serde_json::from_str::<Value>(line.trim_end()) else {
+            // A line that is not JSON (a write a crash cut short) may have been the record that decided this
+            // session: it is doubt, never an idle session, as an unreadable lifecycle record is.
+            unreadable_record = true;
             continue;
         };
         if entry["type"] != "custom" {
@@ -156,7 +163,11 @@ pub fn read_tail_facts(session_path: &str, session_id: &str) -> std::io::Result<
             "session-hold" => match data["op"].as_str() {
                 Some("add") => {
                     if let Some(key) = data["key"].as_str() {
-                        holds.insert(key.to_owned(), data["kind"].to_string());
+                        // The kind as its text: `Value::to_string` keeps a JSON string's quotes, which no kind matches.
+                        holds.insert(
+                            key.to_owned(),
+                            data["kind"].as_str().unwrap_or_default().to_owned(),
+                        );
                     }
                 }
                 Some("release") => {
@@ -217,15 +228,18 @@ fn loop_entries(base_dir: PathBuf, session_id: &str) -> std::io::Result<BTreeMap
     };
     let state: Value = serde_json::from_str(&text)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    Ok(state["entries"]
-        .as_object()
-        .map(|entries| {
-            entries
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.clone()))
-                .collect()
-        })
-        .unwrap_or_default())
+    // Upstream's `readLoopState` refuses a sidecar whose `entries` is not an object, so a loop that cannot be read is
+    // never read as an idle one.
+    let Some(entries) = state["entries"].as_object() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "loop store entries must be an object",
+        ));
+    };
+    Ok(entries
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.clone()))
+        .collect())
 }
 
 /// The sidecar file the loop store writes a session's state to: the store's own spelling, never a copy of it.
@@ -258,24 +272,37 @@ pub fn pending_prompt_sessions(agent_dir: &Path) -> Result<BTreeSet<String>, Str
         .collect())
 }
 
-/// One watch pass's classifier: the scheduled-prompt store is listed once, by the first park the pass classifies.
+/// One watch's classifier: the scheduled-prompt store is listed once per pass ([`Self::begin_pass`]), by the first
+/// park the pass classifies, and a verdict is kept for the whole watch.
 pub struct ParkClassifier {
-    agent_dir: PathBuf,
+    agent_dir: Option<PathBuf>,
     scheduled: Option<Result<BTreeSet<String>, String>>,
     verdicts: BTreeMap<String, ParkClassification>,
 }
 
 impl ParkClassifier {
-    pub fn new(agent_dir: &Path) -> Self {
+    /// `agent_dir` holds the scheduled prompts. Without one the store cannot be read, so no park is proven idle.
+    pub fn new(agent_dir: Option<&Path>) -> Self {
         Self {
-            agent_dir: agent_dir.to_path_buf(),
+            agent_dir: agent_dir.map(Path::to_path_buf),
             scheduled: None,
             verdicts: BTreeMap::new(),
         }
     }
 
+    /// A new watch pass lists the scheduled prompts again: a prompt scheduled since an earlier pass still counts for a
+    /// park that arrives later (a draining predecessor parks its sessions over time).
+    pub fn begin_pass(&mut self) {
+        self.scheduled = None;
+    }
+
+    /// The verdict already kept for `identity`, if any.
+    pub fn known(&self, identity: &str) -> Option<&ParkClassification> {
+        self.verdicts.get(identity)
+    }
+
     /// The verdict for one park, read once per identity: an inherited park has no live writer, so its verdict holds
-    /// for the whole watch. A park rewritten for the same path is a new identity.
+    /// for the whole watch. A park rewritten for the same path by another writer is a new identity.
     pub fn classify(
         &mut self,
         session_path: &str,
@@ -298,9 +325,14 @@ impl ParkClassifier {
         let Some(session_id) = session_id else {
             return ParkClassification::Unclassified(format!("no session id for {session_path}"));
         };
+        let Some(agent_dir) = self.agent_dir.as_deref() else {
+            return ParkClassification::Unclassified(format!(
+                "no agent directory to read the scheduled prompts of {session_path} from"
+            ));
+        };
         let scheduled = self
             .scheduled
-            .get_or_insert_with(|| pending_prompt_sessions(&self.agent_dir))
+            .get_or_insert_with(|| pending_prompt_sessions(agent_dir))
             .clone();
         let scheduled = match scheduled {
             Ok(scheduled) => scheduled,
@@ -326,3 +358,7 @@ impl ParkClassifier {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "host_handover_resume_fact_tests.rs"]
+mod tests;
