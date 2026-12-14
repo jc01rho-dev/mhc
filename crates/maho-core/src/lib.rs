@@ -226,6 +226,7 @@ pub mod shared_host_policy;
 pub mod skill_access;
 pub mod slash_commands;
 pub mod startup_branch_join;
+pub mod startup_stall_notice;
 pub mod stop_resume_directive;
 pub mod subscription_limits;
 pub mod telemetry;
@@ -387,6 +388,8 @@ pub(crate) mod test_support {
     }
 }
 
+/// The session's live background set (senpi#7862): detached eval cells and background bash sessions.
+pub mod background_set;
 pub mod extensions;
 pub mod external_admission;
 pub mod file_lock;

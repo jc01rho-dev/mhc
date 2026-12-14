@@ -67,6 +67,7 @@ async fn registered_events_capture_input_tool_result_and_shutdown() {
     assert!(!tracker.state_for("foreign").has_invoked("ulw-plan"));
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "call".into(),
+        parent_tool_call_id: None,
         tool_name: "write".into(),
         input: json!({"path":".omo/plans/a.md"}),
         content: vec![],

@@ -808,6 +808,7 @@ mod tests {
         let event = || {
             ExtensionEvent::ToolResult(ToolResultEvent {
                 tool_call_id: "c".into(),
+                parent_tool_call_id: None,
                 tool_name: "todo".into(),
                 input: serde_json::Value::Null,
                 content: vec![ToolContent::text("updated")],

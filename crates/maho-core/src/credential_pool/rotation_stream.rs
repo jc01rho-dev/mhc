@@ -116,6 +116,9 @@ fn overlay_state(slot: RotationSlot, state: Option<&CredentialSlotState>) -> Rot
     if let Some(reason) = state.block_reason {
         overlay.slot.block_reason = Some(block_reason_str(reason).to_owned());
     }
+    if state.refused_grant {
+        overlay.slot.refused_grant = true;
+    }
     if let Some(failure_count) = state.failure_count {
         overlay.slot.failure_count = Some(failure_count.min(u64::from(u32::MAX)) as u32);
     }
@@ -372,6 +375,25 @@ pub fn block_patch(
     policy: &RotationPolicy,
 ) -> CredentialSlotState {
     let failure_count = current.and_then(|state| state.failure_count).unwrap_or(0) + 1;
+    // senpi#7221: a refused grant stays refused for the same credential whatever a sibling request's verdict
+    // says; only a new sign-in (a different credential revision) clears it.
+    if let Some(state) = current.filter(|state| state.refused_grant) {
+        let same_credential = match (credential_revision, state.credential_revision.as_deref()) {
+            (Some(incoming), Some(stored)) => incoming == stored,
+            // No revision evidence either way: preserve the sticky refusal.
+            _ => true,
+        };
+        if same_credential {
+            let mut unchanged = state.clone();
+            unchanged.failure_count = Some(failure_count);
+            unchanged.lease = None;
+            if let Some(revision) = credential_revision {
+                unchanged.credential_revision = Some(revision.to_owned());
+            }
+            return unchanged;
+        }
+        // A different credential revision is a new sign-in; fall through so the fresh verdict applies.
+    }
     let mut patch = CredentialSlotState {
         state_version: current.map(|state| state.state_version).unwrap_or(0),
         blocked_until: None,
@@ -380,6 +402,7 @@ pub fn block_patch(
         last_success_at: current.and_then(|state| state.last_success_at),
         credential_revision: credential_revision.map(str::to_owned),
         lease: None,
+        refused_grant: false,
     };
     match block {
         CredentialBlock::RateLimit { cooldown_ms, .. } => {
@@ -391,7 +414,11 @@ pub fn block_patch(
             );
             patch.block_reason = Some(BlockReason::RateLimit);
         }
-        CredentialBlock::AuthError => patch.block_reason = Some(BlockReason::AuthError),
+        CredentialBlock::AuthError { refused_grant } => {
+            patch.block_reason = Some(BlockReason::AuthError);
+            // senpi#7221: a refused grant gets no deadline, so no timed re-probe can resend the dead token.
+            patch.refused_grant = *refused_grant;
+        }
         CredentialBlock::AccountDisabled => patch.block_reason = Some(BlockReason::AccountDisabled),
     }
     patch
@@ -443,6 +470,55 @@ pub struct OwnedRotationSources {
     pub env: EnvLookup,
     pub repository: std::sync::Arc<CredentialSlotRepository>,
     pub policy: RotationPolicy,
+}
+
+impl OwnedRotationSources {
+    /// The pick policy a request with `affinity_key` uses: this pool's order and strategy, the round-robin `turn`
+    /// it starts from and the headroom preference over the reported usage.
+    fn slot_pick_policy(
+        &self,
+        affinity_key: &str,
+        turn: Option<&crate::credential_pool::round_robin_state::RoundRobinSession>,
+        remembered: Option<String>,
+        state: SelectionState<'_>,
+    ) -> SlotPickPolicy {
+        SlotPickPolicy {
+            affinity_key: affinity_key.to_owned(),
+            use_affinity: policy_affinity(&self.policy),
+            order: self
+                .credential
+                .as_ref()
+                .and_then(|credential| credential.order.clone()),
+            strategy: self.policy.account_strategy,
+            round_robin_offset: turn.map_or(0, |turn| turn.offset),
+            headroom: Some(HeadroomPreference {
+                provider: self.provider_id.clone(),
+                limits: state.limits.snapshot(),
+                now: now_ms() as i64,
+                preferred_account: turn.and_then(
+                    crate::credential_pool::round_robin_state::RoundRobinSession::account,
+                ),
+                headroom_memory: remembered,
+            }),
+        }
+    }
+
+    /// senpi#7912: the slot a session's next request would start on, picked exactly as the stream picks but without
+    /// taking a round-robin turn or remembering a headroom move.
+    pub fn preview_pick(
+        &self,
+        candidates: &[RotationSlot],
+        affinity_key: &str,
+    ) -> Option<RotationSlot> {
+        let state = SelectionState::process();
+        let turn = (self.policy.account_strategy == Some(AccountStrategy::RoundRobin))
+            .then(|| state.turns.peek(&self.provider_id, Some(affinity_key)));
+        let remembered = policy_affinity(&self.policy)
+            .then(|| remembered_headroom_account(&self.repository, &self.provider_id, affinity_key))
+            .flatten();
+        let policy = self.slot_pick_policy(affinity_key, turn.as_ref(), remembered, state);
+        pick_rotation_slot(candidates, &policy)
+    }
 }
 
 fn now_ms() -> u64 {
@@ -584,9 +660,6 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
             .collect();
         let state = SelectionState::process();
         let turn = self.rotation_turn(state.turns);
-        let held = turn
-            .as_ref()
-            .and_then(crate::credential_pool::round_robin_state::RoundRobinSession::account);
         let remembered = if self.has_session && policy_affinity(&self.sources.policy) {
             remembered_headroom_account(
                 &self.sources.repository,
@@ -596,24 +669,9 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
         } else {
             None
         };
-        let policy = SlotPickPolicy {
-            affinity_key: self.affinity_key.clone(),
-            use_affinity: policy_affinity(&self.sources.policy),
-            order: self
-                .sources
-                .credential
-                .as_ref()
-                .and_then(|credential| credential.order.clone()),
-            strategy: self.sources.policy.account_strategy,
-            round_robin_offset: turn.as_ref().map_or(0, |turn| turn.offset),
-            headroom: Some(HeadroomPreference {
-                provider: self.sources.provider_id.clone(),
-                limits: state.limits.snapshot(),
-                now: now_ms() as i64,
-                preferred_account: held.clone(),
-                headroom_memory: remembered.clone(),
-            }),
-        };
+        let policy =
+            self.sources
+                .slot_pick_policy(&self.affinity_key, turn.as_ref(), remembered, state);
         let winner = pick_rotation_slot(&rotation, &policy)?;
         if let Some(turn) = &turn {
             if !winner.slot.pinned {
@@ -738,7 +796,7 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
                     .env_credential_revision(name, key)
                     .await?,
             ),
-            _ if matches!(block, CredentialBlock::AuthError) => rotation
+            _ if matches!(block, CredentialBlock::AuthError { .. }) => rotation
                 .material_revision
                 .clone()
                 .or(rotation.stored_revision.clone()),
@@ -792,6 +850,7 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
                         blocked_until: None,
                         block_reason: None,
                         // A healthy answer ends the failure run, so a later limit restarts its backoff.
+                        refused_grant: false,
                         failure_count: None,
                         ..current.clone()
                     })
@@ -959,6 +1018,7 @@ pub fn stream_with_credential_rotation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credential_pool::failover::is_available;
     use crate::credential_pool::slots::CredentialSlot;
     use serde_json::json;
 
@@ -1109,6 +1169,55 @@ mod tests {
                 .is_err()
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// senpi#7912: the next-account preview names the stream's own pick under the pool's strategy, and previewing
+    /// takes no round-robin turn (the process-wide turns are keyed by this test's own provider id).
+    #[tokio::test]
+    async fn a_preview_names_the_streams_own_round_robin_pick_without_taking_a_turn() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run: RunRotationAttempt =
+            std::sync::Arc::new(move |_| Box::pin(async move { std::future::pending().await }));
+        let sources = || OwnedRotationSources {
+            provider_id: "preview-round-robin".into(),
+            credential: Some(credential(&[("a", "first"), ("b", "second")], None)),
+            env: std::sync::Arc::new(|_| None),
+            repository: std::sync::Arc::new(repository(&tmp)),
+            policy: RotationPolicy {
+                account_strategy: Some(AccountStrategy::RoundRobin),
+                ..RotationPolicy::default()
+            },
+        };
+        let slots = sources().list_without_leases().await.expect("slots");
+        let candidates: Vec<RunSlot> = slots.iter().map(|slot| slot.slot.clone()).collect();
+        let mut picks = Vec::new();
+        for key in ["s1", "s2"] {
+            let previewed = sources()
+                .preview_pick(&slots, key)
+                .map(|slot| slot.slot.name);
+            assert_eq!(
+                sources()
+                    .preview_pick(&slots, key)
+                    .map(|slot| slot.slot.name),
+                previewed,
+                "a preview takes no turn"
+            );
+            let host = RotationHost {
+                sources: sources(),
+                affinity_key: key.into(),
+                has_session: true,
+                run_attempt: run.clone(),
+                slots: slots.clone(),
+                target: maho_ai::types::AssistantMessageEventStream::assistant(),
+                signal: maho_ai::utils::abort::AbortController::new().signal(),
+                pool_limited_until: None,
+            };
+            let picked = crate::credential_pool::failover::FailoverHost::select(&host, &candidates)
+                .map(|slot| slot.name);
+            assert_eq!(previewed, picked, "{key}");
+            picks.push(picked.expect("a pick"));
+        }
+        assert_eq!(picks, ["a", "b"], "round-robin spreads the two sessions");
     }
 
     #[test]
@@ -1263,6 +1372,7 @@ mod tests {
                     last_success_at: None,
                     credential_revision: Some("0".repeat(64)),
                     lease: None,
+                    refused_grant: false,
                 })
             })
             .await
@@ -1289,6 +1399,7 @@ mod tests {
                     last_success_at: None,
                     credential_revision: Some(revision),
                     lease: None,
+                    refused_grant: false,
                 })
             })
             .await
@@ -1318,6 +1429,7 @@ mod tests {
                     last_success_at: None,
                     credential_revision: Some(revision),
                     lease: None,
+                    refused_grant: false,
                 })
             })
             .await
@@ -1427,6 +1539,151 @@ mod tests {
         );
     }
 
+    /// senpi#7221: a provider that explicitly refused the refresh grant asks for a new sign-in instead of retrying
+    /// every fifteen minutes, because a timed re-probe can never make the dead grant valid again.
+    #[test]
+    fn a_refused_grant_blocks_its_slot_without_a_deadline() {
+        let policy = RotationPolicy::default();
+        let patch = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: true,
+            },
+            None,
+            1_000,
+            Some("rev-1"),
+            &policy,
+        );
+        assert_eq!(patch.block_reason, Some(BlockReason::AuthError));
+        assert!(patch.refused_grant);
+        assert_eq!(
+            patch.blocked_until, None,
+            "no deadline, so nothing re-probes"
+        );
+        // A slot held without a deadline is unavailable forever, whatever the clock says.
+        let mut slot = RunSlot {
+            name: "a".into(),
+            blocked_until: None,
+            block_reason: Some("auth_error".into()),
+            refused_grant: true,
+            failure_count: Some(1),
+            lease: None,
+            pinned: false,
+        };
+        assert!(!is_available(&slot, 0));
+        assert!(!is_available(&slot, u64::MAX));
+        // A sibling request's verdict never repairs the same refused credential; only a new sign-in does.
+        let repaired = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: false,
+            },
+            Some(&patch),
+            2_000,
+            Some("rev-1"),
+            &policy,
+        );
+        assert!(repaired.refused_grant);
+        assert_eq!(repaired.lease, None);
+        // A genuinely new sign-in is a different credential revision, so the fresh verdict applies.
+        let relogin = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: false,
+            },
+            Some(&patch),
+            2_000,
+            Some("rev-2"),
+            &policy,
+        );
+        assert!(!relogin.refused_grant);
+        assert_eq!(relogin.block_reason, Some(BlockReason::AuthError));
+        assert_eq!(relogin.credential_revision.as_deref(), Some("rev-2"));
+        // The overlay carries it to the run slot selection reads.
+        slot.refused_grant = false;
+        let overlayed = overlay_state(
+            RotationSlot {
+                slot,
+                lane: RotationLane::Stored,
+                env_key: None,
+                env_var_name: None,
+                stored_revision: None,
+                material_revision: None,
+            },
+            Some(&patch),
+        );
+        assert!(overlayed.slot.refused_grant);
+    }
+
+    /// senpi#7221 review: a successful answer must clear a refused grant, otherwise the slot stays unusable with
+    /// no reason and no re-probe.
+    #[tokio::test]
+    async fn a_successful_answer_clears_a_refused_grant() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repository = std::sync::Arc::new(repository(&tmp));
+        let sources = OwnedRotationSources {
+            provider_id: "p".into(),
+            credential: Some(credential(&[("a", "first")], None)),
+            env: std::sync::Arc::new(|_| None),
+            repository: repository.clone(),
+            policy: RotationPolicy::default(),
+        };
+        let blocked = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: true,
+            },
+            None,
+            1_000,
+            Some(&"0".repeat(64)),
+            &sources.policy,
+        );
+        repository
+            .mutate_slot_state("p", "stored", "a", |_| Some(blocked))
+            .await
+            .expect("persist refused grant");
+
+        let mut host = RotationHost {
+            sources,
+            affinity_key: "affinity".into(),
+            has_session: true,
+            run_attempt: std::sync::Arc::new(move |_| {
+                Box::pin(async move { std::future::pending().await })
+            }),
+            slots: vec![RotationSlot {
+                slot: RunSlot {
+                    name: "a".into(),
+                    ..RunSlot::default()
+                },
+                lane: RotationLane::Stored,
+                env_key: None,
+                env_var_name: None,
+                stored_revision: Some("0".repeat(64)),
+                material_revision: None,
+            }],
+            target: maho_ai::types::AssistantMessageEventStream::assistant(),
+            signal: maho_ai::utils::abort::AbortController::new().signal(),
+            pool_limited_until: None,
+        };
+        <RotationHost as crate::credential_pool::failover::FailoverHost>::on_success(
+            &mut host,
+            &RunSlot {
+                name: "a".into(),
+                ..RunSlot::default()
+            },
+        )
+        .await
+        .expect("on_success");
+
+        let state = repository
+            .list_slots("p", "stored")
+            .await
+            .expect("list")
+            .remove("a")
+            .expect("slot state");
+        assert!(!state.refused_grant);
+        assert_eq!(state.block_reason, None);
+        assert_eq!(state.blocked_until, None);
+        assert_eq!(state.failure_count, None);
+        assert!(state.last_success_at.is_some());
+    }
+
     #[test]
     fn block_patch_grows_the_failure_count_and_only_rate_limits_get_a_deadline() {
         let policy = RotationPolicy {
@@ -1461,7 +1718,15 @@ mod tests {
         assert_eq!(capped.blocked_until, Some(1_100));
         assert_eq!(capped.failure_count, Some(2));
 
-        let auth = block_patch(&CredentialBlock::AuthError, None, 1_000, None, &policy);
+        let auth = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: false,
+            },
+            None,
+            1_000,
+            None,
+            &policy,
+        );
         assert_eq!(auth.blocked_until, None);
         assert_eq!(auth.block_reason, Some(BlockReason::AuthError));
         let disabled = block_patch(

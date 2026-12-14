@@ -125,6 +125,7 @@ pub fn register_eval_cells_rpc(
     cells: EvalCellsSource,
 ) -> Result<(), ExtensionFailure> {
     let list_cells = cells.clone();
+    let stop_all_cells = cells.clone();
     api.rpc_handle(
         "eval_cells.list",
         Arc::new(move |_| {
@@ -149,6 +150,33 @@ pub fn register_eval_cells_rpc(
                 Ok(snapshot_reply(&snapshot, tail_bytes))
             });
             Box::pin(async move { result })
+        }),
+    )?;
+    api.rpc_handle(
+        "eval_cells.stop_all",
+        Arc::new({
+            let cells = stop_all_cells;
+            move |_| {
+                let cells = cells();
+                Box::pin(async move {
+                    // A session without a codemode cell manager has no cells to stop: the empty answer, not a refusal.
+                    let Some(cells) = cells else {
+                        return Ok(json!({"stopped": [], "failed": []}));
+                    };
+                    let (stopped, failed) =
+                        EvalDetachedCellManager::stop_all(&cells, "stopped by rpc").await;
+                    Ok(json!({
+                        "stopped": stopped
+                            .iter()
+                            .map(|id| json!({"cellId": id, "summary": format!("detached eval cell {id}")}))
+                            .collect::<Vec<_>>(),
+                        "failed": failed
+                            .iter()
+                            .map(|(id, reason)| json!({"cellId": id, "reason": reason}))
+                            .collect::<Vec<_>>(),
+                    }))
+                })
+            }
         }),
     )?;
     api.rpc_handle(

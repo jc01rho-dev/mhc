@@ -1,6 +1,11 @@
 use super::*;
 use maho_ai::utils::abort::AbortController;
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
 use tempfile::TempDir;
 use tokio::time::timeout;
 
@@ -19,6 +24,38 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// The config dir exactly as configured: the product pins it verbatim in the spawn
+    /// environment (`CLAUDE_CONFIG_DIR`), so the recorded environment carries this spelling,
+    /// while the child shell resolves its own working directory — on macOS (temp under the
+    /// /var symlink) the recorded $PWD is the resolved spelling of the same dir.
+    fn spelled_dir(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The working directory as the child shell reports it: the spawn cwd resolved through
+    /// its nearest existing ancestor, so a dir already removed (sign-out) still resolves.
+    fn resolved_pwd(path: &Path) -> String {
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut base = path;
+        loop {
+            if let Ok(real) = std::fs::canonicalize(base) {
+                return tail
+                    .iter()
+                    .rev()
+                    .fold(real, |acc, part| acc.join(part))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            match (base.parent(), base.file_name()) {
+                (Some(parent), Some(name)) => {
+                    tail.push(name.to_owned());
+                    base = parent;
+                }
+                _ => return path.to_string_lossy().into_owned(),
+            }
+        }
+    }
+
     fn new(mode: &str) -> Self {
         let root = tempfile::tempdir().expect("fixture temp");
         let executable = root.path().join("fake-claude");
@@ -137,10 +174,18 @@ async fn copy_code_discards_automatic_url_and_pastes_only_to_stdin() {
         assert!(!login.codes.submit_code("too-late"), "{mode}");
         let record = fixture.record();
         let dir = fixture.run().config_dir;
-        let dir = dir.to_str().unwrap();
+        let env_dir = Fixture::spelled_dir(&dir);
+        let pwd_dir = Fixture::resolved_pwd(&dir);
         assert_eq!(
             record.lines().skip(1).collect::<Vec<_>>(),
-            ["auth", "login", "--claudeai", dir, dir, "pasted#fixture"],
+            [
+                "auth",
+                "login",
+                "--claudeai",
+                env_dir.as_str(),
+                pwd_dir.as_str(),
+                "pasted#fixture"
+            ],
             "{mode}"
         );
     }
