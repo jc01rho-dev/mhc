@@ -356,7 +356,12 @@ impl ExternalAdmission {
             return Ok(result("busy", current));
         }
         let reserved_start = reserved;
-        let (kind, lane, pending_lane, held) = if !busy && input["whenIdle"] != "queue" {
+        // Row 75 review: a reserved start runs even when the caller said whenIdle:"queue" - the
+        // reservation is the caller's own promise that a run starts at that number, so queueing it
+        // would silently drop the number. `start_at` actually ran iff this branch took the reserved
+        // start; the rollback below is gated on the same condition.
+        let start_reserved = !busy && (reserved.is_some() || input["whenIdle"] != "queue");
+        let (kind, lane, pending_lane, held) = if start_reserved {
             if let Some(reserved) = reserved {
                 l.epochs.start_at(reserved);
             }
@@ -391,7 +396,7 @@ impl ExternalAdmission {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             l.pending.shift_remove(id);
-            if reserved_start.is_some() {
+            if start_reserved && reserved_start.is_some() {
                 l.epochs.clear_start_at();
             }
             return Err(error);
@@ -696,6 +701,42 @@ mod delivery_tests {
                 )
                 .expect("gate")["kind"],
             "busy"
+        );
+    }
+
+    /// Review A: idle + whenIdle:"queue" + a reservation still starts the run at the reserved
+    /// number (the reservation is the caller's promise; queueing would drop the number).
+    #[test]
+    fn idle_queue_with_a_reservation_starts_at_the_reserved_number() {
+        let admission = ExternalAdmission::default();
+        let reserved =
+            json!({"delivery_id":"dq","text":"hi","start_turn_epoch":7,"whenIdle":"queue"});
+        assert_eq!(
+            admission
+                .admit(&reserved, &json!({}), false, |_, lane| {
+                    assert_eq!(lane, "start", "reserved start must start, not queue");
+                    Ok(())
+                })
+                .expect("admit")["kind"],
+            "started"
+        );
+        admission.begin_turn();
+        assert_eq!(admission.turn_epoch(), 7);
+        // And without a reservation, idle+queue still queues (no start).
+        let plain = ExternalAdmission::default();
+        assert_eq!(
+            plain
+                .admit(
+                    &json!({"delivery_id":"dp","text":"hi","whenIdle":"queue"}),
+                    &json!({}),
+                    false,
+                    |_, lane| {
+                        assert_eq!(lane, "followUp");
+                        Ok(())
+                    }
+                )
+                .expect("admit")["kind"],
+            "queued"
         );
     }
 

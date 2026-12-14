@@ -43,7 +43,18 @@ fn scan_omits_symlinks_dependencies_and_unallowed_dot_directories() {
     }
     std::os::unix::fs::symlink(root.path().join("nested"), root.path().join("alias")).unwrap();
     let engine = ConfigReloadWatchEngine::new(vec![target(root.path())]).unwrap();
+    // Row 149 review: the child loop no longer skips a symlink outright, but this fixture's only
+    // link ("alias") points at a directory, which scan_entry leaves unwatched (only a file target
+    // is followed), so the baseline still holds exactly the one regular file's hash.
     assert_eq!(engine.get_baseline_snapshot().len(), 1);
+    assert!(
+        !engine
+            .get_baseline_snapshot()
+            .keys()
+            .any(|key| key.to_string_lossy().contains("alias")),
+        "a directory link is not hashed: {:?}",
+        engine.get_baseline_snapshot().keys().collect::<Vec<_>>()
+    );
     assert_eq!(engine.watched_directories().len(), 2);
 }
 /// senpi#7796 (ledger row 149) review: a symlinked settings file is followed to its regular-file target and
