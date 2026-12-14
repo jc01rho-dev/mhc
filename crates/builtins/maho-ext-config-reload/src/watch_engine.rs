@@ -618,14 +618,15 @@ fn scan_entry(
     result.scanned_directories.insert(absolute.into());
     for child in std::fs::read_dir(absolute)? {
         let child = child?;
-        if child.file_type()?.is_symlink()
-            || child.file_name() == "node_modules"
-            || child.file_name() == ".git"
-        {
+        if child.file_name() == "node_modules" || child.file_name() == ".git" {
             continue;
         }
         let child_relative = relative.join(child.file_name());
-        if child.file_type()?.is_dir()
+        // senpi#7796: a symlink is not skipped outright - scan_entry follows a file link to its regular
+        // target (and leaves a directory or dangling link unwatched), so the follow applies to a link
+        // found inside a watched directory too, not only to a target that is itself the root.
+        if !child.file_type()?.is_symlink()
+            && child.file_type()?.is_dir()
             && child.file_name().to_string_lossy().starts_with('.')
             && !explicitly_allowed(target, &child_relative)
         {

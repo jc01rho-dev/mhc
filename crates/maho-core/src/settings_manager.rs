@@ -2331,19 +2331,13 @@ impl SettingsManager {
         let Some(settings_path) = self.settings_paths.get(&SettingsScope::Project).cloned() else {
             return;
         };
-        let mut folder = crate::project_trust_folder::ProjectTrustFolder::open(&cwd, &agent_dir);
-        let untrusted = match folder.refresh_store() {
-            // A failed look leaves the last decision; take it from the store's nearest entry instead.
+        // The saved decision, read fresh. A store that cannot be read fails closed: an unreadable trust
+        // file must never open the gate.
+        let store = crate::trust_manager::ProjectTrustStore::new(&agent_dir);
+        // The store answers `Some(Some(decision))` for a saved entry, `Some(None)` for none.
+        let untrusted = match store.get(&cwd) {
+            Ok(saved) => saved == Some(Some(false)),
             Err(_) => true,
-            Ok(_) => crate::trust_manager::read_trust_file(
-                &crate::project_executable_settings::project_trust_file_path(std::path::Path::new(
-                    &agent_dir,
-                ))
-                .to_string_lossy(),
-            )
-            .ok()
-            .and_then(|data| crate::trust_manager::find_nearest_trust_entry(&data, &cwd))
-            .is_some_and(|entry| !entry.decision),
         };
         if !untrusted {
             return;
