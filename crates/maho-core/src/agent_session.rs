@@ -6410,10 +6410,7 @@ impl AgentSession {
                         if let Err(error) = &result {
                             self.session_logger.warn(
                                 "external_notice_write_failed",
-                                Some(&serde_json::Map::from_iter([(
-                                    "error".to_owned(),
-                                    Value::String(error.clone()),
-                                )])),
+                                Some(&serde_json::json!({ "error": error.clone() })),
                             );
                         }
                         return Ok(());
