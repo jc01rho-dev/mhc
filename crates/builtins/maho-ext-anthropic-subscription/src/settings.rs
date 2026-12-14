@@ -71,6 +71,16 @@ pub fn load(
     };
     let global_values = parse(&block(global));
     let project_values = parse(&block(project));
+    // Row 161 (senpi#7561): `contextFiles.agentDirOnly` is a top-level settings key, not a provider
+    // block key - the merged settings the extension decides on carry it next to the provider values
+    // (`contextFiles` at the top of settings.json). Carry the top-level value into `values` (project
+    // layer wins) so `setting_sources`/`build_query_configuration` see the launch's flag.
+    let top_context_files = |settings: &Value| {
+        settings
+            .get("contextFiles")
+            .filter(|v| v.get("agentDirOnly").is_some_and(|a| a.is_boolean()))
+            .cloned()
+    };
     // senpi `parseProviderSettings` rejects an invalid strategy in either layer, so a valid project value never hides
     // an invalid global one.
     let invalid_strategy = [&global_values, &project_values]
@@ -83,6 +93,12 @@ pub fn load(
         .cloned();
     let mut values = global_values;
     values.extend(project_values);
+    if let Some(cf) = top_context_files(global) {
+        values.insert("contextFiles".into(), cf);
+    }
+    if let Some(cf) = top_context_files(project) {
+        values.insert("contextFiles".into(), cf);
+    }
     if let Some(invalid) = &invalid_strategy {
         values.insert("accountStrategy".into(), invalid.clone());
     }
