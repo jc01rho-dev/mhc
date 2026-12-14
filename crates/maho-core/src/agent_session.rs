@@ -6410,7 +6410,10 @@ impl AgentSession {
                         if let Err(error) = &result {
                             self.session_logger.warn(
                                 "external_notice_write_failed",
-                                Some(&serde_json::json!({ "error": error.clone() })),
+                                Some(&serde_json::Map::from_iter([(
+                                    "error".to_owned(),
+                                    Value::String(error.clone()),
+                                )])),
                             );
                         }
                         return Ok(());
@@ -6421,7 +6424,6 @@ impl AgentSession {
                     }
                     return Ok(());
                 }
-                unreachable!("admission closure returns above")
             },
         );
         // While a blocking question waits, a delivery admitted into the run is offered to input handlers with
