@@ -678,7 +678,7 @@ impl maho_ai::auth::types::ApiKeyAuth for RegionApiKeyAuth {
             .and_then(|credential| credential.env.as_ref())
             .and_then(|env| env.get("ANSWERS"))
             .filter(|answer| answer.as_str() != "mainland-cn");
-        Ok(answer.map(|answer| maho_ai::auth::types::AuthResult {
+        Ok(answer.map(|_answer| maho_ai::auth::types::AuthResult {
             auth: maho_ai::auth::types::ModelAuth {
                 base_url: Some(self.regional_base_url.clone()),
                 ..Default::default()
