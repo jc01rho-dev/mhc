@@ -1007,7 +1007,7 @@ mod shell_lifecycle_tests {
             },
         );
         let _ = (tool.execute)(ToolCall {
-            id: "engine-only".into(),
+            id: "engine-only",
             params: json!({"command": "true"}),
             signal: AbortSignal::default(),
             on_update: None,
