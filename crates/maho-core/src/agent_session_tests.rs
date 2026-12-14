@@ -22362,6 +22362,98 @@ mod request_prefix_admission {
         );
     }
 
+    /// senpi#3159 (`3159-declared-tool-schemas.test.ts`): the same selection `providerTools` sends is
+    /// counted here, so a declared-but-inactive large schema overflows only on an allowed-tools route.
+    #[test]
+    fn an_inactive_declared_schema_counts_only_on_an_allowed_tools_route() {
+        let session_with_model = |base_url: &str, supports_allowed_tools: bool| {
+            let (session, _calls) = prefix_session();
+            let mut model = session.agent.model();
+            model.base_url = base_url.to_owned();
+            model.compat = Some(
+                serde_json::from_value(
+                    serde_json::json!({"supportsAllowedTools": supports_allowed_tools}),
+                )
+                .expect("compat"),
+            );
+            session.agent.set_model(model);
+            session
+        };
+        // The large schema tool stays declared (state.declaredTools, senpi#2095) but is no longer
+        // active, as after setActiveToolsByName: the session never populates declared_tools on its
+        // own, so spell the declared set the registration left behind here.
+        let deactivate_large_tool = |session: &AgentSession| {
+            let agent = session.agent();
+            let state = agent.state();
+            let declared = state
+                .declared_tools
+                .clone()
+                .unwrap_or_else(|| state.tools().to_vec());
+            assert!(
+                declared
+                    .iter()
+                    .any(|tool| tool.tool.name == "large_schema_tool"),
+                "the large schema tool stays declared"
+            );
+            agent.set_declared_tools(Some(declared));
+            let retained: Vec<AgentTool> = state
+                .tools()
+                .iter()
+                .filter(|tool| tool.tool.name != "large_schema_tool")
+                .cloned()
+                .collect();
+            agent.set_tools(retained);
+        };
+
+        // Given: an allowed-tools route, whose request also declares the inactive schema (senpi#2095).
+        let session = session_with_model("https://api.openai.com/v1", true);
+        deactivate_large_tool(&session);
+        assert!(
+            !session
+                .agent()
+                .state()
+                .tools()
+                .iter()
+                .any(|tool| tool.tool.name == "large_schema_tool"),
+            "the large schema tool is no longer active"
+        );
+        let prefix = session.request_prefix();
+        assert!(
+            prefix
+                .tools
+                .iter()
+                .any(|tool| tool.name == "large_schema_tool"),
+            "the request still declares the inactive schema"
+        );
+        let tokens = prefix.estimate_tokens();
+        assert!(
+            tokens > 10_000,
+            "the inactive schema alone (~12k tokens) must overflow a 10k window, got {tokens}"
+        );
+
+        // Given: routes whose request omits the inactive schema.
+        for (base_url, supports_allowed_tools) in [
+            ("https://api.openai.com/v1", false),
+            ("https://gateway.invalid/v1", true),
+        ] {
+            let session = session_with_model(base_url, supports_allowed_tools);
+            deactivate_large_tool(&session);
+            let prefix = session.request_prefix();
+            assert!(
+                !prefix
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "large_schema_tool"),
+                "{base_url} omits the inactive schema"
+            );
+            let tokens = prefix.estimate_tokens();
+            assert!(
+                tokens <= 10_000,
+                "without the inactive schema the prefix fits the window, got {tokens}"
+            );
+        }
+    }
+
     #[test]
     fn an_empty_transcript_without_usage_counts_the_prefix() {
         let (session, _calls) = prefix_session();

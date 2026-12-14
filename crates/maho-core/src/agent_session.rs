@@ -11855,17 +11855,21 @@ impl AgentSession {
     }
 
     /// The system prompt and tool schemas the next provider request carries ahead of the transcript
-    /// (senpi#3159).
+    /// (senpi#3159). An allowed-tools route also sends declared-but-inactive schemas (senpi#2095);
+    /// count what is sent (senpi#3159).
     pub fn request_prefix(&self) -> crate::compaction::RequestPrefix {
+        let state = self.agent.state();
+        let model = self.model();
+        let context = maho_agent::types::AgentContext {
+            system_prompt: state.system_prompt.clone(),
+            messages: Vec::new(),
+            tools: Some(state.tools().to_vec()),
+            declared_tools: state.declared_tools.clone(),
+        };
+        let (tools, _) = maho_agent::agent_loop::provider_tools(&context, Some(&model));
         crate::compaction::RequestPrefix {
             system_prompt: self.system_prompt(),
-            tools: self
-                .agent
-                .state()
-                .tools()
-                .iter()
-                .map(|tool| tool.tool.clone())
-                .collect(),
+            tools: tools.unwrap_or_default(),
         }
     }
 
