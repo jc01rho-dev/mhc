@@ -198,4 +198,23 @@ mod tests {
         assert_ne!(activation_markers_key(), 0);
         assert_eq!(activation_markers_key(), activation_markers_key());
     }
+
+    #[test]
+    fn a_fold_continued_from_a_prior_state_matches_the_whole_fold() {
+        let entries = [
+            json!({"message": {"content": format!("first {}", v2("mcp_a"))}}),
+            json!({"message": {"content": "kept"}}),
+            json!({"message": {"content": format!("later {}", v2("mcp_b"))}}),
+        ];
+        let whole = fold(&entries);
+        let mut continued = fold(&entries[..2]);
+        for entry in &entries[2..] {
+            activation_markers_add(&mut continued, entry);
+        }
+        assert_eq!(
+            continued, whole,
+            "the session keeps the state and folds only the entries appended since"
+        );
+        assert_eq!(activation_markers_of(&continued).len(), 2);
+    }
 }
