@@ -61,6 +61,9 @@ pub use files::mount_table::{
     unmounted_automount_path,
 };
 pub use files::path_lock::{FileMutationLock, acquire_file_mutation_lock, mutation_queue_key};
+pub use files::privacy_protected::{
+    ProtectedDirs, WalkGuard, current_privacy_protected_dirs, privacy_protected_dirs, walk_guard,
+};
 pub use files::realpath_without_open::{realpath_without_open, realpath_without_open_strict};
 pub use limits::{DEFAULT_LIMITS, Limits};
 pub use local::{LocalMachineOpsOptions, MachineOps, create_local_machine_ops};
