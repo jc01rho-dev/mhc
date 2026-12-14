@@ -68,11 +68,11 @@ fn spawn_worker() -> Option<(Sender<Request>, u64)> {
 }
 
 fn mark_wedged(generation: u64) {
-    if let Ok(mut state) = worker_state().lock() {
-        if state.generation == generation {
-            // Drop the sender so the wedged worker's receiver closes once its blocked probe returns.
-            state.sender = None;
-        }
+    if let Ok(mut state) = worker_state().lock()
+        && state.generation == generation
+    {
+        // Drop the sender so the wedged worker's receiver closes once its blocked probe returns.
+        state.sender = None;
     }
 }
 

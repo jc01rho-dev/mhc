@@ -805,10 +805,11 @@ mod tests {
         assert!(error.contains("not supported"), "{error}");
         // a nonsense value is also rejected
         assert!(policy(&[("approvals", "allow")]).is_some());
-        assert!(
-            session_context_error(Some(&json!({"approvals":"refuse"}))).is_none(),
-            "shape itself is a string; policy gate rejects it"
-        );
+        // The whole-context validator runs the same policy gate, so a well-shaped context is still
+        // refused while the key is unsupported.
+        let context_error = session_context_error(Some(&json!({"approvals":"refuse"})))
+            .expect("policy gate rejects approvals");
+        assert!(context_error.contains("approvals"), "{context_error}");
     }
 
     #[test]

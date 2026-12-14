@@ -602,7 +602,15 @@ mod refuse_approvals_tests {
     /// would ask about, but an explicitly allowed call stays allowed and a denied call stays denied.
     #[test]
     fn a_refuse_approvals_service_refuses_only_asks() {
+        // Last match wins over the ruleset, so the catch-all stays first and the specific
+        // patterns follow it: `echo hi` ends on the allow, `rm -rf /` on the deny.
         let rules: Ruleset = vec![
+            Rule {
+                permission: "bash".to_owned(),
+                pattern: "*".to_owned(),
+                action: Action::Ask,
+                preset: false,
+            },
             Rule {
                 permission: "bash".to_owned(),
                 pattern: "echo *".to_owned(),
@@ -613,12 +621,6 @@ mod refuse_approvals_tests {
                 permission: "bash".to_owned(),
                 pattern: "rm *".to_owned(),
                 action: Action::Deny,
-                preset: false,
-            },
-            Rule {
-                permission: "bash".to_owned(),
-                pattern: "*".to_owned(),
-                action: Action::Ask,
                 preset: false,
             },
         ];
