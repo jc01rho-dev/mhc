@@ -5908,7 +5908,8 @@ mod connection_events_tests {
             .await
             .expect("queued");
         let queued = session.pending_message_count();
-        let command = serde_json::json!({"id":"c","type":"abort","clearQueue":true,"keepQueued":true});
+        let command =
+            serde_json::json!({"id":"c","type":"abort","clearQueue":true,"keepQueued":true});
         let response: serde_json::Value = serde_json::from_str(
             &handler
                 .handle_input_line(&command.to_string())
