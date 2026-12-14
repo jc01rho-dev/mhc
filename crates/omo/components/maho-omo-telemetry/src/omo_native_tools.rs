@@ -263,6 +263,7 @@ mod tests {
             &api,
             maho_ext_api::ExtensionEvent::ToolResult(maho_ext_api::ToolResultEvent {
                 tool_call_id: "read".into(),
+                parent_tool_call_id: None,
                 tool_name: "read".into(),
                 input: Value::Null,
                 content: Vec::new(),
@@ -312,6 +313,7 @@ mod tests {
             &api,
             maho_ext_api::ExtensionEvent::ToolResult(maho_ext_api::ToolResultEvent {
                 tool_call_id: "read".into(),
+                parent_tool_call_id: None,
                 tool_name: "read".into(),
                 input: Value::Null,
                 content: Vec::new(),

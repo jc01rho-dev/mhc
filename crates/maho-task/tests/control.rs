@@ -554,9 +554,14 @@ async fn cancel_by_name_prefers_the_callers_own_task() {
     let mut fx = Fixture::new(0);
     let foreign = fx.start("Same", "hold foreign", "other-session");
     let own = fx.start("Same", "hold own", "s1");
-    let mut starts = vec![fx.next_start().await, fx.next_start().await];
-    starts.sort();
-    assert_eq!(starts, ["hold foreign", "hold own"], "both runs started");
+    let starts = [fx.next_start().await, fx.next_start().await];
+    // The runs start on a multi-thread runtime, so only the set of starts is guaranteed.
+    for expected in ["hold foreign", "hold own"] {
+        assert!(
+            starts.iter().any(|started| started.as_str() == expected),
+            "{expected} started; got {starts:?}"
+        );
+    }
     assert_eq!(own.id, "Same-2");
     assert_eq!(
         foreign.id, "Same",
@@ -586,9 +591,13 @@ async fn send_by_name_prefers_the_callers_own_task() {
     let mut fx = Fixture::new(0);
     let foreign = fx.start("Same", "hold foreign", "other-session");
     let own = fx.start("Same", "finish", "s1");
-    let mut starts = vec![fx.next_start().await, fx.next_start().await];
-    starts.sort();
-    assert_eq!(starts, ["finish", "hold foreign"], "both runs started");
+    let starts = [fx.next_start().await, fx.next_start().await];
+    for expected in ["hold foreign", "finish"] {
+        assert!(
+            starts.iter().any(|started| started.as_str() == expected),
+            "{expected} started; got {starts:?}"
+        );
+    }
     assert_eq!(own.id, "Same-2");
     fx.settle(&own.id).await;
 
@@ -601,6 +610,38 @@ async fn send_by_name_prefers_the_callers_own_task() {
         fx.manager.get(&foreign.id).expect("record").status,
         TaskStatus::Running,
         "another session's task of the same name is untouched"
+    );
+
+    let cleanup = control::cancel(&fx.manager, &caller("other-session"), &foreign.id, None).await;
+    assert_eq!(cleanup.kind, "cancelled", "{cleanup:?}");
+    fx.settle(&foreign.id).await;
+}
+
+/// The caller's OWN task is the older one while the other session's same-named task is newer:
+/// the name still resolves to the caller's own, not to the most recent (spec §6.17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_by_name_prefers_the_callers_older_task_over_a_newer_foreign_one() {
+    let mut fx = Fixture::new(0);
+    let own = fx.start("Same", "hold own older", "s1");
+    let foreign = fx.start("Same", "hold foreign newer", "other-session");
+    let starts = [fx.next_start().await, fx.next_start().await];
+    for expected in ["hold own older", "hold foreign newer"] {
+        assert!(
+            starts.iter().any(|started| started.as_str() == expected),
+            "{expected} started; got {starts:?}"
+        );
+    }
+    assert_eq!(own.id, "Same");
+    assert_eq!(foreign.id, "Same-2");
+
+    let outcome = control::cancel(&fx.manager, &caller("s1"), "Same", None).await;
+    assert_eq!(outcome.kind, "cancelled", "{outcome:?}");
+    assert_eq!(outcome.details["id"], json!(own.id));
+    fx.settle(&own.id).await;
+    assert_eq!(
+        fx.manager.get(&foreign.id).expect("record").status,
+        TaskStatus::Running,
+        "the newer foreign task of the same name is untouched"
     );
 
     let cleanup = control::cancel(&fx.manager, &caller("other-session"), &foreign.id, None).await;

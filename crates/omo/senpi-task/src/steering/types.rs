@@ -109,6 +109,13 @@ pub enum SendOutcome {
         task_id: String,
         run_epoch: i64,
     },
+    /// The revival prompt's delivery could not be confirmed: the child may be running it, so the
+    /// revived run stays and the caller must inspect the task before sending again.
+    Uncertain {
+        task_id: String,
+        run_epoch: i64,
+        reason: String,
+    },
     Held {
         task_id: String,
         pause_seq: u64,
