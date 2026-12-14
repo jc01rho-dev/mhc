@@ -3232,22 +3232,26 @@ impl HostCore {
                         Some(value),
                         command.session_id.clone(),
                     ),
-                    Err(error) => {
-                        let mut detail = serde_json::json!({"detail": error.message});
-                        if let Some(code) = &error.code {
-                            detail["reason"] = code.clone().into();
-                        }
-                        self.refuse(
+                    // A typed refusal (`unknown_observable_request`, `ambiguous_observable_request`, an unbound
+                    // runner's `extension_runtime_unavailable`) keeps its code. Any other failure is the handler's
+                    // own error and is answered as the classic binding answers it, never as an unavailable runtime.
+                    Err(error) => match error.code.as_deref() {
+                        Some(code) => self.refuse(
                             connection,
                             command.id.clone(),
                             kind,
-                            error.code.as_deref().unwrap_or(
-                                crate::rpc_types::RPC_ERROR_EXTENSION_RUNTIME_UNAVAILABLE,
-                            ),
-                            detail,
+                            code,
+                            serde_json::json!({"detail": error.message, "reason": code}),
                             command.session_id.clone(),
-                        );
-                    }
+                        ),
+                        None => self.error(
+                            connection,
+                            command.id.clone(),
+                            kind,
+                            error.message,
+                            command.session_id.clone(),
+                        ),
+                    },
                 }
             }
             _ => {

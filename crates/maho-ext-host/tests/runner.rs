@@ -3217,6 +3217,92 @@ async fn observable_reads_reach_only_registered_observable_handlers() {
     );
 }
 
+fn observable_probe(reply: &'static str) -> ExtensionRpcRequestHandler {
+    Arc::new(move |data: JsonValue| {
+        Box::pin(async move { Ok(JsonValue::String(format!("{reply}:{data}"))) })
+    })
+}
+
+#[tokio::test]
+async fn a_live_observable_registration_is_reached_and_keeps_its_scope_beside_a_plain_one() {
+    // senpi#7107: a handler registered after its extension's load committed is published live, scope included,
+    // and a plain `rpc_handle` that follows on the same extension must not drop the scope published before it.
+    let mut runner = runner(vec![]);
+    let scope = runner.runtime.registration_scope();
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("<builtin:probe>", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        scope.clone(),
+    );
+    scope.commit_registration().unwrap();
+    Arc::make_mut(&mut runner.extensions).push(api.registered.clone());
+    api.rpc_handle_with_observe(
+        "probe.live",
+        observable_probe("live"),
+        Some(ExtensionRpcObserveScope::Device),
+    )
+    .unwrap();
+    api.rpc_handle("probe.plain", observable_probe("plain"))
+        .unwrap();
+
+    assert_eq!(
+        runner
+            .read_observable_state("probe.live", JsonValue::Null, false)
+            .await
+            .unwrap(),
+        JsonValue::String("live:null".into())
+    );
+    // The plain handler is live too, and still not an observable read.
+    assert_eq!(
+        runner
+            .handle_rpc_request("probe.plain", JsonValue::Null)
+            .await
+            .unwrap(),
+        JsonValue::String("plain:null".into())
+    );
+    assert_eq!(
+        runner
+            .read_observable_state("probe.plain", JsonValue::Null, true)
+            .await
+            .unwrap_err()
+            .code
+            .as_deref(),
+        Some(OBSERVABLE_UNKNOWN_REQUEST)
+    );
+}
+
+#[tokio::test]
+async fn a_name_two_extensions_registered_as_observable_is_a_conflict() {
+    // senpi#7107 `readObservableExtensionState`: two observable handlers of one name are an error, never a silent
+    // pick of the first one.
+    let register = |path: &str, reply: &'static str| {
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new(path, "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        api.rpc_handle_with_observe(
+            "probe.shared",
+            observable_probe(reply),
+            Some(ExtensionRpcObserveScope::Device),
+        )
+        .unwrap();
+        api.registered
+    };
+    let runner = runner(vec![register("a", "a"), register("b", "b")]);
+    let conflict = runner
+        .read_observable_state("probe.shared", JsonValue::Null, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        conflict.message,
+        "Multiple extension RPC request handlers registered: probe.shared"
+    );
+    assert_eq!(conflict.code, None);
+}
+
 #[tokio::test]
 async fn rpc_requests_require_one_owner_and_an_active_runtime() {
     let mut a = extension("a", EventKind::AgentStart, none());

@@ -591,6 +591,9 @@ impl ExtensionRpcObserveScope {
 /// The two codes an observable read refuses with (senpi `ObservableReadRefusal`).
 pub const OBSERVABLE_UNKNOWN_REQUEST: &str = "unknown_observable_request";
 pub const OBSERVABLE_AMBIGUOUS_REQUEST: &str = "ambiguous_observable_request";
+/// What `read_extension_state` answers when no loaded session with a bound extension runner can give the read; the
+/// host never loads or reopens a session for it (senpi `extension_runtime_unavailable`).
+pub const EXTENSION_RUNTIME_UNAVAILABLE: &str = "extension_runtime_unavailable";
 /// The typed refusal of `read_extension_state`: a handler that was not registered as observable is refused
 /// exactly like an unknown name, so the read cannot be used to find the handlers only `extension_request`
 /// reaches (senpi#7107). `ambiguous` is a `session`-scoped handler asked without a named session.

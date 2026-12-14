@@ -21999,11 +21999,15 @@ impl AgentSession {
         data: Value,
         session_named: bool,
     ) -> Result<Value, maho_ext_api::ExtensionFailure> {
-        self.extension_runner
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| maho_ext_api::ExtensionFailure::new("Extension runner is not bound"))?
+        // The runner is copied out in its own statement: chained onto the call, the lock guard would stay alive
+        // until the handler's await ended and every other use of this session's runner would wait behind it.
+        let runner = self.extension_runner.lock().await.clone();
+        let Some(runner) = runner else {
+            let mut unbound = maho_ext_api::ExtensionFailure::new("Extension runner is not bound");
+            unbound.code = Some(maho_ext_api::EXTENSION_RUNTIME_UNAVAILABLE.into());
+            return Err(unbound);
+        };
+        runner
             .read_observable_state(name, data, session_named)
             .await
     }

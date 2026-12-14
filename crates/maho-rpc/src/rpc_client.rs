@@ -2772,6 +2772,55 @@ mod tests {
         assert_eq!(seen[5]["sessionPath"], "/s.jsonl");
         assert!(seen[6].get("knownClientMessageIds").is_none());
     }
+    /// senpi `readExtensionState`: an observing read sends `read_extension_state` with `observe: true`, adds `data`
+    /// and `sessionId` only when given, and answers the handler's data.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_extension_state_sends_an_observing_read_and_answers_its_data() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (client_stream, host) = tokio::net::UnixStream::pair().unwrap();
+        let client = RpcClient::from_stream(client_stream, RpcClientOptions::default());
+        let serve = async move {
+            let (read, mut write) = host.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let request: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                let response = serde_json::json!({"type":"response","id":request["id"],"success":true,"data":{"asked":request["name"]}});
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+                seen.push(request);
+            }
+            seen
+        };
+        let requests = async {
+            let device = client
+                .read_extension_state("probe.device", None, None)
+                .await
+                .unwrap();
+            let session = client
+                .read_extension_state(
+                    "probe.session",
+                    Some(serde_json::json!({"n": 1})),
+                    Some("rpc-2"),
+                )
+                .await
+                .unwrap();
+            (device, session)
+        };
+        let ((device, session), seen) = tokio::join!(requests, serve);
+        assert_eq!(device["asked"], "probe.device");
+        assert_eq!(session["asked"], "probe.session");
+        assert_eq!(seen[0]["type"], "read_extension_state");
+        assert_eq!(seen[0]["observe"], true);
+        assert!(seen[0].get("data").is_none());
+        assert!(seen[0].get("sessionId").is_none());
+        assert_eq!(seen[1]["data"], serde_json::json!({"n": 1}));
+        assert_eq!(seen[1]["sessionId"], "rpc-2");
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn unsubscribe_stops_delivery_and_stopped_client_reports_transport_gone() {

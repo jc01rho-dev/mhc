@@ -4706,9 +4706,10 @@ mod new_session_tests {
         );
     }
     // senpi#7107: a classic binding answers `read_extension_state` for its one session; an empty name is
-    // refused, and a name nothing registered as observable is typed `unknown_observable_request`.
+    // refused, and a session with no extension runner bound answers the typed `extension_runtime_unavailable`.
+    // The reads of a bound runner (answers, `unknown_observable_request`) are in `tests/read_extension_state.rs`.
     #[tokio::test]
-    async fn read_extension_state_refuses_empty_and_unobservable_names() {
+    async fn read_extension_state_refuses_an_empty_name_and_an_unbound_runner() {
         let empty = serde_json::to_value(
             handle_session_command(
                 &session(),
@@ -4724,14 +4725,14 @@ mod new_session_tests {
         assert_eq!(empty["command"], "read_extension_state");
         assert_eq!(empty["success"], false);
         assert_eq!(empty["error"], "Extension RPC request name cannot be empty");
-        // This session has no extension runner bound, so the unknown name is refused by the reader itself.
-        let unknown = serde_json::to_value(
+        // `session()` binds no extension runner, so there is nothing to answer the read.
+        let unbound = serde_json::to_value(
             handle_session_command(
                 &session(),
                 &serde_json::from_value(serde_json::json!({
                     "id":"r2",
                     "type":"read_extension_state",
-                    "name":"probe.write",
+                    "name":"probe.device",
                     "observe":true
                 }))
                 .unwrap(),
@@ -4740,8 +4741,9 @@ mod new_session_tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(unknown["command"], "read_extension_state");
-        assert_eq!(unknown["success"], false);
+        assert_eq!(unbound["command"], "read_extension_state");
+        assert_eq!(unbound["success"], false);
+        assert_eq!(unbound["errorCode"], "extension_runtime_unavailable");
     }
     #[tokio::test]
     async fn unserved_owner_memory_requests_are_typed_memory_unavailable() {

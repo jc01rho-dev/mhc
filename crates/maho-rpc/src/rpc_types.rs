@@ -49,7 +49,8 @@ pub const RPC_ERROR_SESSION_RESERVATION_LIMIT: &str = "session_reservation_limit
 pub const RPC_ERROR_MISSING_SESSION_ID: &str = "missing_session_id";
 /// A `read_extension_state` no loaded session can answer (senpi#7107): the host never loads or reopens one
 /// for it.
-pub const RPC_ERROR_EXTENSION_RUNTIME_UNAVAILABLE: &str = "extension_runtime_unavailable";
+pub const RPC_ERROR_EXTENSION_RUNTIME_UNAVAILABLE: &str =
+    maho_ext_api::EXTENSION_RUNTIME_UNAVAILABLE;
 pub const RPC_ERROR_MULTI_SESSION_DISABLED: &str = "multi_session_disabled";
 pub const RPC_ERROR_INVALID_PATH: &str = "invalid_path";
 pub const RPC_ERROR_OPEN_FAILED: &str = "open_failed";

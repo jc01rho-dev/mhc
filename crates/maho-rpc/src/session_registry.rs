@@ -206,20 +206,27 @@ impl RpcSessionRegistry {
         self.next_handle += 1;
         format!("rpc-{}", self.next_handle)
     }
-    /// The oldest OPEN session of this registry (senpi#7107 `registry.list().find(row => row.status === "open")`):
-    /// handles are `rpc-<n>` in open order, so the numerically smallest open handle is the oldest. Speculative
-    /// entries, sessions still opening and closing ones never answer.
+    /// The oldest OPEN, loaded session of this registry (senpi#7107 `registry.list().find(row => row.status ===
+    /// "open")`, whose binding must exist to answer): handles are `rpc-<n>` in open order, so the numerically
+    /// smallest one is the oldest. Speculative entries, sessions still opening, closing ones and entries with no
+    /// runtime never answer.
     pub fn oldest_open_session_id(&self) -> Option<String> {
         self.entries
             .iter()
-            .filter(|(_, entry)| !entry.speculative && entry.close.state == RpcSessionState::Open)
-            .min_by_key(|(handle, _)| {
-                handle
-                    .strip_prefix("rpc-")
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .unwrap_or(u64::MAX)
+            .filter(|(_, entry)| {
+                !entry.speculative
+                    && entry.close.state == RpcSessionState::Open
+                    && entry.runtime.is_some()
             })
+            .min_by_key(|(handle, _)| Self::handle_ordinal(handle.as_str()))
             .map(|(handle, _)| handle.clone())
+    }
+    /// A handle's open-order number (`rpc-<n>`); a handle of any other shape sorts last.
+    fn handle_ordinal(handle: &str) -> u64 {
+        handle
+            .strip_prefix("rpc-")
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
     }
     fn size_changed(&self) {
         if let Some(hook) = &self.on_size_change {
@@ -1027,6 +1034,40 @@ mod tests {
         entry.close.state = state;
         entry.close.attachments = attachments;
         registry
+    }
+    // senpi#7107: a session-less extension read goes to the oldest session that is open AND loaded. The entries
+    // here have no runtime, so each is skipped (open but unloaded, still opening, closing, speculative); the
+    // loaded pick is covered through a real host in `tests/read_extension_state.rs`.
+    #[test]
+    fn an_entry_that_is_not_open_and_loaded_is_never_the_oldest_open_session() {
+        let mut registry = RpcSessionRegistry::default();
+        for (state, speculative) in [
+            (RpcSessionState::Opening, false),
+            (RpcSessionState::Closing, false),
+            (RpcSessionState::Open, true),
+            (RpcSessionState::Open, false),
+        ] {
+            let mut profile = RpcSessionLaunchProfile::default();
+            profile.runtime.cwd = if cfg!(windows) { "C:\\cwd" } else { "/cwd" }.into();
+            let OpenAdmission::Create(handle) = registry.admit_open(profile, true, 0.).unwrap()
+            else {
+                panic!("a fresh open creates");
+            };
+            let entry = registry.get_mut(&handle).unwrap();
+            entry.close.state = state;
+            entry.speculative = speculative;
+        }
+        assert_eq!(registry.oldest_open_session_id(), None);
+    }
+    // senpi#7107: the oldest session is the numerically smallest `rpc-<n>`, not the first in text order.
+    #[test]
+    fn handles_order_by_open_number_not_by_text() {
+        assert!(
+            RpcSessionRegistry::handle_ordinal("rpc-2")
+                < RpcSessionRegistry::handle_ordinal("rpc-10")
+        );
+        assert_eq!(RpcSessionRegistry::handle_ordinal("elsewhere-1"), u64::MAX);
+        assert_eq!(RpcSessionRegistry::handle_ordinal("rpc-x"), u64::MAX);
     }
     /// senpi `onSizeChange`: an admitted open and a rolled-back one each tell the hook the entry count.
     #[tokio::test]
