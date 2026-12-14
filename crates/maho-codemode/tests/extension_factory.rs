@@ -1019,7 +1019,12 @@ async fn eval_cells_rpc_handlers_answer_before_session_start() {
     let handlers = &api.registered.rpc_handlers;
     assert_eq!(
         handlers.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["eval_cells.list", "eval_cells.peek", "eval_cells.stop"]
+        [
+            "eval_cells.list",
+            "eval_cells.peek",
+            "eval_cells.stop",
+            "eval_cells.stop_all"
+        ]
     );
     assert_eq!(
         (handlers["eval_cells.list"])(serde_json::json!({}))
@@ -1035,6 +1040,43 @@ async fn eval_cells_rpc_handlers_answer_before_session_start() {
         .await
         .unwrap_err();
     assert_eq!(missing.code.as_deref(), Some("eval_cell_not_found"));
+    // senpi#7862: with no cell manager bound, the whole-set stop answers the empty set, never a refusal.
+    assert_eq!(
+        (handlers["eval_cells.stop_all"])(serde_json::json!({}))
+            .await
+            .unwrap(),
+        serde_json::json!({"stopped": [], "failed": []})
+    );
+}
+
+/// senpi#7862 review 1: the real `eval_cells.stop_all` handler, through the manager it reaches, answers the shape
+/// `stop_background_set` parses. With no live cell the manager answers the empty lists, which is the shape the
+/// engine reads on a stop that has nothing to do; the parsing itself is pinned in `session_control_actions_data`.
+#[tokio::test]
+async fn the_whole_set_handler_answers_the_parsed_shape_from_the_real_manager() {
+    use maho_codemode::tool::detached_cell_manager::{
+        DetachedCellManagerOptions, EvalDetachedCellManager,
+    };
+    let manager = Arc::new(std::sync::Mutex::new(EvalDetachedCellManager::new(
+        DetachedCellManagerOptions::default(),
+    )));
+    let cells: maho_codemode::extension::eval_cells_rpc::EvalCellsSource = {
+        let manager = Arc::clone(&manager);
+        Arc::new(move || Some(Arc::clone(&manager)))
+    };
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("codemode", "/fixture".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    maho_codemode::extension::eval_cells_rpc::register_eval_cells_rpc(&mut api, cells).unwrap();
+    let answer = (api.registered.rpc_handlers["eval_cells.stop_all"])(serde_json::json!({}))
+        .await
+        .unwrap();
+    // The two keys the engine parses, each a list: an empty set, never a missing field.
+    assert_eq!(answer["stopped"], serde_json::json!([]));
+    assert_eq!(answer["failed"], serde_json::json!([]));
 }
 
 #[tokio::test]

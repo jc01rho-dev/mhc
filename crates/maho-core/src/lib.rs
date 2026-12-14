@@ -388,6 +388,8 @@ pub(crate) mod test_support {
     }
 }
 
+/// The session's live background set (senpi#7862): detached eval cells and background bash sessions.
+pub mod background_set;
 pub mod engine_only_env;
 pub mod extensions;
 pub mod external_admission;

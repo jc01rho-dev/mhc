@@ -202,6 +202,7 @@ fn fixture_with(mut extensions: Vec<Box<dyn Extension>>) -> (tempfile::TempDir, 
 fn read_event(tree: &Path) -> ToolResultEvent {
     ToolResultEvent {
         tool_call_id: "read".into(),
+        parent_tool_call_id: None,
         tool_name: "read".into(),
         input: serde_json::json!({"path":tree.join("src/file.ts")}),
         content: vec![ToolContent::text("block-a"), ToolContent::text("block-b")],

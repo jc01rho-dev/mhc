@@ -21,7 +21,11 @@ pub const RETRY_SAME_MAX_ATTEMPTS: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialBlock {
-    AuthError,
+    /// `refusedGrant` (senpi#7221): the server explicitly refused the refresh grant, so the account needs a new
+    /// sign-in and a timed re-probe cannot fix it.
+    AuthError {
+        refused_grant: bool,
+    },
     AccountDisabled,
     RateLimit {
         cooldown_ms: u64,
@@ -176,6 +180,16 @@ static TEMPORARY_FAULT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static ABORT: LazyLock<Regex> = LazyLock::new(|| regex(r"\baborted?\b"));
 
+/// senpi#7221 (#5351): the controlled marker our OAuth refresh mapping emits for a grant the token endpoint
+/// explicitly refused. Only this origin marks a slot as permanently refused (no timed re-probe); a provider
+/// response that happens to contain a refusal-shaped word is still an auth failure, but not this verdict.
+const OAUTH_REFRESH_REFUSED_PREFIX: &str = "OAuth refresh grant refused for ";
+
+/// Whether `text` is the refusal our own OAuth refresh path reported (OAuth-origin only).
+fn is_oauth_refresh_refused_grant(text: &str) -> bool {
+    text.contains(OAUTH_REFRESH_REFUSED_PREFIX)
+}
+
 fn thrown_error(error: &Value) -> maho_ai::utils::error_body::ThrownProviderError {
     use maho_ai::utils::error_body::{SdkErrorShape, ThrownProviderError};
     let Some(object) = error.as_object() else {
@@ -238,13 +252,20 @@ pub fn classify_credential_failure(error: &Value, context: &ClassifyContext) -> 
     let limit_text = coded_limit.is_some() || RATE_LIMIT.is_match(&text) || usage_limit;
     if text.contains(PROVIDER_NOT_CONFIGURED_PREFIX) {
         return CredentialAction::Failover {
-            block: CredentialBlock::AuthError,
+            block: CredentialBlock::AuthError {
+                refused_grant: false,
+            },
         };
     }
     if status == Some(401) || (!provider_fault && status != Some(429) && AUTH_ERROR.is_match(&text))
     {
         return CredentialAction::Failover {
-            block: CredentialBlock::AuthError,
+            // senpi#7221: an explicitly refused refresh grant is held without a deadline, because a timed
+            // re-probe would only resend the same dead token. Only the OAuth-refresh refusal our own mapping
+            // emits carries this verdict; auth-shaped provider text never does.
+            block: CredentialBlock::AuthError {
+                refused_grant: is_oauth_refresh_refused_grant(&text),
+            },
         };
     }
     if status == Some(403) && !limit_text {
@@ -253,7 +274,9 @@ pub fn classify_credential_failure(error: &Value, context: &ClassifyContext) -> 
         }
         return if FORBIDDEN_CREDENTIAL.is_match(&text) {
             CredentialAction::Failover {
-                block: CredentialBlock::AuthError,
+                block: CredentialBlock::AuthError {
+                    refused_grant: false,
+                },
             }
         } else {
             CredentialAction::FailRequest
@@ -367,6 +390,96 @@ mod tests {
         json!({ "status": status, "message": message })
     }
 
+    /// senpi#7221: an OAuth-refresh refusal our own mapping emitted is held without a deadline; provider
+    /// text that merely contains a refusal-shaped word is an auth failure but NOT a refused grant (only the
+    /// OAuth refresh origin decides that).
+    #[test]
+    fn an_explicitly_refused_refresh_grant_needs_a_new_sign_in() {
+        // The marker our OAuth refresh mapping emits (resolve.rs) -> permanent refused grant.
+        assert_eq!(
+            classify_credential_failure(
+                &error(
+                    401,
+                    "OAuth refresh grant refused for openai: invalid_grant: the refresh token has expired"
+                ),
+                &ClassifyContext::default()
+            ),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: true
+                }
+            }
+        );
+        // A provider 401 that happens to contain refusal-shaped text is NOT an OAuth-refresh refusal.
+        assert_eq!(
+            classify_credential_failure(
+                &error(401, "invalid_grant: the refresh token has expired"),
+                &ClassifyContext::default()
+            ),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
+            }
+        );
+        assert_eq!(
+            classify_credential_failure(&error(401, "token_revoked"), &ClassifyContext::default()),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
+            }
+        );
+        assert_eq!(
+            classify_credential_failure(
+                &error(401, "invalid api key"),
+                &ClassifyContext::default()
+            ),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
+            }
+        );
+    }
+
+    /// senpi#7221 end-to-end: a real OAuth refresh refusal maps to an `auth` ModelsError whose message is the
+    /// only text the pool classifier sees, and that classifier marks it refused_grant (no timed re-probe).
+    /// A non-refused refresh/auth failure stays a plain auth error.
+    #[test]
+    fn a_real_oauth_refresh_refusal_reaches_pool_classification_as_a_refused_grant() {
+        let refresh = maho_ai::auth::oauth_refresh::RefreshError::RefusedGrant(
+            "invalid_grant: refresh token expired".into(),
+        );
+        let mapped = maho_ai::auth::resolve::oauth_refresh_models_error(&refresh, "openai-codex");
+        assert_eq!(mapped.code, "auth");
+        assert_eq!(
+            classify_credential_failure(
+                &json!({ "status": 401, "message": mapped.message }),
+                &ClassifyContext::default()
+            ),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: true
+                }
+            }
+        );
+
+        // An ordinary auth error (not a refused grant) must not be held forever.
+        let plain = maho_ai::auth::resolve::ModelsError::new("auth", "invalid api key");
+        assert_eq!(
+            classify_credential_failure(
+                &json!({ "status": 401, "message": plain.message }),
+                &ClassifyContext::default()
+            ),
+            CredentialAction::Failover {
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
+            }
+        );
+    }
+
     #[test]
     fn provider_fault_auth_words_do_not_disable_credentials() {
         let context = ClassifyContext::default();
@@ -394,7 +507,9 @@ mod tests {
                 &ClassifyContext::default()
             ),
             CredentialAction::Failover {
-                block: CredentialBlock::AuthError
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
             }
         );
         assert_eq!(
@@ -403,7 +518,9 @@ mod tests {
                 &ClassifyContext::default()
             ),
             CredentialAction::Failover {
-                block: CredentialBlock::AuthError
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
             }
         );
         assert_eq!(
