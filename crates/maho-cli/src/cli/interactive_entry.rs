@@ -433,7 +433,7 @@ pub async fn run(
                 return;
             };
             // One read per call: the file is the same value the change test and the target use.
-            let session_file = mode.host_session_file().map(str::to_owned);
+            let session_file = mode.host_session_file();
             let cwd = std::path::PathBuf::from(mode.host_cwd());
             let target = maho_tui::program_resume_reporter::program_resume_target(
                 &app_command,
