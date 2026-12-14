@@ -611,7 +611,7 @@ impl GoalDelivery {
                             if trailing.counted >= GOAL_CONTINUATION_CAP {
                                 self.runtime.arm_suppressed_load_resume().await;
                                 ctx.ui.notify(&format!("Goal auto-continuation suppressed for this resumed session ({} historical continuations). Send a message to resume.", trailing.counted), maho_ext_api::NotificationType::Info);
-                            } else if self.resume_provider_retry_after_restart(ctx, &goal).await? {
+                            } else if self.resume_provider_retry_after_restart(ctx, goal).await? {
                                 // senpi#7449: the newest run ended on a provider error, so the goal waits out the
                                 // backoff the failed run had earned instead of asking the provider again at once.
                             } else {

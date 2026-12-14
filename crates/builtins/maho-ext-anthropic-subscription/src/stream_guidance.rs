@@ -60,10 +60,11 @@ pub fn with_account_auth_guidance_at(
                 blocked.block_reason,
             )
         } else if blocked.block_reason == Some("auth_error") {
-            format!("{}{}",
+            format!(
+                "{}{}",
                 maho_core::retry_fallback::classification_text::CLAUDE_POOL_BLOCKED_HEADING,
                 "authentication error).\n  /login anthropic-subscription - re-authenticate to refresh the blocked account\n  /claude-account list - inspect account states"
-            ).into()
+            )
         } else {
             format!(
                 "{message}\n  /claude-account list - inspect account states\n  /login anthropic-subscription - add another account"

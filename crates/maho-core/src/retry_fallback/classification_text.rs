@@ -20,15 +20,16 @@ pub const CLAUDE_POOL_MODEL_LIMIT_LEAD: &str =
 
 /// The trailing ` (retry-after-ms: N)` marker a pool refusal ends with, when it ends with one.
 fn trailing_retry_marker(text: &str) -> &str {
-    text.rsplit_once(" (retry-after-ms: ")
+    const DELIM: &str = " (retry-after-ms: ";
+    text.rsplit_once(DELIM)
         .filter(|(_, tail)| {
             tail.strip_suffix(')').is_some_and(|digits| {
                 !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
             })
         })
         .map_or("", |(_, tail)| {
-            // The marker starts one space before the delimiter's own first character.
-            &text[text.len() - tail.len() - 1..]
+            // The marker is the delimiter plus the digits and closing paren.
+            &text[text.len() - DELIM.len() - tail.len()..]
         })
 }
 

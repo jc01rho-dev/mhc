@@ -178,14 +178,17 @@ mod tests {
             "429 rate limit exceeded",
             1_000_000,
         );
-        // Attempt 2 earns one base step from the failed answer: 15s - 5s elapsed, plus the spread.
-        let delay = restart_provider_retry_delay_ms(&[failure.clone()], 2, "s", 1_005_000);
+        // Attempt 2 earns one base step (15s) but a limit refusal keeps its floor for attempt 2
+        // (30s), so 30s - 5s elapsed remain, plus the spread.
+        let delay =
+            restart_provider_retry_delay_ms(std::slice::from_ref(&failure), 2, "s", 1_005_000);
         assert!(
-            (delay - (10_000 + restart_retry_spread_ms("s"))).abs() <= 1,
+            (delay - (25_000 + restart_retry_spread_ms("s"))).abs() <= 1,
             "{delay}"
         );
         // A backoff that already ran out waits the wake margin instead of firing during start.
-        let delay = restart_provider_retry_delay_ms(&[failure.clone()], 2, "s", 2_000_000);
+        let delay =
+            restart_provider_retry_delay_ms(std::slice::from_ref(&failure), 2, "s", 2_000_000);
         assert!(
             (delay - (WAKE_MARGIN_MS + restart_retry_spread_ms("s"))).abs() <= 1,
             "{delay}"
