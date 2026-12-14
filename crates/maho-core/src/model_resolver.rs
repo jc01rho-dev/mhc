@@ -528,7 +528,7 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-3.1-pro-preview"),
     ("google-vertex", "gemini-3.1-pro-preview"),
-    ("github-copilot", "gpt-5.4"),
+    ("github-copilot", "gpt-6.2-sol"),
     ("openrouter", "moonshotai/kimi-k2.6"),
     ("vercel-ai-gateway", "zai/glm-5.1"),
     ("opengateway", "moonshotai/kimi-k3.1-pro"),
@@ -537,7 +537,7 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("cerebras", "gpt-oss-120b"),
     ("zai", "glm-5.3"),
     ("zai-coding-cn", "glm-5.3"),
-    ("mistral", "devstral-medium-latest"),
+    ("mistral", "mistral-medium-latest"),
     ("minimax", "MiniMax-M2.7"),
     ("minimax-cn", "MiniMax-M2.7"),
     ("moonshotai", "kimi-k3.1-pro"),
@@ -550,11 +550,8 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("opencode", "kimi-k2.6"),
     ("opencode-go", "kimi-k3.1-pro"),
     ("kimi-coding", "kimi-for-coding"),
-    ("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6"),
-    (
-        "cloudflare-ai-gateway",
-        "workers-ai/@cf/moonshotai/kimi-k2.6",
-    ),
+    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
     ("qwen-token-plan", "qwen3.7-max"),
     ("qwen-token-plan-cn", "qwen3.7-max"),
     ("qwen-token-plan-individual", "qwen3.8-max"),
@@ -1038,6 +1035,42 @@ mod tests {
         assert_eq!(default("moonshotai-cn"), Some("kimi-k3.1-pro"));
         assert_eq!(default("opengateway"), Some("moonshotai/kimi-k3.1-pro"));
         assert_eq!(default("opencode-go"), Some("kimi-k3.1-pro"));
+    }
+
+    /// senpi test/model-resolver.test.ts "every bundled provider default resolves in its catalog" (senpi#7808):
+    /// the four defaults the catalog refresh dropped now name ids the bundled catalog still ships.
+    #[test]
+    fn refreshed_catalog_defaults_resolve_in_their_catalog() {
+        let default = |provider: &str| {
+            DEFAULT_MODEL_PER_PROVIDER
+                .iter()
+                .find(|(p, _)| *p == provider)
+                .map(|(_, id)| *id)
+                .expect("declared default")
+        };
+        assert_eq!(default("github-copilot"), "gpt-6.2-sol");
+        assert_eq!(default("mistral"), "mistral-medium-latest");
+        assert_eq!(default("cloudflare-workers-ai"), "@cf/zai-org/glm-5.3");
+        assert_eq!(
+            default("cloudflare-ai-gateway"),
+            "workers-ai/@cf/zai-org/glm-5.3"
+        );
+        for provider in [
+            "github-copilot",
+            "mistral",
+            "cloudflare-workers-ai",
+            "cloudflare-ai-gateway",
+        ] {
+            let shipped = maho_ai::providers::all::get_builtin_models(provider)
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>();
+            assert!(
+                shipped.iter().any(|id| id == default(provider)),
+                "{provider} default {} missing from its bundled catalog",
+                default(provider)
+            );
+        }
     }
 
     fn model(provider: &str, id: &str) -> Model {
