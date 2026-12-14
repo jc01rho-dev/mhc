@@ -17,9 +17,18 @@ pub const PROGRAM_RESUME_TOKEN_VAR: &str = "OSC7577_TOKEN";
 
 /// Remove the OSC 7577 token from this process's environment so no later child inherits it.
 ///
-/// Delegates to `maho-process-env` (edition 2021), the workspace's designated process-env mutation crate.
-pub fn remove_program_resume_token_from_process_env() {
-    maho_process_env::remove_var(PROGRAM_RESUME_TOKEN_VAR);
+/// Goes through `maho_process_env::apply`, the workspace's designated process-env mutation entry (edition 2021,
+/// startup-only, single-threaded caller): a snapshot holding just this variable against an empty target removes it
+/// whatever its value, including one that is not valid UTF-8.
+fn remove_program_resume_token_from_process_env() {
+    let mut current = std::collections::HashMap::new();
+    if let Some(value) = std::env::var_os(PROGRAM_RESUME_TOKEN_VAR) {
+        current.insert(
+            PROGRAM_RESUME_TOKEN_VAR.to_owned(),
+            value.to_string_lossy().into_owned(),
+        );
+    }
+    maho_process_env::apply(&current, &std::collections::HashMap::new());
 }
 
 /// Take the token out of this process's environment so this process, not a child, registers the resume command.
@@ -29,11 +38,21 @@ pub fn remove_program_resume_token_from_process_env() {
 /// A token that does not have the protocol's shape is dropped here rather than at every `sync`: a malformed token
 /// can never encode, so returning it would leave the event loop retrying a report that can never be written.
 pub fn take_program_resume_token() -> Option<String> {
-    let token = std::env::var(PROGRAM_RESUME_TOKEN_VAR)
-        .ok()
-        .filter(|token| crate::program_resume::is_program_resume_token(token));
+    take_program_resume_token_with(
+        || std::env::var(PROGRAM_RESUME_TOKEN_VAR).ok(),
+        remove_program_resume_token_from_process_env,
+    )
+}
+
+/// The read-then-remove order behind [`take_program_resume_token`], with the environment injected so a test never
+/// mutates the real process environment (a `setenv` racing another thread's `getenv` is undefined behavior).
+fn take_program_resume_token_with(
+    read: impl FnOnce() -> Option<String>,
+    remove: impl FnOnce(),
+) -> Option<String> {
+    let token = read().filter(|token| crate::program_resume::is_program_resume_token(token));
     // One startup-time removal point: no MCP/provider/extension/model-run child spawned after this inherits it.
-    remove_program_resume_token_from_process_env();
+    remove();
     token
 }
 
@@ -185,7 +204,7 @@ mod tests {
     // on Windows `program_resume_target` refuses these paths by design and the encoder never runs.
     #[cfg(unix)]
     #[test]
-    fn the_real_tui_write_path_records_an_osc7577_sequence() {
+    fn a_session_file_target_syncs_one_osc7577_sequence() {
         let dir = tempfile::tempdir().expect("tempdir");
         let session = dir.path().join("session.jsonl");
         std::fs::write(
@@ -246,22 +265,69 @@ mod tests {
     }
 
     #[test]
-    fn taking_the_token_reads_it_and_always_removes_the_variable() {
-        // Process-isolated: this test owns its own env var, and restores it before returning.
-        let previous = std::env::var(PROGRAM_RESUME_TOKEN_VAR).ok();
-        maho_process_env::set_var(PROGRAM_RESUME_TOKEN_VAR, TOKEN);
-        assert_eq!(super::take_program_resume_token().as_deref(), Some(TOKEN));
-        assert!(std::env::var_os(PROGRAM_RESUME_TOKEN_VAR).is_none());
-
+    fn only_a_token_of_the_protocols_shape_is_taken_and_the_variable_is_always_removed() {
+        assert_eq!(take_from(Some(TOKEN)), (Some(TOKEN.to_owned()), 1));
         // A malformed token is dropped, and the variable is still removed.
-        maho_process_env::set_var(PROGRAM_RESUME_TOKEN_VAR, "short");
-        assert!(super::take_program_resume_token().is_none());
-        assert!(std::env::var_os(PROGRAM_RESUME_TOKEN_VAR).is_none());
+        assert_eq!(take_from(Some("short")), (None, 1));
+        assert_eq!(take_from(None), (None, 1));
+    }
 
-        match previous {
-            Some(value) => maho_process_env::set_var(PROGRAM_RESUME_TOKEN_VAR, &value),
-            None => maho_process_env::remove_var(PROGRAM_RESUME_TOKEN_VAR),
-        }
+    fn take_from(token: Option<&str>) -> (Option<String>, usize) {
+        let removals = std::cell::Cell::new(0usize);
+        let token = token.map(str::to_owned);
+        let result = take_program_resume_token_with(|| token, || removals.set(removals.get() + 1));
+        (result, removals.get())
+    }
+
+    #[test]
+    fn the_token_is_read_before_the_variable_is_removed() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let taken = take_program_resume_token_with(
+            || {
+                events.borrow_mut().push("read");
+                Some(TOKEN.to_owned())
+            },
+            || events.borrow_mut().push("remove"),
+        );
+        assert_eq!(taken.as_deref(), Some(TOKEN));
+        assert_eq!(*events.borrow(), ["read", "remove"]);
+    }
+
+    #[test]
+    fn the_real_environment_loses_the_token_in_an_isolated_process() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                format!(
+                    "{}::probe_the_real_environment_loses_the_token",
+                    module_path!().split_once("::").map_or("", |(_, path)| path)
+                )
+                .as_str(),
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROGRAM_RESUME_TOKEN_VAR, TOKEN)
+            .output()
+            .expect("probe process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "probe failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "probe did not run exactly once:\n{stdout}"
+        );
+    }
+
+    #[test]
+    #[ignore = "runs in an isolated process through the_real_environment_loses_the_token_in_an_isolated_process"]
+    fn probe_the_real_environment_loses_the_token() {
+        assert_eq!(take_program_resume_token().as_deref(), Some(TOKEN));
+        assert!(std::env::var_os(PROGRAM_RESUME_TOKEN_VAR).is_none());
+        assert!(take_program_resume_token().is_none());
     }
 
     #[cfg(unix)]
