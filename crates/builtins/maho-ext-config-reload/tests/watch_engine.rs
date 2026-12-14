@@ -62,7 +62,7 @@ fn a_symlinked_file_is_followed_and_a_dangling_or_directory_link_is_not() {
     let dangling = root.path().join("dangling.json");
     std::os::unix::fs::symlink(outside.path().join("gone.json"), &dangling).unwrap();
 
-    let engine = ConfigReloadWatchEngine::new(vec![target(root.path())]).unwrap();
+    let mut engine = ConfigReloadWatchEngine::new(vec![target(root.path())]).unwrap();
     // The file link is hashed (watched); the directory and dangling links are not.
     assert_eq!(
         engine.get_baseline_snapshot().len(),

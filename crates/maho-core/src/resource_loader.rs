@@ -277,7 +277,7 @@ fn file_comes_from_home_dir(path: &str, agent_dir_only: bool) -> bool {
         return false;
     }
     let home = crate::paths::lexical_resolve(&home);
-    let path = crate::paths::lexical_resolve(&path);
+    let path = crate::paths::lexical_resolve(path);
     Path::new(&path).starts_with(&home)
 }
 
