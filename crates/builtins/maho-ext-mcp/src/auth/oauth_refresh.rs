@@ -165,7 +165,7 @@ impl McpRefreshManager {
                     };
                     return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,message))));
                 }
-                let information=provider.client_information_for_metadata(Some(&info.authorization_server_metadata)).map_err(|error|OAuthRequestError::Flow(Box::new(error)))?.ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} is not registered",store.server_name)))))?;
+                let information=provider.client_information_for_metadata(Some(&info.authorization_server_metadata)).map_err(OAuthRequestError::Flow)?.ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} is not registered",store.server_name)))))?;
                 // senpi#7875 D-04: the metadata's resource verbatim when it names this server (a slash-spelled
                 // stored value is rewritten below), else the stored one, else the normalized server URL.
                 let resource=super::oauth::request_resource(&store.server_url,&info,current.as_ref().and_then(|record|record.resource.clone()).as_deref(),&store.server_name)?;
