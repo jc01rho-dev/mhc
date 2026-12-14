@@ -563,10 +563,13 @@ async fn act(
             ok(json!({"action": "logout", "sessionId": sid, "provider": provider}))
         }
         HostSessionAction::RemoveAccount { provider, name, .. } => {
-            client.remove_provider_account(provider, name).await?;
-            ok(
-                json!({"action": "remove-account", "sessionId": sid, "provider": provider, "name": name}),
-            )
+            let next = client.remove_provider_account(provider, name).await?;
+            let mut payload = json!({"action": "remove-account", "sessionId": sid, "provider": provider, "name": name});
+            // senpi#7912: the CLI prints the account that takes over, when the engine named one.
+            if let Some(next) = next {
+                payload["next"] = next;
+            }
+            ok(payload)
         }
         HostSessionAction::Unload {
             interrupt,
@@ -1031,6 +1034,9 @@ mod tests {
                     "Provider account not found: missing",
                     Some("account_not_found"),
                 )],
+                "account_remove" if command["name"] == "pinned" => {
+                    vec![ok(json!({"next": {"name": "work"}}))]
+                }
                 "account_remove" | "logout" => vec![ok(Value::Null)],
                 _ => vec![refuse("unknown_command", Some("unknown_command"))],
             }
@@ -1189,6 +1195,17 @@ mod tests {
             ),
             (json!("remove-account"), json!("work"))
         );
+        // senpi#7912: the CLI prints the account that takes over when the engine names one.
+        let took_over = rig
+            .run(HostSessionAction::RemoveAccount {
+                reference: reference("rpc-1"),
+                provider: "openai".into(),
+                name: "pinned".into(),
+            })
+            .await;
+        assert_eq!(took_over.exit_code, HOST_EXIT_OK);
+        assert_eq!(took_over.payload["next"], json!({"name": "work"}));
+
         let refused = rig
             .run(HostSessionAction::RemoveAccount {
                 reference: reference("rpc-1"),
