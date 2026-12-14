@@ -22169,6 +22169,28 @@ impl AgentSession {
             .is_some_and(|runner| runner.has_rpc_handler(name))
     }
 
+    /// `read_extension_state` (senpi#7107): an observing read of one extension's state, reaching only a
+    /// handler registered as observable and calling it with no request context. `session_named` is false when
+    /// the host picked this session for the read.
+    pub async fn extension_runner_read_observable(
+        &self,
+        name: &str,
+        data: Value,
+        session_named: bool,
+    ) -> Result<Value, maho_ext_api::ExtensionFailure> {
+        // The runner is copied out in its own statement: chained onto the call, the lock guard would stay alive
+        // until the handler's await ended and every other use of this session's runner would wait behind it.
+        let runner = self.extension_runner.lock().await.clone();
+        let Some(runner) = runner else {
+            let mut unbound = maho_ext_api::ExtensionFailure::new("Extension runner is not bound");
+            unbound.code = Some(maho_ext_api::EXTENSION_RUNTIME_UNAVAILABLE.into());
+            return Err(unbound);
+        };
+        runner
+            .read_observable_state(name, data, session_named)
+            .await
+    }
+
     pub async fn loaded_extension_surfaces(&self) -> Vec<Value> {
         let runner = self.extension_runner.lock().await.clone();
         runner.map(|runner| runner.extensions.iter().map(|extension| {

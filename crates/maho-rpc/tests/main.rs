@@ -69,6 +69,8 @@ mod print_extension_errors;
 mod print_runner;
 #[path = "prompt_hooks.rs"]
 mod prompt_hooks;
+#[path = "read_extension_state.rs"]
+mod read_extension_state;
 #[path = "read_rpc_diagnostic.rs"]
 mod read_rpc_diagnostic;
 #[path = "reaper_timer.rs"]

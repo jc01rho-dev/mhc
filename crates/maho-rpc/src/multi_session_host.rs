@@ -3180,6 +3180,88 @@ impl HostCore {
                 .await;
                 self.respond_record(connection, "", answer);
             }
+            // senpi#7107 `session-router-extension-read.ts`: a session-less observing read of extension state.
+            // It is handed to a LOADED session's runner as an unattached read. A named session must already be
+            // open; without a name the oldest open session answers, in the registry's open order, so the choice
+            // is stable. A parked or unknown session is refused rather than reopened, and the read joins no
+            // connection to it.
+            crate::rpc_types::RpcCommandBody::ReadExtensionState { name, data, .. } => {
+                let registry = self.registry.lock().await;
+                let target = command
+                    .session_id
+                    .clone()
+                    .or_else(|| registry.oldest_open_session_id());
+                let entry = target.as_deref().and_then(|id| registry.get(id));
+                let session = entry
+                    .filter(|entry| {
+                        !entry.speculative
+                            && entry.close.state == crate::session_registry::RpcSessionState::Open
+                    })
+                    .and_then(|entry| entry.runtime.as_ref())
+                    .map(|runtime| runtime.session().clone());
+                drop(registry);
+                let kind = "read_extension_state";
+                let Some(session) = session else {
+                    self.refuse(
+                        connection,
+                        command.id.clone(),
+                        kind,
+                        crate::rpc_types::RPC_ERROR_EXTENSION_RUNTIME_UNAVAILABLE,
+                        serde_json::json!({}),
+                        command.session_id.clone(),
+                    );
+                    return Ok(());
+                };
+                if name.trim().is_empty() {
+                    self.error(
+                        connection,
+                        command.id.clone(),
+                        kind,
+                        "Extension RPC request name cannot be empty",
+                        command.session_id.clone(),
+                    );
+                    return Ok(());
+                }
+                // `sessionNamed` is the caller's choice, not the host's: an unnamed read of a `session`-scoped
+                // handler is refused instead of being answered for a session nobody picked.
+                let session_named = command.session_id.is_some();
+                match session
+                    .extension_runner_read_observable(
+                        name,
+                        data.clone().unwrap_or(serde_json::Value::Null),
+                        session_named,
+                    )
+                    .await
+                {
+                    Ok(value) => self.success(
+                        connection,
+                        command.id.clone(),
+                        kind,
+                        Some(value),
+                        command.session_id.clone(),
+                    ),
+                    // A typed refusal (`unknown_observable_request`, `ambiguous_observable_request`, an unbound
+                    // runner's `extension_runtime_unavailable`) keeps its code. Any other failure is the handler's
+                    // own error and is answered as the classic binding answers it, never as an unavailable runtime.
+                    Err(error) => match error.code.as_deref() {
+                        Some(code) => self.refuse(
+                            connection,
+                            command.id.clone(),
+                            kind,
+                            code,
+                            serde_json::json!({"detail": error.message, "reason": code}),
+                            command.session_id.clone(),
+                        ),
+                        None => self.error(
+                            connection,
+                            command.id.clone(),
+                            kind,
+                            error.message,
+                            command.session_id.clone(),
+                        ),
+                    },
+                }
+            }
             _ => {
                 let Some(session_id) = command.session_id.clone() else {
                     self.error(
