@@ -10,6 +10,8 @@ pub mod auth;
 pub mod auth_announcement;
 #[path = "callback.rs"]
 pub mod callback;
+#[path = "cli.rs"]
+pub mod cli;
 #[path = "commands.rs"]
 pub mod commands;
 #[path = "config.rs"]
@@ -154,8 +156,7 @@ pub mod auth_refresh_coalescing;
 #[path = "auth_resource.rs"]
 pub mod auth_resource;
 #[path = "support/mod.rs"]
-pub mod support;
-// senpi#3858 configuration reference ports.
+pub use crate::support; // senpi#3858 configuration reference ports.
 #[path = "command_notify_redaction.rs"]
 pub mod command_notify_redaction;
 #[path = "config_reference_admission.rs"]

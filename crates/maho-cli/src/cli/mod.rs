@@ -71,6 +71,7 @@ pub mod list_models;
 pub mod list_tips;
 #[cfg(not(feature = "omo"))]
 pub mod long_term_memory;
+pub mod mcp_command;
 pub mod mcp_local_presenter;
 pub mod memory_report_build;
 pub mod memory_report_registry;
