@@ -67,32 +67,18 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 }
 
 /// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
-///
-/// senpi#7796: a path whose identity cannot be resolved (the identity worker could not start, or the
-/// entry is gone) fails closed - a deny - rather than matching by spelling alone, so a link into a
-/// denied directory is refused instead of walking through on its name.
 pub fn excludes(
     service: &PermissionService,
     walked: &Path,
     cwd: Option<&Path>,
     tool: &str,
 ) -> bool {
-    let resolved = match std::fs::canonicalize(walked) {
-        Ok(resolved) => resolved,
-        // An entry that does not exist is judged as walked: there is nothing to enter.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let spellings = walk_entry_spellings(walked, None, cwd);
-            return walk_permissions(tool).iter().any(|permission| {
-                service.decide_walked(permission, &spellings, None) == Action::Deny
-            });
-        }
-        // Any other failure is an unknown identity: fail closed.
-        Err(_) => return true,
-    };
-    let spellings = walk_entry_spellings(walked, Some(&resolved), cwd);
-    let canonical = canonical_identity(&resolved);
+    // A missing or unreadable entry is judged as walked.
+    let resolved = std::fs::canonicalize(walked).ok();
+    let spellings = walk_entry_spellings(walked, resolved.as_deref(), cwd);
+    let canonical = resolved.as_deref().map(canonical_identity);
     walk_permissions(tool).iter().any(|permission| {
-        service.decide_walked(permission, &spellings, Some(&canonical)) == Action::Deny
+        service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
     })
 }
 
@@ -194,30 +180,4 @@ fn volume_folds_case(path: &Path) -> bool {
         return identity == other;
     }
     false
-}
-
-#[cfg(test)]
-mod fail_closed_tests {
-    use super::*;
-
-    /// senpi#7796 (ledger row 153) review: an entry whose identity cannot be resolved is left out even when
-    /// no rule would match its spelling, so a link into a denied directory is refused rather than walked.
-    #[test]
-    fn an_unresolvable_entry_is_excluded_before_any_rule_is_consulted() {
-        let service = PermissionService::new(
-            Vec::new(),
-            Vec::new(),
-            crate::events::PermissionEventEmitter::default(),
-        );
-        // A path under a directory that is not a directory: canonicalize fails with NotADirectory, which is
-        // not NotFound, so the answer is a deny regardless of the rules.
-        let dir = tempfile::tempdir().expect("dir");
-        let file = dir.path().join("plain.txt");
-        std::fs::write(&file, "x").expect("write");
-        let through_a_file = file.join("child");
-        assert!(
-            excludes(&service, &through_a_file, None, "read"),
-            "an identity that cannot be proven is excluded"
-        );
-    }
 }

@@ -766,15 +766,6 @@ fn admit_input(
             "input the user submitted in this terminal has not reached the runtime yet, so nothing was delivered",
             "retry once that input was taken",
         ),
-        // senpi#7890: a reserved start that found the session busy delivered nothing, and its sender sends
-        // again once the session is idle.
-        "busy" => refusal(
-            id,
-            kind,
-            "busy",
-            "the session is busy, so the reserved turn was not started and nothing was delivered",
-            "send it again once the session is idle",
-        ),
         _ => refusal(
             id,
             kind,

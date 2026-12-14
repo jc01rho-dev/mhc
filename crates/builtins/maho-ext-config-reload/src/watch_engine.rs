@@ -583,15 +583,7 @@ fn scan_entry(
         Err(error) if is_not_found(absolute, &error) => return Ok(()),
         Err(error) => return Err(error),
     };
-    // senpi#7796: a symlinked `models.json`/`settings.json[c]`/`keybindings.json` in the agent dir is
-    // followed to its regular-file target and watched there, so a changed target (or a replaced link)
-    // reloads like the file itself would. Only a file target is followed: a link to a directory or a
-    // dangling link stays unwatched, as before.
     if entry.is_symlink() {
-        let target_is_file = std::fs::metadata(absolute).is_ok_and(|target| target.is_file());
-        if target_is_file {
-            result.hashes.insert(absolute.into(), hash_file(absolute)?);
-        }
         return Ok(());
     }
     if entry.is_file() {
@@ -618,15 +610,14 @@ fn scan_entry(
     result.scanned_directories.insert(absolute.into());
     for child in std::fs::read_dir(absolute)? {
         let child = child?;
-        if child.file_name() == "node_modules" || child.file_name() == ".git" {
+        if child.file_type()?.is_symlink()
+            || child.file_name() == "node_modules"
+            || child.file_name() == ".git"
+        {
             continue;
         }
         let child_relative = relative.join(child.file_name());
-        // senpi#7796: a symlink is not skipped outright - scan_entry follows a file link to its regular
-        // target (and leaves a directory or dangling link unwatched), so the follow applies to a link
-        // found inside a watched directory too, not only to a target that is itself the root.
-        if !child.file_type()?.is_symlink()
-            && child.file_type()?.is_dir()
+        if child.file_type()?.is_dir()
             && child.file_name().to_string_lossy().starts_with('.')
             && !explicitly_allowed(target, &child_relative)
         {

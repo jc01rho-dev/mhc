@@ -25940,18 +25940,6 @@ impl crate::extensions::session_control_types::SessionControlActions for Session
             .map(|session| session.external_admission.gate(&json!({})))
             .unwrap_or_else(|error| json!({"can_admit":false,"hold_reason":error}))
     }
-    fn reserve_turns_through(&self, epoch: Value) -> Result<(), String> {
-        let epoch = crate::turn_epochs::turn_epoch_argument("epoch", &epoch)?;
-        self.session()?
-            .external_admission
-            .reserve_turns_through(epoch);
-        Ok(())
-    }
-    fn restore_turn_epoch(&self, epoch: Value) -> Result<(), String> {
-        let epoch = crate::turn_epochs::turn_epoch_argument("epoch", &epoch)?;
-        self.session()?.external_admission.restore_turn_epoch(epoch);
-        Ok(())
-    }
     fn admit_external_message(&self, input: Value) -> Result<Value, String> {
         self.session()?.admit_external_message(&input, &json!({}))
     }
