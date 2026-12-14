@@ -181,9 +181,7 @@ fn parse_lstart_epoch_ms(text: &str) -> Option<u64> {
 /// pid 1, this process and every ancestor of it: never a target, whatever ppid the table claims for them.
 fn protected_pids(table: &ProcessTable) -> std::collections::BTreeSet<u32> {
     let mut protected = std::collections::BTreeSet::from([1_u32, std::process::id()]);
-    let mut pid = table
-        .get(&std::process::id())
-        .and_then(|row| Some(row.ppid));
+    let mut pid = table.get(&std::process::id()).map(|row| row.ppid);
     while let Some(ppid) = pid {
         if !protected.insert(ppid) {
             break;
