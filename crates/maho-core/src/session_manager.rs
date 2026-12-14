@@ -1863,9 +1863,16 @@ impl SessionManager {
             self.resident_store.absorb(&staging);
             if migrate_to_current_version(&mut self.file_entries) {
                 self.rewrite_file();
+                // The migration rewrote the mirror as the whole history, so trimming below is free to
+                // fold it again; nothing is missing from the mirror while `mirror_trimmed` is false.
             }
             self.build_index();
             self.flushed = true;
+            // senpi#7762: the history before the latest compaction is only ever read through a
+            // whole-history read, so an open folds it into one stub-sized mirror now instead of keeping
+            // every pre-compaction entry of a long session resident. The same trim a live compaction
+            // applies, applied to the file's own last compaction.
+            self.trim_mirror_at_load();
         } else {
             // A caller-chosen id (or the id the file name carries) is already held in the caller's own
             // records: the file has to answer to it now, or a reopen before the first reply would mint another.
@@ -2739,8 +2746,51 @@ impl SessionManager {
         if !self.persist || !self.flushed {
             return;
         }
-        let first_kept_entry_id = compaction.get("firstKeptEntryId").and_then(Value::as_str);
-        let compaction_id = compaction.get("id").and_then(Value::as_str);
+        let first_kept_entry_id = compaction
+            .get("firstKeptEntryId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let compaction_id = compaction
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.trim_mirror_to(first_kept_entry_id.as_deref(), compaction_id.as_deref());
+    }
+
+    /// Trims the mirror to the window a *loaded* file's last compaction already declared (senpi#7762).
+    ///
+    /// A load reads the whole file, so without this a reopen of a long session holds every pre-compaction
+    /// entry until the next compaction happens. Only the newest compaction is honoured: the window it
+    /// declares is what every later read uses, so an older one would only keep extra entries resident.
+    fn trim_mirror_at_load(&mut self) {
+        if !self.persist || !self.flushed || self.mirror_trimmed {
+            return;
+        }
+        let last_compaction = self
+            .file_entries
+            .iter()
+            .filter(|entry| entry_type(entry) == "compaction")
+            .next_back()
+            .cloned();
+        let Some(compaction) = last_compaction else {
+            return;
+        };
+        let first_kept_entry_id = compaction
+            .get("firstKeptEntryId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let compaction_id = compaction
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        self.trim_mirror_to(first_kept_entry_id.as_deref(), compaction_id.as_deref());
+    }
+
+    /// The one trim both a live compaction and a load apply: the mirror becomes the file header, the
+    /// bookkeeping entries before the window and the window itself, re-parented as one linear history.
+    /// A window that does not resolve leaves the mirror whole, so a malformed compaction keeps the load
+    /// conservative rather than dropping entries.
+    fn trim_mirror_to(&mut self, first_kept_entry_id: Option<&str>, compaction_id: Option<&str>) {
         let position = |id: Option<&str>| {
             self.file_entries
                 .iter()
@@ -6139,6 +6189,77 @@ mod tests {
             .expect("reload trimmed history");
         assert_eq!(manager.leaf_id(), Some(first_id.as_str()));
         assert_eq!(manager.file_entries.len(), 7);
+    }
+
+    // senpi#7762: opening a long session folds the history before its latest compaction into the same
+    // trimmed mirror a live compaction produces, instead of keeping every pre-compaction entry resident.
+    // The whole history must stay readable exactly as before — that is the property the trim may not buy.
+    #[test]
+    fn a_reopen_trims_the_history_before_the_latest_compaction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        for turn in 0..20 {
+            writer.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+        }
+        let kept =
+            writer.append_message(json!({ "role": "user", "content": "kept", "timestamp": 99 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        writer.append_compaction("digest", &kept_id, 10, None, None, None);
+        let after =
+            writer.append_message(json!({ "role": "user", "content": "after", "timestamp": 100 }));
+        let after_id = after["id"].as_str().expect("after id").to_owned();
+        let path = writer.session_file().expect("session file").to_owned();
+        let live_entries = writer.entries();
+        let live_context = writer.build_context(Some(&after_id)).messages.len();
+        let live_mirror = writer.file_entries.clone();
+        drop(writer);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+
+        // Given a session whose file holds a compaction, reopening keeps only the post-compaction window.
+        assert!(
+            reopened.mirror_trimmed,
+            "a load honours the compaction already in the file"
+        );
+        assert_eq!(reopened.file_entries, live_mirror);
+        assert_eq!(reopened.trimmed_entry_count, live_entries.len());
+        // Then the whole history is still readable, entry by entry and as a context.
+        assert_eq!(reopened.entries(), live_entries);
+        assert_eq!(
+            reopened.build_context(Some(&after_id)).messages.len(),
+            live_context
+        );
+        let first_id = live_entries[0]["id"].as_str().expect("first id").to_owned();
+        assert_eq!(
+            reopened.entry(&first_id).expect("trimmed entry")["message"]["content"],
+            "turn 0"
+        );
+    }
+
+    // The trim is the compaction's own window, so a session that never compacted keeps its whole mirror:
+    // a load must not invent a trim where the file declares none.
+    #[test]
+    fn a_reopen_without_a_compaction_keeps_the_whole_mirror() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        for turn in 0..5 {
+            writer.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+        }
+        let path = writer.session_file().expect("session file").to_owned();
+        let whole = writer.entries();
+        drop(writer);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+
+        assert!(!reopened.mirror_trimmed);
+        assert_eq!(reopened.file_entries.len(), whole.len() + 1);
+        assert_eq!(reopened.entries(), whole);
     }
 
     #[test]
