@@ -107,6 +107,7 @@ mod tests {
     ) -> bool {
         let event = ToolResultEvent {
             tool_call_id: "write-test".into(),
+            parent_tool_call_id: None,
             tool_name: "write".into(),
             input: json!({"path": path}),
             content: vec![ToolContent::text("written")],

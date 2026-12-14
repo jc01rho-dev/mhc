@@ -48,7 +48,8 @@ pub use files::automount_realpath::{
 };
 pub use files::automount_trigger::{
     AutomountTriggerGuard, AutomountTriggerLookup, ReadMountViewFn, answer_automount_triggers_from,
-    automount_trigger_path, create_automount_trigger_lookup, realpath_under_automount,
+    automount_trigger_path, automount_trigger_path_sync, create_automount_trigger_lookup,
+    darwin_default_mount_view, default_trigger_view, realpath_under_automount,
 };
 pub use files::bounded_realpath::{
     RESOLUTION_DEADLINE, RESOLUTION_DEADLINE_MS, ResolutionTimedOut,

@@ -162,8 +162,12 @@ fn reconcile_records(
             outcomes.push(outcome(&record.task_id, Resumed, "owned by this process"));
             continue;
         }
+        // A run-paused child waits for its run's Resume (#12080): the sweep below claims and parks
+        // it ahead of any provisional-exit loss (the order `reconcile_legacy_exclusive` keeps), so
+        // a stale provisional exit never settles it here first.
         if record.provisional_exit.is_some()
             && !is_terminal(record.status)
+            && record.status != TaskStatus::Paused
             && !(parent_session_id.is_some_and(|parent| record.parent_session_id != parent)
                 && record.host_pid == Some(context.host_pid))
         {

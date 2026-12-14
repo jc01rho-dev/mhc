@@ -207,6 +207,8 @@ pub fn multi_session_host_capabilities(
         crate::session_move_wire::MOVE_SESSION_INLINE_MAX_BYTES_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_IDENTITY_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_PREPARE_REPOSITORY_CAPABILITY,
+        // ...and refuses a landing file that is already taken, before the release (senpi#6471).
+        crate::session_move_wire::MOVE_SESSION_PREPARE_OCCUPIED_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_STATUS_LANDED_PATH_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_STATUS_LANDING_CAPABILITY,
         SESSION_RELOCATION_CAPABILITY,

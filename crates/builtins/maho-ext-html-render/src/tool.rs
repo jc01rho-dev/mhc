@@ -5,6 +5,7 @@ use maho_ai::types::{ContentBlock, TextContent};
 use maho_ext_api::{ExtensionApi, ExtensionFailure, ToolDefinition, ToolError};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // The same input limit as the desktop's html_render. Images belong as absolute file paths, which are
 // inlined after the check, so the document itself stays small: it travels in the tool call and again in
@@ -138,6 +139,59 @@ fn base36(mut value: u128) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A fresh random suffix for one page file name (two pages written in the same millisecond must not share a
+/// name).
+fn random_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    format!(
+        "{:016x}",
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    )
+}
+
+/// Writes the prepared page under a name no concurrent call shares (senpi#2840): a random suffix plus
+/// `create_new`, so two same-title pages written in the same millisecond land in two files instead of the later
+/// write replacing the earlier one. A name already taken retries with fresh entropy.
+pub async fn write_page_exclusively(
+    dir: &std::path::Path,
+    title: &str,
+    prepared: &str,
+) -> Result<std::path::PathBuf, String> {
+    let safe = safe_name(title);
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis());
+    for _ in 0..8 {
+        let path = dir.join(format!(
+            "{safe}-{}-{}.html",
+            base36(millis),
+            random_suffix()
+        ));
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
+            Ok(mut file) => {
+                use tokio::io::AsyncWriteExt;
+                file.write_all(prepared.as_bytes())
+                    .await
+                    .map_err(|error| error.to_string())?;
+                // The path must not be handed back before its body is durable: a caller that reads it at once
+                // (the `show_html_page` result text, a test) would otherwise race this write and see an empty page.
+                file.flush().await.map_err(|error| error.to_string())?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("no free page file name after 8 attempts".to_owned())
+}
+
 pub fn register_show_html_page_tool(api: &mut ExtensionApi) {
     let mut definition = ToolDefinition::new(
         "show_html_page",
@@ -169,9 +223,7 @@ pub fn register_show_html_page_tool(api: &mut ExtensionApi) {
                 let height = clamp_height(args.get("height").and_then(Value::as_f64).map(|height| height.round() as i64));
                 let dir = ctx.cwd.join(OUTPUT_DIR);
                 tokio::fs::create_dir_all(&dir).await.map_err(|error| fail(error.to_string()))?;
-                let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_millis());
-                let path = dir.join(format!("{}-{}.html", safe_name(title), base36(millis)));
-                tokio::fs::write(&path, prepared).await.map_err(|error| fail(error.to_string()))?;
+                let path = write_page_exclusively(&dir, title, &prepared).await.map_err(fail)?;
                 let path = path.to_string_lossy().into_owned();
                 let rendered_inline = host_renders_page(
                     Some(ctx.get_system_prompt_options().surface),
@@ -215,6 +267,31 @@ mod tests {
             .message;
         assert!(message.contains("1 base64 images make up"));
         assert!(assert_within_input_limit("<p>small</p>").is_ok());
+    }
+
+    #[tokio::test]
+    async fn same_title_pages_written_in_the_same_millisecond_stay_separate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pages = dir.path().join("pages");
+        std::fs::create_dir(&pages).expect("pages");
+
+        let first = write_page_exclusively(&pages, "Same title", "<p>first page</p>")
+            .await
+            .expect("first page");
+        let second = write_page_exclusively(&pages, "Same title", "<p>second page</p>")
+            .await
+            .expect("second page");
+
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("first body"),
+            "<p>first page</p>"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second).expect("second body"),
+            "<p>second page</p>"
+        );
+        assert_eq!(std::fs::read_dir(&pages).expect("read pages").count(), 2);
     }
 
     #[test]
