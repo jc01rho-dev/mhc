@@ -433,8 +433,13 @@ async fn a_bad_schema_keeps_its_sibling_offered_and_refuses_the_bad_tool_on_firs
         context: None,
     })
     .await
-    .expect("execute bad tool refuses");
-    assert_eq!(refused.is_error, Some(true), "{refused:?}");
+    .expect("a refusal is a result, not a thrown error");
+    // A refusal carries the refused call in `details.error` (kind `schema_changed`) and is not an `isError` tool
+    // result; 4191-modern-schema-validation asserts the same shape one test over.
+    let details = refused.details.clone().expect("refusal details");
+    assert_eq!(details["error"]["kind"], "schema_changed", "{refused:?}");
+    assert_eq!(details["error"]["tool"], "bad_tool", "{refused:?}");
+    assert_eq!(details["error"]["server"], "fixture", "{refused:?}");
     assert!(
         !peer.requests.lock().unwrap().iter().any(|request| {
             request["method"] == "tools/call" && request["params"]["name"] == "bad_tool"

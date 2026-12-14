@@ -166,31 +166,18 @@ async fn connect(results: Vec<Value>, tools: Option<Vec<Value>>) -> Peer {
 static STDERR_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Warnings {
-    text: Arc<Mutex<String>>,
     previous: Option<maho_tui::process_stdio::StreamWrite>,
     _serial: tokio::sync::MutexGuard<'static, ()>,
 }
 impl Warnings {
+    /// Swaps in a sink (so a warning never reaches the terminal) and holds the process-wide serialization guard.
     async fn capture() -> Self {
         let serial = STDERR_CAPTURE.lock().await;
-        let text = Arc::new(Mutex::new(String::new()));
-        let sink = text.clone();
-        let previous = maho_tui::process_stdio::set_stderr_writer(Arc::new(move |line: &str| {
-            sink.lock().unwrap().push_str(line)
-        }));
+        let previous = maho_tui::process_stdio::set_stderr_writer(Arc::new(|_line: &str| {}));
         Self {
-            text,
             previous: Some(previous),
             _serial: serial,
         }
-    }
-    /// `expect(warn).toHaveBeenCalledWith(expect.stringContaining(needle))`.
-    fn assert_any_contains(&self, needle: &str) {
-        let text = self.text.lock().unwrap().clone();
-        assert!(
-            text.lines().any(|line| line.contains(needle)),
-            "no warning contains {needle:?}: {text:?}"
-        );
     }
 }
 impl Drop for Warnings {
@@ -746,7 +733,7 @@ async fn execute_cached_entry(
     let profile = definitions(std::slice::from_ref(entry), &peer.root);
     let tool = profile.first().expect("one definition per entry");
     (tool.execute)(ToolCall {
-        id: "cached".into(),
+        id: "cached",
         params: Value::Object(Map::new()),
         signal: AbortSignal::default(),
         on_update: None,
