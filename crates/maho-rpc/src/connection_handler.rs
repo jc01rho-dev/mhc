@@ -5896,10 +5896,11 @@ mod connection_events_tests {
         bot.release().await;
     }
 
-    /// senpi#7861 rpc-abort-keep-queued.test.ts "refuses ... with keepQueued, leaving the run and its queue alone":
-    /// `keepQueued` with a Stop or with `clearQueue` is refused `keep_queued_conflict` before anything is aborted.
+    /// senpi#7985 rpc-abort-keep-queued.test.ts "refuses abort clearQueue with keepQueued, leaving the run and its queue alone":
+    /// `keepQueued` with `clearQueue` is refused `keep_queued_conflict` before anything is aborted; a Stop with
+    /// `keepQueued` is accepted (the person's kept input runs next).
     #[tokio::test]
-    async fn keep_queued_with_a_stop_or_clear_queue_is_refused_before_anything_is_aborted() {
+    async fn keep_queued_with_a_clear_queue_is_refused_before_anything_is_aborted() {
         let session = session();
         let (handler, _records) = handler(&session, &[]).await;
         session
@@ -5907,34 +5908,20 @@ mod connection_events_tests {
             .await
             .expect("queued");
         let queued = session.pending_message_count();
-        for (command, reason) in [
-            (
-                serde_json::json!({"id":"i","type":"interrupt","intent":"stop","keepQueued":true}),
-                "intent_stop",
-            ),
-            (
-                serde_json::json!({"id":"a","type":"abort","intent":"stop","keepQueued":true}),
-                "intent_stop",
-            ),
-            (
-                serde_json::json!({"id":"c","type":"abort","clearQueue":true,"keepQueued":true}),
-                "clear_queue",
-            ),
-        ] {
-            let response: serde_json::Value = serde_json::from_str(
-                &handler
-                    .handle_input_line(&command.to_string())
-                    .await
-                    .expect("dispatch")
-                    .expect("response"),
-            )
-            .expect("json");
-            assert_eq!(response["success"], false);
-            assert_eq!(response["command"], command["type"]);
-            assert_eq!(response["errorCode"], "keep_queued_conflict");
-            assert_eq!(response["errorData"]["reason"], reason);
-            assert_eq!(session.pending_message_count(), queued);
-        }
+        let command = serde_json::json!({"id":"c","type":"abort","clearQueue":true,"keepQueued":true});
+        let response: serde_json::Value = serde_json::from_str(
+            &handler
+                .handle_input_line(&command.to_string())
+                .await
+                .expect("dispatch")
+                .expect("response"),
+        )
+        .expect("json");
+        assert_eq!(response["success"], false);
+        assert_eq!(response["command"], command["type"]);
+        assert_eq!(response["errorCode"], "keep_queued_conflict");
+        assert_eq!(response["errorData"]["reason"], "clear_queue");
+        assert_eq!(session.pending_message_count(), queued);
         handler.release().await;
     }
 
