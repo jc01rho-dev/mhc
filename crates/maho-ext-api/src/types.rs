@@ -571,6 +571,48 @@ pub type ReadClassifier =
     Arc<dyn Fn(&Path, &Path) -> Option<CompactReadClassification> + Send + Sync>;
 pub type ExtensionRpcRequestHandler =
     Arc<dyn Fn(JsonValue) -> ExtensionFuture<'static, JsonValue> + Send + Sync>;
+/// How far an observable read's answer reaches (senpi#7107 `ExtensionRpcObserveScope`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionRpcObserveScope {
+    /// The answer is the same from every session of this host, so a read that names no session may ask it.
+    Device,
+    /// The answer depends on the session that gives it, so the read must name that session.
+    Session,
+}
+impl ExtensionRpcObserveScope {
+    /// The wire word (`"device"` / `"session"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Session => "session",
+        }
+    }
+}
+/// The two codes an observable read refuses with (senpi `ObservableReadRefusal`).
+pub const OBSERVABLE_UNKNOWN_REQUEST: &str = "unknown_observable_request";
+pub const OBSERVABLE_AMBIGUOUS_REQUEST: &str = "ambiguous_observable_request";
+/// What `read_extension_state` answers when no loaded session with a bound extension runner can give the read; the
+/// host never loads or reopens a session for it (senpi `extension_runtime_unavailable`).
+pub const EXTENSION_RUNTIME_UNAVAILABLE: &str = "extension_runtime_unavailable";
+/// The typed refusal of `read_extension_state`: a handler that was not registered as observable is refused
+/// exactly like an unknown name, so the read cannot be used to find the handlers only `extension_request`
+/// reaches (senpi#7107). `ambiguous` is a `session`-scoped handler asked without a named session.
+pub fn observable_read_refusal(name: &str, ambiguous: bool) -> ExtensionFailure {
+    let (code, message) = if ambiguous {
+        (
+            OBSERVABLE_AMBIGUOUS_REQUEST,
+            format!("{name} answers for one session; name the session to read it"),
+        )
+    } else {
+        (
+            OBSERVABLE_UNKNOWN_REQUEST,
+            format!("No extension answers {name} as an observable read"),
+        )
+    };
+    let mut failure = ExtensionFailure::new(message);
+    failure.code = Some(code.into());
+    failure
+}
 pub type ProviderStream = Arc<
     dyn Fn(
             &Model,
@@ -1848,6 +1890,10 @@ pub trait ExtensionContextActions: Send + Sync {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         None
     }
+    /// senpi `getSessionGrants` (senpi#7944): the session's grant policy verbatim; `None` is unrestricted.
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        None
+    }
     /// senpi: the shell environment a kernel child of this session gets, with the kill-guard layer for this
     /// session's own agent dir already applied; `Err` refuses the layer instead of starting unguarded (senpi#7311).
     fn get_kill_guard_session_env(
@@ -2800,6 +2846,13 @@ impl ExtensionContext {
             None => false,
         })
     }
+    /// senpi `ctx.session.grants` (senpi#7944): the session's grant policy verbatim; `None` is unrestricted.
+    /// A fresh copy on every read, so an extension cannot mutate the session's policy.
+    pub fn session_grants(
+        &self,
+    ) -> Result<Option<std::collections::BTreeSet<String>>, ExtensionFailure> {
+        Ok(self.actions()?.get_session_grants())
+    }
     pub fn get_pause_state(&self) -> Result<JsonValue, ExtensionFailure> {
         Ok(self.actions()?.get_pause_state())
     }
@@ -3343,6 +3396,9 @@ pub struct SetActiveToolsOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionHandlerOptions {
     pub preview_safe: bool,
+    /// senpi `{ policySafe: true }` (senpi#7944): without the `extensions.prompt` grant, only a policy-safe
+    /// handler's system-prompt change is kept; every handler still runs.
+    pub policy_safe: bool,
     pub mutates_messages: Option<bool>,
     /// Exact tool names a `tool_call` or `tool_result` handler serves (senpi `ToolHookOptions.tools`).
     /// `None` observes every call; calls to other tools skip the handler without building its context or
@@ -5331,6 +5387,10 @@ pub struct LoadedExtension {
     pub native_tool_search_injection_failure_sources: Vec<NativeToolSearchInjectionFailureSource>,
     pub markdown_transformer: Option<MarkdownTransformer>,
     pub rpc_handlers: BTreeMap<String, ExtensionRpcRequestHandler>,
+    /// The handlers registered as observable reads, by name, with the scope they answer over (senpi#7107
+    /// `LoadedExtension.rpcObserveScopes`). A name here is also in `rpc_handlers`: `observe` only widens
+    /// which callers may reach it.
+    pub rpc_observe_scopes: BTreeMap<String, ExtensionRpcObserveScope>,
     pub command_context_handlers: BTreeMap<String, CommandContextHandler>,
     pub command_argument_completions: BTreeMap<String, CommandArgumentCompletions>,
     pub tool_renderers: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>,
@@ -5366,6 +5426,7 @@ impl LoadedExtension {
             native_tool_search_injection_failure_sources: Vec::new(),
             markdown_transformer: None,
             rpc_handlers: BTreeMap::new(),
+            rpc_observe_scopes: BTreeMap::new(),
             command_context_handlers: BTreeMap::new(),
             command_argument_completions: BTreeMap::new(),
             tool_renderers: BTreeMap::new(),
@@ -5397,6 +5458,7 @@ struct RuntimeState {
     live_shortcuts: BTreeMap<String, BTreeMap<String, ExtensionShortcut>>,
     live_markdown_transformers: BTreeMap<String, MarkdownTransformer>,
     live_rpc_handlers: BTreeMap<String, BTreeMap<String, ExtensionRpcRequestHandler>>,
+    live_rpc_observe_scopes: BTreeMap<String, BTreeMap<String, ExtensionRpcObserveScope>>,
     live_flags: BTreeMap<String, Vec<ExtensionFlag>>,
     live_tools: BTreeMap<String, Vec<RegisteredTool>>,
     live_mcp_servers: BTreeMap<String, Vec<RegisteredMcpServerDeclaration>>,
@@ -5788,6 +5850,7 @@ impl ExtensionRuntime {
         state.live_shortcuts.clear();
         state.live_markdown_transformers.clear();
         state.live_rpc_handlers.clear();
+        state.live_rpc_observe_scopes.clear();
         state.live_flags.clear();
         state.live_tools.clear();
         state.live_tool_renderers.clear();
@@ -5927,6 +5990,19 @@ impl ExtensionRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .live_rpc_handlers
+            .get(path)
+            .cloned()
+    }
+    /// The observe scopes a live extension published, by handler name (senpi#7107); `None` when the
+    /// extension published no live registrations.
+    pub fn live_rpc_observe_scopes(
+        &self,
+        path: &str,
+    ) -> Option<BTreeMap<String, ExtensionRpcObserveScope>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_rpc_observe_scopes
             .get(path)
             .cloned()
     }
@@ -6506,6 +6582,16 @@ impl ExtensionApi {
         name: &str,
         handler: ExtensionRpcRequestHandler,
     ) -> Result<(), ExtensionFailure> {
+        self.rpc_handle_with_observe(name, handler, None)
+    }
+    /// `pi.rpc.handle(name, handler, { observe })` (senpi#7107): a handler registered with an observe scope
+    /// is also reachable by `read_extension_state`, a session-less read that calls it with no request context.
+    pub fn rpc_handle_with_observe(
+        &mut self,
+        name: &str,
+        handler: ExtensionRpcRequestHandler,
+        observe: Option<ExtensionRpcObserveScope>,
+    ) -> Result<(), ExtensionFailure> {
         self.runtime.assert_active()?;
         let name = name.trim();
         if name.is_empty() {
@@ -6519,6 +6605,11 @@ impl ExtensionApi {
             )));
         }
         self.registered.rpc_handlers.insert(name.into(), handler);
+        if let Some(scope) = observe {
+            self.registered
+                .rpc_observe_scopes
+                .insert(name.into(), scope);
+        }
         if self
             .runtime
             .registration_pending
@@ -6526,14 +6617,23 @@ impl ExtensionApi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_none()
         {
-            self.runtime
+            let mut state = self
+                .runtime
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
                 .live_rpc_handlers
                 .entry(self.registered.identity.path.clone())
                 .or_default()
                 .extend(self.registered.rpc_handlers.clone());
+            // The scopes publish alongside, whether or not this call set one: an earlier observable handler of
+            // this extension must not lose its scope when a later plain `rpc_handle` lands.
+            state
+                .live_rpc_observe_scopes
+                .entry(self.registered.identity.path.clone())
+                .or_default()
+                .extend(self.registered.rpc_observe_scopes.clone());
         }
         Ok(())
     }

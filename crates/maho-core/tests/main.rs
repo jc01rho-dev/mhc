@@ -59,6 +59,8 @@ mod sdk_tool_selection;
 mod sdk_tool_updates;
 #[path = "session_brief_pin.rs"]
 mod session_brief_pin;
+#[path = "session_grants.rs"]
+mod session_grants;
 #[path = "session_qa.rs"]
 mod session_qa;
 #[path = "session_repository_identity.rs"]

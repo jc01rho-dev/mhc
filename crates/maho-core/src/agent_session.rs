@@ -773,6 +773,8 @@ struct AgentSessionState {
     /// What this session's callers permit, per use (senpi#7446); a classic launch has no caller but the host.
     telemetry_callers: crate::telemetry_consent::TelemetryCallersVerdict,
     session_env: Option<BTreeMap<String, String>>,
+    /// senpi `_sessionGrants` (`session-grants.ts`): the session policy set; `None` is unrestricted.
+    session_grants: Option<std::collections::BTreeSet<String>>,
     wake_sources: WakeSourceTracker,
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
     shown_high_reasoning_warning_keys: BTreeSet<String>,
@@ -791,6 +793,9 @@ struct AgentSessionState {
     post_compaction_usage_exempt_entries: BTreeSet<String>,
     /// senpi `_overflowRecoveryRungs`: compact-and-retry rungs spent in the current overflow episode.
     overflow_recovery_rungs: u8,
+    /// Why the newest compaction attempt was rejected; read by overflow recovery to climb a rung
+    /// (senpi#8308).
+    last_compaction_rejection_cause: Option<maho_ext_api::CompactionRejectionCause>,
     /// senpi `_compactionSkippedTooSmall`: the last overflow compaction found nothing to compact.
     compaction_skipped_too_small: bool,
     /// A compaction handoff is still running its `on_complete` callback: the transcript is already
@@ -1265,6 +1270,17 @@ pub struct AgentSessionInner {
     model_registry: ModelRegistry,
     state: Mutex<AgentSessionState>,
     extension_runner: tokio::sync::Mutex<Option<ExtensionRunner>>,
+    /// The bound runner's tool-call work tracker, kept beside the runner so the settle wait reads it
+    /// without the runner lock (senpi#5470).
+    tool_call_work: Mutex<Option<maho_ext_host::tool_call_work::ToolCallWork>>,
+    /// A run ended with tool-call extension work still running: its terminal lifecycle record waits until
+    /// that work settles or the settle deadline passes (senpi#5470). Holds the run's hold generation, 0 when
+    /// nothing is held, so a later run's hold is never released by an earlier run's settle.
+    lifecycle_awaits_tool_call_work: AtomicU64,
+    lifecycle_tool_call_work_generation: AtomicU64,
+    /// Turns true once the newest run's hold released and its record landed, so idle waits on that settle
+    /// (one deadline, counted from the run's end) instead of starting its own.
+    lifecycle_tool_call_work_released: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     boundary_context_changed: AtomicBool,
     /// Bumped each time a runner is installed, so a renderer snapshot keyed on it (with the
     /// runtime's tool generation) is rebuilt only when the bound runner or its tools change.
@@ -3161,6 +3177,13 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session().ok()?.session_env()
     }
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        // `None` reads as unrestricted, so a session that is gone must not answer it: no grant holds.
+        self.session().map_or_else(
+            |_| Some(std::collections::BTreeSet::new()),
+            |session| session.session_grants(),
+        )
+    }
     fn get_kill_guard_session_env(
         &self,
         base: &BTreeMap<String, String>,
@@ -4706,6 +4729,20 @@ type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 /// pause or held command refuses it.
 type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// What one release actually did (senpi#7104): the caller reports only these, so a refusal recorded after an
+/// admission cannot rewrite an admitted turn as not started, and notices are counted as delivered, not captured.
+struct ResumeOutcome {
+    admitted: bool,
+    delivered_notices: usize,
+    delivered_inputs: usize,
+}
+
+impl ResumeOutcome {
+    fn held_inputs_delivered(&self) -> bool {
+        self.delivered_inputs > 0
+    }
+}
+
 /// Clears a held-input resume guard on drop, but only while the slot still holds this delivery's token: a
 /// newer guarded delivery that replaced it is never cleared by an older one's exit (senpi#7104).
 struct HeldInputGuardClear {
@@ -4999,6 +5036,7 @@ impl AgentSession {
             browser_engine: None,
             telemetry_callers: host_only_telemetry(),
             session_env: None,
+            session_grants: None,
             wake_sources: WakeSourceTracker::default(),
             security_notices: Default::default(),
             shown_high_reasoning_warning_keys: BTreeSet::new(),
@@ -5017,6 +5055,7 @@ impl AgentSession {
             session_stats_cache: None,
             context_usage_cache: None,
             overflow_recovery_rungs: 0,
+            last_compaction_rejection_cause: None,
             compaction_skipped_too_small: false,
             compaction_handoff_pending: false,
             messages_awaiting_persistence: Vec::new(),
@@ -5154,6 +5193,10 @@ impl AgentSession {
                 model_registry,
                 state: Mutex::new(state),
                 extension_runner: tokio::sync::Mutex::new(None),
+                tool_call_work: Mutex::new(None),
+                lifecycle_awaits_tool_call_work: AtomicU64::new(0),
+                lifecycle_tool_call_work_generation: AtomicU64::new(0),
+                lifecycle_tool_call_work_released: Mutex::new(None),
                 boundary_context_changed: AtomicBool::new(false),
                 extension_runner_epoch: AtomicU64::new(0),
                 handler_turn_scope: Arc::new(AtomicU64::new(0)),
@@ -5863,6 +5906,7 @@ impl AgentSession {
 
             lock(&self.lifecycle).run_active = false;
             lock(&self.lifecycle_activity).clear();
+            self.hold_lifecycle_for_tool_call_work();
             let last = boundary
                 .messages
                 .iter()
@@ -6922,7 +6966,9 @@ impl AgentSession {
             human.clear();
         }
         waits["human"] = json!(human);
-        let running = facts.running || self.external_admission.has_input_work();
+        let running = facts.running
+            || self.external_admission.has_input_work()
+            || self.lifecycle_awaits_tool_call_work.load(Ordering::SeqCst) != 0;
         let own = children.reports().into_iter().find(|r| {
             r["childSessionId"] == self.session_id() && ledger.current["taskId"] == r["taskId"]
         });
@@ -7192,18 +7238,23 @@ impl AgentSession {
     }
 
     pub async fn deliver_held_inputs(&self) -> Result<(), String> {
-        self.deliver_held_inputs_guarded(None).await
+        self.deliver_held_inputs_guarded(None).await.map(|_| ())
     }
 
     /// `deliver_held_inputs` for a peer's guarded resume (senpi#7104): the guard is asked again right before the
     /// turn that carries the held input is started, so a Stop or pause that landed during the release refuses it and
     /// the input stays held.
-    async fn deliver_held_inputs_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
-        if self.held_inputs().is_empty() {
-            return Ok(());
+    /// Returns how many held inputs it handed to delivery: 0 when none were held or the guard refused.
+    async fn deliver_held_inputs_guarded(
+        &self,
+        guard: Option<ResumeGuard>,
+    ) -> Result<usize, String> {
+        let held = self.held_inputs().len();
+        if held == 0 {
+            return Ok(0);
         }
         if guard.as_ref().is_some_and(|guard| !guard()) {
-            return Ok(());
+            return Ok(0);
         }
         // An unguarded delivery leaves an in-flight guarded resume's slot untouched, so its final admission
         // still asks the guard. A guarded one installs under its token and clears only its own slot, through
@@ -7233,7 +7284,8 @@ impl AgentSession {
                 deliver_as: None,
             },
         ))
-        .await
+        .await?;
+        Ok(held)
     }
 
     pub fn hold_input(&self, input: Value) -> Result<Value, String> {
@@ -7533,17 +7585,26 @@ impl AgentSession {
         if report_human_input {
             self.human_input_admitted(HumanInputKind::Resume);
         }
-        let notices = self.paused_notice_count();
-        let inputs = self.paused_held_input_count();
-        self.resume_session_guarded(guard).await?;
-        if let Some(reason) = *lock(&refusal) {
-            // A refusal after the release began: the hold was kept (`abandon_release`), nothing was delivered.
-            let mut answer = idle;
-            answer["reason"] = reason.into();
-            answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
-            return Ok(answer);
+        let guarded = guard.is_some();
+        let outcome = self.resume_session_guarded(guard).await?;
+        if !outcome.admitted && !outcome.held_inputs_delivered() {
+            // Nothing was admitted, so the refusal wins; the receipt is not persisted, since a persisted
+            // answer would replay as a resume that happened.
+            if let Some(reason) = *lock(&refusal) {
+                let mut answer = idle.clone();
+                answer["reason"] = reason.into();
+                answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+                return Ok(answer);
+            }
+            if guarded && let Some(reason) = self.guarded_resume_refusal(request, seq) {
+                let mut answer = idle.clone();
+                answer["reason"] = reason.into();
+                answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+                return Ok(answer);
+            }
         }
-        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":notices>0||inputs>0,"deliveredNotices":notices,"deliveredHeldInputs":inputs});
+        let turn_started = outcome.admitted || outcome.held_inputs_delivered();
+        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":turn_started,"deliveredNotices":outcome.delivered_notices,"deliveredHeldInputs":outcome.delivered_inputs});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
                 manager.append_custom(
@@ -7613,29 +7674,45 @@ impl AgentSession {
         // it reports the human input itself. `begin_resume` reports once for its own request and calls
         // `resume_session_guarded` directly, so the report is never doubled.
         self.human_input_admitted(HumanInputKind::Resume);
-        self.resume_session_guarded(None).await
+        self.resume_session_guarded(None).await.map(|_| ())
     }
 
     /// `resume_session` for a peer's guarded resume (senpi#7104): `guard` is asked again where the released wake is
-    /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing.
-    async fn resume_session_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
+    /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing. Returns what
+    /// the release actually did: whether any wake reached final admission, how many notices it delivered, and
+    /// how many held inputs it handed over afterwards.
+    async fn resume_session_guarded(
+        &self,
+        guard: Option<ResumeGuard>,
+    ) -> Result<ResumeOutcome, String> {
         let mut hold =
             crate::engine_turn_hold::SharedEngineTurnHold(Arc::clone(&self.engine_turn_hold));
         let sender = self.clone();
         let announcer = self.clone();
         let admitted = guard.clone();
         let refused = guard.clone();
+        let delivered_notices_cell = Arc::new(std::sync::Mutex::new(0usize));
+        let notices_cell = Arc::clone(&delivered_notices_cell);
         let guard_refused = move || refused.as_ref().is_some_and(|guard| !guard());
-        self.engine_turn_release
+        let resume_result = self
+            .engine_turn_release
             .resume(
                 &mut hold,
                 move |message, source, notice_ids| {
                     let session = sender.clone();
                     let guard = admitted.clone();
+                    let cell = Arc::clone(&notices_cell);
+                    let count = notice_ids.len();
                     async move {
-                        session
+                        let delivered = session
                             .send_released_wake(message, source, notice_ids, guard)
-                            .await
+                            .await;
+                        if let Ok(true) = delivered
+                            && let Ok(mut total) = cell.lock()
+                        {
+                            *total += count;
+                        }
+                        delivered
                     }
                 },
                 move |sources| async move { announcer.emit_held_wakes_released(sources).await },
@@ -7643,15 +7720,26 @@ impl AgentSession {
                     .as_ref()
                     .map(|_| &guard_refused as &(dyn Fn() -> bool + Send + Sync)),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
+        resume_result.map_err(|error| error.to_string())?;
+        let delivered_notices = *delivered_notices_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard_refused() {
-            return Ok(());
+            return Ok(ResumeOutcome {
+                admitted: delivered_notices > 0,
+                delivered_notices,
+                delivered_inputs: 0,
+            });
         }
         self.dispatch_hold_changed("resumed").await;
-        self.deliver_held_inputs_guarded(guard).await?;
+        let delivered_inputs = self.deliver_held_inputs_guarded(guard).await?;
         self.refresh_lifecycle();
-        Ok(())
+        Ok(ResumeOutcome {
+            admitted: delivered_notices > 0,
+            delivered_notices,
+            delivered_inputs,
+        })
     }
 
     /// One held wake delivered as a turn. `Ok(true)` once the run settled; `Ok(false)` when it was not
@@ -8193,6 +8281,26 @@ impl AgentSession {
             .into_iter()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// One wake source's last published items, if it holds live work (senpi `WakeSourceTracker.itemsOf`).
+    pub fn wake_source_items(
+        &self,
+        source: &str,
+    ) -> Option<crate::lifecycle_wait_items::WaitSourceItems> {
+        self.state().wake_sources.source_items(source).cloned()
+    }
+
+    /// The session's live background set (senpi#7862): detached eval cells and background bash sessions, the work
+    /// that keeps running after a turn ended (`list_background`, the `background_set` event).
+    pub fn background_set(&self) -> crate::background_set::BackgroundSet {
+        crate::background_set::project_background_set(|source| self.wake_source_items(source))
+    }
+
+    /// senpi `stopAllRunBackgroundJobs`: stops every recorded background job, whichever turn (or none) started it,
+    /// so `interrupt { background: "stop" }` ends the whole set and not only the interrupted turn's jobs.
+    pub async fn stop_all_run_background_jobs(&self) -> maho_ext_api::RunBackgroundStopOutcome {
+        self.run_background_jobs.stop_all().await
     }
     pub fn paused_notice_count(&self) -> usize {
         lock(&self.engine_turn_hold).notice_count()
@@ -10952,6 +11060,8 @@ impl AgentSession {
                 .map_err(|error| {
                     if error == "Compaction rejected: summary-would-overflow" {
                         rejection = Some(maho_ext_api::CompactionRejectionCause::WouldOverflow);
+                        self.state().last_compaction_rejection_cause =
+                            Some(maho_ext_api::CompactionRejectionCause::WouldOverflow);
                     }
                     error
                 })?;
@@ -11179,13 +11289,21 @@ impl AgentSession {
                     .map(str::to_owned)
             });
         let entry = self.with_session_manager_mut(|manager| {
-            manager.append_compaction(
+            // The reply language is read from the context this compaction replaces, before the append trims the
+            // mirror (omo#11527); the append itself reads no history (senpi#8472).
+            let reply_language = crate::compaction_reply_language::compaction_reply_language_fields(
+                &manager.current_context().messages,
+            );
+            manager.append_compaction_with(
                 &result.summary,
                 &result.first_kept_entry_id,
                 result.tokens_before,
-                result.details.clone(),
-                usage,
-                from_hook,
+                crate::session_manager::CompactionEntryExtras {
+                    details: result.details.clone(),
+                    usage,
+                    from_hook,
+                    reply_language: Some(reply_language),
+                },
             )
         });
         if let Some(effort) = latest_configuration_effort
@@ -11841,17 +11959,21 @@ impl AgentSession {
     }
 
     /// The system prompt and tool schemas the next provider request carries ahead of the transcript
-    /// (senpi#3159).
+    /// (senpi#3159). An allowed-tools route also sends declared-but-inactive schemas (senpi#2095);
+    /// count what is sent (senpi#3159).
     pub fn request_prefix(&self) -> crate::compaction::RequestPrefix {
+        let state = self.agent.state();
+        let model = self.model();
+        let context = maho_agent::types::AgentContext {
+            system_prompt: state.system_prompt.clone(),
+            messages: Vec::new(),
+            tools: Some(state.tools().to_vec()),
+            declared_tools: state.declared_tools.clone(),
+        };
+        let (tools, _) = maho_agent::agent_loop::provider_tools(&context, Some(&model));
         crate::compaction::RequestPrefix {
             system_prompt: self.system_prompt(),
-            tools: self
-                .agent
-                .state()
-                .tools()
-                .iter()
-                .map(|tool| tool.tool.clone())
-                .collect(),
+            tools: tools.unwrap_or_default(),
         }
     }
 
@@ -12140,6 +12262,7 @@ impl AgentSession {
         // A new turn admission is a fresh overflow episode, whatever an earlier turn spent: the
         // prompt it admits must reach a compaction, not a stale latch.
         self.state().overflow_recovery_rungs = 0;
+        self.state().last_compaction_rejection_cause = None;
         let keep_recent_tokens_override = self.begin_overflow_recovery_rung();
         let compacted = self
             .compact_for_model_with_retry(
@@ -12151,6 +12274,19 @@ impl AgentSession {
                 keep_recent_tokens_override,
             )
             .await;
+        // A first rung whose kept tail would itself still overflow is the case the second rung exists
+        // for: climb to it now instead of failing the turn, within the same rung bound (senpi#8308).
+        let compacted = if compacted.is_err()
+            && keep_recent_tokens_override.is_none()
+            && self.state().last_compaction_rejection_cause
+                == Some(maho_ext_api::CompactionRejectionCause::WouldOverflow)
+        {
+            self.state().overflow_recovery_rungs = OVERFLOW_RECOVERY_RUNGS;
+            self.compact_for_model_with_retry(None, &model, "overflow", true, false, Some(0))
+                .await
+        } else {
+            compacted
+        };
         if self.is_compaction_delegated() {
             return Ok(true);
         }
@@ -12451,6 +12587,7 @@ impl AgentSession {
                     } else {
                         None
                     };
+                    self.state().last_compaction_rejection_cause = None;
                     let execution = {
                         let _auto = self.begin_auto_compaction();
                         let model = self.model();
@@ -12469,6 +12606,33 @@ impl AgentSession {
                     if self.is_compaction_delegated() {
                         return Ok(());
                     }
+                    // A first rung whose kept tail would itself still overflow is the case the second rung
+                    // exists for: climb to it now instead of failing the turn, within the same rung bound
+                    // (senpi#8308).
+                    let execution = if execution.is_err()
+                        && keep_recent_tokens_override.is_none()
+                        && self.state().last_compaction_rejection_cause
+                            == Some(maho_ext_api::CompactionRejectionCause::WouldOverflow)
+                    {
+                        self.state().overflow_recovery_rungs = OVERFLOW_RECOVERY_RUNGS;
+                        // The second rung is the same auto compaction: it owns prompt admission
+                        // exactly as the first rung did.
+                        let _auto = self.begin_auto_compaction();
+                        let model = self.model();
+                        heap_future(|| {
+                            self.compact_for_model_with_retry(
+                                None,
+                                &model,
+                                "overflow",
+                                will_retry,
+                                false,
+                                Some(0),
+                            )
+                        })
+                        .await
+                    } else {
+                        execution
+                    };
                     if let Err(error) = execution {
                         // senpi blocks the retry when required overflow compaction fails; the too-small flag is
                         // consumed by the next inline (pre-prompt) overflow check.
@@ -13772,8 +13936,23 @@ impl AgentSession {
                     let after: u64 = self.scaled_transcript_tokens(&preview_messages, charge);
                     entries.pop();
                     if after.saturating_add(overhead) <= model.context_window {
-                        self.with_session_manager_mut(|manager| manager.append_compaction(&summary, id, measured as i64,
-                            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None));
+                        // The restored context this slice replaces is the agent's, so its user turns name the reply
+                        // language (omo#11527).
+                        let restored: Vec<Value> = self
+                            .messages()
+                            .iter()
+                            .filter_map(|message| session_message_to_value(message).ok())
+                            .collect();
+                        let reply_language =
+                            crate::compaction_reply_language::compaction_reply_language_fields(
+                                &restored,
+                            );
+                        self.with_session_manager_mut(|manager| manager.append_compaction_with(&summary, id, measured as i64,
+                            crate::session_manager::CompactionEntryExtras {
+                                details: Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})),
+                                reply_language: Some(reply_language),
+                                ..Default::default()
+                            }));
                         let context =
                             self.with_session_manager(|manager| manager.current_context());
                         self.agent.set_messages(
@@ -15768,6 +15947,32 @@ impl AgentSession {
         skills: Vec<crate::skills::Skill>,
         diagnostics: Vec<crate::diagnostics::ResourceDiagnostic>,
     ) {
+        // senpi `grantedResourceLoaderOptions` overrides: a session policy without `skills` / `prompt_templates` lists
+        // none, whatever path supplied it (settings, the host's own `--skill` / `--prompt-template` flags, an
+        // extension's `resources_discover`); every one of those paths ends here.
+        let (skills_held, prompt_templates_held) = {
+            let state = self.state();
+            (
+                crate::session_grants::grant_holds(
+                    state.session_grants.as_ref(),
+                    crate::session_grants::GRANT_SKILLS,
+                ),
+                crate::session_grants::grant_holds(
+                    state.session_grants.as_ref(),
+                    crate::session_grants::GRANT_PROMPT_TEMPLATES,
+                ),
+            )
+        };
+        let (skills, diagnostics) = if skills_held {
+            (skills, diagnostics)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let templates = if prompt_templates_held {
+            templates
+        } else {
+            Vec::new()
+        };
         let security_diagnostics = diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.category.as_deref() == Some("skill-link-blocked"))
@@ -15798,8 +16003,15 @@ impl AgentSession {
     }
 
     /// The CLI/SDK resource inputs every [`Self::load_resources`] pass reuses.
-    pub fn set_resource_loader_inputs(&self, inputs: crate::resource_loader::ResourceLoaderInputs) {
-        self.state().resource_loader_inputs = inputs;
+    pub fn set_resource_loader_inputs(
+        &self,
+        mut inputs: crate::resource_loader::ResourceLoaderInputs,
+    ) {
+        let mut state = self.state();
+        // senpi `grantedResourceLoaderOptions` is spread last: the session's policy withholds whatever the host's
+        // own inputs say, so no later store of them lifts it.
+        crate::session_grants::apply_grants_to_inputs(&mut inputs, state.session_grants.as_ref());
+        state.resource_loader_inputs = inputs;
     }
 
     pub fn resource_loader_inputs(&self) -> crate::resource_loader::ResourceLoaderInputs {
@@ -16370,6 +16582,42 @@ impl AgentSession {
         self.state().session_env.clone()
     }
 
+    /// senpi `getSessionGrants` under `ctx.session.grants`: the session's grant policy verbatim; `None`
+    /// is unrestricted. Set at open from `persona.grants` and never changed afterwards.
+    pub fn session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.state().session_grants.clone()
+    }
+
+    /// Puts the session under a grant policy (`open_session.persona.grants`, senpi#7944): what its grants omit is
+    /// withheld from this call on - the loader flags, whatever an earlier load already listed, and every later
+    /// load whatever path supplies it. A session built with `session_grants` runs under it before its resources
+    /// load; this call is for a runtime that was built without it.
+    pub fn set_session_grants(&self, grants: Option<Vec<String>>) {
+        let held = crate::session_grants::session_grant_set(grants.as_deref());
+        {
+            let mut state = self.state();
+            crate::session_grants::apply_grants_to_inputs(
+                &mut state.resource_loader_inputs,
+                held.as_ref(),
+            );
+            if !crate::session_grants::grant_holds(
+                held.as_ref(),
+                crate::session_grants::GRANT_SKILLS,
+            ) {
+                state.skills.clear();
+                state.skill_diagnostics.clear();
+            }
+            if !crate::session_grants::grant_holds(
+                held.as_ref(),
+                crate::session_grants::GRANT_PROMPT_TEMPLATES,
+            ) {
+                state.prompt_templates.clear();
+            }
+            state.session_grants = held;
+        }
+        self.rebuild_system_prompt();
+    }
+
     pub fn rebuild_system_prompt(&self) {
         let skills = self.state().skills.clone();
         let active = self.get_active_tool_names();
@@ -16840,11 +17088,13 @@ impl AgentSession {
                         &skill.allowed_set.clone().unwrap_or_default(),
                     )
                     .map_err(|error| {
-                        self.accept_security_notice(&serde_json::json!({
-                            "category": "skill-link-blocked",
-                            "message": error.message,
-                            "path": skill.file_path,
-                        }));
+                        if error.is_blocked() {
+                            self.accept_security_notice(&serde_json::json!({
+                                "category": "skill-link-blocked",
+                                "message": error.to_string(),
+                                "path": skill.file_path,
+                            }));
+                        }
                         error.to_string()
                     })
                 } else {
@@ -17914,7 +18164,12 @@ impl AgentSession {
 
     /// senpi `resourceLoader.getAgentsFiles()`: the context files loaded by the last resource load.
     pub fn project_context_files(&self) -> Vec<crate::system_prompt::ContextFile> {
-        if !self.state().context_files_enabled {
+        // The host's own switch, or a session policy without `context.files` (every store of the inputs applies it).
+        let withheld = {
+            let state = self.state();
+            !state.context_files_enabled || state.resource_loader_inputs.no_context_files
+        };
+        if withheld {
             return Vec::new();
         }
         if let Some(files) = self.state().loaded_context_files.clone() {
@@ -20562,6 +20817,7 @@ impl AgentSession {
         }));
         self.state().extension_runner_snapshot = Some(runner.clone());
         self.state().extension_bound_ui = None;
+        *lock(&self.tool_call_work) = Some(runner.tool_call_work.clone());
         *self.extension_runner.lock().await = Some(runner);
         self.extension_runner_epoch.fetch_add(1, Ordering::SeqCst);
         self.apply_extension_bindings().await;
@@ -22159,6 +22415,28 @@ impl AgentSession {
             .await
             .as_ref()
             .is_some_and(|runner| runner.has_rpc_handler(name))
+    }
+
+    /// `read_extension_state` (senpi#7107): an observing read of one extension's state, reaching only a
+    /// handler registered as observable and calling it with no request context. `session_named` is false when
+    /// the host picked this session for the read.
+    pub async fn extension_runner_read_observable(
+        &self,
+        name: &str,
+        data: Value,
+        session_named: bool,
+    ) -> Result<Value, maho_ext_api::ExtensionFailure> {
+        // The runner is copied out in its own statement: chained onto the call, the lock guard would stay alive
+        // until the handler's await ended and every other use of this session's runner would wait behind it.
+        let runner = self.extension_runner.lock().await.clone();
+        let Some(runner) = runner else {
+            let mut unbound = maho_ext_api::ExtensionFailure::new("Extension runner is not bound");
+            unbound.code = Some(maho_ext_api::EXTENSION_RUNTIME_UNAVAILABLE.into());
+            return Err(unbound);
+        };
+        runner
+            .read_observable_state(name, data, session_named)
+            .await
     }
 
     pub async fn loaded_extension_surfaces(&self) -> Vec<Value> {
@@ -24910,6 +25188,76 @@ impl AgentSession {
         self.work_barrier
             .wait_for_settled(|| self.agent.wait_for_idle())
             .await;
+        // What extension work started inside this run's tool calls writes lands before its terminal record (senpi#5470).
+        // A run that ended holding that work already settles it from its end: idle waits for that settle and its
+        // record, under the same deadline. The tracker is read from its own lock, never the runner lock: a
+        // tool_call approval wait may hold that lock past the settle deadline.
+        let released = lock(&self.lifecycle_tool_call_work_released).clone();
+        if let Some(mut released) = released {
+            let _ = released.wait_for(|released| *released).await;
+            return;
+        }
+        let tool_call_work = lock(&self.tool_call_work).clone();
+        if let Some(tool_call_work) = tool_call_work
+            && tool_call_work.pending() > 0
+        {
+            tool_call_work
+                .settled(
+                    maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS,
+                    |_| {},
+                )
+                .await;
+        }
+    }
+
+    /// At a run's end, extension work started inside its tool calls still running holds the run's terminal
+    /// lifecycle record until it settles or the settle deadline passes, then the record lands (senpi#5470).
+    fn hold_lifecycle_for_tool_call_work(&self) {
+        let Some(tool_call_work) = lock(&self.tool_call_work)
+            .clone()
+            .filter(|work| work.pending() > 0)
+        else {
+            self.lifecycle_awaits_tool_call_work
+                .store(0, Ordering::SeqCst);
+            *lock(&self.lifecycle_tool_call_work_released) = None;
+            return;
+        };
+        let generation = self
+            .lifecycle_tool_call_work_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.lifecycle_awaits_tool_call_work
+            .store(generation, Ordering::SeqCst);
+        let (released_tx, released_rx) = tokio::sync::watch::channel(false);
+        *lock(&self.lifecycle_tool_call_work_released) = Some(released_rx);
+        let session = self.clone();
+        tokio::spawn(async move {
+            let logger = session.session_logger.clone();
+            tool_call_work
+                .settled(
+                    maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS,
+                    |pending| {
+                        let mut data = serde_json::Map::new();
+                        data.insert("pending".into(), serde_json::json!(pending));
+                        data.insert(
+                            "timeoutMs".into(),
+                            serde_json::json!(
+                                maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS
+                            ),
+                        );
+                        logger.warn("tool_call_work_settle_timed_out", Some(&data));
+                    },
+                )
+                .await;
+            if session
+                .lifecycle_awaits_tool_call_work
+                .compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                session.refresh_lifecycle();
+            }
+            let _ = released_tx.send(true);
+        });
     }
 
     /// Emit a `session_shutdown` event through the bound extension runner.

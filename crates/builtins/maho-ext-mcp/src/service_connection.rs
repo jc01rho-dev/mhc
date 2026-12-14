@@ -200,6 +200,7 @@ fn create_session_connection(
         list_changed_tasks: Vec::new(),
         dispatch_owner: maho_ext_api::ToolDispatchOwner::new(),
         list_changed_coalescer: None,
+        state_forwarder: None,
     }));
     if let Some(authority) = crate::project_skill_policy::get_project_mcp_authority(&config) {
         let weak = Arc::downgrade(&connection);
@@ -318,6 +319,9 @@ pub async fn dispose_entry_connection(
         let mut entry = entry.entry.lock().await;
         for task in entry.list_changed_tasks.drain(..) {
             task.abort();
+        }
+        if let Some(forwarder) = entry.state_forwarder.take() {
+            forwarder.abort();
         }
         if let Some(coalescer) = entry.list_changed_coalescer.take() {
             coalescer.dispose();

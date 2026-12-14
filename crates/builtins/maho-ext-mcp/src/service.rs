@@ -125,6 +125,34 @@ pub struct McpService {
     /// The published skill-reveal snapshot (upstream `getTierBSearchable` + `activateSkillMcpTools`), read by
     /// the input/read reveal hooks without taking this service's mutex.
     skill_reveal_access: crate::skill_reveal::SkillRevealHandle,
+    /// Upstream `#serverStateListeners`: every server connection's state transitions (senpi#8310).
+    server_state_listeners: ServerStateListeners,
+}
+type ServerStateListeners = Arc<
+    std::sync::Mutex<
+        Vec<
+            tokio::sync::mpsc::UnboundedSender<
+                crate::connection::ServerConnectionStateChangedEvent,
+            >,
+        >,
+    >,
+>;
+
+fn reject_server_state_waiters(
+    listeners: &Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::mpsc::UnboundedSender<
+                    crate::connection::ServerConnectionStateChangedEvent,
+                >,
+            >,
+        >,
+    >,
+) {
+    listeners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 /// Upstream `McpSessionBinding`: lifetime, presentation and declared sources of one session's binding.
 #[derive(Default)]
@@ -390,6 +418,7 @@ impl McpService {
             binding: Arc::default(),
             registration_events: tokio::sync::watch::Sender::new(0),
             skill_reveal_access: Arc::default(),
+            server_state_listeners: Arc::default(),
         }
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
@@ -1052,6 +1081,27 @@ impl McpService {
         let mut entry = entry_handle.lock().await;
         let weak = self.self_weak.clone();
         let name_owned = name.to_owned();
+        // senpi#8310: forward every state transition to the service's #serverStateListeners; the listener is wired
+        // here, when the connection is registered, before its first connect starts.
+        let mut state_changes = entry.connection.on_state_change();
+        let listeners = Arc::clone(&self.server_state_listeners);
+        let forwarder = tokio::spawn(async move {
+            loop {
+                let event = match state_changes.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let mut listeners = listeners
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                listeners
+                    .retain(|sender| !sender.is_closed() && sender.send(event.clone()).is_ok());
+            }
+        });
+        if let Some(previous) = entry.state_forwarder.replace(forwarder) {
+            previous.abort();
+        }
         let sink = crate::wrap::McpAsyncErrorSink::from_logger(entry.logger.clone());
         let (task, coalescer) = crate::service_tools_changed::subscribe_mcp_tools_changed(
             &entry,
@@ -1448,6 +1498,59 @@ impl McpService {
             .get(name)
             .filter(|connection| (connection.credentials_current)())
     }
+    /// Upstream `onServerStateChanged` (senpi#8310): subscribe to every server connection's state
+    /// transitions. A connection's first transition is reported: the listener is wired when the
+    /// connection is registered, before its first connect starts. Read `get_connection(name)` in the
+    /// same tick as subscribing to observe a connection with no transition still to come.
+    pub fn on_server_state_changed(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::connection::ServerConnectionStateChangedEvent>
+    {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut listeners = self
+            .server_state_listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        listeners.retain(|sender| !sender.is_closed());
+        listeners.push(sender);
+        receiver
+    }
+    /// The raced attach-time connect's outcome (senpi#8310): resolves once the connection is
+    /// `connected`, and rejects with the connection's own error on a terminal state. Resolves on the
+    /// connect's outcome, never on a clock; the caller bounds the wait with its own timeout.
+    pub async fn await_connected(&self, name: &str) -> Result<(), String> {
+        let mut changes = self.on_server_state_changed();
+        loop {
+            if let Some(connection) = self.get_connection(name) {
+                let entry = connection.entry.lock().await;
+                let state = entry.connection.state();
+                if state == crate::connection::ServerConnectionState::Connected {
+                    return Ok(());
+                }
+                // Upstream TERMINAL_CONNECTION_STATES: states a connection does not leave without a new attach or a
+                // manual reconnect. The enum has no Failed/Error variant; Degraded reconnects on a schedule.
+                if matches!(
+                    state,
+                    crate::connection::ServerConnectionState::Disabled
+                        | crate::connection::ServerConnectionState::Suspended
+                        | crate::connection::ServerConnectionState::NeedsAuth
+                        | crate::connection::ServerConnectionState::NeedsClientRegistration
+                ) {
+                    let detail = entry
+                        .connection
+                        .last_error()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "no error".to_string());
+                    return Err(format!("MCP server {name} ended {state:?}: {detail}"));
+                }
+            } else if !self.connections.contains_key(name) {
+                return Err(format!("MCP server {name} ended without a connection"));
+            }
+            if changes.recv().await.is_none() {
+                return Err(format!("MCP server {name} ended without a connection"));
+            }
+        }
+    }
     /// Upstream `#serverSnapshot`: a stale-credential connection is hidden; a server whose references failed is
     /// degraded with the reference error; a `needs_auth` connection whose credential identity is gone reports
     /// `needs_auth` with its own last error.
@@ -1747,6 +1850,7 @@ impl McpService {
     }
     pub async fn dispose(&mut self) -> Result<(), McpServiceError> {
         self.binding.release();
+        reject_server_state_waiters(&self.server_state_listeners);
         let connections = std::mem::take(&mut self.connections);
         // Mirrors upstream `await Promise.all(entries.map(disposeEntryConnection))`: every dispose runs to completion, first error wins.
         let results =
