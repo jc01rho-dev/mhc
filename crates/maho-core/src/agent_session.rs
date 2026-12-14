@@ -23967,7 +23967,10 @@ impl AgentSession {
     ///
     /// GAP: upstream also installs the store's queue port on the agent, publishes `pending_input_update`, and
     /// admits identified steer/follow-up input into the store (`_enqueueQueuedInput`); core's queue entry points
-    /// carry no client id yet, so nothing here admits into the store and the port stays uninstalled.
+    /// carry no client id yet, so nothing here admits into the store and the port stays uninstalled. For the same
+    /// reason `restore_requeued` (senpi#6481, input a move put back is queued when the session opens) is not bound
+    /// here: no port marks a restored input delivered and `clear_queue` records no clear, so every reopen would queue
+    /// and send the same input again.
     fn install_pending_inputs(&self) {
         let weak = Arc::downgrade(&self.inner);
         let next_weak = weak.clone();
@@ -23982,6 +23985,7 @@ impl AgentSession {
                 }),
                 on_change: None,
                 journal: None,
+                restore_requeued: None,
                 client_message_id_of: Arc::new(|_| None),
             },
         );
