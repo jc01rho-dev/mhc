@@ -872,6 +872,8 @@ struct AgentSessionState {
         Option<maho_ext_api::NativeToolSearchInjectionFailureSource>,
     extension_hint_backups: BTreeMap<String, Option<String>>,
     skills: Vec<crate::skills::Skill>,
+    /// The `resources_discover` handlers' skill allow-list for this load (senpi#7777); `None` lists every skill.
+    skill_allow_list: Option<Vec<String>>,
     skill_diagnostics: Vec<crate::diagnostics::ResourceDiagnostic>,
     prompt_diagnostics: Vec<crate::diagnostics::ResourceDiagnostic>,
     theme_diagnostics: Vec<crate::diagnostics::ResourceDiagnostic>,
@@ -5057,6 +5059,7 @@ impl AgentSession {
             native_tool_search_injection_failure_source: None,
             extension_hint_backups: BTreeMap::new(),
             skills: Vec::new(),
+            skill_allow_list: None,
             skill_diagnostics: Vec::new(),
             prompt_diagnostics: Vec::new(),
             theme_diagnostics: Vec::new(),
@@ -14398,6 +14401,7 @@ impl AgentSession {
             // resource loader options (package, CLI and auto-discovered resources) for the new cwd.
             if self.state().skills_loaded {
                 self.state().discovered_resources = maho_ext_api::DiscoveredResources::default();
+                self.state().skill_allow_list = None;
                 self.load_resources().await?;
             }
         }
@@ -15437,7 +15441,17 @@ impl AgentSession {
             })
             .collect::<Vec<_>>();
         self.set_resource_security_notices(&security_diagnostics);
+        // senpi `allowedSkills`: a skill allow-list from `resources_discover` gates the listed skills whatever their
+        // source, an extension-contributed one included (senpi#7777).
         let mut state = self.state();
+        let allow_list = state.skill_allow_list.clone();
+        let skills = match &allow_list {
+            None => skills,
+            Some(allow_list) => skills
+                .into_iter()
+                .filter(|skill| allow_list.contains(&skill.name))
+                .collect(),
+        };
         state.prompt_templates = templates;
         state.skills = skills;
         state.skill_diagnostics = diagnostics;
@@ -16272,6 +16286,8 @@ impl AgentSession {
         // reloading a clone re-reads models.json for the session's live catalog.
         self.model_runtime().clone().reload_config().await;
         self.state().discovered_resources = maho_ext_api::DiscoveredResources::default();
+        // Each reload starts from no allow-list (senpi#7777).
+        self.state().skill_allow_list = None;
         let loaded: Result<(), String> = async {
             self.load_resources_with_refresh(true).await?;
             // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not leave
@@ -21397,7 +21413,12 @@ impl AgentSession {
     fn extend_discovered_resources(&self, mut resources: maho_ext_api::DiscoveredResources) {
         let refresh_prompts = !resources.prompt_paths.is_empty();
         let refresh_skills = !resources.skill_paths.is_empty();
-        let rebuild_prompt = refresh_prompts || refresh_skills || !resources.theme_paths.is_empty();
+        // A list that only narrows still changes which skills are listed (senpi#7777).
+        let narrows_skills = resources.skill_allow_list.is_some();
+        let rebuild_prompt = refresh_prompts
+            || refresh_skills
+            || narrows_skills
+            || !resources.theme_paths.is_empty();
         if !rebuild_prompt && resources.hook_paths.is_empty() {
             return;
         }
@@ -21416,6 +21437,12 @@ impl AgentSession {
             );
         }
         let mut state = self.state();
+        // Every list narrows the set, so a later emission can only take skills away (senpi#7777).
+        if let Some(next) = resources.skill_allow_list.take() {
+            let narrowed =
+                maho_ext_api::narrow_skill_allow_list(state.skill_allow_list.as_deref(), &next);
+            state.skill_allow_list = Some(narrowed);
+        }
         let stored = &mut state.discovered_resources;
         for (existing, additions) in [
             (&mut stored.skill_paths, resources.skill_paths),

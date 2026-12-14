@@ -1131,6 +1131,10 @@ pub struct ResourcesDiscoverResult {
     pub prompt_paths: Vec<ResourceDiscoverEntry>,
     pub theme_paths: Vec<ResourceDiscoverEntry>,
     pub hook_paths: Vec<ResourceDiscoverEntry>,
+    /// Names of the only skills to list, whatever their source (senpi#7777): default roots, packages, the CLI,
+    /// any extension's `skill_paths`. Every list returned narrows the set (their intersection); each reload starts
+    /// from none.
+    pub skill_allow_list: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveredResources {
@@ -1138,7 +1142,33 @@ pub struct DiscoveredResources {
     pub prompt_paths: Vec<DiscoveredResourceEntry>,
     pub theme_paths: Vec<DiscoveredResourceEntry>,
     pub hook_paths: Vec<DiscoveredResourceEntry>,
+    /// The intersection of every `resources_discover` handler's skill allow-list; `None` lists every skill
+    /// (senpi#7777).
+    pub skill_allow_list: Option<Vec<String>>,
 }
+/// A skill allow-list after one more extension returned `next` (senpi `narrowSkillAllowList`, senpi#7777): each list
+/// can only narrow the set, so the result is the intersection with what was there (`next` itself when nothing was).
+pub fn narrow_skill_allow_list(current: Option<&[String]>, next: &[String]) -> Vec<String> {
+    let mut narrowed = Vec::new();
+    match current {
+        None => {
+            for name in next {
+                if !narrowed.contains(name) {
+                    narrowed.push(name.clone());
+                }
+            }
+        }
+        Some(current) => {
+            for name in current {
+                if next.contains(name) && !narrowed.contains(name) {
+                    narrowed.push(name.clone());
+                }
+            }
+        }
+    }
+    narrowed
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Theme {
     pub name: Option<String>,
