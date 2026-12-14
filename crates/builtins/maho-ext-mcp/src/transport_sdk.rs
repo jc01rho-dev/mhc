@@ -1707,7 +1707,7 @@ impl McpClient {
                 .get("capabilities")
                 .and_then(|capabilities| capabilities.get("logging"))
                 .filter(|logging| logging.is_object() || logging.as_bool() == Some(true))
-                .and_then(|_| log_level),
+                .and(log_level),
             subscriptions: crate::modern::subscriptions::ModernSubscriptions::new(
                 send,
                 capabilities,

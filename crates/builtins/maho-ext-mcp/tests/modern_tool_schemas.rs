@@ -367,10 +367,11 @@ async fn a_bad_schema_keeps_its_sibling_offered_and_refuses_the_bad_tool_on_firs
     let entries = collect_tool_catalog("fixture", client, TIMEOUT)
         .await
         .expect("collectToolCatalog");
+    let catalogued: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
     assert_eq!(
-        entries.len(),
-        2,
-        "both tools are in the catalogue: {entries:?}"
+        catalogued,
+        ["good_tool", "bad_tool"],
+        "both tools are in the catalogue"
     );
     let definitions = build_mcp_tool_definitions(
         &entries,
