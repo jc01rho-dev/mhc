@@ -33,6 +33,15 @@ pub struct OAuthTokens {
 fn names_client(info: &Value, wanted: &str) -> bool {
     info.get("client_id").and_then(Value::as_str) == Some(wanted)
 }
+/// The flow runs on a staged client (upstream `usesStagedRegistration`, senpi#6339): the signed-in client does not name
+/// its redirect URI and the staged one does, so the signed-in client and its grant belong to another flow.
+fn uses_staged_registration(record: &McpStoredAuth, redirect: Option<&str>) -> bool {
+    let names = |info: &Option<Value>| {
+        info.as_ref()
+            .is_some_and(|info| registration_names_redirect(info, redirect))
+    };
+    !names(&record.client_info) && names(&record.pending_client_info)
+}
 /// Whether a registration names `redirect` among its `redirect_uris` (upstream `registrationNamesRedirect`): a flow
 /// in flight reuses the registration it staged for its own redirect URI, never another client's (senpi#6339).
 fn registration_names_redirect(info: &Value, redirect: Option<&str>) -> bool {
@@ -318,25 +327,8 @@ impl McpOAuthProvider {
         &self,
         metadata: &Value,
     ) -> Result<Option<Value>, OAuthRequestError> {
-        // A flow in flight uses the registration staged for its own redirect URI (senpi#6339): the signed-in client
-        // may not name it, and using that one would redeem a code issued to the staged client — a configured id for
-        // this run must not mask the staged one either.
-        if self.flow_in_flight() {
-            let store = self.store.clone();
-            let redirect = self.redirect_url.clone();
-            if let Some(staged) = spawn_store(move || {
-                Ok(store.read()?.and_then(|record| {
-                    record
-                        .pending_client_info
-                        .clone()
-                        .filter(|info| registration_names_redirect(info, redirect.as_deref()))
-                }))
-            })
-            .await?
-            {
-                return Ok(Some(staged));
-            }
-        }
+        // Upstream `selectClient`: a client this run configures (an id, or a metadata document) wins over every stored
+        // registration, so a registration an abandoned sign-in left staged never masks it.
         if let Some(info) = self
             .configured_client_information(Some(metadata))
             .map_err(OAuthRequestError::Flow)?
@@ -346,17 +338,23 @@ impl McpOAuthProvider {
         let store = self.store.clone();
         let secret = self.client_secret.clone();
         let redirect = self.redirect_url.clone();
-        let require_redirect = self.require_registered_redirect;
+        let in_flight = self.flow_in_flight();
         spawn_store(move || {
-            Ok(store
-                .read()?
-                .and_then(|r| r.client_info)
-                // A flow that sends its own authorize request needs a registration naming its redirect URI: the
-                // signed-in client of another redirect is registered again, and the new one is staged (senpi#6339).
-                .filter(|info| {
-                    !require_redirect || registration_names_redirect(info, redirect.as_deref())
-                })
-                .map(|info| Self::with_configured_secret(info, secret.as_deref())))
+            let Some(record) = store.read()? else {
+                return Ok(None);
+            };
+            // A flow that sends its own authorize request reuses only a registration naming its redirect URI
+            // (upstream `registrationForFlow`, senpi#6327): the signed-in client, else the one staged for that
+            // redirect. A signed-in client of another redirect is registered again and the new one is staged.
+            let signed_in = record.client_info.filter(|info| {
+                !in_flight || registration_names_redirect(info, redirect.as_deref())
+            });
+            let staged = record
+                .pending_client_info
+                .filter(|info| in_flight && registration_names_redirect(info, redirect.as_deref()));
+            Ok(signed_in
+                .map(|info| Self::with_configured_secret(info, secret.as_deref()))
+                .or(staged))
         })
         .await
     }
@@ -783,19 +781,13 @@ impl McpOAuthProvider {
     }
     pub fn invalidate_credentials(&self, scope: CredentialScope) -> Result<(), TokenStoreError> {
         let own_verifier = self.spend_flow_state(scope);
-        // A staged client's failure never signs the existing login out (senpi#6339): the grant it would drop is
-        // another flow's, which this flow never presented. Only a record that holds a staged client is protected
-        // this way: a first sign-in stores its registration directly, and a refusal of that client must drop it.
-        if self.require_registered_redirect
-            && matches!(
-                scope,
-                CredentialScope::All | CredentialScope::Client | CredentialScope::Tokens
-            )
-            && Self::has_staged_client(&self.store)?
-        {
-            return Self::drop_staged_credentials_in(&self.store, scope, own_verifier.as_deref());
-        }
-        Self::invalidate_credentials_in(&self.store, scope, own_verifier.as_deref())
+        Self::invalidate_credentials_in(
+            &self.store,
+            scope,
+            own_verifier.as_deref(),
+            self.require_registered_redirect
+                .then_some(self.redirect_url.as_deref()),
+        )
     }
     /// `invalidate_credentials` on a blocking thread: the store update waits on the file lock.
     pub async fn invalidate_credentials_async(
@@ -804,17 +796,49 @@ impl McpOAuthProvider {
     ) -> Result<(), OAuthRequestError> {
         let own_verifier = self.spend_flow_state(scope);
         let store = self.store.clone();
-        let protect_staged = self.require_registered_redirect
-            && matches!(
-                scope,
-                CredentialScope::All | CredentialScope::Client | CredentialScope::Tokens
-            );
+        let staging = self
+            .require_registered_redirect
+            .then(|| self.redirect_url.clone());
         spawn_store(move || {
-            if protect_staged && Self::has_staged_client(&store)? {
-                Self::drop_staged_credentials_in(&store, scope, own_verifier.as_deref())
-            } else {
-                Self::invalidate_credentials_in(&store, scope, own_verifier.as_deref())
-            }
+            Self::invalidate_credentials_in(
+                &store,
+                scope,
+                own_verifier.as_deref(),
+                staging.as_ref().map(Option::as_deref),
+            )
+        })
+        .await
+    }
+    /// The authorization server refused the client `client_id` itself: that registration is dropped - the staged one
+    /// when it is the refused client, the signed-in one when it is - in one store update, so a refusal never costs a
+    /// different client's registration (senpi#6339).
+    pub async fn drop_refused_client_async(
+        &self,
+        client_id: &str,
+    ) -> Result<(), OAuthRequestError> {
+        let store = self.store.clone();
+        let refused = client_id.to_owned();
+        spawn_store(move || {
+            store.update(|current| {
+                current.map(|mut next| {
+                    if next
+                        .pending_client_info
+                        .as_ref()
+                        .is_some_and(|info| names_client(info, &refused))
+                    {
+                        next.pending_client_info = None;
+                    }
+                    if next
+                        .client_info
+                        .as_ref()
+                        .is_some_and(|info| names_client(info, &refused))
+                    {
+                        next.client_info = None;
+                    }
+                    next
+                })
+            })?;
+            Ok(())
         })
         .await
     }
@@ -839,75 +863,71 @@ impl McpOAuthProvider {
         }
         own
     }
-    /// Whether the stored record holds a staged registration (senpi#6339).
-    fn has_staged_client(store: &McpTokenStore) -> Result<bool, TokenStoreError> {
-        Ok(store
-            .read()?
-            .is_some_and(|record| record.pending_client_info.is_some()))
-    }
     /// Whether the verifier stored in `record` is the caller's own, or the caller holds none (senpi#7827).
     fn owns_stored_flow(record: &McpStoredAuth, own_verifier: Option<&str>) -> bool {
         own_verifier.is_none() || record.code_verifier.as_deref() == own_verifier
     }
-    /// What a failed flow on a staged client may discard (senpi#6339): never the signed-in client or its grant. Its
-    /// tokens are the signed-in client's, so `Tokens` keeps them; `Client` and `All` drop the staged client, and `All`
-    /// its verifier and flow record too, when they are the caller's own.
-    fn drop_staged_credentials_in(
+    /// `staging` is `Some(redirect)` when this provider's flow stages its registrations. A flow that runs on the
+    /// staged client is then protected from its own clean-up (senpi#6339): the tokens it would drop are the signed-in
+    /// client's, so `Tokens` keeps them, and `Client` and `All` drop the staged client only - `All` its verifier and
+    /// flow record too, when they are the caller's own. Whether the flow runs on the staged client is decided inside
+    /// the update that writes, so no other flow's staging slips in between a read and the write.
+    fn invalidate_credentials_in(
         store: &McpTokenStore,
         scope: CredentialScope,
         own_verifier: Option<&str>,
+        staging: Option<Option<&str>>,
     ) -> Result<(), TokenStoreError> {
-        if matches!(scope, CredentialScope::Tokens) {
+        if matches!(scope, CredentialScope::Discovery) {
+            super::oauth::reset_discovery_cache();
             return Ok(());
         }
+        let mut wipe = false;
         store.update(|current| {
-            current.map(|mut next| {
-                next.pending_client_info = None;
+            let Some(mut next) = current else {
+                wipe = matches!(scope, CredentialScope::All);
+                return None;
+            };
+            let staged_flow = staging
+                .is_some_and(|redirect| uses_staged_registration(&next, redirect))
+                && matches!(
+                    scope,
+                    CredentialScope::All | CredentialScope::Client | CredentialScope::Tokens
+                );
+            if staged_flow {
+                if !matches!(scope, CredentialScope::Tokens) {
+                    next.pending_client_info = None;
+                }
                 if matches!(scope, CredentialScope::All)
                     && Self::owns_stored_flow(&next, own_verifier)
                 {
                     next.code_verifier = None;
                     next.authorization_flow = None;
                 }
-                next
-            })
-        })?;
-        Ok(())
-    }
-    fn invalidate_credentials_in(
-        store: &McpTokenStore,
-        scope: CredentialScope,
-        own_verifier: Option<&str>,
-    ) -> Result<(), TokenStoreError> {
-        if matches!(scope, CredentialScope::All) {
-            return store.clear();
-        }
-        if matches!(scope, CredentialScope::Discovery) {
-            super::oauth::reset_discovery_cache();
-            return Ok(());
-        }
-        store.update(|current| {
-            current.map(|mut next| {
-                match scope {
-                    CredentialScope::All => (),
-                    CredentialScope::Tokens => {
-                        next.access_token = None;
-                        next.refresh_token = None;
-                        next.expires_at = None;
-                        next.obtained_at = None;
-                    }
-                    CredentialScope::Client => next.client_info = None,
-                    CredentialScope::Verifier => {
-                        if Self::owns_stored_flow(&next, own_verifier) {
-                            next.code_verifier = None;
-                            next.authorization_flow = None;
-                        }
-                    }
-                    CredentialScope::Discovery => (),
+                return Some(next);
+            }
+            match scope {
+                CredentialScope::All => wipe = true,
+                CredentialScope::Tokens => {
+                    next.access_token = None;
+                    next.refresh_token = None;
+                    next.expires_at = None;
+                    next.obtained_at = None;
                 }
-                next
-            })
+                CredentialScope::Client => next.client_info = None,
+                CredentialScope::Verifier => {
+                    if Self::owns_stored_flow(&next, own_verifier) {
+                        next.code_verifier = None;
+                        next.authorization_flow = None;
+                    }
+                }
+                CredentialScope::Discovery => (),
+            }
+            Some(next)
         })?;
+        if wipe {
+            store.clear()?;
+        }
         Ok(())
     }
 }

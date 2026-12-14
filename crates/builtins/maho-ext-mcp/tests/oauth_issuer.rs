@@ -869,9 +869,9 @@ async fn a_second_flow_does_not_replace_the_verifier_the_approving_sign_in_redee
     assert_ne!(verifier, other_verifier);
 }
 
-/// senpi#7827: a spent flow's verifier is not redeemable again, and the exchange leaves stored tokens alone.
+/// senpi#7827: a spent flow's verifier is gone, so its answer is refused before the token endpoint.
 #[tokio::test]
-async fn a_spent_verifier_is_cleared_and_a_refused_code_drops_no_tokens() {
+async fn a_spent_sign_in_cannot_redeem_its_code_again() {
     let fixture = fixture().await;
     let mut provider = fixture.provider(Some("static-client"));
     let begin = begin_authorization(&mut provider, &fixture.client)
@@ -961,7 +961,7 @@ async fn a_failed_exchange_under_a_staged_client_keeps_the_signed_in_grant() {
 async fn a_flow_in_flight_reuses_the_registration_staged_for_its_redirect() {
     let fixture = fixture().await;
     sign_in_registered(&fixture).await;
-    let mut flow = fixture.provider(Some("static-client"));
+    let mut flow = fixture.provider(None);
     flow.require_registered_redirect = true;
     flow.save_client_information(
         json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]}),
@@ -976,14 +976,14 @@ async fn a_flow_in_flight_reuses_the_registration_staged_for_its_redirect() {
         .expect("a registration");
     assert_eq!(reused["client_id"], "staged-client");
     // A provider that is not in that flow keeps using the signed-in client.
-    let mut idle = fixture.provider(Some("static-client"));
+    let mut idle = fixture.provider(None);
     idle.require_registered_redirect = false;
     let signed_in = idle
         .client_information_async(&metadata)
         .await
         .unwrap()
         .expect("the stored registration");
-    assert_ne!(signed_in["client_id"], "staged-client");
+    assert_eq!(signed_in["client_id"], "registered-1");
 }
 
 /// senpi#6339: a completed exchange promotes the staged client and replaces the old grant with the flow's.
@@ -991,7 +991,7 @@ async fn a_flow_in_flight_reuses_the_registration_staged_for_its_redirect() {
 async fn a_completed_exchange_promotes_the_staged_client() {
     let fixture = fixture().await;
     sign_in_registered(&fixture).await;
-    let mut flow = fixture.provider(Some("static-client"));
+    let mut flow = fixture.provider(None);
     flow.require_registered_redirect = true;
     flow.save_client_information(
         json!({"client_id": "staged-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]}),
@@ -1354,4 +1354,105 @@ async fn an_answer_for_a_client_this_provider_does_not_hold_is_refused_before_th
             .await,
     );
     assert_eq!(token_hits(&fixture), before);
+}
+
+/// Upstream `selectClient`: a client this run configures wins over every stored registration, so a registration an
+/// abandoned sign-in left staged for the same redirect never masks it.
+#[tokio::test]
+async fn a_configured_client_is_not_masked_by_a_stale_staged_registration() {
+    let fixture = fixture().await;
+    sign_in_registered(&fixture).await;
+    let mut configured = fixture.provider(Some("static-client"));
+    configured.require_registered_redirect = true;
+    configured
+        .save_client_information(
+            json!({"client_id": "stale-client", "redirect_uris": ["http://127.0.0.1:8123/callback"]}),
+            Some(&fixture.issuer),
+        )
+        .unwrap();
+    let metadata = json!({"token_endpoint_auth_methods_supported": ["none"]});
+    let chosen = configured
+        .client_information_async(&metadata)
+        .await
+        .unwrap()
+        .expect("the configured client");
+    assert_eq!(chosen["client_id"], "static-client");
+}
+
+/// senpi#6339: a refusal names the client it refused, so a stale staged registration neither shields a refused
+/// signed-in client nor is dropped in its place.
+#[tokio::test]
+async fn a_refused_signed_in_client_is_dropped_while_a_stale_staged_registration_stays() {
+    let fixture = fixture().await;
+    sign_in_registered(&fixture).await;
+    fixture
+        .store()
+        .update(|current| {
+            let mut record = current.unwrap();
+            record.client_info = Some(json!({
+                "client_id": "signed-in",
+                "redirect_uris": ["http://127.0.0.1:8123/callback"],
+                "issuer": fixture.issuer,
+            }));
+            record.pending_client_info = Some(json!({
+                "client_id": "stale-client",
+                "redirect_uris": ["http://127.0.0.1:9/callback"],
+            }));
+            Some(record)
+        })
+        .unwrap();
+    let mut provider = fixture.provider(None);
+    provider.require_registered_redirect = true;
+    let begin = begin_authorization_forced(&mut provider, &fixture.client)
+        .await
+        .unwrap();
+    let state = state_of(&begin.authorization_url.unwrap());
+
+    fixture.set(|idp| idp.token_refusal = Some("invalid_client".into()));
+    let refused = complete_authorization(&mut provider, &answer(&state), &fixture.client).await;
+    assert!(
+        refused.is_err(),
+        "the authorization server refused the client"
+    );
+    let record = fixture.store().read().unwrap().unwrap();
+    assert!(
+        record.client_info.is_none(),
+        "the refused client is dropped"
+    );
+    assert_eq!(
+        record
+            .pending_client_info
+            .as_ref()
+            .and_then(|info| info["client_id"].as_str()),
+        Some("stale-client")
+    );
+    assert_eq!(record.access_token.as_deref(), Some("new-access"));
+}
+
+/// senpi#6339: the refused client is found by its id, so a finisher that is not in the staged flow still drops the
+/// staged registration and leaves the signed-in client alone.
+#[tokio::test]
+async fn a_refused_staged_client_is_dropped_by_a_finisher_that_is_not_in_flight() {
+    let fixture = fixture().await;
+    sign_in_registered(&fixture).await;
+    let signed_in = fixture.store().read().unwrap().unwrap();
+    let mut command = fixture.provider(None);
+    command.require_registered_redirect = true;
+    command.redirect_url = Some("http://127.0.0.1:9123/callback".into());
+    begin_authorization_forced(&mut command, &fixture.client)
+        .await
+        .unwrap();
+
+    fixture.set(|idp| idp.token_refusal = Some("invalid_client".into()));
+    let finisher = fixture.provider(None);
+    let refused =
+        maho_ext_mcp::auth::oauth::finish_authorization(&finisher, "code", None, &fixture.client)
+            .await;
+    assert!(
+        refused.is_err(),
+        "the authorization server refused the client"
+    );
+    let record = fixture.store().read().unwrap().unwrap();
+    assert!(record.pending_client_info.is_none());
+    assert_eq!(record.client_info, signed_in.client_info);
 }

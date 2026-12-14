@@ -395,7 +395,7 @@ pub async fn assert_authorization_response_issuer(
     };
     match iss {
         None if !flow.iss_parameter_supported => Ok(flow),
-        Some(iss) if Some(iss) == Some(flow.issuer.as_str()) => Ok(flow),
+        Some(iss) if iss == flow.issuer => Ok(flow),
         None => Err(refuse(format!(
             "MCP server {server} authorization response has no issuer although its authorization server promises one; restart with /mcp auth-start {server}."
         ))),
@@ -695,20 +695,21 @@ pub async fn finish_authorization(
     if let Some(redirect) = flow.redirect_uri.clone().or(provider.redirect_url.clone()) {
         form.push(("redirect_uri".into(), redirect));
     }
+    let exchanged = client_info
+        .get("client_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     match request_tokens(client, &info, &client_info, form).await {
         Ok(tokens) => {
             // The staged client replaces the signed-in one in the write that saves its tokens (senpi#6339), so the
             // refresh token this exchange issued is not dropped with the replaced grant.
-            let exchanged = client_info
-                .get("client_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
             provider
                 .save_exchanged_tokens_async(
                     &tokens,
                     chrono::Utc::now().timestamp_millis() as f64,
                     Some(issuer.as_str()),
-                    exchanged,
+                    &exchanged,
                 )
                 .await?;
             // The answer is redeemed: its verifier and flow record are spent.
@@ -722,9 +723,7 @@ pub async fn finish_authorization(
         {
             // A refused code is spent; a refused client cannot sign in again. Stored tokens are another grant's.
             if oauth_error_is_rejected_client(&error) {
-                provider
-                    .invalidate_credentials_async(CredentialScope::Client)
-                    .await?;
+                provider.drop_refused_client_async(&exchanged).await?;
             }
             provider
                 .invalidate_credentials_async(CredentialScope::Verifier)
