@@ -58,11 +58,6 @@ pub fn is_secret_key(key: &str, passthrough: &[String]) -> bool {
         || numbered_oauth_token(&upper)
 }
 
-/// Remove secret-looking variables from `env`, keeping the `passthrough` names.
-pub fn scrub_secrets(env: &mut BTreeMap<String, String>, passthrough: &[String]) {
-    env.retain(|key, _| !is_secret_key(key, passthrough));
-}
-
 /// Every name a launch declared engine-only, registered once at startup by the engine. The scrub applies
 /// them centrally, so every model-run child that goes through it withholds them - the bash tool, the eval
 /// kernel, the PTY-backed shell and the tool child - not only the SDK's own `BashToolOptions`
