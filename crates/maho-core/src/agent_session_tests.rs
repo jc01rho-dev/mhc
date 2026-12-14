@@ -3083,6 +3083,67 @@ fn keyed_test_session() -> AgentSession {
     session
 }
 
+/// senpi#7398/#3944 item 2: a held extension command leaves custody BEFORE it runs, so a release that already ran
+/// it never restores it and a newer Stop plus a second release cannot run it twice. The second take finds no held
+/// input at all: the command is gone from custody, not merely spent.
+#[tokio::test]
+async fn a_held_command_that_ran_leaves_custody_before_its_run() {
+    let session = test_session();
+    let ran = Arc::new(AtomicU64::new(0));
+    let counted = ran.clone();
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "held-command-once".into(),
+        source_info: empty_source_info(),
+        factory: Arc::new(move |api| {
+            api.register_command(
+                "note",
+                Some("record a note".into()),
+                None,
+                Arc::new(move |_, _| {
+                    let counted = counted.clone();
+                    Box::pin(async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        test_extension_context(&session),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.set_extension_runner(runner).await;
+
+    session
+        .hold_input(json!({"inputId":"cmd-1","revision":0,"text":"/note once","prepare":true}))
+        .expect("hold the command");
+    let (_first, _ids) = session
+        .take_held_input_messages()
+        .await
+        .expect("first release");
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "the held command ran once");
+    assert!(
+        session.held_inputs().is_empty(),
+        "a command that ran leaves custody, so it cannot be restored"
+    );
+
+    // A second release (for example after a newer Stop) finds nothing to run again.
+    let (_second, _ids) = session
+        .take_held_input_messages()
+        .await
+        .expect("second release");
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the held command is never run twice"
+    );
+}
+
 #[tokio::test]
 async fn held_input_is_prepared_but_not_consumed_before_settlement() {
     let session = test_session();
