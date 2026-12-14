@@ -233,7 +233,7 @@ pub fn project_trust_extension_context_with(
 }
 
 /// senpi `emitProjectTrustEvent` over the pre-trust extension set: the first `yes`/`no` wins, and
-/// each failing handler becomes `Extension "<path>" project_trust error: <error>`.
+/// each failing handler becomes one calm notice line (senpi#4990) and its stack goes to the debug log.
 pub async fn emit_project_trust_event(
     loaded: maho_ext_host::loader::LoadExtensionsResult,
     context: ExtensionContext,
@@ -249,18 +249,21 @@ pub async fn emit_project_trust_event(
     let mut warnings: Vec<String> = runner
         .errors
         .iter()
-        .map(|error| {
-            format!(
-                "Extension \"{}\" project_trust error: {}",
-                error.extension_path, error.error
-            )
-        })
+        .map(maho_core::extensions::error_notice::report_extension_failure_line)
         .collect();
     runner.invalidate("Project trust extensions are discarded after the trust decision");
     match result {
         Ok(result) => (result, warnings),
         Err(error) => {
-            warnings.push(format!("Extension project_trust error: {}", error.message));
+            warnings.push(
+                maho_core::extensions::error_notice::report_extension_failure_line(
+                    &maho_ext_api::ExtensionError::from_failure(
+                        maho_ext_api::RUNTIME_EXTENSION_PATH,
+                        "project_trust",
+                        &error,
+                    ),
+                ),
+            );
             (None, warnings)
         }
     }
@@ -323,6 +326,7 @@ pub async fn load_project_trust_extensions(
                 event: "load".into(),
                 error: error.message,
                 stack: None,
+                user_facing: None,
             }),
     );
     loaded

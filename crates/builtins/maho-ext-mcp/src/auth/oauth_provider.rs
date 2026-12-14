@@ -172,9 +172,15 @@ impl McpOAuthProvider {
         self.expected_state = Some(state.clone());
         Ok(state)
     }
+    // Single-use CSRF check: the expected state is spent only by the answer that carries it. Any other state is
+    // discarded and leaves the sign-in waiting for its own answer (spec 2026-07-28 security considerations).
     pub fn consume_state(&mut self, candidate: Option<&str>) -> bool {
-        let expected = self.expected_state.take();
-        expected.as_deref().is_some_and(|s| Some(s) == candidate)
+        let expected = self.expected_state.as_deref();
+        if expected.is_none() || expected != candidate {
+            return false;
+        }
+        self.expected_state = None;
+        true
     }
     /// Upstream `selectClient`: a configured client wins; `cimd` refuses a server that does not support metadata
     /// documents (or a config without `clientMetadataUrl`); the document is used only where the server advertises
@@ -183,7 +189,7 @@ impl McpOAuthProvider {
     pub fn configured_client_information(
         &self,
         metadata: Option<&Value>,
-    ) -> Result<Option<Value>, OAuthFlowError> {
+    ) -> Result<Option<Value>, Box<OAuthFlowError>> {
         use crate::config_schema::ClientRegistration;
         if let Some(id) = &self.client_id {
             if self.client_secret.is_some() {
@@ -198,13 +204,13 @@ impl McpOAuthProvider {
                         )
                     })
                 {
-                    return Err(OAuthFlowError::needs_auth(
+                    return Err(Box::new(OAuthFlowError::needs_auth(
                         format!(
                             "MCP server {} authorization server accepts no client secret at its token endpoint.",
                             self.server_name
                         ),
                         Some(self.server_name.clone()),
-                    ));
+                    )));
                 }
             }
             return Ok(Some(self.client_with(id)));
@@ -212,13 +218,13 @@ impl McpOAuthProvider {
         if self.client_registration == Some(ClientRegistration::Cimd)
             && self.client_metadata_url.is_none()
         {
-            return Err(OAuthFlowError::needs_auth(
+            return Err(Box::new(OAuthFlowError::needs_auth(
                 format!(
                     "MCP server {} sets oauth.clientRegistration to cimd without oauth.clientMetadataUrl.",
                     self.server_name
                 ),
                 Some(self.server_name.clone()),
-            ));
+            )));
         }
         if self.client_registration == Some(ClientRegistration::Dcr) {
             return Ok(None);
@@ -237,13 +243,13 @@ impl McpOAuthProvider {
             return Ok(Some(self.client_with(document)));
         }
         if self.client_registration == Some(ClientRegistration::Cimd) {
-            return Err(OAuthFlowError::needs_auth(
+            return Err(Box::new(OAuthFlowError::needs_auth(
                 format!(
                     "MCP server {} authorization server does not support client metadata documents (oauth.clientRegistration is cimd).",
                     self.server_name
                 ),
                 Some(self.server_name.clone()),
-            ));
+            )));
         }
         Ok(None)
     }
@@ -263,14 +269,14 @@ impl McpOAuthProvider {
     pub fn client_information_for_metadata(
         &self,
         metadata: Option<&Value>,
-    ) -> Result<Option<Value>, OAuthFlowError> {
+    ) -> Result<Option<Value>, Box<OAuthFlowError>> {
         if let Some(info) = self.configured_client_information(metadata)? {
             return Ok(Some(info));
         }
         Ok(self
             .store
             .read()
-            .map_err(OAuthFlowError::from_token_store)?
+            .map_err(|error| Box::new(OAuthFlowError::from_token_store(error)))?
             .and_then(|r| r.client_info)
             .map(|info| Self::with_configured_secret(info, self.client_secret.as_deref())))
     }
@@ -282,7 +288,7 @@ impl McpOAuthProvider {
     ) -> Result<Option<Value>, OAuthRequestError> {
         if let Some(info) = self
             .configured_client_information(Some(metadata))
-            .map_err(|error| OAuthRequestError::Flow(Box::new(error)))?
+            .map_err(OAuthRequestError::Flow)?
         {
             return Ok(Some(info));
         }

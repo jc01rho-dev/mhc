@@ -3,6 +3,7 @@ use crate::errors::{McpError, McpErrorKind, has_status_word};
 use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OAuthFailureKind {
+    AuthorizationDenied,
     S256Unsupported,
     NeedsAuth,
     InvalidGrant,
@@ -20,6 +21,10 @@ pub struct OAuthFlowError {
     pub oauth_kind: OAuthFailureKind,
     pub terminal: bool,
     pub error: McpError,
+    /// RFC 6749 section 5.2 / 4.1.2.1 `error` the authorization server answered with (senpi#7859).
+    pub oauth_error: Option<String>,
+    /// Its `error_description`, printable and bounded.
+    pub oauth_error_description: Option<String>,
 }
 impl OAuthFlowError {
     pub fn new(kind: OAuthFailureKind, message: impl Into<String>) -> Self {
@@ -27,7 +32,17 @@ impl OAuthFlowError {
             oauth_kind: kind,
             terminal: kind != OAuthFailureKind::Transient,
             error: McpError::new(McpErrorKind::Auth, message),
+            oauth_error: None,
+            oauth_error_description: None,
         }
+    }
+    /// Names the authorization server's own answer (senpi#7859), bounded for display.
+    pub fn with_oauth_code(mut self, code: impl Into<String>, description: Option<&str>) -> Self {
+        self.oauth_error = Some(code.into());
+        self.oauth_error_description = description
+            .map(bounded_oauth_text)
+            .filter(|text| !text.is_empty());
+        self
     }
     /// A server-named `needs_auth` failure (upstream `clientError`).
     pub fn needs_auth(message: impl Into<String>, server_name: Option<String>) -> Self {
@@ -42,6 +57,28 @@ impl OAuthFlowError {
         )
     }
 }
+/// Text an authorization server sent, as it may be shown: printable ASCII on one line, at most 300 characters.
+pub fn bounded_oauth_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { ' ' })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(300)
+        .collect()
+}
+
+/// The authorization server's RFC 6749 section 5.2 `error` and `error_description` (senpi#7859).
+pub fn describe_oauth_error(error: &OAuthFlowError) -> String {
+    let Some(code) = error.oauth_error.as_deref() else {
+        return bounded_oauth_text(&error.error.message);
+    };
+    match error.oauth_error_description.as_deref() {
+        Some(description) if !description.is_empty() => format!("{code}: {description}"),
+        _ => code.to_owned(),
+    }
+}
+
 pub fn is_invalid_grant(error: &Value) -> bool {
     if let Some(code) = error.get("errorCode").and_then(Value::as_str) {
         return [
