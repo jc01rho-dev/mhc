@@ -405,17 +405,28 @@ impl ExternalAdmission {
                 json!({"kind":"queued","turn_epoch":epoch,"queue_position":position,"holds":[]}),
             );
         }
-        // Whether a run is open: a start already pending counts, though its run has not begun.
-        let run_active = busy || l.pending.values().any(|lane| lane == "start");
+        // The caller's streaming state alone: a start whose run has not begun is not a running turn (senpi#7461).
+        let run_active = busy;
+        // A `start` whose run has not begun opens `epoch + 1` and is what a later delivery joins (senpi#7461,
+        // senpi#7478). A capped or held delivery opened no run, so it is no start to join.
+        let pending_start_turn =
+            (l.epoch > 0 && l.pending.values().any(|lane| lane == "start")).then(|| l.epoch + 1);
         // A start a cap keeps from opening a run records none and names the cap that stopped it (senpi#7138).
         let capped = !run_active
+            && pending_start_turn.is_none()
             && input["whenIdle"] != "queue"
             && held_by.is_empty()
             && engine_turn_cap.is_some();
+        let mut joined = false;
         let (kind, lane, pending_lane, held) = if capped {
             ("held", "start", "capped", true)
         } else if !run_active && input["whenIdle"] != "queue" {
-            if held_by.is_empty() {
+            // This delivery joins the admitted start's first request, so messages sent together arrive in one turn
+            // (senpi#7461, senpi#7478). Upstream answers `steered`, as a mid-turn steer.
+            if pending_start_turn.is_some() {
+                joined = true;
+                ("steered", "steer", "steer", false)
+            } else if held_by.is_empty() {
                 ("started", "start", "start", false)
             } else {
                 // Held: the lane names the hold so a later delivery joins the turn its release opens.
@@ -449,6 +460,10 @@ impl ExternalAdmission {
         deliver(message, lane)?;
         if held {
             let mut answer = json!({"kind": "held", "holds": held_by, "turn_epoch": epoch});
+            // A join is answered with the turn its start opens, not the epoch read before it (senpi#7461/#7478).
+            if joined && let Some(turn) = pending_start_turn {
+                answer["turn_epoch"] = json!(turn);
+            }
             if capped {
                 answer["holds"] = json!([]);
                 answer["engine_turn_cap"] = engine_turn_cap.clone().unwrap_or(Value::Null);
@@ -944,6 +959,33 @@ mod admitted_tests {
             .expect("admit");
         assert_eq!(admitted["kind"], "started");
         assert_eq!(*seen.lock().unwrap(), vec!["d".to_owned()]);
+    }
+
+    /// A delivery arriving before an admitted start's run begins joins that turn, steering it (senpi#7461).
+    #[test]
+    fn a_delivery_joins_a_start_whose_run_has_not_begun() {
+        let admission = ExternalAdmission::default();
+        admission.begin_turn();
+        assert_eq!(
+            admission
+                .admit(&delivery("d1"), &json!({}), false, |_, lane| {
+                    assert_eq!(lane, "start");
+                    Ok(())
+                })
+                .expect("first")["kind"],
+            "started"
+        );
+        let joined = admission
+            .admit(&delivery("d2"), &json!({}), false, |_, lane| {
+                assert_eq!(lane, "steer", "a joined delivery steers the pending start");
+                Ok(())
+            })
+            .expect("second");
+        assert_eq!(
+            joined["kind"], "steered",
+            "a join is the steer kind upstream answers"
+        );
+        assert_eq!(joined["turn_epoch"], 2, "the run the start opens");
     }
 
     /// A cap withholds the RUN, not the write: the delivery is recorded `capped`, names its cap, and is delivered.
