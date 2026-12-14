@@ -295,13 +295,12 @@ fn refused_record(
     }
 }
 
-/// The record once its grant is spent: no tokens, no granted scope, no authorization; the client and discovery stay.
+/// The record once its grant is spent: no tokens and no expiry; the client and discovery stay.
 fn without_grant_tokens(record: &McpStoredAuth) -> McpStoredAuth {
     let mut next = record.clone();
     next.access_token = None;
     next.refresh_token = None;
     next.expires_at = None;
-    next.authorization_flow = None;
     next
 }
 
