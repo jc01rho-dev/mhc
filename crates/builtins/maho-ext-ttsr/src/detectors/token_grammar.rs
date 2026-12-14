@@ -154,7 +154,10 @@ impl CandidateParser {
                         } else {
                             2
                         };
-                        vec![self.emit(TokenFamily::Dsml, name_start, 0, value, offset)]
+                        // The final marker char is part of the token name/text; append it before emit so the
+                        // name slice (taken before the closer append inside emit) includes it.
+                        self.buffer.extend_from_slice(value);
+                        vec![self.emit(TokenFamily::Dsml, name_start, 0, &[], offset)]
                     } else {
                         self.buffer.extend_from_slice(value);
                         vec![]

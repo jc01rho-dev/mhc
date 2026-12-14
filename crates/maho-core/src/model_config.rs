@@ -183,7 +183,11 @@ impl ModelConfig {
     }
     /// senpi `keepingDisabledProvidersOf` (senpi#3503, senpi#7358): `self` rebuilt keeping `previous`'s disabled
     /// providers, so a models.json that fails to load never re-enables a provider the last good config disabled.
+    /// A clean load is taken as written (it replaces), so this only carries previous disables over a failed load.
     pub fn keeping_disabled_providers_of(&self, previous: &ModelConfig) -> ModelConfig {
+        if self.error.is_none() {
+            return self.clone();
+        }
         let mut disabled = previous.disabled_providers.clone();
         for (provider_id, provider) in &previous.providers {
             if provider.disabled == Some(true) {
@@ -237,7 +241,7 @@ mod tests {
         assert!(kept.is_provider_disabled("alpha"));
         // A clean load is taken as written: an explicit re-enable holds.
         let clean = ModelConfig::parse(
-            r#"{"providers":{"alpha":{"api":"openai-completions","baseUrl":"https://alpha.example.test"}}}"#,
+            r#"{"providers":{"alpha":{"api":"openai-completions","baseUrl":"https://alpha.example.test"},"beta":{"api":"openai-completions","baseUrl":"https://beta.example.test"}}}"#,
             "/tmp/models.json",
         );
         assert!(
