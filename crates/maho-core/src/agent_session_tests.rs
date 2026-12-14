@@ -5752,6 +5752,43 @@ async fn take_queued_deliveries_removes_only_delivery_carriers_and_drops_their_a
     assert!(matches!(receipt.outcome(), Some(Err(_))));
 }
 
+// senpi#7513: a delivery retained in custody before its positive receipt survives an unload hand-back:
+// it stays queued and admitted, and replays on the reopen even if no turn wrote it.
+#[tokio::test]
+async fn a_ticketed_delivery_survives_take_queued_deliveries() {
+    let session = test_session();
+    let mut carrier = queued_delivery_carrier("d1");
+    if let Some(details) = carrier.details.as_mut()
+        && let Some(object) = details.as_object_mut()
+    {
+        object.insert(
+            "ticketId".into(),
+            serde_json::Value::String("ticket-1".into()),
+        );
+    }
+    let carrier_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        carrier.clone(),
+    ));
+    session
+        .external_admission()
+        .admit(
+            &serde_json::json!({"delivery_id": "d1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+            true,
+            |_, _| Ok(()),
+        )
+        .expect("admit");
+    session.agent.follow_up(carrier_message.clone());
+
+    session.take_queued_deliveries();
+
+    assert!(session.agent.contains_queued_message(&carrier_message));
+    assert_eq!(
+        session.external_admission().list()["pending"],
+        serde_json::json!(["d1"])
+    );
+}
+
 #[test]
 fn take_queued_deliveries_with_nothing_queued_changes_nothing() {
     let session = test_session();

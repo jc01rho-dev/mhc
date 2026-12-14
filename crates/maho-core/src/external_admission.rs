@@ -523,13 +523,20 @@ impl ExternalAdmission {
     /// Cleared carriers are no longer held; custody not yet enqueued for recovery still owns its delivery, and a
     /// notice is in no queue a clear empties: it is still written, so it stays held until then (senpi#7964).
     pub fn drop_queued(&self) {
+        self.drop_queued_except(&[]);
+    }
+
+    /// Drop queued lanes except `keep` (senpi#7513): a delivery whose custody was retained before its
+    /// positive receipt survives an unload, so its lane stays pending and replays on the reopen.
+    pub fn drop_queued_except(&self, keep: &[String]) {
         self.release_restored();
         let mut l = self
             .ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        l.pending
-            .retain(|_, lane| lane == "start" || lane == "notice");
+        l.pending.retain(|id, lane| {
+            lane == "start" || lane == "notice" || keep.iter().any(|held| held == id)
+        });
     }
 }
 pub fn delivery_message(input: &Value) -> Value {

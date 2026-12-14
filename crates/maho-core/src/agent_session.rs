@@ -6350,18 +6350,19 @@ impl AgentSession {
                 let mut message = message;
                 // A notice never starts or joins a turn (senpi#7964): it is written into the transcript without a run.
                 let notice = lane == "notice";
-                // senpi `port.note`: custody is retained before the write, and the entry is written only once the
-                // ticket is on the message, so a crash in between replays it as a notice after a restart and closes
-                // its custody exactly once (senpi#7964). Detached like upstream's fire-and-forget `note`: the busy
-                // case parks it in the running run's pending custom messages, which the turn-end tool boundary writes.
-                if notice {
-                    let ticket = self
-                        .retain_external_delivery(&message)
-                        .map_err(|error| format!("Could not retain delivery: {error}"))?;
+                // senpi#7513: custody is retained before the receipt on every lane, not only notices. A positive
+                // receipt tells the sender it may discard its copy, so a delivery the session cannot persist is
+                // refused (`delivery_not_persisted`) and the sender retries; one it retained replays after an
+                // unload even if the first turn never wrote the brief. The ticket rides on the carrier so the
+                // write, the queue and the replay all name the same custody.
+                {
+                    let ticket = self.retain_external_delivery(&message).map_err(|error| {
+                        format!("delivery_not_persisted: Could not retain delivery: {error}")
+                    })?;
                     let mut details = message["details"]
                         .as_object()
                         .cloned()
-                        .ok_or("notice delivery details are not an object")?;
+                        .ok_or("delivery details are not an object")?;
                     details.insert("ticketId".to_owned(), Value::String(ticket));
                     message["details"] = Value::Object(details);
                 }
@@ -23845,7 +23846,9 @@ impl AgentSession {
     /// senpi `takeQueuedDeliveries`: takes every queued cross-session delivery out of the queues unwritten and settles
     /// it as `clear_queue` does (its custody released, a send waiting on it failed, its admission dropped), leaving
     /// user input queued. An interrupt does this once the aborted work settled, so a delivery the aborted run left
-    /// queued never pins the session; its sender redelivers it (oh-my-openagent#14169).
+    /// queued never pins the session; its sender redelivers it (oh-my-openagent#14169). senpi#7513: a delivery
+    /// whose custody was retained before its positive receipt is not handed back - it stays queued and its
+    /// admission pending, and replays after the unload even if no turn wrote it.
     pub fn take_queued_deliveries(&self) {
         let removed: Vec<AgentMessage> = self
             .agent
@@ -23853,9 +23856,17 @@ impl AgentSession {
             .into_iter()
             .filter(|queued| queued_delivery_id(queued).is_some())
             .collect();
-        for message in &removed {
+        // senpi#7513: a delivery retained in custody before its positive receipt survives the unload - it
+        // replays on the reopen even if no turn wrote it - so only unticketed carriers are handed back here.
+        // Ticketed carriers stay queued (their custody replays them); unticketed ones leave as before.
+        let (ticketed, handed_back): (Vec<_>, Vec<_>) = removed
+            .into_iter()
+            .partition(|message| message_ticket(message).is_some());
+        for message in &handed_back {
             self.agent.remove_queued_message(message);
         }
+        let kept_ids: Vec<String> = ticketed.iter().filter_map(queued_delivery_id).collect();
+        let removed: Vec<AgentMessage> = handed_back;
         let tickets: Vec<String> = removed.iter().filter_map(message_ticket).collect();
         self.release_queued_deliveries(&tickets, "cleared");
         // A removed carrier is never written: every send waiting on it settles now as cleared (senpi#4106), unless
@@ -23876,7 +23887,7 @@ impl AgentSession {
                 );
             }
         }
-        self.external_admission.drop_queued();
+        self.external_admission.drop_queued_except(&kept_ids);
         self.emit_queue_update();
     }
 
