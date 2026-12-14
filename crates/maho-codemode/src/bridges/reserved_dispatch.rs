@@ -31,7 +31,7 @@ pub struct ReservedDispatchContext<'a> {
 pub type SecretFillResolver = Arc<
     dyn Fn(
             maho_ext_api::SecretFillRequest,
-            Option<maho_ai::utils::abort::AbortSignal>,
+            Option<maho_ext_api::SecretFillSignal>,
         ) -> maho_ext_api::ExtensionFuture<'static, maho_ext_api::SecretFillResolution>
         + Send
         + Sync,
@@ -176,7 +176,7 @@ fn secret_fill_unavailable() -> maho_ext_api::SecretFillResolution {
 async fn run_secret_fill(
     args: &Value,
     resolve: Option<&SecretFillResolver>,
-    signal: Option<maho_ai::utils::abort::AbortSignal>,
+    signal: Option<maho_ext_api::SecretFillSignal>,
 ) -> maho_ext_api::SecretFillResolution {
     let (Ok(reference), Ok(origin)) = (
         secret_fill_field(args, "ref"),

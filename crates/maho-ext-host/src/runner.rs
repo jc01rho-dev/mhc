@@ -520,7 +520,7 @@ impl ExtensionContextActions for ContextSessionManager {
     fn resolve_secret_for_fill(
         &self,
         request: maho_ext_api::SecretFillRequest,
-        signal: Option<maho_ext_api::AbortSignal>,
+        signal: Option<maho_ext_api::SecretFillSignal>,
     ) -> maho_ext_api::ExtensionFuture<'static, maho_ext_api::SecretFillResolution> {
         let actions = Arc::clone(&self.actions);
         Box::pin(async move {

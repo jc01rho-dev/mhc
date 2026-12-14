@@ -105,12 +105,18 @@ pub struct SecretFillRequest {
     pub origin: String,
 }
 
+/// The signal a fill carries. The resolver chain builds it with `AbortController` and races it against the
+/// deadline, so it is `maho_ai`'s cancellable signal; `maho_ext_api::AbortSignal` is the separate watch-based
+/// tool-call signal, and the two are not interchangeable. This one alias is the single conversion point: every
+/// `resolve_secret_for_fill` signature and call site names it instead of repeating the path.
+pub type SecretFillSignal = maho_ai::utils::abort::AbortSignal;
+
 /// senpi `SecretResolverRequest`: the resolver's own view, with the signal it must honour.
 #[derive(Clone, Debug)]
 pub struct SecretResolverRequest {
     pub reference: String,
     pub origin: String,
-    pub signal: maho_ai::utils::abort::AbortSignal,
+    pub signal: SecretFillSignal,
 }
 
 /// senpi `SecretResolverRegistration`: one provider per reference prefix (`typevault://mail-otp/`).
@@ -298,7 +304,7 @@ impl SecretResolvers {
         &self,
         request: &SecretFillRequest,
         scrub: Option<&FilledSecretScrub>,
-        signal: Option<maho_ai::utils::abort::AbortSignal>,
+        signal: Option<SecretFillSignal>,
     ) -> SecretFillResolution {
         let Some(resolver) = self.resolver_for(&request.reference) else {
             return SecretFillResolution::Refused(SecretResolutionCode::NoResolver);
@@ -345,7 +351,7 @@ impl SecretResolvers {
 /// The resolver's answer, or `None` when the deadline or the caller's abort ended the wait first.
 async fn await_answer(
     mut answer: ExtensionFuture<'static, SecretResolverAnswer>,
-    signal: Option<maho_ai::utils::abort::AbortSignal>,
+    signal: Option<SecretFillSignal>,
     deadline: std::time::Duration,
 ) -> Option<Result<SecretResolverAnswer, ExtensionFailure>> {
     let bounded = async {

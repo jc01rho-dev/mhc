@@ -1789,7 +1789,7 @@ pub trait ExtensionContextActions: Send + Sync {
     fn resolve_secret_for_fill(
         &self,
         _request: crate::secret_fill::SecretFillRequest,
-        _signal: Option<AbortSignal>,
+        _signal: Option<crate::secret_fill::SecretFillSignal>,
     ) -> ExtensionFuture<'static, crate::secret_fill::SecretFillResolution> {
         Box::pin(async {
             Ok(crate::secret_fill::SecretFillResolution::Refused(
@@ -2880,7 +2880,7 @@ impl ExtensionContext {
     pub fn resolve_secret_for_fill(
         &self,
         request: crate::secret_fill::SecretFillRequest,
-        signal: Option<AbortSignal>,
+        signal: Option<crate::secret_fill::SecretFillSignal>,
     ) -> ExtensionFuture<'static, crate::secret_fill::SecretFillResolution> {
         match self.actions() {
             Ok(actions) => actions.resolve_secret_for_fill(request, signal),

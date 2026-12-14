@@ -2288,7 +2288,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn resolve_secret_for_fill(
         &self,
         request: maho_ext_api::SecretFillRequest,
-        signal: Option<maho_ext_api::AbortSignal>,
+        signal: Option<maho_ext_api::SecretFillSignal>,
     ) -> maho_ext_api::ExtensionFuture<'static, maho_ext_api::SecretFillResolution> {
         let session = self.session();
         Box::pin(async move {
