@@ -318,6 +318,7 @@ impl ExternalAdmission {
             l.pending.insert(id.into(), "notice".into());
             let epoch = l.epoch;
             drop(l);
+            self.notes_remove(&id);
             // senpi's `retain` removes the pending lane when custody refuses: a delivery left pending would be
             // answered `already_admitted` forever with nothing to write it (senpi#7964).
             if let Err(error) = deliver(message, "notice") {
@@ -354,6 +355,7 @@ impl ExternalAdmission {
         l.pending.insert(id.into(), pending_lane.into());
         let epoch = l.epoch;
         drop(l);
+        self.notes_remove(&id);
         deliver(message, lane)?;
         self.note_admitted(id, input, matches!(kind, "started" | "steered"));
         if held {
@@ -371,7 +373,8 @@ impl ExternalAdmission {
     }
     /// senpi `noteDeliveryAdmitted` (senpi#7490): remember what the sender of `input` was told. The first answer under
     /// a ledger id wins, and a note whose delivery the engine let go unwritten is dropped here, so notes stay bounded
-    /// by the delivery ledger itself.
+    /// by the delivery ledger itself. A redelivery re-admitted after its predecessor was let go unwritten must not
+    /// inherit the stale note: `admit` spent it (`notes_remove`), so the fresh note appends at the tail.
     fn note_admitted(&self, id: &str, input: &Value, started: bool) {
         let mut guard = self
             .ledger
@@ -566,8 +569,19 @@ impl ExternalAdmission {
         {
             l.pending.shift_remove(id);
             l.restored.shift_remove(id);
+            l.notes.shift_remove(id);
             l.failed.insert(id.into(), error);
         }
+    }
+
+    /// Drop the note of a delivery the engine let go unwritten, so a redelivery under the same ledger id re-admits
+    /// fresh (senpi#7490): the stale note's started and digest would otherwise win over the new answer.
+    fn notes_remove(&self, id: &str) {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .notes
+            .shift_remove(id);
     }
     pub fn observe_run_settled(&self) {
         let mut l = self
@@ -1073,6 +1087,30 @@ mod id_space_tests {
         admission.observe_persisted(&delivery_message(&input));
         assert!(admission.holds_delivery("rpc:local/X"));
         assert!(admission.delivery_note("X").is_some());
+    }
+
+    #[test]
+    fn a_redelivery_after_a_release_gets_a_fresh_note() {
+        let admission = ExternalAdmission::default();
+        let input = json!({"delivery_id":"rpc:local/R","text":"first","deliverAs":"followUp"});
+        assert_eq!(
+            admit_text(&admission, "rpc:local/R", "first", false)["kind"],
+            "started"
+        );
+        admission.observe_refused(&delivery_message(&input), "refused".into());
+        assert_eq!(admission.delivery_note("R"), None);
+
+        assert_eq!(
+            admit_text(&admission, "rpc:local/R", "second", true)["kind"],
+            "queued"
+        );
+        assert_eq!(
+            admission.delivery_note("R"),
+            Some(DeliveryNote {
+                digest: message_digest("second", None),
+                started: false
+            })
+        );
     }
 
     #[test]

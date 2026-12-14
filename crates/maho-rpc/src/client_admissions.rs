@@ -585,6 +585,52 @@ impl ClientAdmissions {
             )
         });
         let fingerprint = client_input_fingerprint(command);
+        // A prompt already admitted under this id answers from the ledger first (senpi#7490): the ledger snapshot
+        // is this prompt's own admission, so an idempotent retry replays it and a changed payload conflicts, even
+        // when a delivery later reused the same raw id. Checking the ledger before the delivery book keeps the
+        // delivery answer for the case it exists for: a delivery admitted first, then the prompt naming it.
+        if !host_minted {
+            let known_fingerprint = {
+                let state = self.lock();
+                state
+                    .pending
+                    .get(&client_message_id)
+                    .map(|(stored, _)| stored.clone())
+                    .or_else(|| {
+                        state
+                            .records
+                            .get(&client_message_id)
+                            .map(|record| record.fingerprint.clone())
+                    })
+            };
+            if known_fingerprint.as_deref() == Some(fingerprint.as_str()) {
+                if let Some(existing) = self.lock().records.get(&client_message_id).cloned() {
+                    return Ok(Some(admission_snapshot(&existing)));
+                }
+                // In flight: join the owner's published result instead of answering from a delivery.
+                let joining = {
+                    let state = self.lock();
+                    state
+                        .pending
+                        .get(&client_message_id)
+                        .map(|(_, pending)| pending.clone())
+                };
+                if let Some(pending) = joining {
+                    let result = pending
+                        .wait_for(Option::is_some)
+                        .await
+                        .map_err(|_| AdmitError::Failed("RPC input admission was dropped".into()))?
+                        .clone();
+                    return result
+                        .expect("wait_for returned a published result")
+                        .map(Some);
+                }
+            } else if known_fingerprint.is_some() {
+                return Err(AdmitError::Conflict(ClientMessageIdConflict {
+                    client_message_id: client_message_id.clone(),
+                }));
+            }
+        }
         // senpi#7490: one admission id space per session. A delivery admitted under this raw id answers
         // here - the same message is that admission in the prompt's words, a different one the conflict -
         // and nothing runs. Read before the reservation below, so the two stay one synchronous step.
@@ -1018,6 +1064,41 @@ mod tests {
             .await;
         assert!(matches!(different, Err(AdmitError::Conflict(_))));
         ClientAdmissions::forget("ca-book-written");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_retry_after_a_same_id_delivery_replays_the_prompt() {
+        let (fake, session) = session("ca-book-prompt-first");
+        fake.admitted
+            .lock()
+            .unwrap()
+            .insert("PX".into(), noted("delivery text", true));
+        let ledger = ClientAdmissions::for_session(&session).await;
+        let first = ledger
+            .admit(
+                &json!({"type":"prompt","message":"prompt text","clientMessageId":"PX"}),
+                start,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let retry = ledger
+            .admit(
+                &json!({"type":"prompt","message":"prompt text","clientMessageId":"PX"}),
+                never_delivers,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry, first);
+        let changed = ledger
+            .admit(
+                &json!({"type":"prompt","message":"delivery text","clientMessageId":"PX"}),
+                never_delivers,
+            )
+            .await;
+        assert!(matches!(changed, Err(AdmitError::Conflict(_))));
+        ClientAdmissions::forget("ca-book-prompt-first");
     }
 
     #[tokio::test]
