@@ -260,6 +260,7 @@ mod tests {
     fn event(tool: &str, input: serde_json::Value) -> ToolResultEvent {
         ToolResultEvent {
             tool_call_id: "call".into(),
+            parent_tool_call_id: None,
             tool_name: tool.into(),
             input,
             content: Vec::new(),

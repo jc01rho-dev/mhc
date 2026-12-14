@@ -99,6 +99,19 @@ fn given_the_revived_task_send_result_mapping_when_rendering_then_the_exact_them
 }
 
 #[test]
+fn given_the_uncertain_task_send_result_mapping_when_rendering_then_the_exact_themed_row_is_stable()
+{
+    assert_send_case(
+        SendResultDetails::Uncertain {
+            task_id: "st_1".to_string(),
+            run_epoch: 1,
+            reason: "Delivery could not be confirmed.".to_string(),
+        },
+        "[warning]task_send uncertain st_1 epoch 1: Delivery could not be confirmed.[/warning]",
+    );
+}
+
+#[test]
 fn given_the_queued_task_send_result_mapping_when_rendering_then_the_exact_themed_row_is_stable() {
     assert_send_case(
         SendResultDetails::Queued {

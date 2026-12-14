@@ -163,7 +163,7 @@ pub async fn reopen_handover_parked_sessions(
 ) -> () {
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(HANDOVER_PARKED_REOPEN_BUDGET_MS);
-    let mut counters = ReopenCounters::default();
+    let mut watch = WatchState::default();
     let mut empty_streak = 0u32;
     let mut saw_any_park = false;
     let mut waited_on_predecessor = false;
@@ -220,44 +220,20 @@ pub async fn reopen_handover_parked_sessions(
         );
         for entry in parked {
             saw_any_park = true;
-            // senpi#7577: a retired session is never restored - its park is cleared instead of reopened. A
-            // broken store refuses the whole restore (`retirement_store_unavailable` ends the watch).
-            if let Some(agent_dir) = holder.and_then(|holder| holder.agent_dir.as_deref()) {
-                let id = maho_core::session_retirement::session_id_from_file(&entry.session_path)
-                    .or_else(|| entry.durable_session_id.clone());
-                let retired = id.as_deref().and_then(|id| {
-                    maho_core::session_retirement::read_session_retirement(agent_dir, id).ok()
-                });
-                match retired {
-                    Some(Some(_)) => {
-                        store.clear(&entry.session_path).await;
-                        continue;
-                    }
-                    Some(None) => {}
-                    // The read failed: a broken store ends the whole restore, any other failure skips this park.
-                    None => {
-                        if let Some(id) = id.as_deref() {
-                            match maho_core::session_retirement::read_session_retirement(agent_dir, id) {
-                                Err(maho_core::session_retirement::RetirementFault::StoreUnavailable { .. }) => {
-                                    done();
-                                    return;
-                                }
-                                Err(_) => continue,
-                                Ok(_) => {}
-                            }
-                        }
-                    }
-                }
-            }
-            reopen_one(store, open, entry, &mut counters, &mut classify, holder).await;
+            reopen_one(store, open, entry, &mut watch, &mut classify, holder).await;
         }
-        // A park kept unreadable (senpi#7622) never leaves the record and never becomes reopenable by waiting:
+        // A park whose store read proved the store broken ends the whole restore: nothing else can be proven either.
+        if watch.stopped {
+            done();
+            return;
+        }
+        // A park kept unreadable (senpi#7626) never leaves the record and never becomes reopenable by waiting:
         // it does not count toward completion, and the header is not read again for a park already classified.
         let remaining = inherited_parks(store, holder)
             .await
             .iter()
             .filter(|entry| {
-                entry.live != Some(false) && !counters.unreadable.contains(&entry.session_path)
+                entry.live != Some(false) && !watch.unreadable.contains(&entry.session_path)
             })
             .count();
         report(remaining);
@@ -290,20 +266,25 @@ pub async fn reopen_handover_parked_sessions(
         return;
     }
 }
-/// The per-watch reopen bookkeeping `reopen_one` threads through its parks: attempt counts, holder
-/// waits, and identities classified unreadable.
+/// One watch's own state: what it already tried, what it must not reopen, and the proofs it already logged.
 #[derive(Default)]
-struct ReopenCounters {
+struct WatchState {
     attempts: HashMap<String, u32>,
     held_polls: HashMap<String, u32>,
+    /// Parked session paths kept shut for this watch (an identity that names no marker, a refusal for the park alone).
     unreadable: HashSet<String>,
+    /// The repair hints already logged for a park with a damaged marker: the read is retried every pass, the line is
+    /// not repeated (`(session path, marker)`).
+    logged_markers: HashSet<(String, std::path::PathBuf)>,
+    /// A park whose retirement read found the store itself broken ends this watch (`retirement_store_unavailable`).
+    stopped: bool,
 }
 
 async fn reopen_one(
     store: &dyn HandoverParkedStore,
     open: ParkedSessionOpener<'_>,
     entry: HandoverParkedEntry,
-    counters: &mut ReopenCounters,
+    watch: &mut WatchState,
     classify: &mut crate::host_handover_resume_fact::ParkClassifier,
     holder: Option<&ReopenHolder<'_>>,
 ) {
@@ -323,20 +304,18 @@ async fn reopen_one(
         );
         return;
     }
-    // senpi#7622: an identity that is not a session id is refused for that park alone: it is kept, never reopened
+    // senpi#7626: an identity that is not a session id is refused for that park alone: it is kept, never reopened
     // unproven, logged once per watch, and the other parks are still reopened. It stays recorded, so the loop
     // excludes it from its completion count instead of waiting out the budget.
-    if !counters.unreadable.contains(&entry.session_path)
-        && let Some(id) = unreadable_parked_identity(&entry)
-    {
-        counters.unreadable.insert(entry.session_path.clone());
+    if watch.unreadable.contains(&entry.session_path) {
+        return;
+    }
+    if let Some(id) = unreadable_parked_identity(&entry) {
+        watch.unreadable.insert(entry.session_path.clone());
         eprintln!(
             "senpi rpc successor kept parked session {} closed: its session id {id:?} is not a valid session id",
             entry.session_path
         );
-    }
-    if counters.unreadable.contains(&entry.session_path) {
-        return;
     }
     // senpi#7426: a session its host had put away stays parked until a client opens it.
     if !served_when_host_ended(&entry) {
@@ -362,6 +341,64 @@ async fn reopen_one(
         crate::host_handover_resume_fact::ParkClassification::Unclassified(_) => {}
         crate::host_handover_resume_fact::ParkClassification::Work => {}
     }
+    // senpi#7577: a retired session is never restored - its park is cleared instead of reopened. A park whose
+    // identity was never recorded is left to the open below, as it always was: a header that is not durable yet is
+    // the open's to settle, not a reason to keep the park shut for the whole watch.
+    if let Some(agent_dir) = holder.and_then(|holder| holder.agent_dir.as_deref())
+        && let Some(id) = maho_core::session_retirement::session_id_from_file(&entry.session_path)
+            .or_else(|| entry.durable_session_id.clone())
+    {
+        match maho_core::session_retirement::read_session_retirement_for_repair(agent_dir, &id) {
+            Ok(Some(_)) => {
+                store.clear(&entry.session_path).await;
+                return;
+            }
+            Ok(None) => {}
+            // A broken store is nobody's park: the whole restore stops until the operator repairs it.
+            Err(
+                fault @ maho_core::session_retirement::RetirementFault::StoreUnavailable { .. },
+            ) => {
+                let why = maho_core::session_retirement::describe_retirement_failure(&fault);
+                eprintln!(
+                    "senpi rpc successor stopped reopening parked sessions: {}",
+                    why.host_log
+                );
+                watch.stopped = true;
+                return;
+            }
+            // A damaged marker is this poll's refusal only: the operator's repair (`repair_retirement_marker`) is
+            // read again on the next pass, so a transient read failure never shuts a park for the whole watch. It
+            // is logged once, not once per poll.
+            Err(maho_core::session_retirement::RetirementFault::MarkerUnavailable { marker }) => {
+                if watch
+                    .logged_markers
+                    .insert((entry.session_path.clone(), marker.clone()))
+                {
+                    let why = maho_core::session_retirement::describe_retirement_failure(
+                        &maho_core::session_retirement::RetirementFault::MarkerUnavailable {
+                            marker: marker.clone(),
+                        },
+                    );
+                    eprintln!(
+                        "senpi rpc successor could not read parked session {} retirement: {} (retrying)",
+                        entry.session_path, why.host_log
+                    );
+                }
+                // This park stays for the next pass, and the others still reopen now.
+                return;
+            }
+            // Any other refusal for this identity alone: kept, never reopened unproven.
+            Err(fault) => {
+                let why = maho_core::session_retirement::describe_retirement_failure(&fault);
+                eprintln!(
+                    "senpi rpc successor kept parked session {} closed: {}",
+                    entry.session_path, why.host_log
+                );
+                watch.unreadable.insert(entry.session_path.clone());
+                return;
+            }
+        }
+    }
     // senpi#4791: the claim sets the park aside in the same locked step that proves it is still the park this pass
     // read (the whole record), so an explicit close or a re-park between the read and the open cannot be reopened
     // from the stale read. The park is claimed, not deleted: a host that dies during the open leaves it for the next
@@ -386,7 +423,7 @@ async fn reopen_one(
             // failing, so it is retried and NOT counted toward the attempt cap.
             if cause.code.as_deref() == Some("session_path_in_use") {
                 store.restore(&entry).await;
-                let polls = counters.held_polls.entry(path.clone()).or_insert(0);
+                let polls = watch.held_polls.entry(path.clone()).or_insert(0);
                 *polls += 1;
                 if *polls == 1 || (*polls).is_multiple_of(40) {
                     eprintln!(
@@ -395,7 +432,7 @@ async fn reopen_one(
                 }
                 return;
             }
-            let tried = counters.attempts.entry(path.clone()).or_insert(0);
+            let tried = watch.attempts.entry(path.clone()).or_insert(0);
             *tried += 1;
             if *tried >= HANDOVER_PARKED_REOPEN_MAX_ATTEMPTS {
                 eprintln!(
@@ -665,7 +702,7 @@ mod tests {
             ["/nonexistent/terminal.jsonl"]
         );
     }
-    // senpi#7622: a parked transcript whose header id is not a valid session id is kept parked and never opened, and
+    // senpi#7626: a parked transcript whose header id is not a valid session id is kept parked and never opened, and
     // the other parks are still reopened.
     #[tokio::test]
     async fn a_park_with_an_invalid_header_id_is_kept_and_the_others_still_reopen() {
@@ -716,8 +753,215 @@ mod tests {
             .collect();
         assert_eq!(kept, [malformed]);
     }
-    /// senpi#4791 rig: one inherited park for a real file; `between` runs after the watch read the record and before it
-    /// opens what it read (the `on_progress` report); the host stops reopening after its first pass.
+    /// senpi#7626: a damaged marker is this poll's refusal, not the watch's. The park is kept, the others still
+    /// reopen, and once the operator repairs the marker the next pass opens it.
+    #[tokio::test]
+    async fn a_damaged_marker_is_reread_every_pass_and_reopens_after_the_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(agent_dir.join("retired-sessions")).unwrap();
+        let damaged = temp.path().join("damaged.jsonl");
+        let healthy = temp.path().join("healthy.jsonl");
+        for (path, id) in [(&damaged, "damaged-id"), (&healthy, "healthy-id")] {
+            std::fs::write(
+                path,
+                format!("{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\"}}\n"),
+            )
+            .unwrap();
+        }
+        // The first park's marker cannot be read; repairing it mid-watch is what the retry must pick up.
+        let marker = agent_dir.join("retired-sessions").join("damaged-id.json");
+        std::fs::write(&marker, "{").unwrap();
+        let damaged = damaged.to_string_lossy().into_owned();
+        let healthy = healthy.to_string_lossy().into_owned();
+        let store = MemoryStore::default();
+        store
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([entry(&damaged), entry(&healthy)]);
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        // The passes are driven by the watch's own progress report, not by wall-clock time. `report` runs at the
+        // START of each pass, so the second report marks the boundary where pass 1 has finished: by then the
+        // damaged park must NOT have opened (only the healthy one has), and the repair lands right after that
+        // boundary, so pass 2 reads the repaired store.
+        let passes = Arc::new(AtomicUsize::new(0));
+        let opened_at_boundary: Arc<Mutex<Vec<String>>> = Arc::default();
+        let repair = marker.clone();
+        let should = || true;
+        let pass_count = Arc::clone(&passes);
+        let boundary_open = Arc::clone(&opened_at_boundary);
+        let opened_so_far = Arc::clone(&opened);
+        let on_progress = move |state: Option<InheritedHandover>| {
+            if state.is_none_or(|state| state.pending == 0) {
+                return;
+            }
+            if pass_count.fetch_add(1, Ordering::SeqCst) == 1 {
+                // Pass 1 is over. What it opened is the proof that the damaged park did not open unproven.
+                *boundary_open
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = opened_so_far
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let _ = std::fs::remove_file(&repair);
+            }
+        };
+        let holder = ReopenHolder {
+            host_instance: "successor".into(),
+            host_socket: None,
+            should_reopen: Some(&should as &(dyn Fn() -> bool + Send + Sync)),
+            paths: None,
+            on_progress: Some(&on_progress),
+            agent_dir: Some(agent_dir.clone()),
+        };
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        let mut opened = opened
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        opened.sort();
+        let mut expected = vec![damaged.clone(), healthy.clone()];
+        expected.sort();
+        assert_eq!(
+            opened, expected,
+            "the repaired park reopens on a later pass"
+        );
+        // The pass that met the damaged marker opened only the healthy park: a park whose retirement cannot be read
+        // is never reopened unproven.
+        assert_eq!(
+            *opened_at_boundary
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            std::slice::from_ref(&healthy),
+            "the failed pass opened only the park whose store read is sound"
+        );
+        assert!(
+            store
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "both parks left after their reopen"
+        );
+    }
+
+    /// senpi#7626: a park whose identity was never recorded is still the open's to settle. It is not kept shut for the
+    /// whole watch (a transcript whose header is written a moment later must still come back).
+    #[tokio::test]
+    async fn a_park_with_no_recorded_identity_is_still_reopened() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("late-header.jsonl");
+        // No `session` header line yet: no durable id anywhere.
+        std::fs::write(&file, "{\"type\":\"message\"}\n").unwrap();
+        let file = file.to_string_lossy().into_owned();
+        let store = MemoryStore::default();
+        store
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(entry(&file));
+        let opened: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = opened.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let holder = ReopenHolder {
+            host_instance: "successor".into(),
+            host_socket: None,
+            should_reopen: None,
+            paths: None,
+            on_progress: None,
+            agent_dir: Some(agent_dir.clone()),
+        };
+        tokio::time::pause();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert_eq!(
+            opened
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_slice(),
+            [file]
+        );
+    }
+
+    /// senpi#7626: a store that is not a store ends the whole restore (`retirement_store_unavailable`), so the
+    /// successor stops waiting instead of reopening parks it cannot prove unretired.
+    #[tokio::test]
+    async fn a_broken_store_stops_the_whole_watch() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        // `retired-sessions` is a file: the store cannot be read at all.
+        std::fs::write(agent_dir.join("retired-sessions"), "not a directory").unwrap();
+        let file = temp.path().join("parked.jsonl");
+        std::fs::write(
+            &file,
+            "{\"type\":\"session\",\"version\":3,\"id\":\"parked-id\"}\n",
+        )
+        .unwrap();
+        let file = file.to_string_lossy().into_owned();
+        let store = MemoryStore::default();
+        store
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(entry(&file));
+        let hints: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = hints.clone();
+        let opener = move |parked: HandoverParkedEntry| {
+            seen.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(parked.session_path);
+            Box::pin(async { Ok(()) }) as BoxFuture<'static, Result<(), ReopenError>>
+        };
+        let holder = ReopenHolder {
+            host_instance: "successor".into(),
+            host_socket: None,
+            should_reopen: None,
+            paths: None,
+            on_progress: None,
+            agent_dir: Some(agent_dir.clone()),
+        };
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        reopen_handover_parked_sessions(&store, &opener, Some(&holder)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a broken store ends the watch instead of waiting out the budget"
+        );
+        assert!(
+            hints
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "no park was opened against an unreadable store"
+        );
+        assert_eq!(
+            store
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1,
+            "the park is kept, never cleared"
+        );
+    }
+
+    /// senpi#4791 rig: one inherited park for a real file; `between` runs after the watch read the record and before it    /// opens what it read (the `on_progress` report); the host stops reopening after its first pass.
     async fn reopen_with_change_between_read_and_open(
         between: impl Fn(&MemoryStore) + Send + Sync,
     ) -> (Vec<String>, Vec<HandoverParkedEntry>) {
@@ -754,7 +998,7 @@ mod tests {
         let holder = ReopenHolder {
             host_instance: "successor".into(),
             host_socket: None,
-            should_reopen: Some(&should),
+            should_reopen: Some(&should as &(dyn Fn() -> bool + Send + Sync)),
             paths: None,
             on_progress: Some(&on_progress),
             agent_dir: None,
@@ -839,7 +1083,7 @@ mod tests {
         let holder = ReopenHolder {
             host_instance: "me".into(),
             host_socket: None,
-            should_reopen: Some(&check),
+            should_reopen: Some(&check as &(dyn Fn() -> bool + Send + Sync)),
             paths: None,
             on_progress: None,
             agent_dir: None,
