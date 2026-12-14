@@ -687,6 +687,16 @@ impl RpcSessionRegistry {
         if let Some(session_env) = &entry.profile.session_env {
             runtime.session().set_session_env(session_env.clone());
         }
+        // senpi#7944: a session opened under a grant policy runs under it from its first turn: withholding
+        // is applied last over the host's own resource inputs, and the extensions read it verbatim.
+        if let Some(grants) = entry
+            .profile
+            .persona
+            .as_ref()
+            .and_then(|persona| persona.grants.clone())
+        {
+            runtime.session().set_session_grants(Some(grants));
+        }
         entry.close.writing = true;
         entry.close.state = RpcSessionState::Open;
         entry.runtime = Some(runtime);

@@ -762,6 +762,8 @@ struct AgentSessionState {
     /// What this session's callers permit, per use (senpi#7446); a classic launch has no caller but the host.
     telemetry_callers: crate::telemetry_consent::TelemetryCallersVerdict,
     session_env: Option<BTreeMap<String, String>>,
+    /// senpi `_sessionGrants` (`session-grants.ts`): the session policy set; `None` is unrestricted.
+    session_grants: Option<std::collections::BTreeSet<String>>,
     wake_sources: WakeSourceTracker,
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
     shown_high_reasoning_warning_keys: BTreeSet<String>,
@@ -3153,6 +3155,13 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session().ok()?.session_env()
     }
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        // `None` reads as unrestricted, so a session that is gone must not answer it: no grant holds.
+        self.session().map_or_else(
+            |_| Some(std::collections::BTreeSet::new()),
+            |session| session.session_grants(),
+        )
+    }
     fn get_kill_guard_session_env(
         &self,
         base: &BTreeMap<String, String>,
@@ -4991,6 +5000,7 @@ impl AgentSession {
             browser_engine: None,
             telemetry_callers: host_only_telemetry(),
             session_env: None,
+            session_grants: None,
             wake_sources: WakeSourceTracker::default(),
             security_notices: Default::default(),
             shown_high_reasoning_warning_keys: BTreeSet::new(),
@@ -15692,6 +15702,32 @@ impl AgentSession {
         skills: Vec<crate::skills::Skill>,
         diagnostics: Vec<crate::diagnostics::ResourceDiagnostic>,
     ) {
+        // senpi `grantedResourceLoaderOptions` overrides: a session policy without `skills` / `prompt_templates` lists
+        // none, whatever path supplied it (settings, the host's own `--skill` / `--prompt-template` flags, an
+        // extension's `resources_discover`); every one of those paths ends here.
+        let (skills_held, prompt_templates_held) = {
+            let state = self.state();
+            (
+                crate::session_grants::grant_holds(
+                    state.session_grants.as_ref(),
+                    crate::session_grants::GRANT_SKILLS,
+                ),
+                crate::session_grants::grant_holds(
+                    state.session_grants.as_ref(),
+                    crate::session_grants::GRANT_PROMPT_TEMPLATES,
+                ),
+            )
+        };
+        let (skills, diagnostics) = if skills_held {
+            (skills, diagnostics)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let templates = if prompt_templates_held {
+            templates
+        } else {
+            Vec::new()
+        };
         let security_diagnostics = diagnostics
             .iter()
             .filter(|diagnostic| diagnostic.category.as_deref() == Some("skill-link-blocked"))
@@ -15722,8 +15758,15 @@ impl AgentSession {
     }
 
     /// The CLI/SDK resource inputs every [`Self::load_resources`] pass reuses.
-    pub fn set_resource_loader_inputs(&self, inputs: crate::resource_loader::ResourceLoaderInputs) {
-        self.state().resource_loader_inputs = inputs;
+    pub fn set_resource_loader_inputs(
+        &self,
+        mut inputs: crate::resource_loader::ResourceLoaderInputs,
+    ) {
+        let mut state = self.state();
+        // senpi `grantedResourceLoaderOptions` is spread last: the session's policy withholds whatever the host's
+        // own inputs say, so no later store of them lifts it.
+        crate::session_grants::apply_grants_to_inputs(&mut inputs, state.session_grants.as_ref());
+        state.resource_loader_inputs = inputs;
     }
 
     pub fn resource_loader_inputs(&self) -> crate::resource_loader::ResourceLoaderInputs {
@@ -16292,6 +16335,42 @@ impl AgentSession {
 
     pub fn session_env(&self) -> Option<BTreeMap<String, String>> {
         self.state().session_env.clone()
+    }
+
+    /// senpi `getSessionGrants` under `ctx.session.grants`: the session's grant policy verbatim; `None`
+    /// is unrestricted. Set at open from `persona.grants` and never changed afterwards.
+    pub fn session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.state().session_grants.clone()
+    }
+
+    /// Puts the session under a grant policy (`open_session.persona.grants`, senpi#7944): what its grants omit is
+    /// withheld from this call on - the loader flags, whatever an earlier load already listed, and every later
+    /// load whatever path supplies it. A session built with `session_grants` runs under it before its resources
+    /// load; this call is for a runtime that was built without it.
+    pub fn set_session_grants(&self, grants: Option<Vec<String>>) {
+        let held = crate::session_grants::session_grant_set(grants.as_deref());
+        {
+            let mut state = self.state();
+            crate::session_grants::apply_grants_to_inputs(
+                &mut state.resource_loader_inputs,
+                held.as_ref(),
+            );
+            if !crate::session_grants::grant_holds(
+                held.as_ref(),
+                crate::session_grants::GRANT_SKILLS,
+            ) {
+                state.skills.clear();
+                state.skill_diagnostics.clear();
+            }
+            if !crate::session_grants::grant_holds(
+                held.as_ref(),
+                crate::session_grants::GRANT_PROMPT_TEMPLATES,
+            ) {
+                state.prompt_templates.clear();
+            }
+            state.session_grants = held;
+        }
+        self.rebuild_system_prompt();
     }
 
     pub fn rebuild_system_prompt(&self) {
@@ -17838,7 +17917,12 @@ impl AgentSession {
 
     /// senpi `resourceLoader.getAgentsFiles()`: the context files loaded by the last resource load.
     pub fn project_context_files(&self) -> Vec<crate::system_prompt::ContextFile> {
-        if !self.state().context_files_enabled {
+        // The host's own switch, or a session policy without `context.files` (every store of the inputs applies it).
+        let withheld = {
+            let state = self.state();
+            !state.context_files_enabled || state.resource_loader_inputs.no_context_files
+        };
+        if withheld {
             return Vec::new();
         }
         if let Some(files) = self.state().loaded_context_files.clone() {

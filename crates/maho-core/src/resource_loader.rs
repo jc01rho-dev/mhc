@@ -296,6 +296,8 @@ pub struct ResourceLoaderInputs {
     pub hook_resources: Vec<ResolvedResource>,
     pub no_skills: bool,
     pub no_prompt_templates: bool,
+    /// senpi `noContextFiles`: no context file is read (a session grant withholding `context.files`).
+    pub no_context_files: bool,
 }
 
 /// The skill, prompt and hook half of one senpi `DefaultResourceLoader.reload()`.
