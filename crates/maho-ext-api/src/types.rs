@@ -1843,6 +1843,10 @@ pub trait ExtensionContextActions: Send + Sync {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         None
     }
+    /// senpi `getSessionGrants` (senpi#7944): the session's grant policy verbatim; `None` is unrestricted.
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        None
+    }
     /// senpi: the shell environment a kernel child of this session gets, with the kill-guard layer for this
     /// session's own agent dir already applied; `Err` refuses the layer instead of starting unguarded (senpi#7311).
     fn get_kill_guard_session_env(
@@ -2780,6 +2784,13 @@ impl ExtensionContext {
             None => false,
         })
     }
+    /// senpi `ctx.session.grants` (senpi#7944): the session's grant policy verbatim; `None` is unrestricted.
+    /// A fresh copy on every read, so an extension cannot mutate the session's policy.
+    pub fn session_grants(
+        &self,
+    ) -> Result<Option<std::collections::BTreeSet<String>>, ExtensionFailure> {
+        Ok(self.actions()?.get_session_grants())
+    }
     pub fn get_pause_state(&self) -> Result<JsonValue, ExtensionFailure> {
         Ok(self.actions()?.get_pause_state())
     }
@@ -3293,6 +3304,9 @@ pub struct SetActiveToolsOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionHandlerOptions {
     pub preview_safe: bool,
+    /// senpi `{ policySafe: true }` (senpi#7944): without the `extensions.prompt` grant, only a policy-safe
+    /// handler's system-prompt change is kept; every handler still runs.
+    pub policy_safe: bool,
     pub mutates_messages: Option<bool>,
     /// Exact tool names a `tool_call` or `tool_result` handler serves (senpi `ToolHookOptions.tools`).
     /// `None` observes every call; calls to other tools skip the handler without building its context or

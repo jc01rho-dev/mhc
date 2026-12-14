@@ -762,6 +762,8 @@ struct AgentSessionState {
     /// What this session's callers permit, per use (senpi#7446); a classic launch has no caller but the host.
     telemetry_callers: crate::telemetry_consent::TelemetryCallersVerdict,
     session_env: Option<BTreeMap<String, String>>,
+    /// senpi `_sessionGrants` (`session-grants.ts`): the session policy set; `None` is unrestricted.
+    session_grants: Option<std::collections::BTreeSet<String>>,
     wake_sources: WakeSourceTracker,
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
     shown_high_reasoning_warning_keys: BTreeSet<String>,
@@ -3146,6 +3148,9 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.session().ok()?.session_env()
     }
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.session().ok()?.session_grants()
+    }
     fn get_kill_guard_session_env(
         &self,
         base: &BTreeMap<String, String>,
@@ -4984,6 +4989,7 @@ impl AgentSession {
             browser_engine: None,
             telemetry_callers: host_only_telemetry(),
             session_env: None,
+            session_grants: None,
             wake_sources: WakeSourceTracker::default(),
             security_notices: Default::default(),
             shown_high_reasoning_warning_keys: BTreeSet::new(),
@@ -16028,6 +16034,40 @@ impl AgentSession {
 
     pub fn session_env(&self) -> Option<BTreeMap<String, String>> {
         self.state().session_env.clone()
+    }
+
+    /// senpi `getSessionGrants` under `ctx.session.grants`: the session's grant policy verbatim; `None`
+    /// is unrestricted. Set at open from `persona.grants` and never changed afterwards.
+    pub fn session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.state().session_grants.clone()
+    }
+
+    pub fn set_session_grants(&self, grants: Option<Vec<String>>) {
+        let held = crate::session_grants::session_grant_set(grants.as_deref());
+        let withholds_context = !crate::session_grants::grant_holds(
+            held.as_ref(),
+            crate::session_grants::GRANT_CONTEXT_FILES,
+        );
+        self.state().session_grants = held;
+        if withholds_context {
+            // senpi `grantedResourceLoaderOptions`: applied last, whatever the host's own inputs say.
+            let mut inputs = self.resource_loader_inputs();
+            inputs.no_context_files = true;
+            inputs.no_skills = inputs.no_skills
+                || !crate::session_grants::grant_holds(
+                    self.state().session_grants.as_ref(),
+                    crate::session_grants::GRANT_SKILLS,
+                );
+            inputs.no_prompt_templates = inputs.no_prompt_templates
+                || !crate::session_grants::grant_holds(
+                    self.state().session_grants.as_ref(),
+                    crate::session_grants::GRANT_PROMPT_TEMPLATES,
+                );
+            self.set_resource_loader_inputs(inputs);
+            self.set_context_files_enabled(false);
+        } else {
+            self.set_context_files_enabled(!self.resource_loader_inputs().no_context_files);
+        }
     }
 
     pub fn rebuild_system_prompt(&self) {

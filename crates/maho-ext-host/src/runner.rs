@@ -1866,6 +1866,30 @@ impl ExtensionRunner {
     fn handlers(&self, kind: EventKind) -> Vec<(String, ExtensionHandler)> {
         self.own_handlers(self.raw_handlers(kind))
     }
+    /// Whether `handler` of `path` was registered `{ policySafe: true }` (senpi#7944): load-registered
+    /// options first, then live-registered ones, matched by handler identity.
+    fn policy_safe_handler(&self, path: &str, kind: EventKind, handler: &ExtensionHandler) -> bool {
+        let Some(extension) = self.extensions.iter().find(|e| e.identity.path == path) else {
+            return false;
+        };
+        if let Some(loaded) = extension.handlers.get(&kind) {
+            let options = extension.handler_options.get(&kind);
+            for (index, candidate) in loaded.iter().enumerate() {
+                if Arc::ptr_eq(candidate, handler) {
+                    return options
+                        .and_then(|options| options.get(index))
+                        .is_some_and(|options| options.policy_safe);
+                }
+            }
+        }
+        let Some((live, live_options)) = self.runtime.live_handlers_with_options(path, kind) else {
+            return false;
+        };
+        live.iter()
+            .position(|candidate| Arc::ptr_eq(candidate, handler))
+            .and_then(|index| live_options.get(index))
+            .is_some_and(|options| options.policy_safe)
+    }
     /// The handlers that serve a call to `tool_name`: a `tool_call`/`tool_result` handler registered with
     /// `tools` is skipped for every other tool, so an unrelated call builds no context and no hook events for it.
     fn tool_handlers(&self, kind: EventKind, tool_name: &str) -> Vec<(String, ExtensionHandler)> {
@@ -2640,6 +2664,8 @@ impl ExtensionRunner {
         let mut event = ExtensionEvent::BeforeAgentStart(event);
         let mut combined = BeforeAgentStartCombinedResult::default();
         for (path, handler) in self.handlers(EventKind::BeforeAgentStart) {
+            let policy_safe =
+                self.policy_safe_handler(&path, EventKind::BeforeAgentStart, &handler);
             let mut context = self.create_context_for_extension(Some(&path))?;
             if let ExtensionEvent::BeforeAgentStart(current) = &event {
                 let prompt = current.system_prompt.clone();
@@ -2670,11 +2696,25 @@ impl ExtensionRunner {
                         }
                     }
                     if let Some(prompt) = next.system_prompt {
-                        if let ExtensionEvent::BeforeAgentStart(current) = &mut event {
-                            current.system_prompt = prompt.clone();
+                        // senpi#7944: without the `extensions.prompt` grant every handler still runs, but
+                        // only a policy-safe one's prompt change is kept.
+                        let prompt_held = {
+                            let grants = context
+                                .session_manager
+                                .extension_context_actions()
+                                .and_then(|actions| actions.get_session_grants());
+                            maho_core::session_grants::grant_holds(
+                                grants.as_ref(),
+                                maho_core::session_grants::GRANT_EXTENSIONS_PROMPT,
+                            ) || policy_safe
+                        };
+                        if prompt_held {
+                            if let ExtensionEvent::BeforeAgentStart(current) = &mut event {
+                                current.system_prompt = prompt.clone();
+                            }
+                            combined.system_prompt = Some(prompt);
+                            combined.system_prompt_parts = parts.clone();
                         }
-                        combined.system_prompt = Some(prompt);
-                        combined.system_prompt_parts = parts.clone();
                     }
                 }
                 Ok(_) => {}

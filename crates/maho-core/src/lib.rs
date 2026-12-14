@@ -78,6 +78,7 @@ pub mod retained_message_projection;
 pub mod retained_message_safety;
 pub mod retry_fallback;
 pub mod schedule;
+pub mod session_grants;
 pub mod session_manager;
 pub mod session_resident_store;
 pub mod session_title_generator;

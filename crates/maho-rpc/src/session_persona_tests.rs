@@ -1,6 +1,32 @@
 use super::*;
 use serde_json::json;
 
+// senpi#7944 `persona.grants`: present, only the listed grants hold; a malformed list is refused, and
+// sameness is order-insensitive like every other persona name list.
+#[test]
+fn persona_grants_are_validated_and_part_of_sameness() {
+    assert_eq!(
+        session_persona_error(Some(&json!({"grants":["context.files","skills"]}))),
+        None
+    );
+    assert_eq!(session_persona_error(Some(&json!({"grants":[]}))), None);
+    assert!(session_persona_error(Some(&json!({"grants":"skills"}))).is_some());
+    assert!(session_persona_error(Some(&json!({"grants":[" skills"]}))).is_some());
+    assert!(session_persona_error(Some(&json!({"grants":[""] }))).is_some());
+    let too_many: Vec<String> = (0..257).map(|i| format!("g{i}")).collect();
+    assert!(session_persona_error(Some(&json!({"grants": too_many}))).is_some());
+
+    let held =
+        parse_session_persona(Some(&json!({"grants":["skills","files.write:/srv"]}))).unwrap();
+    let reordered =
+        parse_session_persona(Some(&json!({"grants":["files.write:/srv","skills"]}))).unwrap();
+    assert!(!attach_persona_mismatch(Some(&reordered), Some(&held)));
+    let other = parse_session_persona(Some(&json!({"grants":["skills"]}))).unwrap();
+    assert!(attach_persona_mismatch(Some(&other), Some(&held)));
+    let unrestricted = parse_session_persona(Some(&json!({"tools":[]}))).unwrap();
+    assert!(attach_persona_mismatch(Some(&held), Some(&unrestricted)));
+}
+
 fn names(list: &[&str]) -> Option<Vec<String>> {
     Some(list.iter().map(|name| (*name).to_owned()).collect())
 }
