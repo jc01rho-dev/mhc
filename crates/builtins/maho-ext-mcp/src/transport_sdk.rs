@@ -1346,6 +1346,7 @@ impl McpClient {
         for (name, value) in headers {
             request = request.header(name, value);
         }
+        let mut sent_access_token = None;
         if let Some(refresh) = self.auth.read().await.as_ref() {
             let tokens = refresh.ensure_fresh().await.map_err(|error| {
                 let terminal = crate::needs_auth::is_oauth_needs_auth_error(&error);
@@ -1370,6 +1371,7 @@ impl McpClient {
                     "request",
                 )
             })?;
+            sent_access_token = Some(tokens.access_token.clone());
             request = request.bearer_auth(tokens.access_token);
         }
         if let Some(id) = session.read().await.as_ref() {
