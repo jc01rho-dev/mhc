@@ -17303,6 +17303,108 @@ async fn provider_overflow_recovers_when_proactive_compaction_is_disabled() {
     assert_eq!(session.compaction_state().status(), "completed");
 }
 
+/// senpi#8308: a first overflow rung whose summary would itself overflow climbs to the rung that keeps
+/// nothing, within the same rung bound, instead of failing the turn.
+#[tokio::test]
+async fn an_overflow_rung_that_would_overflow_again_climbs_to_the_keep_nothing_rung() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(
+        vec![
+            failed,
+            maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()),
+        ],
+        0,
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"enabled":false,"keepRecentTokens":1}),
+        )]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"previous task","timestamp":0}),
+        )
+    });
+    session.rebuild_session_context().expect("context");
+    let window = session.model().context_window as usize;
+    let kept_budgets = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let recorded = Arc::clone(&kept_budgets);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:overflow-climb>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let keep = event.preparation.settings.keep_recent_tokens;
+            recorded.lock().expect("budgets").push(keep);
+            let summary = if keep == 0 {
+                "digest".to_owned()
+            } else {
+                "x".repeat(window * 5)
+            };
+            let result = maho_ext_api::CompactionResult {
+                summary,
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("current task", Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    let budgets = kept_budgets.lock().expect("budgets").clone();
+    assert_eq!(
+        budgets.len(),
+        2,
+        "the first rung was rejected and the second ran: {budgets:?}"
+    );
+    assert!(budgets[0] > 0, "the first rung keeps the configured tail");
+    assert_eq!(budgets[1], 0, "the second rung keeps nothing");
+    assert_eq!(
+        session
+            .messages()
+            .last()
+            .and_then(AgentMessage::as_assistant)
+            .expect("assistant")
+            .stop_reason,
+        StopReason::Stop
+    );
+}
+
 /// senpi#8071 "performs zero automatic compaction and zero retry attempts on a FixedOverheadOverflowError":
 /// the fixed overhead cannot be compacted away, so the turn ends instead of looping. The refusal also
 /// carries the provider's context-window phrase, so only the fixed-overhead classifier keeps it out
@@ -20669,10 +20771,10 @@ fn background_job(id: &str, stopped: &Arc<Mutex<Vec<String>>>) -> maho_ext_api::
         id: id.clone(),
         description: Some(format!("{id} job")),
         stop: Arc::new(
-            move |turn_id: String| -> maho_ext_api::ExtensionFuture<'static, ()> {
+            move |turn_id: Option<String>| -> maho_ext_api::ExtensionFuture<'static, ()> {
                 let (id, stopped) = (id.clone(), Arc::clone(&stopped));
                 Box::pin(async move {
-                    lock(&stopped).push(format!("{id}@{turn_id}"));
+                    lock(&stopped).push(format!("{id}@{}", turn_id.unwrap_or_default()));
                     Ok::<(), maho_ext_api::ExtensionFailure>(())
                 })
             },
@@ -22258,6 +22360,98 @@ mod request_prefix_admission {
             tokens > 10_000,
             "the schema alone (~12k tokens) must overflow a 10k window, got {tokens}"
         );
+    }
+
+    /// senpi#3159 (`3159-declared-tool-schemas.test.ts`): the same selection `providerTools` sends is
+    /// counted here, so a declared-but-inactive large schema overflows only on an allowed-tools route.
+    #[test]
+    fn an_inactive_declared_schema_counts_only_on_an_allowed_tools_route() {
+        let session_with_model = |base_url: &str, supports_allowed_tools: bool| {
+            let (session, _calls) = prefix_session();
+            let mut model = session.agent.model();
+            model.base_url = base_url.to_owned();
+            model.compat = Some(
+                serde_json::from_value(
+                    serde_json::json!({"supportsAllowedTools": supports_allowed_tools}),
+                )
+                .expect("compat"),
+            );
+            session.agent.set_model(model);
+            session
+        };
+        // The large schema tool stays declared (state.declaredTools, senpi#2095) but is no longer
+        // active, as after setActiveToolsByName: the session never populates declared_tools on its
+        // own, so spell the declared set the registration left behind here.
+        let deactivate_large_tool = |session: &AgentSession| {
+            let agent = session.agent();
+            let state = agent.state();
+            let declared = state
+                .declared_tools
+                .clone()
+                .unwrap_or_else(|| state.tools().to_vec());
+            assert!(
+                declared
+                    .iter()
+                    .any(|tool| tool.tool.name == "large_schema_tool"),
+                "the large schema tool stays declared"
+            );
+            agent.set_declared_tools(Some(declared));
+            let retained: Vec<AgentTool> = state
+                .tools()
+                .iter()
+                .filter(|tool| tool.tool.name != "large_schema_tool")
+                .cloned()
+                .collect();
+            agent.set_tools(retained);
+        };
+
+        // Given: an allowed-tools route, whose request also declares the inactive schema (senpi#2095).
+        let session = session_with_model("https://api.openai.com/v1", true);
+        deactivate_large_tool(&session);
+        assert!(
+            !session
+                .agent()
+                .state()
+                .tools()
+                .iter()
+                .any(|tool| tool.tool.name == "large_schema_tool"),
+            "the large schema tool is no longer active"
+        );
+        let prefix = session.request_prefix();
+        assert!(
+            prefix
+                .tools
+                .iter()
+                .any(|tool| tool.name == "large_schema_tool"),
+            "the request still declares the inactive schema"
+        );
+        let tokens = prefix.estimate_tokens();
+        assert!(
+            tokens > 10_000,
+            "the inactive schema alone (~12k tokens) must overflow a 10k window, got {tokens}"
+        );
+
+        // Given: routes whose request omits the inactive schema.
+        for (base_url, supports_allowed_tools) in [
+            ("https://api.openai.com/v1", false),
+            ("https://gateway.invalid/v1", true),
+        ] {
+            let session = session_with_model(base_url, supports_allowed_tools);
+            deactivate_large_tool(&session);
+            let prefix = session.request_prefix();
+            assert!(
+                !prefix
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "large_schema_tool"),
+                "{base_url} omits the inactive schema"
+            );
+            let tokens = prefix.estimate_tokens();
+            assert!(
+                tokens <= 10_000,
+                "without the inactive schema the prefix fits the window, got {tokens}"
+            );
+        }
     }
 
     #[test]
