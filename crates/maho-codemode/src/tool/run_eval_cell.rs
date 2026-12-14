@@ -832,11 +832,12 @@ fn register_detached_cell_job(
     options: &CreateEvalToolOptions,
     invocation: &EvalCellInvocation,
     manager: &Arc<Mutex<EvalDetachedCellManager>>,
-    _cell: &ManagedCellHandle,
+    cell: &ManagedCellHandle,
 ) {
     let Some(register) = options.register_detached_cell_job.as_ref() else {
         return;
     };
+    let mut terminal = cell.lock().expect("managed cell lock").terminal.subscribe();
     let stop: maho_ext_api::RunBackgroundJobStop = {
         let manager = manager.clone();
         let cell_id = invocation.cell_id.clone();
@@ -844,27 +845,26 @@ fn register_detached_cell_job(
             let manager = manager.clone();
             let cell_id = cell_id.clone();
             Box::pin(async move {
-                let _ = super::detached_cell_manager::EvalDetachedCellManager::stop(
+                super::detached_cell_manager::EvalDetachedCellManager::stop(
                     &manager,
                     &cell_id,
                     "stopped by interrupt",
                 )
-                .await;
-                Ok(())
+                .await
+                .map(|_| ())
+                .map_err(maho_ext_api::ExtensionFailure::new)
             })
         })
     };
     let description = Some(invocation.input.summary.clone()).filter(|summary| !summary.is_empty());
     let release = register(invocation.cell_id.clone(), description, stop);
-    let release = Arc::new(std::sync::Mutex::new(Some(release)));
-    invocation.signal.add_abort_listener(move |_| {
-        if let Some(release) = release
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+    tokio::spawn(async move {
+        let settled = terminal.borrow().is_some();
+        if !settled && terminal.changed().await.is_err() {
             release();
+            return;
         }
+        release();
     });
 }
 
