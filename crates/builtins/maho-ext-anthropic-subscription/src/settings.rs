@@ -31,6 +31,9 @@ fn parse(value: &Value) -> Map<String, Value> {
             "enabled" | "appendSystemPrompt" | "strictMcpConfig" | "accountFallback"
             | "claudeAiConnectors" => value.is_boolean(),
             "systemPromptFile" | "pinnedAccount" => value.as_str().is_some_and(|s| !s.is_empty()),
+            // senpi row 161: `contextFiles.agentDirOnly` gates the user setting source and the home
+            // AGENTS.md in this extension's turns, so the parsed provider settings must carry it.
+            "contextFiles" => value.get("agentDirOnly").is_some_and(|v| v.is_boolean()),
             "settingSources" => value.as_array().is_some_and(|items| {
                 items.iter().all(|v| {
                     v.as_str()
