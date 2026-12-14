@@ -3351,24 +3351,10 @@ impl RpcConnectionHandler {
                 };
                 return crate::jsonl::serialize_json_line(&response).map(Some);
             }
-            // senpi#7861: `keepQueued` keeps the queue for the next turn - a Stop holds that turn and `clearQueue`
-            // empties the queue - so either combination is refused before anything is aborted.
-            if matches!(command_kind, "abort" | "interrupt") && value["keepQueued"] == true {
-                let reason = if value["intent"] == "stop" {
-                    Some("intent_stop")
-                } else if command_kind == "abort" && value["clearQueue"] == true {
-                    Some("clear_queue")
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    let combined = if reason == "intent_stop" {
-                        "intent \"stop\""
-                    } else {
-                        "clearQueue"
-                    };
-                    return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":format!("keep_queued_conflict: keepQueued cannot be combined with {combined}"),"errorCode":"keep_queued_conflict","errorData":{"reason":reason}})).map(Some);
-                }
+            // senpi#7861/7985: keepQueued conflicts with clearQueue, but a person's Stop keeps the queued input for the turn it starts next.
+            if command_kind == "abort" && value["keepQueued"] == true && value["clearQueue"] == true
+            {
+                return crate::jsonl::serialize_json_line(&serde_json::json!({"id":value["id"],"type":"response","command":command_kind,"success":false,"error":"keep_queued_conflict: keepQueued cannot be combined with clearQueue","errorCode":"keep_queued_conflict","errorData":{"reason":"clear_queue"}})).map(Some);
             }
             if matches!(command_kind, "abort" | "interrupt") && value["intent"] == "stop" {
                 if !interactive {

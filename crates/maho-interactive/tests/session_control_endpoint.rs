@@ -329,6 +329,7 @@ async fn refuses_a_wrong_secret_before_answering_any_jsonl_command() {
             "stream_start_timeout_state",
             "snapshot_cursor",
             "ui_answer_ledger",
+            "stop_keep_person_queued",
         ])
     );
     assert_eq!(info["mode"], "tui");

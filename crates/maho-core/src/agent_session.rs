@@ -10069,7 +10069,8 @@ impl AgentSession {
         }
         self.release_queued_deliveries(&self.queued_delivery_tickets(), "aborted");
         // senpi#7985: a kept person input of a person's Stop runs once this run ended and the Stop released it.
-        if let Some(pending) = lock(&self.stop_kept_person_input).clone() {
+        // Taken, not read: only the run this Stop ended counts, never a later abort of the same session.
+        if let Some(pending) = lock(&self.stop_kept_person_input).take() {
             pending.run_ended();
         }
     }
