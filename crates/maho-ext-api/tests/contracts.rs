@@ -13,6 +13,7 @@ fn public_tool_guards_and_default_profile_preserve_contract_values() {
     assert!(!is_tool_call_event_type("read", &call));
     let mut result = ToolResultEvent {
         tool_call_id: "call".into(),
+        parent_tool_call_id: None,
         tool_name: String::new(),
         input: JsonValue::Null,
         content: vec![],

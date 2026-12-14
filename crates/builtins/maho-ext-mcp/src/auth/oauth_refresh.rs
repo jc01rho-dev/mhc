@@ -168,7 +168,7 @@ impl McpRefreshManager {
                     };
                     return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,message))));
                 }
-                let information=provider.client_information_for_metadata(Some(&info.authorization_server_metadata)).map_err(|error|OAuthRequestError::Flow(Box::new(error)))?.ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} is not registered",store.server_name)))))?;
+                let information=provider.client_information_for_metadata(Some(&info.authorization_server_metadata)).map_err(OAuthRequestError::Flow)?.ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} is not registered",store.server_name)))))?;
                 let resource=current.as_ref().and_then(|record|record.resource.clone()).unwrap_or_else(||normalize_resource_url(&store.server_url));
                 let mut form=vec![("grant_type".into(),"refresh_token".into()),("refresh_token".into(),refresh.clone())];
                 add_resource_param(&mut form,&resource);

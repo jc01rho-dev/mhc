@@ -1094,6 +1094,7 @@ mod tests {
             &api,
             ExtensionEvent::ToolResult(maho_ext_api::ToolResultEvent {
                 tool_call_id: "goal".into(),
+                parent_tool_call_id: None,
                 tool_name: "create_goal".into(),
                 input: serde_json::json!({}),
                 content: Vec::new(),

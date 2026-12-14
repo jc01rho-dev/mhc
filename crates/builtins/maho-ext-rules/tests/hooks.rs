@@ -249,6 +249,7 @@ async fn dynamic_hook_injects_structural_grammar_matched_rule() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "call".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path": "sample.rs"}),
         content: Vec::new(),
         details: None,
@@ -301,6 +302,7 @@ async fn dynamic_hook_injects_extglob_rule_for_matching_target() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "call".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path": "sample.rs"}),
         content: Vec::new(),
         details: None,
@@ -379,6 +381,7 @@ async fn registered_hook_tracks_dynamic_injection_across_session_transitions() {
         let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
             tool_name: "read".into(),
             tool_call_id: "read-1".into(),
+            parent_tool_call_id: None,
             input: serde_json::json!({"path":root.path().join("file.rs")}),
             content: vec![ToolContent::text("target")],
             details: None,
@@ -469,6 +472,7 @@ async fn natively_loaded_ancestor_agents_md_is_not_reinjected_by_the_repository_
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "call-read-main".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path": target}),
         content: vec![ToolContent::text("export {};")],
         details: None,
@@ -538,6 +542,7 @@ async fn preview_before_agent_start_does_not_consume_static_marks() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "call".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path": target}),
         content: vec![ToolContent::text("target")],
         details: None,
