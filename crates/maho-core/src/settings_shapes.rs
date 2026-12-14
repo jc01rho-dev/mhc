@@ -217,18 +217,4 @@ mod tests {
             ContextFileLimits::default()
         );
     }
-
-    /// senpi tests `context-files-agent-dir-only.test.ts` (senpi#7561, ledger rows 189/190):
-    /// `contextFiles.agentDirOnly` and `contextFiles.stopAt` are settings the loader reads.
-    #[test]
-    fn context_file_limits_read_agent_dir_only_and_stop_at() {
-        let limits: ContextFileLimits =
-            serde_json::from_str(r#"{"agentDirOnly":true,"stopAt":"/work/mono"}"#).expect("limits");
-        assert!(limits.agent_dir_only);
-        assert_eq!(limits.stop_at.as_deref(), Some("/work/mono"));
-        assert!(
-            !ContextFileLimits::default().agent_dir_only,
-            "a run without the setting reads the home directory as before"
-        );
-    }
 }
