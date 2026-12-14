@@ -8,7 +8,7 @@
 //! written names an attempt no seal names, so the input has exactly one owner whichever way the release ends.
 use super::bundle::parse_move_id;
 use super::extension_state::{MOVE_STATE, sealed_attempt};
-use super::ownership::{SESSION_RELEASED, header_session_id};
+use super::ownership::header_session_id;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
