@@ -13606,10 +13606,11 @@ impl AgentSession {
         if budget.shortfall_tokens == 0 {
             return Ok(());
         }
-        let fixed = budget
-            .required_tokens
-            .saturating_sub(budget.live_context_tokens)
-            .saturating_sub(kept);
+        // senpi keptFirstMessageFits: the kept brief is weighed against the fixed overhead alone
+        // (`baseRequiredTokens`). `required_tokens` is max(live, kept) + overhead, so subtracting
+        // live and kept from it undercounts the overhead whenever the live context outweighs the brief.
+        let (fixed_budget, _) = self.model_budget(model, 0, false)?;
+        let fixed = fixed_budget.required_tokens;
         let outgrows = kept.saturating_add(fixed) > model.context_window
             && overhead_fits_after_compaction(self, model, fixed);
         if outgrows {
