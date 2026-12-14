@@ -21968,6 +21968,7 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
     session.release_held_extension_handlers_now();
     // The terminal record must not land before the settle deadline passes while the handler runs.
     let watcher_session = session.clone();
+    let watcher_dropped = std::sync::Arc::clone(&handler_dropped);
     let idle_seen = tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -21975,7 +21976,7 @@ async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
             if tool_call_work_order(&entries).contains(&"lifecycle:done") {
                 break;
             }
-            if handler_dropped.load(std::sync::atomic::Ordering::SeqCst) {
+            if watcher_dropped.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
         }
