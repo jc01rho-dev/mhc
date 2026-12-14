@@ -2900,11 +2900,23 @@ impl ExtensionContext {
         ordinal: u32,
         report: ReportedToolResult,
     ) -> Result<ReportedToolResultOutcome, ExtensionFailure> {
-        let result = self
-            .actions()?
+        let inactive = || {
+            ExtensionFailure::new(
+                "This session is no longer active; its tool result cannot be reported",
+            )
+        };
+        let actions = self.actions().map_err(|_| inactive())?;
+        let result = actions
             .report_tool_result(caller_id, ordinal, report)
-            .await?;
-        self.actions()?;
+            .await
+            .map_err(|e| {
+                if self.actions().is_err() {
+                    inactive()
+                } else {
+                    e
+                }
+            })?;
+        self.actions().map_err(|_| inactive())?;
         Ok(result)
     }
     pub fn get_context_usage(&self) -> Result<Option<ContextUsage>, ExtensionFailure> {

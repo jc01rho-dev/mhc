@@ -737,18 +737,22 @@ impl ExtensionContextActions for ContextSessionManager {
                     "This session is no longer active; its tool result cannot be reported",
                 )
             };
-            if self.runtime.assert_active().is_err() || !self.session_is_active() {
+            // The session-liveness gate is the first check (senpi#3924): a context that outlived its session must
+            // not build or dispatch a report into another session's runner.
+            if !self.session_is_active() {
                 return Err(inactive());
             }
+            self.runtime.assert_active().map_err(|_| inactive())?;
             let mut runner = runner.ok_or_else(|| {
                 maho_ext_api::ExtensionFailure::new(
                     "This host cannot report a tool result from an extension",
                 )
             })?;
             let outcome = report_tool_result_with(&mut runner, &caller_id, ordinal, report).await;
-            if self.runtime.assert_active().is_err() || !self.session_is_active() {
+            if !self.session_is_active() {
                 return Err(inactive());
             }
+            self.runtime.assert_active().map_err(|_| inactive())?;
             Ok(outcome)
         })
     }

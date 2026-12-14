@@ -1366,10 +1366,9 @@ async fn a_context_from_a_retired_session_refuses_to_report_a_tool_result() {
         )
         .await
         .expect_err("a retired session refuses the report");
-    assert!(
-        error.message.contains("no longer active") || error.message.contains("session replaced"),
-        "the refusal names the reason: {}",
-        error.message
+    assert_eq!(
+        error.message, "This session is no longer active; its tool result cannot be reported",
+        "the session-liveness gate refuses before dispatch"
     );
     assert!(
         !*ran.lock().unwrap(),
