@@ -84,13 +84,10 @@ impl CodemodeSessionManager {
         // senpi#7901: engine-only names are withheld from the eval kernel unconditionally, even when
         // no passthrough scrub ran above.
         {
-            let mut overlay_map: std::collections::BTreeMap<_, _> = options
-                .session_env
-                .as_ref()
-                .map(|m| m.clone())
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+            let mut overlay_map: std::collections::BTreeMap<_, _> = match &options.session_env {
+                Some(m) => m.clone().into_iter().collect(),
+                None => std::collections::BTreeMap::new(),
+            };
             maho_process_env::env_scrub::withhold_registered(&mut overlay_map);
             if let Some(overlay) = options.session_env.as_mut() {
                 *overlay = overlay_map.into_iter().collect();
