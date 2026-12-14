@@ -413,7 +413,7 @@ pub async fn run(
         )
     });
     let mut last_resume_session_file: Option<String> = None;
-    let mut sync_resume =
+    let sync_resume =
         |mode: &maho_interactive::interactive_mode::InteractiveMode,
          reporter: &mut Option<maho_tui::program_resume_reporter::ProgramResumeReporter>,
          last: &mut Option<String>,
@@ -462,7 +462,6 @@ pub async fn run(
         let mut last_size = (terminal.columns(), terminal.rows());
         let mut last_rebuild_ms = 0_u64;
         let mut right_click_target: Option<Rc<RefCell<dyn Component>>> = None;
-        let mut signal_exit = false;
         while !mode.shutdown_requested {
             #[cfg(unix)]
             {
@@ -470,7 +469,6 @@ pub async fn run(
                 let (terminate, hangup) = &mut signals;
                 if terminate.poll_recv(&mut context).is_ready() || hangup.poll_recv(&mut context).is_ready() {
                     crate::utils::shell::kill_tracked_detached_children();
-                    signal_exit = true;
                     mode.shutdown_requested = true;
                     break;
                 }
@@ -728,10 +726,10 @@ pub async fn run(
     // endpoint's header-only rule and unregistration run while the session is still live.
     // Clear the terminal resume command on explicit user exit. Abnormal exits (hangup/SIGTERM/crash)
     // do not reach this point, so the resume hint remains available for recovery.
-    if mode.shutdown_requested {
-        if let Some(reporter) = resume_reporter.as_mut() {
-            reporter.clear();
-        }
+    if mode.shutdown_requested
+        && let Some(reporter) = resume_reporter.as_mut()
+    {
+        reporter.clear();
     }
     mode.dispose_session_control().await;
     // senpi `shutdown`: drain in-flight Kitty key release events before stopping, so escape

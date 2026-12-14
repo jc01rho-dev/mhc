@@ -186,11 +186,16 @@ mod tests {
         .expect("write");
         let writes: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = writes.clone();
-        let mut reporter = ProgramResumeReporter::new("tok", 7, 0, move |sequence| {
-            sink.lock().expect("lock").push(sequence.to_owned());
-        });
-        let target = program_resume_target("/usr/bin/maho", Some(&session), Some(dir.path()))
-            .expect("target");
+        let mut reporter = ProgramResumeReporter::new(
+            "tok".to_string(),
+            7,
+            || 0,
+            move |sequence| {
+                sink.lock().expect("lock").push(sequence.to_owned());
+            },
+        );
+        let target =
+            program_resume_target("/usr/bin/maho", Some(&session), dir.path()).expect("target");
         reporter.sync(Some(&target), false);
         let writes = writes.lock().expect("lock");
         assert_eq!(writes.len(), 1);
