@@ -44,17 +44,43 @@ impl std::fmt::Display for LocalCredentialStoreBusyError {
 impl std::error::Error for LocalCredentialStoreBusyError {}
 
 /// senpi `localAsyncAuthLocks` (senpi#7279): the resolved paths this process's asynchronous operations hold the
-/// store lock for, keyed by an owner token so a release never clears another holder's claim.
+/// store lock for. Each holder owns a token so one holder releasing never clears another's claim on the same
+/// path, and the set keeps every concurrent holder until its own guard drops.
 static LOCAL_ASYNC_AUTH_LOCKS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
+    std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashSet<u64>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 static LOCAL_ASYNC_AUTH_LOCK_OWNER: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
+/// Canonical key for a lock claim: the lock directory's nearest-existing ancestor is resolved through
+/// symlinks, so the same store reached by a symlink or a different spelling shares one claim.
 fn local_async_lock_path(path: &str) -> PathBuf {
-    match std::path::absolute(path) {
-        Ok(resolved) => resolved,
-        Err(_) => PathBuf::from(path),
+    let dir = lock_dir(path);
+    let mut directory = dir.parent().unwrap_or(&dir).to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = dir
+        .file_name()
+        .map(|name| vec![name.to_owned()])
+        .unwrap_or_default();
+    loop {
+        match std::fs::canonicalize(&directory) {
+            Ok(real) => {
+                let mut key = real;
+                for part in rest.iter().rev() {
+                    key.push(part);
+                }
+                return key;
+            }
+            Err(_) => {
+                let parent = directory.parent().map(Path::to_path_buf);
+                let Some(parent) = parent.filter(|p| p != &directory) else {
+                    return std::path::absolute(&dir).unwrap_or(dir);
+                };
+                if let Some(name) = directory.file_name() {
+                    rest.push(name.to_owned());
+                }
+                directory = parent;
+            }
+        }
     }
 }
 
@@ -64,19 +90,28 @@ pub fn claim_local_async_auth_lock(path: &str) -> u64 {
     LOCAL_ASYNC_AUTH_LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(local_async_lock_path(path), owner);
+        .entry(local_async_lock_path(path))
+        .or_default()
+        .insert(owner);
     owner
 }
 
-/// Releases `path` when `owner` still owns it.
-pub fn release_local_async_auth_lock(path: &str, owner: u64) {
+fn release_local_async_auth_lock_key(key: &Path, owner: u64) {
     let mut locks = LOCAL_ASYNC_AUTH_LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = local_async_lock_path(path);
-    if locks.get(&key) == Some(&owner) {
-        locks.remove(&key);
+    let Some(owners) = locks.get_mut(key) else {
+        return;
+    };
+    owners.remove(&owner);
+    if owners.is_empty() {
+        locks.remove(key);
     }
+}
+
+/// Releases `path` when `owner` still owns a claim on it.
+pub fn release_local_async_auth_lock(path: &str, owner: u64) {
+    release_local_async_auth_lock_key(&local_async_lock_path(path), owner);
 }
 
 /// Whether one of this process's asynchronous operations holds `path`'s store lock right now.
@@ -84,7 +119,18 @@ pub fn has_local_async_auth_lock(path: &str) -> bool {
     LOCAL_ASYNC_AUTH_LOCKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(&local_async_lock_path(path))
+        .get(&local_async_lock_path(path))
+        .is_some_and(|owners| !owners.is_empty())
+}
+
+/// senpi#7279: a synchronous writer fails fast only where waiting would deadlock this process's own
+/// single-threaded runtime (the async holder cannot make progress on the thread that is blocking). On a
+/// multi-thread runtime the holder can progress on another worker, so the normal budgeted wait still applies.
+fn local_async_claim_would_deadlock() -> bool {
+    matches!(
+        tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()),
+        Ok(tokio::runtime::RuntimeFlavor::CurrentThread)
+    )
 }
 
 #[cfg(unix)]
@@ -173,6 +219,7 @@ pub fn facts_lock_broker_enabled() -> bool {
 pub struct CredentialStoreBusyError {
     pub path: String,
     pub waited_ms: u64,
+    local_async_holder: bool,
 }
 
 impl CredentialStoreBusyError {
@@ -180,14 +227,35 @@ impl CredentialStoreBusyError {
         Self {
             path: path.into(),
             waited_ms,
+            local_async_holder: false,
         }
     }
 
+    pub fn local_async_busy(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            waited_ms: 0,
+            local_async_holder: true,
+        }
+    }
+
+    pub fn is_local_async_busy(&self) -> bool {
+        self.local_async_holder
+    }
+
     pub fn message(&self) -> String {
-        format!(
-            "Credential store is busy: lock {} was held for {}ms. Another omo process may be refreshing credentials; close unused sessions if contention persists.",
-            self.path, self.waited_ms
-        )
+        if self.local_async_holder {
+            format!(
+                "Credential store busy (a local asynchronous holder is active): {}. {}",
+                self.path,
+                LocalCredentialStoreBusyError::new(&self.path).message()
+            )
+        } else {
+            format!(
+                "Credential store is busy: lock {} was held for {}ms. Another omo process may be refreshing credentials; close unused sessions if contention persists.",
+                self.path, self.waited_ms
+            )
+        }
     }
 }
 
@@ -232,8 +300,8 @@ impl LockGuard {
 
 impl Drop for LockGuard {
     fn drop(&mut self) {
-        if let Some((path, owner)) = self.local_async_claim.take() {
-            release_local_async_auth_lock(&path.to_string_lossy(), owner);
+        if let Some((key, owner)) = self.local_async_claim.take() {
+            release_local_async_auth_lock_key(&key, owner);
         }
         #[cfg(unix)]
         if self.broker.is_some() {
@@ -557,14 +625,12 @@ pub fn acquire_host_lock_sync(
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                // senpi#7279: a local asynchronous holder is *this* process's own work, so waiting for it would
-                // stall the caller behind something only it can settle. Fail fast instead of burning the budget.
-                if has_local_async_auth_lock(path) {
-                    let busy = LocalCredentialStoreBusyError::new(path);
-                    return Err(CredentialStoreBusyError::new(
-                        format!("{path}: {}", busy.message()),
-                        0,
-                    ));
+                // senpi#7279: on a current-thread runtime the local async holder cannot progress while this
+                // thread blocks, so waiting would deadlock. Fail fast and let the caller retry after the
+                // async operation settles. On a multi-thread runtime the holder can progress on another
+                // worker, so keep the normal budgeted wait.
+                if has_local_async_auth_lock(path) && local_async_claim_would_deadlock() {
+                    return Err(CredentialStoreBusyError::local_async_busy(path));
                 }
                 let waited = started.elapsed().as_millis() as u64;
                 if waited >= budget_ms {
@@ -585,25 +651,57 @@ pub fn acquire_host_lock_sync(
     }
 }
 
+/// Releases a local async auth-lock claim on drop unless ownership was moved into a [`LockGuard`].
+struct LocalAsyncAuthClaim {
+    key: PathBuf,
+    owner: u64,
+    armed: bool,
+}
+
+impl LocalAsyncAuthClaim {
+    fn new(path: &str) -> Self {
+        Self {
+            key: local_async_lock_path(path),
+            owner: claim_local_async_auth_lock(path),
+            armed: true,
+        }
+    }
+
+    fn disarm_into(mut self, guard: &mut LockGuard) {
+        self.armed = false;
+        guard.local_async_claim = Some((self.key.clone(), self.owner));
+    }
+}
+
+impl Drop for LocalAsyncAuthClaim {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut locks = LOCAL_ASYNC_AUTH_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(owners) = locks.get_mut(&self.key) else {
+            return;
+        };
+        owners.remove(&self.owner);
+        if owners.is_empty() {
+            locks.remove(&self.key);
+        }
+    }
+}
+
 pub async fn acquire_lock_async(
     path: &str,
     budget_ms: u64,
 ) -> Result<LockGuard, CredentialStoreBusyError> {
     // senpi#7279: while this asynchronous holder waits for or holds the lock, the store lock is this process's
-    // own, so a synchronous writer to the same path fails fast rather than stalling behind it. The claim is
-    // released when the returned guard drops, because the async operation owns the lock until then.
-    let owner = claim_local_async_auth_lock(path);
-    let result = acquire_lock_async_inner(path, budget_ms).await;
-    match result {
-        Ok(mut guard) => {
-            guard.local_async_claim = Some((local_async_lock_path(path), owner));
-            Ok(guard)
-        }
-        Err(error) => {
-            release_local_async_auth_lock(path, owner);
-            Err(error)
-        }
-    }
+    // own. The claim is RAII-guarded so a cancelled future (drop mid-await) releases it instead of leaking the
+    // path as "busy" forever; on success ownership moves into the returned LockGuard.
+    let claim = LocalAsyncAuthClaim::new(path);
+    let mut guard = acquire_lock_async_inner(path, budget_ms).await?;
+    claim.disarm_into(&mut guard);
+    Ok(guard)
 }
 
 async fn acquire_lock_async_inner(
@@ -731,8 +829,9 @@ mod tests {
     }
 
     /// senpi#7279: a synchronous credential write no longer stalls while a local asynchronous operation holds the
-    /// same store lock - the async operation registers itself, and the sync writer fails fast.
-    #[tokio::test]
+    /// same store lock on a current-thread runtime (the async holder cannot make progress behind a blocking wait).
+    /// The async operation registers itself, and the sync writer fails fast with a typed busy error.
+    #[tokio::test(flavor = "current_thread")]
     async fn a_sync_writer_fails_fast_against_a_local_async_holder() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let target = tmp.path().join("auth.json");
@@ -749,6 +848,7 @@ mod tests {
             "the sync writer must fail fast, not burn its whole budget: {:?}",
             started.elapsed()
         );
+        assert!(error.is_local_async_busy(), "{}", error.message());
         assert!(
             error.message().contains("Retry after it completes"),
             "{}",
@@ -757,6 +857,92 @@ mod tests {
         drop(_held);
         assert!(!has_local_async_auth_lock(&path));
         assert!(acquire_lock_sync(&path, 0).is_ok());
+    }
+
+    /// senpi#7279 review: a second async holder on the same path must not clear the first holder's claim when it
+    /// releases (different spelling reaches the same canonical lock key).
+    #[tokio::test(flavor = "current_thread")]
+    async fn releasing_one_async_holder_keeps_the_other_claim_alive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("auth.json");
+        std::fs::write(&target, "{}").expect("write");
+        let alias = tmp.path().join(".").join("auth.json");
+        let path = target.to_string_lossy().into_owned();
+        let alias_path = alias.to_string_lossy().into_owned();
+        let held_a = acquire_lock_async(&path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
+            .await
+            .expect("first async lock");
+        let held_b = acquire_lock_async(&alias_path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
+            .await
+            .expect("second async lock (same key, different spelling)");
+        drop(held_a);
+        assert!(
+            has_local_async_auth_lock(&path),
+            "releasing A must not clear B's claim"
+        );
+        drop(held_b);
+        assert!(!has_local_async_auth_lock(&path));
+    }
+
+    /// senpi#7279 review: cancelling the async acquisition future mid-await must release the local claim, so a
+    /// later sync writer on a current-thread runtime is not wedged forever.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_async_acquire_releases_its_local_claim() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("auth.json");
+        std::fs::write(&target, "{}").expect("write");
+        let path = target.to_string_lossy().into_owned();
+
+        let blocker = acquire_lock_async(&path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
+            .await
+            .expect("blocker");
+        let mut cancelled = Box::pin(acquire_lock_async(&path, FILE_STORAGE_LOCK_RETRY_BUDGET_MS));
+        // Poll once so it registers its claim and parks waiting for the lock, then drop it (simulates
+        // select!/timeout cancellation).
+        let first =
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut cancelled).await;
+        assert!(first.is_err(), "the waiter should still be pending");
+        drop(cancelled);
+        assert!(
+            has_local_async_auth_lock(&path),
+            "the blocker still owns the claim"
+        );
+        drop(blocker);
+        assert!(
+            !has_local_async_auth_lock(&path),
+            "a cancelled waiter must not leak its claim after the real holder releases"
+        );
+        assert!(acquire_lock_sync(&path, 0).is_ok());
+    }
+
+    /// senpi#7279 review: on a multi-thread runtime a sync writer may wait for a local async holder that is
+    /// making progress on another worker, instead of failing fast and breaking a previously-working write.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sync_writer_waits_for_a_local_async_holder_on_a_multi_thread_runtime() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("auth.json");
+        std::fs::write(&target, "{}").expect("write");
+        let path = target.to_string_lossy().into_owned();
+        let held = acquire_lock_async(&path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
+            .await
+            .expect("async lock");
+        let path_for_sync = path.clone();
+        let mut sync = tokio::task::spawn_blocking(move || {
+            acquire_lock_sync(&path_for_sync, FILE_STORAGE_LOCK_RETRY_BUDGET_MS)
+        });
+        // Give the blocking writer a chance to observe the held lock; it must NOT fail fast on multi-thread.
+        let observed_wait =
+            tokio::time::timeout(std::time::Duration::from_millis(120), &mut sync).await;
+        assert!(
+            observed_wait.is_err(),
+            "sync writer should be waiting for the async holder, not failing fast"
+        );
+        drop(held);
+        let guard = sync
+            .await
+            .expect("join")
+            .expect("sync writer should acquire after the async holder releases");
+        drop(guard);
     }
 
     #[test]

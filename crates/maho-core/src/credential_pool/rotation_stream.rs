@@ -375,12 +375,24 @@ pub fn block_patch(
     policy: &RotationPolicy,
 ) -> CredentialSlotState {
     let failure_count = current.and_then(|state| state.failure_count).unwrap_or(0) + 1;
-    // senpi#7221: a refused grant stays refused whatever a sibling request's verdict says; only a new sign-in
-    // clears it.
+    // senpi#7221: a refused grant stays refused for the same credential whatever a sibling request's verdict
+    // says; only a new sign-in (a different credential revision) clears it.
     if let Some(state) = current.filter(|state| state.refused_grant) {
-        let mut unchanged = state.clone();
-        unchanged.failure_count = Some(failure_count);
-        return unchanged;
+        let same_credential = match (credential_revision, state.credential_revision.as_deref()) {
+            (Some(incoming), Some(stored)) => incoming == stored,
+            // No revision evidence either way: preserve the sticky refusal.
+            _ => true,
+        };
+        if same_credential {
+            let mut unchanged = state.clone();
+            unchanged.failure_count = Some(failure_count);
+            unchanged.lease = None;
+            if let Some(revision) = credential_revision {
+                unchanged.credential_revision = Some(revision.to_owned());
+            }
+            return unchanged;
+        }
+        // A different credential revision is a new sign-in; fall through so the fresh verdict applies.
     }
     let mut patch = CredentialSlotState {
         state_version: current.map(|state| state.state_version).unwrap_or(0),
@@ -806,9 +818,8 @@ impl crate::credential_pool::failover::FailoverHost for RotationHost {
                         lease: None,
                         blocked_until: None,
                         block_reason: None,
-                        // A healthy answer ends the failure run, so a later limit restarts its backoff. A refused
-                        // grant is different: only a new sign-in replaces it, never a served request (senpi#7221).
-                        refused_grant: current.refused_grant,
+                        // A healthy answer ends the failure run, so a later limit restarts its backoff.
+                        refused_grant: false,
                         failure_count: None,
                         ..current.clone()
                     })
@@ -1480,7 +1491,7 @@ mod tests {
         };
         assert!(!is_available(&slot, 0));
         assert!(!is_available(&slot, u64::MAX));
-        // A sibling request's verdict never repairs it; only a new sign-in does.
+        // A sibling request's verdict never repairs the same refused credential; only a new sign-in does.
         let repaired = block_patch(
             &CredentialBlock::AuthError {
                 refused_grant: false,
@@ -1491,6 +1502,20 @@ mod tests {
             &policy,
         );
         assert!(repaired.refused_grant);
+        assert_eq!(repaired.lease, None);
+        // A genuinely new sign-in is a different credential revision, so the fresh verdict applies.
+        let relogin = block_patch(
+            &CredentialBlock::AuthError {
+                refused_grant: false,
+            },
+            Some(&patch),
+            2_000,
+            Some("rev-2"),
+            &policy,
+        );
+        assert!(!relogin.refused_grant);
+        assert_eq!(relogin.block_reason, Some(BlockReason::AuthError));
+        assert_eq!(relogin.credential_revision.as_deref(), Some("rev-2"));
         // The overlay carries it to the run slot selection reads.
         slot.refused_grant = false;
         let overlayed = overlay_state(
@@ -1505,6 +1530,56 @@ mod tests {
             Some(&patch),
         );
         assert!(overlayed.slot.refused_grant);
+    }
+
+    /// senpi#7221 review: a successful answer must clear a refused grant, otherwise the slot stays unusable with
+    /// no reason and no re-probe.
+    #[test]
+    fn a_successful_answer_clears_a_refused_grant() {
+        let mut sources = test_sources();
+        sources.slots = vec![slot("a")];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let blocked = block_patch(
+                &CredentialBlock::AuthError {
+                    refused_grant: true,
+                },
+                None,
+                1_000,
+                Some("rev-1"),
+                &sources.policy,
+            );
+            sources
+                .repository
+                .mutate_slot_state("p", "stored", "a", |_| Some(blocked))
+                .await
+                .expect("persist refused grant");
+
+            let mut stream = RotationStream::new(RotationEvent::End, sources.clone());
+            stream
+                .on_success(&RunSlot {
+                    name: "a".into(),
+                    ..RunSlot::default()
+                })
+                .await
+                .expect("on_success");
+
+            let state = sources
+                .repository
+                .list_slots("p", "stored")
+                .await
+                .expect("list")
+                .remove("a")
+                .expect("slot state");
+            assert!(!state.refused_grant);
+            assert_eq!(state.block_reason, None);
+            assert_eq!(state.blocked_until, None);
+            assert_eq!(state.failure_count, None);
+            assert!(state.last_success_at.is_some());
+        });
     }
 
     #[test]

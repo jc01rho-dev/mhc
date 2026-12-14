@@ -6,7 +6,7 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::LazyLock,
 };
 
 static REDACTION_PATTERN: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
@@ -14,95 +14,6 @@ static REDACTION_PATTERN: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(
         r#"(?i)((?:authorization\s*[:=]\s*(?:bearer|basic)\s+)|(?:bearer\s+)|(?:[?&](?:api[_-]?key|token|secret|password|auth(?:orization)?)=))[^\s&,"'}\]]+"#,
     )
 });
-/// senpi `pendingRetirements` (senpi#6351, #7263): the first-start removal in flight per canonical log path, so
-/// two loggers starting on one agent dir in one process run one removal and the later one never deletes lines
-/// the earlier one already wrote. Entries leave the table when the removal settles, so a failed removal runs again.
-static PENDING_RETIREMENTS: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
-    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
-
-/// The canonical key a retirement is claimed under: the realpath of the nearest existing ancestor plus the
-/// remaining path, so `agent_dir` spelled through a symlink or with `.`/`..` is one retirement, not two.
-fn canonical_retirement_key(path: &Path) -> PathBuf {
-    let mut directory = path.parent().unwrap_or(path).to_path_buf();
-    let suffix = path
-        .file_name()
-        .map_or_else(Vec::new, |name| vec![name.to_owned()]);
-    let mut rest = suffix;
-    loop {
-        match fs::canonicalize(&directory) {
-            Ok(real) => {
-                let mut key = real;
-                for part in rest.iter().rev() {
-                    key.push(part);
-                }
-                return key;
-            }
-            Err(_) => {
-                let parent = directory.parent().map(Path::to_path_buf);
-                let Some(parent) = parent.filter(|p| p != &directory) else {
-                    return path.to_path_buf();
-                };
-                if let Some(name) = directory.file_name() {
-                    rest.push(name.to_owned());
-                }
-                directory = parent;
-            }
-        }
-    }
-}
-
-/// Runs `retire` once per canonical `path` while it is in flight; later callers under another spelling wait for
-/// nothing extra because the removal already removed the files, and their own writes are queued by the logger.
-fn retire_once(path: &Path, retire: impl FnOnce()) {
-    let key = canonical_retirement_key(path);
-    {
-        let mut pending = PENDING_RETIREMENTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !pending.insert(key.clone()) {
-            return;
-        }
-    }
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(retire));
-    PENDING_RETIREMENTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&key);
-    if let Err(panic) = result {
-        std::panic::resume_unwind(panic);
-    }
-}
-
-/// senpi `retireUnsharedRegistryGenerations` (senpi#6351): generations written before every logger in the
-/// process shared one retirement are removed on the first start on an agent dir, and the marker keeps every
-/// later start from touching them.
-fn retire_unshared_registry_generations(path: &Path) {
-    let Some(directory) = path.parent() else {
-        return;
-    };
-    let marker = directory.join(".fallback-log-v2");
-    if marker.exists() {
-        return;
-    }
-    let _ = fs::remove_file(path.with_extension("log.1"));
-    let _ = fs::remove_file(path);
-    let _ = fs::create_dir_all(directory);
-    #[cfg(unix)]
-    let _ = fs::set_permissions(directory, fs::Permissions::from_mode(0o700));
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-    {
-        Ok(_) => {
-            #[cfg(unix)]
-            let _ = fs::set_permissions(&marker, fs::Permissions::from_mode(0o600));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => {}
-    }
-}
-
 fn safe_text(value: &str) -> Result<String, regex::Error> {
     let pattern = REDACTION_PATTERN.as_ref().map_err(Clone::clone)?;
     // senpi `redactSecrets(text, "[redacted]")`: the session rules (environment assignments, resolved config
@@ -208,12 +119,8 @@ pub struct FallbackLogger {
 }
 impl FallbackLogger {
     pub fn new(agent_dir: &Path, max_bytes: Option<u64>) -> Self {
-        let path = agent_dir.join("logs/fallback.log");
-        // senpi#6351 (#7263): the first-start generation removal runs once per agent dir in this process, keyed on
-        // the canonical path so a symlink spelling cannot delete lines from the logger that started first.
-        retire_once(&path, || retire_unshared_registry_generations(&path));
         Self {
-            path,
+            path: agent_dir.join("logs/fallback.log"),
             max_bytes: max_bytes.filter(|v| *v > 0).unwrap_or(5 * 1024 * 1024),
             reported_write_failure: false,
         }
@@ -290,33 +197,6 @@ impl FallbackLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// senpi test/suite/retry-fallback-log-retired-generations.test.ts (row 255, senpi#6351): two sessions in
-    /// one process preserve both sessions' fallback log lines during first-start cleanup, even through a
-    /// symlinked spelling of the agent dir.
-    #[test]
-    fn two_loggers_on_one_agent_dir_preserve_each_others_lines() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let agent = root.path().join("agent");
-        std::fs::create_dir_all(agent.join("logs")).expect("logs dir");
-        // Lines from before the marker write: the first start retires them once.
-        std::fs::write(agent.join("logs/fallback.log"), "pre-existing\n").expect("seed");
-        let mut first = FallbackLogger::new(&agent, None);
-        first.info("first_session", None);
-        // A symlinked spelling of the same dir must not re-run the removal and delete the first line.
-        let link = root.path().join("agent-link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&agent, &link).expect("symlink");
-        #[cfg(not(unix))]
-        std::os::windows::fs::symlink_dir(&agent, &link).expect("symlink");
-        let mut second = FallbackLogger::new(&link, None);
-        second.info("second_session", None);
-        let body = std::fs::read_to_string(agent.join("logs/fallback.log")).expect("read later");
-        assert!(body.contains("first_session"), "{body}");
-        assert!(body.contains("second_session"), "{body}");
-        assert!(!body.contains("pre-existing"), "{body}");
-        assert!(agent.join("logs/.fallback-log-v2").exists());
-    }
-
     #[test]
     fn logs_scrub_nested_secrets_and_bearer_text() {
         let data = serde_json::json!({"headers":{"key":"secret"},"error":{"token":"hidden","detail":"Bearer test-secret"},"selector":"p/m"});

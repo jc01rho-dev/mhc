@@ -4,24 +4,51 @@ use maho_ai::types::Model;
 
 pub const RISKY_MAIN_MODEL_WARNING: &str = "Not a recommended model. It can perform dangerous actions such as harming your computer and has not been tested. Please use a different model.";
 
-/// Whether `X` hangs off a family name: a letter or digit before it, a letter or combining mark after, so a
-/// family name cannot follow or precede one (senpi#2753).
-fn is_attached(char: char) -> bool {
-    char.is_alphabetic()
-        || char.is_numeric()
-        || (0x300..=0x36f).contains(&(char as u32))
-        || (0x483..=0x489).contains(&(char as u32))
-        || (0x591..=0x5bd).contains(&(char as u32))
-        || (0x5bf..=0x5c2).contains(&(char as u32))
-        || (0x5c4..=0x5c7).contains(&(char as u32))
-        || (0x610..=0x61a).contains(&(char as u32))
-        || (0x64b..=0x65f).contains(&(char as u32))
-        || char == '\u{200c}'
+/// A Unicode combining mark (Mn/Mc/Me, the Mark general categories) that attaches to a family name the way an
+/// accent does, so it must not be treated as a word boundary (senpi#2753). Covers the common nonspacing mark
+/// ranges consistently on both sides of the match.
+fn is_combining_mark(char: char) -> bool {
+    matches!(
+        char as u32,
+        0x0300..=0x036f
+            | 0x0483..=0x0489
+            | 0x0591..=0x05bd
+            | 0x05bf
+            | 0x05c1..=0x05c2
+            | 0x05c4..=0x05c7
+            | 0x0610..=0x061a
+            | 0x064b..=0x065f
+            | 0x0670
+            | 0x06d6..=0x06dc
+            | 0x06df..=0x06e4
+            | 0x06e7..=0x06e8
+            | 0x06ea..=0x06ed
+            | 0x0711
+            | 0x0730..=0x074a
+            | 0x07a6..=0x07b0
+            | 0x07eb..=0x07f3
+            | 0x0816..=0x0819
+            | 0x081b..=0x0823
+            | 0x0825..=0x0827
+            | 0x0829..=0x082d
+            | 0x0859..=0x085b
+            | 0x0898..=0x089f
+            | 0x1ab0..=0x1ace
+            | 0x1dc0..=0x1dff
+            | 0x20d0..=0x20f0
+            | 0xfe20..=0xfe2f
+    ) || char == '\u{200c}'
         || char == '\u{200d}'
 }
 
-/// A family name at a word boundary in `label`, case-insensitively. A version suffix may still follow a family
-/// name; a combining mark may not, because it carries the label's own accent.
+/// Whether `char` hangs off a family name: a letter or digit before it, or a combining mark / joiner on either
+/// side, so a family name cannot follow or precede one (senpi#2753).
+fn is_attached(char: char) -> bool {
+    char.is_alphabetic() || char.is_numeric() || is_combining_mark(char)
+}
+
+/// A family name at a word boundary in `label`, case-insensitively. A version suffix (digit) may still follow a
+/// family name; a letter or a combining mark may not, because it carries the label's own word/accent.
 fn family_at_boundary(label: &str, family: &str) -> bool {
     let lowered = label.to_lowercase();
     let mut starts: Vec<usize> = Vec::new();
@@ -39,7 +66,7 @@ fn family_at_boundary(label: &str, family: &str) -> bool {
         let after_ok = after
             .chars()
             .next()
-            .is_none_or(|char| !char.is_alphabetic() && !(0x300..=0x36f).contains(&(char as u32)));
+            .is_none_or(|char| !char.is_alphabetic() && !is_combining_mark(char));
         before_ok && after_ok
     })
 }
@@ -48,9 +75,15 @@ fn family_at_boundary(label: &str, family: &str) -> bool {
 /// boundary in the fields a user sees on the main-model surfaces. A version suffix may still follow.
 pub fn is_risky_main_model(model: &Model) -> bool {
     let label = format!("{}/{} {}", model.provider, model.id, model.name);
+    // `minimaxi` (the provider id) is the minimax family name plus a trailing `i` that the plain
+    // `minimax` boundary would reject; list it so the real provider is flagged.
     family_at_boundary(&label, "minimax")
         || family_at_boundary(&label, "minimaxai")
+        || family_at_boundary(&label, "minimaxi")
         || family_at_boundary(&label, "qwen")
+        // Real Qwen-family model ids that embed `qwen` inside a larger camel-cased token.
+        || family_at_boundary(&label, "codeqwen")
+        || family_at_boundary(&label, "qwenlong")
 }
 
 #[cfg(test)]
@@ -109,6 +142,22 @@ mod tests {
             "safe-provider",
             "QWEN3-CODER",
             "Qwen 3 Coder"
+        )));
+        // Real provider/model ids that the word-boundary check must not miss (row 257 review).
+        assert!(is_risky_main_model(&model(
+            "minimaxi",
+            "MiniMax-M2.5",
+            "MiniMax M2.5"
+        )));
+        assert!(is_risky_main_model(&model(
+            "safe-provider",
+            "CodeQwen1.5-7B-Chat",
+            "CodeQwen 1.5"
+        )));
+        assert!(is_risky_main_model(&model(
+            "Tongyi-Zhiwen",
+            "QwenLong-L1-32B",
+            "QwenLong L1 32B"
         )));
         // A normal model matches nothing.
         assert!(!is_risky_main_model(&model(
