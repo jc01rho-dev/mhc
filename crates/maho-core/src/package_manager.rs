@@ -2880,37 +2880,37 @@ impl DefaultPackageManager<'_> {
             // skill that can run code or widen tools waits for trust, and is reported with why.
             // Every other kind in the project config dir stays trust-gated below.
             locations.push((project_base.clone(), SourceScope::Project, None));
-            // senpi#7561 (ledger row 190): with `contextFiles.agentDirOnly` on, the ancestor `.agents/skills`
-            // walk does not even begin, and `contextFiles.stopAt` bounds it where it does run.
-            if !users_agent_dir_only {
-                for path in collect_ancestor_agents_skill_dirs(&cwd, trusted)
-                    .into_iter()
-                    .filter(|path| path != &user_agents)
-                    .filter(|path| {
-                        // Component-wise: the collected skill dir must lie at or below the stop dir
-                        // (a string prefix would let `/work/mono2` match `/work/mono`).
-                        skills_stop_at
-                            .as_deref()
-                            .is_none_or(|stop_at| std::path::Path::new(path).starts_with(stop_at))
-                    })
-                {
-                    locations.push((
-                        parent_path(&path),
-                        SourceScope::Project,
-                        Some(SkillDiscoveryMode::Agents),
-                    ));
-                }
+            // senpi#7561 (ledger row 190, package-manager.ts: repair B): under `agentDirOnly` only the
+            // user's own `~/.agents/skills` is kept out; the repository's ancestor `.agents/skills`
+            // walk still runs, bounded by `stopAt` component-wise below (a string prefix would let
+            // `/work/mono2` match `/work/mono`).
+            for path in collect_ancestor_agents_skill_dirs(&cwd, trusted)
+                .into_iter()
+                .filter(|path| path != &user_agents)
+                .filter(|path| {
+                    skills_stop_at
+                        .as_deref()
+                        .is_none_or(|stop_at| std::path::Path::new(path).starts_with(stop_at))
+                })
+            {
+                locations.push((
+                    parent_path(&path),
+                    SourceScope::Project,
+                    Some(SkillDiscoveryMode::Agents),
+                ));
             }
             // The pinned legacy .pi discovery is independent of the current config-dir trust gate.
             if legacy != project_base {
                 locations.push((legacy, SourceScope::Project, None));
             }
             locations.push((agent_dir, SourceScope::User, None));
-            locations.push((
-                parent_path(&user_agents),
-                SourceScope::User,
-                Some(SkillDiscoveryMode::Agents),
-            ));
+            if !users_agent_dir_only {
+                locations.push((
+                    parent_path(&user_agents),
+                    SourceScope::User,
+                    Some(SkillDiscoveryMode::Agents),
+                ));
+            }
             let mut paths = paths;
             let mut untrusted_skills: Vec<UntrustedSkill> = Vec::new();
             for (base, scope, agents) in locations {
@@ -3494,6 +3494,42 @@ mod discovery_tests {
         );
         assert!(
             !sibling.join(".agents/skills").starts_with(&stop),
+            "mono2 must not match mono"
+        );
+    }
+
+    /// Review B (row 190): under `agentDirOnly` the repository's own ancestor `.agents/skills` is
+    /// still collected by the walk (bounded only by `stopAt`), while the user's `~/.agents/skills`
+    /// location is the one kept out - the walk filter must never drop repo skills.
+    #[test]
+    fn agent_dir_only_keeps_repo_ancestor_skills_but_not_the_user_skills_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let repo = dir.path().join("mono");
+        let nested = repo.join("pkg").join("src");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir");
+        std::fs::create_dir_all(home.join(".agents/skills")).expect("mkdir");
+        write(&repo.join(".agents/skills/above/SKILL.md"), "above");
+        let user_skills = home.join(".agents/skills");
+        let dirs = collect_ancestor_agents_skill_dirs(&nested.to_string_lossy(), true);
+        let above = repo.join(".agents/skills");
+        assert!(
+            dirs.iter()
+                .any(|d| std::path::Path::new(d) == above.as_path()),
+            "repo ancestor skills are collected even under agentDirOnly: {dirs:?}"
+        );
+        assert!(
+            !dirs
+                .iter()
+                .any(|d| std::path::Path::new(d) == user_skills.as_path()),
+            "the user's ~/.agents/skills is not collected: {dirs:?}"
+        );
+        // stopAt still bounds the walk component-wise (mono2 must not match mono).
+        let stop = crate::paths::lexical_resolve(&repo.to_string_lossy());
+        assert!(above.as_path().starts_with(&stop));
+        assert!(
+            !dir.path().join("mono2/.agents/skills").starts_with(&stop),
             "mono2 must not match mono"
         );
     }
