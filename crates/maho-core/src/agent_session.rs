@@ -6367,7 +6367,7 @@ impl AgentSession {
                     let ticket = self.retain_external_delivery(&message).map_err(|error| {
                         format!("delivery_not_persisted: Could not retain delivery: {error}")
                     })?;
-                    details.insert("ticketId".to_owned(), Value::String(ticket));
+                    details.insert("ticketId".to_owned(), Value::String(ticket.clone()));
                     message["details"] = Value::Object(details.clone());
                     let release_ticket = |session: &AgentSession| {
                         let _ = session.with_work_obligations(|registry| {
