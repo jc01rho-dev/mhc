@@ -5589,9 +5589,16 @@ impl InteractiveMode {
         let abort_session = self.session.weak_accessor();
         // Captured here (async context) so an off-runtime ctx.abort() still schedules (gate M3).
         let abort_runtime = tokio::runtime::Handle::try_current().ok();
+        let error_ui = self.extension_ui.clone();
         let bindings = maho_core::agent_session::ExtensionBindings {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
+            // senpi `bindExtensions({ onError })`: failures reach the chat through the UI request queue.
+            on_error: Some(Arc::new(move |error: &maho_ext_api::ExtensionError| {
+                drop(error_ui.sender.send(
+                    crate::interactive_extension_ui::UiRequest::ExtensionError(error.clone()),
+                ));
+            })),
             // senpi#5239/#7861: the TUI extension abort handler routes through
             // keep-queued abort so queued input is delivered, never drafted. Same path as
             // ctx.abort(User): the begin and live-run sample happen synchronously here, so a
@@ -12239,6 +12246,18 @@ impl InteractiveMode {
         self.editor_host.request_render();
     }
 
+    /// senpi `showExtensionError`: an extension failure as a calm notice, what happened and what to do, or
+    /// "Something went wrong" plus where the details are. The stack is in the debug log (senpi#4990), never on screen.
+    fn show_extension_error(&mut self, error: &maho_ext_api::ExtensionError) {
+        let notice = maho_core::extensions::error_notice::describe_extension_error(
+            error,
+            Some(&maho_core::extensions::error_notice::display_debug_log_path()),
+        );
+        self.show_notice_box(crate::extension_error_format::extension_error_notice_spec(
+            &notice,
+        ));
+    }
+
     /// senpi `showRiskyMainModelWarning`.
     fn show_risky_main_model_warning(&mut self, model: &maho_ai::model::Model) {
         if !crate::risky_main_model_warning::is_risky_main_model(model) {
@@ -12949,18 +12968,6 @@ impl InteractiveMode {
         let reason = match reason {
             maho_ext_api::CompactionReason::Manual => CompactionStatusReason::Manual,
             maho_ext_api::CompactionReason::Threshold => CompactionStatusReason::Threshold,
-            // The session compacts a pre-output refusal on the overflow route; name the real cause.
-            maho_ext_api::CompactionReason::Overflow
-                if self
-                    .session
-                    .messages()
-                    .iter()
-                    .rev()
-                    .find_map(maho_agent::types::AgentMessage::as_assistant)
-                    .is_some_and(maho_ai::utils::stop_details::is_pre_output_refusal) =>
-            {
-                CompactionStatusReason::Refusal
-            }
             maho_ext_api::CompactionReason::Overflow => CompactionStatusReason::Overflow,
             maho_ext_api::CompactionReason::PrePrompt => CompactionStatusReason::PrePrompt,
             maho_ext_api::CompactionReason::Branch => CompactionStatusReason::Branch,
@@ -13083,10 +13090,16 @@ impl InteractiveMode {
                 }
             }
             // senpi `retry_fallback_applied` / `_succeeded` / `_reverted` / `_exhausted` / `server_fallback_aborted`.
-            AgentSessionEvent::RetryFallbackApplied { from, to, reason, .. } => {
+            AgentSessionEvent::RetryFallbackApplied { from, to, reason, scope, .. } => {
                 self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {
                     title: format!("⇄ Model fallback · {from} → {to}"), tone: Some(crate::theme::ThemeColor::Warning),
-                    why: format!("Retry switched models ({reason}); the turn continues on {to}."), extra: Vec::new(), expanded_line: None,
+                    why: if scope == "turn" {
+                        // senpi#7989: a fallback ends with its turn unless the settings opt into staying.
+                        format!("Retry switched models ({reason}); the turn continues on {to} and the next turn starts on {from} again.")
+                    } else {
+                        format!("Retry switched models ({reason}); the turn continues on {to}.")
+                    },
+                    extra: Vec::new(), expanded_line: None,
                 });
                 self.fallback_applied_before_retry_start = true;
                 self.set_extension_status(FALLBACK_STATUS_KEY, Some(format!("fallback: {to}").as_str()));
@@ -13567,6 +13580,7 @@ impl InteractiveMode {
                 self.editor_host.request_render();
             }
             UiRequest::ResetExtensionUi => self.reset_extension_ui(),
+            UiRequest::ExtensionError(error) => self.show_extension_error(&error),
             UiRequest::WidgetFactory(key, factory, options) => {
                 let host = crate::interactive_ui_host::InteractiveUiHost(
                     self.editor_host.clone(),

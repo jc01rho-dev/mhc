@@ -2178,6 +2178,14 @@ impl TaskManager {
         let not_found = || CancelOutcome::NotFound {
             reason: format!("No task found for \"{id_or_name}\"."),
         };
+        // An explicit id the caller owns wins over any name reading: self's own id does not read as
+        // a name, so a foreign task holding that exact id is never reached by name either.
+        if self.get(id_or_name).is_some_and(|record| {
+            record.task_id == id_or_name
+                && crate::manager::helpers::in_session(&record, caller_session_id)
+        }) {
+            return self.cancel_task(id_or_name, reason, options);
+        }
         let own_by_name = self
             .find_in_session_by_name(caller_session_id, id_or_name)
             .map(|record| record.task_id);

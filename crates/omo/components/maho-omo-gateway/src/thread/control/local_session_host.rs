@@ -12,7 +12,7 @@ use crate::thread::adapter::BoxFuture;
 use crate::thread::addressing::{ThreadAddressEntry, workspace_entries};
 use crate::thread::contracts_results::ThreadResultSummary;
 use crate::thread::host_view::ThreadHost;
-use crate::thread::initial_skills::INITIAL_SKILLS_CONTEXT_KEY;
+use crate::thread::opened_by::open_context;
 use crate::thread::worktree::thread_worktree::check_folder;
 
 use super::open_reply::{fork_refusal, model_refusal};
@@ -73,13 +73,12 @@ pub fn open_params(request: &SessionOpenRequest) -> Value {
     put("modelId", &request.model_id);
     put("thinkingLevel", &request.thinking_level);
     put("durableSessionId", &request.durable_session_id);
-    if !request.initial_skills.is_empty() {
-        let mut context = Map::new();
-        context.insert(
-            INITIAL_SKILLS_CONTEXT_KEY.to_owned(),
-            Value::String(json!(request.initial_skills).to_string()),
-        );
-        params.insert("context".to_owned(), Value::Object(context));
+    if let Some(context) = open_context(
+        Some(&request.initial_skills),
+        request.opened_by.as_ref(),
+        request.metadata.as_ref(),
+    ) {
+        params.insert("context".to_owned(), context);
     }
     Value::Object(params)
 }
@@ -273,6 +272,29 @@ mod tests {
     }
 
     #[test]
+    fn the_opener_and_metadata_ride_the_context_with_the_skills() {
+        let request = SessionOpenRequest {
+            initial_skills: vec!["programming".into()],
+            opened_by: Some(crate::thread::opened_by::OpenedBy {
+                thread: "dur-lead".into(),
+                device: "dev-a".into(),
+            }),
+            metadata: Some(json!({ "role": "worker" })),
+            ..SessionOpenRequest::default()
+        };
+        assert_eq!(
+            open_params(&request),
+            json!({
+                "context": {
+                    "initial_skills": "[\"programming\"]",
+                    "opened_by": "{\"thread\":\"dur-lead\",\"device\":\"dev-a\"}",
+                    "metadata": "{\"role\":\"worker\"}",
+                },
+            })
+        );
+    }
+
+    #[test]
     fn an_open_answers_the_thread_the_host_made_and_passes_the_name_beside_the_frame() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cwd = dir.path().to_string_lossy().into_owned();
@@ -441,6 +463,7 @@ mod tests {
             skills: None,
             worktree: None,
             warnings: None,
+            created_by: None,
         };
         let root = inside.path().to_string_lossy().into_owned();
         assert!(workspace_note(&thread(inside.path()), &root).is_empty());

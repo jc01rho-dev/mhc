@@ -101,6 +101,7 @@ fn sample_admitted_row(admission_kind: &str, turn_epoch: i64) -> DeliveryRow {
             root_id: "root-1".into(),
             hop: 1,
             delivery_id: "d-1".into(),
+            notice: None,
         },
         body: "x".into(),
         bytes: 1,
@@ -235,6 +236,7 @@ fn an_sdk_send_to_a_parked_interactive_session_requests_its_wake() {
             enabled: Arc::new(|_| true),
             carrier: None,
         })),
+        control: None,
     });
     match block_on(sdk.send("t", "wake up", None)) {
         GatewayDeliveryResult::Ok { delivery, .. } => assert_eq!(
@@ -411,6 +413,7 @@ fn drain_intake_admission_admits_and_refuses_by_device_and_caches_per_pass() {
         log: None,
         notify: None,
         on_admitted: None,
+        on_notice_admitted: None,
         admit_intake: Some({
             let asked = asked.clone();
             Arc::new(move |device| {
@@ -486,6 +489,7 @@ fn drain_intake_admission_skips_unknown_or_unconfigured_devices_without_blocking
         log: None,
         notify: None,
         on_admitted: None,
+        on_notice_admitted: None,
         admit_intake: Some(Arc::new(|_| IntakeAdmission::Unknown)),
         wake_gated: None,
     });
@@ -522,6 +526,7 @@ fn drain_intake_admission_skips_unknown_or_unconfigured_devices_without_blocking
         log: None,
         notify: None,
         on_admitted: None,
+        on_notice_admitted: None,
         admit_intake: None,
         wake_gated: None,
     });
@@ -567,6 +572,7 @@ fn drain_wake_gate_holds_while_opening_lease_is_live_and_admits_after_expiry() {
         log: None,
         notify: None,
         on_admitted: None,
+        on_notice_admitted: None,
         admit_intake: None,
         wake_gated: Some(Arc::new(move || {
             store_for_gate.woken().gated("t").unwrap_or(false)
@@ -668,6 +674,7 @@ fn setup_parked_resume(parked_id: &str, hand_back_snapshot: Value) -> ParkedResu
         log: None,
         notify: None,
         on_admitted: None,
+        on_notice_admitted: None,
         admit_intake: Some(Arc::new(move |device| {
             process_intake_admission(Some(&latch_for_intake), &agent_dir_for_intake, device)
         })),
