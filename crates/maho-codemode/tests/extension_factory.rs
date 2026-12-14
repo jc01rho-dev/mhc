@@ -1068,6 +1068,7 @@ async fn the_whole_set_handler_answers_the_parsed_shape_from_the_real_manager() 
         LoadedExtension::new("codemode", "/fixture".into(), SourceInfo::default()),
         ExtensionSessionProfile::default(),
         EventBus::default(),
+        ExtensionRuntime::default(),
     );
     maho_codemode::extension::eval_cells_rpc::register_eval_cells_rpc(&mut api, cells).unwrap();
     let answer = (api.registered.rpc_handlers["eval_cells.stop_all"])(serde_json::json!({}))

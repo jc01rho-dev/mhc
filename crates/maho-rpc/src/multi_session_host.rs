@@ -9805,7 +9805,8 @@ done"#
         assert_eq!(unknown["success"], false, "{unknown}");
         assert_eq!(unknown["errorCode"], "unknown_session");
         // A retained row (an entry with no runtime yet) has no live work: the empty set is the truth.
-        let profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        let mut profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        profile.runtime.cwd = std::env::temp_dir().to_string_lossy().into_owned();
         let handle = {
             let admission = core
                 .registry
