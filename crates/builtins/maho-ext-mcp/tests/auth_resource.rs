@@ -682,10 +682,7 @@ async fn a_401_on_the_modern_transport_names_the_metadata_the_next_sign_in_reads
     };
     let request = ProbeHttpRequest {
         body: r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#.into(),
-        headers: BTreeMap::from([(
-            "Content-Type".to_owned(),
-            "application/json".to_owned(),
-        )]),
+        headers: BTreeMap::from([("Content-Type".to_owned(), "application/json".to_owned())]),
     };
     let response = modern_http_fetch(&spec, None, request, Duration::from_secs(5), false)
         .await

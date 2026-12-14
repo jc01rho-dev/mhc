@@ -131,22 +131,23 @@ fn resource_names_this_server(server_url: &str, named: &str) -> bool {
     }
     server_path.starts_with(&resource_path)
 }
-/// The resource a token request carries, and whether the protected resource metadata named it: the metadata's
-/// string verbatim when it names this server (senpi#7875 D-04: a server comparing byte for byte accepts only
-/// that), else the stored value, else `normalize_resource_url` of the server URL.
+/// The resource a token request carries (senpi#7875 D-04): the protected resource metadata's string verbatim when it
+/// names this server (a server comparing byte for byte accepts only that), else the stored value, else
+/// `normalize_resource_url` of the server URL. The grant records the value its request carried, whether or not the
+/// metadata named it (upstream `saveTokens`: `flow.resource ?? discovery.resourceMetadata?.resource ??
+/// serverResource`).
 pub fn request_resource(
     server_url: &str,
     info: &OAuthServerInfo,
     stored: Option<&str>,
     server_name: &str,
-) -> Result<(String, bool), OAuthRequestError> {
+) -> Result<String, OAuthRequestError> {
     if let Some(named) = select_mcp_resource(server_url, &info.resource_metadata, server_name)? {
-        return Ok((named, true));
+        return Ok(named);
     }
-    let resource = stored
+    Ok(stored
         .map(str::to_owned)
-        .unwrap_or_else(|| normalize_resource_url(server_url));
-    Ok((resource, false))
+        .unwrap_or_else(|| normalize_resource_url(server_url)))
 }
 /// The `resource_metadata` URL a server's 401/403 challenge named, per server URL (senpi#7875: signing in follows
 /// the server's own challenge instead of guessing the well-known path). Process-wide, like the discovery cache.
@@ -587,7 +588,7 @@ async fn begin_authorization_inner(
     provider.bind_issuer_async(&issuer).await?;
     // RFC 9728 section 3.3 before anything is registered or authorized: metadata naming another service must
     // not produce a client registration or an authorization URL (senpi#7875 D-01).
-    let (resource, _) = request_resource(
+    let resource = request_resource(
         &provider.store.server_url,
         &info,
         None,
@@ -736,10 +737,10 @@ pub async fn finish_authorization(
         .read_async()
         .await?
         .and_then(|record| record.authorization_resource);
-    // The resource named by the authorization request is what the exchange sends. A value recorded by this flow
-    // is itself the metadata-verbatim value when the metadata named one, so it is not re-stamped as discovered here.
-    let (resource, _named_by_metadata) = match recorded {
-        Some(resource) => (resource, false),
+    // The resource named by the authorization request is what the exchange sends, and the grant records the value
+    // its request carried (upstream `saveTokens`).
+    let resource = match recorded {
+        Some(resource) => resource,
         None => request_resource(
             &provider.store.server_url,
             &info,
@@ -908,7 +909,7 @@ pub async fn client_credentials_grant(
     if let Some(scopes) = provider.effective_scopes() {
         form.push(("scope".into(), scopes.join(" ")));
     }
-    let (resource, _named_by_metadata) = request_resource(
+    let resource = request_resource(
         &provider.store.server_url,
         &info,
         None,
