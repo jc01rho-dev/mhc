@@ -163,9 +163,7 @@ pub async fn reopen_handover_parked_sessions(
 ) -> () {
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(HANDOVER_PARKED_REOPEN_BUDGET_MS);
-    let mut attempts = HashMap::new();
-    let mut held_polls = HashMap::new();
-    let mut unreadable = HashSet::new();
+    let mut counters = ReopenCounters::default();
     let mut empty_streak = 0u32;
     let mut saw_any_park = false;
     let mut waited_on_predecessor = false;
@@ -251,24 +249,16 @@ pub async fn reopen_handover_parked_sessions(
                     }
                 }
             }
-            reopen_one(
-                store,
-                open,
-                entry,
-                &mut attempts,
-                &mut held_polls,
-                &mut unreadable,
-                &mut classify,
-                holder,
-            )
-            .await;
+            reopen_one(store, open, entry, &mut counters, &mut classify, holder).await;
         }
         // A park kept unreadable (senpi#7622) never leaves the record and never becomes reopenable by waiting:
         // it does not count toward completion, and the header is not read again for a park already classified.
         let remaining = inherited_parks(store, holder)
             .await
             .iter()
-            .filter(|entry| entry.live == Some(true) && !unreadable.contains(&entry.session_path))
+            .filter(|entry| {
+                entry.live == Some(true) && !counters.unreadable.contains(&entry.session_path)
+            })
             .count();
         report(remaining);
         if holder.is_some_and(ReopenHolder::reopening_stopped) {
@@ -300,13 +290,20 @@ pub async fn reopen_handover_parked_sessions(
         return;
     }
 }
+/// The per-watch reopen bookkeeping `reopen_one` threads through its parks: attempt counts, holder
+/// waits, and identities classified unreadable.
+#[derive(Default)]
+struct ReopenCounters {
+    attempts: HashMap<String, u32>,
+    held_polls: HashMap<String, u32>,
+    unreadable: HashSet<String>,
+}
+
 async fn reopen_one(
     store: &dyn HandoverParkedStore,
     open: ParkedSessionOpener<'_>,
     entry: HandoverParkedEntry,
-    attempts: &mut HashMap<String, u32>,
-    held_polls: &mut HashMap<String, u32>,
-    unreadable: &mut HashSet<String>,
+    counters: &mut ReopenCounters,
     classify: &mut crate::host_handover_resume_fact::ParkClassifier,
     holder: Option<&ReopenHolder<'_>>,
 ) {
@@ -329,16 +326,16 @@ async fn reopen_one(
     // senpi#7622: an identity that is not a session id is refused for that park alone: it is kept, never reopened
     // unproven, logged once per watch, and the other parks are still reopened. It stays recorded, so the loop
     // excludes it from its completion count instead of waiting out the budget.
-    if !unreadable.contains(&entry.session_path)
+    if !counters.unreadable.contains(&entry.session_path)
         && let Some(id) = unreadable_parked_identity(&entry)
     {
-        unreadable.insert(entry.session_path.clone());
+        counters.unreadable.insert(entry.session_path.clone());
         eprintln!(
             "senpi rpc successor kept parked session {} closed: its session id {id:?} is not a valid session id",
             entry.session_path
         );
     }
-    if unreadable.contains(&entry.session_path) {
+    if counters.unreadable.contains(&entry.session_path) {
         return;
     }
     // senpi#7426: a session its host had put away stays parked until a client opens it.
@@ -389,7 +386,7 @@ async fn reopen_one(
             // failing, so it is retried and NOT counted toward the attempt cap.
             if cause.code.as_deref() == Some("session_path_in_use") {
                 store.restore(&entry).await;
-                let polls = held_polls.entry(path.clone()).or_insert(0);
+                let polls = counters.held_polls.entry(path.clone()).or_insert(0);
                 *polls += 1;
                 if *polls == 1 || (*polls).is_multiple_of(40) {
                     eprintln!(
@@ -398,7 +395,7 @@ async fn reopen_one(
                 }
                 return;
             }
-            let tried = attempts.entry(path.clone()).or_insert(0);
+            let tried = counters.attempts.entry(path.clone()).or_insert(0);
             *tried += 1;
             if *tried >= HANDOVER_PARKED_REOPEN_MAX_ATTEMPTS {
                 eprintln!(
