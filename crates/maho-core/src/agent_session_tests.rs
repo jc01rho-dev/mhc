@@ -22549,6 +22549,7 @@ async fn tracked_tool_call_work_holds_the_terminal_record_until_it_settles() {
     let tracked = tokio::spawn(work.track(async move {
         let _ = work_rx.await;
     }));
+    let before_the_run = tokio::time::Instant::now();
     let prompt_session = session.clone();
     let prompt =
         tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
@@ -22564,20 +22565,52 @@ async fn tracked_tool_call_work_holds_the_terminal_record_until_it_settles() {
         .expect("prompt");
     let settle =
         std::time::Duration::from_millis(maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS);
-    let waiting_since = tokio::time::Instant::now();
     // Paused time moves only when every task is idle, so waking here means the ended run is parked
-    // on the tracked work, half way to the settle deadline, with its terminal record held back.
-    tokio::time::sleep(settle / 2).await;
+    // on the tracked work, at most half way to its settle deadline, with its terminal record held back.
+    tokio::time::sleep_until(before_the_run + settle / 2).await;
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["marker"]);
     work_tx.send(()).expect("tracked work still waiting");
     tracked.await.expect("tracked work");
-    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
-        .await
-        .expect("settle bounded");
-    assert!(tokio::time::Instant::now() < waiting_since + settle);
+    // The settle task the run's end started is ready now; a paused sleep resolves only once it ran.
+    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    assert!(tokio::time::Instant::now() < before_the_run + settle);
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tracked_tool_call_work_past_the_settle_deadline_lets_the_terminal_record_land() {
+    let (session, started_rx, release_tx, _dropped) = gated_tool_end_session();
+    let work = session
+        .extension_runner_snapshot()
+        .expect("bound runner")
+        .tool_call_work;
+    let _held = work.track(std::future::pending::<()>());
+    let settle =
+        std::time::Duration::from_millis(maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS);
+    // The run ends after this instant, so its settle deadline is at least `settle` past it.
+    let before_the_run = tokio::time::Instant::now();
+    let prompt_session = session.clone();
+    let prompt =
+        tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });
+    tokio::time::timeout(std::time::Duration::from_secs(30), started_rx)
+        .await
+        .expect("handler bounded")
+        .expect("handler started");
+    let _ = release_tx.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(30), prompt)
+        .await
+        .expect("run bounded")
+        .expect("prompt task")
+        .expect("prompt");
+    tokio::time::sleep_until(before_the_run + settle - std::time::Duration::from_millis(1)).await;
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker"]);
+    tokio::time::sleep(settle).await;
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
+    assert_eq!(work.pending(), 1);
 }
 
 #[tokio::test(start_paused = true)]

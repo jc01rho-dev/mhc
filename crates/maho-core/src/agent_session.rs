@@ -1258,8 +1258,10 @@ pub struct AgentSessionInner {
     /// without the runner lock (senpi#5470).
     tool_call_work: Mutex<Option<maho_ext_host::tool_call_work::ToolCallWork>>,
     /// A run ended with tool-call extension work still running: its terminal lifecycle record waits until
-    /// that work settles or the settle deadline passes (senpi#5470).
-    lifecycle_awaits_tool_call_work: AtomicBool,
+    /// that work settles or the settle deadline passes (senpi#5470). Holds the run's hold generation, 0 when
+    /// nothing is held, so a later run's hold is never released by an earlier run's settle.
+    lifecycle_awaits_tool_call_work: AtomicU64,
+    lifecycle_tool_call_work_generation: AtomicU64,
     boundary_context_changed: AtomicBool,
     /// Bumped each time a runner is installed, so a renderer snapshot keyed on it (with the
     /// runtime's tool generation) is rebuilt only when the bound runner or its tools change.
@@ -5150,7 +5152,8 @@ impl AgentSession {
                 state: Mutex::new(state),
                 extension_runner: tokio::sync::Mutex::new(None),
                 tool_call_work: Mutex::new(None),
-                lifecycle_awaits_tool_call_work: AtomicBool::new(false),
+                lifecycle_awaits_tool_call_work: AtomicU64::new(0),
+                lifecycle_tool_call_work_generation: AtomicU64::new(0),
                 boundary_context_changed: AtomicBool::new(false),
                 extension_runner_epoch: AtomicU64::new(0),
                 handler_turn_scope: Arc::new(AtomicU64::new(0)),
@@ -5860,11 +5863,7 @@ impl AgentSession {
 
             lock(&self.lifecycle).run_active = false;
             lock(&self.lifecycle_activity).clear();
-            let tool_call_work_pending = lock(&self.tool_call_work)
-                .as_ref()
-                .is_some_and(|work| work.pending() > 0);
-            self.lifecycle_awaits_tool_call_work
-                .store(tool_call_work_pending, Ordering::SeqCst);
+            self.hold_lifecycle_for_tool_call_work();
             let last = boundary
                 .messages
                 .iter()
@@ -6926,7 +6925,7 @@ impl AgentSession {
         waits["human"] = json!(human);
         let running = facts.running
             || self.external_admission.has_input_work()
-            || self.lifecycle_awaits_tool_call_work.load(Ordering::SeqCst);
+            || self.lifecycle_awaits_tool_call_work.load(Ordering::SeqCst) != 0;
         let own = children.reports().into_iter().find(|r| {
             r["childSessionId"] == self.session_id() && ledger.current["taskId"] == r["taskId"]
         });
@@ -24760,11 +24759,41 @@ impl AgentSession {
         // What extension work started inside this run's tool calls writes lands before its terminal record (senpi#5470).
         // The tracker is read from its own lock, never the runner lock: a tool_call approval wait may hold that
         // lock past the settle deadline.
+        // The run's end already started the settle that gates its terminal record and warns past the deadline;
+        // idle waits on the same work, bounded by the same deadline.
         let tool_call_work = lock(&self.tool_call_work).clone();
         if let Some(tool_call_work) = tool_call_work
             && tool_call_work.pending() > 0
         {
-            let logger = self.session_logger.clone();
+            tool_call_work
+                .settled(
+                    maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS,
+                    |_| {},
+                )
+                .await;
+        }
+    }
+
+    /// At a run's end, extension work started inside its tool calls still running holds the run's terminal
+    /// lifecycle record until it settles or the settle deadline passes, then the record lands (senpi#5470).
+    fn hold_lifecycle_for_tool_call_work(&self) {
+        let Some(tool_call_work) = lock(&self.tool_call_work)
+            .clone()
+            .filter(|work| work.pending() > 0)
+        else {
+            self.lifecycle_awaits_tool_call_work
+                .store(0, Ordering::SeqCst);
+            return;
+        };
+        let generation = self
+            .lifecycle_tool_call_work_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.lifecycle_awaits_tool_call_work
+            .store(generation, Ordering::SeqCst);
+        let session = self.clone();
+        tokio::spawn(async move {
+            let logger = session.session_logger.clone();
             tool_call_work
                 .settled(
                     maho_ext_host::tool_call_work::TOOL_CALL_WORK_SETTLE_MS,
@@ -24781,14 +24810,14 @@ impl AgentSession {
                     },
                 )
                 .await;
-        }
-        // The work settled or its deadline passed: the run's terminal record can land now.
-        if self
-            .lifecycle_awaits_tool_call_work
-            .swap(false, Ordering::SeqCst)
-        {
-            self.refresh_lifecycle();
-        }
+            if session
+                .lifecycle_awaits_tool_call_work
+                .compare_exchange(generation, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                session.refresh_lifecycle();
+            }
+        });
     }
 
     /// Emit a `session_shutdown` event through the bound extension runner.
