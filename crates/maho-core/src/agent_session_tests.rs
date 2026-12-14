@@ -3112,6 +3112,153 @@ fn keyed_test_session() -> AgentSession {
     session
 }
 
+/// senpi#7398/#3944 item 2: a held extension command leaves custody BEFORE it runs, so a release that already ran
+/// it never restores it and a newer Stop plus a second release cannot run it twice. The second take finds no held
+/// input at all: the command is gone from custody, not merely spent.
+#[tokio::test]
+async fn a_held_command_that_ran_leaves_custody_before_its_run() {
+    let session = test_session();
+    let ran = Arc::new(AtomicU64::new(0));
+    let counted = ran.clone();
+    let observer = session.clone();
+    let custody_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = custody_gone.clone();
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "held-command-once".into(),
+        source_info: empty_source_info(),
+        factory: Arc::new(move |api| {
+            // The factory is `Fn`, so each call must clone what the inner `move` closure takes (the idiom the
+            // neighbouring reload tests use).
+            let counted = counted.clone();
+            let observer = observer.clone();
+            let seen = seen.clone();
+            api.register_command(
+                "note",
+                Some("record a note".into()),
+                None,
+                Arc::new(move |_, _| {
+                    let counted = counted.clone();
+                    let observer = observer.clone();
+                    let seen = seen.clone();
+                    Box::pin(async move {
+                        seen.store(observer.held_inputs().is_empty(), Ordering::SeqCst);
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        test_extension_context(&session),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.set_extension_runner(runner).await;
+
+    session
+        .hold_input(json!({"inputId":"cmd-1","revision":0,"text":"/note once","prepare":true}))
+        .expect("hold the command");
+    let (first, first_ids) = session
+        .take_held_input_messages()
+        .await
+        .expect("first release");
+    assert!(
+        custody_gone.load(Ordering::SeqCst),
+        "the command was already out of custody while its handler ran"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "the held command ran once");
+    assert!(
+        first.is_empty() && first_ids.is_empty(),
+        "a command is not handed back as held input: {first_ids:?}"
+    );
+    assert!(
+        session.held_inputs().is_empty(),
+        "a command that ran leaves custody, so it cannot be restored"
+    );
+
+    // A second release (for example after a newer Stop) finds nothing to run again.
+    let (second, second_ids) = session
+        .take_held_input_messages()
+        .await
+        .expect("second release");
+    assert!(
+        second.is_empty() && second_ids.is_empty(),
+        "nothing is left to release: {second_ids:?}"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the held command is never run twice"
+    );
+}
+
+/// senpi#7398/#3944 item 2: a held command whose handler fails left custody all the same. The release that ran it
+/// reports the failure as an extension error, and no later release runs the command again.
+#[tokio::test]
+async fn a_held_command_that_failed_leaves_custody_and_is_not_run_again() {
+    let session = test_session();
+    let ran = Arc::new(AtomicU64::new(0));
+    let counted = ran.clone();
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "held-command-fails".into(),
+        source_info: empty_source_info(),
+        factory: Arc::new(move |api| {
+            let counted = counted.clone();
+            api.register_command(
+                "note",
+                Some("fail once".into()),
+                None,
+                Arc::new(move |_, _| {
+                    let counted = counted.clone();
+                    Box::pin(async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        Err(maho_ext_api::ExtensionFailure::from("handler refused"))
+                    })
+                }),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        test_extension_context(&session),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.set_extension_runner(runner).await;
+
+    session
+        .hold_input(json!({"inputId":"cmd-1","revision":0,"text":"/note once","prepare":true}))
+        .expect("hold the command");
+    session
+        .take_held_input_messages()
+        .await
+        .expect("first release");
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "the failing command ran once"
+    );
+    assert!(
+        session.held_inputs().is_empty(),
+        "a command that failed leaves custody too, so nothing restores it"
+    );
+    session
+        .take_held_input_messages()
+        .await
+        .expect("second release");
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        1,
+        "a failed held command is never run again"
+    );
+}
+
 #[tokio::test]
 async fn held_input_is_prepared_but_not_consumed_before_settlement() {
     let session = test_session();
