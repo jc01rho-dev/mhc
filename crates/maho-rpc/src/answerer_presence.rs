@@ -63,13 +63,36 @@ impl AnswererPresence {
             return;
         }
         state.absent = true;
+        state.cancel = Some(self.arm());
+    }
+
+    /// A prompt was just raised. While no answerer is attached and no grace is running - the last one already
+    /// settled the prompts raised before it - the new prompt gets a grace of its own, so it never waits forever.
+    pub fn raised(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.absent
+            || state
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| !cancel.is_finished())
+        {
+            return;
+        }
+        state.cancel = Some(self.arm());
+    }
+
+    /// Starts one grace; at its end every raised prompt is settled as unanswerable.
+    fn arm(&self) -> tokio::task::AbortHandle {
         let settle = self.settle_raised.clone();
         let deadline = tokio::time::Instant::now() + self.grace;
-        let handle = tokio::task::spawn(async move {
+        tokio::task::spawn(async move {
             tokio::time::sleep_until(deadline).await;
             settle();
-        });
-        state.cancel = Some(handle.abort_handle());
+        })
+        .abort_handle()
     }
 
     pub fn dispose(&self) {
@@ -132,6 +155,44 @@ mod tests {
         presence.set(false);
         presence.set(true);
         assert_eq!(presence.answerer(), None);
+        tokio::time::advance(Duration::from_millis(60_000)).await;
+        assert_eq!(settled.load(Ordering::SeqCst), 2);
+    }
+
+    /// senpi#7572 review: a prompt raised after the grace already ran out (still no answerer) gets a grace of its
+    /// own instead of waiting forever; one raised while a grace runs shares it, and none is armed while an answerer
+    /// is attached. The clock is tokio's paused clock, advanced by hand.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_raised_after_the_grace_ran_out_gets_its_own_grace() {
+        let settled = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = settled.clone();
+        let settled_event = std::sync::Arc::new(tokio::sync::Notify::new());
+        let notify = settled_event.clone();
+        let presence = AnswererPresence::with_grace(
+            std::sync::Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                notify.notify_one();
+            }),
+            Duration::from_millis(30_000),
+        );
+        presence.raised();
+        tokio::time::advance(Duration::from_millis(60_000)).await;
+        assert_eq!(settled.load(Ordering::SeqCst), 0, "an answerer is attached");
+        presence.set(false);
+        tokio::time::advance(Duration::from_millis(30_000)).await;
+        settled_event.notified().await;
+        assert_eq!(settled.load(Ordering::SeqCst), 1);
+        presence.raised();
+        presence.raised();
+        tokio::time::advance(Duration::from_millis(29_999)).await;
+        assert_eq!(settled.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settled_event.notified().await;
+        assert_eq!(
+            settled.load(Ordering::SeqCst),
+            2,
+            "one grace for both prompts"
+        );
         tokio::time::advance(Duration::from_millis(60_000)).await;
         assert_eq!(settled.load(Ordering::SeqCst), 2);
     }

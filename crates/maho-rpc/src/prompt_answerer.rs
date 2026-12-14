@@ -55,8 +55,9 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Default)]
 pub struct PromptAnswerers {
     runs: Mutex<HashMap<String, Run>>,
-    /// A key minted at the opener's attach, held until that open's reply takes it; never serialized.
-    minted: Mutex<HashMap<String, String>>,
+    /// A key minted at the opener's attach with the opener it belongs to, held until that opener's reply takes it;
+    /// never serialized.
+    minted: Mutex<HashMap<String, (String, String)>>,
 }
 
 impl PromptAnswerers {
@@ -65,9 +66,23 @@ impl PromptAnswerers {
         lock(&self.minted).contains_key(session_id)
     }
 
-    /// The key minted for this run, handed to its open's reply once.
-    pub fn take_minted(&self, session_id: &str) -> Option<String> {
-        lock(&self.minted).remove(session_id)
+    /// The key minted for this run, handed once to the reply of the open that minted it: only the opener's
+    /// connection takes it, so another client attaching meanwhile never receives it.
+    pub fn take_minted(&self, session_id: &str, connection: Option<&str>) -> Option<String> {
+        let mut minted = lock(&self.minted);
+        let opener = connection.unwrap_or(SOLE_CLIENT);
+        if minted
+            .get(session_id)
+            .is_none_or(|(minted_for, _)| minted_for != opener)
+        {
+            return None;
+        }
+        minted.remove(session_id).map(|(_, key)| key)
+    }
+
+    /// The open that minted this run's key failed, so its reply is never sent: the key goes with it.
+    pub fn discard_minted(&self, session_id: &str) {
+        lock(&self.minted).remove(session_id);
     }
 
     /// A new run of `session_id`, opened by `opener`. Returns the run's key, which only the opener's reply carries,
@@ -91,12 +106,17 @@ impl PromptAnswerers {
                 unavailable: None,
             },
         );
-        lock(&self.minted).insert(session_id.to_owned(), key.clone());
+        lock(&self.minted).insert(
+            session_id.to_owned(),
+            (opener.unwrap_or(SOLE_CLIENT).to_owned(), key.clone()),
+        );
         Some(key)
     }
 
     /// A run that asked for the rule, reopened by the host after a handover: no key exists, so no client answers it.
     pub fn open_after_handover(&self, session_id: &str) {
+        // The host's own reopen discards any key its open minted: no client may take it.
+        lock(&self.minted).remove(session_id);
         lock(&self.runs).insert(
             session_id.to_owned(),
             Run {
@@ -203,6 +223,45 @@ impl PromptAnswerers {
     }
 }
 
+/// senpi#7572 `answererGate`: the refusal of an answer that is not this run's designated answerer's. It is
+/// acknowledged under the answer frame's own `id`, string or number, so the sender matches it as it matches any
+/// answer; the prompt stays pending.
+pub fn answerer_refusal(
+    command: &serde_json::Value,
+    session_id: &str,
+    unavailable: Option<AnswererUnavailable>,
+) -> serde_json::Value {
+    let handover = unavailable == Some(AnswererUnavailable::HostHandover);
+    let mut refusal = serde_json::json!({
+        "type":"response",
+        "command":command["type"].as_str().unwrap_or_default(),
+        "success":false,
+        "error":RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
+        "errorCode":RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
+        "errorData":{
+            "reason": if handover { "host_handover" } else { "not_answerer" },
+            "detail": if handover {
+                "the host reopened this run after a handover, so no client holds its key"
+            } else {
+                "only this run's designated answerer answers its prompts"
+            },
+            "action": if handover {
+                "close_session and open_session again to take a new answerKey"
+            } else {
+                "answer from the client that opened the run, or attach_session with its answerKey"
+            },
+        },
+        "sessionId": session_id,
+    });
+    if let Some(id) = command
+        .get("id")
+        .filter(|id| id.is_string() || id.is_number())
+    {
+        refusal["id"] = id.clone();
+    }
+    refusal
+}
+
 fn base64_url(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -278,8 +337,51 @@ mod tests {
         assert!(answerers.is_answerer("s", Some("other"), true));
         assert_eq!(answerers.forget_connection("opener"), vec!["s"]);
         assert!(!answerers.is_answerer("s", Some("opener"), true));
-        assert_eq!(answerers.take_minted("s").as_deref(), Some(key.as_str()));
-        assert_eq!(answerers.take_minted("s"), None);
+        // The key goes only to the reply of the open that minted it, once.
+        assert_eq!(answerers.take_minted("s", Some("other")), None);
+        assert_eq!(
+            answerers.take_minted("s", Some("opener")).as_deref(),
+            Some(key.as_str())
+        );
+        assert_eq!(answerers.take_minted("s", Some("opener")), None);
+    }
+
+    /// senpi#7572 review: a minted key is never left for a later attacher - not after the open failed, not after
+    /// the host's own handover reopen.
+    #[test]
+    fn a_minted_key_is_dropped_when_its_open_never_answers() {
+        let answerers = PromptAnswerers::default();
+        answerers.open("s", Some("opener"), true).expect("key");
+        answerers.discard_minted("s");
+        assert!(!answerers.has_minted("s"));
+        assert_eq!(answerers.take_minted("s", Some("opener")), None);
+        answerers.open("h", None, true).expect("key");
+        answerers.open_after_handover("h");
+        assert!(!answerers.has_minted("h"));
+        assert_eq!(answerers.take_minted("h", None), None);
+    }
+
+    /// The refusal echoes the answer frame's own id, string or number.
+    #[test]
+    fn a_refused_answer_is_acknowledged_under_its_own_id() {
+        for id in [serde_json::json!("frame-1"), serde_json::json!(7)] {
+            let refusal = answerer_refusal(
+                &serde_json::json!({"type":"extension_ui_response","id":id}),
+                "s",
+                None,
+            );
+            assert_eq!(refusal["id"], id);
+            assert_eq!(refusal["errorCode"], RPC_ERROR_PROMPT_ANSWERER_REQUIRED);
+            assert_eq!(refusal["errorData"]["reason"], "not_answerer");
+        }
+        let handover = answerer_refusal(
+            &serde_json::json!({"type":"extension_ui_progress"}),
+            "s",
+            Some(AnswererUnavailable::HostHandover),
+        );
+        assert!(handover.get("id").is_none());
+        assert_eq!(handover["command"], "extension_ui_progress");
+        assert_eq!(handover["errorData"]["reason"], "host_handover");
     }
 
     #[test]
