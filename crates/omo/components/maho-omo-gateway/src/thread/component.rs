@@ -728,14 +728,16 @@ mod tests {
     use super::*;
 
     /// A component over a throwaway store: its `tools` is the list both registration paths
-    /// (`register_session_tools` here and `native.rs`) draw from.
-    fn component() -> GatewayThreadComponent {
+    /// (`register_session_tools` here and `native.rs`) draw from. The store's temp dir is
+    /// returned alongside so the caller keeps it alive for the component's whole life — a
+    /// dropped TempDir would delete the store directory under the live component.
+    fn component() -> (tempfile::TempDir, GatewayThreadComponent) {
+        // A store directory unique to this call: parallel tests share one process, so a pid-only
+        // name would still collide their SQLite files into DatabaseBusy errors on macOS.
+        let store_dir = tempfile::tempdir().expect("store dir");
         let store: Arc<dyn GatewayStoreApi> = super::super::store::create_gateway_store(
             super::super::store::GatewayStoreOptions::new(
-                std::env::temp_dir()
-                    .join("maho-component-test")
-                    .to_string_lossy()
-                    .into_owned(),
+                store_dir.path().to_string_lossy().into_owned(),
             ),
         )
         .expect("store");
@@ -751,7 +753,7 @@ mod tests {
             reserve_turns_through: None,
             list_admitted_deliveries: Arc::new(super::super::types::AdmissionLedger::default),
         };
-        create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
+        let built = create_gateway_thread_component(Arc::new(GatewayThreadComponentOptions {
             store,
             runtime,
             durable_id: "receiver".into(),
@@ -788,12 +790,13 @@ mod tests {
             installed_engine_version: None,
             remote_thread_port: None,
             admit_intake: None,
-        }))
+        }));
+        (store_dir, built)
     }
 
     #[test]
     fn the_tool_set_covers_send_and_control_and_no_binding_tool_is_reachable() {
-        let component = component();
+        let (_store_dir, component) = component();
         let names: Vec<&str> = component
             .tools
             .iter()
@@ -843,7 +846,7 @@ mod tests {
     /// survive in the tool surface, so a stale description cannot advertise a call that no longer runs.
     #[test]
     fn the_legacy_thread_binding_tools_are_absent_from_the_registered_tool_set() {
-        let component = component();
+        let (_store_dir, component) = component();
         for legacy in [
             "thread_report",
             "thread_bind",

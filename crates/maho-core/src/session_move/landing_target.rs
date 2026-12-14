@@ -148,6 +148,10 @@ mod tests {
             ));
         }
         let other_case = root.path().join("notes").join("session.jsonl");
+        // On a case-folding file system `notes` is the same directory as `Notes`, so the recorded and
+        // asked spellings name one folder; the strict-probe refusal below is only meaningful where they
+        // are apart. Gate it the same way the Linux probe test above does.
+        let case_apart = !other_case.parent().expect("parent").exists();
         let folding = NameFolding {
             letter_case: true,
             unicode_form: false,
@@ -158,14 +162,20 @@ mod tests {
             &other_case.to_string_lossy(),
             &probe
         ));
-        let strict = |_folder: &Path| NameFolding {
-            letter_case: false,
-            unicode_form: false,
-        };
-        assert!(!same_landing_target(
-            &recorded.to_string_lossy(),
-            &other_case.to_string_lossy(),
-            &strict
-        ));
+        if case_apart {
+            let strict = |_folder: &Path| NameFolding {
+                letter_case: false,
+                unicode_form: false,
+            };
+            assert!(!same_landing_target(
+                &recorded.to_string_lossy(),
+                &other_case.to_string_lossy(),
+                &strict
+            ));
+        } else {
+            eprintln!(
+                "landing_target: strict case refusal not exercised (case-folding file system)"
+            );
+        }
     }
 }

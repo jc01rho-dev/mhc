@@ -768,6 +768,7 @@ impl ExtensionContextActions for ContextSessionManager {
                         event: "user_activity".into(),
                         error: panic_message(payload.as_ref()),
                         stack: None,
+                        user_facing: None,
                     });
                 }
             }));
@@ -1734,6 +1735,7 @@ impl ExtensionRunner {
             event: kind.as_str().into(),
             error: handler_budget::stopped_handler_error(verdict, budget),
             stack: None,
+            user_facing: None,
         });
     }
     pub fn set_shutdown_quit_budget_resolver(
@@ -1790,12 +1792,7 @@ impl ExtensionRunner {
         self.errors.push(error);
     }
     fn report(&mut self, path: &str, kind: EventKind, error: ExtensionFailure) {
-        self.emit_error(ExtensionError {
-            extension_path: path.into(),
-            event: kind.as_str().into(),
-            error: error.message,
-            stack: error.stack,
-        });
+        self.emit_error(ExtensionError::from_failure(path, kind.as_str(), &error));
     }
     pub fn has_handlers(&self, kind: EventKind) -> bool {
         self.extensions.iter().any(|e| {
@@ -2612,12 +2609,11 @@ impl ExtensionRunner {
                 .run_shutdown(&path, &mut event, &context, &handler, false)
                 .await
             {
-                failures.push(ExtensionError {
-                    extension_path: path.clone(),
-                    event: kind.as_str().into(),
-                    error: error.message.clone(),
-                    stack: error.stack.clone(),
-                });
+                failures.push(ExtensionError::from_failure(
+                    path.clone(),
+                    kind.as_str(),
+                    &error,
+                ));
                 self.report(&path, kind, error);
             }
         }
@@ -3135,6 +3131,7 @@ impl ExtensionRunner {
     ) -> Result<DiscoveredResources, ExtensionFailure> {
         self.runtime.assert_active()?;
         let mut combined = DiscoveredResources::default();
+        let mut allow_list: Option<Vec<String>> = None;
         for (path, handler) in self.handlers(EventKind::ResourcesDiscover) {
             let mut event = ExtensionEvent::ResourcesDiscover(ResourcesDiscoverEvent {
                 cwd: cwd.clone(),
@@ -3158,12 +3155,18 @@ impl ExtensionRunner {
                     combined.prompt_paths.extend(convert(next.prompt_paths));
                     combined.theme_paths.extend(convert(next.theme_paths));
                     combined.hook_paths.extend(convert(next.hook_paths));
+                    // Every list narrows the set (senpi#7777), so a later handler can only take skills away.
+                    if let Some(next_list) = next.skill_allow_list {
+                        allow_list =
+                            Some(narrow_skill_allow_list(allow_list.as_deref(), &next_list));
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => self.report(&path, EventKind::ResourcesDiscover, error),
             }
             self.runtime.assert_active()?;
         }
+        combined.skill_allow_list = allow_list;
         Ok(combined)
     }
     pub async fn emit_user_bash(
@@ -3370,6 +3373,7 @@ impl ExtensionRunner {
                         event: EventKind::ToolResult.as_str().into(),
                         error: message,
                         stack: None,
+                        user_facing: None,
                     });
                     continue;
                 }
@@ -3514,20 +3518,6 @@ async fn run_shutdown_handler(
     }
 }
 
-pub fn format_extension_error_headline(error: &ExtensionError) -> String {
-    let path = sanitize_terminal(&error.extension_path);
-    let event = sanitize_terminal(&error.event);
-    let body = sanitize_terminal(&error.error);
-    if path == RUNTIME_EXTENSION_PATH {
-        if event.is_empty() {
-            format!("Runtime error: {body}")
-        } else {
-            format!("Runtime error ({event}): {body}")
-        }
-    } else {
-        format!("Extension \"{path}\" error: {body}")
-    }
-}
 fn sanitize_terminal(text: &str) -> String {
     let mut output = String::new();
     let mut chars = text.chars().peekable();

@@ -698,6 +698,14 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     pub fn account_error(&mut self, provider: &str) -> Option<String> {
         self.unusable().account_error(provider)
     }
+    /// senpi `accountResetAt`: the wall-clock instant the provider said its account limit resets;
+    /// `None` when the hold's length was a guessed default (senpi#7870).
+    pub fn account_reset_at(&mut self, provider: &str) -> Option<f64> {
+        let now = self.unusable().now();
+        self.unusable()
+            .spent_accounts()
+            .account_reset_at(provider, now)
+    }
     /// senpi `isSpent`: whether `model`'s account, or the upstream serving it, is held (senpi#4577).
     pub fn is_spent(&mut self, model: &Model) -> bool {
         self.unusable().is_spent(model)

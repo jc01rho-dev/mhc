@@ -8,6 +8,14 @@ inputs:
     description: Whether to save the Cargo cache on main (false for non-writer shards sharing a cache-key).
     required: false
     default: "true"
+  need-senpi:
+    description: Whether to restore the pinned senpi checkout and install bun for it. Only jobs that run tests need it; compile-only jobs (build, clippy) skip it.
+    required: false
+    default: "true"
+  need-search-tools:
+    description: Whether to install Node and the rg/fd/ast-grep executables. Only jobs that run tests need them; compile-only jobs skip it.
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -45,13 +53,16 @@ runs:
         "$RUNNER_TEMP/protoc/bin/protoc" --version
 
     - uses: oven-sh/setup-bun@v2
+      if: inputs.need-senpi == 'true'
 
     - uses: actions/setup-node@v7
+      if: inputs.need-search-tools == 'true'
       with:
         node-version: "24"
 
     # Grep, find and ast-grep tests drive the real rg / fd / sg executables.
     - name: search tools
+      if: inputs.need-search-tools == 'true'
       shell: bash
       run: |
         case "$RUNNER_OS" in
@@ -77,6 +88,7 @@ runs:
     # Restore-only off main: every verify/* branch is unique, so a cache saved there is never read
     # again and only evicts main's Rust caches under the 10 GB repository cap.
     - name: restore senpi checkout
+      if: inputs.need-senpi == 'true'
       id: senpi-cache
       uses: actions/cache/restore@v6
       with:
@@ -84,7 +96,7 @@ runs:
         key: senpi-${{ env.SENPI_PIN }}
 
     - name: pinned senpi checkout
-      if: steps.senpi-cache.outputs.cache-hit != 'true'
+      if: inputs.need-senpi == 'true' && steps.senpi-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         git init -q ~/code/senpi
@@ -94,13 +106,14 @@ runs:
         cd ~/code/senpi && bun install --frozen-lockfile --ignore-scripts
 
     - name: save senpi checkout
-      if: steps.senpi-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      if: inputs.need-senpi == 'true' && steps.senpi-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
       uses: actions/cache/save@v6
       with:
         path: ~/code/senpi
         key: senpi-${{ env.SENPI_PIN }}
 
     - name: git identity for tests
+      if: inputs.need-senpi == 'true'
       shell: bash
       run: |
         git config --global user.name ci
