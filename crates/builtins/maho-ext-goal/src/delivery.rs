@@ -97,12 +97,22 @@ impl GoalDelivery {
     }
     /// senpi `resumeProviderRetryAfterRestart` (senpi#7449): a restart reopened a goal whose newest run ended on a
     /// provider error, so the goal waits out that run's retry backoff instead of asking the provider again during
-    /// start. Answers whether it re-armed one.
+    /// start. Answers whether it re-armed one. Mirrors the upstream guard: only a startup or resume with engine
+    /// turns not held re-arms; held turns ask nothing anyway and keep the held wake the queue path records
+    /// (senpi#3853), and a fork keeps its immediate re-check.
     async fn resume_provider_retry_after_restart(
         &self,
         ctx: &ExtensionContext,
         goal: &Goal,
+        reason: maho_ext_api::SessionReason,
     ) -> Result<bool, ExtensionFailure> {
+        if !matches!(
+            reason,
+            maho_ext_api::SessionReason::Startup | maho_ext_api::SessionReason::Resume
+        ) || ctx.engine_turns_held()?
+        {
+            return Ok(false);
+        }
         let branch = ctx.session_manager.get_branch();
         // `failure` the helper maps a poison error to an `ExtensionFailure`; the trailing failure is named
         // distinctly so the helper cannot be shadowed by it.
@@ -611,7 +621,10 @@ impl GoalDelivery {
                             if trailing.counted >= GOAL_CONTINUATION_CAP {
                                 self.runtime.arm_suppressed_load_resume().await;
                                 ctx.ui.notify(&format!("Goal auto-continuation suppressed for this resumed session ({} historical continuations). Send a message to resume.", trailing.counted), maho_ext_api::NotificationType::Info);
-                            } else if self.resume_provider_retry_after_restart(ctx, goal).await? {
+                            } else if self
+                                .resume_provider_retry_after_restart(ctx, goal, start.reason)
+                                .await?
+                            {
                                 // senpi#7449: the newest run ended on a provider error, so the goal waits out the
                                 // backoff the failed run had earned instead of asking the provider again at once.
                             } else {
@@ -1881,7 +1894,7 @@ mod tests {
             harness.finish().await;
         }
 
-        #[tokio::test(start_paused = true)]
+        #[tokio::test]
         async fn held_limit_recheck_releases_without_counting_a_new_continuation() {
             let harness =
                 Reopen::start(wakes(2, &[Answer::RateLimit]), true, Some((Some(8), None))).await;
