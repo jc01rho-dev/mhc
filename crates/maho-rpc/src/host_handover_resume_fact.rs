@@ -135,7 +135,10 @@ pub fn read_tail_facts(session_path: &str, session_id: &str) -> std::io::Result<
                 Some(parsed) if parsed["sessionId"] == session_id => {
                     let newer = record
                         .as_ref()
-                        .map(|current| parsed["seq"].as_u64().unwrap_or(0) > current["seq"].as_u64().unwrap_or(0))
+                        .map(|current| {
+                            parsed["seq"].as_u64().unwrap_or(0)
+                                > current["seq"].as_u64().unwrap_or(0)
+                        })
                         .unwrap_or(true);
                     if newer {
                         record = Some(parsed);
@@ -198,9 +201,11 @@ pub fn loop_active(session_path: &str, session_id: &str) -> std::io::Result<bool
     let Some(dir) = Path::new(session_path).parent() else {
         return Ok(false);
     };
-    Ok(loop_entries(dir.join("extensions").join("loop"), session_id)?
-        .values()
-        .any(|entry| entry["phase"] != "ended"))
+    Ok(
+        loop_entries(dir.join("extensions").join("loop"), session_id)?
+            .values()
+            .any(|entry| entry["phase"] != "ended"),
+    )
 }
 
 fn loop_entries(base_dir: PathBuf, session_id: &str) -> std::io::Result<BTreeMap<String, Value>> {
@@ -237,7 +242,8 @@ fn sidecar_file_path(base_dir: &Path, session_id: &str) -> PathBuf {
 /// The sessions the pending scheduled prompts belong to. A store with a record it cannot read cannot prove any
 /// session has none, so the whole listing is an error then.
 pub fn pending_prompt_sessions(agent_dir: &Path) -> Result<BTreeSet<String>, String> {
-    let listing = list_scheduled_jobs(&schedule_dir(agent_dir)).map_err(|error| format!("{error:?}"))?;
+    let listing =
+        list_scheduled_jobs(&schedule_dir(agent_dir)).map_err(|error| format!("{error:?}"))?;
     if let Some(invalid) = listing.invalid.first() {
         return Err(format!(
             "unreadable scheduled prompt {}: {}",
@@ -284,7 +290,11 @@ impl ParkClassifier {
         verdict
     }
 
-    fn classify_fresh(&mut self, session_path: &str, session_id: Option<&str>) -> ParkClassification {
+    fn classify_fresh(
+        &mut self,
+        session_path: &str,
+        session_id: Option<&str>,
+    ) -> ParkClassification {
         let Some(session_id) = session_id else {
             return ParkClassification::Unclassified(format!("no session id for {session_path}"));
         };

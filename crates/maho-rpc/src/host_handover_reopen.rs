@@ -179,7 +179,9 @@ pub async fn reopen_handover_parked_sessions(
             .cloned();
         match dir {
             Some(dir) => crate::host_handover_resume_fact::ParkClassifier::new(&dir),
-            None => crate::host_handover_resume_fact::ParkClassifier::new(std::path::Path::new("/")),
+            None => {
+                crate::host_handover_resume_fact::ParkClassifier::new(std::path::Path::new("/"))
+            }
         }
     };
     let report = |pending: usize| {
@@ -212,7 +214,12 @@ pub async fn reopen_handover_parked_sessions(
             return;
         }
         let parked = inherited_parks(store, holder).await;
-        report(parked.iter().filter(|entry| entry.live == Some(true)).count());
+        report(
+            parked
+                .iter()
+                .filter(|entry| entry.live == Some(true))
+                .count(),
+        );
         for entry in parked {
             saw_any_park = true;
             // senpi#7577: a retired session is never restored - its park is cleared instead of reopened. A
