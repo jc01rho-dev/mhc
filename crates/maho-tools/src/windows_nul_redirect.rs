@@ -105,10 +105,7 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
                 i += 2;
                 continue;
             }
-            if ch == '$'
-                && chars.get(i + 1) == Some(&'(')
-                && chars.get(i + 2) == Some(&'(')
-            {
+            if ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') {
                 arithmetic_depth += 1;
                 paren_stack.push(true);
                 last_close_was_expansion = false;
@@ -302,7 +299,7 @@ mod tests {
             "cat <<EOF\n2>nul\nEOF",
             // Arithmetic and conditional contexts compare with `>`, they do not redirect.
             "echo $((a > nul))",
-            "echo $(( $((2)) > nul ))",,
+            "echo $(( $((2)) > nul ))",
             "((a > nul)) && echo yes",
             "[[ $a > nul ]] && echo yes",
         ] {
