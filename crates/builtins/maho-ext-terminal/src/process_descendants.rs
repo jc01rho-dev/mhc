@@ -1,4 +1,4 @@
-//! Port of senpi `packages/pty/src/process-descendants.ts` (senpi#7863).
+//! Port of senpi `packages/pty/src/process-descendants.ts` (senpi#7863, c8f39c79eb).
 //!
 //! A stop must reach the whole command tree, not only its process group: a child that left the group (`setsid`, a
 //! daemon, `timeout` calling setpgid) is still found through its parent chain. The snapshot is taken while the root is
@@ -19,8 +19,9 @@ pub const DESCENDANT_SNAPSHOT_TIMEOUT_MS: u64 = 1500;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessRow {
     pub ppid: u32,
-    /// The start instant as the OS reports it (Linux clock ticks since boot, `ps lstart` elsewhere).
-    pub start: String,
+    /// Start instant as a comparable number (Linux: clock ticks since boot; elsewhere: `ps` lstart as epoch ms),
+    /// or `None` when it could not be read. pid + start is identity; an unknown start never matches.
+    pub start: Option<u64>,
 }
 
 pub type ProcessTable = BTreeMap<u32, ProcessRow>;
@@ -28,7 +29,7 @@ pub type ProcessTable = BTreeMap<u32, ProcessRow>;
 /// Every process below `root_pid` at one instant, keyed by pid with its start instant.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DescendantSnapshot {
-    pub pids: BTreeMap<u32, String>,
+    pub pids: BTreeMap<u32, u64>,
 }
 
 /// The whole process table, or `None` when it cannot be read within `timeout_ms`.
@@ -64,19 +65,11 @@ fn read_linux_table() -> std::io::Result<ProcessTable> {
             continue;
         };
         let fields: Vec<&str> = after_comm.split_whitespace().collect();
-        let (Some(ppid), Some(start)) = (
-            fields.get(1).and_then(|ppid| ppid.parse::<u32>().ok()),
-            fields.get(19),
-        ) else {
+        let Some(ppid) = fields.get(1).and_then(|ppid| ppid.parse::<u32>().ok()) else {
             continue;
         };
-        table.insert(
-            pid,
-            ProcessRow {
-                ppid,
-                start: (*start).to_owned(),
-            },
-        );
+        let start = fields.get(19).and_then(|start| start.parse::<u64>().ok());
+        table.insert(pid, ProcessRow { ppid, start });
     }
     Ok(table)
 }
@@ -115,19 +108,103 @@ fn read_ps_table(timeout_ms: u64) -> Option<ProcessTable> {
         let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
             continue;
         };
-        let start = parts.collect::<Vec<_>>().join(" ");
+        let start_text = parts.collect::<Vec<_>>().join(" ");
+        let start = parse_lstart_epoch_ms(&start_text);
         table.insert(pid, ProcessRow { ppid, start });
     }
     Some(table)
 }
 
-/// Snapshot the descendants of a live `root_pid`; `None` when the table read failed or ran past `timeout_ms`.
+/// Parse `ps lstart` (C locale, e.g. `Mon Nov 30 12:18:26 2026`) to epoch milliseconds.
+#[cfg(not(target_os = "linux"))]
+fn parse_lstart_epoch_ms(text: &str) -> Option<u64> {
+    // Format: "Dow Mon DD HH:MM:SS YYYY"
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let month = match parts[1] {
+        "Jan" => 1u32,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let day: u32 = parts[2].parse().ok()?;
+    let mut time = parts[3].split(':');
+    let hour: u32 = time.next()?.parse().ok()?;
+    let minute: u32 = time.next()?.parse().ok()?;
+    let second: u32 = time.next()?.parse().ok()?;
+    let year: i32 = parts[4].parse().ok()?;
+    // Days before each month (non-leap).
+    const DAYS_BEFORE: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let mut yday = DAYS_BEFORE[(month - 1) as usize] + day - 1;
+    if is_leap && month > 2 {
+        yday += 1;
+    }
+    // Days from 1970-01-01 to year-01-01.
+    let mut days: i64 = 0;
+    let mut y = 1970i32;
+    while y < year {
+        days += if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+            366
+        } else {
+            365
+        };
+        y += 1;
+    }
+    while y > year {
+        y -= 1;
+        days -= if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+            366
+        } else {
+            365
+        };
+    }
+    days += i64::from(yday);
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second);
+    if secs < 0 {
+        return None;
+    }
+    Some((secs as u64) * 1000)
+}
+
+/// pid 1, this process and every ancestor of it: never a target, whatever ppid the table claims for them.
+fn protected_pids(table: &ProcessTable) -> std::collections::BTreeSet<u32> {
+    let mut protected = std::collections::BTreeSet::from([1_u32, std::process::id()]);
+    let mut pid = table
+        .get(&std::process::id())
+        .and_then(|row| Some(row.ppid));
+    while let Some(ppid) = pid {
+        if !protected.insert(ppid) {
+            break;
+        }
+        pid = table.get(&ppid).map(|row| row.ppid);
+    }
+    protected
+}
+
+/// Snapshot the descendants of a live `root_pid`; `None` when the table read failed, ran past `timeout_ms`, or has no
+/// start instant for the root. A row is a descendant only when it is not protected (pid 1, this process, its
+/// ancestors) and started no earlier than the root: a "child" older than its root is a reused pid, and its subtree is
+/// skipped with it. A row with an unknown start instant is skipped the same way.
 pub fn snapshot_descendants(root_pid: u32, timeout_ms: u64) -> Option<DescendantSnapshot> {
     snapshot_descendants_in(&read_process_table(timeout_ms)?, root_pid)
 }
 
 /// [`snapshot_descendants`] against a table the caller already read.
 pub fn snapshot_descendants_in(table: &ProcessTable, root_pid: u32) -> Option<DescendantSnapshot> {
+    let root_start = table.get(&root_pid)?.start?;
+    let excluded = protected_pids(table);
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (pid, row) in table {
         children.entry(row.ppid).or_default().push(*pid);
@@ -136,13 +213,20 @@ pub fn snapshot_descendants_in(table: &ProcessTable, root_pid: u32) -> Option<De
     let mut queue = vec![root_pid];
     while let Some(parent) = queue.pop() {
         for pid in children.get(&parent).into_iter().flatten() {
-            if *pid == root_pid || pids.contains_key(pid) {
-                continue;
-            }
             let Some(row) = table.get(pid) else {
                 continue;
             };
-            pids.insert(*pid, row.start.clone());
+            let Some(start) = row.start else {
+                continue;
+            };
+            if start < root_start
+                || excluded.contains(pid)
+                || *pid == root_pid
+                || pids.contains_key(pid)
+            {
+                continue;
+            }
+            pids.insert(*pid, start);
             queue.push(*pid);
         }
     }
@@ -185,7 +269,7 @@ pub fn signal_surviving_descendants(snapshot: &DescendantSnapshot, signal: &str,
         return;
     };
     for (pid, start) in &snapshot.pids {
-        if table.get(pid).is_some_and(|row| row.start == *start) {
+        if table.get(pid).is_some_and(|row| row.start == Some(*start)) {
             signal_pid(*pid, signal);
         }
     }
@@ -195,14 +279,14 @@ pub fn signal_surviving_descendants(snapshot: &DescendantSnapshot, signal: &str,
 mod tests {
     use super::*;
 
-    fn table(rows: &[(u32, u32, &str)]) -> ProcessTable {
+    fn table(rows: &[(u32, u32, Option<u64>)]) -> ProcessTable {
         rows.iter()
             .map(|(pid, ppid, start)| {
                 (
                     *pid,
                     ProcessRow {
                         ppid: *ppid,
-                        start: (*start).to_owned(),
+                        start: *start,
                     },
                 )
             })
@@ -213,25 +297,51 @@ mod tests {
     fn descendants_are_found_through_the_parent_chain_not_the_process_group() {
         // 100 is the shell; 200 left the group but still names 100 as its parent; 300 is a grandchild.
         let table = table(&[
-            (1, 0, "1"),
-            (100, 1, "10"),
-            (200, 100, "20"),
-            (300, 200, "30"),
-            (400, 1, "40"),
+            (1, 0, Some(1)),
+            (100, 1, Some(10)),
+            (200, 100, Some(20)),
+            (300, 200, Some(30)),
+            (400, 1, Some(40)),
         ]);
         let snapshot = snapshot_descendants_in(&table, 100).expect("snapshot");
         assert_eq!(
             snapshot.pids.keys().copied().collect::<Vec<_>>(),
             [200, 300]
         );
-        assert_eq!(snapshot.pids.get(&200).map(String::as_str), Some("20"));
+        assert_eq!(snapshot.pids.get(&200).copied(), Some(20));
     }
 
     #[test]
     fn a_pid_that_names_itself_a_child_of_the_root_is_never_signalled_twice() {
-        let table = table(&[(100, 100, "10")]);
+        let table = table(&[(100, 100, Some(10))]);
         let snapshot = snapshot_descendants_in(&table, 100).expect("snapshot");
         assert!(snapshot.pids.is_empty());
+    }
+
+    #[test]
+    fn protected_pids_and_older_or_unknown_rows_are_excluded() {
+        let self_pid = std::process::id();
+        let table = table(&[
+            (100, 1, Some(500)),
+            (101, 100, Some(600)),
+            (102, 101, Some(700)),
+            (103, 100, Some(400)), // older than root -> reused pid, skip with subtree
+            (104, 103, Some(800)),
+            (105, 100, None), // unknown start
+            (1, 100, Some(900)),
+            (self_pid, 100, Some(950)),
+        ]);
+        let snapshot = snapshot_descendants_in(&table, 100).expect("snapshot");
+        assert_eq!(
+            snapshot.pids.keys().copied().collect::<Vec<_>>(),
+            [101, 102]
+        );
+    }
+
+    #[test]
+    fn missing_root_start_means_no_snapshot() {
+        let table = table(&[(101, 100, Some(600))]);
+        assert!(snapshot_descendants_in(&table, 100).is_none());
     }
 
     #[test]

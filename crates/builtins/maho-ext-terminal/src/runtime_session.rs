@@ -803,8 +803,9 @@ impl TerminalRuntimeSession {
     /// they are provably the same processes.
     fn signal_tree(&mut self, signal: &str) -> Result<(), RuntimeError> {
         // Only an unsettled root is still unreaped, so only then does its pid still name the command's shell.
-        let snapshot = match (self.exited(), self.pid()) {
-            (Ok(false), Some(pid)) if !cfg!(windows) => {
+        let root_live = matches!(self.exited(), Ok(false));
+        let snapshot = match (root_live, self.pid()) {
+            (true, Some(pid)) if !cfg!(windows) => {
                 crate::process_descendants::snapshot_descendants(
                     pid,
                     crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
@@ -816,16 +817,27 @@ impl TerminalRuntimeSession {
         if let Some(snapshot) = &snapshot {
             crate::process_descendants::signal_descendants(snapshot, signal);
         }
-        if let Some(earlier) = self.signalled_descendants.take()
-            && Some(&earlier) != snapshot.as_ref()
+        let earlier = self.signalled_descendants.take();
+        if let Some(earlier) = &earlier
+            && Some(earlier) != snapshot.as_ref()
         {
             crate::process_descendants::signal_surviving_descendants(
-                &earlier,
+                earlier,
                 signal,
                 crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
             );
         }
-        self.signalled_descendants = snapshot;
+        if let Some(snapshot) = snapshot {
+            self.signalled_descendants = Some(snapshot);
+        } else if root_live {
+            if let Some(pid) = self.pid() {
+                maho_ext_api::diagnostic(&format!(
+                    "terminal: descendant snapshot unavailable for pid {pid}; signalled the process group only ({signal})"
+                ));
+            }
+            // Keep the earlier snapshot so a later kill can still reach any of those descendants that survived.
+            self.signalled_descendants = earlier;
+        }
         result
     }
     fn signal(&mut self, signal: &str) -> Result<(), RuntimeError> {
