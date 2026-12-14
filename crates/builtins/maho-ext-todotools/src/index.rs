@@ -158,11 +158,14 @@ impl maho_ext_api::Extension for NativeTodotoolsExtension {
             );
         }
         // senpi#7527 (ledger rows 243/244): the active mark follows the session's own liveness — a turn in flight or
-        // background work — never the stored list alone. Registered before the widget's first resync below, so that
-        // resync already reads the current answer.
-        for (event, working) in [
-            (maho_ext_api::EventKind::AgentStart, true),
-            (maho_ext_api::EventKind::AgentSettled, false),
+        // background work — never the stored list alone. The herdr pane report folds the same two signals
+        // (crates/builtins/maho-ext-herdr/src/reporter.rs: `kind == AgentStart || !ctx.is_idle()`), so both read one
+        // liveness answer and a child known only from its task record keeps the item active for both. `is_idle` is
+        // what sees that child: a task record leaves the session non-idle after `agent_settled`.
+        // Registered before the widget's first resync below, so that resync already reads the current answer.
+        for event in [
+            maho_ext_api::EventKind::AgentStart,
+            maho_ext_api::EventKind::AgentSettled,
         ] {
             let captured = accessors.clone();
             api.on(
@@ -170,6 +173,8 @@ impl maho_ext_api::Extension for NativeTodotoolsExtension {
                 std::sync::Arc::new(move |_, ctx| {
                     let captured = captured.clone();
                     Box::pin(async move {
+                        let working =
+                            event == maho_ext_api::EventKind::AgentStart || !ctx.is_idle();
                         captured.set_working(working, ctx);
                         Ok(maho_ext_api::EventResult::None)
                     })
