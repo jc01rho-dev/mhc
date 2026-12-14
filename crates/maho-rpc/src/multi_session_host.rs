@@ -12519,9 +12519,16 @@ mod tests {
         assert_eq!(opened["success"], true, "{opened}");
         assert!(opened["data"]["answerKey"].is_string(), "{opened}");
         let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        // The attach names the run's durable id, the identity `attach_session` checks.
+        let durable = core
+            .live_identity(&handle)
+            .await
+            .and_then(|(_, durable, _)| durable)
+            .expect("the run's durable id");
         core.handle(
             Some("x"),
-            &serde_json::json!({"id":"a","type":"attach_session","sessionId":handle}).to_string(),
+            &serde_json::json!({"id":"a","type":"attach_session","sessionId":handle,"durableSessionId":durable})
+                .to_string(),
         )
         .await
         .unwrap();
