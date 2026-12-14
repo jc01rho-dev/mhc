@@ -1,10 +1,7 @@
 //! Port of senpi mcp/modern/tools.ts: modern `tools/list` and `tools/call` result contracts.
 use super::{
     errors::{McpMrtrError, McpMrtrErrorCode},
-    tool_schema::{
-        McpToolSchemaError, SchemaErrorCode, compile_modern_schema,
-        has_supported_modern_tool_schemas,
-    },
+    tool_schema::{McpToolSchemaError, SchemaErrorCode, compile_modern_schema},
 };
 use crate::{errors::McpError, request_origin::McpRequestOptions, transport_sdk::McpClient};
 use serde_json::{Map, Value};
