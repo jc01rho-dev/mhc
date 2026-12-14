@@ -24094,7 +24094,17 @@ impl AgentSession {
         let tickets: Vec<String> = removed.iter().filter_map(message_ticket).collect();
         self.release_queued_deliveries(&tickets, "cleared");
         // A removed carrier is never written: every send waiting on it settles now as cleared (senpi#4106), unless
-        // its message is already in the transcript, where its own append settles it.
+        // its message is already in the transcript, where its own append settles it. Under a usage hold the carrier
+        // settles on the typed refusal instead of a bare clear, so a waiting sender is told why (senpi#6868).
+        let failure = refusal.map_or_else(
+            || {
+                crate::itemized_send::QueuedDeliveryCleared {
+                    item_ids: Vec::new(),
+                }
+                .to_string()
+            },
+            |refusal| refusal.message.clone(),
+        );
         for message in removed {
             let AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(custom)) =
                 message
@@ -24102,13 +24112,7 @@ impl AgentSession {
                 continue;
             };
             if !self.custom_message_is_appended(&custom) {
-                self.settle_queued_custom_receipt(
-                    &custom,
-                    Err(crate::itemized_send::QueuedDeliveryCleared {
-                        item_ids: Vec::new(),
-                    }
-                    .to_string()),
-                );
+                self.settle_queued_custom_receipt(&custom, Err(failure.clone()));
             }
         }
         self.external_admission.drop_queued();

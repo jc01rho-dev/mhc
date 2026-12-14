@@ -104,7 +104,9 @@ impl GoalDelivery {
         goal: &Goal,
     ) -> Result<bool, ExtensionFailure> {
         let branch = ctx.session_manager.get_branch();
-        let Some(failure) =
+        // `failure` the helper maps a poison error to an `ExtensionFailure`; the trailing failure is named
+        // distinctly so the helper cannot be shadowed by it.
+        let Some(trailing) =
             crate::session_start_continuation::read_trailing_provider_failure(&branch)
         else {
             return Ok(false);
@@ -115,7 +117,7 @@ impl GoalDelivery {
             .map_err(failure)?
             .resume_provider_retry_after_restart(
                 goal.clone(),
-                &failure,
+                &trailing,
                 ctx.session_manager.session_id(),
                 (self.now)(),
             );

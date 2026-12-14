@@ -520,7 +520,9 @@ impl SessionPendingInputs {
         let ids = client_message_ids.to_vec();
         let reason = reason.to_owned();
         let code = code.map(str::to_owned);
-        store
+        // The journal record lands before the native copies come out: if the write fails the inputs stay queued
+        // and the caller hears about it, rather than a refusal that never recorded.
+        match store
             .transaction(move |tx| async move {
                 let changes: Vec<PendingInputChange> = ids
                     .into_iter()
@@ -536,7 +538,10 @@ impl SessionPendingInputs {
                 Ok::<(), PendingInputError>(())
             })
             .await
-            .map_err(|error| error.to_string())?;
+        {
+            Ok(()) => {}
+            Err(error) => return Err(error.to_string()),
+        }
         remove_native();
         Ok(())
     }
