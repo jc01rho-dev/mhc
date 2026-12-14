@@ -380,6 +380,10 @@ fn paused_orphan_without_a_transcript_is_disposed() {
         .find(|outcome| outcome.task_id == "st_0000a001")
         .expect("outcome");
     assert_eq!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::Resumed
+    );
+    assert_eq!(
         outcome.reason.as_deref(),
         Some("non-revivable orphan disposed")
     );
@@ -510,4 +514,152 @@ fn legacy_sweep_claims_a_paused_process_orphan_then_parks_it_detached() {
         "{:?}",
         again.outcomes
     );
+}
+
+/// #12080: a run-paused child keeps its deadline: the local sweep parks it instead of
+/// losing it to a provisional exit. Upstream orders the pause ahead of provisional-exit
+/// loss (`lifecycle/reconcile.ts`): a run-paused child waits for its run's Resume, which
+/// restores it from its transcript, so a stale provisional exit cannot lose it first.
+#[test]
+fn local_sweep_parks_a_paused_orphan_with_a_provisional_exit_instead_of_losing_it() {
+    let temp = temp_store();
+    let registry = Arc::new(FakeRegistry::default());
+    let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
+    deps.signaller = Some(FakeSignaller::alive([]));
+    deps.respawn = Some(Arc::new(|_, _| {
+        panic!("a paused orphan must be parked, never revived")
+    }));
+    deps.reattach = Some(Arc::new(|_, _| panic!("paused child must not attach")));
+    let lifecycle = create_task_lifecycle(deps);
+    let seeded = seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000a003",
+            status: Some(TaskStatus::Paused),
+            ..Default::default()
+        },
+    );
+    let mut with_exit = seeded;
+    with_exit.provisional_exit = Some(crate::state::ProvisionalExit {
+        observed_at: iso(0),
+        run_epoch: 0,
+        code: Some(1),
+        signal: None,
+    });
+    temp.store.replace(&with_exit).expect("seed exit");
+    let directory =
+        crate::lifecycle::reconcile::child_session_dir(temp.store.state_dir(), "st_0000a003");
+    std::fs::create_dir_all(&directory).expect("sessions");
+    std::fs::write(directory.join("child.jsonl"), "{}\n").expect("transcript");
+
+    let result = lifecycle
+        .reconcile_on_session_start(Some("parent-1"))
+        .expect("reconcile");
+
+    let outcome = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.task_id == "st_0000a003")
+        .expect("outcome");
+    assert_eq!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::Deferred
+    );
+    assert_eq!(outcome.reason.as_deref(), Some("run_paused"));
+    let parked = temp
+        .store
+        .load("st_0000a003")
+        .expect("load")
+        .expect("child");
+    assert_eq!(parked.status, TaskStatus::Paused);
+    assert_eq!(parked.residency_state, ResidencyState::PersistedOnly);
+    assert_eq!(parked.host_pid, None);
+    assert_eq!(parked.residency_claim, None);
+    assert!(parked.provisional_exit.is_some());
+    assert!(!read_events(&temp.store, "st_0000a003").contains(&"reconcile_lost".into()));
+}
+
+/// pause -> resume -> reconcile: Unpause clears the stale provisional exit, so the resumed run
+/// is never settled as lost by a reconcile that observes the old exit afterwards.
+#[test]
+fn pause_then_resume_clears_the_provisional_exit_so_a_later_reconcile_does_not_lose_the_run() {
+    let temp = temp_store();
+    let seeded = seed_record(
+        &temp.store,
+        Seed {
+            task_id: "st_0000a004",
+            status: Some(TaskStatus::Paused),
+            ..Default::default()
+        },
+    );
+    let mut with_exit = seeded;
+    with_exit.provisional_exit = Some(crate::state::ProvisionalExit {
+        observed_at: iso(0),
+        run_epoch: 0,
+        code: Some(1),
+        signal: None,
+    });
+    temp.store.replace(&with_exit).expect("seed exit");
+
+    temp.store
+        .transition(
+            "st_0000a004",
+            &crate::state::TaskTransition::Unpause {
+                timestamp: iso(1_000_000),
+            },
+        )
+        .expect("unpause");
+    let resumed = temp
+        .store
+        .load("st_0000a004")
+        .expect("load")
+        .expect("resumed");
+    assert_eq!(resumed.status, TaskStatus::Running);
+    assert_eq!(resumed.provisional_exit, None);
+
+    let registry = Arc::new(FakeRegistry::default());
+    let mut deps = LifecycleDeps::new(temp.store.clone(), registry, default_settings());
+    deps.signaller = Some(FakeSignaller::alive([]));
+    // A resumed Running orphan is a legitimate reattach candidate (its transcript exists); the
+    // contract under test is that the stale exit does not settle it as lost. The reattach is
+    // made to fail retryably, which defers the run instead of losing it.
+    deps.respawn = Some(Arc::new(|_, _| crate::lifecycle::RespawnResult::Failed {
+        disposition: crate::lifecycle::port::RespawnDisposition::Retryable,
+        code: crate::lifecycle::port::RespawnFailureCode::SessionUnavailable,
+        reason: "session_unavailable".into(),
+    }));
+    deps.reattach = Some(Arc::new(|_, _| panic!("a resumed run must not reattach")));
+    let lifecycle = create_task_lifecycle(deps);
+    let directory =
+        crate::lifecycle::reconcile::child_session_dir(temp.store.state_dir(), "st_0000a004");
+    std::fs::create_dir_all(&directory).expect("sessions");
+    std::fs::write(directory.join("child.jsonl"), "{}\n").expect("transcript");
+    let result = lifecycle
+        .reconcile_on_session_start(Some("parent-1"))
+        .expect("reconcile");
+    let outcome = result
+        .outcomes
+        .iter()
+        .find(|outcome| outcome.task_id == "st_0000a004")
+        .expect("outcome");
+    assert_ne!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::Lost,
+        "{:?}",
+        outcome
+    );
+    assert_ne!(
+        outcome.kind,
+        crate::lifecycle::ReconcileOutcomeKind::LostAndTerminated,
+        "{:?}",
+        outcome
+    );
+    let after = temp
+        .store
+        .load("st_0000a004")
+        .expect("load")
+        .expect("child");
+    assert_eq!(after.status, TaskStatus::Running);
+    assert_eq!(after.provisional_exit, None);
+    assert!(!read_events(&temp.store, "st_0000a004").contains(&"reconcile_lost".into()));
 }

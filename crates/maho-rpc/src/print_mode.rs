@@ -13,6 +13,22 @@ pub struct PrintOutput {
     pub stderr: String,
     pub exit_code: i32,
 }
+/// senpi print-mode.ts `bindExtensions({ onError })` (senpi#4990): an extension failure as the same calm notice
+/// every surface shows, one `write` per notice, never the stack. The CLI passes the process stderr as `write`.
+pub fn extension_error_printer(
+    write: impl Fn(&str) + Send + Sync + 'static,
+) -> maho_core::agent_session::ExtensionErrorListener {
+    std::sync::Arc::new(move |error: &maho_ext_api::ExtensionError| {
+        use maho_core::extensions::error_notice::{
+            describe_extension_error, display_debug_log_path, extension_error_notice_lines,
+        };
+        let notice = describe_extension_error(error, Some(&display_debug_log_path()));
+        write(&format!(
+            "{}\n",
+            extension_error_notice_lines(&notice).join("\n")
+        ));
+    })
+}
 pub async fn run_print_runtime(
     runtime: &maho_core::agent_session_runtime::AgentSessionRuntime,
     scope: &maho_ai::node::provider_scope::ProviderScope,

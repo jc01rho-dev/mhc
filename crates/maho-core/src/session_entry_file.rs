@@ -145,6 +145,17 @@ pub(crate) fn load_entries_from_file_with_identity_prepared(
     (accept_session_entries(entries), identity)
 }
 
+/// Opens a session file without following a final-component link: a session path swapped for a link after
+/// the caller checked it is not followed down to wherever the link leads. On unix the open carries
+/// `O_NOFOLLOW`, so a link at the path fails the open instead.
+async fn open_no_follow_read(path: &str) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(nix::libc::O_NOFOLLOW);
+    options.open(path).await
+}
+
 /// `loadEntriesFromFileAsync`: the same accepted entries as `load_entries_from_file`, read with asynchronous
 /// I/O so a move or rebind never blocks the runtime on a whole-file read (senpi#3518, no-sync move path),
 /// and parsed in slices that yield once `slicer`'s budget is spent (a default slicer when `None`).
@@ -154,7 +165,7 @@ pub async fn load_entries_from_file_async(
 ) -> Vec<Value> {
     use tokio::io::AsyncBufReadExt;
     let resolved = normalize_path(&file_path.to_string_lossy(), &PathInputOptions::default());
-    let Ok(file) = tokio::fs::File::open(&resolved).await else {
+    let Ok(file) = open_no_follow_read(&resolved).await else {
         return Vec::new();
     };
     let mut slicer =

@@ -19,6 +19,8 @@ mod connection_queue;
 mod ensure_endpoint;
 #[path = "extension_dialogs.rs"]
 mod extension_dialogs;
+#[path = "extension_error_event.rs"]
+mod extension_error_event;
 #[path = "handoff_preflight.rs"]
 mod handoff_preflight;
 #[path = "host_handoff.rs"]
@@ -61,6 +63,8 @@ mod observer_reactor;
 mod ownership_lock_bun;
 #[path = "parser_diagnostics.rs"]
 mod parser_diagnostics;
+#[path = "print_extension_errors.rs"]
+mod print_extension_errors;
 #[path = "print_runner.rs"]
 mod print_runner;
 #[path = "prompt_hooks.rs"]

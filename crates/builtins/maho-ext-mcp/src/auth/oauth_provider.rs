@@ -199,9 +199,15 @@ impl McpOAuthProvider {
         self.expected_state = Some(state.clone());
         Ok(state)
     }
+    // Single-use CSRF check: the expected state is spent only by the answer that carries it. Any other state is
+    // discarded and leaves the sign-in waiting for its own answer (spec 2026-07-28 security considerations).
     pub fn consume_state(&mut self, candidate: Option<&str>) -> bool {
-        let expected = self.expected_state.take();
-        expected.as_deref().is_some_and(|s| Some(s) == candidate)
+        let expected = self.expected_state.as_deref();
+        if expected.is_none() || expected != candidate {
+            return false;
+        }
+        self.expected_state = None;
+        true
     }
     /// Upstream `selectClient`: a configured client wins; `cimd` refuses a server that does not support metadata
     /// documents (or a config without `clientMetadataUrl`); the document is used only where the server advertises
