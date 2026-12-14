@@ -460,10 +460,6 @@ impl ExternalAdmission {
         deliver(message, lane)?;
         if held {
             let mut answer = json!({"kind": "held", "holds": held_by, "turn_epoch": epoch});
-            // A join is answered with the turn its start opens, not the epoch read before it (senpi#7461/#7478).
-            if joined && let Some(turn) = pending_start_turn {
-                answer["turn_epoch"] = json!(turn);
-            }
             if capped {
                 answer["holds"] = json!([]);
                 answer["engine_turn_cap"] = engine_turn_cap.clone().unwrap_or(Value::Null);
@@ -471,7 +467,13 @@ impl ExternalAdmission {
             answer["queue_position"] = position;
             Ok(answer)
         } else {
-            let mut answer = result(kind, epoch);
+            // A join is answered with the turn its start opens, not the epoch read before it (senpi#7461/#7478);
+            // upstream returns `turn_epoch: startTurn` for the join before its busy/steer branches.
+            let answer_epoch = match pending_start_turn {
+                Some(turn) if joined => turn,
+                _ => epoch,
+            };
+            let mut answer = result(kind, answer_epoch);
             answer["queue_position"] = position;
             answer["holds"] = json!([]);
             Ok(answer)
