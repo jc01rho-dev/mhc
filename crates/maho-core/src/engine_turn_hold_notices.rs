@@ -5,8 +5,8 @@
 
 use serde_json::{Map, Value, json};
 
-/// The most peer deliveries a paused session holds (senpi#7628): past it every entry point refuses with
-/// `held_deliveries_full` and the delivery stays with its sender.
+/// The most peer deliveries a paused session holds (senpi#7628): past it a delivery is refused
+/// `held_deliveries_full`.
 pub const MAX_HELD_PEER_DELIVERIES: usize = 64;
 const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
 
@@ -58,8 +58,7 @@ pub struct EngineTurnHoldNotices {
 }
 
 impl EngineTurnHoldNotices {
-    /// senpi `peerDeliveryIds`: the distinct peer deliveries held now, oldest first. The order a resume takes them in,
-    /// and what `MAX_HELD_PEER_DELIVERIES` bounds (senpi#7588).
+    /// senpi `peerDeliveryIds`: the distinct peer deliveries held now, in admission order; what the cap bounds.
     pub fn peer_delivery_ids(&self) -> Vec<String> {
         let mut seen = std::collections::BTreeSet::new();
         self.wakes
@@ -207,8 +206,7 @@ impl EngineTurnHoldNotices {
         if source != "goal"
             && let Some(message) = message
         {
-            // A peer delivery is written as its own item, keyed by its delivery id, so restoration keeps every held
-            // delivery rather than only the latest (senpi#7588).
+            // A peer delivery is its own item, keyed by its delivery id, so restoration keeps every held one.
             if let Some(delivery) = peer_delivery_id(source, &message) {
                 data.insert("itemId".into(), json!(delivery));
             }
@@ -375,6 +373,8 @@ impl EngineTurnHoldNotices {
         let Some(id) = notice.get("noticeId").and_then(Value::as_str) else {
             return;
         };
+        let message = notice.get("message").filter(|m| !m.is_null());
+        let delivery = message.and_then(|message| peer_delivery_id(producer, message));
         let index = match self.wakes.iter().position(|(s, _)| s == producer) {
             Some(index) => index,
             None => {
@@ -383,13 +383,20 @@ impl EngineTurnHoldNotices {
             }
         };
         let wake = &mut self.wakes[index].1;
+        // A peer delivery is its own item, keyed by its delivery id (senpi#7588). A log naming one twice keeps one item
+        // AND one notice: a second id for it would inflate the held count and the line.
+        if let Some(delivery) = delivery {
+            if wake.items.iter().any(|(item, _)| *item == delivery) {
+                return;
+            }
+            wake.notice_ids.push(id.to_string());
+            wake.items
+                .push((delivery, message.cloned().unwrap_or(Value::Null)));
+            return;
+        }
         wake.notice_ids.push(id.to_string());
-        if let Some(message) = notice.get("message").filter(|m| !m.is_null()) {
-            // A peer delivery is its own item, keyed by its delivery id (senpi#7588): a log holding one delivery twice
-            // replays as one item whose consumption settles both notices, even when the newer record carries an itemId.
-            if let Some(delivery) = peer_delivery_id(producer, message) {
-                push_peer_item(wake, delivery, message);
-            } else if notice.get("itemId").is_some() {
+        if let Some(message) = message {
+            if notice.get("itemId").is_some() {
                 if !wake.items.iter().any(|(item, _)| item == id) {
                     wake.items.push((id.to_owned(), message.clone()));
                 }
@@ -405,15 +412,6 @@ fn peer_delivery_id(producer: &str, message: &Value) -> Option<String> {
     (producer == SESSION_CONTROL_DELIVERY_TYPE)
         .then(|| delivery_id_of(message).map(str::to_owned))
         .flatten()
-}
-
-/// Keeps a peer delivery as its own item, once per delivery id, in admission order (senpi#7588). The first notice
-/// that named the delivery settles it; a replay naming it again adds nothing.
-fn push_peer_item(wake: &mut HeldWake, delivery: String, message: &Value) {
-    if wake.items.iter().any(|(item, _)| *item == delivery) {
-        return;
-    }
-    wake.items.push((delivery, message.clone()));
 }
 
 #[cfg(test)]
@@ -439,42 +437,49 @@ mod tests {
         serde_json::json!({"role":"custom","customType":SESSION_CONTROL_DELIVERY_TYPE,"content":"hi","details":{"delivery_id":id,"source":"session_control","deliverAs":"followUp"}})
     }
 
+    /// (review #7) `peerDeliveryIds` is the distinct line a resume takes, in admission order: a replayed delivery
+    /// counts once against `MAX_HELD_PEER_DELIVERIES` and cannot shift a later delivery's position.
     #[test]
     fn peer_delivery_ids_dedupes_in_order() {
         let (_, append) = recorder();
-        let warn: WarnFn = Box::new(|_| {});
-        let mut h = EngineTurnHoldNotices::new(&[], append, warn);
-        h.add(
-            SESSION_CONTROL_DELIVERY_TYPE,
-            peer_msg("a"),
-            Some("n1".into()),
-            Some("a".into()),
+        let mut h = EngineTurnHoldNotices::new(&[], append, Box::new(|_| {}));
+        // The same delivery noted twice (a resend before custody drained), then a second delivery.
+        for id in ["a", "a", "b"] {
+            h.note(SESSION_CONTROL_DELIVERY_TYPE, 1, Some(peer_msg(id)));
+        }
+        assert_eq!(h.peer_delivery_ids(), ["a".to_owned(), "b".to_owned()]);
+        assert_eq!(
+            h.notice_count(),
+            2,
+            "a replayed delivery is one held notice"
         );
-        h.add(
-            SESSION_CONTROL_DELIVERY_TYPE,
-            peer_msg("a"),
-            Some("n2".into()),
-            Some("a".into()),
-        );
-        h.add(
-            SESSION_CONTROL_DELIVERY_TYPE,
-            peer_msg("b"),
-            Some("n3".into()),
-            Some("b".into()),
-        );
-        assert_eq!(h.peer_delivery_ids(), vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(h.messages().len(), 2, "and it is presented once");
     }
 
+    /// (review #8) One peer delivery logged twice - the newer record carrying an `itemId` that does not match the
+    /// delivery id - restores as ONE item, so a resumed session presents it once (senpi#7588). The item is keyed by
+    /// delivery id, never by `itemId`.
     #[test]
     fn replay_dedupes_same_delivery_with_item_id() {
         let (_, append) = recorder();
-        let warn: WarnFn = Box::new(|_| {});
-        let entries = vec![
-            serde_json::json!({"type":"custom","customType":"session-notice","data":{"producer":SESSION_CONTROL_DELIVERY_TYPE,"noticeId":"n1","itemId":"a","message":peer_msg("a")}}),
-            serde_json::json!({"type":"custom","customType":"session-notice","data":{"producer":SESSION_CONTROL_DELIVERY_TYPE,"noticeId":"n2","itemId":"a","message":peer_msg("a")}}),
-        ];
-        let h = EngineTurnHoldNotices::new(&entries, append, warn);
-        assert_eq!(h.peer_delivery_ids(), vec!["a".to_owned()]);
+        let notice = |id: &str, item: &str| json!({"type":"custom","customType":"session-notice","data":{"producer":SESSION_CONTROL_DELIVERY_TYPE,"noticeId":id,"itemId":item,"message":peer_msg("a")}});
+        // The same delivery again, this time under an itemId the writer minted for something else.
+        let entries = vec![notice("n1", "a"), notice("n2", "some-other-item")];
+        let mut h = EngineTurnHoldNotices::new(&entries, append, Box::new(|_| {}));
+        assert_eq!(h.peer_delivery_ids(), ["a".to_owned()]);
+        assert_eq!(h.notice_count(), 1, "one delivery is one held notice");
+        let messages = h.messages();
+        assert_eq!(
+            messages.len(),
+            1,
+            "one delivery restores one item: {messages:?}"
+        );
+        assert_eq!(messages[0].notice_ids, ["a".to_owned()]);
+        // Settling the one item settles the delivery once, leaving nothing behind to present again.
+        assert!(h.consume(SESSION_CONTROL_DELIVERY_TYPE, 1, Some(&["a".to_owned()])));
+        assert_eq!(h.peer_delivery_ids(), Vec::<String>::new());
+        assert_eq!(h.notice_count(), 0);
+        assert!(h.messages().is_empty());
     }
 
     #[test]

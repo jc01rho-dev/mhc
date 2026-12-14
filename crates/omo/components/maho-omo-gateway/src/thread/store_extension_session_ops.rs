@@ -16,7 +16,7 @@ use super::session_args_schema::argument_failure;
 use super::store_extensions::{
     DeclaredSessionOp, StoreExtensionRefusalCode, StoreExtensionResult, StoreExtensionTransaction,
 };
-use super::store_ops::{SqlAccess, StoreContext, StoreError, transaction, v_i64, v_str};
+use super::store_ops::{StoreContext, StoreError};
 use super::types::Provenance;
 use crate::paths::gateway_database_path;
 
@@ -86,23 +86,20 @@ pub fn record_thread_creation(
     creator_durable_id: &str,
     created_durable_id: &str,
 ) -> Result<(), StoreError> {
-    transaction(ctx, "record_thread_creation", || {
-        ctx.run(
-            "INSERT OR IGNORE INTO thread_creations (creator_durable_id, created_durable_id, created_at) VALUES (?, ?, ?)",
-            &[v_str(creator_durable_id), v_str(created_durable_id), v_i64(now)],
-        )?;
-        Ok(())
-    })
+    super::store_ledger_ops::record_thread_creation(
+        ctx,
+        &super::store_ledger_ops::ThreadCreationRequest {
+            creator_durable_id: creator_durable_id.to_owned(),
+            created_durable_id: created_durable_id.to_owned(),
+            creator_device: None,
+            created_device: None,
+        },
+        now,
+    )
 }
 
 fn created_by(ctx: &StoreContext, creator: &str, created: &str) -> bool {
-    ctx.one(
-        "SELECT 1 AS n FROM thread_creations WHERE creator_durable_id = ? AND created_durable_id = ?",
-        &[v_str(creator), v_str(created)],
-    )
-    .ok()
-    .flatten()
-    .is_some()
+    super::store_ledger_ops::created_by(ctx, creator, created).unwrap_or(false)
 }
 
 /// Runs one declared session op as `caller`, then reports the declared await when the op has one.
@@ -262,6 +259,7 @@ pub fn fallback_provenance() -> Provenance {
 mod tests {
     use super::*;
     use crate::thread::store_extensions::{SessionCallableOp, StoreExtensionRegistration};
+    use crate::thread::store_ops::SqlAccess;
 
     fn entry() -> DeclaredSessionOp {
         DeclaredSessionOp {
@@ -278,6 +276,7 @@ mod tests {
                     timeout_ms: 10,
                 }),
                 wake: None,
+                outbound: None,
             },
             extension: "alpha".into(),
             registered_name: "ext_alpha_open".into(),
