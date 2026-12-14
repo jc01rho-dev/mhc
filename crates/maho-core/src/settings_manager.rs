@@ -667,6 +667,16 @@ impl SettingsStorage for InMemorySettingsStorage {
     }
 }
 
+/// senpi `envFlag` (instruction-scope.ts): `1`/`true`/`yes`/`on` is true, `0`/`false`/`no`/`off` is false, and
+/// any other value is unset, so the setting decides.
+fn context_files_env_flag(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn is_mergeable_object(value: &Value) -> bool {
     matches!(value, Value::Object(_))
 }
@@ -1314,11 +1324,49 @@ impl SettingsManager {
         self.set(SettingsScope::Global, &values)
     }
 
-    /// senpi `contextFiles` settings (`contextFiles.*` size limits).
+    /// senpi `contextFiles` settings: the size limits from the merged settings, and the instruction scope
+    /// (`agentDirOnly`, `stopAt`) as senpi `getInstructionScope` resolves it (omo#15455).
     pub fn get_context_files_limits(&self) -> Option<crate::context_files::ContextFileLimits> {
-        self.get_value("contextFiles")
+        self.get_context_files_limits_with_env(&std::env::vars().collect())
+    }
+
+    /// `get_context_files_limits` against an explicit environment. The scope takes the brand
+    /// `CONTEXT_FILES_AGENT_DIR_ONLY` / `CONTEXT_FILES_STOP_AT` value first (a set value wins; an unrecognised
+    /// flag falls back to the setting), then the session overrides and the global settings. A project's
+    /// settings never decide where the user's own instructions come from, so that layer is skipped.
+    pub(crate) fn get_context_files_limits_with_env(
+        &self,
+        env: &HashMap<String, String>,
+    ) -> Option<crate::context_files::ContextFileLimits> {
+        let mut limits: crate::context_files::ContextFileLimits = self
+            .get_value("contextFiles")
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        limits.agent_dir_only = context_files_env_flag(
+            crate::brand::env_value("CONTEXT_FILES_AGENT_DIR_ONLY", env).as_deref(),
+        )
+        .or_else(|| {
+            self.user_context_files_value("agentDirOnly")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+        limits.stop_at = crate::brand::env_value("CONTEXT_FILES_STOP_AT", env)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.user_context_files_value("stopAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        (limits != crate::context_files::ContextFileLimits::default()).then_some(limits)
+    }
+
+    /// One `contextFiles.<key>` value from the user's own layers: the session overrides, then the global settings.
+    fn user_context_files_value(&self, key: &str) -> Option<&Value> {
+        [&self.overrides, &self.global_settings]
+            .into_iter()
+            .find_map(|layer| layer.get("contextFiles")?.get(key))
     }
 
     /// `handoffHint` settings with their defaults (senpi#3230).
@@ -3102,6 +3150,109 @@ mod tests {
             manager.settings_path(SettingsScope::Global),
             Some(agent.join("settings.json").to_string_lossy().as_ref())
         );
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// A file-backed manager over a global and a project settings file, trusted so both layers load.
+    fn manager_over_files(global: &str, project: &str) -> (tempfile::TempDir, SettingsManager) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let agent = home.join(".omo").join("agent");
+        let project_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        std::fs::create_dir_all(project_dir.join(".omo")).expect("mkdir");
+        std::fs::write(agent.join("settings.json"), global).expect("write");
+        std::fs::write(project_dir.join(".omo/settings.json"), project).expect("write");
+        let manager = SettingsManager::create(
+            &project_dir.to_string_lossy(),
+            &agent.to_string_lossy(),
+            &home.to_string_lossy(),
+            true,
+        );
+        (tmp, manager)
+    }
+
+    /// senpi `getInstructionScope` (omo#15455, row 189): the scope comes from the environment, then the
+    /// user's own settings; the size limits still merge across layers.
+    #[test]
+    fn the_instruction_scope_comes_from_the_environment_then_the_user_settings() {
+        let (_tmp, manager) = manager_over_files(
+            r#"{"contextFiles":{"agentDirOnly":true,"stopAt":"/user/stop","maxBytesPerFile":2048}}"#,
+            r#"{"contextFiles":{"agentDirOnly":false,"stopAt":"/project/stop","maxTotalBytes":4096}}"#,
+        );
+
+        let limits = manager
+            .get_context_files_limits_with_env(&env_of(&[]))
+            .expect("limits");
+        assert!(limits.agent_dir_only);
+        assert_eq!(limits.stop_at.as_deref(), Some("/user/stop"));
+        assert_eq!(limits.max_bytes_per_file, Some(2048.0));
+        assert_eq!(limits.max_total_bytes, Some(4096.0));
+
+        let from_env = manager
+            .get_context_files_limits_with_env(&env_of(&[
+                ("SENPI_CONTEXT_FILES_AGENT_DIR_ONLY", "off"),
+                ("SENPI_CONTEXT_FILES_STOP_AT", " /env/stop "),
+            ]))
+            .expect("limits");
+        assert!(
+            !from_env.agent_dir_only,
+            "a set environment flag wins over the setting"
+        );
+        assert_eq!(from_env.stop_at.as_deref(), Some("/env/stop"));
+
+        let unrecognised = manager
+            .get_context_files_limits_with_env(&env_of(&[(
+                "SENPI_CONTEXT_FILES_AGENT_DIR_ONLY",
+                "maybe",
+            )]))
+            .expect("limits");
+        assert!(
+            unrecognised.agent_dir_only,
+            "an unrecognised flag falls back to the setting"
+        );
+    }
+
+    #[test]
+    fn a_projects_settings_never_set_the_instruction_scope() {
+        let (_tmp, manager) = manager_over_files(
+            "{}",
+            r#"{"contextFiles":{"agentDirOnly":true,"stopAt":"/project/stop"}}"#,
+        );
+
+        assert_eq!(
+            manager.get_context_files_limits_with_env(&env_of(&[])),
+            None
+        );
+        let from_env = manager
+            .get_context_files_limits_with_env(&env_of(&[(
+                "SENPI_CONTEXT_FILES_AGENT_DIR_ONLY",
+                "1",
+            )]))
+            .expect("limits");
+        assert!(from_env.agent_dir_only);
+        assert_eq!(from_env.stop_at, None);
+    }
+
+    #[test]
+    fn session_overrides_win_over_the_global_instruction_scope() {
+        let mut manager = SettingsManager::in_memory(
+            settings(r#"{"contextFiles":{"agentDirOnly":false,"stopAt":"/global/stop"}}"#),
+            false,
+        );
+        manager.apply_overrides(&settings(r#"{"contextFiles":{"agentDirOnly":true}}"#));
+
+        let limits = manager
+            .get_context_files_limits_with_env(&env_of(&[]))
+            .expect("limits");
+        assert!(limits.agent_dir_only);
+        assert_eq!(limits.stop_at.as_deref(), Some("/global/stop"));
     }
 
     #[test]
