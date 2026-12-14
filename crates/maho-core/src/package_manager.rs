@@ -3463,12 +3463,11 @@ mod discovery_tests {
         );
         let stop = crate::paths::lexical_resolve(&repo.to_string_lossy());
         assert!(
-            std::path::Path::new(&above.to_string_lossy()).starts_with(&stop),
+            above.as_path().starts_with(&stop),
             "the stop dir's own skills dir is kept"
         );
         assert!(
-            !std::path::Path::new(&sibling.join(".agents/skills").to_string_lossy())
-                .starts_with(&stop),
+            !sibling.join(".agents/skills").starts_with(&stop),
             "mono2 must not match mono"
         );
     }
