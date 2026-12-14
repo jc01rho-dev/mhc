@@ -81,15 +81,6 @@ impl McpCliListReport {
     }
 }
 
-fn source_name(state: McpServerState) -> &'static str {
-    match state {
-        McpServerState::Enabled => "enabled",
-        McpServerState::Disabled => "disabled",
-        McpServerState::Untrusted => "untrusted",
-        McpServerState::Invalid => "invalid",
-    }
-}
-
 fn transport_name(transport: Option<crate::config_schema::Transport>) -> Option<String> {
     transport.map(|transport| {
         match transport {
