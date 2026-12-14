@@ -429,7 +429,6 @@ mod tests {
         ExtensionSessionProfile, ExtensionUi, ExtensionUiDialogOptions, ModelRegistry,
         SessionManager, ToolCallEvent, ToolSessionManager, UiFuture,
     };
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     struct NoopSession;
@@ -513,9 +512,6 @@ mod tests {
         }
         fn find(&self, _: &str, _: &str) -> Option<maho_ext_api::Model> {
             None
-        }
-        fn get_auth_status(&self, _: &str) -> maho_ext_api::ProviderAuthStatus {
-            maho_ext_api::ProviderAuthStatus::default()
         }
         fn has_configured_auth(&self, _: &maho_ext_api::Model) -> bool {
             false
