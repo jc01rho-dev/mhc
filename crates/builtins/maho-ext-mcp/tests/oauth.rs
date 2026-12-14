@@ -350,10 +350,16 @@ async fn concurrent_failed_refreshes_share_one_request_and_later_calls_retry() {
     shutdown.send(()).unwrap();
     server.await.unwrap();
     for result in [first, second, later] {
-        // A temporary failure is retried on the next use and never asks for a new sign-in.
+        // A temporary failure is retried on the next use and never asks for a new sign-in. Only the error half is
+        // formatted on failure: `OAuthTokens` (the success half) has no `Debug`, so it must never be printed.
+        let transient = match &result {
+            Err(OAuthRequestError::Flow(error)) => error.oauth_kind == OAuthFailureKind::Transient,
+            _ => false,
+        };
         assert!(
-            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient),
-            "{result:?}"
+            transient,
+            "expected a transient failure, got {:?}",
+            result.err()
         );
     }
     assert_eq!(concurrent_hits, 1);
@@ -523,9 +529,11 @@ async fn a_token_endpoint_that_never_answers_fails_transiently_within_the_bound(
     shutdown.send(()).unwrap();
     server.await.unwrap();
     let result = result.expect("the request is bounded, so the refresh ends");
+    // Only the error half is formatted: the success half (`OAuthTokens`) has no `Debug`.
     assert!(
-        matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient),
-        "a server that never answers is a transient failure: {result:?}"
+        matches!(&result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient),
+        "a server that never answers is a transient failure, got {:?}",
+        result.err()
     );
     // Nothing was refused, so the grant is untouched.
     assert_eq!(

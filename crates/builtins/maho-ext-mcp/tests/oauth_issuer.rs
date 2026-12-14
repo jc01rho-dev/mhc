@@ -807,19 +807,23 @@ async fn a_refusal_keeps_its_description_beside_the_code_and_a_status_only_answe
     );
 
     // An answer that names no RFC 6749 code is the server being unavailable, not a refusal: it is retried and keeps
-    // the grant.
-    let fixture = fixture().await;
-    sign_in(&fixture).await;
-    let signed_in = fixture.store().read().unwrap().expect("signed in");
-    expire_soon(&fixture, |_| {});
-    fixture.set(|idp| idp.token_failure_without_code = true);
-    let Err(OAuthRequestError::Flow(error)) = refresh_manager(&fixture).refresh().await else {
+    // the grant. A second fixture: rebinding `fixture` would shadow the constructor for its own initializer.
+    let status_only = fixture().await;
+    sign_in(&status_only).await;
+    let signed_in = status_only.store().read().unwrap().expect("signed in");
+    expire_soon(&status_only, |_| {});
+    status_only.set(|idp| idp.token_failure_without_code = true);
+    let Err(OAuthRequestError::Flow(error)) = refresh_manager(&status_only).refresh().await else {
         panic!("expected a refusal");
     };
     assert_eq!(error.oauth_kind, OAuthFailureKind::Transient);
     assert!(!error.terminal);
     assert_eq!(error.oauth_error, None, "an answer with no code names none");
-    let record = fixture.store().read().unwrap().expect("the record stays");
+    let record = status_only
+        .store()
+        .read()
+        .unwrap()
+        .expect("the record stays");
     assert_eq!(record.refresh_token, signed_in.refresh_token);
 }
 
