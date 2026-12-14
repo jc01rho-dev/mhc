@@ -309,7 +309,7 @@ impl SessionWorkObligations {
         }
     }
     pub fn passive(&mut self, ticket: &str) -> Result<(), CustodyViolation> {
-        let Some(mut r) = self.ticket_record(ticket)? else {
+        let Some(r) = self.ticket_record(ticket)? else {
             return Ok(());
         };
         if custody_is_open(&r) {
