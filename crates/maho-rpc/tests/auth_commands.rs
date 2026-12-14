@@ -1145,6 +1145,15 @@ fn a_queued_person_prompt_is_kept_by_a_stop_with_keep_queued() {
                         let queue_line = json!({"id":"q","type":"prompt","message":"run me next","streamingBehavior":"followUp","clientMessageId":"kept-prompt","origin":"person"}).to_string();
                         let queued = input_handler.handle_input_line(&queue_line).await;
                         assert!(queued.is_ok(), "{queued:?}");
+                        // It waits in the queue under the id the client sent it with, which a Stop names.
+                        let queued_inputs = session.get_queued_inputs();
+                        assert_eq!(queued_inputs.len(), 1, "{queued_inputs:?}");
+                        assert_eq!(queued_inputs[0].text, "run me next", "{queued_inputs:?}");
+                        assert_eq!(
+                            queued_inputs[0].client_message_id.as_deref(),
+                            Some("kept-prompt"),
+                            "{queued_inputs:?}"
+                        );
 
                         let stop_line =
                             json!({"id":"stop","type":"abort","intent":"stop","keepQueued":true}).to_string();
@@ -1163,7 +1172,8 @@ fn a_queued_person_prompt_is_kept_by_a_stop_with_keep_queued() {
                         assert_eq!(stopped["success"], true, "{stopped}");
                         assert_eq!(
                             stopped["data"]["keptClientMessageIds"],
-                            json!(["kept-prompt"])
+                            json!(["kept-prompt"]),
+                            "{stopped}"
                         );
 
                         // The kept run starts with the queued prompt: its own provider request.

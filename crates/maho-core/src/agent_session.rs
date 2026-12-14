@@ -529,12 +529,13 @@ fn is_human_input(source: Option<InputSource>) -> bool {
 }
 
 /// senpi `inputAttributionOf` is `"user"`: a person started this input. RPC input is the user's only when its
-/// connection is attributed to the user (`rpc_user`); an extension's never is; every other source (a TUI submit) is.
+/// connection is attributed to the user (`rpc_user`); an extension's never is, nor is a delivery another sender made
+/// through external admission; the default source (a TUI submit) is.
 fn person_started_input(source: Option<InputSource>, rpc_user: bool) -> bool {
     match source {
         Some(InputSource::Rpc) => rpc_user,
-        Some(InputSource::Extension) => false,
-        Some(InputSource::Interactive | InputSource::SessionControl) | None => true,
+        Some(InputSource::Extension | InputSource::SessionControl) => false,
+        Some(InputSource::Interactive) | None => true,
     }
 }
 
@@ -8556,6 +8557,7 @@ impl AgentSession {
                     QueuedInputOptions {
                         source: options.source,
                         from_prompt: true,
+                        client_message_id: options.client_message_id.clone(),
                         person_started: options.person_started,
                         submitted_text: Some(submitted_text.to_owned()),
                         expand_prompt_templates: options.expand_prompt_templates,

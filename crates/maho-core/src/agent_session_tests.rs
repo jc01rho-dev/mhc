@@ -6665,6 +6665,7 @@ async fn queued_input_is_a_persons_by_its_source_and_attribution() {
                     streaming_behavior: Some(StreamingBehavior::FollowUp),
                     source,
                     person_started,
+                    client_message_id: Some(format!("id:{text}")),
                     ..Default::default()
                 },
             )
@@ -6672,6 +6673,23 @@ async fn queued_input_is_a_persons_by_its_source_and_attribution() {
         assert_eq!(queued, Ok(PromptDisposition::Queued), "{text}");
     }
     session.state().prompt_start_pending = false;
+    // A prompt queued behind a turn keeps the clientMessageId it came with, as steer and follow_up do: it is what a
+    // Stop with `keepQueued` names the kept input by.
+    let recorded: Vec<(String, Option<String>)> = session
+        .get_queued_input_order()
+        .into_iter()
+        .map(|input| (input.text, input.client_message_id))
+        .collect();
+    let expected: Vec<(String, Option<String>)> = [
+        "rpc user prompt",
+        "rpc agent prompt",
+        "tui prompt",
+        "extension prompt",
+    ]
+    .into_iter()
+    .map(|text| (text.to_owned(), Some(format!("id:{text}"))))
+    .collect();
+    assert_eq!(recorded, expected);
     session
         .follow_up("tui follow-up", None, QueuedInputOptions::default())
         .await
