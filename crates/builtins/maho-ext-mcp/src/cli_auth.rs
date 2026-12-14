@@ -58,7 +58,7 @@ fn resolve(
     Ok(server_config)
 }
 
-async fn login(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageError> {
+pub async fn login(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageError> {
     let parsed = parse_mcp_cli_args(args, AUTH_OPTIONS)?;
     let name = match parsed.positionals.as_slice() {
         [name] => name.clone(),
@@ -89,18 +89,24 @@ async fn login(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageErr
     }
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let notify_failed = failed.clone();
+    // `McpAuthNotify` is a `'static` callback (the interactive flow outlives this call), so it carries
+    // its own handles to the output rather than borrowing `deps`.
+    let notify_log = deps.log.clone();
+    let notify_error = deps.error.clone();
     let notify: crate::auth::commands_auth::McpAuthNotify =
         Arc::new(move |message, kind| match kind {
             maho_ext_api::NotificationType::Error => {
                 notify_failed.store(true, std::sync::atomic::Ordering::Release);
-                (deps.error)(message);
+                (notify_error)(message);
             }
-            maho_ext_api::NotificationType::Warning => (deps.error)(message),
-            _ => (deps.log)(message),
+            maho_ext_api::NotificationType::Warning => (notify_error)(message),
+            _ => (notify_log)(message),
         });
     let no_reconnect: crate::auth::commands_auth::McpAuthReconnect =
         Arc::new(|| Box::pin(async {}));
-    let sign_in = run_auth(&AuthCommandDeps {
+    // Bound to a `let`: `run_auth` borrows these deps for the whole flow, and the temporary would be
+    // dropped at the end of the statement, before the `timeout` that awaits the future.
+    let auth_deps = AuthCommandDeps {
         server_name: name.clone(),
         config,
         agent_dir: deps.agent_dir.clone(),
@@ -113,7 +119,8 @@ async fn login(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageErr
         pending: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         interactive_guard: None,
         client: reqwest::Client::new(),
-    });
+    };
+    let sign_in = run_auth(&auth_deps);
     // The flow waits for a browser redirect that may never come; the bound is the CLI's own.
     let bounded = tokio::time::timeout(Duration::from_secs_f64(timeout_seconds), sign_in).await;
     match bounded {
@@ -131,7 +138,7 @@ async fn login(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageErr
     }
 }
 
-async fn logout(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageError> {
+pub async fn logout(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageError> {
     let parsed = parse_mcp_cli_args(args, &[("local", McpCliOptionKind::Flag)])?;
     let name = match parsed.positionals.as_slice() {
         [name] => name.clone(),

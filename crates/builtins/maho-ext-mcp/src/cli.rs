@@ -233,7 +233,12 @@ fn oauth_json(parsed: &ParsedMcpCliArgs) -> Result<serde_json::Value, McpCliUsag
         })?),
         None => None,
     };
-    let registration = match parsed.values.get("oauth-client-registration") {
+    // `values` holds `&String`, so match on `as_str()` to compare against the literals.
+    let registration = match parsed
+        .values
+        .get("oauth-client-registration")
+        .map(String::as_str)
+    {
         Some(mode @ ("auto" | "dcr" | "cimd")) => Some(mode),
         Some(other) => {
             return Err(McpCliUsageError(format!(
