@@ -309,7 +309,8 @@ mod tests {
         let now = Arc::new(AtomicU64::new((now_ms() + 60_000.0) as u64));
         let limits = SkillSourceCacheLimits {
             max_entry_bytes: 40,
-            max_total_bytes: 60,
+            // Two 35-byte entries fit; a third must evict the least recently read one.
+            max_total_bytes: 70,
         };
         let cache = SkillSourceCache::new(limits, clock(&now));
         let paths: Vec<_> = ["a.md", "b.md"]
