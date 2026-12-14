@@ -4,7 +4,7 @@
 //! stderr seam (`maho_ext_api::diagnostic`).
 
 use axum::{Json, Router, routing::post};
-use maho_ext_api::{AbortSignal, ToolCall, ToolContent, ToolDefinition};
+use maho_ext_api::{AbortSignal, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult};
 use maho_ext_mcp::{
     catalog::{
         McpCatalogCallback, McpCatalogRuntime, McpToolCatalogEntry, cached_mcp_catalog_entries,
@@ -647,14 +647,15 @@ async fn uses_the_live_modern_era_for_a_pre_upgrade_cache_without_the_modern_fla
     peer.close().await;
 }
 
-/// 4191-modern-schema-validation.test.ts: "drops invalid cached input and output schemas before tool
-/// registration"
+/// senpi#5402 (`5402-lazy-mcp-schema-compilation.test.ts`): "refuses invalid cached input and output schemas on
+/// use without dispatching or losing valid siblings". senpi#7229 removed the earlier "drops invalid cached input
+/// and output schemas before tool registration" case: a cached catalogue is no longer compiled at registration, so
+/// the invalid tools are offered beside their valid sibling and each is refused when it is first used.
 #[tokio::test]
-async fn drops_invalid_cached_input_and_output_schemas_before_tool_registration() {
-    let warnings = Warnings::capture().await;
+async fn refuses_invalid_cached_input_and_output_schemas_on_use_without_losing_valid_siblings() {
     let agent_dir = tempfile::tempdir().expect("agent dir");
     let peer = connect(
-        vec![],
+        vec![json!({"content": [{"type": "text", "text": "valid sibling"}]})],
         Some(vec![json!({"name": "valid", "inputSchema": true})]),
     )
     .await;
@@ -671,16 +672,87 @@ async fn drops_invalid_cached_input_and_output_schemas_before_tool_registration(
         .remove("fixture")
         .expect("Missing cached catalog");
     let entries = cached_entries(&peer, &cached);
-    let names: Vec<String> = definitions(&entries, &peer.root)
-        .into_iter()
-        .map(|tool| tool.name)
-        .collect();
-    assert_eq!(names, ["mcp_fixture_valid"]);
-    for name in ["invalid-input", "invalid-output"] {
-        warnings.assert_any_contains(name);
-    }
-    warnings.assert_any_contains("MCP_SCHEMA_INVALID");
+    let tools = definitions(&entries, &peer.root);
+    // The cached entries keep every tool, and so do the definitions registration builds from them.
+    assert_eq!(
+        tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "mcp_fixture_invalid-input",
+            "mcp_fixture_invalid-output",
+            "mcp_fixture_valid"
+        ]
+    );
+    // The invalid input schema is refused where the model's arguments are validated, naming its own code.
+    let invalid_input = tools
+        .iter()
+        .find(|tool| tool.name == "mcp_fixture_invalid-input")
+        .expect("invalid-input");
+    let refused = validate_tool_arguments(invalid_input, &json!({})).expect_err("refused on use");
+    assert!(
+        refused.to_string().contains("MCP_SCHEMA_INVALID"),
+        "{refused}"
+    );
+    // The invalid output schema is refused on first use, before anything reaches the server (upstream
+    // `executeMcpCatalogEntry` throws `McpToolSchemaError` from the output-schema compile).
+    let invalid_output = entries
+        .iter()
+        .find(|entry| entry.tool == "invalid-output")
+        .expect("invalid-output");
+    let refusal = execute_cached_entry(invalid_output, &peer).await;
+    assert!(refusal.is_err(), "{refusal:?}");
+    assert!(
+        peer.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request["method"] != "tools/call"),
+        "a tool whose schema does not compile never reaches the server"
+    );
+    // The valid sibling still executes; only its own call reaches the server.
+    let valid = entries
+        .iter()
+        .find(|entry| entry.tool == "valid")
+        .expect("valid");
+    let result = execute_cached_entry(valid, &peer)
+        .await
+        .expect("execute valid sibling");
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert!(
+        format!("{result:?}").contains("valid sibling"),
+        "{result:?}"
+    );
+    assert_eq!(
+        peer.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "tools/call")
+            .map(|request| request["params"]["name"].clone())
+            .collect::<Vec<_>>(),
+        [json!("valid")],
+        "only the valid sibling is dispatched"
+    );
     peer.close().await;
+}
+
+/// Register and call one cached entry the way a session does: `build_mcp_tool_definitions` then its `execute`.
+async fn execute_cached_entry(
+    entry: &McpToolCatalogEntry,
+    peer: &Peer,
+) -> Result<ToolResult, ToolError> {
+    let profile = definitions(std::slice::from_ref(entry), &peer.root);
+    let tool = profile.first().expect("one definition per entry");
+    (tool.execute)(ToolCall {
+        id: "cached".into(),
+        params: Value::Object(Map::new()),
+        signal: AbortSignal::default(),
+        on_update: None,
+        context: None,
+    })
+    .await
 }
 
 /// 4191-modern-schema-validation.test.ts: "refuses a newly invalid current schema without dispatching or

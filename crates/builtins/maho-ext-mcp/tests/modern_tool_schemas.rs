@@ -393,9 +393,10 @@ async fn a_bad_schema_keeps_its_sibling_offered_and_refuses_the_bad_tool_on_firs
         None,
     );
     let names: Vec<&str> = definitions.iter().map(|tool| tool.name.as_str()).collect();
+    // `mapMcpCatalogNames` sorts by server then tool, so the order is the catalogue's, not the listing's.
     assert_eq!(
         names,
-        ["mcp_fixture_good_tool", "mcp_fixture_bad_tool"],
+        ["mcp_fixture_bad_tool", "mcp_fixture_good_tool"],
         "both tools are offered"
     );
 
