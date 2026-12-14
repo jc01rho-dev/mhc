@@ -213,6 +213,36 @@ pub async fn managed_pool(
     let environment = merge_request_auth_environment(host, request);
     let read_env = |name: &str| environment.get(name).cloned();
     let empty = crate::accounts::empty_credential();
+    // senpi#5594: a stale pre-#4436 writer can overwrite auth.json and drop CLI slots. Re-link from the
+    // per-dir records before reading accounts, and persist the repaired credential when it changed.
+    if let Some(oauth) = credential.as_ref().and_then(|value| value.as_oauth()) {
+        let agent_dir = std::path::PathBuf::from(maho_core::config::get_agent_dir());
+        if let Ok(Some(relinked)) =
+            crate::claude_cli_account_dir::relink_credential_after_stale_write(&agent_dir, oauth)
+                .await
+        {
+            let repaired = relinked.clone();
+            credential = store
+                .modify(
+                    PROVIDER_ID,
+                    Box::new(move |_| {
+                        Box::pin(async move { Ok(Some(Credential::OAuth(repaired))) })
+                    }),
+                    None,
+                )
+                .await
+                .ok()
+                .flatten()
+                .or(Some(Credential::OAuth(relinked)))
+                .or(credential);
+        }
+        // Backfill missing per-dir records for healthy signed-in CLI accounts (best-effort).
+        if let Some(oauth) = credential.as_ref().and_then(|value| value.as_oauth())
+            && let Ok(slots) = crate::accounts::stored_slots(oauth)
+        {
+            let _ = crate::claude_cli_account_dir::backfill_account_links(&agent_dir, &slots).await;
+        }
+    }
     let mut accounts = crate::accounts::list_accounts(
         credential
             .as_ref()

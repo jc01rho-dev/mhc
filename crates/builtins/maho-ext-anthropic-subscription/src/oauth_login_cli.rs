@@ -441,6 +441,23 @@ async fn conduct_login(
         .map(|write| write.written.clone())
         .ok_or_else(|| anyhow::anyhow!("Claude sign-in could not store its account"))?;
 
+    // Record which account owns this dir (senpi#5594): a stale pre-#4436 writer can drop the slot from
+    // auth.json, and the next load re-links it from this record instead of losing the working login.
+    let _ = crate::claude_cli_account_dir::write_account_link(
+        &oauth.cli.agent_dir,
+        &crate::claude_cli_account_dir::AccountDirLink {
+            dir_id: transaction.dir_id.clone(),
+            name: slot.name.clone(),
+            signed_in_at: slot
+                .signed_in_at
+                .as_ref()
+                .and_then(|n| n.as_f64())
+                .unwrap_or(0.0),
+            display_name: slot.display_name.clone(),
+        },
+    )
+    .await;
+
     ui.signal.throw_if_aborted()?;
     let settings = maho_core::settings_manager::SettingsManager::create(
         &oauth.cli.cwd.to_string_lossy(),
