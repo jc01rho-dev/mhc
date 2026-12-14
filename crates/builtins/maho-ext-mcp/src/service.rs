@@ -45,6 +45,19 @@ pub enum McpServiceError {
     #[error(transparent)]
     Extension(#[from] maho_ext_api::ExtensionFailure),
 }
+impl McpServiceError {
+    /// The cause chain of a failure the caller may classify (senpi#7498): a reconnect that needed sign-in surfaces
+    /// as the auth failure inside it, whichever wrapper it arrived in.
+    pub fn mcp_failure_cause(&self) -> Option<&crate::errors::McpError> {
+        match self {
+            Self::Connection(error) => Some(error),
+            Self::SessionConnection(
+                crate::service_connection::SessionConnectionError::Connection(error),
+            ) => Some(error),
+            _ => None,
+        }
+    }
+}
 /// Native equivalent of upstream's MCP-owned `nativeToolSearch` gate. The resolved
 /// `settings.nativeToolSearch` lives behind the service's async mutex, but the shared
 /// tool-search adapter asks for it synchronously (`isMcpNativeToolSearchEnabled`), so
@@ -89,6 +102,8 @@ pub struct McpRegistrationInputs {
     pub tool_search:
         Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 }
+/// How many credential re-keys a manual reconnect follows before it gives up and names the way back (senpi#7650).
+const MAX_RECONNECT_REKEY_HOPS: usize = 3;
 pub struct McpService {
     pub registry: Arc<HostMcpRegistry>,
     pub config: Option<ResolvedMcpConfig>,
@@ -1421,19 +1436,61 @@ impl McpService {
         }
         Ok(())
     }
-    pub async fn reconnect_server(&self, name: &str) -> Result<(), McpServiceError> {
-        let connection = self.connections.get(name).ok_or_else(|| {
+    pub async fn reconnect_server(&mut self, name: &str) -> Result<(), McpServiceError> {
+        // service.ts `reconnectServer`: a credentials re-key retires the connection a manual reconnect acts on, and a
+        // reconnect on a retired connection answers quietly. Re-key a stale connection first, then reconnect the one that
+        // is current; that first re-key spends none of the hop budget.
+        if !self.current_connection(name)?.credentials_current() {
+            self.resync_current_config().await?;
+        }
+        let mut connection = self.current_connection(name)?;
+        // `#reconnectCurrent` (senpi#7650/#7655/#7663): every connection takes the same path. A re-key that lands during
+        // the attempt retires the connection it acted on, so that outcome describes a dead transport: land the re-key,
+        // follow the connection that is current and act again, a bounded number of times.
+        let mut hop = 0;
+        loop {
+            hop += 1;
+            if connection.credentials_current() {
+                let result = if let Some(shared) = &connection.shared {
+                    shared.renew().await
+                } else if let Some(reconnect) = &connection.reconnect {
+                    reconnect.reconnect_now().await
+                } else {
+                    Ok(())
+                };
+                if connection.credentials_current() {
+                    return result.map_err(Into::into);
+                }
+            }
+            // senpi#7648: past the bound the reconnect would act on a moving target; say so and name the way back.
+            if hop >= MAX_RECONNECT_REKEY_HOPS {
+                return Err(crate::errors::McpError::new(
+                    crate::errors::McpErrorKind::Connect,
+                    format!("MCP server {name} kept re-keying its credentials during the reconnect ({hop} times in a row); run /mcp reconnect {name} again."),
+                )
+                .into());
+            }
+            self.resync_current_config().await?;
+            // senpi#7653: a server removed from the config while it reconnected has nothing left to reconnect.
+            connection = self.connections.get(name).cloned().ok_or_else(|| {
+                crate::errors::McpError::new(
+                    crate::errors::McpErrorKind::Connect,
+                    format!(
+                        "MCP server {name} is no longer configured; there is nothing to reconnect."
+                    ),
+                )
+            })?;
+        }
+    }
+    /// The connection `name` maps to now (upstream `#entryForName`).
+    fn current_connection(&self, name: &str) -> Result<McpSessionConnection, McpServiceError> {
+        self.connections.get(name).cloned().ok_or_else(|| {
             crate::errors::McpError::new(
                 crate::errors::McpErrorKind::Connect,
                 format!("Unknown MCP server: {name}"),
             )
-        })?;
-        if let Some(shared) = &connection.shared {
-            shared.renew().await?;
-        } else if let Some(reconnect) = &connection.reconnect {
-            reconnect.reconnect_now().await?;
-        }
-        Ok(())
+            .into()
+        })
     }
     /// Upstream `getAuthTarget`: what `/mcp auth*` needs for a configured server.
     pub fn auth_target(&self, name: &str) -> Option<McpAuthTarget> {
@@ -1861,6 +1918,18 @@ impl McpService {
         for result in results {
             result?;
         }
+        // senpi#7271 (service.ts `whenAttachSettled`): disposal waits for the startup continuations still in flight,
+        // within the disposal deadline; the wait is abandoned, not skipped, when the deadline passes. The registrations
+        // those continuations queue first take this service's lock, which disposal holds (index.rs disposes under it), so
+        // waiting for them could only spend the deadline; they run once disposal returns.
+        let deadline = std::time::Duration::from_millis(
+            crate::startup_race::resolve_mcp_deferred_dispose_timeout_ms(
+                self.session_env
+                    .get(crate::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV)
+                    .map(String::as_str),
+            ),
+        );
+        self.deferred.wait(deadline).await;
         self.output_artifacts.cleanup()?;
         self.config = None;
         self.agent_dir = None;
