@@ -9288,8 +9288,9 @@ impl AgentSession {
                     token_scale: Some(pending.switch_token_scale),
                 },
             )?;
-            self.assert_model_usable_for_switch(&pending.model, admitted)?;
+            // A held switch the target still cannot fit is refused once, not retried on every prompt.
             self.state().pending_model_switch = None;
+            self.assert_model_usable_for_switch(&pending.model, admitted)?;
             let Some(switch_res) = race_prep_abort(
                 &prep_signal,
                 heap_future(|| {
