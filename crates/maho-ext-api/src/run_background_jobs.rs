@@ -355,12 +355,21 @@ impl RunBackgroundJobs {
                     // The turns whose jobs another stop already has in flight: that stop is the one to wait for,
                     // never an unrelated turn's.
                     let mut held_by: Vec<String> = Vec::new();
+                    // Ids this call already answered: a job that failed to stop stays registered, and reporting it
+                    // again on every later snapshot would name it twice.
+                    let settled = |id: &str| {
+                        outcome.stopped.iter().any(|job| job.id == id)
+                            || outcome.failed.iter().any(|failed| failed.job.id == id)
+                    };
                     for (turn_id, entries) in registered.by_turn.iter_mut() {
                         for (id, job, stopping) in entries.iter_mut() {
                             if *stopping {
                                 if !held_by.iter().any(|held| held == turn_id) {
                                     held_by.push(turn_id.clone());
                                 }
+                                continue;
+                            }
+                            if settled(&job.id) {
                                 continue;
                             }
                             *stopping = true;
