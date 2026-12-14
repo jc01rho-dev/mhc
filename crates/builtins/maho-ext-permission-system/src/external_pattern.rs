@@ -15,40 +15,20 @@ use std::{
     path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path},
 };
 
-pub(crate) type Identity = (u64, u64);
+/// The identity type the worker answers with (`dev:ino`): one definition for every caller.
+pub(crate) type Identity = crate::path_facts::Identity;
 
 /// `stat` identity (follows links), like `statSync(path, { bigint: true })`.
+///
+/// senpi#7574 (ledger row 159): the probe runs on the path-identity worker, never on the caller's thread,
+/// so a decision over a path a tool call supplied cannot block the host's event loop on a slow mount.
 pub(crate) fn stat_identity(path: &str) -> io::Result<Identity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::metadata(path)?;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "no file identity on this platform",
-        ))
-    }
+    crate::path_facts::stat_identity(path)
 }
 
-/// `lstat` identity (does not follow a final link).
+/// `lstat` identity (does not follow a final link), probed on the path-identity worker.
 pub(crate) fn lstat_identity(path: &str) -> io::Result<Identity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::symlink_metadata(path)?;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "no file identity on this platform",
-        ))
-    }
+    crate::path_facts::lstat_identity(path)
 }
 
 pub(crate) fn is_missing(error: &io::Error) -> bool {
@@ -103,9 +83,8 @@ pub(crate) fn basename(value: &str) -> String {
 }
 
 fn list_directory(directory: &str) -> io::Result<Vec<String>> {
-    std::fs::read_dir(directory)?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect()
+    // senpi#7574 (ledger row 159): a directory listing is another path probe, so it runs on the worker too.
+    crate::path_facts::list_directory(directory)
 }
 
 fn swap_case(name: &str) -> String {

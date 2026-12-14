@@ -1052,9 +1052,14 @@ fn run() -> Result<i32, String> {
         if let Some(error) = runtime.get_error() {
             eprintln!("Warning: errors loading models.json:\n{error}");
         }
+        // senpi#7891: the renderer reads the listing from the model registry, whose available set is what
+        // each row's `available` reports; the printed table is unchanged.
         output(&format!(
             "{}\n",
-            maho_cli::cli::list_models::list_models(&runtime, Some(search))
+            maho_cli::cli::list_models::list_models(
+                &maho_core::model_registry::ModelRegistry::new(runtime),
+                Some(search),
+            )
         ))?;
         return Ok(0);
     }

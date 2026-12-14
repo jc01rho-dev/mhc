@@ -1309,7 +1309,13 @@ pub const ROOT_CALLS: &[CallSpec] = &[
     },
     CallSpec {
         key: "engine.models.list",
-        input: object(&[optional("pattern", NON_EMPTY), LAUNCH_SETUP]),
+        // senpi#7891 (ledger row 76): `available: true` lists only the models whose provider has configured
+        // auth; any other type is the `invalid_input` refusal the exported member gives.
+        input: object(&[
+            optional("pattern", NON_EMPTY),
+            optional("available", BOOL),
+            LAUNCH_SETUP,
+        ]),
         answer: AnswerShape::Value,
         waits: true,
     },

@@ -73,9 +73,7 @@ pub fn decide_external_paths(
             if let Some(entries) = directories.borrow().get(directory) {
                 return Ok(entries.clone());
             }
-            let entries: Vec<String> = std::fs::read_dir(directory)?
-                .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-                .collect::<io::Result<_>>()?;
+            let entries: Vec<String> = crate::path_facts::list_directory(directory)?;
             directories
                 .borrow_mut()
                 .insert(directory.to_owned(), entries.clone());

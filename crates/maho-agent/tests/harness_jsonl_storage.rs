@@ -554,3 +554,67 @@ async fn scan_entries_orders_and_filters_stamped_entries() {
     storage.close(&BACKGROUND_CONTEXT).await;
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
+
+/// senpi#7445 (ledger row 169, review finding (b)): the storage records where each line of the file sits
+/// on one stated basis (byte offsets from the file's first byte) and keeps it true as its writer appends,
+/// so a line appended after the load reads back by its recorded range.
+#[tokio::test]
+async fn line_byte_ranges_follow_the_writer_and_read_back_each_line() {
+    let root = temp_root("line-ranges");
+    let options = options(file_system(&root), "line-ranges.jsonl");
+    let storage = JsonlStorage::create(
+        options,
+        header("line-ranges"),
+        vec![insert_entry(user_entry("a", "first"))],
+        &BACKGROUND_CONTEXT,
+    )
+    .await
+    .expect("create");
+    let loaded = storage.line_byte_ranges();
+    // The file holds a header line and one entry line, and the index covers exactly the file's bytes.
+    let path = std::path::Path::new(&root).join("line-ranges.jsonl");
+    let opened = std::fs::read_to_string(&path).expect("read");
+    assert_eq!(loaded.len(), 2, "the header line and the entry line");
+    assert_eq!(loaded.covered_bytes(), opened.len());
+    assert_eq!(
+        loaded.line(&opened, 0).map(|line| line.starts_with('{')),
+        Some(true)
+    );
+    assert_eq!(
+        loaded.line(&opened, 1).map(|line| line.starts_with('{')),
+        Some(true)
+    );
+
+    storage
+        .commit(
+            vec![insert_entry(user_entry("b", "second"))],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("append");
+    let appended = storage.line_byte_ranges();
+    assert_eq!(appended.len(), 3, "the append extended the index");
+    let written = std::fs::read_to_string(&path).expect("read");
+    assert_eq!(appended.covered_bytes(), written.len());
+    assert_eq!(
+        appended.get(2),
+        Some(loaded.covered_bytes()..written.trim_end_matches('\n').len()),
+        "the appended line starts where the loaded bytes ended"
+    );
+    for index in 0..3 {
+        let line = appended
+            .line(&written, index)
+            .unwrap_or_else(|| panic!("line {index} reads back"));
+        assert!(line.starts_with('{'), "{line}");
+    }
+    // The same basis a load reads at: the text the storage answers for a line is that line of the file.
+    assert_eq!(
+        storage
+            .line_text(2, &BACKGROUND_CONTEXT)
+            .await
+            .expect("read"),
+        appended.line(&written, 2).map(str::to_owned)
+    );
+    storage.close(&BACKGROUND_CONTEXT).await;
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}

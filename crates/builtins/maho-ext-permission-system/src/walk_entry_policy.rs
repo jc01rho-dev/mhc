@@ -68,24 +68,25 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 
 /// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
 ///
-/// Row 153 fail-closed: when canonicalize fails for a reason other than "does not exist" (ENOTDIR,
-/// EACCES, a loop), the path identity is unknown rather than merely missing, so the entry is excluded
-/// (deny) instead of being matched by spelling only - a link into a denied directory must not slip
-/// through because its identity could not be read. A missing path (ENOENT) keeps the old behaviour:
-/// it is judged by spelling.
+/// senpi#7574 (ledger row 159): the path probe runs on the identity worker, so no synchronous filesystem call
+/// for a path a tool call supplied touches the thread the host decides on. A probe the worker could not answer
+/// - it never started, or the path's identity is unknown - fails closed, so a link into a denied directory is
+/// refused instead of matching by spelling (senpi#7796). A merely missing path stays judged by spelling, which
+/// keeps row 153's boundary.
 pub fn excludes(
     service: &PermissionService,
     walked: &Path,
     cwd: Option<&Path>,
     tool: &str,
 ) -> bool {
-    let resolved = match std::fs::canonicalize(walked) {
-        Ok(path) => Some(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return true,
+    let Some(facts) = crate::path_facts::path_facts(walked) else {
+        return true;
     };
-    let spellings = walk_entry_spellings(walked, resolved.as_deref(), cwd);
-    let canonical = resolved.as_deref().map(canonical_identity);
+    if facts.unresolved {
+        return true;
+    }
+    let spellings = walk_entry_spellings(walked, facts.canonical.as_deref(), cwd);
+    let canonical = facts.canonical.as_deref().map(canonical_identity);
     walk_permissions(tool).iter().any(|permission| {
         service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
     })
@@ -210,6 +211,9 @@ pub fn canonical_identity(resolved: &Path) -> CanonicalIdentity {
 
 /// Whether the volume holding `path` opens a name under another case: the deepest component whose
 /// case can change is looked up under the swapped case and compared by filesystem identity.
+///
+/// senpi#7574 (ledger row 159): both probes run on the path-identity worker, so deciding an entry's case
+/// folding never blocks the host's thread on a mount.
 fn volume_folds_case(path: &Path) -> bool {
     if cfg!(windows) {
         return true;
