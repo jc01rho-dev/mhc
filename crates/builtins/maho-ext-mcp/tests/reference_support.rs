@@ -51,19 +51,28 @@ pub struct HeaderStub {
 
 impl HeaderStub {
     pub async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    /// `start`, calling `on_initialize` with the `Authorization` of every `initialize` request before it is answered.
+    pub async fn start_with(on_initialize: impl Fn(Option<&str>) + Send + Sync + 'static) -> Self {
         let authorizations = Arc::new(Mutex::new(Vec::new()));
         let observed = authorizations.clone();
+        let on_initialize = Arc::new(on_initialize);
         let app = Router::new().route(
             "/mcp",
             post(move |headers: HeaderMap, Json(request): Json<Value>| {
                 let observed = observed.clone();
+                let on_initialize = on_initialize.clone();
                 async move {
-                    observed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(
-                        headers
-                            .get("authorization")
-                            .and_then(|value| value.to_str().ok())
-                            .map(str::to_owned),
-                    );
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    observed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(authorization.clone());
                     if request.get("id").is_none() {
                         return axum::http::StatusCode::ACCEPTED.into_response();
                     }
@@ -73,6 +82,7 @@ impl HeaderStub {
                     }
                     let result = match method {
                         "initialize" => {
+                            on_initialize(authorization.as_deref());
                             json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"reference","version":"1"}})
                         }
                         _ => json!({"tools":[],"resources":[],"prompts":[]}),

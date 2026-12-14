@@ -232,29 +232,11 @@ pub const MCP_DEFERRED_DISPOSE_TIMEOUT_ENV: &str = "SENPI_MCP_DEFERRED_DISPOSE_T
 /// The default disposal deadline for deferred startup continuations (senpi#7271).
 pub const MCP_DEFERRED_DISPOSE_TIMEOUT_MS: u64 = 15_000;
 
-/// Resolves the disposal deadline from the session environment, falling back to the default.
+/// Resolves the disposal deadline from the session environment, falling back to the default (service.ts
+/// `resolveMcpDeferredDisposeTimeoutMs`): NaN, a negative or an infinite value never zeroes or unbounds the wait.
 pub fn resolve_mcp_deferred_dispose_timeout_ms(environment: Option<&str>) -> u64 {
-    let parsed = environment
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .and_then(|raw| {
-            let hex = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X"));
-            let binary = raw.strip_prefix("0b").or_else(|| raw.strip_prefix("0B"));
-            let octal = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O"));
-            if let Some(hex) = hex {
-                u64::from_str_radix(hex, 16).ok()
-            } else if let Some(binary) = binary {
-                u64::from_str_radix(binary, 2).ok()
-            } else if let Some(octal) = octal {
-                u64::from_str_radix(octal, 8).ok()
-            } else {
-                raw.parse::<f64>().ok().map(|value| value as u64)
-            }
-        });
-    match parsed {
-        Some(value) => value,
-        None => MCP_DEFERRED_DISPOSE_TIMEOUT_MS,
-    }
+    environment_milliseconds(environment)
+        .map_or(MCP_DEFERRED_DISPOSE_TIMEOUT_MS, |value| value as u64)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpStartupRaceResult {
@@ -311,23 +293,26 @@ impl McpDeferredAttach {
     }
 }
 pub fn resolve_mcp_startup_timeout_ms(configured: Option<f64>, environment: Option<&str>) -> f64 {
-    if let Some(raw) = environment.map(str::trim).filter(|raw| !raw.is_empty()) {
-        let parsed = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-            u64::from_str_radix(hex, 16).ok().map(|value| value as f64)
-        } else if let Some(binary) = raw.strip_prefix("0b").or_else(|| raw.strip_prefix("0B")) {
-            u64::from_str_radix(binary, 2)
-                .ok()
-                .map(|value| value as f64)
-        } else if let Some(octal) = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O")) {
-            u64::from_str_radix(octal, 8).ok().map(|value| value as f64)
-        } else {
-            raw.parse::<f64>().ok()
-        };
-        if let Some(value) = parsed.filter(|value| value.is_finite() && *value >= 0.0) {
-            return value;
-        }
-    }
-    configured.unwrap_or(MCP_STARTUP_RACE_MS)
+    environment_milliseconds(environment)
+        .or(configured)
+        .unwrap_or(MCP_STARTUP_RACE_MS)
+}
+/// A millisecond override read the way upstream reads it (`Number(raw)` with its `0x`/`0b`/`0o` prefixes), kept only
+/// when it is finite and non-negative; anything else leaves the caller's default in place.
+fn environment_milliseconds(environment: Option<&str>) -> Option<f64> {
+    let raw = environment.map(str::trim).filter(|raw| !raw.is_empty())?;
+    let parsed = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok().map(|value| value as f64)
+    } else if let Some(binary) = raw.strip_prefix("0b").or_else(|| raw.strip_prefix("0B")) {
+        u64::from_str_radix(binary, 2)
+            .ok()
+            .map(|value| value as f64)
+    } else if let Some(octal) = raw.strip_prefix("0o").or_else(|| raw.strip_prefix("0O")) {
+        u64::from_str_radix(octal, 8).ok().map(|value| value as f64)
+    } else {
+        raw.parse::<f64>().ok()
+    };
+    parsed.filter(|value| value.is_finite() && *value >= 0.0)
 }
 pub async fn wait_for_mcp_startup_race<T, E>(
     connect: impl std::future::Future<Output = Result<T, E>>,
