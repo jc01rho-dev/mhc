@@ -3642,6 +3642,104 @@ async fn failed_async_factory_rolls_back_flags_and_subscriptions() {
     assert_eq!(loaded.errors[0].extension_path, "failed");
 }
 
+fn coded_load_info() -> UserFacingErrorInfo {
+    UserFacingErrorInfo {
+        code: "LOAD_NEEDS_LOGIN".into(),
+        message: "Sign in first.".into(),
+        action: Some("Run /login.".into()),
+        docs_url: Some("https://example.com/login".into()),
+    }
+}
+
+fn coded_load_failure(info: &UserFacingErrorInfo) -> ExtensionFailure {
+    let mut failure: ExtensionFailure = UserFacingError::new(info.clone()).into();
+    failure.stack = Some("load-stack".into());
+    failure
+}
+
+#[test]
+fn a_native_factory_panic_keeps_its_contract_and_stack_in_the_load_error() {
+    use maho_ext_host::loader::*;
+    struct Coded(UserFacingErrorInfo);
+    impl Extension for Coded {
+        fn register(&self, _: &mut ExtensionApi) {
+            std::panic::panic_any(coded_load_failure(&self.0));
+        }
+    }
+    struct Plain;
+    impl Extension for Plain {
+        fn register(&self, _: &mut ExtensionApi) {
+            std::panic::panic_any(String::from("plain boom"));
+        }
+    }
+    let info = coded_load_info();
+    let factories = vec![
+        NativeExtensionFactory {
+            path: "coded".into(),
+            source_info: SourceInfo::default(),
+            extension: Box::new(Coded(info.clone())),
+        },
+        NativeExtensionFactory {
+            path: "plain".into(),
+            source_info: SourceInfo::default(),
+            extension: Box::new(Plain),
+        },
+    ];
+    let loaded = load_extensions(
+        factories,
+        Path::new("/tmp"),
+        ExtensionSessionProfile::default(),
+    );
+    assert_eq!(loaded.errors.len(), 2);
+    let coded = &loaded.errors[0];
+    assert_eq!(coded.extension_path, "coded");
+    assert_eq!(coded.event, "load");
+    assert_eq!(coded.user_facing.as_ref(), Some(&info));
+    assert_eq!(coded.stack.as_deref(), Some("load-stack"));
+    assert!(
+        coded
+            .error
+            .ends_with(UserFacingError::new(info.clone()).message())
+    );
+    let plain = &loaded.errors[1];
+    assert_eq!(plain.extension_path, "plain");
+    assert_eq!(plain.user_facing, None);
+    assert_eq!(plain.stack, None);
+    assert!(plain.error.ends_with("plain boom"));
+}
+
+#[tokio::test]
+async fn an_async_factory_failure_keeps_its_contract_and_stack_in_the_load_error() {
+    use maho_ext_host::loader::*;
+    let info = coded_load_info();
+    let coded = info.clone();
+    let factory = NativeAsyncExtensionFactory {
+        path: "coded".into(),
+        source_info: SourceInfo::default(),
+        factory: Arc::new(move |_| {
+            let failure = coded_load_failure(&coded);
+            Box::pin(async move { Err(failure) })
+        }),
+    };
+    let loaded = load_extensions_async(
+        vec![factory],
+        Path::new("/tmp"),
+        ExtensionSessionProfile::default(),
+    )
+    .await;
+    assert_eq!(loaded.errors.len(), 1);
+    let error = &loaded.errors[0];
+    assert_eq!(error.extension_path, "coded");
+    assert_eq!(error.event, "load");
+    assert_eq!(error.user_facing.as_ref(), Some(&info));
+    assert_eq!(error.stack.as_deref(), Some("load-stack"));
+    assert!(
+        error
+            .error
+            .ends_with(UserFacingError::new(info.clone()).message())
+    );
+}
+
 #[test]
 fn protected_shortcut_is_rejected_and_extension_collision_is_reported() {
     let mut first = LoadedExtension::new("first", "/tmp".into(), SourceInfo::default());

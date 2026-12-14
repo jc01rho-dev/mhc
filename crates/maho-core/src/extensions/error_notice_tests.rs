@@ -207,6 +207,24 @@ fn paths_are_cut_to_file_names_including_spaces_quotes_unc_and_file_urls() {
         ),
         ("open \\\\server\\share\\x.txt failed", "open x.txt failed"),
         ("load file:///home/tester/a b/c.ts:3:4", "load c.ts:3:4"),
+        ("write failed:/srv/home/tester/x.txt", "write failed:x.txt"),
+        (
+            "read data/vault/secret.txt failed",
+            "read secret.txt failed",
+        ),
+        (
+            "read ..\\data\\vault\\secret.txt failed",
+            "read secret.txt failed",
+        ),
+        (
+            "open 'data/vault/secret.txt' failed",
+            "open 'secret.txt' failed",
+        ),
+        (
+            "open /home/tester/My Docs/secret: denied",
+            "open secret: denied",
+        ),
+        ("open /home/tester/My Docs/secret", "open secret"),
     ] {
         let home = if message.contains("C:\\") {
             "C:\\Users\\tester"
@@ -216,6 +234,44 @@ fn paths_are_cut_to_file_names_including_spaces_quotes_unc_and_file_urls() {
         let reason = extension_error_reason_under(message, home);
         assert_eq!(reason, expected, "{message}");
         assert!(!reason.contains("tester"), "{reason}");
+    }
+}
+
+#[test]
+fn prose_and_urls_are_not_read_as_paths() {
+    for message in [
+        "retry and/or restart",
+        "see https://example.com/a/b/c for help",
+        "ENOENT: no such file (run /login first)",
+        "status: 3 of 5",
+    ] {
+        assert_eq!(
+            extension_error_reason_under(message, HOME),
+            message,
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_source_name_is_one_short_line() {
+    for (path, name) in [
+        ("/opt/app/my\next\t.js", "my ext"),
+        ("/opt/app/a\r\n\t b\u{2028}c/index.ts", "a b c"),
+        ("command:go\n  now\u{1b}[31m", "/go now"),
+        ("command:\n\t", "a command"),
+        ("/opt/app/\n\t.js", "an extension"),
+    ] {
+        assert_eq!(extension_source_name(path), name, "{path:?}");
+    }
+    for path in [
+        format!("/opt/app/{}.js", "n".repeat(500)),
+        format!("command:{}", "c".repeat(500)),
+    ] {
+        let name = extension_source_name(&path);
+        assert!(name.chars().count() <= MAX_SOURCE_NAME_CHARACTERS + 1);
+        assert!(name.ends_with('\u{2026}'), "{name}");
+        assert!(!name.contains(char::is_whitespace));
     }
 }
 

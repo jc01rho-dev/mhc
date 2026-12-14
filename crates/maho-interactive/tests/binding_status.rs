@@ -171,6 +171,52 @@ async fn an_extension_failure_request_renders_a_notice_without_the_stack() {
 }
 
 #[tokio::test]
+async fn a_failing_handler_reaches_the_chat_through_the_bound_error_listener() {
+    use maho_tui::tui::Component;
+    let (mut mode, _directory, session) = bound_mode().await;
+    let failing: maho_ext_api::ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            let mut failure = maho_ext_api::ExtensionFailure::new(
+                "could not read /home/someone/state/cache.json",
+            );
+            failure.stack =
+                Some("Error: could not read\n    at stackframe (flaky-ext.js:1:1)".to_owned());
+            Err(failure)
+        })
+    });
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "/opt/app/flaky-ext.js",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension
+        .handlers
+        .insert(maho_ext_api::EventKind::BeforeAgentStart, vec![failing]);
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            session.extension_context(mode.extension_ui.clone()),
+        ))
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        mode.submit("hi", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("prompt");
+    mode.drain_events();
+    let rendered = maho_tui::utils::strip_terminal_sequences(&mode.render(160).join("\n"));
+    assert!(rendered.contains("flaky-ext"), "{rendered}");
+    assert!(rendered.contains("cache.json"), "{rendered}");
+    assert!(!rendered.contains("someone"), "{rendered}");
+    assert!(!rendered.contains("stackframe"), "{rendered}");
+    mode.dispose();
+}
+
+#[tokio::test]
 async fn each_binding_registers_the_terminal_presentation_until_the_terminal_ends() {
     use maho_tui::tui::Component;
     let (mut mode, _directory, _session) = bound_mode().await;

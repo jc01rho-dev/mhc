@@ -11,6 +11,13 @@ pub struct LoadExtensionsResult {
     pub runtime: ExtensionRuntime,
     pub events: EventBus,
 }
+/// A load failure through `ExtensionError::from_failure`, so the stack and the user-facing contract survive;
+/// only the raw `error` text gets the load prefix.
+fn load_failure(extension_path: String, failure: &ExtensionFailure) -> ExtensionError {
+    let mut error = ExtensionError::from_failure(extension_path, "load", failure);
+    error.error = format!("Failed to load extension: {}", error.error);
+    error
+}
 struct FactoryScopeGuard {
     runtime: ExtensionRuntime,
     events: EventBus,
@@ -50,36 +57,30 @@ pub fn load_extensions(
                     api.runtime
                         .invalidate_registration("Extension factory failed to load");
                     api.events.invalidate_registration();
-                    errors.push(ExtensionError {
-                        extension_path: factory.path,
-                        event: "load".into(),
-                        error: format!("Failed to load extension: {}", error.message),
-                        stack: error.stack,
-                        user_facing: None,
-                    });
+                    errors.push(load_failure(factory.path, &error));
                 }
             },
             Err(payload) => {
                 api.runtime
                     .invalidate_registration("Extension factory failed to load");
                 api.events.invalidate_registration();
-                let failure = payload.downcast_ref::<ExtensionFailure>();
-                let message = failure
-                    .map(|error| error.message.clone())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .or_else(|| {
-                        payload
-                            .downcast_ref::<&str>()
-                            .map(|message| (*message).to_owned())
-                    })
-                    .unwrap_or_else(|| "Native extension factory panicked".into());
-                errors.push(ExtensionError {
-                    extension_path: factory.path,
-                    event: "load".into(),
-                    error: format!("Failed to load extension: {message}"),
-                    stack: failure.and_then(|error| error.stack.clone()),
-                    user_facing: None,
-                });
+                let failure = payload
+                    .downcast_ref::<ExtensionFailure>()
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        ExtensionFailure::new(
+                            payload
+                                .downcast_ref::<String>()
+                                .cloned()
+                                .or_else(|| {
+                                    payload
+                                        .downcast_ref::<&str>()
+                                        .map(|message| (*message).to_owned())
+                                })
+                                .unwrap_or_else(|| "Native extension factory panicked".into()),
+                        )
+                    });
+                errors.push(load_failure(factory.path, &failure));
             }
         }
     }
@@ -211,13 +212,7 @@ pub async fn load_extensions_async(
                 api.runtime
                     .invalidate_registration("Extension factory failed to load");
                 api.events.invalidate_registration();
-                errors.push(ExtensionError {
-                    extension_path: factory.path,
-                    event: "load".into(),
-                    error: format!("Failed to load extension: {}", error.message),
-                    stack: error.stack,
-                    user_facing: None,
-                });
+                errors.push(load_failure(factory.path, &error));
             }
         }
     }

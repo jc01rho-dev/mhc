@@ -19,6 +19,7 @@ use crate::config::{get_debug_log_path, home_dir};
 use crate::hidden_stdout_log::append_debug_log_entry;
 
 const MAX_REASON_CHARACTERS: usize = 240;
+const MAX_SOURCE_NAME_CHARACTERS: usize = 80;
 
 /// What every surface shows for an extension failure (senpi `ExtensionErrorNotice`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,12 +82,20 @@ impl ExtensionErrorNotice {
 }
 
 // A path is two or more separator-led segments, optionally rooted at `~`, a drive, a UNC prefix or `file://`;
-// the lead character (or the start of the line) keeps prose such as "and/or" from being read as a path.
+// the lead character (or the start of the line) keeps prose such as "and/or" from being read as a path. A
+// colon or semicolon leads too (`failed:/srv/x/y.txt`); `://` never matches, so a URL stays whole.
 static FILESYSTEM_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(^|[\s"'`(<\[=,])((?:file://)?(?:~|[A-Za-z]:|\\)?(?:[\\/][^\s\\/"'`)\]>,]+){2,}[\\/]?)"#,
+        r#"(^|[\s"'`(<\[=,:;])((?:file://)?(?:~|[A-Za-z]:|\\)?(?:[\\/][^\s\\/"'`)\]>,]+){2,}[\\/]?)"#,
     )
     .expect("filesystem path pattern")
+});
+
+// A relative path: a first segment then two or more separator-led ones (three components). Two components
+// ("and/or") stay prose. The first segment excludes `:` and `/`, so a URL (`https://host/a/b`) never starts one.
+static RELATIVE_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(^|[\s"'`(<\[=,:;])([^\s\\/"'`)\]>,:;]+(?:[\\/][^\s\\/"'`)\]>,]+){2,}[\\/]?)"#)
+        .expect("relative path pattern")
 });
 
 // senpi QUOTED_PATH backreferences its opening quote; the regex crate has no backreferences, so each quote
@@ -111,6 +120,13 @@ static HOME_FILE_PATH: LazyLock<Regex> = LazyLock::new(|| {
         .expect("home file path pattern")
 });
 
+// What is left of a home path (already `~`) once `HOME_FILE_PATH` has taken the ones that end in a file name:
+// a spaced directory without an extension (`~/My Docs/secret`). It runs to a colon, semicolon, comma or
+// parenthesis followed by a space, or to the end; only the last segment stays, so nothing after it is lost.
+static HOME_PATH_REST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(~[\\/][^"'`\n]*?)([:;,)]\s|[:;,)]$|$)"#).expect("home path rest pattern")
+});
+
 static SCRIPT_EXTENSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.[cm]?[jt]sx?$").expect("script extension pattern"));
 
@@ -125,6 +141,14 @@ fn strip_control_characters(text: &str) -> String {
             )
         })
         .collect()
+}
+
+/// One line, no ANSI or control characters, runs of whitespace (tabs and newlines included) collapsed to one
+/// space, and a length cap: a source name lands in a title and a `source` line on every surface.
+fn tidy_source_name(text: &str) -> String {
+    let cleaned = strip_control_characters(&strip_ansi_sequences(text));
+    let collapsed = WHITESPACE.replace_all(&cleaned, " ");
+    cut_to_length(collapsed.trim(), MAX_SOURCE_NAME_CHARACTERS)
 }
 
 fn last_segment(value: &str) -> String {
@@ -144,6 +168,8 @@ fn cut_to_length(text: &str, max: usize) -> String {
 }
 
 /// The user's home directory, written with either separator, so a path under it never shows the account name.
+/// It only counts where a path can begin: `/srv/home/tester/x` is not under the home `/home/tester`, and
+/// rewriting it to `/srv~/x` would let `HOME_FILE_PATH` eat the `~/x.txt` half and glue the rest together.
 fn replace_home_prefix(text: &str, home: &str) -> String {
     if home.chars().count() < 2 {
         return text.to_owned();
@@ -153,9 +179,13 @@ fn replace_home_prefix(text: &str, home: &str) -> String {
         .map(regex::escape)
         .collect::<Vec<_>>()
         .join(r"[\\/]");
-    match Regex::new(&format!(r"(?i)(?:file://)?{segments}([\\/]|$)")) {
+    match Regex::new(&format!(
+        r"(?i)(^|[^\w.~\\/-])(?:file://)?{segments}([\\/]|$)"
+    )) {
         Ok(pattern) => pattern
-            .replace_all(text, |captures: &Captures<'_>| format!("~{}", &captures[1]))
+            .replace_all(text, |captures: &Captures<'_>| {
+                format!("{}~{}", &captures[1], &captures[2])
+            })
             .into_owned(),
         Err(_) => text.to_owned(),
     }
@@ -167,7 +197,7 @@ pub fn extension_source_name(extension_path: &str) -> String {
         return "the session runtime".to_owned();
     }
     if let Some(command) = extension_path.strip_prefix("command:") {
-        let command = strip_control_characters(&strip_ansi_sequences(command));
+        let command = tidy_source_name(command);
         return if command.is_empty() {
             "a command".to_owned()
         } else {
@@ -185,7 +215,7 @@ pub fn extension_source_name(extension_path: &str) -> String {
     } else {
         stem.as_str()
     };
-    let name = strip_control_characters(&strip_ansi_sequences(name));
+    let name = tidy_source_name(name);
     if name.is_empty() {
         "an extension".to_owned()
     } else {
@@ -206,6 +236,11 @@ fn extension_error_reason_under(message: &str, home: &str) -> String {
             format!("{}{}", last_segment(&captures[1]), &captures[2])
         })
         .into_owned();
+    reason = HOME_PATH_REST
+        .replace_all(&reason, |captures: &Captures<'_>| {
+            format!("{}{}", last_segment(&captures[1]), &captures[2])
+        })
+        .into_owned();
     for (quote, pattern) in QUOTED_PATHS.iter() {
         reason = pattern
             .replace_all(&reason, |captures: &Captures<'_>| {
@@ -214,6 +249,11 @@ fn extension_error_reason_under(message: &str, home: &str) -> String {
             .into_owned();
     }
     reason = FILESYSTEM_PATH
+        .replace_all(&reason, |captures: &Captures<'_>| {
+            format!("{}{}", &captures[1], last_segment(&captures[2]))
+        })
+        .into_owned();
+    reason = RELATIVE_PATH
         .replace_all(&reason, |captures: &Captures<'_>| {
             format!("{}{}", &captures[1], last_segment(&captures[2]))
         })
