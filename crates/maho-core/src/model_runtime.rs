@@ -734,6 +734,17 @@ struct AvailabilityState {
     busy_retry_pending: bool,
 }
 
+/// What [`ModelRuntime::session_next_account`] can say about a session's next turn on a provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionNextAccount {
+    /// The stream does not rotate this provider: its lane picks the account per request.
+    NotRotated,
+    /// The account the rotation stream picks first.
+    Account(String),
+    /// No account the stream lists could serve the turn (all blocked).
+    NoAccount,
+}
+
 #[derive(Clone)]
 pub struct ModelRuntime {
     models: Models,
@@ -2468,6 +2479,34 @@ impl ModelRuntime {
             .filter_map(|account| account.get("name")?.as_str().map(str::to_owned))
             .collect();
         (!matches.is_empty()).then_some(matches)
+    }
+
+    /// senpi#7912 `getSessionNextAccount`: the account this session's next turn on `model` starts on, the rotation
+    /// stream's own first pick over the accounts that are not blocked (the pin, else the pool's order, strategy,
+    /// round-robin turn and headroom), previewed without taking a turn.
+    pub async fn session_next_account(
+        &self,
+        model: &Model,
+        session_id: &str,
+    ) -> Result<SessionNextAccount, String> {
+        let request = maho_ai::types::ProviderRequestOptions::default();
+        let Some(rotation) = self.could_rotate_credentials(model, &request) else {
+            return Ok(SessionNextAccount::NotRotated);
+        };
+        let Some(sources) = rotation.sources(&model.provider).await else {
+            return Ok(SessionNextAccount::NotRotated);
+        };
+        let now = maho_ai::utils::diagnostics::now_ms().max(0) as u64;
+        let available = sources
+            .list_without_leases()
+            .await?
+            .into_iter()
+            .filter(|slot| crate::credential_pool::failover::is_available(&slot.slot, now))
+            .collect::<Vec<_>>();
+        Ok(match sources.preview_pick(&available, session_id) {
+            Some(slot) => SessionNextAccount::Account(slot.slot.name),
+            None => SessionNextAccount::NoAccount,
+        })
     }
 
     fn could_rotate_credentials(

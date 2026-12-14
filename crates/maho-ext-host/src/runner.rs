@@ -3135,6 +3135,7 @@ impl ExtensionRunner {
     ) -> Result<DiscoveredResources, ExtensionFailure> {
         self.runtime.assert_active()?;
         let mut combined = DiscoveredResources::default();
+        let mut allow_list: Option<Vec<String>> = None;
         for (path, handler) in self.handlers(EventKind::ResourcesDiscover) {
             let mut event = ExtensionEvent::ResourcesDiscover(ResourcesDiscoverEvent {
                 cwd: cwd.clone(),
@@ -3158,12 +3159,18 @@ impl ExtensionRunner {
                     combined.prompt_paths.extend(convert(next.prompt_paths));
                     combined.theme_paths.extend(convert(next.theme_paths));
                     combined.hook_paths.extend(convert(next.hook_paths));
+                    // Every list narrows the set (senpi#7777), so a later handler can only take skills away.
+                    if let Some(next_list) = next.skill_allow_list {
+                        allow_list =
+                            Some(narrow_skill_allow_list(allow_list.as_deref(), &next_list));
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => self.report(&path, EventKind::ResourcesDiscover, error),
             }
             self.runtime.assert_active()?;
         }
+        combined.skill_allow_list = allow_list;
         Ok(combined)
     }
     pub async fn emit_user_bash(
