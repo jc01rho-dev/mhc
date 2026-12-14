@@ -1244,8 +1244,7 @@ pub struct AgentSessionInner {
     structured_lane: crate::structured_session_lane::StructuredSessionLane,
     /// senpi `_unregisterMemoryReport`: a no-op unless `SENPI_MEMORY_REPORT=1`; released on dispose.
     memory_report_unregister: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Keeps the `on_admitted` listener registered for as long as the session lives (senpi#7610): the subscription
-    /// unregisters when dropped, so a local would have unregistered at the end of the constructor.
+    /// Keeps the `on_admitted` listener registered for the session's life (senpi#7610): the subscription unregisters when dropped, so a local would have unregistered at the constructor's end.
     external_admitted_subscription: Mutex<
         Option<
             crate::external_admission::EmittedSubscription<
@@ -5428,9 +5427,7 @@ impl AgentSession {
                     AgentSession { inner }.refresh_lifecycle();
                 }
             }));
-        // senpi#7610: read at admission, so a reloaded runner hears it, and emitted detached like every other
-        // event a handler may await in. The listener holds the session weakly (it lives ON the session, so a strong
-        // capture would keep it alive forever), and its subscription is held on the session so it stays registered.
+        // senpi#7610: read at admission, so a reloaded runner hears it, and emitted detached like any other awaited event. The listener holds the session weakly and its subscription lives on the session, so it stays put.
         let weak_session = std::sync::Arc::downgrade(&session.inner);
         let subscription = session.external_admission.on_admitted(Arc::new(
             move |delivery_id: &str, text: &str| {
@@ -7675,9 +7672,7 @@ impl AgentSession {
 
     /// senpi `_stopEngineTurn`: an engine-originated turn that would exceed the engine-wide bound is not
     /// started; the stop is recorded (best effort), emitted and shown (senpi#2967).
-    /// senpi `_peerDeliveryCap`: the cap a peer delivery's turn would meet now (senpi#7138), counted as
-    /// `stop_engine_turn_with_release` will count it: a delivery that releases an unattended hold is the released turn,
-    /// outside the resume window.
+    /// senpi `_peerDeliveryCap`: the cap a peer delivery's turn would meet now (senpi#7138), counted as `stop_engine_turn_with_release` counts it: a delivery releasing an unattended hold is the released turn.
     fn peer_delivery_cap(&self) -> Option<Value> {
         let history = self.with_session_manager(|manager| {
             manager.reduce_history(&crate::engine_turn_limit::ENGINE_TURN_HISTORY)

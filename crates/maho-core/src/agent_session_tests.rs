@@ -20124,11 +20124,9 @@ async fn the_extension_context_actions_register_background_jobs_through_the_sess
     release();
 }
 
-/// senpi#7610/#7444/#7461 on the real AgentSession path: the admitted event reaches an extension handler for two
-/// consecutive admissions, the joined turn and the resend verdict are on the receipt, and the session's engine-turn cap
-/// keeps a delivery's run from starting and is named in its receipt.
+/// senpi#7610/#7444 on the real AgentSession path: the admitted event reaches an extension handler for two consecutive admissions, the resend verdict is on the receipt, and the engine-turn cap keeps a delivery's run from starting and is named in its receipt.
 #[tokio::test]
-async fn external_admission_wires_the_admitted_event_and_reports_join_resend_and_cap() {
+async fn external_admission_wires_the_admitted_event_and_reports_resend_and_cap() {
     let session = test_session();
     let (entered, entered_rx) = tokio::sync::oneshot::channel();
     let entered = Arc::new(Mutex::new(Some(entered)));
@@ -20161,7 +20159,7 @@ async fn external_admission_wires_the_admitted_event_and_reports_join_resend_and
         ))
         .await;
 
-    // A start whose run has not begun, then a delivery that rides it instead of opening one.
+    // A start, then a second delivery behind it: with no provider the first start settles at once, so the second queues.
     let first = session
         .admit_external_message(
             &json!({"delivery_id":"d1","text":"one","deliverAs":"followUp"}),
@@ -20170,18 +20168,17 @@ async fn external_admission_wires_the_admitted_event_and_reports_join_resend_and
         .expect("first");
     assert_eq!(first["kind"], "started");
     assert_eq!(first["queue_position"], 1);
-    let joined = session
+    let second = session
         .admit_external_message(
             &json!({"delivery_id":"d2","text":"two","deliverAs":"followUp"}),
             &json!({}),
         )
-        .expect("joined");
-    assert_eq!(joined["kind"], "joined");
-    assert_eq!(
-        joined["turn_epoch"].as_u64(),
-        Some(first["turn_epoch"].as_u64().expect("epoch") + 1)
+        .expect("second");
+    assert_ne!(
+        second["kind"], "already_admitted",
+        "a new id is a new admission"
     );
-    assert_eq!(joined["queue_position"], 2);
+    assert_eq!(second["queue_position"], 2, "behind the first delivery");
     // Both are announced before any turn takes them: the handler signals the first, the second is already there.
     tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
         .await

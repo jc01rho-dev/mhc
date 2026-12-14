@@ -13,8 +13,7 @@ struct InputState {
 }
 /// senpi `onEmitted` listener: told the delivery id whose transcript entry was just written.
 pub type EmittedListener = Arc<dyn Fn(&str) + Send + Sync>;
-/// senpi `onAdmitted` listener (senpi#7610): told the delivery a turn may now take, at admission and before any turn
-/// does. Once per delivery id; never for a refused one.
+/// senpi `onAdmitted` listener (senpi#7610): told the delivery a turn may now take, at admission and before any turn does. Once per delivery id; never for a refused one.
 pub type AdmittedListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct ExternalAdmission {
@@ -226,9 +225,7 @@ impl ExternalAdmission {
         }
         g
     }
-    /// Test fixture for admissions with no hold, no engine-turn cap and no held line. Production entries call
-    /// [`ExternalAdmission::admit_with_position`] with a real snapshot: this shorthand would bypass the held cap, the
-    /// held-notice duplicate check and the held-line position (senpi#7628/#7588/#7138).
+    /// Test fixture with no hold, no cap and no held line; production calls [`ExternalAdmission::admit_with_position`], so this bypasses the cap, duplicate check and position (senpi#7628/#7588/#7138).
     #[cfg(test)]
     pub fn admit(
         &self,
@@ -237,7 +234,16 @@ impl ExternalAdmission {
         busy: bool,
         deliver: impl FnOnce(Value, &str) -> Result<(), String>,
     ) -> Result<Value, String> {
-        self.admit_holding(input, busy, &[], &|| Vec::new(), None, deliver)
+        self.admit_with_position(
+            input,
+            editor,
+            busy,
+            &[],
+            None,
+            &|| Vec::new(),
+            None,
+            deliver,
+        )
     }
 
     /// Test shorthand for [`ExternalAdmission::admit_with_position`] without the ownership gate.
@@ -263,10 +269,7 @@ impl ExternalAdmission {
         )
     }
 
-    /// Admission with the full receipt context (senpi#7588/#7628/#7138/#7610): `held_by` names the holds keeping a
-    /// start from running, `held_peer_deliveries` reads the line under this admission's ledger lock so two admissions
-    /// cannot both pass the cap, and `engine_turn_cap` is the cap that would keep a start from opening a run. Every
-    /// `Ok` receipt carries `queue_position` and `holds`.
+    /// Admission with the full receipt context (senpi#7588/#7628/#7138/#7610): `held_by` names the holds keeping a start from running, `held_peer_deliveries` is the line read under the ledger lock, `engine_turn_cap` the cap.
     #[allow(clippy::too_many_arguments)]
     pub fn admit_with_position(
         &self,
@@ -289,12 +292,10 @@ impl ExternalAdmission {
             return Err(reason.clone());
         }
         let id = input["delivery_id"].as_str().ok_or("missing delivery id")?;
-        // A reservation placeholder is this caller's own in-flight lane, not an admission: counting it would suppress
-        // the `on_admitted` announcement of the very delivery that is reserving (senpi#7610).
+        // A reservation placeholder is this caller's lane, not an admission. Counting it would suppress the `on_admitted` announcement of the delivery reserving it (senpi#7610).
         let already_pending = l.pending.get(id).is_some_and(|lane| !lane.is_empty());
         let result = |kind: &str, epoch: u64| json!({"kind":kind,"turn_epoch":epoch});
-        // Read the held peer-delivery line under the ledger lock so two admissions cannot both observe the same
-        // pre-deliver snapshot and both pass the cap (senpi#7628/#7588).
+        // Read the line under the ledger lock so two admissions cannot both see the same pre-deliver snapshot and pass the cap (senpi#7628/#7588).
         let held_peer_deliveries = held_peer_deliveries();
         let receipt = |kind: &str,
                        epoch: u64,
@@ -334,9 +335,7 @@ impl ExternalAdmission {
                 return Err(crate::agent_session::AgentSession::CODE_OWNERSHIP_REFUSED.to_owned());
             }
         } else if l.holds(id) || held_peer_deliveries.iter().any(|held| held == id) {
-            // A delivery held as a notice is still live: after a restart the held notices name it while this
-            // process's ledger starts empty, so a resend is answered as already admitted, not held and shown twice
-            // (senpi#7588).
+            // Held notices survive a restart while this ledger starts empty, so a resend is already admitted rather than held and shown twice (senpi#7588).
             let position = position_of(id, &held_peer_deliveries, &l);
             return Ok(receipt(
                 "already_admitted",
@@ -346,8 +345,7 @@ impl ExternalAdmission {
                 None,
             ));
         }
-        // Every entry point shares the cap, and nothing is written past it, so the sender keeps the delivery
-        // (senpi#7628): a paused session holds at most `MAX_HELD_PEER_DELIVERIES` peer deliveries.
+        // Nothing is written past the cap every entry point shares, so the sender keeps the delivery (senpi#7628): a paused session holds at most `MAX_HELD_PEER_DELIVERIES`.
         let held_line = held_line_len(&held_peer_deliveries, &l);
         if held_line >= crate::engine_turn_hold_notices::MAX_HELD_PEER_DELIVERIES {
             let position = position_of(id, &held_peer_deliveries, &l);
@@ -380,9 +378,6 @@ impl ExternalAdmission {
             let position = position_of(id, &held_peer_deliveries, &l);
             return Ok(receipt("turn_conflict", l.epoch, position, &[], None));
         }
-        // A run is streaming: the caller's own state, before a pending start is folded in below. That fold is what the
-        // rest of this function means by busy, but a start that has not begun its run is not a running turn (senpi#7461).
-        let run_streaming = busy;
         // A notice takes no turn (senpi#7964): there is no turn to name, start, join or reserve, so no hold or cap keeps
         // it. It is written into the transcript without a run - at once on an idle session, at the running run's next
         // tool boundary otherwise - and the next turn, whatever starts it, reads it.
@@ -410,30 +405,17 @@ impl ExternalAdmission {
                 json!({"kind":"queued","turn_epoch":epoch,"queue_position":position,"holds":[]}),
             );
         }
-        // Whether a run is actually open, as opposed to a start that was admitted but has not begun its run yet.
-        let run_active = run_streaming;
-        // A delivery start sits in the ledger under the lane it was admitted as, and `epoch` is the run it belongs to:
-        // its run begins at `epoch + 1`. A later delivery riding it must name that turn, so all three lanes count.
-        let pending_start_turn = (l.epoch > 0
-            && l.pending
-                .values()
-                .any(|lane| lane == "start" || lane == "capped" || lane == "held"))
-        .then(|| l.epoch + 1);
-        // A start a cap would keep from opening a run is recorded without one, and the sender is told which cap
-        // stopped it (senpi#7138). It is a start, not a join: nothing was pending for it to ride.
+        // Whether a run is open: a start already pending counts, though its run has not begun.
+        let run_active = busy || l.pending.values().any(|lane| lane == "start");
+        // A start a cap keeps from opening a run records none and names the cap that stopped it (senpi#7138).
         let capped = !run_active
-            && pending_start_turn.is_none()
             && input["whenIdle"] != "queue"
             && held_by.is_empty()
             && engine_turn_cap.is_some();
         let (kind, lane, pending_lane, held) = if capped {
             ("held", "start", "capped", true)
         } else if !run_active && input["whenIdle"] != "queue" {
-            // An admitted start's run has not begun: this delivery joins that run's first request instead of opening a
-            // turn of its own, so messages sent together arrive in one turn (senpi#7461, senpi#7478).
-            if pending_start_turn.is_some() {
-                ("joined", "steer", "steer", false)
-            } else if held_by.is_empty() {
+            if held_by.is_empty() {
                 ("started", "start", "start", false)
             } else {
                 // Held: the lane names the hold so a later delivery joins the turn its release opens.
@@ -455,14 +437,12 @@ impl ExternalAdmission {
         };
         let message = delivery_message(input);
         let epoch = l.epoch;
-        // The lane is recorded before delivery so a concurrent admission sees this id and cannot pass the cap on the
-        // same snapshot (senpi#7628); the announcement then precedes any turn work the delivery may start.
+        // Recorded before delivery so a concurrent admission sees this id and cannot pass the cap on the same snapshot (senpi#7628); the announcement comes before any turn work it starts.
         l.pending.insert(id.into(), pending_lane.into());
         let position = position_of(id, &held_peer_deliveries, &l);
         // Drop the ledger lock before announcing: a listener reaches the session and may re-enter admission.
         drop(l);
-        // senpi `admit`: a delivery in the pending set is announced once, before any turn takes it (senpi#7610).
-        // Announcing before `deliver` keeps that order even when delivery starts a turn.
+        // senpi `admit`: a delivery in the pending set is announced once, before any turn takes it (senpi#7610), so the announcement precedes `deliver` even when delivery starts a turn.
         if !already_pending {
             self.announce_admitted(id, input["text"].as_str().unwrap_or_default());
         }
@@ -479,12 +459,6 @@ impl ExternalAdmission {
             let mut answer = result(kind, epoch);
             answer["queue_position"] = position;
             answer["holds"] = json!([]);
-            // A joined input is answered with the turn it joined, not the epoch read before it (senpi#7461/#7478).
-            if kind == "joined"
-                && let Some(turn) = pending_start_turn
-            {
-                answer["turn_epoch"] = json!(turn);
-            }
             Ok(answer)
         }
     }
@@ -610,8 +584,7 @@ impl ExternalAdmission {
         }
     }
 
-    /// senpi `onAdmitted` (senpi#7610): a delivery entered the runtime (started, queued, steered or held), reported
-    /// once per id and never for a refusal. Listeners run with no ledger lock held.
+    /// senpi `onAdmitted` (senpi#7610): a delivery entered the runtime (started, queued, steered or held), reported once per id, never for a refusal, with no ledger lock held.
     pub fn on_admitted(&self, listener: AdmittedListener) -> EmittedSubscription<AdmittedListener> {
         let id = self
             .next_admitted_listener
@@ -693,8 +666,7 @@ impl ExternalAdmission {
             l.failed.clear();
         }
         for lane in l.pending.values_mut() {
-            // A start that was capped or held never opened a run, so once one settles it queues behind the next turn
-            // like any other start (senpi#7138).
+            // A start capped or held never opened a run, so once it settles it queues behind the next turn like any other start (senpi#7138).
             if matches!(lane.as_str(), "start" | "capped" | "held") {
                 *lane = "followUp".into();
             }
@@ -712,8 +684,7 @@ impl ExternalAdmission {
             .retain(|_, lane| lane == "start" || lane == "notice");
     }
 }
-// The line a resume takes: the held deliveries, oldest first, then this process's pending ones the snapshot did not
-// name (senpi#7588). The cap counts this line, so each id appears at most once.
+// The line a resume takes: the held deliveries, oldest first, then this process's pending ones the snapshot did not name (senpi#7588). The cap counts it, so each id appears at most once.
 fn held_line(held_peer_deliveries: &[String], ledger: &AdmissionLedger) -> Vec<String> {
     let mut ordered: Vec<String> =
         Vec::with_capacity(held_peer_deliveries.len() + ledger.pending.len());
@@ -734,9 +705,7 @@ fn held_line_len(held_peer_deliveries: &[String], ledger: &AdmissionLedger) -> u
     held_line(held_peer_deliveries, ledger).len()
 }
 
-/// senpi `position(id)`: the 1-based place of `id` in the delivery line, or `null` when it is not there. The line is
-/// the held deliveries a resume takes, oldest first, then the pending ones, with a held delivery keeping its place
-/// where `pending` no longer has it (senpi#7588). Only the selected place is reported, never another sender's identity.
+/// senpi `position(id)`: the 1-based place of `id` in the line, or `null`. The line is the held deliveries a resume takes, oldest first, then the pending ones, a held one keeping its place where `pending` lost it (senpi#7588). Only that place is reported, never another sender's identity.
 fn position_of(id: &str, held_peer_deliveries: &[String], ledger: &AdmissionLedger) -> Value {
     let ordered = held_line(held_peer_deliveries, ledger);
     match ordered.iter().position(|candidate| candidate == id) {
@@ -977,30 +946,6 @@ mod admitted_tests {
         assert_eq!(*seen.lock().unwrap(), vec!["d".to_owned()]);
     }
 
-    /// A delivery arriving before an admitted start's run begins joins that turn, steering it (senpi#7461).
-    #[test]
-    fn a_delivery_joins_a_start_whose_run_has_not_begun() {
-        let admission = ExternalAdmission::default();
-        admission.begin_turn();
-        assert_eq!(
-            admission
-                .admit(&delivery("d1"), &json!({}), false, |_, lane| {
-                    assert_eq!(lane, "start");
-                    Ok(())
-                })
-                .expect("first")["kind"],
-            "started"
-        );
-        let joined = admission
-            .admit(&delivery("d2"), &json!({}), false, |_, lane| {
-                assert_eq!(lane, "steer", "a joined delivery steers the pending start");
-                Ok(())
-            })
-            .expect("second");
-        assert_eq!(joined["kind"], "joined");
-        assert_eq!(joined["turn_epoch"], 2, "the run the start opens");
-    }
-
     /// A cap withholds the RUN, not the write: the delivery is recorded `capped`, names its cap, and is delivered.
     #[test]
     fn a_capped_start_names_its_cap_and_opens_no_run() {
@@ -1095,8 +1040,7 @@ mod admitted_tests {
         assert_eq!(resend["holds"], json!(["session_hold"]));
     }
 
-    /// (review #6) Two admissions racing on one snapshot cannot both pass the cap: one critical section reads the
-    /// line, decides and records, so the second sees a full line.
+    /// (review #6) Two admissions racing on one snapshot cannot both pass the cap: one critical section reads the line, decides and records, so the second sees a full line.
     #[test]
     fn concurrent_admissions_cannot_both_pass_the_cap() {
         use std::sync::Barrier;
@@ -1134,13 +1078,14 @@ mod admitted_tests {
         );
         // The line is exactly the cap, never the cap plus one.
         assert_eq!(admission.list()["pending"].as_array().unwrap().len(), 1);
+        // The admitted delivery sits at the end of the line the snapshot named: 63 held deliveries, so the 64th place is the last one the cap allows.
         assert_eq!(
             results
                 .iter()
                 .filter(|r| r["kind"] != "held_deliveries_full")
                 .map(|r| r["queue_position"].clone())
                 .collect::<Vec<_>>(),
-            vec![json!(1)]
+            vec![json!(CAP)]
         );
     }
 }
@@ -1323,7 +1268,8 @@ mod restored_tests {
         });
         let dup = dup.expect("duplicate");
         assert_eq!(dup["kind"], "already_admitted");
-        assert_eq!(dup["queue_position"], Value::Null);
+        // The reservation is a place in the line, so the duplicate is answered with it (senpi#7588/#7590).
+        assert_eq!(dup["queue_position"], 1);
         assert_eq!(dup["holds"], json!([]));
         assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
 

@@ -5,8 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-/// The most peer deliveries a paused session holds (senpi#7628): past it a delivery is refused
-/// `held_deliveries_full`.
+/// The most peer deliveries a paused session holds (senpi#7628); past it a delivery is refused `held_deliveries_full`.
 pub const MAX_HELD_PEER_DELIVERIES: usize = 64;
 const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
 
@@ -25,6 +24,7 @@ pub type WarnFn = Box<dyn Fn(&str) + Send + Sync>;
 struct HeldWake {
     notice_ids: Vec<String>,
     message: Option<Value>,
+    /// Each itemized notice's payload, keyed by its **notice id** (senpi#3811): `messages` reports that id and `consume` is given it back, so an item is never addressed by its delivery id.
     items: Vec<(String, Value)>,
 }
 
@@ -64,8 +64,8 @@ impl EngineTurnHoldNotices {
         self.wakes
             .iter()
             .filter(|(source, _)| source == SESSION_CONTROL_DELIVERY_TYPE)
-            .flat_map(|(_, wake)| wake.items.iter())
-            .filter_map(|(_, message)| delivery_id_of(message).map(str::to_owned))
+            .flat_map(|(_, wake)| wake.items.iter().map(|(_, message)| message))
+            .filter_map(|message| delivery_id_of(message).map(str::to_owned))
             .filter(|id| seen.insert(id.clone()))
             .collect()
     }
@@ -98,15 +98,7 @@ impl EngineTurnHoldNotices {
                         .map(|a| a.iter().filter_map(Value::as_str).collect())
                         .unwrap_or_default();
                     for (_, wake) in this.wakes.iter_mut() {
-                        wake.notice_ids.retain(|id| !ids.contains(&id.as_str()));
-                        wake.items.retain(|(id, _)| !ids.contains(&id.as_str()));
-                        if !wake
-                            .notice_ids
-                            .iter()
-                            .any(|id| !wake.items.iter().any(|(item, _)| item == id))
-                        {
-                            wake.message = None;
-                        }
+                        forget(wake, &ids);
                     }
                     this.wakes.retain(|(_, wake)| !wake.notice_ids.is_empty());
                 }
@@ -132,7 +124,7 @@ impl EngineTurnHoldNotices {
     }
 
     pub fn notice_count(&self) -> usize {
-        self.wakes.iter().map(|(_, w)| w.notice_ids.len()).sum()
+        self.sources().into_iter().map(|(_, count)| count).sum()
     }
 
     pub fn notice_text(&self) -> String {
@@ -206,10 +198,6 @@ impl EngineTurnHoldNotices {
         if source != "goal"
             && let Some(message) = message
         {
-            // A peer delivery is its own item, keyed by its delivery id, so restoration keeps every held one.
-            if let Some(delivery) = peer_delivery_id(source, &message) {
-                data.insert("itemId".into(), json!(delivery));
-            }
             data.insert("message".into(), message);
         }
         let data = Value::Object(data);
@@ -254,21 +242,16 @@ impl EngineTurnHoldNotices {
     pub fn messages(&self) -> Vec<HeldMessage> {
         let mut out = Vec::new();
         for (source, wake) in &self.wakes {
-            let notice_ids: Vec<String> = wake
-                .notice_ids
-                .iter()
-                .filter(|id| !wake.items.iter().any(|(item, _)| item == *id))
-                .cloned()
-                .collect();
+            let plain = plain_notice_ids(wake);
             if source != "goal"
-                && !notice_ids.is_empty()
+                && !plain.is_empty()
                 && let Some(message) = &wake.message
             {
                 let mut message = message.clone();
                 if source == "monitor" {
                     let prefix = format!(
                         "{} automatic monitor wakes held. Latest event:\n",
-                        notice_ids.len()
+                        plain.len()
                     );
                     if let Some(object) = message.as_object_mut() {
                         let content = match object.get("content") {
@@ -285,13 +268,13 @@ impl EngineTurnHoldNotices {
                 }
                 out.push(HeldMessage {
                     source: source.clone(),
-                    notice_ids,
+                    notice_ids: plain,
                     message,
                 });
             }
-            out.extend(wake.items.iter().map(|(id, message)| HeldMessage {
+            out.extend(wake.items.iter().map(|(notice_id, message)| HeldMessage {
                 source: source.clone(),
-                notice_ids: vec![id.clone()],
+                notice_ids: vec![notice_id.clone()],
                 message: message.clone(),
             }));
         }
@@ -326,15 +309,7 @@ impl EngineTurnHoldNotices {
             return false;
         }
         let wake = &mut self.wakes[index].1;
-        wake.notice_ids.retain(|id| !notice_ids.contains(id));
-        wake.items.retain(|(id, _)| !notice_ids.contains(id));
-        if !wake
-            .notice_ids
-            .iter()
-            .any(|id| !wake.items.iter().any(|(item, _)| item == id))
-        {
-            wake.message = None;
-        }
+        forget(wake, &notice_ids);
         if wake.notice_ids.is_empty() {
             self.wakes.remove(index);
         }
@@ -353,13 +328,7 @@ impl EngineTurnHoldNotices {
                 .wakes
                 .iter()
                 .find(|(s, _)| s == &source)
-                .map(|(_, wake)| {
-                    wake.notice_ids
-                        .iter()
-                        .filter(|id| !wake.items.iter().any(|(item, _)| item == *id))
-                        .cloned()
-                        .collect()
-                })
+                .map(|(_, wake)| plain_notice_ids(wake))
                 .unwrap_or_default();
             self.consume(&source, pause_seq, Some(&ids));
         }
@@ -383,26 +352,24 @@ impl EngineTurnHoldNotices {
             }
         };
         let wake = &mut self.wakes[index].1;
-        // A peer delivery is its own item, keyed by its delivery id (senpi#7588). A log naming one twice keeps one item
-        // AND one notice: a second id for it would inflate the held count and the line.
-        if let Some(delivery) = delivery {
-            if wake.items.iter().any(|(item, _)| *item == delivery) {
-                return;
-            }
-            wake.notice_ids.push(id.to_string());
-            wake.items
-                .push((delivery, message.cloned().unwrap_or(Value::Null)));
-            return;
-        }
         wake.notice_ids.push(id.to_string());
-        if let Some(message) = message {
-            if notice.get("itemId").is_some() {
-                if !wake.items.iter().any(|(item, _)| item == id) {
-                    wake.items.push((id.to_owned(), message.clone()));
-                }
-            } else {
-                wake.message = Some(message.clone());
+        // A peer delivery keeps ONE held payload: a log already naming this delivery (an older entry, or one written before admission knew held ids) is a repeat, and registering it would show the delivery twice, count it twice and leave it behind when its notice settles (senpi#7588). It is dropped.
+        let repeated = delivery.as_ref().is_some_and(|delivery| {
+            wake.items
+                .iter()
+                .any(|(_, message)| delivery_id_of(message).as_deref() == Some(delivery.as_str()))
+        });
+        if repeated {
+            wake.notice_ids.pop();
+        } else if (delivery.is_some() || notice.get("itemId").is_some())
+            && let Some(message) = message
+        {
+            // A peer delivery is its own payload, never a shared source's latest snapshot, so it is classified on read as well as at admission: an older log already holds each full message.
+            if !wake.items.iter().any(|(item, _)| item == id) {
+                wake.items.push((id.to_owned(), message.clone()));
             }
+        } else if let Some(message) = message {
+            wake.message = Some(message.clone());
         }
     }
 }
@@ -412,6 +379,24 @@ fn peer_delivery_id(producer: &str, message: &Value) -> Option<String> {
     (producer == SESSION_CONTROL_DELIVERY_TYPE)
         .then(|| delivery_id_of(message).map(str::to_owned))
         .flatten()
+}
+
+/// Notices of a plain wake: neither an itemized payload nor a repeat of one.
+fn plain_notice_ids(wake: &HeldWake) -> Vec<String> {
+    wake.notice_ids
+        .iter()
+        .filter(|id| !wake.items.iter().any(|(item, _)| item == *id))
+        .cloned()
+        .collect()
+}
+
+/// Drop `ids` from custody. A plain wake whose last notice left keeps no payload, so it is never presented again.
+fn forget(wake: &mut HeldWake, ids: &[String]) {
+    wake.notice_ids.retain(|id| !ids.contains(id));
+    wake.items.retain(|(id, _)| !ids.contains(id));
+    if plain_notice_ids(wake).is_empty() {
+        wake.message = None;
+    }
 }
 
 #[cfg(test)]
@@ -437,8 +422,7 @@ mod tests {
         serde_json::json!({"role":"custom","customType":SESSION_CONTROL_DELIVERY_TYPE,"content":"hi","details":{"delivery_id":id,"source":"session_control","deliverAs":"followUp"}})
     }
 
-    /// (review #7) `peerDeliveryIds` is the distinct line a resume takes, in admission order: a replayed delivery
-    /// counts once against `MAX_HELD_PEER_DELIVERIES` and cannot shift a later delivery's position.
+    /// (review #7) `peerDeliveryIds` is the line a resume takes, in admission order: a replayed delivery counts once against `MAX_HELD_PEER_DELIVERIES` and cannot shift a later delivery's position.
     #[test]
     fn peer_delivery_ids_dedupes_in_order() {
         let (_, append) = recorder();
@@ -456,9 +440,7 @@ mod tests {
         assert_eq!(h.messages().len(), 2, "and it is presented once");
     }
 
-    /// (review #8) One peer delivery logged twice - the newer record carrying an `itemId` that does not match the
-    /// delivery id - restores as ONE item, so a resumed session presents it once (senpi#7588). The item is keyed by
-    /// delivery id, never by `itemId`.
+    /// (review #8) One peer delivery logged twice - the newer record under an unrelated `itemId` - restores as ONE held delivery, so a resumed session presents it once (senpi#7588). The repeat is dropped at replay, so it is neither counted nor left behind when the delivery settles.
     #[test]
     fn replay_dedupes_same_delivery_with_item_id() {
         let (_, append) = recorder();
@@ -472,11 +454,15 @@ mod tests {
         assert_eq!(
             messages.len(),
             1,
-            "one delivery restores one item: {messages:?}"
+            "one delivery restores one payload: {messages:?}"
         );
-        assert_eq!(messages[0].notice_ids, ["a".to_owned()]);
-        // Settling the one item settles the delivery once, leaving nothing behind to present again.
-        assert!(h.consume(SESSION_CONTROL_DELIVERY_TYPE, 1, Some(&["a".to_owned()])));
+        assert_eq!(
+            messages[0].notice_ids,
+            ["n1".to_owned()],
+            "the repeat is dropped, so the delivery is shown once under the notice that holds it"
+        );
+        // Settling that one notice settles the delivery once, leaving nothing to present again.
+        assert!(h.consume(SESSION_CONTROL_DELIVERY_TYPE, 1, Some(&["n1".to_owned()])));
         assert_eq!(h.peer_delivery_ids(), Vec::<String>::new());
         assert_eq!(h.notice_count(), 0);
         assert!(h.messages().is_empty());
