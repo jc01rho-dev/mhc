@@ -35,8 +35,10 @@ pub fn render_fallback_state(
         },
         if settings.revert_policy == FallbackRevertPolicy::Never {
             "never"
-        } else {
+        } else if settings.revert_policy == FallbackRevertPolicy::CooldownExpiry {
             "cooldown-expiry"
+        } else {
+            "turn"
         }
     )
 }
@@ -167,12 +169,13 @@ pub async fn run_fallback_menu(
             if let Some(policy) = select(
                 ctx,
                 "Fallback revert policy",
-                vec!["cooldown-expiry".into(), "never".into()],
+                vec!["turn".into(), "cooldown-expiry".into(), "never".into()],
             )
             .await
             {
                 let chosen = policy.clone();
                 let policy = match policy.as_str() {
+                    "turn" => FallbackRevertPolicy::Turn,
                     "cooldown-expiry" => FallbackRevertPolicy::CooldownExpiry,
                     "never" => FallbackRevertPolicy::Never,
                     _ => return Ok(()),
