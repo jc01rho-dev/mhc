@@ -7,7 +7,7 @@
 //! effect settles from the call's own result (the ledger's `ModelChanged` correlation never fires);
 //! `restore_queued_input` re-queues text and images only, under a fresh `queuedId`.
 use crate::client_admission_record::{PreparedAdmissionInput, PreparedInputMode};
-use crate::client_admissions::ClientAdmissions;
+use crate::client_admissions::{ClientAdmissions, DeliveryAdmission};
 use crate::effect_ledger::EffectLedger;
 use crate::effect_session::{
     EffectSession, EffectSessionEvent, QueuedChangeStatus, QueuedInputView, SetModelError,
@@ -115,8 +115,12 @@ impl EffectSession for AgentEffectSession {
         self.route.clone()
     }
 
-    fn holds_delivery(&self, ledger_id: &str) -> bool {
-        self.session.external_admission().holds_delivery(ledger_id)
+    fn admitted_delivery(&self, raw_id: &str) -> Option<DeliveryAdmission> {
+        let note = self.session.external_admission().delivery_note(raw_id)?;
+        Some(DeliveryAdmission {
+            digest: note.digest,
+            started: note.started,
+        })
     }
 
     fn entries(&self) -> Vec<Value> {

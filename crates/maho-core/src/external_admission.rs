@@ -59,6 +59,18 @@ struct AdmissionLedger {
     failed: IndexMap<String, String>,
     file_takes_writes: Option<bool>,
     closed: Option<String>,
+    /// What each admitted delivery's sender was told, by ledger id; an entry answers only while the engine holds
+    /// the delivery (senpi `noteDeliveryAdmitted`, senpi#7490).
+    notes: IndexMap<String, DeliveryNote>,
+}
+/// The first answer an admitted delivery got (senpi `DeliveryAdmission`, senpi#7490): what a prompt that reuses its
+/// id is told, and the digest it is compared by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryNote {
+    /// [`message_digest`] of the delivery's text.
+    pub digest: String,
+    /// The delivery started or joined a turn; otherwise it waits.
+    pub started: bool,
 }
 pub struct InputHold {
     state: Arc<Mutex<InputState>>,
@@ -101,6 +113,10 @@ impl Drop for InputHold {
     }
 }
 impl AdmissionLedger {
+    /// The engine's live set (senpi `holdsDelivery`): admitted and not settled, or written.
+    fn holds_live(&self, id: &str) -> bool {
+        self.pending.contains_key(id) || self.emitted.contains(id)
+    }
     fn holds(&self, id: &str) -> bool {
         self.pending.contains_key(id)
             || self.restored.contains_key(id)
@@ -230,9 +246,10 @@ impl ExternalAdmission {
         self.admit_with_holds(input, editor, busy, &[], None, deliver)
     }
 
-    /// One admission id space per session (senpi#7490): the caller (the RPC layer) reads the
-    /// prompt/delivery book before this call and answers a prompt's id reuse here; a delivery
-    /// re-admitted under a prompt's id is refused `id_conflict` by the caller before reaching here.
+    /// A delivery admitted here is noted (senpi#7490), so a prompt that reuses its id while the engine still holds it
+    /// is answered as that delivery by the RPC client-admission ledger (`delivery_note`). The reverse direction - a
+    /// delivery admitted under a prompt's id - is not decided here: the RPC `admit_external_message` command that
+    /// upstream does it in has no counterpart in this port.
     pub fn admit_with_holds(
         &self,
         input: &Value,
@@ -311,6 +328,7 @@ impl ExternalAdmission {
                     .shift_remove(id);
                 return Err(error);
             }
+            self.note_admitted(id, input, false);
             return Ok(result("queued", epoch));
         }
         let (kind, lane, pending_lane, held) = if !busy && input["whenIdle"] != "queue" {
@@ -337,6 +355,7 @@ impl ExternalAdmission {
         let epoch = l.epoch;
         drop(l);
         deliver(message, lane)?;
+        self.note_admitted(id, input, matches!(kind, "started" | "steered"));
         if held {
             Ok(json!({"kind": "held", "holds": held_by, "turn_epoch": epoch}))
         } else {
@@ -345,11 +364,44 @@ impl ExternalAdmission {
     }
     /// senpi `holdsDelivery` (admission-id-book.ts): the engine still holds the delivery - pending or emitted.
     pub fn holds_delivery(&self, delivery_id: &str) -> bool {
+        self.ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .holds_live(delivery_id)
+    }
+    /// senpi `noteDeliveryAdmitted` (senpi#7490): remember what the sender of `input` was told. The first answer under
+    /// a ledger id wins, and a note whose delivery the engine let go unwritten is dropped here, so notes stay bounded
+    /// by the delivery ledger itself.
+    fn note_admitted(&self, id: &str, input: &Value, started: bool) {
+        let mut guard = self
+            .ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ledger = &mut *guard;
+        let (pending, emitted) = (&ledger.pending, &ledger.emitted);
+        ledger
+            .notes
+            .retain(|key, _| pending.contains_key(key) || emitted.contains(key));
+        ledger
+            .notes
+            .entry(id.to_owned())
+            .or_insert_with(|| DeliveryNote {
+                digest: message_digest(input["text"].as_str().unwrap_or_default(), None),
+                started,
+            });
+    }
+    /// senpi `deliveryUnder`, the in-process half (senpi#7490): the note of the delivery admitted under raw id
+    /// `raw_id` (any origin prefix stripped), while the engine still holds it. A delivery the engine let go of
+    /// unwritten answers nothing, and its redelivery is admitted fresh.
+    pub fn delivery_note(&self, raw_id: &str) -> Option<DeliveryNote> {
         let l = self
             .ledger
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        l.pending.contains_key(delivery_id) || l.emitted.contains(delivery_id)
+        l.notes
+            .iter()
+            .find(|(key, _)| raw_delivery_id(key) == raw_id && l.holds_live(key))
+            .map(|(_, note)| note.clone())
     }
     /// Whether a queued (not started) delivery is still held: neither written, handled, nor cleared.
     pub fn holds_queued(&self, delivery_id: &str) -> bool {
@@ -552,12 +604,40 @@ pub fn delivery_message(input: &Value) -> Value {
     }
     json!({"role":"custom","customType":SESSION_CONTROL_DELIVERY_TYPE,"content":input["text"],"display":true,"details":details,"timestamp":chrono::Utc::now().timestamp_millis()})
 }
-/// senpi `messageDigest` (admission-id-book.ts, senpi#7490): sha256 hex of the text and images JSON.
-/// Kept here beside the delivery ledger; `maho-rpc`'s book uses the same digest for prompts.
-pub fn message_digest(text: &str) -> String {
+/// One image of a digested message; fields serialize in declaration order, as upstream destructures
+/// `{ type, data, mimeType }`, whatever key order the wire value carried.
+#[derive(serde::Serialize)]
+struct DigestImage<'a> {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a Value>,
+    #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+    mime_type: Option<&'a Value>,
+}
+#[derive(serde::Serialize)]
+struct DigestPayload<'a> {
+    text: &'a str,
+    images: Vec<DigestImage<'a>>,
+}
+/// senpi `messageDigest` (admission-id-book.ts, senpi#7490): sha256 hex of `{"text":..,"images":[..]}`, the digest
+/// two admissions under one id are compared by. The field order is the struct's, not the JSON map's.
+pub fn message_digest(text: &str, images: Option<&[Value]>) -> String {
     use sha2::{Digest, Sha256};
-    let payload = json!({"text": text, "images": []});
-    hex::encode(Sha256::digest(payload.to_string().as_bytes()))
+    let payload = DigestPayload {
+        text,
+        images: images
+            .unwrap_or_default()
+            .iter()
+            .map(|image| DigestImage {
+                kind: image.get("type"),
+                data: image.get("data"),
+                mime_type: image.get("mimeType"),
+            })
+            .collect(),
+    };
+    let json = serde_json::to_string(&payload).unwrap_or_default();
+    hex::encode(Sha256::digest(json.as_bytes()))
 }
 
 /// senpi `rawDeliveryId` (admission-id-book.ts, senpi#7490): strip an origin prefix from a ledger key.
@@ -910,5 +990,130 @@ mod restored_tests {
             admission.reserve_admission("d2", || false),
             ReserveOutcome::OwnershipRefused
         );
+    }
+}
+
+#[cfg(test)]
+mod id_space_tests {
+    use super::*;
+
+    fn admit_text(admission: &ExternalAdmission, id: &str, text: &str, busy: bool) -> Value {
+        admission
+            .admit(
+                &json!({"delivery_id": id, "text": text, "deliverAs": "followUp"}),
+                &json!({}),
+                busy,
+                |_, _| Ok(()),
+            )
+            .expect("admit")
+    }
+
+    #[test]
+    fn a_started_delivery_is_noted_under_its_raw_id() {
+        let admission = ExternalAdmission::default();
+        assert_eq!(
+            admit_text(&admission, "rpc:local/X", "hello", false)["kind"],
+            "started"
+        );
+        assert_eq!(
+            admission.delivery_note("X"),
+            Some(DeliveryNote {
+                digest: message_digest("hello", None),
+                started: true
+            })
+        );
+        assert_eq!(admission.delivery_note("rpc:local/X"), None);
+        assert_eq!(admission.delivery_note("Y"), None);
+    }
+
+    #[test]
+    fn a_queued_delivery_is_noted_as_waiting_under_a_device_prefixed_id() {
+        let admission = ExternalAdmission::default();
+        assert_eq!(
+            admit_text(&admission, "device:phone/D1", "later", true)["kind"],
+            "queued"
+        );
+        let note = admission.delivery_note("D1").expect("noted");
+        assert!(!note.started);
+        assert_eq!(note.digest, message_digest("later", None));
+    }
+
+    #[test]
+    fn the_first_answer_under_a_raw_id_wins_across_origins() {
+        let admission = ExternalAdmission::default();
+        admit_text(&admission, "rpc:local/X", "one", true);
+        admit_text(&admission, "device:a/X", "two", false);
+        assert_eq!(
+            admission.delivery_note("X"),
+            Some(DeliveryNote {
+                digest: message_digest("one", None),
+                started: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_delivery_the_engine_let_go_unwritten_answers_nothing() {
+        let admission = ExternalAdmission::default();
+        let input = json!({"delivery_id":"rpc:local/X","text":"hello","deliverAs":"followUp"});
+        assert!(!admission.holds_delivery("rpc:local/X"));
+        admit_text(&admission, "rpc:local/X", "hello", true);
+        assert!(admission.holds_delivery("rpc:local/X"));
+        assert!(admission.delivery_note("X").is_some());
+        admission.observe_refused(&delivery_message(&input), "refused".into());
+        assert!(!admission.holds_delivery("rpc:local/X"));
+        assert_eq!(admission.delivery_note("X"), None);
+    }
+
+    #[test]
+    fn a_written_delivery_is_still_held_and_noted() {
+        let admission = ExternalAdmission::default();
+        let input = json!({"delivery_id":"rpc:local/X","text":"hello","deliverAs":"followUp"});
+        admit_text(&admission, "rpc:local/X", "hello", true);
+        admission.observe_persisted(&delivery_message(&input));
+        assert!(admission.holds_delivery("rpc:local/X"));
+        assert!(admission.delivery_note("X").is_some());
+    }
+
+    #[test]
+    fn a_note_is_pruned_once_its_delivery_is_gone() {
+        let admission = ExternalAdmission::default();
+        let gone = json!({"delivery_id":"a","text":"x","deliverAs":"followUp"});
+        admit_text(&admission, "a", "x", true);
+        admission.observe_refused(&delivery_message(&gone), "refused".into());
+        admit_text(&admission, "b", "y", true);
+        let notes = admission.ledger.lock().expect("ledger").notes.len();
+        assert_eq!(notes, 1, "only the held delivery keeps a note");
+    }
+
+    #[test]
+    fn message_digest_hashes_the_fixed_field_order_json() {
+        use sha2::{Digest, Sha256};
+        let hex_of = |json: &str| hex::encode(Sha256::digest(json.as_bytes()));
+        assert_eq!(
+            message_digest("hi", None),
+            hex_of(r#"{"text":"hi","images":[]}"#)
+        );
+        // Wire keys in another order, plus a field the digest ignores: the digest does not move.
+        let images = [json!({"mimeType":"image/png","extra":1,"data":"AA==","type":"image"})];
+        assert_eq!(
+            message_digest("hi", Some(&images[..])),
+            hex_of(
+                r#"{"text":"hi","images":[{"type":"image","data":"AA==","mimeType":"image/png"}]}"#
+            )
+        );
+        assert_ne!(
+            message_digest("hi", Some(&images[..])),
+            message_digest("hi", None)
+        );
+    }
+
+    #[test]
+    fn raw_delivery_id_strips_an_origin_prefix_and_keeps_any_other_key() {
+        assert_eq!(raw_delivery_id("rpc:local/X"), "X");
+        assert_eq!(raw_delivery_id("device:phone/X"), "X");
+        assert_eq!(raw_delivery_id("device:a/b/c"), "b/c");
+        assert_eq!(raw_delivery_id("plain"), "plain");
+        assert_eq!(raw_delivery_id("device:no-slash"), "device:no-slash");
     }
 }

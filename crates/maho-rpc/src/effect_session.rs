@@ -103,11 +103,14 @@ pub trait EffectSession: Send + Sync {
             })
             .collect()
     }
-    /// senpi `externalAdmission.holdsDelivery(ledgerId)` (admission-id-book.ts, senpi#7490): whether
-    /// the engine still holds a delivery under its ledger key. Default: not held (the transcript book
-    /// alone answers, as after a restart).
-    fn holds_delivery(&self, _ledger_id: &str) -> bool {
-        false
+    /// The in-process half of senpi's `deliveryUnder` (admission-id-book.ts, senpi#7490): the delivery the engine
+    /// admitted under raw id `raw_id` and still holds, as its sender was answered. Default: none (the transcript
+    /// book alone answers, as after a restart).
+    fn admitted_delivery(
+        &self,
+        _raw_id: &str,
+    ) -> Option<crate::client_admissions::DeliveryAdmission> {
+        None
     }
     /// `sessionManager.appendCustomEntry(customType, data)`.
     fn append_custom_entry(&self, custom_type: &str, data: Value);
