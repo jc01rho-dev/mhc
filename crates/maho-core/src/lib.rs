@@ -210,6 +210,7 @@ pub mod session_summary;
 pub mod session_summary_cache;
 pub mod session_summary_lru;
 pub mod session_thinking_memory;
+pub mod session_torn_line;
 pub mod session_transcript_file;
 pub mod session_transcript_journal;
 pub mod session_work_barrier;

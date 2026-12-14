@@ -4707,6 +4707,20 @@ type ReleasedWakeAdmit = Box<dyn Fn() -> bool + Send + Sync>;
 /// pause or held command refuses it.
 type ResumeGuard = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// What one release actually did (senpi#7104): the caller reports only these, so a refusal recorded after an
+/// admission cannot rewrite an admitted turn as not started, and notices are counted as delivered, not captured.
+struct ResumeOutcome {
+    admitted: bool,
+    delivered_notices: usize,
+    delivered_inputs: usize,
+}
+
+impl ResumeOutcome {
+    fn held_inputs_delivered(&self) -> bool {
+        self.delivered_inputs > 0
+    }
+}
+
 /// Clears a held-input resume guard on drop, but only while the slot still holds this delivery's token: a
 /// newer guarded delivery that replaced it is never cleared by an older one's exit (senpi#7104).
 struct HeldInputGuardClear {
@@ -7195,18 +7209,23 @@ impl AgentSession {
     }
 
     pub async fn deliver_held_inputs(&self) -> Result<(), String> {
-        self.deliver_held_inputs_guarded(None).await
+        self.deliver_held_inputs_guarded(None).await.map(|_| ())
     }
 
     /// `deliver_held_inputs` for a peer's guarded resume (senpi#7104): the guard is asked again right before the
     /// turn that carries the held input is started, so a Stop or pause that landed during the release refuses it and
     /// the input stays held.
-    async fn deliver_held_inputs_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
-        if self.held_inputs().is_empty() {
-            return Ok(());
+    /// Returns how many held inputs it handed to delivery: 0 when none were held or the guard refused.
+    async fn deliver_held_inputs_guarded(
+        &self,
+        guard: Option<ResumeGuard>,
+    ) -> Result<usize, String> {
+        let held = self.held_inputs().len();
+        if held == 0 {
+            return Ok(0);
         }
         if guard.as_ref().is_some_and(|guard| !guard()) {
-            return Ok(());
+            return Ok(0);
         }
         // An unguarded delivery leaves an in-flight guarded resume's slot untouched, so its final admission
         // still asks the guard. A guarded one installs under its token and clears only its own slot, through
@@ -7236,7 +7255,8 @@ impl AgentSession {
                 deliver_as: None,
             },
         ))
-        .await
+        .await?;
+        Ok(held)
     }
 
     pub fn hold_input(&self, input: Value) -> Result<Value, String> {
@@ -7536,17 +7556,26 @@ impl AgentSession {
         if report_human_input {
             self.human_input_admitted(HumanInputKind::Resume);
         }
-        let notices = self.paused_notice_count();
-        let inputs = self.paused_held_input_count();
-        self.resume_session_guarded(guard).await?;
-        if let Some(reason) = *lock(&refusal) {
-            // A refusal after the release began: the hold was kept (`abandon_release`), nothing was delivered.
-            let mut answer = idle;
-            answer["reason"] = reason.into();
-            answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
-            return Ok(answer);
+        let guarded = guard.is_some();
+        let outcome = self.resume_session_guarded(guard).await?;
+        if !outcome.admitted && !outcome.held_inputs_delivered() {
+            // Nothing was admitted, so the refusal wins; the receipt is not persisted, since a persisted
+            // answer would replay as a resume that happened.
+            if let Some(reason) = *lock(&refusal) {
+                let mut answer = idle.clone();
+                answer["reason"] = reason.into();
+                answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+                return Ok(answer);
+            }
+            if guarded && let Some(reason) = self.guarded_resume_refusal(request, seq) {
+                let mut answer = idle.clone();
+                answer["reason"] = reason.into();
+                answer["pauseSeq"] = lock(&self.engine_turn_hold).current_pause_seq().into();
+                return Ok(answer);
+            }
         }
-        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":notices>0||inputs>0,"deliveredNotices":notices,"deliveredHeldInputs":inputs});
+        let turn_started = outcome.admitted || outcome.held_inputs_delivered();
+        let answer = serde_json::json!({"resumed":true,"pauseSeq":seq,"turnStarted":turn_started,"deliveredNotices":outcome.delivered_notices,"deliveredHeldInputs":outcome.delivered_inputs});
         if let Some(effect) = request["effectId"].as_str() {
             self.with_session_manager_mut(|manager| {
                 manager.append_custom(
@@ -7616,29 +7645,45 @@ impl AgentSession {
         // it reports the human input itself. `begin_resume` reports once for its own request and calls
         // `resume_session_guarded` directly, so the report is never doubled.
         self.human_input_admitted(HumanInputKind::Resume);
-        self.resume_session_guarded(None).await
+        self.resume_session_guarded(None).await.map(|_| ())
     }
 
     /// `resume_session` for a peer's guarded resume (senpi#7104): `guard` is asked again where the released wake is
-    /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing.
-    async fn resume_session_guarded(&self, guard: Option<ResumeGuard>) -> Result<(), String> {
+    /// admitted and before held input is delivered; a refusal keeps the hold and delivers nothing. Returns what
+    /// the release actually did: whether any wake reached final admission, how many notices it delivered, and
+    /// how many held inputs it handed over afterwards.
+    async fn resume_session_guarded(
+        &self,
+        guard: Option<ResumeGuard>,
+    ) -> Result<ResumeOutcome, String> {
         let mut hold =
             crate::engine_turn_hold::SharedEngineTurnHold(Arc::clone(&self.engine_turn_hold));
         let sender = self.clone();
         let announcer = self.clone();
         let admitted = guard.clone();
         let refused = guard.clone();
+        let delivered_notices_cell = Arc::new(std::sync::Mutex::new(0usize));
+        let notices_cell = Arc::clone(&delivered_notices_cell);
         let guard_refused = move || refused.as_ref().is_some_and(|guard| !guard());
-        self.engine_turn_release
+        let resume_result = self
+            .engine_turn_release
             .resume(
                 &mut hold,
                 move |message, source, notice_ids| {
                     let session = sender.clone();
                     let guard = admitted.clone();
+                    let cell = Arc::clone(&notices_cell);
+                    let count = notice_ids.len();
                     async move {
-                        session
+                        let delivered = session
                             .send_released_wake(message, source, notice_ids, guard)
-                            .await
+                            .await;
+                        if let Ok(true) = delivered
+                            && let Ok(mut total) = cell.lock()
+                        {
+                            *total += count;
+                        }
+                        delivered
                     }
                 },
                 move |sources| async move { announcer.emit_held_wakes_released(sources).await },
@@ -7646,15 +7691,26 @@ impl AgentSession {
                     .as_ref()
                     .map(|_| &guard_refused as &(dyn Fn() -> bool + Send + Sync)),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
+        resume_result.map_err(|error| error.to_string())?;
+        let delivered_notices = *delivered_notices_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard_refused() {
-            return Ok(());
+            return Ok(ResumeOutcome {
+                admitted: delivered_notices > 0,
+                delivered_notices,
+                delivered_inputs: 0,
+            });
         }
         self.dispatch_hold_changed("resumed").await;
-        self.deliver_held_inputs_guarded(guard).await?;
+        let delivered_inputs = self.deliver_held_inputs_guarded(guard).await?;
         self.refresh_lifecycle();
-        Ok(())
+        Ok(ResumeOutcome {
+            admitted: delivered_notices > 0,
+            delivered_notices,
+            delivered_inputs,
+        })
     }
 
     /// One held wake delivered as a turn. `Ok(true)` once the run settled; `Ok(false)` when it was not
