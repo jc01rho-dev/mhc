@@ -10,14 +10,17 @@ use maho_ai::types::{
     StopReason, sanitize_provider_diagnostic,
 };
 
-/// senpi `ProviderFailureCategory`: a diagnostic category, or `request_refused` — an `auth` failure on a
+/// senpi `ProviderFailureCategory`: a diagnostic category, `request_refused` — an `auth` failure on a
 /// credential that served a response moments before, so the provider refused this request rather than the
-/// key (senpi#2491).
+/// key (senpi#2491) — or `sign_in_required`, a local sign-in the provider needs before any key can work
+/// (senpi#7214).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProviderFailureCategory {
     Diagnostic(Category),
     PolicyRefusal,
     RequestRefused,
+    /// A local sign-in the provider needs before any key can work (senpi#7214).
+    SignInRequired,
     #[default]
     #[allow(dead_code)]
     Unclassified,
@@ -30,6 +33,7 @@ impl ProviderFailureCategory {
             Self::Diagnostic(category) => category.as_str(),
             Self::PolicyRefusal => "policy_refusal",
             Self::RequestRefused => "request_refused",
+            Self::SignInRequired => "sign_in_required",
             Self::Unclassified => "unknown",
         }
     }
@@ -40,6 +44,8 @@ pub struct ProviderFailure {
     pub category: ProviderFailureCategory,
     /// Provider id of the failing request.
     pub provider: String,
+    /// Local account labels requiring a new sign-in (`sign_in_required` only, senpi#7214).
+    pub account_names: Option<Vec<String>>,
     /// Model id of the failing request (senpi#4328).
     pub model: Option<String>,
     /// The provider and model the user selected, present (both) only when the failing request ran on another
@@ -66,6 +72,12 @@ fn known_detail(category: ProviderFailureCategory) -> Option<(&'static str, &'st
             return Some((
                 "the provider refused this request, but the same key worked moments ago, so it may still be valid",
                 "send the message again or choose another model; if it keeps failing, re-authenticate",
+            ));
+        }
+        ProviderFailureCategory::SignInRequired => {
+            return Some((
+                "the provider requires a new sign-in",
+                "sign in again with the provider",
             ));
         }
         ProviderFailureCategory::Diagnostic(category) => category,
@@ -202,6 +214,7 @@ pub fn describe_provider_failure(
     ProviderFailure {
         category,
         provider: provider.to_owned(),
+        account_names: None,
         model: options.model.map(str::to_owned),
         selected_provider: None,
         selected_model: None,
@@ -211,6 +224,32 @@ pub fn describe_provider_failure(
         reason,
         action,
     }
+}
+
+/// The failure of a turn that could not start because the provider needs a new sign-in from the named local
+/// accounts (senpi#7214): the cause the adapter minted, never the message text.
+pub fn sign_in_required_failure(
+    cause: &maho_ai::types::AssistantErrorCause,
+    provider: &str,
+    model: Option<&str>,
+) -> Option<ProviderFailure> {
+    let maho_ai::types::AssistantErrorCause::SignInRequired { account_names } = cause else {
+        return None;
+    };
+    let (reason, action) = known_detail(ProviderFailureCategory::SignInRequired)?;
+    Some(ProviderFailure {
+        category: ProviderFailureCategory::SignInRequired,
+        provider: provider.to_owned(),
+        account_names: Some(account_names.clone()),
+        model: model.map(str::to_owned),
+        selected_provider: None,
+        selected_model: None,
+        http_status: None,
+        code: None,
+        resets_at: None,
+        reason: reason.to_owned(),
+        action: action.to_owned(),
+    })
 }
 
 /// The failure of a turn whose last assistant message ended with `stop_reason: error`. `None` on success
@@ -233,31 +272,42 @@ pub fn provider_failure_of(
         .provider_diagnostic
         .as_ref()
         .and_then(sanitize_provider_diagnostic);
-    let mut failure = if maho_ai::utils::stop_details::is_classifier_refusal(last) {
-        // senpi#7989: a policy refusal is the model's answer, reported ahead of any diagnostic.
-        let (reason, action) =
-            known_detail(ProviderFailureCategory::PolicyRefusal).unwrap_or(("", ""));
-        ProviderFailure {
-            category: ProviderFailureCategory::PolicyRefusal,
-            provider: last.provider.clone(),
-            model: Some(last.model.clone()),
-            selected_provider: None,
-            selected_model: None,
-            http_status: sanitized.as_ref().and_then(|d| d.http_status),
-            code: sanitized.as_ref().and_then(|d| d.code.clone()),
-            resets_at: sanitized.as_ref().and_then(|d| d.resets_at),
-            reason: reason.to_owned(),
-            action: action.to_owned(),
+    let mut failure = match last
+        .error_cause
+        .as_ref()
+        .and_then(|cause| sign_in_required_failure(cause, &last.provider, Some(&last.model)))
+    {
+        // A local sign-in requirement is not the provider rejecting these credentials (senpi#7214).
+        Some(failure) => failure,
+        None => {
+            if maho_ai::utils::stop_details::is_classifier_refusal(last) {
+                // senpi#7989: a policy refusal is the model's answer, reported ahead of any diagnostic.
+                let (reason, action) =
+                    known_detail(ProviderFailureCategory::PolicyRefusal).unwrap_or(("", ""));
+                ProviderFailure {
+                    category: ProviderFailureCategory::PolicyRefusal,
+                    provider: last.provider.clone(),
+                    account_names: None,
+                    model: Some(last.model.clone()),
+                    selected_provider: None,
+                    selected_model: None,
+                    http_status: sanitized.as_ref().and_then(|d| d.http_status),
+                    code: sanitized.as_ref().and_then(|d| d.code.clone()),
+                    resets_at: sanitized.as_ref().and_then(|d| d.resets_at),
+                    reason: reason.to_owned(),
+                    action: action.to_owned(),
+                }
+            } else {
+                describe_provider_failure(
+                    sanitized.as_ref(),
+                    &last.provider,
+                    DescribeOptions {
+                        model: Some(&last.model),
+                        request_refused: is_request_level_refusal(last),
+                    },
+                )
+            }
         }
-    } else {
-        describe_provider_failure(
-            sanitized.as_ref(),
-            &last.provider,
-            DescribeOptions {
-                model: Some(&last.model),
-                request_refused: is_request_level_refusal(last),
-            },
-        )
     };
     if let Some(selected) = selected
         && (selected.provider != last.provider || selected.model != last.model)

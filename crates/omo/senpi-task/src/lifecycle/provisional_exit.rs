@@ -18,6 +18,19 @@ pub fn reconcile_provisional_exit(
     context: &LifecycleContext,
     observed: &TaskRecord,
 ) -> Result<ReconcileOutcome, LifecycleError> {
+    // A child its own run paused waits for that run's Resume (#12080): a stale provisional exit
+    // must not settle it LOST before the parked disposition below sees it. The guard is fenced on
+    // the provisional exit's own epoch: an exit from an older epoch never defers a paused run.
+    // (The reconcile loop also skips paused records before this call; the fence inside keeps a
+    // direct caller, and future callers, on the same narrower contract.)
+    if observed.status == TaskStatus::Paused
+        && observed
+            .provisional_exit
+            .as_ref()
+            .is_some_and(|exit| exit.run_epoch == observed.notification.run_epoch)
+    {
+        return Ok(ReconcileOutcome::deferred(&observed.task_id, "run_paused"));
+    }
     let observed_at = observed
         .provisional_exit
         .as_ref()

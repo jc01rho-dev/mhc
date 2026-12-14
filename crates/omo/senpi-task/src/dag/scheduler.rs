@@ -2749,13 +2749,15 @@ pub enum DagNodeControlErrorCode {
     NodeHasNoTask,
     NodeNotContinuable,
     NodeUnresponsive,
+    /// The prompt may have landed: the node must not be retried automatically.
+    NodeDeliveryUncertain,
     RunPausedByUser,
     RunNotUserPaused,
     GuidanceFrozen,
     GuidanceNotFound,
 }
 
-pub const DAG_NODE_CONTROL_ERROR_CODES: [DagNodeControlErrorCode; 13] = [
+pub const DAG_NODE_CONTROL_ERROR_CODES: [DagNodeControlErrorCode; 14] = [
     DagNodeControlErrorCode::RunNotFound,
     DagNodeControlErrorCode::RunNotOwned,
     DagNodeControlErrorCode::RunStillActive,
@@ -2765,6 +2767,7 @@ pub const DAG_NODE_CONTROL_ERROR_CODES: [DagNodeControlErrorCode; 13] = [
     DagNodeControlErrorCode::NodeHasNoTask,
     DagNodeControlErrorCode::NodeNotContinuable,
     DagNodeControlErrorCode::NodeUnresponsive,
+    DagNodeControlErrorCode::NodeDeliveryUncertain,
     DagNodeControlErrorCode::RunPausedByUser,
     DagNodeControlErrorCode::RunNotUserPaused,
     DagNodeControlErrorCode::GuidanceFrozen,
@@ -2783,6 +2786,7 @@ impl DagNodeControlErrorCode {
             Self::NodeHasNoTask => "node_has_no_task",
             Self::NodeNotContinuable => "node_not_continuable",
             Self::NodeUnresponsive => "node_unresponsive",
+            Self::NodeDeliveryUncertain => "node_delivery_uncertain",
             Self::RunPausedByUser => "run_paused_by_user",
             Self::RunNotUserPaused => "run_not_user_paused",
             Self::GuidanceFrozen => "guidance_frozen",

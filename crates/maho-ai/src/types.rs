@@ -1318,6 +1318,13 @@ pub enum AssistantErrorCause {
     UsageLimit { scope: UsageLimitScope },
     #[serde(rename = "model_config")]
     ModelConfig { model: String },
+    /// The provider needs a new sign-in from these local account labels; distinct from credentials it rejected
+    /// (senpi#7214).
+    #[serde(rename = "sign_in_required")]
+    SignInRequired {
+        #[serde(rename = "accountNames", default)]
+        account_names: Vec<String>,
+    },
 }
 
 /// When the agent loop asked for a response and when it streamed (Unix ms), stamped on the final

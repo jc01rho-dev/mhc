@@ -309,6 +309,35 @@ async fn cancelling_session_stream_awaits_pending_header_setup_destruction() {
     session.dispose().await;
 }
 
+#[test]
+fn a_sign_in_required_cause_reaches_clients_with_its_account_labels() {
+    // senpi#7214: a local sign-in requirement is published as `sign_in_required` with the affected account
+    // labels, never as the provider rejecting these credentials.
+    let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    assistant.stop_reason = StopReason::Error;
+    assistant.error_cause = Some(maho_ai::types::AssistantErrorCause::SignInRequired {
+        account_names: vec!["alpha".into()],
+    });
+    let messages = vec![AgentMessage::from(maho_ai::types::Message::Assistant(
+        std::sync::Arc::new(assistant),
+    ))];
+
+    let failure = crate::provider_failure::provider_failure_of(&messages, None).expect("failure");
+
+    assert_eq!(
+        failure.category,
+        crate::provider_failure::ProviderFailureCategory::SignInRequired
+    );
+    assert_eq!(failure.account_names, Some(vec!["alpha".to_owned()]));
+    assert_eq!(
+        (failure.reason.as_str(), failure.action.as_str()),
+        (
+            "the provider requires a new sign-in",
+            "sign in again with the provider"
+        )
+    );
+}
+
 #[tokio::test]
 async fn message_end_replacement_retains_typed_error_cause_through_persistence() {
     // Given
@@ -8742,6 +8771,7 @@ async fn bound_error_listener_receives_runner_errors_once() {
         event: "tool_call".to_owned(),
         error: "boom".to_owned(),
         stack: None,
+        user_facing: None,
     };
     session
         .extension_runner
@@ -11341,6 +11371,289 @@ async fn spent_account_prefers_the_override_and_a_manual_selection_clears_it() {
     );
 }
 
+/// senpi#7870: the refusal a spent account with nowhere to route ends a turn on is recorded, so a binding that
+/// only receives the failure as a string can answer its `errorCode` and the reset the provider stated.
+#[tokio::test]
+async fn the_usage_limit_refusal_is_recorded_with_the_stated_reset() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    let error = session
+        .resolve_compaction_model(&session.model())
+        .expect_err("spent account");
+    let refusal = session
+        .usage_limit_refusal_for(&error)
+        .expect("the refusal the turn ended on");
+    assert_eq!(
+        refusal.message,
+        "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains."
+    );
+    // "resets in 5 hours" is a stated length, so the instant it lifts at travels with the refusal.
+    let now = session.fallback_now();
+    let resets_at = refusal.resets_at.expect("a stated reset");
+    assert!(
+        (resets_at as f64 - (now + 5.0 * 3_600_000.0)).abs() < 60_000.0,
+        "resets_at {resets_at} should be five hours past {now}"
+    );
+    assert_eq!(
+        refusal,
+        session.last_usage_limit_refusal().expect("recorded")
+    );
+}
+
+/// senpi#7870 HIGH 1: the turn's own refusal. A prompt turn that ends because the account is spent (the model
+/// answers with the account limit) must record the refusal together with the instant the controller holds, so a
+/// client reads `errorCode` and `errorData.resetsAt` off that same episode - and it must survive the follow-up
+/// lookup through the advice text.
+#[tokio::test]
+async fn a_controller_refused_turn_records_the_stated_reset_for_prompt() {
+    let (session, provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    assert!(
+        session
+            .retry_fallback
+            .lock()
+            .await
+            .as_mut()
+            .expect("controller")
+            .is_provider_spent("faux"),
+        "the account must be spent for this turn to be refused by the controller"
+    );
+    // From here the turn is refused without any compaction resolver involvement. The next prompt still ends on
+    // the account limit, and the refusal it left is what a binding reads back.
+    session.clear_usage_limit_refusal_for_test();
+    // spent_account_session consumed its only queued faux response; queue the same account-limit error so this
+    // prompt ends on the account limit (otherwise faux returns "No more faux responses queued" and no refusal is
+    // recorded).
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(SPENT_ACCOUNT_LIMIT.to_owned()),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("another try", Default::default()),
+    )
+    .await
+    .expect("bounded account-limited turn")
+    .ok();
+    let refusal = session
+        .last_usage_limit_refusal()
+        .expect("the refusal this turn ended on");
+    let now = session.fallback_now();
+    let resets_at = refusal
+        .resets_at
+        .expect("the controller's recorded instant must reach the refusal");
+    assert!(
+        (resets_at as f64 - (now + 5.0 * 3_600_000.0)).abs() < 60_000.0,
+        "resets_at {resets_at} should be five hours past {now}"
+    );
+    let looked_up = session
+        .usage_limit_refusal_for(&refusal.message)
+        .expect("the advice names the refusal");
+    assert_eq!(looked_up.resets_at, Some(resets_at));
+    assert_eq!(looked_up.message, refusal.message);
+}
+
+/// senpi#7870 HIGH 1: the turn's own refusal. A prompt turn that ends because the account is spent (the model
+/// answers with the account limit) must record the refusal together with the instant the controller holds, so a
+/// client reads `errorCode` and `errorData.resetsAt` off that same episode - not only when the compaction resolver
+/// happened to be the one that refused.
+#[tokio::test]
+async fn a_turn_refused_by_the_account_limit_records_the_stated_reset() {
+    use maho_ai::providers::faux::{
+        FauxAssistantMessageOptions, FauxModelDefinition, RegisterFauxProviderOptions,
+        faux_assistant_message, faux_provider,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(vec![FauxModelDefinition {
+            id: "primary".to_owned(),
+            context_window: Some(1_000_000),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        faux_assistant_message(
+            "",
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Error),
+                error_message: Some(SPENT_ACCOUNT_LIMIT.to_owned()),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    session
+        .agent
+        .set_model(provider.get_model(Some("primary")).expect("model"));
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({"enabled":false}),
+        )]))
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("hit the account limit", Default::default()),
+    )
+    .await
+    .expect("bounded account-limited turn")
+    .ok();
+    let refusal = session
+        .last_usage_limit_refusal()
+        .expect("the turn's own refusal is recorded");
+    let now = session.fallback_now();
+    let resets_at = refusal
+        .resets_at
+        .expect("the stated instant reaches the refusal");
+    assert!(
+        (resets_at as f64 - (now + 5.0 * 3_600_000.0)).abs() < 60_000.0,
+        "resets_at {resets_at} should be five hours past {now}"
+    );
+    // And a client that only has the advice string reads the same refusal.
+    let looked_up = session
+        .usage_limit_refusal_for(&refusal.message)
+        .expect("the advice names the refusal");
+    assert_eq!(looked_up.resets_at, Some(resets_at));
+}
+
+/// A refused follow-up that names no instant in its text still answers the instant the controller holds: the
+/// early-return in `usage_limit_refusal_for` prefers the recording, so the code and the reset travel together.
+#[tokio::test]
+async fn the_recorded_instant_survives_a_repromoted_advice_text() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    let now = session.fallback_now();
+    let recorded = session
+        .record_usage_limit_refusal(advice, Some(now + 7_200_000.0))
+        .expect("recorded");
+    assert_eq!(
+        session.usage_limit_refusal_for(advice).expect("recorded"),
+        recorded
+    );
+}
+
+/// A guessed hold states no instant, so the refusal carries none: a client is never told a time the provider
+/// did not give (senpi#7870).
+#[test]
+fn a_guessed_hold_carries_no_reset_instant() {
+    let refusal = crate::retry_fallback::usage_limit::account_usage_limit_refusal(
+        "faux",
+        Some("429 usage limit reached"),
+        None,
+    );
+    assert_eq!(refusal.resets_at, None);
+    assert_eq!(
+        refusal.message,
+        "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains."
+    );
+}
+
+/// A refusal read from the failure string alone carries that string verbatim, so a caller comparing `message` with
+/// the error it passed in always sees them equal. Neither a stated nor a guessed advice invents an instant here:
+/// with no recorded episode, the shape names the refusal but proves no reset.
+#[tokio::test]
+async fn a_refusal_read_from_the_string_alone_keeps_the_text_verbatim() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    // This case is the string alone: no live episode is on record.
+    session.clear_usage_limit_refusal_for_test();
+    let stated = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    let guessed = "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    for error in [stated, guessed] {
+        let refusal = session
+            .usage_limit_refusal_for(error)
+            .expect("the advice shape names the refusal");
+        assert_eq!(refusal.message, error);
+        assert_eq!(refusal.resets_at, None);
+    }
+    // Anything that is not the advice shape is not a refusal.
+    assert!(
+        session
+            .usage_limit_refusal_for("Authentication failed for \"faux\".")
+            .is_none()
+    );
+}
+
+/// MEDIUM: an episode's recorded instant must not answer a later episode. "(resets in 5 hours)" is the same text
+/// every time, so a hold that already passed is dropped rather than reported as this turn's reset.
+#[tokio::test]
+async fn an_expired_recording_never_answers_a_later_episode() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    let now = session.fallback_now();
+    // An instant already past is the previous episode's, whatever the text says.
+    session
+        .record_usage_limit_refusal(advice, Some(now - 1_000.0))
+        .expect("recorded");
+    let refusal = session
+        .usage_limit_refusal_for(advice)
+        .expect("the advice shape still names the code");
+    assert_eq!(refusal.resets_at, None, "a stale instant is never reported");
+    assert_eq!(refusal.message, advice);
+    // A live instant is this episode's and is reported.
+    session
+        .record_usage_limit_refusal(advice, Some(now + 3_600_000.0))
+        .expect("recorded");
+    assert_eq!(
+        session
+            .usage_limit_refusal_for(advice)
+            .expect("the recorded refusal")
+            .resets_at,
+        Some((now + 3_600_000.0) as i64)
+    );
+}
+
+/// A served turn is not a refusal: the record must not survive it, so the next failure cannot inherit the code.
+#[tokio::test]
+async fn a_served_turn_clears_the_recorded_refusal() {
+    let (session, _provider) =
+        spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+    let now = session.fallback_now();
+    session
+        .record_usage_limit_refusal(advice, Some(now + 3_600_000.0))
+        .expect("recorded");
+    assert!(session.last_usage_limit_refusal().is_some());
+    // A new turn starts a new episode.
+    session.clear_usage_limit_refusal_for_test();
+    assert!(session.last_usage_limit_refusal().is_none());
+    // The code is still recoverable from the text; only the instant is gone.
+    assert_eq!(
+        session
+            .usage_limit_refusal_for(advice)
+            .expect("the advice shape")
+            .resets_at,
+        None
+    );
+}
+
 /// senpi 3131-spent-account.test.ts "uses the held target for %s compaction without calling the spent
 /// provider" (manual and pre-prompt): a spent account whose transcript holds a downswitch summarizes on
 /// the held target, and the spent primary is never called.
@@ -13256,6 +13569,7 @@ async fn runner_errors_reach_the_bound_error_listener_once() {
         event: "tool_call".to_owned(),
         error: "boom".to_owned(),
         stack: None,
+        user_facing: None,
     };
     if let Some(runner) = session.extension_runner.lock().await.as_mut() {
         runner.emit_error(error.clone());
@@ -16045,6 +16359,92 @@ async fn a_model_config_error_is_emitted_once_and_never_retried() {
     );
 }
 
+// senpi#7495: when the whole session lies inside keepRecentTokens, an automatic compaction splits the newest turn
+// (keepRecentTokens 0, as senpi#2925 does on the pre-prompt route) instead of stopping; a manual compaction still
+// refuses.
+#[tokio::test]
+async fn an_automatic_compaction_with_everything_in_the_recent_window_splits_the_newest_turn() {
+    let session = retry_session(Vec::new(), 0);
+    session.with_session_manager_mut(|manager| {
+        for (question, answer) in [
+            ("first task", "first answer"),
+            ("second task", "second answer"),
+        ] {
+            manager.append_message(
+                serde_json::json!({"role":"user","content":question,"timestamp":0}),
+            );
+            manager.append_message(
+                serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                    answer,
+                    Default::default(),
+                ))
+                .expect("assistant"),
+            );
+        }
+    });
+    session.rebuild_session_context().expect("context");
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"keepRecentTokens":100_000,"reserveTokens":0}),
+        )]))
+    });
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:split-turn>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(|event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let model = session.model();
+    let manual = session
+        .compact_for_model_with_retry(None, &model, "manual", false, false, None)
+        .await
+        .expect_err("a manual compaction keeps the configured window");
+    assert_eq!(manual, "Nothing to compact (session too small)");
+    let newest_answer = session.with_session_manager(|manager| {
+        manager
+            .current_branch()
+            .last()
+            .and_then(|entry| entry["id"].as_str().map(str::to_owned))
+            .expect("newest entry")
+    });
+    let automatic = session
+        .compact_for_model_with_retry(None, &model, "threshold", false, false, None)
+        .await
+        .expect("an automatic compaction splits the newest turn");
+    assert_eq!(automatic.first_kept_entry_id, newest_answer);
+    assert_eq!(automatic.summary, "digest");
+}
+
 #[tokio::test]
 async fn successful_overflow_compacts_without_retrying_completed_assistant() {
     let mut completed =
@@ -16901,6 +17301,108 @@ async fn provider_overflow_recovers_when_proactive_compaction_is_disabled() {
         StopReason::Stop
     );
     assert_eq!(session.compaction_state().status(), "completed");
+}
+
+/// senpi#8308: a first overflow rung whose summary would itself overflow climbs to the rung that keeps
+/// nothing, within the same rung bound, instead of failing the turn.
+#[tokio::test]
+async fn an_overflow_rung_that_would_overflow_again_climbs_to_the_keep_nothing_rung() {
+    let failed = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".to_owned()),
+            ..Default::default()
+        },
+    );
+    let session = retry_session(
+        vec![
+            failed,
+            maho_ai::providers::faux::faux_assistant_message("recovered", Default::default()),
+        ],
+        0,
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"enabled":false,"keepRecentTokens":1}),
+        )]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"previous task","timestamp":0}),
+        )
+    });
+    session.rebuild_session_context().expect("context");
+    let window = session.model().context_window as usize;
+    let kept_budgets = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let recorded = Arc::clone(&kept_budgets);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:overflow-climb>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let keep = event.preparation.settings.keep_recent_tokens;
+            recorded.lock().expect("budgets").push(keep);
+            let summary = if keep == 0 {
+                "digest".to_owned()
+            } else {
+                "x".repeat(window * 5)
+            };
+            let result = maho_ext_api::CompactionResult {
+                summary,
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("current task", Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    let budgets = kept_budgets.lock().expect("budgets").clone();
+    assert_eq!(
+        budgets.len(),
+        2,
+        "the first rung was rejected and the second ran: {budgets:?}"
+    );
+    assert!(budgets[0] > 0, "the first rung keeps the configured tail");
+    assert_eq!(budgets[1], 0, "the second rung keeps nothing");
+    assert_eq!(
+        session
+            .messages()
+            .last()
+            .and_then(AgentMessage::as_assistant)
+            .expect("assistant")
+            .stop_reason,
+        StopReason::Stop
+    );
 }
 
 /// senpi#8071 "performs zero automatic compaction and zero retry attempts on a FixedOverheadOverflowError":
@@ -18346,6 +18848,69 @@ fn discovered_resources_merge_once_and_keep_extension_metadata() {
     assert_eq!(session.message_revision(), revision);
 }
 
+#[test]
+fn a_skill_allow_list_hides_unlisted_skills_and_narrows_across_emissions() {
+    // senpi#7777: the allow-list is the single gate for the listed skills whatever their source, several lists
+    // narrow, and a reload starts from none.
+    let session = test_session();
+    let listed = |name: &str| crate::skills::Skill {
+        name: name.into(),
+        description: "fixture".into(),
+        file_path: format!("/tmp/{name}/SKILL.md"),
+        base_dir: format!("/tmp/{name}"),
+        source_info: crate::source_info::create_synthetic_source_info(
+            &format!("/tmp/{name}/SKILL.md"),
+            crate::source_info::SyntheticSourceInfoOptions::default(),
+        ),
+        disable_model_invocation: false,
+        provenance: None,
+        allowed_set: None,
+    };
+    session.set_prompt_resources(
+        Vec::new(),
+        vec![
+            listed("own-a"),
+            listed("own-b"),
+            listed("contributed-later"),
+        ],
+    );
+    let names = |session: &AgentSession| {
+        let mut names: Vec<String> = session
+            .state()
+            .skills
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&session), vec!["contributed-later", "own-a", "own-b"]);
+
+    session.extend_discovered_resources(maho_ext_api::DiscoveredResources {
+        skill_allow_list: Some(vec!["own-a".into(), "own-b".into()]),
+        ..Default::default()
+    });
+    assert_eq!(names(&session), vec!["own-a", "own-b"]);
+
+    session.extend_discovered_resources(maho_ext_api::DiscoveredResources {
+        skill_allow_list: Some(vec!["own-b".into(), "contributed-later".into()]),
+        ..Default::default()
+    });
+    assert_eq!(names(&session), vec!["own-b"]);
+
+    // A reload starts from no list, so every loaded skill is listed again.
+    session.state().skill_allow_list = None;
+    session.set_prompt_resources(
+        Vec::new(),
+        vec![
+            listed("own-a"),
+            listed("own-b"),
+            listed("contributed-later"),
+        ],
+    );
+    assert_eq!(names(&session), vec!["contributed-later", "own-a", "own-b"]);
+}
+
 #[tokio::test]
 async fn native_user_bash_hook_result_is_recorded_without_host_command_execution() {
     let session = test_session();
@@ -19604,6 +20169,163 @@ async fn manual_compact_asks_a_compaction_owner_when_native_preparation_is_empty
     );
     assert_eq!(result.expect("served").summary, "owner summary");
 }
+
+fn owner_compaction_session() -> AgentSession {
+    let session = test_session();
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"hi","timestamp":0}))
+    });
+    let mut model = session.model();
+    model.context_window = 128_000;
+    session.agent.set_model(model);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"reserveTokens":0,"reserveScalingEnabled":false}),
+        )]))
+    });
+    session
+}
+
+/// senpi#3354 (review of #5560): the owner is asked inside the compaction lifecycle, after `compaction_start` and
+/// under its request id, and a branch whose last entry other than bookkeeping is a compaction is already compacted.
+#[tokio::test]
+async fn the_compaction_owner_is_asked_inside_the_lifecycle_and_sees_an_already_compacted_branch() {
+    let session = owner_compaction_session();
+    session.with_session_manager_mut(|manager| {
+        let first = manager.current_branch()[0]["id"]
+            .as_str()
+            .expect("first id")
+            .to_owned();
+        manager.append_compaction("earlier summary", &first, 10, None, None, None);
+        manager.append_custom(
+            "session-lifecycle",
+            Some(serde_json::json!({"bookkeeping":true})),
+        );
+    });
+    let started = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let starts = started.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionStart { request_id, .. } = event {
+            lock(&starts).push(request_id.clone());
+        }
+    }));
+    let asked = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
+    let seen = asked.clone();
+    let seen_starts = started.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:owner-in-lifecycle>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionCompactRequested,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionCompactRequested(request) = event else {
+                panic!("compact requested");
+            };
+            let started_first = lock(&seen_starts).contains(&Some(request.request_id.clone()));
+            lock(&seen).push((request.native_outcome.to_owned(), started_first));
+            let first_kept = request
+                .branch_entries
+                .first()
+                .expect("branch entries")
+                .id
+                .clone();
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(maho_ext_api::CompactionResult {
+                            summary: "owner summary".into(),
+                            first_kept_entry_id: first_kept,
+                            tokens_before: 42,
+                            details: None,
+                        }),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let result = session.compact(None).await;
+    assert_eq!(*lock(&asked), vec![("already-compacted".to_owned(), true)]);
+    assert_eq!(result.expect("served").summary, "owner summary");
+}
+
+/// senpi#3354 (review of #5560): an abort while the owner is pending aborts the compaction and the owner's signal;
+/// it is reported as an abort, never as the native refusal, and records no compaction.
+#[tokio::test]
+async fn an_abort_while_the_compaction_owner_is_pending_is_an_abort_not_a_native_refusal() {
+    let session = owner_compaction_session();
+    let ends = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let captured = ends.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::CompactionEnd { aborted, .. } = event {
+            lock(&captured).push(*aborted);
+        }
+    }));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entering = entered.clone();
+    let owner_saw_abort = Arc::new(AtomicBool::new(false));
+    let saw = owner_saw_abort.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:owner-aborted>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionCompactRequested,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionCompactRequested(request) = event else {
+                panic!("compact requested");
+            };
+            let (entering, saw) = (entering.clone(), saw.clone());
+            Box::pin(async move {
+                entering.notify_one();
+                request.signal.cancelled().await;
+                saw.store(request.signal.is_aborted(), Ordering::SeqCst);
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.compact(None), async {
+            entered.notified().await;
+            session.abort_compaction();
+        })
+    })
+    .await
+    .expect("bounded compaction");
+    let error = result.expect_err("aborted");
+    assert!(
+        !error.contains("Nothing to compact") && !error.contains("Already compacted"),
+        "{error}"
+    );
+    assert!(owner_saw_abort.load(Ordering::SeqCst));
+    assert_eq!(lock(&ends).last(), Some(&true));
+    assert!(
+        session
+            .with_session_manager(|manager| manager.current_branch())
+            .iter()
+            .all(|entry| entry["type"] != "compaction")
+    );
+}
 /// senpi#3890: a local failure's OS text can read like a provider's resource-exhausted wording, but the typed
 /// mark gates every model-side classifier: no retry prediction, no overflow compaction.
 #[tokio::test]
@@ -20049,10 +20771,10 @@ fn background_job(id: &str, stopped: &Arc<Mutex<Vec<String>>>) -> maho_ext_api::
         id: id.clone(),
         description: Some(format!("{id} job")),
         stop: Arc::new(
-            move |turn_id: String| -> maho_ext_api::ExtensionFuture<'static, ()> {
+            move |turn_id: Option<String>| -> maho_ext_api::ExtensionFuture<'static, ()> {
                 let (id, stopped) = (id.clone(), Arc::clone(&stopped));
                 Box::pin(async move {
-                    lock(&stopped).push(format!("{id}@{turn_id}"));
+                    lock(&stopped).push(format!("{id}@{}", turn_id.unwrap_or_default()));
                     Ok::<(), maho_ext_api::ExtensionFailure>(())
                 })
             },
@@ -21638,6 +22360,98 @@ mod request_prefix_admission {
             tokens > 10_000,
             "the schema alone (~12k tokens) must overflow a 10k window, got {tokens}"
         );
+    }
+
+    /// senpi#3159 (`3159-declared-tool-schemas.test.ts`): the same selection `providerTools` sends is
+    /// counted here, so a declared-but-inactive large schema overflows only on an allowed-tools route.
+    #[test]
+    fn an_inactive_declared_schema_counts_only_on_an_allowed_tools_route() {
+        let session_with_model = |base_url: &str, supports_allowed_tools: bool| {
+            let (session, _calls) = prefix_session();
+            let mut model = session.agent.model();
+            model.base_url = base_url.to_owned();
+            model.compat = Some(
+                serde_json::from_value(
+                    serde_json::json!({"supportsAllowedTools": supports_allowed_tools}),
+                )
+                .expect("compat"),
+            );
+            session.agent.set_model(model);
+            session
+        };
+        // The large schema tool stays declared (state.declaredTools, senpi#2095) but is no longer
+        // active, as after setActiveToolsByName: the session never populates declared_tools on its
+        // own, so spell the declared set the registration left behind here.
+        let deactivate_large_tool = |session: &AgentSession| {
+            let agent = session.agent();
+            let state = agent.state();
+            let declared = state
+                .declared_tools
+                .clone()
+                .unwrap_or_else(|| state.tools().to_vec());
+            assert!(
+                declared
+                    .iter()
+                    .any(|tool| tool.tool.name == "large_schema_tool"),
+                "the large schema tool stays declared"
+            );
+            agent.set_declared_tools(Some(declared));
+            let retained: Vec<AgentTool> = state
+                .tools()
+                .iter()
+                .filter(|tool| tool.tool.name != "large_schema_tool")
+                .cloned()
+                .collect();
+            agent.set_tools(retained);
+        };
+
+        // Given: an allowed-tools route, whose request also declares the inactive schema (senpi#2095).
+        let session = session_with_model("https://api.openai.com/v1", true);
+        deactivate_large_tool(&session);
+        assert!(
+            !session
+                .agent()
+                .state()
+                .tools()
+                .iter()
+                .any(|tool| tool.tool.name == "large_schema_tool"),
+            "the large schema tool is no longer active"
+        );
+        let prefix = session.request_prefix();
+        assert!(
+            prefix
+                .tools
+                .iter()
+                .any(|tool| tool.name == "large_schema_tool"),
+            "the request still declares the inactive schema"
+        );
+        let tokens = prefix.estimate_tokens();
+        assert!(
+            tokens > 10_000,
+            "the inactive schema alone (~12k tokens) must overflow a 10k window, got {tokens}"
+        );
+
+        // Given: routes whose request omits the inactive schema.
+        for (base_url, supports_allowed_tools) in [
+            ("https://api.openai.com/v1", false),
+            ("https://gateway.invalid/v1", true),
+        ] {
+            let session = session_with_model(base_url, supports_allowed_tools);
+            deactivate_large_tool(&session);
+            let prefix = session.request_prefix();
+            assert!(
+                !prefix
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "large_schema_tool"),
+                "{base_url} omits the inactive schema"
+            );
+            let tokens = prefix.estimate_tokens();
+            assert!(
+                tokens <= 10_000,
+                "without the inactive schema the prefix fits the window, got {tokens}"
+            );
+        }
     }
 
     #[test]

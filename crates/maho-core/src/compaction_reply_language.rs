@@ -11,9 +11,12 @@ use serde_json::Value;
 use crate::session_manager::entry_type;
 use crate::user_language::{ReplyLanguage, recorded_reply_language, reply_language_of};
 
+/// The `userLanguage`/`userLanguageRequested` fields of a compaction entry (senpi `CompactionReplyLanguageFields`).
+pub type CompactionReplyLanguageFields = Vec<(String, Value)>;
+
 /// The `userLanguage`/`userLanguageRequested` fields a compaction entry records for `context`,
 /// empty when the context establishes no reply language.
-pub fn compaction_reply_language_fields(context: &[Value]) -> Vec<(String, Value)> {
+pub fn compaction_reply_language_fields(context: &[Value]) -> CompactionReplyLanguageFields {
     let Some(reply_language) = reply_language_of(context) else {
         return Vec::new();
     };
