@@ -2854,7 +2854,7 @@ impl DefaultPackageManager<'_> {
             // skill that can run code or widen tools waits for trust, and is reported with why.
             // Every other kind in the project config dir stays trust-gated below.
             locations.push((project_base.clone(), SourceScope::Project, None));
-            // senpi#7561 (ledger row 161): with `contextFiles.agentDirOnly` on, the ancestor `.agents/skills`
+            // senpi#7561 (ledger row 190): with `contextFiles.agentDirOnly` on, the ancestor `.agents/skills`
             // walk does not even begin, and `contextFiles.stopAt` bounds it where it does run.
             if !users_agent_dir_only {
                 for path in collect_ancestor_agents_skill_dirs(&cwd, trusted)
@@ -3438,10 +3438,10 @@ mod discovery_tests {
         assert!(dirs[2].replace('\\', "/").ends_with("repo/.agents/skills"));
     }
 
-    /// row 161: the ancestor `.agents/skills` collection is the seam the `agentDirOnly`/`stopAt`
-    /// filters act on (the filters themselves live in `add_auto_resources`): an ancestor skills dir
-    /// above `stopAt` is not under it, and the sibling-prefix directory (`mono2` under `mono`) is
-    /// not matched either.
+    /// rows 189/190: the ancestor `.agents/skills` collection is the seam the `agentDirOnly`/`stopAt`
+    /// filters act on (the filters themselves live in `add_auto_resources`): a skills dir at the stop
+    /// directory is kept component-wise, and the sibling-prefix directory (`mono2` under `mono`) is
+    /// not matched.
     #[test]
     fn ancestor_skills_collected_for_the_stop_filters() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3461,8 +3461,6 @@ mod discovery_tests {
                 .any(|d| std::path::Path::new(d) == above.as_path()),
             "ancestor skills collected: {dirs:?}"
         );
-        // component-wise containment: a skills dir at the stop directory is kept, one in a
-        // string-prefix sibling (`mono2` vs `mono`) is not.
         let stop = crate::paths::lexical_resolve(&repo.to_string_lossy());
         assert!(
             std::path::Path::new(&above.to_string_lossy()).starts_with(&stop),

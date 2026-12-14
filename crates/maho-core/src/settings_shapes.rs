@@ -218,7 +218,8 @@ mod tests {
         );
     }
 
-    /// senpi #7561 / row 161: `contextFiles.agentDirOnly` and `contextFiles.stopAt` are parsed.
+    /// senpi tests `context-files-agent-dir-only.test.ts` (senpi#7561, ledger rows 189/190):
+    /// `contextFiles.agentDirOnly` and `contextFiles.stopAt` are settings the loader reads.
     #[test]
     fn context_file_limits_read_agent_dir_only_and_stop_at() {
         let limits: ContextFileLimits =

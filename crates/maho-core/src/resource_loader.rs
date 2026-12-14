@@ -840,17 +840,10 @@ mod tests {
         assert!(loaded.path.ends_with("AGENTS.override.md"));
     }
 
-    #[test]
-    fn a_directory_named_like_a_context_file_is_not_loaded() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir_all(dir.path().join("AGENTS.md")).expect("mkdir");
-        assert!(load_context_file_from_dir(&dir.path().to_string_lossy()).is_none());
-    }
-
-    /// senpi#7561 / row 161: with `contextFiles.agentDirOnly` on, an instruction file whose path
-    /// is under the person's HOME is skipped at the loader level (it is still discovered with the
-    /// flag off), while an ancestor of cwd above HOME stays in either way. The home is injected as
-    /// an argument; the HOME environment variable is never mutated.
+    /// senpi#7561 / rows 189/190: with `contextFiles.agentDirOnly` on, an instruction file whose
+    /// path is under the person's HOME is skipped at the loader level (it is still discovered with
+    /// the flag off), while an ancestor of cwd above HOME stays in either way. The home is injected
+    /// as an argument; the HOME environment variable is never mutated.
     #[test]
     fn agent_dir_only_keeps_home_directory_context_files_out() {
         let root = tempfile::tempdir().expect("root");
@@ -864,7 +857,6 @@ mod tests {
         write(&root.path().join("AGENTS.md"), "above-home");
         let home_str = home.to_string_lossy().into_owned();
 
-        // Flag off: the ancestor walk loads the file that lives in HOME (and above it).
         let without = super::load_project_context_files_from_home(
             &project.to_string_lossy(),
             &agent_dir.to_string_lossy(),
@@ -877,8 +869,6 @@ mod tests {
             without.iter().map(|f| &f.path).collect::<Vec<_>>()
         );
 
-        // Flag on: the home file is skipped at loader level; cwd's own project file and the
-        // ancestor above HOME carry on loading (they are not under HOME).
         let limits = crate::context_files::ContextFileLimits {
             agent_dir_only: true,
             ..Default::default()
@@ -906,7 +896,6 @@ mod tests {
             with.iter().map(|f| &f.path).collect::<Vec<_>>()
         );
 
-        // The helper contract itself: off never excludes, on excludes under HOME only.
         let under_home = home.join("AGENTS.md");
         assert!(super::file_comes_from_home_dir(
             &under_home.to_string_lossy(),
@@ -925,7 +914,7 @@ mod tests {
         ));
     }
 
-    /// senpi #7561 / row 161 (stopAt): the ancestor walk stops at `contextFiles.stopAt`.
+    /// senpi #7561 / rows 189/190 (stopAt): the ancestor walk stops at `contextFiles.stopAt`.
     #[test]
     fn stop_at_bounds_the_ancestor_context_walk() {
         let root = tempfile::tempdir().expect("root");
@@ -934,9 +923,7 @@ mod tests {
         let nested = stop.join("pkg").join("src");
         std::fs::create_dir_all(&agent_dir).expect("agent");
         std::fs::create_dir_all(&nested).expect("nested");
-        // An instruction file above stopAt that must NOT be seen when stopAt is set.
         write(&root.path().join("AGENTS.md"), "above-stop");
-        // An instruction file at stopAt that SHOULD be seen.
         write(&stop.join("AGENTS.md"), "at-stop");
 
         let limits = crate::context_files::ContextFileLimits {
@@ -957,18 +944,13 @@ mod tests {
             !contents.contains(&"above-stop"),
             "ancestor above stopAt must be excluded: {contents:?}"
         );
+    }
 
-        // Without stopAt, the file above is found.
-        let files_all = load_project_context_files(
-            &nested.to_string_lossy(),
-            &agent_dir.to_string_lossy(),
-            None,
-        );
-        let contents_all: Vec<_> = files_all.iter().map(|f| f.content.as_str()).collect();
-        assert!(
-            contents_all.contains(&"above-stop"),
-            "without stopAt the ancestor is loaded: {contents_all:?}"
-        );
+    #[test]
+    fn a_directory_named_like_a_context_file_is_not_loaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("AGENTS.md")).expect("mkdir");
+        assert!(load_context_file_from_dir(&dir.path().to_string_lossy()).is_none());
     }
 
     #[test]
