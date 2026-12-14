@@ -34,6 +34,7 @@ async fn test_daemon_format_success_emits_notice_block() {
 
     let event = ToolResultEvent {
         tool_call_id: "1".into(),
+        parent_tool_call_id: None,
         tool_name: "write".into(),
         input: json!({ "filePath": "src/a.ts" }),
         content: vec![],
@@ -75,6 +76,7 @@ async fn test_off_mode_produces_no_actions() {
 
     let event = ToolResultEvent {
         tool_call_id: "1".into(),
+        parent_tool_call_id: None,
         tool_name: "write".into(),
         input: json!({ "filePath": "a.ts" }),
         content: vec![],
