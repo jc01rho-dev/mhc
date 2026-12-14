@@ -871,17 +871,13 @@ impl RpcSessionBinding {
             return Ok(());
         }
         // senpi#7572 `answererGate`: only this run's designated answerer (or a carrier of its key) may answer its
-        // prompts; anyone else is refused before the session sees it, and the prompt stays pending. A secret input
-        // keeps its own raiser route and is not checked here.
+        // prompts; anyone else is refused before the session sees it, and the prompt stays pending. A frame's own
+        // `secret` flag exempts nothing: a secret input is the most sensitive prompt, and the flag is the client's.
         if matches!(
             command["type"].as_str(),
             Some("extension_ui_response" | "extension_ui_progress")
-        ) && command["secret"] != true
-            && self.answerers.is_some()
+        ) && let Some(answerers) = self.answerers.as_ref()
         {
-            let Some(answerers) = self.answerers.as_ref() else {
-                return Ok(());
-            };
             let attached = self
                 .attached_to
                 .as_ref()
@@ -892,34 +888,11 @@ impl RpcSessionBinding {
                 attached,
                 command["answerKey"].as_str(),
             ) {
-                let handover = answerers.unavailable(&self.session_id)
-                    == Some(crate::prompt_answerer::AnswererUnavailable::HostHandover);
-                let kind = command["type"].as_str().unwrap_or_default();
-                let mut refusal = serde_json::json!({
-                    "type":"response",
-                    "command":kind,
-                    "success":false,
-                    "error":crate::prompt_answerer::RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
-                    "errorCode":crate::prompt_answerer::RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
-                    "errorData":{
-                        "reason": if handover { "host_handover" } else { "not_answerer" },
-                        "detail": if handover {
-                            "the host reopened this run after a handover, so no client holds its key"
-                        } else {
-                            "only this run's designated answerer answers its prompts"
-                        },
-                        "action": if handover {
-                            "close_session and open_session again to take a new answerKey"
-                        } else {
-                            "answer from the client that opened the run, or attach_session with its answerKey"
-                        },
-                    },
-                    "sessionId": self.session_id.clone(),
-                });
-                if let Some(id) = command.get("id").filter(|id| id.is_string()) {
-                    refusal["id"] = id.clone();
-                }
-                (self.sink)(refusal);
+                (self.sink)(crate::prompt_answerer::answerer_refusal(
+                    command,
+                    &self.session_id,
+                    answerers.unavailable(&self.session_id),
+                ));
                 return Ok(());
             }
         }
