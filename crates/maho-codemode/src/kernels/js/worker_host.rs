@@ -31,7 +31,8 @@ pub fn scrub_host_env(
 }
 
 /// senpi#7901: removes the launch's engine-only names from a kernel's inherited environment, whatever the
-/// caller's `env_passthrough` setting. A no-op when `names` is empty (a launch that declared none).
+/// caller's `env_passthrough` setting. A no-op when `names` is empty (a process that never registered a launch's
+/// names; a registered launch always carries its list variables).
 pub fn withhold_engine_only_env(
     env: &mut std::collections::HashMap<String, String>,
     names: &[String],

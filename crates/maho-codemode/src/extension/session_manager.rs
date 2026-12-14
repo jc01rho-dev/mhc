@@ -81,6 +81,11 @@ impl CodemodeSessionManager {
             maho_process_env::env_scrub::scrub_secrets(&mut scrubbed, passthrough);
             overlay.extend(scrubbed);
         }
+        // senpi#7901: the kernel applies the overlay to its own `process.env`, so it never carries an engine-only
+        // name either, whatever the passthrough setting.
+        if let Some(overlay) = options.session_env.as_mut() {
+            maho_process_env::env_scrub::withhold_registered(overlay);
+        }
         let mut environment = crate::kernels::session_env::apply_session_environment(
             &std::env::vars().collect(),
             options.session_env.as_ref(),

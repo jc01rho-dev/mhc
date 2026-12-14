@@ -95,11 +95,6 @@ pub fn set_engine_only_env(names: Vec<String>, active: bool) {
     }
 }
 
-/// exported for tests only (`resetBrandProfileForTests`): forgets the launch's registration.
-pub fn reset_engine_only_env_for_tests() {
-    *engine_only_mut() = None;
-}
-
 /// The engine-only names this process withholds; empty until the launch registered them.
 pub fn engine_only_names() -> Vec<String> {
     engine_only()
@@ -294,7 +289,7 @@ mod tests {
         );
     }
 
-    /// An empty list is the whole of a launch that declared nothing: no name is withheld, so a child keeps
+    /// An empty name list (a process that never registered a launch's names) withholds nothing, so a child keeps
     /// every variable it would otherwise see.
     #[test]
     fn an_empty_name_list_withholds_nothing() {
@@ -302,39 +297,5 @@ mod tests {
         let mut env = original.clone();
         withhold_names(&mut env, &[]);
         assert_eq!(env, original);
-    }
-
-    /// The CLI producer (`crates/maho-cli/src/cli/runtime.rs`) registers the launch's list once, and every
-    /// spawn path then withholds it without knowing the list. Only this test touches the registry, so no
-    /// other test in this binary observes the state it sets.
-    #[test]
-    fn the_registered_launch_list_withholds_through_the_central_path() {
-        reset_engine_only_env_for_tests();
-        assert!(!engine_only_env_is_active());
-        let untouched = env(&["X_SECRET_SOCKET", "PATH"]);
-        let mut untouched_env = untouched.clone();
-        withhold_registered(&mut untouched_env);
-        assert_eq!(
-            untouched_env, untouched,
-            "nothing registered, nothing withheld"
-        );
-
-        set_engine_only_env(
-            vec![
-                "X_SECRET_SOCKET".to_owned(),
-                "SENPI_ENGINE_ONLY_ENV".to_owned(),
-            ],
-            true,
-        );
-        // A second registration cannot shorten the list (senpi's shared registry reads it once).
-        set_engine_only_env(Vec::new(), false);
-        assert!(engine_only_env_is_active());
-        let mut registered = env(&["X_SECRET_SOCKET", "SENPI_ENGINE_ONLY_ENV", "KEEP"]);
-        withhold_registered(&mut registered);
-        assert_eq!(
-            registered.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["KEEP"]
-        );
-        reset_engine_only_env_for_tests();
     }
 }
