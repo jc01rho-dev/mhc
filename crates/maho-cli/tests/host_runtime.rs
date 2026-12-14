@@ -1092,6 +1092,10 @@ mod supervisor_policy {
     /// Root of the isolated fixture a probe runs in; set only by [`run_isolated`].
     const PROBE_ROOT_ENV: &str = "MAHO_HOST_RUNTIME_PROBE_ROOT";
 
+    /// Stack of the probe's test thread: the `mhc` entry thread mounts this runtime on 16 MiB, and libtest's 2 MiB
+    /// default overflowed once the mount's future grew (CI run 49339548252).
+    const PROBE_STACK_BYTES: usize = 16 * 1024 * 1024;
+
     /// The mount reads the process env and cwd (HOME, `~/.omo` config, the memory root, agent dir), so
     /// each policy probe runs as an `#[ignore]` test of this binary in a child process with a cleared
     /// environment, an isolated HOME whose `~/.omo/omo.json` pins memory on, and the fixture project as
@@ -1132,6 +1136,7 @@ mod supervisor_policy {
             .env("HOME", &home)
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env(PROBE_ROOT_ENV, dir.path())
+            .env("RUST_MIN_STACK", PROBE_STACK_BYTES.to_string())
             .current_dir(dir.path().join("project"));
         if cfg!(windows) {
             // Windows resolves the home and temp directories from these, not HOME; a child process
