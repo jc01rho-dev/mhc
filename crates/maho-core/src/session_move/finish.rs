@@ -135,12 +135,39 @@ async fn take_back(file: &Path, bundle: &Path, mut data: serde_json::Value) -> R
 }
 async fn discard_move_files(file: &Path, bundle: &Path, move_id: &str) -> Result<(), String> {
     super::remove(bundle).await?;
-    super::remove(&super::extension_state::outgoing_state_dir(file, move_id)?).await
+    super::remove(&super::extension_state::outgoing_state_dir(file, move_id)?).await?;
+    super::dropped_input_record::remove_dropped_input_record(file, move_id).await
 }
 pub async fn requeue_dropped_input(file: &Path, bundle: &Path) -> Result<(), String> {
-    if !super::path_exists(bundle).await {
+    if super::path_exists(bundle).await {
+        let manifest = super::bundle::read_manifest(bundle).map_err(|e| e.to_string())?;
+        let recorded =
+            super::dropped_input_record::read_dropped_input_record(file, &manifest.move_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        if !recorded.is_empty() {
+            super::requeue::requeue_input(file, &manifest.move_id, &recorded).await?;
+            return Ok(());
+        }
+        super::requeue::requeue_input(file, &manifest.move_id, &manifest.dropped_user_messages)
+            .await?;
         return Ok(());
     }
-    let manifest = super::bundle::read_manifest(bundle).map_err(|e| e.to_string())?;
-    super::requeue::requeue_input(file, &manifest.move_id, &manifest.dropped_user_messages).await
+    let entries = super::entries(file).await;
+    let Some(move_id) = entries
+        .iter()
+        .rev()
+        .find(|e| {
+            e["type"] == "custom"
+                && e["customType"] == SESSION_RELEASED
+                && e["data"]["reason"] == "move"
+        })
+        .and_then(|e| e["data"]["move_id"].as_str().map(str::to_owned))
+    else {
+        return Ok(());
+    };
+    let texts = super::dropped_input_record::read_dropped_input_record(file, &move_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    super::requeue::requeue_input(file, &move_id, &texts).await
 }
