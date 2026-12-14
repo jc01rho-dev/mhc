@@ -1129,7 +1129,7 @@ async fn extension_context_stop_session_dispatches_through_the_runner_real_path(
     let call_stop: ExtensionHandler = Arc::new(move |event, ctx| {
         let seen_handler = Arc::clone(&seen_handler);
         Box::pin(async move {
-            let ExtensionEvent::TurnStart(_) = event else {
+            let ExtensionEvent::TurnStart { .. } = event else {
                 return Ok(EventResult::None);
             };
             let report = ctx.stop_session("tool").await?;
@@ -1152,8 +1152,17 @@ async fn extension_context_stop_session_dispatches_through_the_runner_real_path(
         extension("caller", EventKind::TurnStart, call_stop),
         extension("tasks", EventKind::SessionStop, stopping),
     ]);
+    // The adapter that reaches the runner is installed only for a bound context, so bind one.
     runner
-        .emit_turn_start(TurnStartEvent {
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    runner
+        .emit(ExtensionEvent::TurnStart {
             turn_index: 0,
             timestamp: 0,
         })

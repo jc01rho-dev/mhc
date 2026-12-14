@@ -113,6 +113,7 @@ fn a_long_label_is_shortened_to_the_report_width() {
 
 #[tokio::test]
 async fn stop_all_ends_the_turn_before_stopping_owners() {
+    use maho_ext_api::{ModelRegistry, SessionManager, ToolSessionManager};
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -220,7 +221,43 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         idle: Arc<std::sync::atomic::AtomicBool>,
         log: Arc<Mutex<Vec<String>>>,
     }
-    impl maho_ext_api::ExtensionSessionSettings for A {}
+    impl maho_ext_api::ExtensionSessionSettings for A {
+        fn get_retry_fallback_settings(&self) -> maho_ext_api::RetryFallbackSettings {
+            maho_ext_api::RetryFallbackSettings {
+                model_fallback: false,
+                chains: BTreeMap::new(),
+                revert_policy: maho_ext_api::FallbackRevertPolicy::Never,
+            }
+        }
+        fn set_fallback_chain<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+        ) -> maho_ext_api::ExtensionFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn remove_fallback_chain<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> maho_ext_api::ExtensionFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_model_fallback_enabled(&self, _: bool) -> maho_ext_api::ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_fallback_revert_policy(
+            &self,
+            _: maho_ext_api::FallbackRevertPolicy,
+        ) -> maho_ext_api::ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn get_fallback_status(&self) -> Option<maho_ext_api::RetryFallbackStatus> {
+            None
+        }
+    }
     impl maho_ext_api::ExtensionContextActions for A {
         fn get_model(&self) -> Option<maho_ext_api::Model> {
             None
@@ -248,14 +285,6 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         }
         fn is_idle(&self) -> bool {
             self.idle.load(std::sync::atomic::Ordering::SeqCst)
-        }
-        fn wait_for_idle(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
-            let idle = self.idle.clone();
-            let log = self.log.clone();
-            Box::pin(async move {
-                log.lock().unwrap().push("wait".into());
-                idle.store(true, std::sync::atomic::Ordering::SeqCst);
-            })
         }
         fn is_project_trusted(&self) -> bool {
             true
@@ -286,7 +315,11 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
             None
         }
         fn get_compaction_settings(&self) -> maho_ext_api::CompactionSettings {
-            maho_ext_api::CompactionSettings::default()
+            maho_ext_api::CompactionSettings {
+                enabled: false,
+                reserve_tokens: 0,
+                keep_recent_tokens: 0,
+            }
         }
         fn get_resolved_compaction_settings(
             &self,
@@ -307,7 +340,9 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         ) -> maho_ext_api::PromptCacheKeepAliveSettings {
             maho_ext_api::PromptCacheKeepAliveSettings {
                 enabled: false,
-                ttl: std::time::Duration::from_secs(0),
+                max_requests_per_session: 0,
+                max_cost_usd_per_session: 0.0,
+                margin_seconds: 0.0,
             }
         }
         fn get_prompt_cache_prefix_request(
@@ -317,13 +352,22 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
             Box::pin(async { Err(maho_ext_api::ExtensionFailure::new("no")) })
         }
         fn get_look_at_settings(&self) -> maho_ext_api::LookAtSettings {
-            maho_ext_api::LookAtSettings::default()
+            maho_ext_api::LookAtSettings {
+                enabled: false,
+                models: None,
+            }
         }
         fn get_ask_user_settings(&self) -> maho_ext_api::AskUserSettings {
-            maho_ext_api::AskUserSettings::default()
+            maho_ext_api::AskUserSettings {
+                enabled: false,
+                timeout_minutes: 0.0,
+            }
         }
         fn get_image_settings(&self) -> maho_ext_api::ImageSettings {
-            maho_ext_api::ImageSettings::default()
+            maho_ext_api::ImageSettings {
+                auto_resize: false,
+                block_images: false,
+            }
         }
         fn session_settings(&self) -> &dyn maho_ext_api::ExtensionSessionSettings {
             self
@@ -346,13 +390,45 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::ReloadVetoDecision> {
             Box::pin(async {
                 Ok(maho_ext_api::ReloadVetoDecision {
-                    safe: true,
-                    blocking_tools: Vec::new(),
+                    cancelled: false,
+                    reason: None,
                 })
             })
         }
         fn get_message_revision(&self) -> u64 {
             0
+        }
+        fn apply_compaction(
+            &self,
+            _: maho_ext_api::CompactionResult,
+            _: maho_ext_api::ApplyCompactionOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::ApplyCompactionResult> {
+            Box::pin(async { Ok(maho_ext_api::ApplyCompactionResult::Applied) })
+        }
+        fn begin_compaction(
+            &self,
+            _: maho_ext_api::BeginCompactionOptions,
+        ) -> Option<maho_ext_api::AbortSignal> {
+            None
+        }
+        fn update_compaction(&self, _: maho_ext_api::UpdateCompactionOptions) {}
+        fn end_compaction(&self, _: maho_ext_api::EndCompactionOptions) {}
+        fn get_loaded_hook_sources(&self) -> maho_ext_api::LoadedHookSources {
+            maho_ext_api::LoadedHookSources {
+                cwd: std::env::temp_dir(),
+                agent_dir: std::env::temp_dir(),
+                global_hooks_path: std::env::temp_dir(),
+                project_hooks_path: std::env::temp_dir(),
+                global_settings_hooks: None,
+                project_settings_hooks: None,
+                global_hook_source_paths: Vec::new(),
+                project_hook_source_paths: Vec::new(),
+                pre_session_hook_source_paths: Vec::new(),
+                runtime_hook_source_paths: Vec::new(),
+            }
+        }
+        fn kernel_tools(&self) -> Option<&dyn maho_ext_api::ExtensionKernelTools> {
+            None
         }
         fn request_reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
             Box::pin(async { Ok(()) })
@@ -423,7 +499,15 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         signal: None,
         steering_signal: None,
         is_idle_fn: Arc::new(|| true),
-        wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+        // `ExtensionContext::wait_for_idle` waits on this closure, not on the actions trait, so the row 18
+        // ordering is recorded where the host actually waits.
+        wait_for_idle_fn: {
+            let log = a.log.clone();
+            Arc::new(move || {
+                let log = log.clone();
+                Box::pin(async move { log.lock().unwrap().push("wait".into()) })
+            })
+        },
         is_project_trusted_fn: Arc::new(|| true),
         is_compacting_fn: Arc::new(|| false),
         get_system_prompt_fn: Arc::new(String::new),

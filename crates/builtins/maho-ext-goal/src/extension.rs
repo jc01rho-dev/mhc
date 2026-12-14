@@ -662,7 +662,7 @@ mod tests {
                 assert_eq!(answer.stopped, vec!["goal".to_owned()]);
                 assert!(answer.failed.is_empty());
             }
-            other => panic!("expected SessionStop answer, got {other:?}"),
+            _ => panic!("expected SessionStop answer"),
         }
         assert!(crate::store::read_goal(&reference).unwrap().is_none());
     }

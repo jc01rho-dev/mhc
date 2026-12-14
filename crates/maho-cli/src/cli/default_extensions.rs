@@ -955,15 +955,15 @@ impl Extension for Task {
                                     match stop_manager.cancel_task(
                                         &task_id,
                                         Some("Stopped by session stop"),
-                                        senpi_task::steering::types::CancelOptions {
-                                            abort: senpi_task::steering::types::CancelAbort::Request,
+                                        senpi_task::steering::CancelOptions {
+                                            abort: senpi_task::steering::CancelAbort::Request,
                                             expected_run_epoch: None,
                                         },
                                     ) {
-                                        Ok(senpi_task::steering::types::CancelOutcome::Cancelled { .. }) => {
+                                        Ok(senpi_task::steering::CancelOutcome::Cancelled { .. }) => {
                                             stopped.push(format!("task {task_id}"));
                                         }
-                                        Ok(senpi_task::steering::types::CancelOutcome::NotFound { .. }) => {}
+                                        Ok(senpi_task::steering::CancelOutcome::NotFound { .. }) => {}
                                         Ok(other) => {
                                             failed.push(format!("task {task_id}: {other:?}"));
                                         }

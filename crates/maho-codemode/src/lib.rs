@@ -1021,6 +1021,26 @@ mod session_stop_tests {
 
     #[tokio::test]
     async fn session_stop_handler_reports_idle_codemode_state() {
+        struct PassThrough;
+        impl tool::image_resize::EvalImageSdk for PassThrough {
+            fn resize_image<'a>(
+                &'a self,
+                _: Vec<u8>,
+                _: &'a str,
+                _: Option<usize>,
+            ) -> tool::image_resize::ImageFuture<'a, Option<tool::image_resize::ResizedImage>>
+            {
+                Box::pin(async { Ok(None) })
+            }
+            fn convert_to_png<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> tool::image_resize::ImageFuture<'a, Option<tool::image_resize::EvalImageContent>>
+            {
+                Box::pin(async { Err("unexpected conversion".into()) })
+            }
+        }
         let mut api = ExtensionApi::new(
             LoadedExtension::new("codemode", std::env::temp_dir(), SourceInfo::default()),
             ExtensionSessionProfile::default(),
@@ -1030,7 +1050,7 @@ mod session_stop_tests {
         register(
             &mut api,
             CodemodeExtensionOptions {
-                image_sdk: Arc::new(tool::image_resize::PassthroughEvalImageSdk),
+                image_sdk: Arc::new(PassThrough),
                 complete: Arc::new(|_, _| Box::pin(async { Ok(serde_json::json!({})) })),
                 home_dir: std::env::temp_dir(),
                 environment: config::settings::Environment::default(),
@@ -1188,7 +1208,7 @@ mod session_stop_tests {
                 assert!(stopped.is_empty());
                 assert!(failed.is_empty());
             }
-            other => panic!("expected SessionStop answer, got {other:?}"),
+            _ => panic!("expected SessionStop answer"),
         }
     }
 }

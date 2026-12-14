@@ -3772,7 +3772,28 @@ mod stop_session_tests {
     }
 
     struct NoopActions;
-    impl ExtensionActions for NoopActions {}
+    impl ExtensionActions for NoopActions {
+        fn send_message(
+            &self,
+            _: CustomMessage,
+            _: SendMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn send_user_message(
+            &self,
+            _: UserMessageContent,
+            _: SendUserMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn append_entry(&self, _: &str, _: Option<JsonValue>) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+            Ok(Vec::new())
+        }
+    }
     impl ExtensionContextActions for NoopActions {
         fn get_model(&self) -> Option<Model> {
             None
@@ -3783,10 +3804,10 @@ mod stop_session_tests {
         fn get_effective_service_tier(&self) -> Option<ServiceTier> {
             None
         }
-        fn get_signal(&self) -> Option<maho_ai::utils::abort::AbortSignal> {
+        fn get_signal(&self) -> Option<AbortSignal> {
             None
         }
-        fn get_steering_signal(&self) -> Option<maho_ai::utils::abort::AbortSignal> {
+        fn get_steering_signal(&self) -> Option<AbortSignal> {
             None
         }
         fn get_thinking_level(&self) -> Option<ThinkingLevel> {
@@ -3800,9 +3821,6 @@ mod stop_session_tests {
         }
         fn is_idle(&self) -> bool {
             true
-        }
-        fn wait_for_idle(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
-            Box::pin(async {})
         }
         fn is_project_trusted(&self) -> bool {
             true
@@ -3831,7 +3849,11 @@ mod stop_session_tests {
             None
         }
         fn get_compaction_settings(&self) -> CompactionSettings {
-            CompactionSettings::default()
+            CompactionSettings {
+                enabled: false,
+                reserve_tokens: 0,
+                keep_recent_tokens: 0,
+            }
         }
         fn get_resolved_compaction_settings(&self) -> Option<ResolvedCompactionSettings> {
             None
@@ -3848,7 +3870,9 @@ mod stop_session_tests {
         fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
             PromptCacheKeepAliveSettings {
                 enabled: false,
-                ttl: std::time::Duration::from_secs(0),
+                max_requests_per_session: 0,
+                max_cost_usd_per_session: 0.0,
+                margin_seconds: 0.0,
             }
         }
         fn get_prompt_cache_prefix_request(
@@ -3858,13 +3882,22 @@ mod stop_session_tests {
             Box::pin(async { Err(ExtensionFailure::new("no")) })
         }
         fn get_look_at_settings(&self) -> LookAtSettings {
-            LookAtSettings::default()
+            LookAtSettings {
+                enabled: false,
+                models: None,
+            }
         }
         fn get_ask_user_settings(&self) -> AskUserSettings {
-            AskUserSettings::default()
+            AskUserSettings {
+                enabled: false,
+                timeout_minutes: 0.0,
+            }
         }
         fn get_image_settings(&self) -> ImageSettings {
-            ImageSettings::default()
+            ImageSettings {
+                auto_resize: false,
+                block_images: false,
+            }
         }
         fn session_settings(&self) -> &dyn ExtensionSessionSettings {
             self
@@ -3885,8 +3918,8 @@ mod stop_session_tests {
         fn check_reload_veto(&self) -> maho_ext_api::ExtensionFuture<'_, ReloadVetoDecision> {
             Box::pin(async {
                 Ok(ReloadVetoDecision {
-                    safe: true,
-                    blocking_tools: Vec::new(),
+                    cancelled: false,
+                    reason: None,
                 })
             })
         }
@@ -3896,8 +3929,67 @@ mod stop_session_tests {
         fn request_reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
+        fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+            None
+        }
+        fn update_compaction(&self, _: UpdateCompactionOptions) {}
+        fn end_compaction(&self, _: EndCompactionOptions) {}
+        fn apply_compaction(
+            &self,
+            _: CompactionResult,
+            _: ApplyCompactionOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, ApplyCompactionResult> {
+            Box::pin(async { Ok(ApplyCompactionResult::Applied) })
+        }
+        fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+            LoadedHookSources {
+                cwd: std::env::temp_dir(),
+                agent_dir: std::env::temp_dir(),
+                global_hooks_path: std::env::temp_dir(),
+                project_hooks_path: std::env::temp_dir(),
+                global_settings_hooks: None,
+                project_settings_hooks: None,
+                global_hook_source_paths: Vec::new(),
+                project_hook_source_paths: Vec::new(),
+                pre_session_hook_source_paths: Vec::new(),
+                runtime_hook_source_paths: Vec::new(),
+            }
+        }
+        fn kernel_tools(&self) -> Option<&dyn maho_ext_api::ExtensionKernelTools> {
+            None
+        }
     }
-    impl ExtensionSessionSettings for NoopActions {}
+    impl ExtensionSessionSettings for NoopActions {
+        fn get_retry_fallback_settings(&self) -> RetryFallbackSettings {
+            RetryFallbackSettings {
+                model_fallback: false,
+                chains: BTreeMap::new(),
+                revert_policy: FallbackRevertPolicy::Never,
+            }
+        }
+        fn set_fallback_chain<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+        ) -> ExtensionFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn remove_fallback_chain<'a>(&'a self, _: &'a str) -> ExtensionFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_model_fallback_enabled(&self, _: bool) -> ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_fallback_revert_policy(&self, _: FallbackRevertPolicy) -> ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn reload(&self) -> ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn get_fallback_status(&self) -> Option<RetryFallbackStatus> {
+            None
+        }
+    }
 
     #[tokio::test]
     async fn stop_session_without_provider_runner_returns_err() {

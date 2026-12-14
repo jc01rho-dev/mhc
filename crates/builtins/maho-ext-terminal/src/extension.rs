@@ -2156,15 +2156,19 @@ mod tests {
     use maho_ext_api::types::*;
     #[tokio::test]
     async fn session_stop_handler_reports_idle_terminal_state() -> Result<(), ToolError> {
-        let tmp = std::env::temp_dir();
+        let tmp = tempfile::tempdir().unwrap();
         let mut api = ExtensionApi::new(
-            LoadedExtension::new("terminal", tmp, SourceInfo::default()),
+            LoadedExtension::new("terminal", tmp.path().to_path_buf(), SourceInfo::default()),
             ExtensionSessionProfile::default(),
             EventBus::default(),
             ExtensionRuntime::default(),
         );
         TerminalExtension.register(&mut api);
-        let context = crate::tools::monitor::tests::stub(Ok(None));
+        let context = super::persistence_tests::context(
+            tmp.path(),
+            Arc::new(super::persistence_tests::RecordingUi::default()),
+            None,
+        );
         let result = api.registered.handlers[&EventKind::SessionStop][0](
             &mut ExtensionEvent::SessionStop(SessionStopEvent {
                 source: "user".into(),
@@ -2179,7 +2183,7 @@ mod tests {
                 assert!(answer.stopped.is_empty());
                 assert!(answer.failed.is_empty());
             }
-            other => panic!("expected SessionStop answer, got {other:?}"),
+            _ => panic!("expected SessionStop answer"),
         }
         Ok(())
     }
@@ -2707,7 +2711,7 @@ mod persistence_tests {
     use std::path::{Path, PathBuf};
 
     #[derive(Default)]
-    struct RecordingUi {
+    pub(super) struct RecordingUi {
         notes: Mutex<Vec<String>>,
         statuses: Mutex<Vec<(String, Option<String>)>>,
     }
@@ -2850,7 +2854,11 @@ mod persistence_tests {
             .clone()
     }
 
-    fn context(dir: &Path, ui: Arc<RecordingUi>, model: Option<Model>) -> ExtensionContext {
+    pub(super) fn context(
+        dir: &Path,
+        ui: Arc<RecordingUi>,
+        model: Option<Model>,
+    ) -> ExtensionContext {
         ExtensionContext {
             ui,
             mode: ExtensionMode::Tui,
