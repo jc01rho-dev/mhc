@@ -883,9 +883,11 @@ impl SettingsManager {
         // cannot resurrect them.
         manager.project_cwd = Some(cwd.to_owned());
         manager.project_agent_dir = Some(agent_dir.to_owned());
-        if project_trusted {
-            manager.apply_project_executable_gate();
-        }
+        manager.apply_project_executable_gate();
+        manager.settings = deep_merge_settings(
+            &deep_merge_settings(&manager.global_settings, &manager.project_settings),
+            &manager.overrides,
+        );
         manager
     }
 
