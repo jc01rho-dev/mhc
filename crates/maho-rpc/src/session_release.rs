@@ -594,7 +594,7 @@ pub async fn release_session(
                 .map_err(ReleaseWriteError::Other)?;
         }
         // A move takes the extensions' out-of-folder state with it; they write it while their runtime is still live.
-        let mut owed = dropped.clone();
+        let owed = dropped.clone();
         let state_attempt = if command.reason_str() == Some("move") {
             let move_id = command.move_id.as_str().unwrap_or_default();
             let staged_state = port
@@ -733,7 +733,7 @@ async fn claim_and_release(
             if !dropped.user_messages.is_empty() {
                 let owner = maho_core::session_move::dropped_input_record::DroppedInputOwner {
                     session_id: began.session_id.clone(),
-                    attempt: state_attempt.unwrap_or_default().to_owned(),
+                    attempt: state_attempt.as_deref().unwrap_or_default().to_owned(),
                 };
                 maho_core::session_move::dropped_input_record::write_dropped_input_record(
                     session_file,
