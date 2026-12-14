@@ -3177,6 +3177,18 @@ impl SessionManager {
             .reduce(reducer, &ManagerHistory(self))
     }
 
+    /// `reduce_history` for a fold the caller keys itself (senpi#7600): an extension-side `'static` reducer is
+    /// addressed by its own address, and its state lives in this session for as long as the history does.
+    pub(crate) fn reduce_history_keyed<S: Clone + Send + 'static>(
+        &self,
+        key: usize,
+        initial: fn() -> S,
+        add: fn(&mut S, &Value),
+    ) -> S {
+        self.history_reductions
+            .reduce_keyed(key, initial, add, &ManagerHistory(self))
+    }
+
     fn appended_since(&self, count: usize) -> Option<Vec<Value>> {
         if count < self.verbatim_from_count {
             return None;
@@ -6477,6 +6489,79 @@ mod tests {
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 2);
         manager.new_session(None);
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 0);
+    }
+
+    static KEYED_FOLD_ADDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn keyed_fold_initial() -> Value {
+        json!({ "entries": [] })
+    }
+
+    fn keyed_fold_add(state: &mut Value, entry: &Value) {
+        KEYED_FOLD_ADDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(entries) = state["entries"].as_array_mut() {
+            entries.push(entry.clone());
+        }
+    }
+
+    fn walked_entries(manager: &SessionManager) -> Vec<Value> {
+        let mut walked = Vec::new();
+        manager.for_each_entry(&|_| true, &mut |entry| walked.push(entry));
+        walked
+    }
+
+    /// senpi#7600: a fold the caller keys itself keeps its state in the session, so a later call folds only the entries
+    /// appended since and still ends where a walk of the whole history does.
+    #[test]
+    fn reduce_history_keyed_folds_only_the_entries_appended_since_the_last_call() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "first" }));
+        manager.append_message(json!({ "role": "user", "content": "second" }));
+        let key = 0x7600;
+        let adds = || KEYED_FOLD_ADDS.load(std::sync::atomic::Ordering::SeqCst);
+
+        let first = manager.reduce_history_keyed(key, keyed_fold_initial, keyed_fold_add);
+        let held = walked_entries(&manager);
+        assert_eq!(
+            first["entries"],
+            json!(held),
+            "the first fold sees every entry for_each_entry visits, in the same form"
+        );
+        assert_eq!(adds(), held.len());
+
+        manager.append_message(json!({ "role": "user", "content": "third" }));
+        let second = manager.reduce_history_keyed(key, keyed_fold_initial, keyed_fold_add);
+        let all = walked_entries(&manager);
+        assert!(all.len() > held.len(), "the append added an entry");
+        assert_eq!(
+            second["entries"],
+            json!(all),
+            "the memoized state ends where a walk of the whole history does"
+        );
+        assert_eq!(
+            adds(),
+            all.len(),
+            "each entry is folded once across both calls, so the second call folded only the appended ones"
+        );
+
+        let unchanged = manager.reduce_history_keyed(key, keyed_fold_initial, keyed_fold_add);
+        assert_eq!(unchanged, second);
+        assert_eq!(adds(), all.len(), "an unchanged history folds nothing");
+
+        let other = manager.reduce_history_keyed(key + 1, keyed_fold_initial, keyed_fold_add);
+        assert_eq!(
+            other, second,
+            "a fold under a key of its own starts from the whole history"
+        );
+        assert_eq!(adds(), 2 * all.len());
+
+        manager.new_session(None);
+        let restarted = manager.reduce_history_keyed(key, keyed_fold_initial, keyed_fold_add);
+        assert_eq!(
+            restarted["entries"],
+            json!(walked_entries(&manager)),
+            "a new session never inherits the old history's state"
+        );
     }
 }
 

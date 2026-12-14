@@ -234,6 +234,72 @@ async fn extension_session_views_project_cached_usage_totals() {
     session.dispose().await;
 }
 
+static VIEW_FOLD_ADDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn view_fold_initial() -> serde_json::Value {
+    json!({ "entries": [] })
+}
+
+fn view_fold_add(state: &mut serde_json::Value, entry: &serde_json::Value) {
+    VIEW_FOLD_ADDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(entries) = state["entries"].as_array_mut() {
+        entries.push(entry.clone());
+    }
+}
+
+/// senpi#7600: the extension's session view hands a keyed fold to the real manager, so a second call folds only the
+/// entries appended since, and the state it ends at is what the view's own entry walk yields.
+#[tokio::test]
+async fn extension_session_view_keeps_a_keyed_history_fold_between_calls() {
+    // Given
+    use maho_ext_api::SessionManager as _;
+    let session = test_session();
+    let view = ExtensionSessionManagerView {
+        session: Arc::downgrade(&session.inner),
+        id: session.session_id(),
+        file: None,
+    };
+    let append = |text: &str| {
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(json!({ "role": "user", "content": text }))
+        })
+    };
+    append("first");
+    append("second");
+    let key = 0x7602;
+    // When
+    let first = view.reduce_history_memoized(key, view_fold_initial, view_fold_add);
+    let folded_first = VIEW_FOLD_ADDS.load(std::sync::atomic::Ordering::SeqCst);
+    append("third");
+    let second = view.reduce_history_memoized(key, view_fold_initial, view_fold_add);
+    let folded_second = VIEW_FOLD_ADDS.load(std::sync::atomic::Ordering::SeqCst);
+    let mut walked = Vec::new();
+    view.for_each_entry(&mut |entry| walked.push(entry.data));
+    let listed: Vec<_> = view
+        .get_entries()
+        .into_iter()
+        .map(|entry| entry.data)
+        .collect();
+    // Then
+    assert_eq!(
+        first["entries"].as_array().expect("entries").len(),
+        folded_first
+    );
+    assert!(walked.len() > folded_first, "the append added an entry");
+    assert_eq!(
+        folded_second,
+        walked.len(),
+        "each entry is folded once across both calls, so the second call folded only the appended ones"
+    );
+    assert_eq!(
+        second["entries"],
+        json!(walked),
+        "the memoized state ends where the view's own entry walk does"
+    );
+    assert_eq!(walked, listed);
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn cancelling_session_stream_awaits_pending_header_setup_destruction() {
     // Given
