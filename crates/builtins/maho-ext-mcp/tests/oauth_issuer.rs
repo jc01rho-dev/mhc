@@ -792,12 +792,14 @@ async fn a_refused_refresh_drops_only_what_its_rfc_code_says() {
 /// transient rather than a refusal that needs a new sign-in.
 #[tokio::test]
 async fn a_refusal_keeps_its_description_beside_the_code_and_a_status_only_answer_is_transient() {
-    let fixture = fixture().await;
-    sign_in(&fixture).await;
-    expire_soon(&fixture, |_| {});
-    fixture.set(|idp| idp.token_error = Some("invalid_request"));
+    // Two fixtures in one test: neither local may be called `fixture`, or its own initializer (and the second one)
+    // would resolve to the local binding instead of the constructor (`fixture()`).
+    let refused = fixture().await;
+    sign_in(&refused).await;
+    expire_soon(&refused, |_| {});
+    refused.set(|idp| idp.token_error = Some("invalid_request"));
 
-    let Err(OAuthRequestError::Flow(error)) = refresh_manager(&fixture).refresh().await else {
+    let Err(OAuthRequestError::Flow(error)) = refresh_manager(&refused).refresh().await else {
         panic!("expected a refusal");
     };
     assert_eq!(error.oauth_error.as_deref(), Some("invalid_request"));
@@ -807,7 +809,7 @@ async fn a_refusal_keeps_its_description_beside_the_code_and_a_status_only_answe
     );
 
     // An answer that names no RFC 6749 code is the server being unavailable, not a refusal: it is retried and keeps
-    // the grant. A second fixture: rebinding `fixture` would shadow the constructor for its own initializer.
+    // the grant.
     let status_only = fixture().await;
     sign_in(&status_only).await;
     let signed_in = status_only.store().read().unwrap().expect("signed in");
