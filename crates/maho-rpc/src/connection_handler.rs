@@ -2266,6 +2266,8 @@ impl RpcExtensionUi {
                 .bind_grant(&id, connection);
         }
         (self.out)(request);
+        // senpi#7572: a prompt raised while no answerer is attached still settles after a grace.
+        self.answerer_presence.raised();
         let timeout = opts.timeout_ms;
         let signal = opts.signal.clone();
         let pending = self.pending.clone();
@@ -2334,6 +2336,7 @@ impl maho_ext_api::ExtensionUi for RpcExtensionUi {
             );
         let id = frame["id"].as_str().unwrap_or_default().to_owned();
         (self.out)(frame);
+        self.answerer_presence.raised();
         let questions = self.questions.clone();
         let out = self.out.clone();
         Box::pin(async move {
@@ -5165,6 +5168,34 @@ mod new_session_tests {
             Some("env_account")
         );
         assert_eq!(account_remove_refusal_code("disk full"), None);
+    }
+    /// senpi#7572 review: a dialog raised after the answerer grace already ran out (no answerer came back) settles
+    /// as unanswerable after a grace of its own instead of waiting forever. The clock is tokio's paused clock.
+    #[tokio::test(start_paused = true)]
+    async fn a_dialog_raised_after_the_answerer_grace_ran_out_still_settles() {
+        use maho_ext_api::ExtensionUi;
+        let grace = std::time::Duration::from_millis(crate::answerer_presence::ANSWERER_GRACE_MS);
+        let ui = RpcExtensionUi::new(
+            std::sync::Arc::new(|_| {}),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        );
+        ui.answerer_presence.set(false);
+        let first = ui.confirm("approval", "first", Default::default());
+        tokio::pin!(first);
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        tokio::time::advance(grace).await;
+        assert!(!first.await, "the first grace settles the first dialog");
+        let second = ui.confirm("approval", "second", Default::default());
+        tokio::pin!(second);
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        assert_eq!(ui.answerer(), Some("absent"));
+        tokio::time::advance(grace).await;
+        assert!(
+            !second.await,
+            "a dialog raised after that grace gets its own"
+        );
     }
     /// senpi#7912 (review MEDIUM): a failed `next` lookup leaves the committed removal successful with `next`
     /// omitted; a named or null `next` is carried as-is.

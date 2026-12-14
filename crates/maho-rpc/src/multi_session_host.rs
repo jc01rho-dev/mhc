@@ -2225,10 +2225,9 @@ impl HostCore {
             } => {
                 let session_id = command.session_id.clone().unwrap_or_default();
                 match self
-                    .attach_session_answerer(
+                    .attach_session(
                         connection,
                         &session_id,
-                        answer_key.as_deref(),
                         durable_session_id,
                         expected_host_instance,
                         takeover,
@@ -2237,13 +2236,24 @@ impl HostCore {
                     )
                     .await
                 {
-                    Ok(reply) => self.success(
-                        connection,
-                        command.id.clone(),
-                        "attach_session",
-                        Some(reply),
-                        Some(session_id),
-                    ),
+                    Ok(mut reply) => {
+                        // senpi#7572 `attachAnswerer`: a caller presenting the run's key becomes its answerer; the
+                        // reply says whether it is one.
+                        if let Some(object) = reply.as_object_mut() {
+                            object.extend(self.answerer_fields(
+                                &session_id,
+                                connection,
+                                answer_key.as_deref(),
+                            ));
+                        }
+                        self.success(
+                            connection,
+                            command.id.clone(),
+                            "attach_session",
+                            Some(reply),
+                            Some(session_id),
+                        )
+                    }
                     Err((code, data)) => self.refuse(
                         connection,
                         command.id.clone(),
@@ -3088,12 +3098,12 @@ impl HostCore {
                     );
                     return Ok(());
                 }
-                // senpi#7572 `answererGate`: a worker run's answers are gated here, before the worker sees them.
+                // senpi#7572 `answererGate`: a worker run's answers are gated here, before the worker sees them; a
+                // frame's own `secret` flag exempts nothing, and the refusal is acknowledged under the frame's id.
                 if matches!(
                     value["type"].as_str(),
                     Some("extension_ui_response" | "extension_ui_progress")
-                ) && value["secret"] != true
-                    && self.workers.is_some()
+                ) && self.workers.is_some()
                     && !self.answerers.admits(
                         &session_id,
                         connection,
@@ -3101,28 +3111,12 @@ impl HostCore {
                         value["answerKey"].as_str(),
                     )
                 {
-                    let handover = self.answerers.unavailable(&session_id)
-                        == Some(crate::prompt_answerer::AnswererUnavailable::HostHandover);
-                    self.refuse(
-                        connection,
-                        command.id.clone(),
-                        value["type"].as_str().unwrap_or_default(),
-                        crate::prompt_answerer::RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
-                        serde_json::json!({
-                            "reason": if handover { "host_handover" } else { "not_answerer" },
-                            "detail": if handover {
-                                "the host reopened this run after a handover, so no client holds its key"
-                            } else {
-                                "only this run's designated answerer answers its prompts"
-                            },
-                            "action": if handover {
-                                "close_session and open_session again to take a new answerKey"
-                            } else {
-                                "answer from the client that opened the run, or attach_session with its answerKey"
-                            },
-                        }),
-                        Some(session_id.clone()),
+                    let refusal = crate::prompt_answerer::answerer_refusal(
+                        &value,
+                        &session_id,
+                        self.answerers.unavailable(&session_id),
                     );
+                    self.respond_record(connection, &session_id, refusal);
                     return Ok(());
                 }
                 if let Some(workers) = &self.workers {
@@ -4496,9 +4490,11 @@ impl HostCore {
                         .unwrap_or(crate::prompt_answerer::DESIGNATED_ANSWERER_BY_DEFAULT),
                 );
                 let state = self.session_state(&handle).await;
-                self.attach_connection(connection, &handle)
-                    .await
-                    .map_err(|error| OpenRefusal::plain(error.to_string()))?;
+                if let Err(error) = self.attach_connection(connection, &handle).await {
+                    // The reply that would carry the key is never sent, so the key is dropped with it.
+                    self.answerers.discard_minted(&handle);
+                    return Err(OpenRefusal::plain(error.to_string()));
+                }
                 self.publish_status(&handle, "open", "client", false).await;
                 let mut reply = serde_json::json!({"sessionId":handle,"state":state});
                 self.extend_answerer_reply(&mut reply, &handle, connection, None);
@@ -5899,40 +5895,6 @@ impl HostCore {
         }
         Ok(())
     }
-    /// `attach_session`: a caller presenting the run's key becomes its answerer; the reply says whether it is one
-    /// (senpi#7572 `attachAnswerer`).
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "senpi attachAnswerer's inputs, one per attach field"
-    )]
-    async fn attach_session_answerer(
-        self: &std::sync::Arc<Self>,
-        connection: Option<&str>,
-        session_id: &str,
-        answer_key: Option<&str>,
-        durable_session_id: &serde_json::Value,
-        expected_host_instance: &serde_json::Value,
-        takeover: &serde_json::Value,
-        holder: &serde_json::Value,
-        telemetry: &Option<serde_json::Value>,
-    ) -> Result<serde_json::Value, (&'static str, serde_json::Value)> {
-        let mut reply = self
-            .attach_session(
-                connection,
-                session_id,
-                durable_session_id,
-                expected_host_instance,
-                takeover,
-                holder,
-                telemetry,
-            )
-            .await?;
-        if let Some(object) = reply.as_object_mut() {
-            object.extend(self.answerer_fields(session_id, connection, answer_key));
-        }
-        Ok(reply)
-    }
-
     /// The answerer fields of an open or attach reply; a run that did not ask stays byte for byte as before.
     fn answerer_fields(
         &self,
@@ -5971,7 +5933,7 @@ impl HostCore {
             return;
         };
         object.extend(self.answerer_fields(session_id, connection, answer_key));
-        if let Some(key) = self.answerers.take_minted(session_id) {
+        if let Some(key) = self.answerers.take_minted(session_id, connection) {
             object.insert("answerKey".into(), key.into());
         }
     }
@@ -12501,6 +12463,87 @@ mod tests {
                 idle_eviction_ms: f64::INFINITY,
                 empty_exit_ms: 0.
             }
+        );
+    }
+    /// senpi#7572 (rpc-prompt-answerer.test.ts) through `handle`: on a run opened with `designatedAnswerer`, a pending
+    /// prompt's answer from another attached client is refused - with or without a `secret` flag on its frame -
+    /// under that frame's own id, the prompt stays pending, and the opener's answer resolves it.
+    #[tokio::test]
+    async fn only_the_designated_answerer_resolves_a_pending_prompt_through_handle() {
+        use maho_ext_api::ExtensionUi;
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut opener = peer(&core, "c");
+        let mut other = peer(&core, "x");
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy(),"designatedAnswerer":true})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut opener, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        assert!(opened["data"]["answerKey"].is_string(), "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        core.handle(
+            Some("x"),
+            &serde_json::json!({"id":"a","type":"attach_session","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let attached = reply_to(&mut other, "a").await;
+        assert_eq!(attached["success"], true, "{attached}");
+        assert!(attached["data"].get("answerKey").is_none(), "{attached}");
+        let binding = core
+            .bindings
+            .lock()
+            .await
+            .get(&handle)
+            .cloned()
+            .expect("the session's binding");
+        let ui = binding.ui().clone();
+        let confirmation = ui.confirm("approval", "continue", Default::default());
+        tokio::pin!(confirmation);
+        assert!(futures::poll!(confirmation.as_mut()).is_pending());
+        let request = binding
+            .pending_requests()
+            .lock()
+            .unwrap()
+            .snapshot()
+            .into_iter()
+            .find(|frame| frame["method"] == "confirm")
+            .expect("the pending confirm");
+        let request_id = request["id"].as_str().expect("request id").to_owned();
+        for (frame_id, secret) in [("x-plain", false), ("x-secret", true)] {
+            let mut frame = serde_json::json!({"id":frame_id,"type":"extension_ui_response","uiRequestId":request_id,"sessionId":handle,"confirmed":true});
+            if secret {
+                frame["secret"] = true.into();
+            }
+            core.handle(Some("x"), &frame.to_string()).await.unwrap();
+            let refused = reply_to(&mut other, frame_id).await;
+            assert_eq!(refused["success"], false, "{refused}");
+            assert_eq!(
+                refused["errorCode"],
+                crate::prompt_answerer::RPC_ERROR_PROMPT_ANSWERER_REQUIRED,
+                "{refused}"
+            );
+            assert_eq!(refused["errorData"]["reason"], "not_answerer", "{refused}");
+            assert!(
+                futures::poll!(confirmation.as_mut()).is_pending(),
+                "the prompt stays pending"
+            );
+        }
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"c-answer","type":"extension_ui_response","uiRequestId":request_id,"sessionId":handle,"confirmed":true})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            confirmation.await,
+            "the designated answerer's answer resolves the prompt"
         );
     }
 }
