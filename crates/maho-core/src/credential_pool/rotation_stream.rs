@@ -1551,7 +1551,7 @@ mod tests {
             },
             None,
             1_000,
-            Some("rev-1"),
+            Some(&"0".repeat(64)),
             &sources.policy,
         );
         repository
@@ -1574,7 +1574,7 @@ mod tests {
                 lane: RotationLane::Stored,
                 env_key: None,
                 env_var_name: None,
-                stored_revision: Some("rev-1".into()),
+                stored_revision: Some("0".repeat(64)),
                 material_revision: None,
             }],
             target: maho_ai::types::AssistantMessageEventStream::assistant(),

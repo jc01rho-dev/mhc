@@ -861,26 +861,23 @@ mod tests {
 
     /// senpi#7279 review: a second async holder on the same path must not clear the first holder's claim when it
     /// releases (different spelling reaches the same canonical lock key).
-    #[tokio::test(flavor = "current_thread")]
-    async fn releasing_one_async_holder_keeps_the_other_claim_alive() {
+    #[test]
+    fn releasing_one_async_holder_keeps_the_other_claim_alive() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let target = tmp.path().join("auth.json");
         std::fs::write(&target, "{}").expect("write");
         let alias = tmp.path().join(".").join("auth.json");
         let path = target.to_string_lossy().into_owned();
         let alias_path = alias.to_string_lossy().into_owned();
-        let held_a = acquire_lock_async(&path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
-            .await
-            .expect("first async lock");
-        let held_b = acquire_lock_async(&alias_path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
-            .await
-            .expect("second async lock (same key, different spelling)");
-        drop(held_a);
+        let owner_a = claim_local_async_auth_lock(&path);
+        let owner_b = claim_local_async_auth_lock(&alias_path);
+        assert!(has_local_async_auth_lock(&path));
+        release_local_async_auth_lock(&path, owner_a);
         assert!(
             has_local_async_auth_lock(&path),
             "releasing A must not clear B's claim"
         );
-        drop(held_b);
+        release_local_async_auth_lock(&alias_path, owner_b);
         assert!(!has_local_async_auth_lock(&path));
     }
 
