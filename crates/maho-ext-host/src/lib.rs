@@ -10,5 +10,6 @@ pub mod loader;
 pub mod notice;
 pub mod oauth;
 pub mod session_start_turn_gate;
+pub mod tool_call_work;
 pub mod ui;
 pub mod wrapper;

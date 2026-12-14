@@ -134,6 +134,7 @@ mod tests {
     fn failed_result_never_triggers_write_refresh() {
         let mut event = ToolResultEvent {
             tool_call_id: "call".into(),
+            parent_tool_call_id: None,
             tool_name: "memory".into(),
             input: serde_json::Value::Null,
             content: vec![],

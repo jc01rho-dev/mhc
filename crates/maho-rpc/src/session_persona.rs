@@ -19,6 +19,10 @@ pub struct SessionPersona {
     /// Tools the session never has, whatever else allows them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_tools: Option<Vec<String>>,
+    /// The session's policy (senpi#7944, `session-grants.ts`): absent, unrestricted; present, only these
+    /// grants hold (`[]` grants nothing). Its extensions read it as `ctx.session.grants`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
 }
 
 /// The bytes one argv entry holds on POSIX with headroom: what a per-process child could have been given.
@@ -38,7 +42,7 @@ pub const RPC_ERROR_TOOLS_DISABLED: &str = "tools_disabled";
 pub fn session_persona_error(value: Option<&Value>) -> Option<String> {
     let value = value?;
     let shape = || {
-        "persona must be { appendSystemPrompt?: string, tools?: string[], excludeTools?: string[] }."
+        "persona must be { appendSystemPrompt?: string, tools?: string[], excludeTools?: string[], grants?: string[] }."
             .to_owned()
     };
     let Some(record) = value.as_object() else {
@@ -47,7 +51,7 @@ pub fn session_persona_error(value: Option<&Value>) -> Option<String> {
     if record.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "appendSystemPrompt" | "tools" | "excludeTools"
+            "appendSystemPrompt" | "tools" | "excludeTools" | "grants"
         )
     }) {
         return Some(shape());
@@ -61,6 +65,9 @@ pub fn session_persona_error(value: Option<&Value>) -> Option<String> {
                 "persona.appendSystemPrompt allows at most {MAX_SESSION_PERSONA_PROMPT_BYTES} UTF-8 bytes."
             ));
         }
+    }
+    if let Some(error) = maho_core::session_grants::session_grants_error(record.get("grants")) {
+        return Some(error);
     }
     for key in ["tools", "excludeTools"] {
         let Some(names) = record.get(key) else {
@@ -119,6 +126,10 @@ fn same_persona(a: Option<&SessionPersona>, b: Option<&SessionPersona>) -> bool 
         && same_names(
             a.and_then(|persona| persona.exclude_tools.as_deref()),
             b.and_then(|persona| persona.exclude_tools.as_deref()),
+        )
+        && same_names(
+            a.and_then(|persona| persona.grants.as_deref()),
+            b.and_then(|persona| persona.grants.as_deref()),
         )
 }
 

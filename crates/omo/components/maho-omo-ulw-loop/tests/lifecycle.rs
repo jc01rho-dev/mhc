@@ -446,6 +446,7 @@ async fn unrelated_tool_results_do_not_query_loop_status() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({}),
         content: Vec::new(),
         details: None,
@@ -538,6 +539,7 @@ async fn relevant_tool_results_refresh_status_at_session_cwd() {
         let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
             tool_name: name.into(),
             tool_call_id: "id".into(),
+            parent_tool_call_id: None,
             input: serde_json::json!({}),
             content: Vec::new(),
             details: None,
@@ -1091,6 +1093,7 @@ async fn shell_tool_result_activates_the_footer_immediately()
         ExtensionEvent::ToolResult(ToolResultEvent {
             tool_name: name.into(),
             tool_call_id: "id".into(),
+            parent_tool_call_id: None,
             input: serde_json::json!({}),
             content: Vec::new(),
             details: None,
@@ -1130,6 +1133,7 @@ async fn code_only_turn_continues() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "edit".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({}),
         content: Vec::new(),
         details: None,
@@ -1187,6 +1191,7 @@ async fn bash_without_loop_dir_skips_status() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "bash".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({}),
         content: Vec::new(),
         details: None,
@@ -1229,6 +1234,7 @@ async fn status_calls_constant_over_300_unchanged_results() {
         let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
             tool_name: "create_goal".into(),
             tool_call_id: "id".into(),
+            parent_tool_call_id: None,
             input: serde_json::json!({}),
             content: Vec::new(),
             details: None,
