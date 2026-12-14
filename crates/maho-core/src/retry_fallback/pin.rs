@@ -5,11 +5,10 @@ use maho_ai::types::UsageLimitScope;
 use super::controller::FallbackReason;
 use super::settings::FallbackRevertPolicy;
 
-/// `Pick<ActiveFallbackState, "originalSelector" | "pinnedByRefusal" | "pinnedByBilling" | "pinned">`.
+/// `Pick<ActiveFallbackState, "originalSelector" | "pinnedByBilling" | "pinned">`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinProvenance {
     pub original_selector: String,
-    pub pinned_by_refusal: bool,
     pub pinned_by_billing: bool,
     pub pinned: bool,
 }
@@ -23,10 +22,10 @@ pub struct FallbackSwitch<'a> {
 }
 
 /// Pin provenance after one fallback switch away from `from`. Under the default `turn` policy nothing pins: every
-/// fallback ends with its turn (senpi#7989). Under a staying policy a refusal pins (the same context refuses
-/// again) and billing pins only when the ORIGINAL cannot recover: the failure hit that model, or the whole account
-/// the original lives on. Billing on a fallback target from another account says nothing about the original, which
-/// failed for a different reason, so it must not hold the session there (senpi#2376).
+/// fallback ends with its turn (senpi#7989). Under a staying policy billing pins only when the ORIGINAL cannot
+/// recover: the failure hit that model, or the whole account the original lives on. Billing on a fallback target
+/// from another account says nothing about the original, which failed for a different reason, so it must not hold
+/// the session there (senpi#2376). A policy refusal never falls back, so it never pins.
 pub fn pin_after_switch(
     prior: Option<&PinProvenance>,
     switch: &FallbackSwitch<'_>,
@@ -39,14 +38,11 @@ pub fn pin_after_switch(
         && (switch.from == original_selector
             || (switch.limit == Some(UsageLimitScope::Account)
                 && original_selector.starts_with(&format!("{}/", switch.from_provider))));
-    let pinned_by_refusal = staying
-        && (prior.is_some_and(|p| p.pinned_by_refusal) || switch.reason == FallbackReason::Refusal);
     let pinned_by_billing = prior.is_some_and(|p| p.pinned_by_billing) || billing_hits_original;
     PinProvenance {
         original_selector,
-        pinned_by_refusal,
         pinned_by_billing,
-        pinned: pinned_by_refusal || pinned_by_billing,
+        pinned: pinned_by_billing,
     }
 }
 
@@ -141,28 +137,32 @@ mod tests {
         assert_eq!(pin.original_selector, "a/m1");
     }
 
-    /// senpi#7989: under the default `turn` policy a refusal pins nothing either, so every turn starts on the
-    /// chosen model; a staying policy keeps the refusal pin it had - and keeps it through a later switch
-    /// for an unrelated reason, a hard error on the fallback ringing on.
+    /// senpi#7989: a policy refusal is an outage-free answer and never reaches a switch, so the only pin a
+    /// staying policy can raise is billing's.
     #[test]
-    fn a_refusal_pins_only_under_a_staying_policy() {
-        let turn = pin_after_switch(
-            None,
-            &staying(
-                "a/m1",
-                FallbackReason::Refusal,
+    fn only_billing_pins_under_a_staying_policy() {
+        for policy in [
+            FallbackRevertPolicy::Turn,
+            FallbackRevertPolicy::CooldownExpiry,
+            FallbackRevertPolicy::Never,
+        ] {
+            let transient = pin_after_switch(
                 None,
-                FallbackRevertPolicy::Turn,
-            ),
-        );
-        assert!(!turn.pinned_by_refusal && !turn.pinned);
-        let staying_pin = pin_after_switch(None, &switch("a/m1", FallbackReason::Refusal, None));
-        assert!(staying_pin.pinned_by_refusal && staying_pin.pinned);
-        let after_hard_error = pin_after_switch(
-            Some(&staying_pin),
-            &switch("a/m2", FallbackReason::HardError, None),
-        );
-        assert!(after_hard_error.pinned_by_refusal && after_hard_error.pinned);
-        assert_eq!(after_hard_error.original_selector, "a/m1");
+                &staying("a/m1", FallbackReason::Transient, None, policy),
+            );
+            assert!(!transient.pinned, "{policy:?}");
+        }
+        // And the one reason that does pin under a staying policy: billing on the original itself.
+        for policy in [
+            FallbackRevertPolicy::CooldownExpiry,
+            FallbackRevertPolicy::Never,
+        ] {
+            let billing = pin_after_switch(
+                None,
+                &staying("a/m1", FallbackReason::Billing, None, policy),
+            );
+            assert!(billing.pinned_by_billing && billing.pinned, "{policy:?}");
+            assert_eq!(billing.original_selector, "a/m1", "{policy:?}");
+        }
     }
 }
