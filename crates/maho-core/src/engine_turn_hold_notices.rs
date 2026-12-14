@@ -362,7 +362,7 @@ impl EngineTurnHoldNotices {
         let repeated = delivery.as_ref().is_some_and(|delivery| {
             wake.items
                 .iter()
-                .any(|(_, message)| delivery_id_of(message).as_deref() == Some(delivery.as_str()))
+                .any(|(_, message)| delivery_id_of(message) == Some(delivery.as_str()))
         });
         if repeated {
             wake.notice_ids.pop();
@@ -562,6 +562,24 @@ mod tests {
         assert_eq!(replay.notice_count(), 1);
         assert!(replay.consume("codemode", 1, None));
         assert!(replay.messages().is_empty());
+    }
+
+    #[test]
+    fn replay_applies_a_consumed_record_to_the_ids_it_names() {
+        // A resume replays the notice, then the record that settled it; only the named ids go (senpi#7588).
+        let producer = SESSION_CONTROL_DELIVERY_TYPE;
+        let notice = |id: &str, d: &str| json!({"type":"custom","customType":"session-notice","data":{"producer":producer,"noticeId":id,"message":peer_msg(d)}});
+        let consumed = |ids: &[&str]| json!({"type":"custom","customType":"session-notices-consumed","data":{"noticeIds":ids,"pauseSeq":1}});
+        let entries = [notice("n1", "a"), notice("n2", "b"), consumed(&["n1"])];
+        let (_, append) = recorder();
+        let mut h = EngineTurnHoldNotices::new(&entries, append, Box::new(|_| {}));
+        assert_eq!(h.peer_delivery_ids(), ["b".to_owned()]);
+        assert_eq!(h.notice_count(), 1);
+        let messages = h.messages();
+        assert_eq!(messages.len(), 1, "one held delivery left");
+        assert_eq!(messages[0].notice_ids, ["n2".to_owned()]);
+        assert!(h.consume(producer, 1, Some(&["n2".to_owned()])) && h.messages().is_empty());
+        assert_eq!(h.notice_count(), 0);
     }
 }
 
