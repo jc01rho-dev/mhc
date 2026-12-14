@@ -5007,12 +5007,46 @@ mod tests {
                 .get_model(None)
                 .expect("model")
         };
+        // A provider without api-key/oauth auth never resolves the stored credential
+        // (`resolve_provider_auth` returns `Ok(None)`), so the request would fail with
+        // "Provider is not configured" before the disabled gate is even consulted.
+        // Give the fixture provider a minimal stored-key auth, the way the consent-case
+        // fixture below reaches its provider once consent is recorded.
+        struct StoredKeyAuth;
+        #[async_trait::async_trait]
+        impl maho_ai::auth::types::ApiKeyAuth for StoredKeyAuth {
+            fn name(&self) -> &str {
+                "stored-key"
+            }
+            async fn resolve(
+                &self,
+                _ctx: &dyn maho_ai::auth::types::AuthContext,
+                credential: Option<&ApiKeyCredential>,
+                _signal: &maho_ai::utils::abort::AbortSignal,
+            ) -> anyhow::Result<Option<maho_ai::auth::types::AuthResult>> {
+                Ok(credential
+                    .and_then(|credential| credential.key.as_ref())
+                    .map(|key| maho_ai::auth::types::AuthResult {
+                        ambient: false,
+                        auth: maho_ai::auth::types::ModelAuth {
+                            api_key: Some(key.clone()),
+                            ..Default::default()
+                        },
+                        env: None,
+                        request_time_auth: false,
+                        ..Default::default()
+                    }))
+            }
+        }
         let provider = maho_ai::models::create_provider(maho_ai::models::CreateProviderOptions {
             id: model_provider.into(),
             name: None,
             base_url: None,
             headers: None,
-            auth: None,
+            auth: Some(maho_ai::auth::types::ProviderAuth {
+                api_key: Some(std::sync::Arc::new(StoredKeyAuth)),
+                oauth: None,
+            }),
             models: vec![model.clone()],
             fetch_models: None,
             restore_models: None,
