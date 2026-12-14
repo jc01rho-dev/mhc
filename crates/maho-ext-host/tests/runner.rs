@@ -1238,9 +1238,9 @@ async fn a_reported_tool_result_handler_that_changes_nothing_leaves_the_result_n
 async fn a_reported_tool_result_carries_the_calling_id_as_its_parent() {
     // senpi#7232: the event names the call that reported it, so a handler can bind the result to its caller.
     let seen: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
-    let recorder = {
+    let recorder: ExtensionHandler = {
         let seen = Arc::clone(&seen);
-        Arc::new(move |event: &mut ExtensionEvent, _: &ExtensionContext| {
+        Arc::new(move |event, _| {
             let seen = Arc::clone(&seen);
             if let ExtensionEvent::ToolResult(result) = event {
                 seen.lock()
@@ -1248,7 +1248,7 @@ async fn a_reported_tool_result_carries_the_calling_id_as_its_parent() {
                     .push(result.parent_tool_call_id.clone());
             }
             Box::pin(async move { Ok(EventResult::None) })
-        }) as ExtensionHandler
+        })
     };
     let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);
     report_tool_result_with(
@@ -1276,9 +1276,9 @@ async fn a_context_reports_a_tool_result_through_the_runner_client_path() {
     // senpi#7232: `ctx.reportToolResult()` goes through `ExtensionContext` -> the session adapter -> the runner's
     // dispatch, not around it, so this exercises the surface a tool actually holds.
     let seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::default();
-    let recorder = {
+    let recorder: ExtensionHandler = {
         let seen = Arc::clone(&seen);
-        Arc::new(move |event: &mut ExtensionEvent, _: &ExtensionContext| {
+        Arc::new(move |event, _| {
             let seen = Arc::clone(&seen);
             if let ExtensionEvent::ToolResult(result) = event {
                 seen.lock().unwrap().push((
@@ -1287,7 +1287,7 @@ async fn a_context_reports_a_tool_result_through_the_runner_client_path() {
                 ));
             }
             Box::pin(async move { Ok(EventResult::None) })
-        }) as ExtensionHandler
+        })
     };
     let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);
     runner
@@ -1330,15 +1330,15 @@ async fn a_context_from_a_retired_session_refuses_to_report_a_tool_result() {
     // senpi#7232 + #3924: a context that outlived its session must not run another session's handlers, and must
     // not report a result for a session that is no longer the active one.
     let ran = Arc::new(Mutex::new(false));
-    let recorder = {
+    let recorder: ExtensionHandler = {
         let ran = Arc::clone(&ran);
-        Arc::new(move |_: &mut ExtensionEvent, _: &ExtensionContext| {
+        Arc::new(move |_, _| {
             let ran = Arc::clone(&ran);
             Box::pin(async move {
                 *ran.lock().unwrap() = true;
                 Ok(EventResult::None)
             })
-        }) as ExtensionHandler
+        })
     };
     let mut runner = runner(vec![extension("a", EventKind::ToolResult, recorder)]);
     runner
