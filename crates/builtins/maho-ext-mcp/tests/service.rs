@@ -805,8 +805,17 @@ async fn reconnect_through_rekeys(
                 .is_ok()
             {
                 let next = generation.fetch_add(1, Ordering::SeqCst) + 1;
-                // SAFETY: this test binary's tests are the only writers, and every token name is unique to its test.
-                unsafe { std::env::set_var(&env_name, rekey_secret(&tag, next)) };
+                // `apply` diffs against the snapshot, so only this key is written; each token name is unique to its test.
+                maho_process_env::apply(
+                    &std::collections::HashMap::from([(
+                        env_name.clone(),
+                        rekey_secret(&tag, next - 1),
+                    )]),
+                    &std::collections::HashMap::from([(
+                        env_name.clone(),
+                        rekey_secret(&tag, next),
+                    )]),
+                );
             }
             true
         })
@@ -838,8 +847,10 @@ async fn reconnect_through_rekeys(
     );
     if matches!(start, ReconnectStart::Stale) {
         generation.store(1, Ordering::SeqCst);
-        // SAFETY: as above, this test is the only writer and its token name is unique to it.
-        unsafe { std::env::set_var(&env_name, rekey_secret(tag, 1)) };
+        maho_process_env::apply(
+            &std::collections::HashMap::from([(env_name.clone(), rekey_secret(tag, 0))]),
+            &std::collections::HashMap::from([(env_name.clone(), rekey_secret(tag, 1))]),
+        );
     }
     remaining.store(rekeys, Ordering::SeqCst);
     armed.store(true, Ordering::SeqCst);
