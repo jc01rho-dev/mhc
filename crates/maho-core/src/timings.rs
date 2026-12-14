@@ -68,6 +68,48 @@ fn now() -> Instant {
     Instant::now()
 }
 
+/// The last phase `time()` closed, on this process's monotonic clock; read by the RPC startup stall
+/// notice (senpi#7556). Recorded with or without the TIMING switch, so a stalled startup can always
+/// name the phase it last finished.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedPhase {
+    /// `label`, or `<namespace>:<label>` outside the main namespace.
+    pub label: String,
+    pub at: Instant,
+}
+
+fn last_phase() -> &'static Mutex<Option<TimedPhase>> {
+    static LAST_PHASE: OnceLock<Mutex<Option<TimedPhase>>> = OnceLock::new();
+    LAST_PHASE.get_or_init(|| Mutex::new(None))
+}
+
+/// senpi `lastTimedPhase`.
+pub fn last_timed_phase() -> Option<TimedPhase> {
+    last_phase()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn record_last_phase(label: &str, namespace: TimingLabel) {
+    let phase = TimedPhase {
+        label: phase_label(label, namespace),
+        at: now(),
+    };
+    *last_phase()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(phase);
+}
+
+/// senpi's phase label: `label` in the main namespace, `<namespace>:<label>` outside it.
+fn phase_label(label: &str, namespace: TimingLabel) -> String {
+    if namespace == TimingLabel::Main {
+        label.to_owned()
+    } else {
+        format!("{}:{label}", namespace.as_str())
+    }
+}
+
 fn millis_between(earlier: Instant, later: Instant) -> f64 {
     match later.checked_duration_since(earlier) {
         Some(delta) => delta.as_secs_f64() * 1000.0,
@@ -89,6 +131,8 @@ pub fn reset_timings(namespace: TimingLabel) {
 }
 
 pub fn time(label: &str, namespace: TimingLabel) {
+    // Recorded before the TIMING gate: the startup stall notice reads it (senpi#7556).
+    record_last_phase(label, namespace);
     if !enabled() {
         return;
     }
@@ -223,5 +267,31 @@ mod tests {
     fn an_unrecorded_namespace_has_no_entries() {
         let _guard = enable();
         assert!(format_timings(TimingLabel::Main).is_none());
+    }
+
+    /// senpi test `7556-rpc-startup-stall-notice.test.ts`: `time()` records the phase it closed even when
+    /// the TIMING switch is off, so a stalled startup can always name it.
+    #[test]
+    fn time_records_the_last_phase_without_the_timing_switch() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *ENABLED_OVERRIDE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(false);
+        time("phase-a", TimingLabel::Main);
+        assert_eq!(
+            last_timed_phase().map(|phase| phase.label),
+            Some("phase-a".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_phase_outside_main_carries_its_namespace() {
+        assert_eq!(
+            phase_label("load", TimingLabel::Extensions),
+            "extensions:load"
+        );
+        assert_eq!(phase_label("load", TimingLabel::Main), "load");
     }
 }

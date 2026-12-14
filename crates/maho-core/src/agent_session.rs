@@ -561,10 +561,6 @@ pub struct CompactionExecutionError {
 
 /// senpi `OVERFLOW_RECOVERY_RUNGS`: compact-and-retry attempts per overflow episode; the second keeps no recent tail.
 const OVERFLOW_RECOVERY_RUNGS: u8 = 2;
-/// Terminal message when a pre-output refusal persists after the compact-and-retry rungs and no
-/// refusal fallback is configured.
-pub const REFUSAL_RECOVERY_FAILED_MESSAGE: &str = "The provider's safety classifier still refused after compacting the conversation. Start a new session or rephrase the request.";
-
 /// senpi `OVERFLOW_RECOVERY_EXHAUSTED_MESSAGE`: terminal message after both compact-and-retry rungs still overflow.
 pub const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after two compact-and-retry attempts. Try reducing context or switching to a larger-context model.";
 
@@ -3129,16 +3125,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     },
                 ))
                 .await;
-            // senpi `_onCompactionContextChanged`.
-            let released = session
-                .retry_fallback
-                .lock()
-                .await
-                .as_mut()
-                .is_some_and(|controller| controller.notify_compaction_applied());
-            if released && !session.is_streaming() {
-                session.restore_fallback_primary().await;
-            }
+            // senpi#7989: a compaction releases no fallback pin - the refusal pin it existed for is gone.
             Ok(maho_ext_api::ApplyCompactionResult::Applied)
         })
     }
@@ -4340,7 +4327,6 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
                     scope: scope.as_str().to_owned(),
                     reason: match reason {
                         FallbackReason::Transient => "transient",
-                        FallbackReason::Refusal => "refusal",
                         FallbackReason::HardError => "hard-error",
                         FallbackReason::Billing => "billing",
                     }
@@ -10982,16 +10968,7 @@ impl AgentSession {
                     ))
                     .await;
                 }
-                // senpi `_onCompactionContextChanged`.
-                let released = self
-                    .retry_fallback
-                    .lock()
-                    .await
-                    .as_mut()
-                    .is_some_and(|controller| controller.notify_compaction_applied());
-                if released && !self.is_streaming() {
-                    self.restore_fallback_primary().await;
-                }
+                // senpi#7989: a compaction releases no fallback pin - the refusal pin it existed for is gone.
             }
             Err(error) => {
                 let error_message = if let Some(cause) = rejection {
@@ -11280,8 +11257,9 @@ impl AgentSession {
         }
         let retry_attempt = self.state().retry_attempt;
         if maho_ai::utils::stop_details::is_classifier_refusal(message) {
-            return retry_attempt.saturating_add(1) <= turn_max_retries
-                && self.can_try_fallback().await;
+            // senpi `_willRetryAfterAgentEnd` (senpi#7989): a policy refusal never falls back and is
+            // never retried - the turn ends and the next message is judged fresh.
+            return false;
         }
         if retry_attempt.saturating_add(1) > turn_max_retries {
             return self.can_try_fallback().await;
@@ -11441,7 +11419,7 @@ impl AgentSession {
                 .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
             && self
                 .can_try_fallback_refused(
-                    crate::provider_failure::is_request_level_refusal(message)
+                    crate::provider_failure::refuses_provider(message)
                         .then_some(message.provider.as_str()),
                 )
                 .await
@@ -11669,9 +11647,8 @@ impl AgentSession {
 
     /// The overflow predicate of senpi `_checkCompaction`: a confirmed context overflow from the same
     /// source (or while the current context is also at the limit), a recoverable `length` stop from the
-    /// same model, or a Cursor zero-token payload `resource_exhausted`. A refusal before any output
-    /// from the same model also compacts: the classifier scores the whole context, and resending it
-    /// unchanged gets the same verdict, while a summarized context usually passes.
+    /// same model, or a Cursor zero-token payload `resource_exhausted`. A policy refusal is not an overflow:
+    /// the turn ends and the refused exchange leaves the context (senpi#7989), so it never compacts.
     /// Like an overflow, it compacts only where automatic compaction is on (upstream's gate): a
     /// session that turned it off keeps the plain retry path.
     fn is_overflow_for_compaction(
@@ -11688,14 +11665,15 @@ impl AgentSession {
         let recoverable_length = same_model
             && maho_ai::utils::overflow::is_recoverable_length(message, model.max_tokens);
         // A fixed-overhead refusal cannot be compacted away: retrying or compacting it would loop (senpi#8071).
+        // A policy refusal is not an overflow either: the turn ends and the refused exchange leaves the
+        // context (senpi#7989), so it never compacts.
         !maho_ai::utils::overflow::is_non_recoverable_fixed_overhead_overflow(message)
             && ((maho_ai::utils::overflow::is_context_overflow(
                 message,
                 Some(model.context_window),
             ) && (same_model || current_context_needs_compaction))
                 || recoverable_length
-                || Self::is_cursor_payload_overflow(message)
-                || (same_model && maho_ai::utils::stop_details::is_pre_output_refusal(message)))
+                || Self::is_cursor_payload_overflow(message))
     }
 
     /// senpi `_truncateAgentMessagesToLastUserTurn`.
@@ -12356,13 +12334,6 @@ impl AgentSession {
                     .and_then(|usage| usage.tokens)
                     .is_some_and(|tokens| tokens > model.context_window.saturating_sub(reserve))
             };
-            // A pre-output refusal the compaction rungs could not clear leaves the episode to a
-            // configured refusal fallback (the retry path below): another model scores the context
-            // afresh, and `will_retry` already announced that attempt.
-            let refusal_left_to_fallback =
-                maho_ai::utils::stop_details::is_pre_output_refusal(&message)
-                    && self.state().overflow_recovery_rungs >= OVERFLOW_RECOVERY_RUNGS
-                    && self.can_try_fallback().await;
             if (self.auto_compaction_enabled()
                 || crate::compaction::is_turn_stuck_on_context_overflow(
                     &message,
@@ -12370,14 +12341,13 @@ impl AgentSession {
                 ))
                 && !self.is_compaction_delegated()
                 && !self.state().user_aborted
-                && !refusal_left_to_fallback
                 && self.is_overflow_for_compaction(
                     &message,
                     same_overflow_source,
                     current_context_needs_compaction,
                 )
             {
-                'refusal_compaction: {
+                {
                     self.flush_post_compaction_deferred_messages();
                     let will_retry = message.stop_reason != StopReason::Stop;
                     if will_retry && self.state().overflow_recovery_rungs >= OVERFLOW_RECOVERY_RUNGS
@@ -12390,14 +12360,7 @@ impl AgentSession {
                             will_retry: false,
                             accepted: None,
                             rejection_cause: None,
-                            error_message: Some(
-                                if maho_ai::utils::stop_details::is_pre_output_refusal(&message) {
-                                    REFUSAL_RECOVERY_FAILED_MESSAGE
-                                } else {
-                                    OVERFLOW_RECOVERY_FAILED_MESSAGE
-                                }
-                                .to_owned(),
-                            ),
+                            error_message: Some(OVERFLOW_RECOVERY_FAILED_MESSAGE.to_owned()),
                         });
                         return Ok(());
                     }
@@ -12433,31 +12396,6 @@ impl AgentSession {
                             maho_ai::utils::overflow::should_retry_overflow_without_compact(
                                 false, &error,
                             );
-                        // A refusal on a session too small to compact cannot be cleared by compacting;
-                        // a configured model fallback still can, so the episode goes to it (the retry
-                        // path below) instead of failing the turn with the compaction error.
-                        if too_small
-                            && maho_ai::utils::stop_details::is_pre_output_refusal(&message)
-                        {
-                            // Nothing was compacted, so nothing counts as an overflow compaction.
-                            overflow_compacted = false;
-                            if self.can_try_fallback().await {
-                                break 'refusal_compaction;
-                            }
-                            // No fallback either: end the episode with the refusal's own message, not
-                            // the compaction error, as the spent-rungs path does.
-                            self.emit(AgentSessionEvent::CompactionEnd {
-                                reason: maho_ext_api::CompactionReason::Overflow,
-                                request_id: None,
-                                result: None,
-                                aborted: false,
-                                will_retry: false,
-                                accepted: None,
-                                rejection_cause: None,
-                                error_message: Some(REFUSAL_RECOVERY_FAILED_MESSAGE.to_owned()),
-                            });
-                            return Ok(());
-                        }
                         self.state().compaction_skipped_too_small = too_small;
                         return Err(error);
                     }
@@ -12800,6 +12738,18 @@ impl AgentSession {
                 )
             });
             let refusal = maho_ai::utils::stop_details::is_classifier_refusal(&message);
+            if refusal {
+                // senpi agent-session.ts (senpi#7989): a policy refusal ends the turn. It is neither
+                // retried nor switched to a fallback: the next message is answered on this model, in a
+                // context the refused exchange no longer enters.
+                self.state().retry_attempt = 0;
+                self.reset_hint_tier_state();
+                // senpi `_commitBoundaryDrafts` + `_refreshFinalizedContext`: the session projection leaves
+                // every policy-refused turn out, so rebuilding the live context from it is what keeps the
+                // refused exchange out of the next request.
+                self.rebuild_session_context()?;
+                return Ok(());
+            }
             let same_model_remint =
                 maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(
                     &maho_ai::utils::overflow::CursorExhaustionProbe::from_message(&message),
@@ -12885,9 +12835,8 @@ impl AgentSession {
                 same_model_native_recovery = true;
             }
             if needs_fallback && !same_model_native_recovery {
-                let reason = if refusal {
-                    FallbackReason::Refusal
-                } else if transient {
+                // senpi#7989: a policy refusal never reaches here - `refusal` returned above.
+                let reason = if transient {
                     FallbackReason::Transient
                 } else if crate::retry_fallback::billing::is_billing_error_message(Some(&error)) {
                     FallbackReason::Billing
@@ -12896,7 +12845,7 @@ impl AgentSession {
                 };
                 let mut controller = self.retry_fallback.lock().await;
                 if let Some(controller) = controller.as_mut() {
-                    if crate::provider_failure::is_request_level_refusal(&message) {
+                    if crate::provider_failure::refuses_provider(&message) {
                         controller.note_refused_provider(&message.provider);
                     }
                     switched = controller
@@ -16143,7 +16092,7 @@ impl AgentSession {
         let events = self.telemetry_callers_verdict().events;
         self.with_settings_manager(|manager| {
             crate::telemetry_consent::telemetry_permitted(
-                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                crate::telemetry::is_install_telemetry_enabled(manager, None, None),
                 events,
             )
         })
@@ -16154,7 +16103,7 @@ impl AgentSession {
         let attribution = self.telemetry_callers_verdict().attribution;
         self.with_settings_manager(|manager| {
             crate::telemetry_consent::telemetry_permitted(
-                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                crate::telemetry::is_install_telemetry_enabled(manager, None, None),
                 attribution,
             )
         })

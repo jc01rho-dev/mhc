@@ -53,7 +53,7 @@ pub fn run_attached_tui(options: RunAttachedTuiOptions) -> Result<(), String> {
         false,
     );
     let telemetry_consent = maho_core::telemetry_consent::TelemetryConsent::from_permitted(
-        maho_core::telemetry::is_install_telemetry_enabled(&telemetry_settings, None),
+        maho_core::telemetry::is_install_telemetry_enabled(&telemetry_settings, None, None),
     );
     let view = Rc::new(RefCell::new(AttachedTui::with_telemetry_consent(
         &options.theme,

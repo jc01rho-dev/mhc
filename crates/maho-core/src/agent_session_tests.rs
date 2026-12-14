@@ -9716,7 +9716,6 @@ async fn agent_end_failure_names_the_selected_model_of_an_active_fallback() {
         original_selector: "faux/faux-2".to_owned(),
         original_thinking_level: None,
         last_applied_thinking_level: None,
-        pinned_by_refusal: false,
         pinned_by_billing: false,
         pinned: false,
     });
@@ -14462,8 +14461,7 @@ async fn compaction_success_event_precedes_completed_extension_hook() {
         original_selector: "faux/primary".to_owned(),
         original_thinking_level: None,
         last_applied_thinking_level: None,
-        pinned_by_refusal: true,
-        pinned_by_billing: false,
+        pinned_by_billing: true,
         pinned: true,
     });
     session.compact(None).await.expect("compaction");
@@ -14481,8 +14479,9 @@ async fn compaction_success_event_precedes_completed_extension_hook() {
         .state
         .as_ref()
         .expect("fallback remains for never policy");
-    assert!(!fallback.pinned_by_refusal);
-    assert!(!fallback.pinned);
+    // senpi#7989: compaction releases no pin any more; a billing pin holds the fallback whatever it rewrites.
+    assert!(fallback.pinned_by_billing);
+    assert!(fallback.pinned);
 }
 
 #[tokio::test]
@@ -15178,9 +15177,9 @@ fn pre_output_refusal() -> maho_ai::types::AssistantMessage {
     )
 }
 
-/// A faux session on `faux/faux-1` (with `faux/faux-2` as its refusal fallback when `fallback`)
-/// whose overflow compactions summarize through an inline extension, so every faux response
-/// answers a turn and none is spent on a summary.
+/// A faux session on `faux/faux-1` (with `faux/faux-2` in its chain when `fallback`) whose
+/// compactions summarize through an inline extension, so every faux response answers a turn and none
+/// is spent on a summary.
 async fn refusal_recovery_session(
     responses: Vec<maho_ai::types::AssistantMessage>,
     fallback: bool,
@@ -15188,9 +15187,8 @@ async fn refusal_recovery_session(
     refusal_recovery_session_with_history(responses, fallback, true).await
 }
 
-/// `history` seeds one earlier user turn. A compaction keeps a recent slice and summarizes the rest,
-/// so a branch holding only the prompt has no boundary to cut at: that is the session too small to
-/// compact, and it is the case the refusal fallback exists for.
+/// `history` seeds one earlier user turn, the boundary a compaction needs: a branch holding only the
+/// prompt has nothing to cut at.
 async fn refusal_recovery_session_with_history(
     responses: Vec<maho_ai::types::AssistantMessage>,
     fallback: bool,
@@ -15309,140 +15307,112 @@ fn record_refusal_recovery(
     (log, subscription)
 }
 
-/// The classifier scores the whole context, so a pre-output refusal compacts and reruns the turn
-/// like an overflow instead of resending the same context through the retry loop.
+/// senpi 7989-policy-refusal-turn-scoped-fallback.test.ts: a policy refusal ends its turn. Nothing is
+/// compacted, nothing retried, no fallback takes the turn, and the next message is answered on the same
+/// model because the refused exchange left the context.
 #[tokio::test]
-async fn a_pre_output_refusal_compacts_and_reruns_the_turn() {
+async fn a_policy_refusal_ends_the_turn_without_compacting_retrying_or_falling_back() {
     let session = refusal_recovery_session(
         vec![
             pre_output_refusal(),
             maho_ai::providers::faux::faux_assistant_message("answered", Default::default()),
         ],
-        false,
+        true,
     )
     .await;
     let (log, _subscription) = record_refusal_recovery(&session);
+    // Each prompt spends one faux response, and the title request would take one of them.
+    let no_title = || PromptOptions {
+        session_title_prompt: Some(SessionTitlePrompt::Disabled),
+        ..Default::default()
+    };
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        session.prompt(&"x".repeat(5000), Default::default()),
+        session.prompt(&"x".repeat(5000), no_title()),
     )
     .await
-    .expect("bounded recovery")
+    .expect("bounded turn")
     .expect("prompt");
-    assert_eq!(*lock(&log), (vec![None], 0, 0));
+    // No compaction ended, no retry started, no fallback applied on the refusal's own turn.
+    assert_eq!(*lock(&log), (vec![], 0, 0));
+    assert_eq!(session.model().id, "faux-1");
+    // senpi `_refreshFinalizedContext` (senpi#7989): the live agent context is rebuilt from the projection,
+    // which leaves the refused turn out, while the session file keeps it.
+    let live = session.messages();
+    assert!(
+        live.iter().all(|message| {
+            message.role() != "user" || user_message_text(message) != "x".repeat(5000)
+        }),
+        "the refused input must not stay in the live context: {live:?}"
+    );
+    assert!(
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .any(|entry| entry["message"]["role"] == "user"),
+        "the transcript keeps the refused turn"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("a second task", no_title()),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("prompt");
     assert_eq!(
         session.get_last_assistant_text().as_deref(),
         Some("answered")
     );
-}
-
-/// A refusal on a session too small to compact ends with the refusal message when no fallback is
-/// configured, never with the compaction error.
-#[tokio::test]
-async fn a_refusal_too_small_to_compact_ends_with_the_refusal_message() {
-    let session =
-        refusal_recovery_session_with_history(vec![pre_output_refusal()], false, false).await;
-    let (log, _subscription) = record_refusal_recovery(&session);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt("hi", Default::default()),
-    )
-    .await
-    .expect("bounded recovery")
-    .expect("prompt");
-    let log = lock(&log);
-    assert_eq!(
-        log.0.last().cloned().flatten().as_deref(),
-        Some(REFUSAL_RECOVERY_FAILED_MESSAGE)
+    // The refused turn's input is gone from the live context; the earlier, unrelated turn stays.
+    let second = session.messages();
+    let user_texts = second
+        .iter()
+        .filter(|message| message.role() == "user")
+        .map(user_message_text)
+        .collect::<Vec<_>>();
+    assert!(
+        !user_texts.iter().any(|text| text.starts_with("xxxx")),
+        "the refused input is replayed: {user_texts:?}"
     );
+    assert_eq!(user_texts.last().map(String::as_str), Some("a second task"));
+    // One guard: `Mutex` is not reentrant, and two `lock` calls in one statement would deadlock.
+    let log = lock(&log);
     assert_eq!((log.1, log.2), (0, 0));
 }
 
-/// A refusal on a session too small to compact goes straight to the configured fallback.
+/// senpi#7989: a policy-refused turn never reaches the model again, and `will_retry` never announces a
+/// retry for one.
 #[tokio::test]
-async fn a_refusal_too_small_to_compact_walks_the_configured_fallback() {
-    let session = refusal_recovery_session_with_history(
-        vec![
-            pre_output_refusal(),
-            maho_ai::providers::faux::faux_assistant_message("rescued", Default::default()),
-        ],
-        true,
-        false,
-    )
-    .await;
-    let (log, _subscription) = record_refusal_recovery(&session);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt("hi", Default::default()),
-    )
-    .await
-    .expect("bounded recovery")
-    .expect("prompt");
-    assert_eq!(lock(&log).2, 1);
-    assert_eq!(
-        session.get_last_assistant_text().as_deref(),
-        Some("rescued")
-    );
-}
-
-/// Refusal recovery spends the overflow rungs: two compact-and-retries, then the refusal message,
-/// with no same-context resend through the retry loop in between.
-#[tokio::test]
-async fn a_persistent_pre_output_refusal_stops_after_the_overflow_rungs() {
+async fn a_policy_refusal_is_never_retried_and_its_exchange_leaves_the_context() {
     let session = refusal_recovery_session(
         vec![
             pre_output_refusal(),
-            pre_output_refusal(),
-            pre_output_refusal(),
-        ],
-        false,
-    )
-    .await;
-    let (log, _subscription) = record_refusal_recovery(&session);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt(&"x".repeat(5000), Default::default()),
-    )
-    .await
-    .expect("bounded recovery")
-    .expect("prompt");
-    assert_eq!(
-        *lock(&log),
-        (
-            vec![None, None, Some(REFUSAL_RECOVERY_FAILED_MESSAGE.to_owned())],
-            0,
-            0
-        )
-    );
-}
-
-/// Spent rungs hand a still-refused turn to a configured refusal fallback, the retry `will_retry`
-/// announced, instead of ending the episode with the refusal message.
-#[tokio::test]
-async fn a_refusal_the_rungs_cannot_clear_walks_the_configured_fallback() {
-    let session = refusal_recovery_session(
-        vec![
-            pre_output_refusal(),
-            pre_output_refusal(),
-            pre_output_refusal(),
-            maho_ai::providers::faux::faux_assistant_message("rescued", Default::default()),
+            maho_ai::providers::faux::faux_assistant_message("answered", Default::default()),
         ],
         true,
     )
     .await;
-    assert!(session.will_retry(Some(&pre_output_refusal())).await);
-    let (log, _subscription) = record_refusal_recovery(&session);
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.prompt(&"x".repeat(5000), Default::default()),
-    )
-    .await
-    .expect("bounded recovery")
-    .expect("prompt");
-    assert_eq!(*lock(&log), (vec![None, None], 1, 1));
-    assert_eq!(
-        session.get_last_assistant_text().as_deref(),
-        Some("rescued")
+    assert!(!session.will_retry(Some(&pre_output_refusal())).await);
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role":"user","content":"flagged request","timestamp":1}));
+        manager
+            .append_message(serde_json::to_value(pre_output_refusal()).expect("refusal message"));
+    });
+    let context = session.with_session_manager(|manager| {
+        crate::session_manager::build_session_context(&manager.entries(), None)
+    });
+    // The transcript keeps both messages; the model context carries neither.
+    let texts = context
+        .messages
+        .iter()
+        .filter_map(|message| message.get("content").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>();
+    assert!(!texts.contains(&"flagged request"), "{texts:?}");
+    assert!(
+        context
+            .messages
+            .iter()
+            .all(|message| message.get("stopReason").is_none())
     );
 }
 
