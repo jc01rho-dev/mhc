@@ -159,12 +159,6 @@ impl McpRefreshManager {
                 // grant bound elsewhere, or one that cannot be attributed at all, is a continuity break: drop it and
                 // require a fresh sign-in rather than refreshing silently against whatever server discovery now names.
                 let authorization_server=super::oauth_issuer::validated_authorization_server_issuer(&info,&store.server_name).map_err(OAuthRequestError::Flow)?;
-                // senpi#6339: a staged client's flow presents no refresh token, and its predecessor's grant is
-                // whatever it presented before the flow started, so a renewal cannot inherit across the staging.
-                let presented_before=current.clone();
-                let staged=current.as_ref().and_then(|record|record.pending_client_info.clone());
-                let flow=current.as_ref().map(|record|provider.grant_for_flow(record,&staged));
-                let flow_before=presented_before.clone();
                 let issuer=current.as_ref().and_then(|record|record.issuer.clone());
                 if issuer.is_none() || !super::oauth_issuer::credentials_match_issuer(current.as_ref(),&authorization_server) {
                     store.write_unlocked(None)?;
@@ -174,14 +168,14 @@ impl McpRefreshManager {
                     };
                     return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,message))));
                 }
-                let information=provider.client_information_from_store(Some(&info.authorization_server_metadata),current.as_ref()).map_err(OAuthRequestError::Flow)?.ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} is not registered",store.server_name)))))?;
-                let resource=flow.as_ref().and_then(|record|record.resource.clone()).unwrap_or_else(||normalize_resource_url(&store.server_url));
+                let information=provider.client_information_for_metadata(Some(&info.authorization_server_metadata)).map_err(OAuthRequestError::Flow)?.ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} is not registered",store.server_name)))))?;
+                let resource=current.as_ref().and_then(|record|record.resource.clone()).unwrap_or_else(||normalize_resource_url(&store.server_url));
                 let mut form=vec![("grant_type".into(),"refresh_token".into()),("refresh_token".into(),refresh.clone())];
                 add_resource_param(&mut form,&resource);
                 for attempt in 0..=max_retries {
                     match request_tokens(&client,&info,&information,form.clone()).await {
-                        Ok(tokens)=>{let merged=merge_tokens_into_stored_auth(current.clone(),&tokens,&store.server_url,chrono::Utc::now().timestamp_millis() as f64,Some(authorization_server.as_str()));let committed=super::oauth_provider::with_grant_authorization(merged,flow_before.as_ref(),authorization_server.as_str());store.write_unlocked(Some(&committed))?;return Ok(tokens);}
-                        Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::InvalidGrant&&error.oauth_error.as_deref()==Some("invalid_grant")=>{store.write_unlocked(None)?;return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::InvalidGrant,format!("MCP server {} refresh rejected (invalid_grant); credentials cleared, re-authentication required.",store.server_name)))));}
+                        Ok(tokens)=>{store.write_unlocked(Some(&merge_tokens_into_stored_auth(current.clone(),&tokens,&store.server_url,chrono::Utc::now().timestamp_millis() as f64,Some(authorization_server.as_str()))))?;return Ok(tokens);}
+                        Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::InvalidGrant=>{store.write_unlocked(None)?;return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::InvalidGrant,format!("MCP server {} refresh rejected (invalid_grant); credentials cleared, re-authentication required.",store.server_name)))));}
                         Err(error) if attempt<max_retries && match &error {
                             OAuthRequestError::Flow(flow)=>super::oauth_errors::is_transient_token_error(&serde_json::json!({"errorCode":flow.error.message,"message":flow.error.message})),
                             OAuthRequestError::Http(http) if http.is_connect()=>true,

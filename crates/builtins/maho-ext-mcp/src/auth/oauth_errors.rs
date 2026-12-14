@@ -78,32 +78,13 @@ pub fn describe_oauth_error(error: &OAuthFlowError) -> String {
     }
 }
 
-/// The server named this refusal `invalid_grant` (RFC 6749 section 5.2): the authorization code is spent.
-pub fn oauth_error_code_is_invalid_grant(error: &OAuthFlowError) -> bool {
-    error.oauth_error.as_deref() == Some("invalid_grant")
-}
-
-/// The authorization server refused the client itself (`invalid_client`/`unauthorized_client`), not the code.
+/// The authorization server refused the client itself (RFC 6749 section 5.2 `invalid_client` or
+/// `unauthorized_client`), not the code: such a client cannot sign in again.
 pub fn oauth_error_is_rejected_client(error: &OAuthFlowError) -> bool {
     matches!(
         error.oauth_error.as_deref(),
         Some("invalid_client" | "unauthorized_client")
     )
-}
-
-pub fn oauth_error_kind_for_code(code: &str) -> OAuthFailureKind {
-    if [
-        "invalid_grant",
-        "invalid_token",
-        "invalid_client",
-        "unauthorized_client",
-    ]
-    .contains(&code)
-    {
-        OAuthFailureKind::InvalidGrant
-    } else {
-        OAuthFailureKind::Transient
-    }
 }
 
 pub fn is_invalid_grant(error: &Value) -> bool {
