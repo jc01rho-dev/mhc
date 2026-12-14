@@ -187,7 +187,7 @@ mod tests {
         let writes: Arc<Mutex<Vec<String>>> = Arc::default();
         let sink = writes.clone();
         let mut reporter = ProgramResumeReporter::new(
-            "tok".to_string(),
+            TOKEN.to_string(),
             7,
             || 0,
             move |sequence| {
@@ -200,7 +200,7 @@ mod tests {
         let writes = writes.lock().expect("lock");
         assert_eq!(writes.len(), 1);
         assert!(writes[0].starts_with("\x1b]7577;"));
-        assert!(writes[0].ends_with("\x07"));
+        assert!(writes[0].ends_with("\x1b\\"));
     }
 
     #[test]
