@@ -48,11 +48,9 @@ pub async fn list_modern_tools(
             && tool.get("annotations").is_none_or(Value::is_object)
             && tool.get("_meta").is_none_or(Value::is_object)
     };
+    // senpi#7229: keep a tool with an unsupported schema in the catalogue; it is refused on first use.
     let mut kept = Vec::new();
-    for tool in tools
-        .iter()
-        .filter(|tool| has_supported_modern_tool_schemas(tool))
-    {
+    for tool in tools.iter() {
         if !metadata_ok(tool) {
             return Err(invalid());
         }

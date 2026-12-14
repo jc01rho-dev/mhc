@@ -171,7 +171,13 @@ async fn the_log_level_rides_on_requests_only_when_the_server_declares_logging()
             let sink = sink.clone();
             async move {
                 sink.lock().unwrap().push(message.clone());
-                Json(json!({"jsonrpc":"2.0","id":message["id"],"result":{"resultType":"complete","content":[{"type":"text","text":"ok"}]}}))
+                if let Some(id) = message.get("id").filter(|id| !id.is_null()) {
+                    return axum::response::IntoResponse::into_response((
+                        axum::http::StatusCode::OK,
+                        Json(json!({"jsonrpc":"2.0","id":id,"result":{"resultType":"complete","content":[{"type":"text","text":"ok"}]}})),
+                    ));
+                }
+                axum::response::IntoResponse::into_response(axum::http::StatusCode::ACCEPTED)
             }
         }),
     );
