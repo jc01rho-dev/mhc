@@ -210,7 +210,7 @@ pub async fn run_abort(
     run_abort_dispatched(ctx, command, dispatch, None).await
 }
 
-/// [`run_abort`] with `dispatched`: fields the dispatch decided (a Stop's kept inputs, senpi#7985) added to the
+/// run_abort with dispatched: fields the dispatch decided (a Stop's kept inputs, senpi#7985) added to the
 /// answer.
 pub async fn run_abort_dispatched(
     ctx: &EffectCommandContext,
@@ -218,6 +218,8 @@ pub async fn run_abort_dispatched(
     dispatch: BoxFuture<'static, ()>,
     dispatched: Option<Box<dyn FnOnce() -> Value + Send>>,
 ) -> Value {
+    // Evaluated at each answer below, never before the dispatch runs: the kept ids are decided by the dispatch.
+    let mut dispatched = dispatched;
     if let Some(invalid) = invalid_grace(command) {
         return invalid;
     }
@@ -229,11 +231,11 @@ pub async fn run_abort_dispatched(
     match begin_if_effect(ctx, EffectCommandKind::Abort, command).await {
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(status))) => {
-            return respond(
-                id,
-                "abort",
-                Some(effect_answer(&status, ctx.session_id.as_deref(), true)),
-            );
+            let mut data = object(effect_answer(&status, ctx.session_id.as_deref(), true));
+            if let Some(decided) = dispatched.take() {
+                data.extend(object(decided()));
+            }
+            return respond(id, "abort", Some(Value::Object(data)));
         }
         Ok(_) => {}
     }
@@ -276,25 +278,21 @@ pub async fn run_abort_dispatched(
             },
         )
     };
-    let decided = dispatched.map(|decided| decided());
     if !quiesced {
-        let mut data = match (&status, &decided) {
-            (Some(status), Some(decided)) => {
+        let data = match (&status, &dispatched) {
+            (Some(status), Some(_)) => {
                 let mut data = object(effect_answer(status, ctx.session_id.as_deref(), false));
-                data.extend(object(decided.clone()));
-                data
+                data.extend(object(dispatched.take().expect("dispatched raced")()));
+                Some(Value::Object(data))
             }
-            (Some(status), None) => {
-                return respond(
-                    id,
-                    "abort",
-                    Some(effect_answer(status, ctx.session_id.as_deref(), false)),
-                );
-            }
-            (None, Some(decided)) => object(decided.clone()),
-            (None, None) => return respond(id, "abort", None),
+            (Some(status), None) => Some(effect_answer(status, ctx.session_id.as_deref(), false)),
+            (None, Some(_)) => Some(Value::Object(object(dispatched
+                .take()
+                .expect("dispatched raced")(
+            )))),
+            (None, None) => None,
         };
-        return respond(id, "abort", Some(Value::Object(data)));
+        return respond(id, "abort", data);
     }
     let idle = if await_idle {
         let grace = command["graceMs"]
@@ -316,8 +314,8 @@ pub async fn run_abort_dispatched(
     data.insert("stopped".into(), idle.into());
     data.insert("idle".into(), idle.into());
     data.insert("cleared".into(), cleared.into());
-    if let Some(decided) = &decided {
-        data.extend(object(decided.clone()));
+    if let Some(decided) = dispatched.take() {
+        data.extend(object(decided()));
     }
     respond(id, "abort", Some(Value::Object(data)))
 }

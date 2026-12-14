@@ -3223,7 +3223,7 @@ impl HostCore {
                             CURRENT_CONNECTION.scope(
                                 connection.map(str::to_owned),
                                 CURRENT_PERSON_INPUT.scope(
-                                    person_input_for(&self, connection, &value),
+                                    self.person_input_for(connection, &value),
                                     binding.handle(&value),
                                 ),
                             ),
@@ -7014,8 +7014,8 @@ fn open_child_session_ids(rows: &[serde_json::Value], durable_session_id: &str) 
         .collect()
 }
 tokio::task_local! {pub(crate) static CURRENT_CONNECTION:Option<String>;}
-/// Whether the connection dispatching this command declared `interactive_user` or `person_inputs` and so its
-/// queued input is a person's (senpi#7985).
+// Whether the connection dispatching this command declared `interactive_user` or `person_inputs` and so its
+// queued input is a person's (senpi#7985).
 tokio::task_local! {pub(crate) static CURRENT_PERSON_INPUT: bool;}
 /// The presenter control endpoint's view of this host's writer (senpi `SessionEventWriter` presenter getters).
 #[cfg(unix)]
