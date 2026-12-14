@@ -3,21 +3,6 @@ use super::errors::{McpMrtrError, McpMrtrErrorCode};
 use serde_json::{Map, Value, json};
 
 pub const SERVER_ERROR_TEXT_LIMIT: usize = 500;
-/// The server's log-message text bound (senpi#7883).
-pub const SERVER_LOG_TEXT_LIMIT: usize = 2000;
-/// The server's log-message logger-name bound (senpi#7883).
-pub const SERVER_LOGGER_TEXT_LIMIT: usize = 100;
-/// The MCP logging levels a server log message may name (senpi#7883).
-pub const LOG_LEVELS: [&str; 8] = [
-    "debug",
-    "info",
-    "notice",
-    "warning",
-    "error",
-    "critical",
-    "alert",
-    "emergency",
-];
 /// The key of the local `error.data` the sanitizer puts on a server JSON-RPC error; the server's own `data` never
 /// survives, so only the sanitizer can set it.
 const SERVER_ERROR_KEY: &str = "senpiModernServerError";
@@ -67,24 +52,6 @@ pub fn bound_server_text(text: &str, limit: usize) -> Option<String> {
             "<redacted>",
         ),
     )
-}
-
-/// The suppressed form of a server log message.
-fn suppressed_message(method: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": method,
-        "params": {"level": "info", "data": "MCP server diagnostic suppressed."},
-    })
-}
-
-/// Serializes structured log data, cutting the text at `limit` characters so a hostile payload is never copied whole
-/// before the bound applies. A payload that cannot be serialized is nothing to show.
-fn bounded_json_text(value: &Value, limit: usize) -> String {
-    match serde_json::to_string(value) {
-        Ok(serialized) => serialized.chars().take(limit.saturating_mul(2)).collect(),
-        Err(_) => String::new(),
-    }
 }
 
 /// The params key the MRTR engine sets on a request of an operation that already sent a private answer
@@ -158,46 +125,10 @@ pub fn sanitize_modern_message(
         ));
     }
     if method == "notifications/message" {
-        // senpi#7883: an open operation keeps the server's own bounded, redacted text, its protocol level and its
-        // (bounded) logger name; anything else is suppressed, and structured data is serialized, never forwarded.
-        let params = message.get("params").and_then(Value::as_object);
-        let text = if private {
-            None
-        } else {
-            // An absent `data` is nothing to show (upstream: `boundServerText(logText(undefined))` is undefined),
-            // never the literal text "null".
-            let data = params.and_then(|params| params.get("data"));
-            let serialized = match data {
-                Some(Value::String(text)) => text.clone(),
-                // Structured data is serialized, never forwarded as an object; a payload already larger than the
-                // bound is cut before it is copied, and the text is redacted by `bound_server_text`.
-                Some(structured) => bounded_json_text(structured, SERVER_LOG_TEXT_LIMIT),
-                None => return Ok(Some(suppressed_message(method))),
-            };
-            bound_server_text(&serialized, SERVER_LOG_TEXT_LIMIT)
-        };
-        let Some(text) = text else {
-            return Ok(Some(suppressed_message(method)));
-        };
-        let mut safe_params = Map::new();
-        let level = params
-            .and_then(|params| params.get("level"))
-            .and_then(Value::as_str)
-            .filter(|level| LOG_LEVELS.contains(level))
-            .unwrap_or("info");
-        safe_params.insert("level".into(), json!(level));
-        if let Some(logger) = params
-            .and_then(|params| params.get("logger"))
-            .and_then(Value::as_str)
-            .and_then(|logger| bound_server_text(logger, SERVER_LOGGER_TEXT_LIMIT))
-        {
-            safe_params.insert("logger".into(), json!(logger));
-        }
-        safe_params.insert("data".into(), json!(text));
         return Ok(Some(json!({
             "jsonrpc": "2.0",
             "method": method,
-            "params": safe_params,
+            "params": {"level": "info", "data": "MCP server diagnostic suppressed."},
         })));
     }
     Ok(Some(message.clone()))

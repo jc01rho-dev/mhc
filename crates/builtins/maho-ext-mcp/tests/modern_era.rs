@@ -12,7 +12,6 @@ fn options() -> ProbeOptions {
         },
         client_capabilities: json!({"elicitation":{}}),
         supported_versions: vec!["2026-07-28".into(), "2026-06-01".into()],
-        log_level: None,
     }
 }
 fn discovery() -> Value {

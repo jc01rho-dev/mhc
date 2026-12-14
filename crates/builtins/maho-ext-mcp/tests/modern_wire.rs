@@ -143,7 +143,6 @@ fn modernize_keeps_supplied_capabilities_and_sets_the_negotiated_version() {
         &json!({}),
         "2026-08-01",
         Some(&params),
-        None,
     );
     assert_eq!(
         request["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"],
@@ -273,39 +272,5 @@ fn does_not_infer_modern_identity_from_an_error_message() {
             &json!({"jsonrpc":"2.0","error":{"code":-32602,"message":"HeaderMismatch"}})
         )
         .is_none()
-    );
-}
-
-/// senpi#7883: the configured log level rides on requests only, never on notifications, so a server that declares
-/// `logging` is asked for its messages at that level and a notification asks for nothing.
-#[test]
-fn the_log_level_rides_on_requests_only() {
-    let params = json!({"name": "t"});
-    let request = modernize_request(
-        json!(7),
-        "tools/call",
-        &client(),
-        &json!({}),
-        "2026-07-28",
-        Some(&params),
-        Some("warning"),
-    );
-    assert_eq!(
-        request["params"]["_meta"]["io.modelcontextprotocol/logLevel"],
-        json!("warning")
-    );
-    let notification = modernize_request(
-        Value::Null,
-        "notifications/progress",
-        &client(),
-        &json!({}),
-        "2026-07-28",
-        Some(&params),
-        None,
-    );
-    assert!(
-        notification["params"]["_meta"]
-            .get("io.modelcontextprotocol/logLevel")
-            .is_none()
     );
 }

@@ -10,8 +10,6 @@ pub const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 pub const PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 pub const CLIENT_INFO_KEY: &str = "io.modelcontextprotocol/clientInfo";
 pub const CLIENT_CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
-/// `_meta` key carrying the log level a server that declares `logging` is asked to send (senpi#7883).
-pub const LOG_LEVEL_KEY: &str = "io.modelcontextprotocol/logLevel";
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ModernClientInfo {
@@ -46,9 +44,6 @@ pub fn build_modern_request(
 }
 
 /// Rewrite an outgoing request or notification into the modern wire shape at the negotiated version.
-/// Rewrite an outgoing request or notification into the modern wire shape at the negotiated version. `log_level`
-/// rides only on requests (upstream: `"id" in message`), never on notifications, and only when the server declares
-/// `logging`.
 pub fn modernize_request(
     id: Value,
     method: &str,
@@ -56,7 +51,6 @@ pub fn modernize_request(
     client_capabilities: &Value,
     version: &str,
     params: Option<&Value>,
-    log_level: Option<&str>,
 ) -> Value {
     let mut built = build_modern_request(id, method, client_info, client_capabilities, params);
     let supplied = params
@@ -67,9 +61,6 @@ pub fn modernize_request(
     let meta = &mut built["params"]["_meta"];
     meta[CLIENT_CAPABILITIES_KEY] = supplied.unwrap_or_else(|| client_capabilities.clone());
     meta[PROTOCOL_VERSION_KEY] = version.into();
-    if let Some(log_level) = log_level {
-        meta[LOG_LEVEL_KEY] = log_level.into();
-    }
     built
 }
 

@@ -137,9 +137,6 @@ pub struct McpTransportConnection {
     pub protocol: crate::config_schema::ProtocolSetting,
     /// The owner's remembered era (D-36); a transport without an owner starts from nothing.
     pub era: Option<Arc<crate::modern::era_memory::McpEraMemory>>,
-    /// The configured `logLevel`, requested per request on a modern connection whose server declares `logging`
-    /// (senpi#7883); `None` (a server configured without one) requests nothing.
-    pub log_level: Option<String>,
     server_requests: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown: tokio::sync::Mutex<bool>,
 }
@@ -167,19 +164,6 @@ pub fn create_mcp_transport(
         elicitation_enabled: true,
         protocol: config.protocol.unwrap_or_default(),
         era: None,
-        log_level: config.log_level.map(|level| {
-            match level {
-                crate::config_schema::LogLevel::Debug => "debug",
-                crate::config_schema::LogLevel::Info => "info",
-                crate::config_schema::LogLevel::Notice => "notice",
-                crate::config_schema::LogLevel::Warning => "warning",
-                crate::config_schema::LogLevel::Error => "error",
-                crate::config_schema::LogLevel::Critical => "critical",
-                crate::config_schema::LogLevel::Alert => "alert",
-                crate::config_schema::LogLevel::Emergency => "emergency",
-            }
-            .to_owned()
-        }),
         server_requests: Mutex::new(None),
         shutdown: tokio::sync::Mutex::new(false),
     })
@@ -250,7 +234,6 @@ impl McpTransportConnection {
                         readiness: self.form_readiness.clone(),
                         elicitation_enabled: self.elicitation_enabled,
                         era: Some(self.era_selection()),
-                        log_level: self.log_level.clone(),
                     },
                     &self.server_name,
                     self.connect_timeout,

@@ -78,10 +78,7 @@ struct MrtrStub {
     requests: Arc<Mutex<Vec<Value>>>,
     continuation_status: Arc<Mutex<Option<u16>>>,
     output_schema: Arc<Mutex<Option<Value>>>,
-    /// Server-sent events for a request that carries no private answer (an open operation).
     notifications: Arc<Mutex<Vec<Value>>>,
-    /// Server-sent events for a request that carries one (`inputResponses`), upstream `script.onRequest`.
-    private_notifications: Arc<Mutex<Vec<Value>>>,
     extra_methods: Arc<Mutex<Vec<String>>>,
     hang: Arc<AtomicBool>,
     /// Every recorded application request, in arrival order (upstream `transport.received`).
@@ -99,7 +96,6 @@ impl MrtrStub {
         let output_schema = Arc::new(Mutex::new(None));
         let sse = Arc::new(Mutex::new(sse));
         let notifications = Arc::new(Mutex::new(Vec::new()));
-        let private_notifications = Arc::new(Mutex::new(Vec::new()));
         let extra_methods = Arc::new(Mutex::new(Vec::new()));
         let hang = Arc::new(AtomicBool::new(false));
         let (received_tx, received_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -111,7 +107,6 @@ impl MrtrStub {
         let schema_clone = output_schema.clone();
         let sse_clone = sse.clone();
         let notif_clone = notifications.clone();
-        let private_notif_clone = private_notifications.clone();
         let extra_clone = extra_methods.clone();
         let hang_clone = hang.clone();
         let live_clone = live.clone();
@@ -125,7 +120,6 @@ impl MrtrStub {
                 let output_schema = schema_clone.clone();
                 let sse = sse_clone.clone();
                 let notifications = notif_clone.clone();
-                let private_notifications = private_notif_clone.clone();
                 let extra_methods = extra_clone.clone();
                 let hang = hang_clone.clone();
                 let received = received_tx.clone();
@@ -326,16 +320,7 @@ impl MrtrStub {
 
                     let is_sse = *sse.lock().unwrap();
                     if is_sse {
-                        // Upstream `script.onRequest`: which notifications this request answers depends on whether it
-                        // carries a private answer.
-                        let answered = request
-                            .get("params")
-                            .is_some_and(|params| params.get("inputResponses").is_some());
-                        let notifs = if answered {
-                            private_notifications.lock().unwrap().clone()
-                        } else {
-                            notifications.lock().unwrap().clone()
-                        };
+                        let notifs = notifications.lock().unwrap().clone();
                         let mut body = String::new();
                         for n in notifs {
                             body.push_str(&format!(
@@ -375,7 +360,6 @@ impl MrtrStub {
             continuation_status,
             output_schema,
             notifications,
-            private_notifications,
             extra_methods,
             hang,
             received: Arc::new(tokio::sync::Mutex::new(received_rx)),
@@ -1083,18 +1067,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 #[tokio::test]
 async fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_logger() {
     let server = MrtrStub::start(vec![default_input_result()], true).await;
-    // Upstream `script.onRequest`: the request that carries the private answer is answered with a private log, the
-    // one that does not with an open log.
     *server.notifications.lock().unwrap() = vec![json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/message",
-        "params": {
-            "level": "warning",
-            "data": "OPEN_SERVER_LOG_MARKER",
-            "logger": "fixture"
-        }
-    })];
-    *server.private_notifications.lock().unwrap() = vec![json!({
         "jsonrpc": "2.0",
         "method": "notifications/message",
         "params": {
@@ -1115,13 +1088,11 @@ async fn modern_diagnostic_messages_are_suppressed_before_consent_reaches_the_lo
         .await
         .expect("callTool succeeds");
 
-    // senpi#7883: an open operation's log reaches the logger; the private one never does. The stub answers the open
-    // request with `OPEN_SERVER_LOG_MARKER` and the request carrying `inputResponses` with the private canary. The
-    // connection writes each line to `<server>.log` in the agent dir before the next line can replace it.
     let log_path = root.path().join("fixture.log");
-    let ring = std::fs::read_to_string(&log_path).unwrap_or_default();
-    assert!(ring.contains("OPEN_SERVER_LOG_MARKER"), "{ring}");
-    assert!(!ring.contains("CANARY"), "{ring}");
+    if log_path.exists() {
+        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(!content.contains("CANARY"));
+    }
     server.close();
 }
 

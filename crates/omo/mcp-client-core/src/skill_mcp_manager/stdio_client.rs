@@ -63,7 +63,6 @@ pub async fn create_stdio_client(
             readiness: None,
             elicitation_enabled: false,
             era: None,
-            log_level: None,
         },
         &info.server_name,
         spawn,

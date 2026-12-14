@@ -48,8 +48,6 @@ pub async fn list_modern_tools(
             && tool.get("annotations").is_none_or(Value::is_object)
             && tool.get("_meta").is_none_or(Value::is_object)
     };
-    // senpi#7229 touches only the cached-catalog read: a live listing still leaves out the tools whose schema
-    // cannot be offered (upstream `offerableTools`), never their valid siblings.
     let mut kept = Vec::new();
     for tool in tools
         .iter()
