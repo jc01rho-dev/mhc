@@ -8,7 +8,7 @@ use super::{
     },
 };
 use super::{
-    oauth_errors::{OAuthFailureKind, OAuthFlowError},
+    oauth_errors::{OAuthFailureKind, OAuthFlowError, TokenEndpointFailure},
     oauth_provider::{MAX_REFRESH_LEEWAY_MS, UNKNOWN_LIFETIME_LEEWAY_MS},
     token_store::McpStoredAuth,
 };
@@ -32,6 +32,12 @@ pub struct RefreshManagerOptions {
     pub discover: Option<DiscoverFn>,
     pub max_retries: Option<usize>,
     pub retry_delay_ms: Option<u64>,
+}
+/// Why a refresh runs (upstream `RefreshRequest`): `force` refreshes a token that still looks fresh, used after the
+/// server refused it (senpi#7859).
+#[derive(Clone, Default)]
+struct RefreshRequest {
+    force: bool,
 }
 static REFRESHES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (u64, RefreshFuture)>>,
@@ -98,13 +104,13 @@ impl McpRefreshManager {
         &self.provider
     }
     pub async fn refresh(&self) -> Result<OAuthTokens, OAuthRequestError> {
-        self.coalesced(false).await
+        self.coalesced(RefreshRequest::default()).await
     }
-    /// Refreshes even when the stored token still looks fresh (used after the server rejected it).
+    /// Refreshes even when the stored token still looks fresh (used after the server rejected it without naming it).
     pub async fn force_refresh(&self) -> Result<OAuthTokens, OAuthRequestError> {
-        self.coalesced(true).await
+        self.coalesced(RefreshRequest { force: true }).await
     }
-    async fn coalesced(&self, force: bool) -> Result<OAuthTokens, OAuthRequestError> {
+    async fn coalesced(&self, request: RefreshRequest) -> Result<OAuthTokens, OAuthRequestError> {
         // One refresh per server URL across every manager in the process. The work runs in a
         // spawned task so it survives the first caller being dropped, and removes its own entry.
         let key = self.provider.store.server_url.clone();
@@ -114,7 +120,7 @@ impl McpRefreshManager {
                 Some((_, existing)) => existing.clone(),
                 None => {
                     let id = NEXT_REFRESH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let work = self.refresh_locked(force);
+                    let work = self.refresh_locked(request);
                     let owner = key.clone();
                     let handle = tokio::spawn(async move {
                         let result = work.await;
@@ -140,7 +146,7 @@ impl McpRefreshManager {
     }
     fn refresh_locked(
         &self,
-        force: bool,
+        request: RefreshRequest,
     ) -> futures::future::BoxFuture<'static, Result<OAuthTokens, OAuthRequestError>> {
         let provider = self.provider.clone();
         let client = self.client.clone();
@@ -152,7 +158,7 @@ impl McpRefreshManager {
         tokio::task::spawn_blocking(move ||provider.store.with_lock(|store| {
             let result=runtime.block_on(async {
                 let current=store.read()?;let now=chrono::Utc::now().timestamp_millis() as f64;
-                if !force && !is_token_stale(current.as_ref(),now) && let Some(tokens)=stored_auth_to_tokens(current.as_ref(),now){return Ok(tokens);}
+                if !request.force && !is_token_stale(current.as_ref(),now) && let Some(tokens)=stored_auth_to_tokens(current.as_ref(),now){return Ok(tokens);}
                 let refresh=current.as_ref().and_then(|record|record.refresh_token.clone()).ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} has no refresh token",store.server_name)))))?;
                 let info=match &discover {Some(discover)=>discover(&store.server_url).await?,None=>super::oauth::discover(&provider,&client).await?};
                 // senpi#2940/#4194: a refresh token is presented only to the authorization server that issued it. A
@@ -175,13 +181,21 @@ impl McpRefreshManager {
                 for attempt in 0..=max_retries {
                     match request_tokens(&client,&info,&information,form.clone()).await {
                         Ok(tokens)=>{store.write_unlocked(Some(&merge_tokens_into_stored_auth(current.clone(),&tokens,&store.server_url,chrono::Utc::now().timestamp_millis() as f64,Some(authorization_server.as_str()))))?;return Ok(tokens);}
-                        Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::InvalidGrant=>{store.write_unlocked(None)?;return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::InvalidGrant,format!("MCP server {} refresh rejected (invalid_grant); credentials cleared, re-authentication required.",store.server_name)))));}
-                        Err(error) if attempt<max_retries && match &error {
-                            OAuthRequestError::Flow(flow)=>super::oauth_errors::is_transient_token_error(&serde_json::json!({"errorCode":flow.error.message,"message":flow.error.message})),
-                            OAuthRequestError::Http(http) if http.is_connect()=>true,
-                            _=>super::oauth_errors::is_transient_token_error(&Value::String(error.to_string())),
-                        }=>{tokio::time::sleep(delay).await;}
-                        Err(_)=>return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::Transient,format!("MCP server {} token refresh failed transiently; will retry on next use.",store.server_name))))),
+                        // senpi#7859: what a refusal drops follows the RFC 6749 section 5.2 code, and only a
+                        // temporary failure is retried.
+                        Err(error)=>{
+                            let failure=classify_failure(&error);
+                            if failure==TokenEndpointFailure::Transient {
+                                if attempt<max_retries {tokio::time::sleep(delay).await;continue;}
+                                return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::Transient,format!("MCP server {} token refresh failed transiently; will retry on next use.",store.server_name)))));
+                            }
+                            // A refresh that lost a race: another holder already stored the next grant for a
+                            // different refresh token, so this refusal describes a grant that is no longer stored.
+                            let superseded=failure==TokenEndpointFailure::GrantRejected&&current.as_ref().and_then(|record|record.refresh_token.as_deref()).is_some_and(|token|token!=refresh);
+                            if superseded && let Some(tokens)=stored_auth_to_tokens(current.as_ref(),now){return Ok(tokens);}
+                            store.write_unlocked(refused_record(failure,current.as_ref()).as_ref())?;
+                            return Err(refused_error(failure,&store.server_name,&error));
+                        }
                     }
                 }
                 unreachable!("refresh loop always returns on its final attempt")
@@ -227,4 +241,82 @@ pub fn assert_s256_supported(
             "MCP server {server} authorization server does not advertise PKCE S256 (code_challenge_methods_supported); refusing to authorize without proof-key protection."
         ),
     )))
+}
+
+/// The class of a failed token request (senpi#7859, RFC 6749 section 5.2). An OAuth error answer carries its code; a
+/// network failure or a status-only answer is transient.
+fn classify_failure(error: &OAuthRequestError) -> TokenEndpointFailure {
+    use super::oauth_errors::classify_token_endpoint_failure;
+    match error {
+        // The token endpoint's own RFC 6749 section 5.2 answer: the code decides, never the message text.
+        OAuthRequestError::Flow(flow) if flow.oauth_error.is_some() => {
+            classify_token_endpoint_failure(&serde_json::json!({"errorCode":flow.oauth_error}))
+        }
+        OAuthRequestError::Flow(flow) => classify_token_endpoint_failure(
+            &serde_json::json!({"errorCode":flow.error.message,"message":flow.error.message}),
+        ),
+        OAuthRequestError::Http(http) if http.is_connect() => TokenEndpointFailure::Transient,
+        other => classify_token_endpoint_failure(&Value::String(other.to_string())),
+    }
+}
+
+/// What a refused refresh leaves in the store (senpi#7859): a spent grant loses its tokens and keeps the registration
+/// it was issued for; a refused client loses both; any other refusal keeps the record as it was.
+fn refused_record(
+    failure: TokenEndpointFailure,
+    current: Option<&McpStoredAuth>,
+) -> Option<McpStoredAuth> {
+    match failure {
+        TokenEndpointFailure::GrantRejected => current.map(without_grant_tokens),
+        TokenEndpointFailure::ClientRejected => current.map(|record| {
+            let mut next = without_grant_tokens(record);
+            next.client_info = None;
+            next
+        }),
+        _ => current.cloned(),
+    }
+}
+
+/// The record once its grant is spent: no tokens, no granted scope, no authorization; the client and discovery stay.
+fn without_grant_tokens(record: &McpStoredAuth) -> McpStoredAuth {
+    let mut next = record.clone();
+    next.access_token = None;
+    next.refresh_token = None;
+    next.expires_at = None;
+    next.authorization_flow = None;
+    next
+}
+
+/// The refusal the caller reports (senpi#7859): a spent grant reads as `invalid_grant`, every other refusal as
+/// `needs_auth`, and the record it may discard was already written under the lock.
+fn refused_error(
+    failure: TokenEndpointFailure,
+    server_name: &str,
+    error: &OAuthRequestError,
+) -> OAuthRequestError {
+    let message = match error {
+        OAuthRequestError::Flow(flow) => super::oauth_errors::describe_oauth_error(flow),
+        other => other.to_string(),
+    };
+    let (kind, text) = match failure {
+        TokenEndpointFailure::GrantRejected => (
+            OAuthFailureKind::InvalidGrant,
+            format!(
+                "MCP server {server_name} refresh rejected ({message}); sign-in cleared, re-authentication required."
+            ),
+        ),
+        TokenEndpointFailure::ClientRejected => (
+            OAuthFailureKind::NeedsAuth,
+            format!(
+                "MCP server {server_name} refused its registered client ({message}); sign-in and client registration cleared, re-authentication required."
+            ),
+        ),
+        _ => (
+            OAuthFailureKind::NeedsAuth,
+            format!(
+                "MCP server {server_name} refresh refused ({message}); re-authentication required."
+            ),
+        ),
+    };
+    OAuthRequestError::Flow(Box::new(OAuthFlowError::new(kind, text)))
 }
