@@ -1764,7 +1764,7 @@ impl SettingsManager {
         )
     }
 
-    /// senpi `setFallbackRevertPolicy`: `cooldown-expiry` or `never`.
+    /// senpi `setFallbackRevertPolicy`: `turn` (the default), `cooldown-expiry` or `never`.
     pub fn set_fallback_revert_policy(&mut self, policy: &str) -> Result<(), String> {
         self.set_nested(
             SettingsScope::Global,

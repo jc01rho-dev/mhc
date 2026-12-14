@@ -95,6 +95,7 @@ fn given_the_control_factories_when_built_then_names_labels_and_typebox_params_a
     });
     let cancel = create_task_cancel_tool(TaskCancelDeps {
         manager: cancel_manager,
+        resolve_caller_session_id: None,
     });
     let member_send = create_member_scoped_task_send_tool(MemberScopedTaskSendDeps {
         manager: send_manager,

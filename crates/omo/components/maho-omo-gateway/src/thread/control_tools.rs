@@ -203,12 +203,28 @@ fn list_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
             ),
             ..listed
         };
+        let children_of = match args.get("children_of") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(thread)) if !thread.is_empty() => Some(thread.clone()),
+            Some(_) => return invalid("children_of must be a non-empty thread id."),
+        };
         let with_bl = with_backlog(options.store.as_ref(), listed);
         let surface = call
             .remote
             .as_deref()
             .and_then(|remote| remote.remote_surface());
-        ok_json(&list_across(surface, with_bl, all_scope, states.as_deref()).await)
+        let listed = list_across(surface, with_bl, all_scope, states.as_deref()).await;
+        let listed = super::tools::parentage::with_parentage(
+            options.store.as_ref(),
+            listed,
+            children_of.as_deref(),
+        );
+        if children_of.is_some() && listed.threads.is_empty() && listed.parentage_error.is_some() {
+            return super::tools::parentage::children_of_refusal(
+                listed.parentage_error.as_deref().unwrap_or_default(),
+            );
+        }
+        ok_json(&listed)
     })
 }
 
@@ -250,7 +266,7 @@ fn read_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
             Ok(call) => call,
             Err(result) => return result,
         };
-        finish(
+        let answer = finish(
             read_thread(
                 &call,
                 options.store.as_ref(),
@@ -260,7 +276,8 @@ fn read_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> 
                 text(&args, "cursor"),
             )
             .await,
-        )
+        );
+        super::tools::parentage::with_read_parentage_json(options.store.as_ref(), answer)
     })
 }
 
@@ -312,12 +329,69 @@ fn close_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value>
             LocatedControl::Error(failure) => error_json(failure),
             LocatedControl::NotLive {
                 thread_id, device, ..
-            } => close_not_live(&thread_id, device.as_deref()),
+            } => {
+                if flag(&args, "mine").unwrap_or(false)
+                    && let Some(refused) = not_opened_by(&options, &call, &thread_id)
+                {
+                    return refused;
+                }
+                close_not_live(&thread_id, device.as_deref())
+            }
             LocatedControl::Control(control) => {
+                if flag(&args, "mine").unwrap_or(false) {
+                    let (thread_id, _) = super::control::port::control_identity(control.as_ref());
+                    if let Some(refused) = not_opened_by(&options, &call, &thread_id) {
+                        return refused;
+                    }
+                }
                 finish(close_thread_with_options(control.as_ref(), opts).await)
             }
         }
     })
+}
+
+/// `thread_close` with `mine` (#15221 row 25): a thread the calling session did not open is refused, and
+/// nothing is closed.
+fn not_opened_by(options: &ThreadToolsOptions, call: &ThreadCall, thread: &str) -> Option<Value> {
+    let caller = call
+        .book
+        .iter()
+        .find(|entry| entry.durable_id == call.caller_id)
+        .map(|entry| entry.durable_id.clone());
+    // A store that cannot say who opened the thread is no answer that the caller did not: nothing is closed, and
+    // the cause is named.
+    let opener = match options.store.thread_opener(thread) {
+        Ok(opener) => opener,
+        Err(error) => {
+            return Some(error_json(thread_tool_failure(
+                "host_unavailable",
+                format!(
+                    "A close limited to this session's own threads needs this device's record of who opened {thread}, and it could not be read: {}",
+                    error.message()
+                ),
+                "Retry once the gateway store answers, or close it without mine.",
+                Some(json!({ "thread": thread })),
+            )));
+        }
+    };
+    if caller.is_some()
+        && opener
+            .as_ref()
+            .is_some_and(|opener| Some(opener.creator_durable_id.as_str()) == caller.as_deref())
+    {
+        return None;
+    }
+    Some(error_json(thread_tool_failure(
+        "not_creator",
+        format!(
+            "This session did not open thread {thread}, so a close limited to its own threads leaves it open."
+        ),
+        "Close it without mine, or ask the session that opened it (its created_by in tool.thread_list() in an eval cell).",
+        Some(json!({
+            "thread": thread,
+            "opened_by": opener.map(|opener| opener.creator_durable_id),
+        })),
+    )))
 }
 
 fn rename_body(options: Arc<ThreadToolsOptions>, args: Value) -> BoxFuture<Value> {
@@ -536,6 +610,7 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                         "items": { "type": "string", "enum": ["opening", "running", "idle", "inactive", "archived"] },
                         "description": "Thread states to list: opening (not yet ready for controls), running, idle, inactive (no engine holds it) or archived; the default lists every state but archived.",
                     },
+                    "children_of": { "type": "string", "minLength": 1, "description": "List only the threads this thread opened (a row's created_by.thread). Each listed row names its opener as created_by." },
                     "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &[],
@@ -585,6 +660,7 @@ pub fn create_control_tools(options: &Arc<ThreadToolsOptions>) -> Vec<ThreadTool
                     "force": { "type": "boolean", "description": "Close even when the thread has messages it has not read yet; they are dropped and listed in dropped_deliveries." },
                     "graceful": { "type": "boolean", "description": "Let the running turn end instead of stopping it; new messages are refused and unread ones go back to their senders. Monitors, loops and the goal stop cleanly. Also closes a terminal's thread, which then exits." },
                     "wait_ms": { "type": "integer", "minimum": 1, "maximum": 600_000, "description": "How long a graceful close waits for the turn (default 30000, cut to what the call has left)." },
+                    "mine": { "type": "boolean", "description": "Close only a thread this session opened (its created_by); any other is refused not_creator and nothing is closed." },
                     "idempotency_key": { "type": "string", "description": IDEMPOTENCY_KEY },
                 }),
                 &[],
