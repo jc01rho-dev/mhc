@@ -761,7 +761,7 @@ fn rekey_env_name(tag: &str) -> String {
 /// One manual reconnect through credential re-keys (senpi#7650/#7655/#7663): an eager HTTP bearer server
 /// (`bearerTokenEnv`), so the credential identity `credentialsCurrent` reads is the token, not a file reference.
 /// Once the reconnect starts, the stub rotates the token each time it answers an `initialize`, `rekeys` times, so
-/// every re-key lands inside a connect the reconnect waits on. Returns the outcome, the `Authorization` of every
+/// every re-key lands inside a connect the reconnect waits on. Returns the outcome, the bearer token of every
 /// `initialize` the reconnect caused, and the credential that is current at the end.
 async fn reconnect_through_rekeys(
     tag: &str,
@@ -775,7 +775,13 @@ async fn reconnect_through_rekeys(
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let agent = tempfile::tempdir().expect("agent dir");
     let env_name = rekey_env_name(tag);
-    let session_env = BTreeMap::from([(env_name.clone(), rekey_secret(tag, 0))]);
+    // The token lives in the process environment only: a session-env value takes precedence where the transport and
+    // the credential identity read it (transport.rs create_mcp_transport_spec, catalog_identity.rs credential_material),
+    // so rotating the process value would change nothing.
+    maho_process_env::apply(
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::from([(env_name.clone(), rekey_secret(tag, 0))]),
+    );
     let armed = Arc::new(AtomicBool::new(false));
     let remaining = Arc::new(AtomicUsize::new(0));
     let generation = Arc::new(AtomicUsize::new(0));
@@ -797,7 +803,12 @@ async fn reconnect_through_rekeys(
             initializes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(authorization.unwrap_or_default().to_owned());
+                .push(
+                    authorization
+                        .and_then(|value| value.strip_prefix("Bearer "))
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
             if remaining
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
@@ -833,7 +844,7 @@ async fn reconnect_through_rekeys(
     let registry = Arc::new(HostMcpRegistry::default());
     let mut service = McpService::new(registry.clone(), 7655);
     service
-        .attach_session(agent.path(), agent.path(), &session_env, true, &[])
+        .attach_session(agent.path(), agent.path(), &BTreeMap::new(), true, &[])
         .await
         .expect("attach");
     // The attach's startup connect has settled (connected, or refused for `Failed`), so no `initialize` of the setup
