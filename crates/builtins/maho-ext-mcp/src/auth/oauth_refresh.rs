@@ -1,8 +1,5 @@
 use super::{
-    oauth::{
-        OAuthRequestError, OAuthServerInfo, add_resource_param, normalize_resource_url,
-        request_tokens,
-    },
+    oauth::{OAuthRequestError, OAuthServerInfo, add_resource_param, normalize_resource_url},
     oauth_provider::{
         McpOAuthProvider, OAuthTokens, merge_tokens_into_stored_auth, stored_auth_to_tokens,
     },
@@ -18,6 +15,11 @@ use std::sync::Arc;
 type RefreshFuture = futures::future::Shared<
     futures::future::BoxFuture<'static, Result<OAuthTokens, OAuthRequestError>>,
 >;
+/// Whether this caller started the refresh or joined one another caller started (senpi#7859).
+enum Join {
+    Joined(RefreshFuture),
+    Owned(RefreshFuture),
+}
 /// Injection seam for the refresh manager (upstream `RefreshManagerOptions`,
 /// `mcp/auth/oauth-refresh.ts:15`). The pinned constructor takes `fetchFn`, `maxRetries`,
 /// `retryDelayMs` and `discover`; this port keeps the transport client as the `fetchFn`
@@ -32,6 +34,8 @@ pub struct RefreshManagerOptions {
     pub discover: Option<DiscoverFn>,
     pub max_retries: Option<usize>,
     pub retry_delay_ms: Option<u64>,
+    /// The bound on one token request; `OAUTH_REQUEST_TIMEOUT` unless a test injects a shorter one (senpi#7859).
+    pub request_timeout: Option<std::time::Duration>,
 }
 /// Why a refresh runs (upstream `RefreshRequest`): `rejected` is the fingerprint of the access token a server just
 /// refused, so the refresh is skipped when another holder already replaced it (senpi#7859).
@@ -64,6 +68,8 @@ pub struct McpRefreshManager {
     discover: Option<DiscoverFn>,
     pub max_retries: usize,
     pub retry_delay: std::time::Duration,
+    /// The bound on one token request (senpi#7859).
+    request_timeout: std::time::Duration,
 }
 impl McpRefreshManager {
     pub fn new(provider: Arc<McpOAuthProvider>, client: reqwest::Client) -> Self {
@@ -80,6 +86,9 @@ impl McpRefreshManager {
             discover: options.discover,
             max_retries: options.max_retries.unwrap_or(2),
             retry_delay: std::time::Duration::from_millis(options.retry_delay_ms.unwrap_or(50)),
+            request_timeout: options
+                .request_timeout
+                .unwrap_or(super::oauth::OAUTH_REQUEST_TIMEOUT),
         }
     }
     pub async fn ensure_fresh(&self) -> Result<Option<OAuthTokens>, OAuthRequestError> {
@@ -126,38 +135,69 @@ impl McpRefreshManager {
         .await
     }
     async fn coalesced(&self, request: RefreshRequest) -> Result<OAuthTokens, OAuthRequestError> {
-        // One refresh per server URL across every manager in the process. The work runs in a
-        // spawned task so it survives the first caller being dropped, and removes its own entry.
-        let key = self.provider.store.server_url.clone();
-        let shared = {
-            let mut map = refreshes();
-            match map.get(&key) {
-                Some((_, existing)) => existing.clone(),
-                None => {
-                    let id = NEXT_REFRESH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let work = self.refresh_locked(request);
-                    let owner = key.clone();
-                    let handle = tokio::spawn(async move {
-                        let result = work.await;
-                        let mut map = refreshes();
-                        if map.get(&owner).is_some_and(|(current, _)| *current == id) {
-                            map.remove(&owner);
-                        }
-                        result
-                    });
-                    let shared: RefreshFuture = async move {
-                        handle.await.unwrap_or_else(|error| {
-                            Err(OAuthRequestError::Invalid(error.to_string()))
-                        })
-                    }
-                    .boxed()
-                    .shared();
-                    map.insert(key, (id, shared.clone()));
-                    shared
+        match self.start_join(&request) {
+            Join::Owned(shared) => shared.await,
+            Join::Joined(shared) => {
+                let result = shared.await;
+                // senpi#7859: this refresh was started for another refusal, so its answer may be the very token
+                // this caller was told is dead. Run one more, on this caller's own refusal, instead of handing it
+                // back; the second pass must own its refresh, so it starts a new one when the first is still
+                // settling.
+                let stale = matches!(
+                    (&result, request.rejected.as_deref()),
+                    (Ok(tokens), Some(rejected))
+                        if crate::log::fingerprint_secret(&tokens.access_token) == rejected
+                );
+                if !stale {
+                    return result;
                 }
+                self.refresh_rejected_again(request.rejected.as_deref())
+                    .await
             }
-        };
-        shared.await
+        }
+    }
+    /// One more refresh after a joined answer turned out to be the token the server had already refused
+    /// (senpi#7859). It runs under the lock like every other refresh, so a holder that stored a fresh grant meanwhile
+    /// still wins.
+    async fn refresh_rejected_again(
+        &self,
+        rejected: Option<&str>,
+    ) -> Result<OAuthTokens, OAuthRequestError> {
+        self.refresh_locked(RefreshRequest {
+            force: true,
+            rejected: rejected.map(str::to_owned),
+        })
+        .await
+    }
+    /// Joins the refresh in flight for this server URL, or starts one (senpi#7859): one request per URL across every
+    /// manager in the process. The work runs in a spawned task so it survives the first caller being dropped, and
+    /// removes its own entry.
+    fn start_join(&self, request: &RefreshRequest) -> Join {
+        let key = self.provider.store.server_url.clone();
+        let mut map = refreshes();
+        if let Some((_, existing)) = map.get(&key) {
+            return Join::Joined(existing.clone());
+        }
+        let id = NEXT_REFRESH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let work = self.refresh_locked(request.clone());
+        let owner = key.clone();
+        let handle = tokio::spawn(async move {
+            let result = work.await;
+            let mut map = refreshes();
+            if map.get(&owner).is_some_and(|(current, _)| *current == id) {
+                map.remove(&owner);
+            }
+            result
+        });
+        let shared: RefreshFuture = async move {
+            handle
+                .await
+                .unwrap_or_else(|error| Err(OAuthRequestError::Invalid(error.to_string())))
+        }
+        .boxed()
+        .shared();
+        map.insert(key, (id, shared.clone()));
+        Join::Owned(shared)
     }
     fn refresh_locked(
         &self,
@@ -167,6 +207,7 @@ impl McpRefreshManager {
         let client = self.client.clone();
         let max_retries = self.max_retries;
         let delay = self.retry_delay;
+        let request_timeout = self.request_timeout;
         let discover = self.discover.clone();
         async move {
         let runtime=tokio::runtime::Handle::current();
@@ -197,7 +238,7 @@ impl McpRefreshManager {
                 let mut form=vec![("grant_type".into(),"refresh_token".into()),("refresh_token".into(),refresh.clone())];
                 add_resource_param(&mut form,&resource);
                 for attempt in 0..=max_retries {
-                    match request_tokens(&client,&info,&information,form.clone()).await {
+                    match super::oauth::request_tokens_with_timeout(&client,&info,&information,form.clone(),request_timeout).await {
                         Ok(tokens)=>{store.write_unlocked(Some(&merge_tokens_into_stored_auth(current.clone(),&tokens,&store.server_url,chrono::Utc::now().timestamp_millis() as f64,Some(authorization_server.as_str()))))?;return Ok(tokens);}
                         // senpi#7859: what a refusal drops follows the RFC 6749 section 5.2 code, and only a
                         // temporary failure is retried.
@@ -207,11 +248,12 @@ impl McpRefreshManager {
                                 if attempt<max_retries {tokio::time::sleep(delay).await;continue;}
                                 return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::Transient,format!("MCP server {} token refresh failed transiently; will retry on next use.",store.server_name)))));
                             }
-                            // A refresh that lost a race: another holder already stored the next grant for a
-                            // different refresh token, so this refusal describes a grant that is no longer stored.
-                            let superseded=failure==TokenEndpointFailure::GrantRejected&&current.as_ref().and_then(|record|record.refresh_token.as_deref()).is_some_and(|token|token!=refresh);
-                            if superseded && let Some(tokens)=stored_auth_to_tokens(current.as_ref(),now){return Ok(tokens);}
-                            store.write_unlocked(refused_record(failure,current.as_ref()).as_ref())?;
+                            // A refresh that lost a race (senpi#7859): the store was read once for this request,
+                            // so read it again and compare the refresh token the refusal actually describes.
+                            let latest=store.read()?;
+                            let superseded=failure==TokenEndpointFailure::GrantRejected&&latest.as_ref().and_then(|record|record.refresh_token.as_deref()).is_some_and(|token|token!=refresh);
+                            if superseded && let Some(tokens)=stored_auth_to_tokens(latest.as_ref(),now){return Ok(tokens);}
+                            store.write_unlocked(refused_record(failure,latest.as_ref()).as_ref())?;
                             return Err(refused_error(failure,&store.server_name,&error));
                         }
                     }
@@ -262,17 +304,16 @@ pub fn assert_s256_supported(
 }
 
 /// The class of a failed token request (senpi#7859, RFC 6749 section 5.2). An OAuth error answer carries its code; a
-/// network failure or a status-only answer is transient.
+/// network failure or an answer with no such code (a proxy error page, a status-only 5xx) is transient.
 fn classify_failure(error: &OAuthRequestError) -> TokenEndpointFailure {
     use super::oauth_errors::classify_token_endpoint_failure;
     match error {
         // The token endpoint's own RFC 6749 section 5.2 answer: the code decides, never the message text.
         OAuthRequestError::Flow(flow) if flow.oauth_error.is_some() => {
-            classify_token_endpoint_failure(&serde_json::json!({"errorCode":flow.oauth_error}))
+            classify_token_endpoint_failure(&serde_json::json!({"error":flow.oauth_error}))
         }
-        OAuthRequestError::Flow(flow) => classify_token_endpoint_failure(
-            &serde_json::json!({"errorCode":flow.error.message,"message":flow.error.message}),
-        ),
+        // A failure that names no RFC code is not a refusal: retry it instead of asking for a new sign-in.
+        OAuthRequestError::Flow(_) => TokenEndpointFailure::Transient,
         OAuthRequestError::Http(http) if http.is_connect() => TokenEndpointFailure::Transient,
         other => classify_token_endpoint_failure(&Value::String(other.to_string())),
     }
@@ -305,15 +346,20 @@ fn without_grant_tokens(record: &McpStoredAuth) -> McpStoredAuth {
 }
 
 /// The refusal the caller reports (senpi#7859): a spent grant reads as `invalid_grant`, every other refusal as
-/// `needs_auth`, and the record it may discard was already written under the lock.
+/// `needs_auth`, and the record it may discard was already written under the lock. The server's own RFC 6749 code
+/// and description travel with the reported failure.
 fn refused_error(
     failure: TokenEndpointFailure,
     server_name: &str,
     error: &OAuthRequestError,
 ) -> OAuthRequestError {
-    let message = match error {
-        OAuthRequestError::Flow(flow) => super::oauth_errors::describe_oauth_error(flow),
-        other => other.to_string(),
+    let (message, code, description) = match error {
+        OAuthRequestError::Flow(flow) => (
+            super::oauth_errors::describe_oauth_error(flow),
+            flow.oauth_error.clone(),
+            flow.oauth_error_description.clone(),
+        ),
+        other => (other.to_string(), None, None),
     };
     let (kind, text) = match failure {
         TokenEndpointFailure::GrantRejected => (
@@ -335,5 +381,10 @@ fn refused_error(
             ),
         ),
     };
-    OAuthRequestError::Flow(Box::new(OAuthFlowError::new(kind, text)))
+    let reported = OAuthFlowError::new(kind, text);
+    let reported = match code {
+        Some(code) => reported.with_oauth_code(code, description.as_deref()),
+        None => reported,
+    };
+    OAuthRequestError::Flow(Box::new(reported))
 }

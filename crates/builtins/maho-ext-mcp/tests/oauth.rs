@@ -170,7 +170,7 @@ async fn missing_refresh_token_is_reported_before_discovery() {
     );
 }
 #[tokio::test]
-async fn refresh_does_not_retry_unclassified_token_errors() {
+async fn a_refusal_that_is_not_transient_is_not_retried() {
     use maho_ext_mcp::auth::{oauth_provider::McpOAuthProvider, token_store::McpTokenStore};
     use std::sync::{
         Arc,
@@ -235,6 +235,8 @@ async fn refresh_does_not_retry_unclassified_token_errors() {
     let result = manager.refresh().await;
     shutdown.send(()).unwrap();
     server.await.unwrap();
+    // A status-only REFUSAL with an RFC 6749 code (`invalid_request`) needs a new sign-in and keeps the record; a
+    // status-only answer with no OAuth body is handled by the timeout test below.
     assert!(
         matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
     );
@@ -268,7 +270,7 @@ async fn concurrent_failed_refreshes_share_one_request_and_later_calls_retry() {
                 gate.acquire().await.unwrap().forget();
                 (
                     axum::http::StatusCode::BAD_REQUEST,
-                    axum::Json(json!({"error":"invalid_request"})),
+                    axum::Json(json!({"error":"temporarily_unavailable"})),
                 )
             }
         }),
@@ -310,6 +312,8 @@ async fn concurrent_failed_refreshes_share_one_request_and_later_calls_retry() {
                 let info = info.clone();
                 Box::pin(async move { Ok(info) })
             })),
+            // Exactly one request per refresh: the test is about coalescing, not about the retry loop.
+            max_retries: Some(0),
             ..Default::default()
         },
     ));
@@ -329,8 +333,10 @@ async fn concurrent_failed_refreshes_share_one_request_and_later_calls_retry() {
     shutdown.send(()).unwrap();
     server.await.unwrap();
     for result in [first, second, later] {
+        // A temporary failure is retried on the next use and never asks for a new sign-in.
         assert!(
-            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::NeedsAuth)
+            matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient),
+            "{result:?}"
         );
     }
     assert_eq!(concurrent_hits, 1);
@@ -433,23 +439,80 @@ async fn injected_discovery_overrides_stored_state_during_refresh() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
-/// senpi#7859 (`oauth-fetch-timeout.test.ts`): every authorization-server request ends within 15 s, so a server that
-/// never answers cannot hold the cross-process token lock. The bound is asserted on each request site rather than by
-/// sleeping for it.
-#[test]
-fn every_authorization_server_request_is_bounded() {
-    assert_eq!(OAUTH_REQUEST_TIMEOUT, std::time::Duration::from_secs(15));
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let checks = [
-        ("src/auth/oauth.rs", ".timeout(OAUTH_REQUEST_TIMEOUT)"),
-        ("src/auth/oauth_fetch.rs", "OAUTH_REQUEST_TIMEOUT"),
-    ];
-    for (file, needle) in checks {
-        let source = std::fs::read_to_string(manifest.join(file)).expect("source present");
-        assert!(
-            source.matches(needle).count() >= if file.ends_with("oauth.rs") { 3 } else { 1 },
-            "{file} must bound {needle} at every request site"
-        );
-        assert!(source.matches(".send()").count() >= 1, "{file} still sends");
-    }
+/// senpi#7859 (`oauth-fetch-timeout.test.ts`): a token endpoint that never answers cannot hold the cross-process
+/// token lock past the bound. The manager runs against a listener that accepts the connection and never replies, so a
+/// missing bound would hang this test instead of passing it.
+#[tokio::test]
+async fn a_token_endpoint_that_never_answers_fails_transiently_within_the_bound() {
+    use maho_ext_mcp::auth::{oauth_provider::McpOAuthProvider, token_store::McpTokenStore};
+    use std::sync::Arc;
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = hold.clone();
+    let app = axum::Router::new().route(
+        "/token",
+        axum::routing::post(move || {
+            let gate = gate.clone();
+            async move {
+                // Accepted, then never answered: the client's own bound must end the request.
+                gate.acquire().await.unwrap().forget();
+                (axum::http::StatusCode::OK, axum::Json(json!({})))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (shutdown, closed) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = closed.await;
+            })
+            .await
+            .unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "silent", &base);
+    store
+        .write(McpStoredAuth {
+            access_token: Some("fixture-stale".into()),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: Some(0.0),
+            issuer: Some(base.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut provider = McpOAuthProvider::new(store.clone());
+    provider.client_id = Some("fixture-client".into());
+    let info = OAuthServerInfo {
+        authorization_server_url: base.clone(),
+        authorization_server_metadata: json!({"issuer":base.clone(),"token_endpoint":format!("{base}/token")}),
+        resource_metadata: serde_json::Value::Null,
+    };
+    let manager = McpRefreshManager::new_with_options(
+        Arc::new(provider),
+        reqwest::Client::new(),
+        RefreshManagerOptions {
+            discover: Some(Arc::new(move |_| {
+                let info = info.clone();
+                Box::pin(async move { Ok(info) })
+            })),
+            max_retries: Some(0),
+            // The bound is injected: the test proves it is honoured instead of waiting the shipped 15 s.
+            request_timeout: Some(std::time::Duration::from_millis(200)),
+            ..Default::default()
+        },
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), manager.refresh()).await;
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+    let result = result.expect("the request is bounded, so the refresh ends");
+    assert!(
+        matches!(result,Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::Transient),
+        "a server that never answers is a transient failure: {result:?}"
+    );
+    // Nothing was refused, so the grant is untouched.
+    assert_eq!(
+        store.read().unwrap().unwrap().refresh_token.as_deref(),
+        Some("fixture-refresh")
+    );
 }
