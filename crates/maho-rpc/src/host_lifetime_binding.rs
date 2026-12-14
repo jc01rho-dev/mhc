@@ -78,14 +78,15 @@ pub fn arm_lifetime_binding(
     }
     #[cfg(unix)]
     {
-        let fifo = if platform == "linux" {
-            binding
-                .lifetime_fifo
-                .as_deref()
-                .and_then(open_fifo_read_end)
-        } else {
-            None
-        };
+        let fifo = binding
+            .lifetime_fifo
+            .as_deref()
+            .filter(|_| platform == "linux")
+            .and_then(|path| {
+                open_fifo_read_end(path)
+                    .inspect_err(|reason| refuse_fifo(path, reason))
+                    .ok()
+            });
         if let Some(fifo) = fifo {
             return Some(crate::host_lifetime_reader::watch_host_lifetime(
                 fifo,
@@ -107,18 +108,38 @@ pub fn arm_lifetime_binding(
 }
 
 /// O_NONBLOCK returns at once with or without a writer; O_NOFOLLOW refuses a symlink at the path. Only this user's
-/// own 0600 FIFO is the binding; anything else (a regular file reads EOF at once) is refused.
+/// own 0600 FIFO is the binding; anything else (a regular file reads EOF at once) is refused, and `Err` says why.
 #[cfg(unix)]
-fn open_fifo_read_end(path: &Path) -> Option<std::fs::File> {
+fn open_fifo_read_end(path: &Path) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
+        .map_err(|error| error.to_string())?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    let fifo = metadata.file_type().is_fifo();
     let owned = metadata.uid() == rustix::process::getuid().as_raw();
-    (metadata.file_type().is_fifo() && owned && metadata.mode() & 0o777 == 0o600).then_some(file)
+    let mode = metadata.mode() & 0o777;
+    if fifo && owned && mode == 0o600 {
+        return Ok(file);
+    }
+    Err(if !fifo {
+        "not a FIFO".to_owned()
+    } else if !owned {
+        "owned by another user".to_owned()
+    } else {
+        format!("mode {mode:o}, not 600")
+    })
+}
+
+/// A refused binding falls back to the identity poll; one line says why, so a tampered hop is visible (senpi#4170).
+#[cfg(unix)]
+fn refuse_fifo(path: &Path, reason: &str) {
+    crate::host_supervisor_log::write_stderr_line(&format!(
+        "senpi rpc host: lifetime FIFO {} refused ({reason}); using the identity poll",
+        path.display()
+    ));
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -148,7 +169,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("lifetime.fifo");
         std::fs::write(&file, "").unwrap();
-        assert!(open_fifo_read_end(&file).is_none());
+        // senpi#4170: a refused binding says why, so a misconfigured or tampered hop does not fall back silently.
+        assert_eq!(
+            open_fifo_read_end(&file).err().as_deref(),
+            Some("not a FIFO")
+        );
         assert!(prepare_lifetime_binding(temp.path(), "darwin").is_none());
         let binding = LifetimeBinding {
             lifetime_fifo: Some(file),
@@ -187,11 +212,14 @@ mod tests {
         mkfifo(&real, "600");
         let link = temp.path().join("link.fifo");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert!(open_fifo_read_end(&link).is_none());
+        assert!(open_fifo_read_end(&link).is_err_and(|reason| !reason.is_empty()));
         let open = temp.path().join("open.fifo");
         mkfifo(&open, "644");
-        assert!(open_fifo_read_end(&open).is_none());
-        assert!(open_fifo_read_end(&real).is_some());
+        assert_eq!(
+            open_fifo_read_end(&open).err().as_deref(),
+            Some("mode 644, not 600")
+        );
+        assert!(open_fifo_read_end(&real).is_ok());
     }
 
     /// The macOS binding: the reopened stdin descriptor the internal bootstrap hands over ends in `Gone` at EOF.

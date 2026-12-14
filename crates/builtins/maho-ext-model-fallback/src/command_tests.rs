@@ -142,6 +142,9 @@ impl ExtensionSessionSettings for Actions {
             model_fallback: resolved.model_fallback,
             chains: resolved.chains.into_iter().collect(),
             revert_policy: match resolved.revert_policy {
+                maho_core::retry_fallback::settings::FallbackRevertPolicy::Turn => {
+                    FallbackRevertPolicy::Turn
+                }
                 maho_core::retry_fallback::settings::FallbackRevertPolicy::Never => {
                     FallbackRevertPolicy::Never
                 }
@@ -183,10 +186,10 @@ impl ExtensionSessionSettings for Actions {
         self.update(|retry| {
             retry.insert(
                 "fallbackRevertPolicy".into(),
-                json!(if policy == FallbackRevertPolicy::Never {
-                    "never"
-                } else {
-                    "cooldown-expiry"
+                json!(match policy {
+                    FallbackRevertPolicy::Turn => "turn",
+                    FallbackRevertPolicy::CooldownExpiry => "cooldown-expiry",
+                    FallbackRevertPolicy::Never => "never",
                 }),
             );
         });
