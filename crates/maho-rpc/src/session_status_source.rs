@@ -54,18 +54,18 @@ pub struct SessionStatusHub {
     pub source: HostStatusSource,
 }
 
-/// What a live in-process session contributes (senpi `sessionRuntimeView`).
 /// Why a held session is held, with how many peer deliveries wait behind the hold (senpi#7583).
 pub fn live_row_hold(
     session: &maho_core::agent_session::AgentSession,
 ) -> Option<crate::session_row_hold::SessionRowHold> {
-    let row = crate::session_row_hold::session_row_hold(&session.holds(), 0)?;
-    let row = serde_json::to_value(&row).ok()?;
-    let mut hold: crate::session_row_hold::SessionRowHold = serde_json::from_value(row).ok()?;
-    hold.queue_depth = session.external_admission().pending_count();
-    Some(hold)
+    let row = crate::session_row_hold::session_row_hold(
+        &session.holds(),
+        session.external_admission().pending_count(),
+    )?;
+    serde_json::from_value(row).ok()
 }
 
+/// What a live in-process session contributes (senpi `sessionRuntimeView`).
 pub fn session_runtime_view(
     session: &maho_core::agent_session::AgentSession,
 ) -> SessionStatusRuntimeView {

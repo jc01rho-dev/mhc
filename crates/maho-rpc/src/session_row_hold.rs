@@ -114,25 +114,28 @@ pub fn live_row_hold(session: &maho_core::agent_session::AgentSession) -> Option
     )
 }
 
-/// A worker's row hold from its last published state (`holds` with `pausedHeldInputCount` as the queue depth). An
-/// absent or `null` `holds` is no hold; an unreadable one is no hold too, logged once per worker session so a
-/// repeated state publication does not flood stderr.
+/// A worker's row hold from its last published state. The worker computes it from its live session and publishes it
+/// as `hold`, its queue depth being the session's pending external deliveries, so a published `hold` is believed as it
+/// is: `null` is no hold, and an unreadable one is no hold too. Only a state without a `hold` key (an older worker) is
+/// projected from its `holds`, with `pausedHeldInputCount` as the queue depth. An unreadable value is logged once per
+/// worker session so a repeated state publication does not flood stderr.
 pub fn worker_state_row_hold(state: &Value) -> Option<SessionRowHold> {
+    match state.get("hold") {
+        Some(Value::Null) => None,
+        Some(published) => serde_json::from_value(published.clone())
+            .map_err(|error| log_unreadable_once(state, "hold", &error))
+            .ok(),
+        None => projected_row_hold(state),
+    }
+}
+
+/// The row hold of a state that publishes only `holds`.
+fn projected_row_hold(state: &Value) -> Option<SessionRowHold> {
     let holds = state.get("holds").filter(|holds| !holds.is_null())?;
     let holds = match serde_json::from_value::<Vec<SessionHold>>(holds.clone()) {
         Ok(holds) => holds,
         Err(error) => {
-            static LOGGED: std::sync::LazyLock<
-                std::sync::Mutex<std::collections::HashSet<String>>,
-            > = std::sync::LazyLock::new(Default::default);
-            let session = state["sessionId"].as_str().unwrap_or_default().to_owned();
-            if LOGGED
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session.clone())
-            {
-                eprintln!("senpi rpc worker session {session} published unreadable holds: {error}");
-            }
+            log_unreadable_once(state, "holds", &error);
             return None;
         }
     };
@@ -141,6 +144,19 @@ pub fn worker_state_row_hold(state: &Value) -> Option<SessionRowHold> {
         state["pausedHeldInputCount"].as_u64().unwrap_or(0) as usize,
     )?;
     serde_json::from_value(row).ok()
+}
+
+fn log_unreadable_once(state: &Value, field: &str, error: &serde_json::Error) {
+    static LOGGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    let session = state["sessionId"].as_str().unwrap_or_default().to_owned();
+    if LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session.clone())
+    {
+        eprintln!("senpi rpc worker session {session} published an unreadable {field}: {error}");
+    }
 }
 
 #[cfg(test)]
@@ -156,6 +172,60 @@ mod tests {
             since: "2026-12-02T00:00:00.000Z".to_owned(),
             data,
             source_counts: BTreeMap::new(),
+        }
+    }
+
+    fn unattended_hold_json() -> Value {
+        json!({"kind": "unattended", "key": "host-drain", "since": "2026-12-02T00:00:00.000Z", "data": null, "sourceCounts": {}})
+    }
+
+    fn published_row(queue_depth: usize) -> SessionRowHold {
+        SessionRowHold {
+            kind: "unattended".into(),
+            key: "host-drain".into(),
+            since: None,
+            queue_depth,
+            data: None,
+        }
+    }
+
+    #[test]
+    fn a_published_hold_is_believed_over_the_holds_projection() {
+        // The worker's own row counts its pending deliveries (3); `pausedHeldInputCount` (1) is another count.
+        let state = json!({
+            "sessionId": "published",
+            "hold": {"kind": "unattended", "key": "host-drain", "queueDepth": 3},
+            "holds": [unattended_hold_json()],
+            "pausedHeldInputCount": 1,
+        });
+        assert_eq!(worker_state_row_hold(&state), Some(published_row(3)));
+    }
+
+    #[test]
+    fn a_state_without_a_published_hold_projects_its_holds() {
+        let state = json!({
+            "sessionId": "older-worker",
+            "holds": [unattended_hold_json()],
+            "pausedHeldInputCount": 2,
+        });
+        let hold = worker_state_row_hold(&state).expect("the projected hold");
+        assert_eq!(
+            (hold.kind.as_str(), hold.key.as_str()),
+            ("unattended", "host-drain")
+        );
+        assert_eq!(hold.queue_depth, 2);
+    }
+
+    #[test]
+    fn a_null_or_unreadable_published_hold_is_no_hold() {
+        for hold in [json!(null), json!("x"), json!({"kind": 7})] {
+            let state = json!({
+                "sessionId": "unreadable-hold",
+                "hold": hold,
+                "holds": [unattended_hold_json()],
+                "pausedHeldInputCount": 1,
+            });
+            assert_eq!(worker_state_row_hold(&state), None, "{state}");
         }
     }
 
