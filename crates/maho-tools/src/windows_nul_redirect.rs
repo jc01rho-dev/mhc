@@ -26,8 +26,9 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
     // (`$(` or `<(`) whose closing `)` stays part of the word, so a `#` right after it is no comment;
     // a plain subshell's closing `)` ends a command, so a `#` right after it starts a comment.
     let mut paren_stack: Vec<bool> = Vec::new();
-    // Depth of `case … esac` constructs: their arm-terminating `)` closes no paren_stack entry.
-    let mut case_depth: usize = 0;
+    // `case … esac` nesting: each entry is the paren_stack length when the `case` began, so an arm
+    // `)` is only a terminator at exactly that depth; a `)` closing an inner `$(...)` pops normally.
+    let mut case_stacks: Vec<usize> = Vec::new();
     // Whether the most recently consumed `)` closed an expansion (meaningful only right after it).
     let mut last_close_was_expansion = false;
     let mut i = 0;
@@ -71,9 +72,13 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             i = end;
             continue;
         }
-        // Track arithmetic contexts before redirect handling. `$((` pushes one arithmetic marker;
-        // the two closing parens leave in one step below.
-        if ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') {
+        // Track arithmetic contexts before redirect handling. `$((` opens one arithmetic level;
+        // a nested `$((` / `((` opens another, and each `))` pair closes exactly one level.
+        if ch == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && chars.get(i + 2) == Some(&'(')
+            && arithmetic_depth == 0
+        {
             arithmetic_depth = 1;
             paren_stack.push(true);
             last_close_was_expansion = false;
@@ -81,7 +86,7 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             i += 3;
             continue;
         }
-        if ch == '(' && chars.get(i + 1) == Some(&'(') {
+        if ch == '(' && chars.get(i + 1) == Some(&'(') && arithmetic_depth == 0 {
             arithmetic_depth = 1;
             paren_stack.push(false);
             last_close_was_expansion = false;
@@ -96,6 +101,25 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
                 arithmetic_depth = 0;
                 let entry = paren_stack.pop().unwrap_or(false);
                 last_close_was_expansion = entry;
+                out.extend(&chars[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            if ch == '$'
+                && chars.get(i + 1) == Some(&'(')
+                && chars.get(i + 2) == Some(&'(')
+            {
+                arithmetic_depth += 1;
+                paren_stack.push(true);
+                last_close_was_expansion = false;
+                out.extend(&chars[i..i + 3]);
+                i += 3;
+                continue;
+            }
+            if ch == '(' && chars.get(i + 1) == Some(&'(') {
+                arithmetic_depth += 1;
+                paren_stack.push(false);
+                last_close_was_expansion = false;
                 out.extend(&chars[i..i + 2]);
                 i += 2;
                 continue;
@@ -116,13 +140,13 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             && at_word_start
             && chars.get(i + 4).is_some_and(|c| c.is_whitespace())
         {
-            case_depth += 1;
+            case_stacks.push(paren_stack.len());
             out.extend(chars[i..i + 4].iter());
             i += 4;
             continue;
         }
-        if word_at_i == "esac" && case_depth > 0 {
-            case_depth -= 1;
+        if word_at_i == "esac" && at_word_start && !case_stacks.is_empty() {
+            case_stacks.pop();
             out.extend(chars[i..i + 4].iter());
             i += 4;
             continue;
@@ -136,9 +160,9 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             i += 1;
             continue;
         }
-        if ch == ')' && case_depth > 0 {
-            // A `case` arm terminator: it closes no paren_stack entry, so an outer expansion's
-            // `)` further out still pops the right entry.
+        if ch == ')' && case_stacks.last() == Some(&paren_stack.len()) {
+            // A `case` arm terminator at the case's own paren depth: it closes no paren_stack entry,
+            // so an outer expansion's `)` further out still pops the right entry.
             last_close_was_expansion = false;
             out.push(ch);
             i += 1;
@@ -243,6 +267,16 @@ mod tests {
                 "echo $(case $x in a) true ;; esac) # 2>nul",
                 "echo $(case $x in a) true ;; esac) # 2>nul",
             ),
+            // A `$(...)` inside a case arm closes as an expansion even at case depth.
+            (
+                "case $x in a) echo $(pwd)#x 2>nul ;; esac",
+                "case $x in a) echo $(pwd)#x 2>/dev/null ;; esac",
+            ),
+            // A nested `$((...))` stays arithmetic until its own `))`; the outer `>` compares.
+            (
+                "echo $(( $((2)) > nul )) 2>nul",
+                "echo $(( $((2)) > nul )) 2>/dev/null",
+            ),
         ] {
             assert_eq!(map_windows_nul_redirects(command), expected, "{command:?}");
         }
@@ -268,6 +302,7 @@ mod tests {
             "cat <<EOF\n2>nul\nEOF",
             // Arithmetic and conditional contexts compare with `>`, they do not redirect.
             "echo $((a > nul))",
+            "echo $(( $((2)) > nul ))",,
             "((a > nul)) && echo yes",
             "[[ $a > nul ]] && echo yes",
         ] {
