@@ -450,9 +450,8 @@ async fn conduct_login(
             name: slot.name.clone(),
             signed_in_at: slot
                 .signed_in_at
-                .as_ref()
-                .and_then(|n| n.as_f64())
-                .unwrap_or(0.0),
+                .clone()
+                .unwrap_or_else(|| serde_json::Number::from(0)),
             display_name: slot.display_name.clone(),
         },
     )

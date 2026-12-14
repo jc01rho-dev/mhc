@@ -133,7 +133,7 @@ const ACCOUNT_LINK_FILE: &str = ".senpi-account.json";
 pub struct AccountDirLink {
     pub dir_id: String,
     pub name: String,
-    pub signed_in_at: f64,
+    pub signed_in_at: serde_json::Number,
     pub display_name: Option<String>,
 }
 
@@ -141,10 +141,32 @@ fn link_path(agent_dir: &Path, dir_id: &str) -> anyhow::Result<PathBuf> {
     Ok(account_dir_for(agent_dir, dir_id)?.join(ACCOUNT_LINK_FILE))
 }
 
+/// Writes `content` to a new private file beside `path` and renames it over `path`: a reader (another session, a
+/// concurrent backfill) sees the old record or the new one and never a truncated file, and the record always carries
+/// the new file's owner-only mode, whatever the old file's mode or kind was. A failed write leaves the old record in
+/// place and the temporary file is removed.
+fn replace_file_atomically(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "account record has no parent directory",
+        )
+    })?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(content)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 pub async fn write_account_link(agent_dir: &Path, link: &AccountDirLink) -> anyhow::Result<()> {
     let mut record = serde_json::Map::new();
     record.insert("name".into(), serde_json::Value::String(link.name.clone()));
-    record.insert("signedInAt".into(), serde_json::json!(link.signed_in_at));
+    record.insert(
+        "signedInAt".into(),
+        serde_json::Value::Number(link.signed_in_at.clone()),
+    );
     if let Some(display_name) = &link.display_name {
         record.insert(
             "displayName".into(),
@@ -154,22 +176,7 @@ pub async fn write_account_link(agent_dir: &Path, link: &AccountDirLink) -> anyh
     let path = link_path(agent_dir, &link.dir_id)?;
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let content = serde_json::to_string(&serde_json::Value::Object(record))? + "\n";
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?;
-            file.write_all(content.as_bytes())?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&path, content)?;
-        }
+        replace_file_atomically(&path, content.as_bytes())?;
         Ok(())
     })
     .await
@@ -180,7 +187,18 @@ fn parse_link(dir_id: &str, text: &str) -> Option<AccountDirLink> {
     let parsed: serde_json::Value = serde_json::from_str(text).ok()?;
     let object = parsed.as_object()?;
     let name = object.get("name")?.as_str()?.to_owned();
-    let signed_in_at = object.get("signedInAt")?.as_f64()?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    let serde_json::Value::Number(signed_in_at) = object.get("signedInAt")? else {
+        return None;
+    };
+    if !signed_in_at
+        .as_f64()
+        .is_some_and(|at| at.is_finite() && at >= 0.0)
+    {
+        return None;
+    }
     let display_name = object
         .get("displayName")
         .and_then(serde_json::Value::as_str)
@@ -188,13 +206,19 @@ fn parse_link(dir_id: &str, text: &str) -> Option<AccountDirLink> {
     Some(AccountDirLink {
         dir_id: dir_id.to_owned(),
         name,
-        signed_in_at,
+        signed_in_at: signed_in_at.clone(),
         display_name,
     })
 }
 
 async fn read_link(agent_dir: &Path, dir_id: &str) -> Option<AccountDirLink> {
     let path = link_path(agent_dir, dir_id).ok()?;
+    if !tokio::fs::symlink_metadata(&path)
+        .await
+        .is_ok_and(|metadata| metadata.file_type().is_file())
+    {
+        return None;
+    }
     let text = tokio::fs::read_to_string(path).await.ok()?;
     parse_link(dir_id, &text)
 }
@@ -271,9 +295,8 @@ pub async fn backfill_account_links(agent_dir: &Path, accounts: &[AccountSlot]) 
                 name: slot.name.clone(),
                 signed_in_at: slot
                     .signed_in_at
-                    .as_ref()
-                    .and_then(|n| n.as_f64())
-                    .unwrap_or(0.0),
+                    .clone()
+                    .unwrap_or_else(|| serde_json::Number::from(0)),
                 display_name: slot.display_name.clone(),
             },
         )
@@ -296,7 +319,8 @@ async fn read_account_links(agent_dir: &Path) -> Vec<AccountDirLink> {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if is_valid_account_dir_id(&name) {
+        if is_valid_account_dir_id(&name) && entry.file_type().await.is_ok_and(|kind| kind.is_dir())
+        {
             dir_ids.push(name);
         }
     }
@@ -308,6 +332,10 @@ async fn read_account_links(agent_dir: &Path) -> Vec<AccountDirLink> {
         }
     }
     links
+}
+
+fn signed_in_at_ms(link: &AccountDirLink) -> f64 {
+    link.signed_in_at.as_f64().unwrap_or(0.0)
 }
 
 fn newest_unreferenced(
@@ -328,8 +356,8 @@ fn newest_unreferenced(
         let replace = match by_name.get(&link.name) {
             None => true,
             Some(held) => {
-                link.signed_in_at > held.signed_in_at
-                    || (link.signed_in_at == held.signed_in_at && link.dir_id < held.dir_id)
+                let (at, held_at) = (signed_in_at_ms(link), signed_in_at_ms(held));
+                at > held_at || (at == held_at && link.dir_id < held.dir_id)
             }
         };
         if replace {
@@ -346,10 +374,7 @@ fn relinked_slot(slot: Option<&AccountSlot>, link: &AccountDirLink) -> AccountSl
         source: crate::accounts::AccountSource::Login,
         store: Some(AccountStore::ClaudeCli),
         dir_id: Some(link.dir_id.clone()),
-        signed_in_at: Some(
-            serde_json::Number::from_f64(link.signed_in_at)
-                .unwrap_or_else(|| serde_json::Number::from(0)),
-        ),
+        signed_in_at: Some(link.signed_in_at.clone()),
         model_blocks: slot.and_then(|s| s.model_blocks.clone()),
         ..Default::default()
     }
@@ -387,6 +412,22 @@ fn relink_account_dirs(
     (accounts, true)
 }
 
+/// The accounts after the re-link and whether it changed any: the one core both entry points below share.
+async fn relink_stored_slots(
+    agent_dir: &Path,
+    accounts: Vec<AccountSlot>,
+) -> (Vec<AccountSlot>, bool) {
+    let signed_out = accounts.iter().any(|slot| {
+        slot.is_claude_cli()
+            && slot.sign_in_required == Some(SignInRequiredReason::LegacySignInRetired)
+    });
+    if !signed_out {
+        return (accounts, false);
+    }
+    let links = read_account_links(agent_dir).await;
+    relink_account_dirs(accounts, &links)
+}
+
 /// Undoes a stale writer's drop (senpi#5594). Only an engine from before senpi#4436 writes a token slot, and the load
 /// seam signs every such slot out as `legacy_sign_in_retired`; while one is left, the dirs that write left unreferenced
 /// take their accounts back. The marker is in auth.json, so the re-link still runs when the load that signed the slots
@@ -396,16 +437,7 @@ pub async fn relink_after_stale_write(
     agent_dir: &Path,
     accounts: Vec<AccountSlot>,
 ) -> Vec<AccountSlot> {
-    let signed_out = accounts.iter().any(|slot| {
-        slot.is_claude_cli()
-            && slot.sign_in_required == Some(SignInRequiredReason::LegacySignInRetired)
-    });
-    if !signed_out {
-        return accounts;
-    }
-    let links = read_account_links(agent_dir).await;
-    let (accounts, _changed) = relink_account_dirs(accounts, &links);
-    accounts
+    relink_stored_slots(agent_dir, accounts).await.0
 }
 
 /// Credential-level relink (senpi#5594): when a stale legacy writer dropped CLI account refs,
@@ -415,15 +447,7 @@ pub async fn relink_credential_after_stale_write(
     credential: &maho_ai::auth::types::OAuthCredential,
 ) -> anyhow::Result<Option<maho_ai::auth::types::OAuthCredential>> {
     let accounts = crate::accounts::stored_slots(credential)?;
-    let signed_out = accounts.iter().any(|slot| {
-        slot.is_claude_cli()
-            && slot.sign_in_required == Some(SignInRequiredReason::LegacySignInRetired)
-    });
-    if !signed_out {
-        return Ok(None);
-    }
-    let links = read_account_links(agent_dir).await;
-    let (accounts, changed) = relink_account_dirs(accounts, &links);
+    let (accounts, changed) = relink_stored_slots(agent_dir, accounts).await;
     if !changed {
         return Ok(None);
     }
@@ -689,6 +713,41 @@ mod relink_tests {
         std::fs::create_dir_all(&dir).unwrap();
     }
 
+    const MAIN_DIR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const WORK_DIR: &str = "0123456789abcdef0123456789abcdef";
+    const SECOND_DIR: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn marked(name: &str, dir_id: &str) -> AccountSlot {
+        cli_slot(
+            name,
+            dir_id,
+            Some(SignInRequiredReason::LegacySignInRetired),
+        )
+    }
+
+    fn dir_link(dir_id: &str, name: &str, signed_in_at: u64) -> AccountDirLink {
+        AccountDirLink {
+            dir_id: dir_id.into(),
+            name: name.into(),
+            signed_in_at: serde_json::Number::from(signed_in_at),
+            display_name: None,
+        }
+    }
+
+    async fn record_dir(agent: &Path, link: &AccountDirLink) {
+        write_dir(agent, &link.dir_id);
+        write_account_link(agent, link).await.unwrap();
+    }
+
+    async fn relinked(agent: &Path, accounts: Vec<AccountSlot>) -> Option<Vec<AccountSlot>> {
+        let credential =
+            empty_credential().with_extra("accounts", serde_json::to_value(accounts).unwrap());
+        relink_credential_after_stale_write(agent, &credential)
+            .await
+            .unwrap()
+            .map(|repaired| stored_slots(&repaired).unwrap())
+    }
+
     #[tokio::test]
     async fn stale_legacy_writer_drop_relinks_unreferenced_dir() {
         let tmp = tempfile::tempdir().unwrap();
@@ -700,7 +759,7 @@ mod relink_tests {
             &AccountDirLink {
                 dir_id: dir_id.into(),
                 name: "work".into(),
-                signed_in_at: 5.0,
+                signed_in_at: serde_json::Number::from(5),
                 display_name: Some("Work".into()),
             },
         )
@@ -737,7 +796,7 @@ mod relink_tests {
             &AccountDirLink {
                 dir_id: dir_id.into(),
                 name: "work".into(),
-                signed_in_at: 5.0,
+                signed_in_at: serde_json::Number::from(5),
                 display_name: None,
             },
         )
@@ -764,5 +823,225 @@ mod relink_tests {
         assert!(unrecorded.is_empty());
         let link = read_link(agent, dir_id).await.expect("link written");
         assert_eq!(link.name, "work");
+    }
+
+    #[tokio::test]
+    async fn a_lost_second_account_is_appended_from_its_dir_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        record_dir(agent, &dir_link(SECOND_DIR, "second", 7)).await;
+        let slots = relinked(agent, vec![marked("main", MAIN_DIR)])
+            .await
+            .expect("must append");
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].dir_id.as_deref(), Some(MAIN_DIR));
+        assert_eq!(
+            slots[0].sign_in_required,
+            Some(SignInRequiredReason::LegacySignInRetired)
+        );
+        assert_eq!(slots[1].name, "second");
+        assert_eq!(slots[1].dir_id.as_deref(), Some(SECOND_DIR));
+        assert!(slots[1].is_claude_cli());
+        assert!(slots[1].sign_in_required.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_signed_out_slot_points_at_its_dir_again_and_keeps_its_model_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        let mut recorded = dir_link(WORK_DIR, "work", 9);
+        recorded.display_name = Some("Work".into());
+        record_dir(agent, &recorded).await;
+        let mut stale = marked("work", MAIN_DIR);
+        stale.display_name = Some("Older label".into());
+        stale.model_blocks = Some(
+            [(
+                "opus".to_owned(),
+                crate::model_blocks::ModelBlock {
+                    blocked_until: 60_000.0,
+                },
+            )]
+            .into(),
+        );
+        let slots = relinked(agent, vec![stale]).await.expect("must relink");
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].dir_id.as_deref(), Some(WORK_DIR));
+        assert_eq!(slots[0].display_name.as_deref(), Some("Work"));
+        assert!(slots[0].sign_in_required.is_none());
+        assert_eq!(
+            slots[0]
+                .model_blocks
+                .as_ref()
+                .and_then(|blocks| blocks.get("opus"))
+                .map(|block| block.blocked_until),
+            Some(60_000.0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_healthy_slot_of_the_same_name_keeps_its_own_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        record_dir(agent, &dir_link(SECOND_DIR, "work", 99)).await;
+        let healthy = cli_slot("work", MAIN_DIR, None);
+        assert!(
+            relinked(agent, vec![healthy, marked("old", WORK_DIR)])
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_newest_sign_in_wins_among_dirs_recording_one_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        let (older, tied_low, tied_high) = ("1".repeat(32), "2".repeat(32), "3".repeat(32));
+        record_dir(agent, &dir_link(&older, "work", 5)).await;
+        record_dir(agent, &dir_link(&tied_high, "work", 9)).await;
+        record_dir(agent, &dir_link(&tied_low, "work", 9)).await;
+        let slots = relinked(agent, vec![marked("work", MAIN_DIR)])
+            .await
+            .expect("must relink");
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].dir_id.as_deref(), Some(tied_low.as_str()));
+    }
+
+    #[tokio::test]
+    async fn signed_in_at_stays_an_integer_in_the_record_and_the_relinked_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        let at = serde_json::Number::from(1_764_000_000_000_u64);
+        let mut recorded = dir_link(WORK_DIR, "work", 0);
+        recorded.signed_in_at = at.clone();
+        record_dir(agent, &recorded).await;
+        let text = std::fs::read_to_string(link_path(agent, WORK_DIR).unwrap()).unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(stored["signedInAt"].as_u64(), Some(1_764_000_000_000));
+        assert_eq!(read_link(agent, WORK_DIR).await.unwrap().signed_in_at, at);
+        let slots = relinked(agent, vec![marked("work", MAIN_DIR)])
+            .await
+            .expect("must relink");
+        assert_eq!(slots[0].signed_in_at, Some(at));
+    }
+
+    #[tokio::test]
+    async fn a_rename_rewrites_only_the_record_of_the_matching_claude_cli_slot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        let mut recorded = dir_link(WORK_DIR, "work", 5);
+        recorded.display_name = Some("Old".into());
+        record_dir(agent, &recorded).await;
+        let renamed = |display_name: Option<&str>| AccountSlot {
+            display_name: display_name.map(str::to_owned),
+            ..cli_slot("work", WORK_DIR, None)
+        };
+
+        rename_account_link(agent, Some(&renamed(Some("New"))))
+            .await
+            .unwrap();
+        let after = read_link(agent, WORK_DIR).await.unwrap();
+        assert_eq!(after.display_name.as_deref(), Some("New"));
+        assert_eq!(after.signed_in_at, recorded.signed_in_at);
+
+        rename_account_link(agent, Some(&renamed(None)))
+            .await
+            .unwrap();
+        assert_eq!(read_link(agent, WORK_DIR).await.unwrap().display_name, None);
+
+        let mut other_account = renamed(Some("Other"));
+        other_account.name = "other".into();
+        let mut token_slot = renamed(Some("Token"));
+        token_slot.store = None;
+        for slot in [Some(&other_account), Some(&token_slot), None] {
+            rename_account_link(agent, slot).await.unwrap();
+        }
+        assert_eq!(read_link(agent, WORK_DIR).await.unwrap().display_name, None);
+
+        write_dir(agent, SECOND_DIR);
+        let unrecorded = AccountSlot {
+            display_name: Some("X".into()),
+            ..cli_slot("work", SECOND_DIR, None)
+        };
+        rename_account_link(agent, Some(&unrecorded)).await.unwrap();
+        assert!(read_link(agent, SECOND_DIR).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn relink_after_stale_write_repairs_only_behind_the_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        record_dir(agent, &dir_link(WORK_DIR, "work", 5)).await;
+        let healthy = vec![cli_slot("other", MAIN_DIR, None)];
+        assert_eq!(
+            relink_after_stale_write(agent, healthy.clone()).await,
+            healthy
+        );
+        let repaired = relink_after_stale_write(agent, vec![marked("work", MAIN_DIR)]).await;
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].dir_id.as_deref(), Some(WORK_DIR));
+    }
+
+    #[test]
+    fn a_record_without_a_usable_name_or_sign_in_time_is_not_read() {
+        let parse = |text: &str| parse_link(WORK_DIR, text);
+        assert!(parse(r#"{"name":"work","signedInAt":5}"#).is_some());
+        assert!(parse(r#"{"name":"  ","signedInAt":5}"#).is_none());
+        assert!(parse(r#"{"name":"work","signedInAt":-1}"#).is_none());
+        assert!(parse(r#"{"name":"work","signedInAt":"5"}"#).is_none());
+        assert!(parse(r#"{"name":"work"}"#).is_none());
+        assert!(parse(r#"{"name":"wo"#).is_none());
+        assert!(parse("").is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_record_or_account_dir_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        let record_elsewhere = tmp.path().join("elsewhere.json");
+        std::fs::write(&record_elsewhere, r#"{"name":"work","signedInAt":5}"#).unwrap();
+        write_dir(agent, WORK_DIR);
+        std::os::unix::fs::symlink(&record_elsewhere, link_path(agent, WORK_DIR).unwrap()).unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            target.join(ACCOUNT_LINK_FILE),
+            r#"{"name":"second","signedInAt":5}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&target, account_dir_for(agent, SECOND_DIR).unwrap()).unwrap();
+        assert!(read_link(agent, WORK_DIR).await.is_none());
+        assert!(read_account_links(agent).await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewriting_a_record_replaces_it_whole_with_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let agent = tmp.path();
+        write_dir(agent, WORK_DIR);
+        let path = link_path(agent, WORK_DIR).unwrap();
+        std::fs::write(&path, "stale").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_account_link(agent, &dir_link(WORK_DIR, "work", 5))
+            .await
+            .unwrap();
+        write_account_link(agent, &dir_link(WORK_DIR, "work", 6))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            read_link(agent, WORK_DIR).await.unwrap().signed_in_at,
+            serde_json::Number::from(6)
+        );
+        let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [std::ffi::OsString::from(ACCOUNT_LINK_FILE)]);
     }
 }
