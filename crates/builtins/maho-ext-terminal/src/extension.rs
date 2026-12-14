@@ -786,6 +786,7 @@ impl Extension for TerminalExtension {
             Mutex<Option<Arc<Mutex<crate::monitor_registry::MonitorRegistry>>>>,
         > = Arc::new(Mutex::new(None));
         let replay_backgrounds = backgrounds.clone();
+        let replay_monitor_registry_for_handler = replay_monitor_registry.clone();
         api.events.on_native::<std::sync::Arc<
             std::sync::Mutex<
                 Option<std::sync::Arc<dyn Fn(&str, &maho_ext_api::JsonValue) + Send + Sync>>,
@@ -800,7 +801,7 @@ impl Extension for TerminalExtension {
                 else {
                     return;
                 };
-                let monitors = replay_monitor_registry
+                let monitors = replay_monitor_registry_for_handler
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
