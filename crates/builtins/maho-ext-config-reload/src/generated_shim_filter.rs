@@ -1,4 +1,4 @@
-use maho_core::generated_shim_banner::has_generated_shim_banner;
+use maho_core::generated_shim_banner::is_generated_shim;
 use std::path::{Component, Path, PathBuf};
 
 /// The global builtin defaults (`maho-cli`'s `extension_registry::GLOBAL_DEFAULT_EXTENSION_IDS`, which this
@@ -45,7 +45,7 @@ pub fn exclude_generated_extension_shims(paths: &[PathBuf], agent_dir: &Path) ->
             !(inside
                 && (is_removed_global_default_shim(path)
                     || std::fs::read_to_string(path)
-                        .is_ok_and(|content| has_generated_shim_banner(&content))))
+                        .is_ok_and(|content| is_generated_shim(&content))))
         })
         .cloned()
         .collect()
