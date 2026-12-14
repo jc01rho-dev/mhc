@@ -22439,12 +22439,10 @@ fn gated_tool_end_session() -> (
     AgentSession,
     tokio::sync::oneshot::Receiver<()>,
     tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    let (fired_tx, fired_rx) = tokio::sync::oneshot::channel::<()>();
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
     assistant.stop_reason = StopReason::ToolUse;
     assistant.content = vec![maho_ai::types::ContentBlock::ToolCall(
@@ -22476,7 +22474,6 @@ fn gated_tool_end_session() -> (
     let marker_session = session.weak_accessor();
     let started = std::sync::Arc::new(std::sync::Mutex::new(Some(started_tx)));
     let release = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
-    let fired = std::sync::Arc::new(std::sync::Mutex::new(Some(fired_tx)));
     let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     struct FiredOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
     impl Drop for FiredOnDrop {
@@ -22490,7 +22487,6 @@ fn gated_tool_end_session() -> (
         vec![Arc::new(move |_, _| {
             let started = started.lock().expect("started").take();
             let release = release.lock().expect("release").take();
-            let fired = fired.lock().expect("fired").take();
             let session = marker_session.clone();
             let on_drop = FiredOnDrop(std::sync::Arc::clone(&handler_dropped));
             Box::pin(async move {
@@ -22506,9 +22502,6 @@ fn gated_tool_end_session() -> (
                         manager.append_custom("marker", None);
                     });
                 }
-                if let Some(fired) = fired {
-                    let _ = fired.send(());
-                }
                 Ok(maho_ext_api::EventResult::None)
             })
         })],
@@ -22523,12 +22516,12 @@ fn gated_tool_end_session() -> (
     futures::executor::block_on(async move {
         bound.set_extension_runner(runner).await;
     });
-    (session, started_rx, release_tx, fired_rx, dropped)
+    (session, started_rx, release_tx, dropped)
 }
 
 #[tokio::test(start_paused = true)]
 async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
-    let (session, started_rx, release_tx, _fired_rx, _dropped) = gated_tool_end_session();
+    let (session, started_rx, release_tx, _dropped) = gated_tool_end_session();
     let pending = session.extension_runner_snapshot();
     let prompt_session = session.clone();
     let prompt =
@@ -22546,8 +22539,8 @@ async fn tool_end_handler_settles_before_the_terminal_lifecycle_record() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn tool_end_handler_past_the_settle_deadline_still_writes_the_record() {
-    let (session, started_rx, release_tx, _fired_rx, handler_dropped) = gated_tool_end_session();
+async fn tool_end_handler_left_running_does_not_hold_back_the_terminal_record() {
+    let (session, started_rx, release_tx, handler_dropped) = gated_tool_end_session();
     let prompt_session = session.clone();
     let prompt =
         tokio::spawn(async move { prompt_session.prompt("input", Default::default()).await });

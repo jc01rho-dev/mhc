@@ -825,7 +825,8 @@ async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
     registry.dispose().await.unwrap();
 }
 
-/// senpi#8310: await_connected rejects with the connection's own error on a terminal state instead of waiting.
+/// senpi#8310: a wait armed on a connection that is not connected yet rejects with the connection's own error
+/// once it reaches a terminal state. The server is a cached lazy one, so no real connect races the transition.
 #[tokio::test]
 async fn await_connected_rejects_on_a_terminal_state() {
     let root = tempfile::tempdir().unwrap();
@@ -834,7 +835,8 @@ async fn await_connected_rejects_on_a_terminal_state() {
         registry.clone(),
         1,
     )));
-    let declaration = declaration("fx", root.path(), &["--tools", "1"]);
+    let declaration = declaration("fx", root.path(), &[]);
+    seed_cache(root.path(), "fx", &declaration);
     handle
         .lock()
         .await
@@ -847,13 +849,19 @@ async fn await_connected_rejects_on_a_terminal_state() {
         )
         .await
         .unwrap();
+    let entry = handle.lock().await.connections["fx"].entry.clone();
+    let connection = entry.lock().await.connection.clone();
+    assert_eq!(connection.state(), ServerConnectionState::Idle);
     let waiting_handle = Arc::clone(&handle);
     let waiting = tokio::spawn(async move {
         let service = waiting_handle.lock().await;
         service.await_connected("fx").await
     });
-    let entry = handle.lock().await.connections["fx"].entry.clone();
-    let connection = entry.lock().await.connection.clone();
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "an idle connection must not settle the wait"
+    );
     let error = maho_ext_mcp::errors::McpError::new(
         maho_ext_mcp::errors::McpErrorKind::Connect,
         "synthetic auth refusal",
@@ -867,6 +875,8 @@ async fn await_connected_rejects_on_a_terminal_state() {
     assert!(message.contains("fx"), "{message}");
     assert!(message.contains("NeedsAuth"), "{message}");
     assert!(message.contains("synthetic auth refusal"), "{message}");
+    handle.lock().await.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
 }
 
 /// senpi#8310: a connection that was never attached settles the wait with an error instead of parking it.

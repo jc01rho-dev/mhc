@@ -259,7 +259,8 @@ pub fn authorize_skill_path(
     let canonical = match std::fs::canonicalize(path) {
         Ok(c) => c,
         Err(error) => {
-            // A directory walk keeps going past an error that is not a blocked link, so only a file read narrows it.
+            // A file read classifies the failure like any other read. A directory is a load error (the walk
+            // keeps going past it) only when the path is gone or unreadable, and a blocked link otherwise.
             if !directory {
                 return Err(read_failure(&error, path, Path::new("unresolvable target")));
             }
