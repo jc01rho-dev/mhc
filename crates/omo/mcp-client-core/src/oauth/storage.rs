@@ -186,6 +186,9 @@ pub fn import_omo_token(
         code_verifier: None,
         resource: None,
         expires_at: token.expires_at.map(|seconds| seconds * 1000.0),
+        // The original store records only the absolute expiry, so the lifetime the refresh leeway is derived from
+        // (senpi#7859) is unknown for an imported token: it gets the unknown-lifetime leeway.
+        obtained_at: None,
         issuer: token.issuer,
         extra,
     };

@@ -26,7 +26,7 @@ use crate::thread::control::relay_session_host::{
 };
 use crate::thread::control::session_host::{OPEN_SESSION_FORK, opened_thread};
 use crate::thread::host_view::ThreadHostSession;
-use crate::thread::initial_skills::INITIAL_SKILLS_CONTEXT_KEY;
+use crate::thread::opened_by::open_context;
 use crate::thread::remote::address_book::relay_address_entry;
 use crate::thread::remote::attach_pool::{AttachTransport, AttachedClient};
 use crate::thread::remote::lookup_gate::{LookupGate, LookupStart};
@@ -1193,17 +1193,30 @@ fn launch_from_open_rpc(rpc: &Value) -> Value {
             launch.insert(target.to_owned(), val.clone());
         }
     }
+    let names: Vec<String> = obj
+        .get("initialSkills")
+        .and_then(Value::as_array)
+        .filter(|skills| !skills.is_empty())
+        .map(|skills| {
+            skills
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        })
+        .unwrap_or_default();
+    let opened_by = obj.get("openedBy").and_then(|value| {
+        let thread = value.get("thread")?.as_str()?;
+        let device = value.get("device")?.as_str()?;
+        (!thread.is_empty() && !device.is_empty()).then(|| crate::thread::opened_by::OpenedBy {
+            thread: thread.to_owned(),
+            device: device.to_owned(),
+        })
+    });
     if !launch.contains_key("context")
-        && let Some(skills) = obj
-            .get("initialSkills")
-            .and_then(Value::as_array)
-            .filter(|skills| !skills.is_empty())
+        && let Some(context) = open_context(Some(&names), opened_by.as_ref(), obj.get("metadata"))
     {
-        let encoded = serde_json::to_string(skills).unwrap_or_default();
-        launch.insert(
-            "context".to_owned(),
-            json!({ INITIAL_SKILLS_CONTEXT_KEY: encoded }),
-        );
+        launch.insert("context".to_owned(), context);
     }
     Value::Object(launch)
 }
@@ -1237,12 +1250,12 @@ pub fn launch_of(request: &SessionOpenRequest) -> Value {
     if let Some(name) = request.name.as_deref().filter(|name| !name.is_empty()) {
         launch.insert("name".to_owned(), json!(name));
     }
-    if !request.initial_skills.is_empty() {
-        let encoded = serde_json::to_string(&request.initial_skills).unwrap_or_default();
-        launch.insert(
-            "context".to_owned(),
-            json!({ INITIAL_SKILLS_CONTEXT_KEY: encoded }),
-        );
+    if let Some(context) = open_context(
+        Some(&request.initial_skills),
+        request.opened_by.as_ref(),
+        request.metadata.as_ref(),
+    ) {
+        launch.insert("context".to_owned(), context);
     }
     Value::Object(launch)
 }
@@ -1566,6 +1579,7 @@ impl AttachTransport for AgentdFollowPort {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thread::initial_skills::INITIAL_SKILLS_CONTEXT_KEY;
 
     fn session(state: &str) -> Value {
         json!({
@@ -1780,6 +1794,48 @@ mod tests {
                 "spawned_by": { "taskId": "t1" },
                 "env": { "FOO": "bar" },
             })
+        );
+    }
+
+    #[test]
+    fn an_open_without_initial_skills_still_carries_opened_by_and_metadata_into_context() {
+        // No initialSkills: the open context is still built, so opened_by and metadata survive the mapping.
+        let launch = launch_from_open_rpc(&json!({
+            "type": "open_session",
+            "cwd": "/work/app",
+            "openedBy": { "thread": "lead", "device": "dev-a" },
+            "metadata": { "role": "qa" },
+        }));
+        assert_eq!(
+            launch["context"],
+            json!({
+                crate::thread::opened_by::OPENED_BY_CONTEXT_KEY:
+                    json!({ "thread": "lead", "device": "dev-a" }).to_string(),
+                crate::thread::opened_by::METADATA_CONTEXT_KEY:
+                    json!({ "role": "qa" }).to_string(),
+            })
+        );
+
+        // With initialSkills the same fields ride along in the same context.
+        let launch = launch_from_open_rpc(&json!({
+            "type": "open_session",
+            "cwd": "/work/app",
+            "initialSkills": ["programming"],
+            "openedBy": { "thread": "lead", "device": "dev-a" },
+            "metadata": { "role": "qa" },
+        }));
+        let context = &launch["context"];
+        assert_eq!(
+            context[crate::thread::initial_skills::INITIAL_SKILLS_CONTEXT_KEY],
+            json!("[\"programming\"]")
+        );
+        assert_eq!(
+            context[crate::thread::opened_by::OPENED_BY_CONTEXT_KEY],
+            json!(json!({ "thread": "lead", "device": "dev-a" }).to_string())
+        );
+        assert_eq!(
+            context[crate::thread::opened_by::METADATA_CONTEXT_KEY],
+            json!(json!({ "role": "qa" }).to_string())
         );
     }
 

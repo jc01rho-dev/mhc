@@ -25,6 +25,9 @@ pub enum HoldKind {
     SessionHold,
     RunFence,
     InheritedHold,
+    /// The session's history, not its newest input, is what the model's provider refuses (senpi#8003). It holds
+    /// automatic turns only: a person's input, Stop and a model switch stay open.
+    BlockedByHistory,
 }
 
 impl HoldKind {
@@ -34,6 +37,7 @@ impl HoldKind {
             Self::SessionHold => "session_hold",
             Self::RunFence => "run_fence",
             Self::InheritedHold => "inherited_hold",
+            Self::BlockedByHistory => "blocked_by_history",
         }
     }
 
@@ -43,6 +47,7 @@ impl HoldKind {
             "session_hold" => Some(Self::SessionHold),
             "run_fence" => Some(Self::RunFence),
             "inherited_hold" => Some(Self::InheritedHold),
+            "blocked_by_history" => Some(Self::BlockedByHistory),
             _ => None,
         }
     }
@@ -396,12 +401,38 @@ impl EngineTurnHold {
     }
 
     pub fn add_hold(&mut self, kind: HoldKind, key: Option<&str>, data: Option<Value>) {
+        self.add_hold_with(kind, key, data, false);
+    }
+
+    /// Replaces a hold already held in place, with no `session_paused` announced (an inherited hold a parent's newer
+    /// pause raised, senpi#3944): the session never stops being held, and the hold keeps the moment it started. A key
+    /// that is not held yet falls through to `add_hold`, so the raised seq is announced as any new hold's is.
+    pub fn raise_hold(&mut self, kind: HoldKind, key: Option<&str>, data: Option<Value>) {
+        self.add_hold_with(kind, key, data, true);
+    }
+
+    fn add_hold_with(
+        &mut self,
+        kind: HoldKind,
+        key: Option<&str>,
+        data: Option<Value>,
+        raise: bool,
+    ) {
         let key = key.unwrap_or(kind.as_str()).to_owned();
-        if self.records.iter().any(|(existing, _)| *existing == key) {
+        let current = self
+            .records
+            .iter()
+            .find(|(existing, _)| *existing == key)
+            .map(|(_, hold)| hold.since.clone());
+        if current.is_some() && !raise {
             return;
         }
-        let at = now_iso();
+        // A raise is a replacement: `replace` below announces nothing and keeps `since`. A key that is not held yet is
+        // an ordinary add (senpi#6900).
+        let replace = raise && current.is_some();
+        let at = current.unwrap_or_else(now_iso);
         self.pause_seq += 1;
+        self.remove_record(&key);
         self.records.push((
             key.clone(),
             SessionHold {
@@ -425,8 +456,11 @@ impl EngineTurnHold {
         };
         // A run fence alone does not pause the session, so it emits no `session_paused` (senpi#3811). Any other hold
         // announces its seq, even while already paused: Resume quotes that seq, so an unannounced one could never be
-        // released (senpi#6900).
-        if kind != HoldKind::RunFence && self.is_held() {
+        // released (senpi#6900). A raised hold emits no `session_paused` (the session never stopped being held,
+        // senpi#3944) but does not move `announced_seq` either: `is_current_pause_seq` accepts any seq from the last
+        // announced one up to `pause_seq`, so a Resume quoting the seq the client last heard still releases, and one
+        // quoting the raised seq does too.
+        if kind != HoldKind::RunFence && !replace && self.is_held() {
             self.announced_seq = self.pause_seq;
             self.pause_open = true;
             (self.emit)(SessionHoldEvent::SessionPaused {
@@ -502,10 +536,13 @@ impl EngineTurnHold {
         let receipts = self
             .notices
             .note_items(self.pause_seq, items, stopped, append)?;
-        for receipt in &receipts {
+        // Each item's event counts up to its own item, as its stored notice does (senpi#3944), not the batch's total.
+        let last = self.notice_count();
+        let before = last.saturating_sub(receipts.len());
+        for (index, receipt) in receipts.iter().enumerate() {
             (self.emit)(SessionHoldEvent::SessionNotice {
                 notice_ids: vec![receipt.notice_id.clone()],
-                notice_count: self.notice_count(),
+                notice_count: before + index + 1,
                 disposition: "notice_persisted",
             });
         }
@@ -835,5 +872,98 @@ mod tests {
             EngineTurnHoldHistory::from_entries(&entries).entries.len(),
             2
         );
+    }
+
+    /// senpi#3944 (ledger row 122): a raised hold bumps `pause_seq` but announces nothing. A Resume quoting the seq the
+    /// client last heard still counts as current (senpi#6900 invariant), and so does one quoting the raised seq: neither
+    /// is stuck `stale`, so a raised inherited hold can always be released.
+    #[test]
+    fn a_resume_quoting_the_seq_before_a_raise_still_releases() {
+        let (mut hold, _, _, _) = harness(&[], false, false);
+        // Two adds: the second, while held, announces its seq.
+        hold.add_hold(HoldKind::Unattended, None, None);
+        hold.add_hold(HoldKind::InheritedHold, Some("inherited_hold"), None);
+        let announced = hold.current_pause_seq();
+        assert!(hold.is_current_pause_seq(announced));
+        // The parent paused again: its hold is raised in place, not added.
+        hold.raise_hold(
+            HoldKind::InheritedHold,
+            Some("inherited_hold"),
+            Some(json!({"highWater": 2})),
+        );
+        let raised = hold.current_pause_seq();
+        assert!(raised > announced, "the raise bumps the seq");
+        assert!(
+            hold.is_current_pause_seq(announced),
+            "the last announced seq still releases"
+        );
+        assert!(
+            hold.is_current_pause_seq(raised),
+            "the raised seq releases too"
+        );
+        assert!(
+            !hold.is_current_pause_seq(announced.saturating_sub(1)) || announced == 0,
+            "older is stale"
+        );
+    }
+
+    /// A key that is not held yet takes the ordinary add path, announcing its seq (senpi#6900): a raise can never
+    /// leave a hold whose seq was never announced.
+    #[test]
+    fn raising_a_key_that_is_not_held_announces_its_seq() {
+        let (mut hold, _, _, events) = harness(&[], false, false);
+        assert!(!hold.held());
+        hold.raise_hold(HoldKind::InheritedHold, Some("inherited_hold"), None);
+        assert!(hold.held());
+        let announced = events
+            .lock()
+            .map(|events| {
+                events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SessionHoldEvent::SessionPaused { pause_seq, .. } => Some(*pause_seq),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert_eq!(announced, vec![hold.current_pause_seq()]);
+    }
+
+    /// senpi test/suite/regressions/3944-run-hold-followups.test.ts item 1: each per-item notice event reports the count
+    /// after its own item, as the stored notice does, not the batch's total.
+    #[test]
+    fn itemized_notice_counts_run_up_to_each_own_item() {
+        let (mut hold, _, _, events) = harness(&[], false, false);
+        hold.add_hold(HoldKind::SessionHold, None, None);
+        let message = json!({"role": "custom", "customType": "test", "content": "x", "display": false, "timestamp": 1});
+        let before = events.lock().map(|e| e.len()).unwrap_or_default();
+        let items: Vec<HeldItem> = ["a", "b", "c"]
+            .into_iter()
+            .map(|item_id| HeldItem {
+                source: "dag".into(),
+                message: message.clone(),
+                item_id: item_id.into(),
+                run_ref: None,
+            })
+            .collect();
+
+        hold.note_items(&items, |_| Ok("entry".into()))
+            .expect("written");
+
+        let counts: Vec<usize> = events
+            .lock()
+            .map(|events| {
+                events
+                    .iter()
+                    .skip(before)
+                    .filter_map(|event| match event {
+                        SessionHoldEvent::SessionNotice { notice_count, .. } => Some(*notice_count),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(counts, vec![1, 2, 3]);
     }
 }

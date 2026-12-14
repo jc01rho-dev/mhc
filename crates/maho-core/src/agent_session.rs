@@ -427,6 +427,15 @@ pub struct PromptOptions {
     pub thinking_level: Option<ThinkingLevel>,
     pub source: Option<InputSource>,
     pub signal: Option<maho_ai::utils::abort::AbortSignal>,
+    /// Cancels this prompt's *preflight* only (senpi#8061): a draining RPC host abandons a prompt whose preparation
+    /// outlived the handoff grace. Unlike `signal` it never aborts the session, so a turn that already started and
+    /// other work on the same session are untouched.
+    pub preflight_abort: Option<maho_ai::utils::abort::AbortSignal>,
+    /// Claims the right to start this prompt's turn (senpi#8061): the last step before the turn starts asks it, once.
+    /// `false` means the preflight was abandoned first, so the prompt fails as abandoned and no turn starts; `true`
+    /// means the start won, and an abandonment arriving afterwards finds nothing to cut short. The caller that
+    /// abandons and the session that starts therefore never both act on one prompt.
+    pub preflight_claim: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub prompt_admitted: Option<Arc<dyn Fn(PromptDisposition) + Send + Sync>>,
     pub session_title_prompt: Option<SessionTitlePrompt>,
     /// Internal: the caller already reported this input to `on_human_input_admitted`.
@@ -552,16 +561,16 @@ pub struct CompactionExecutionError {
 
 /// senpi `OVERFLOW_RECOVERY_RUNGS`: compact-and-retry attempts per overflow episode; the second keeps no recent tail.
 const OVERFLOW_RECOVERY_RUNGS: u8 = 2;
-/// Terminal message when a pre-output refusal persists after the compact-and-retry rungs and no
-/// refusal fallback is configured.
-pub const REFUSAL_RECOVERY_FAILED_MESSAGE: &str = "The provider's safety classifier still refused after compacting the conversation. Start a new session or rephrase the request.";
-
 /// senpi `OVERFLOW_RECOVERY_EXHAUSTED_MESSAGE`: terminal message after both compact-and-retry rungs still overflow.
 pub const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after two compact-and-retry attempts. Try reducing context or switching to a larger-context model.";
 
 /// senpi `_promptAgent`: the refusal of an automatic turn after an interrupted run.
 pub const INTERRUPTED_RUN_REFUSAL: &str =
     "The previous run was interrupted. Human input or Resume is required before another turn.";
+
+/// The refusal a prompt returns when a draining host abandoned its preflight (senpi#8061): nothing was recorded and
+/// the turn never started, so the client sends it again to the successor.
+pub const PREFLIGHT_ABANDONED_REFUSAL: &str = "The host handed this session off before the prompt's preflight finished. Nothing was recorded; send it again.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequiredCompactionError;
@@ -1312,6 +1321,10 @@ pub struct AgentSessionInner {
     /// outgoing `session_shutdown` handlers and before its extension runtime is invalidated.
     before_session_replace: Mutex<Vec<(u64, BeforeSessionReplaceListener)>>,
     next_before_session_replace: AtomicU64,
+    /// senpi `setAfterSessionSwap`: runs in the same step as an in-place replacement makes the next session current.
+    after_session_swap: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// The in-place replacements (new, switch, import, fork) this session went through.
+    session_replacements: AtomicU64,
     settled_delivery: Mutex<crate::agent_settled_delivery::AgentSettledDelivery>,
     user_abort_generation: AtomicU64,
     monitor_generation: AtomicU64,
@@ -1321,6 +1334,9 @@ pub struct AgentSessionInner {
     request_shape_recovery: Mutex<crate::retry_fallback::request_shape::RequestShapeRecovery>,
     /// senpi `_engineTurnHold`: the durable hold ledger. Lock order: hold, then `engine_turn_input`.
     engine_turn_hold: Arc<Mutex<crate::engine_turn_hold::EngineTurnHold>>,
+    /// senpi `_policyRefusals`: consecutive policy refusals on one model (senpi#8003); two for different inputs
+    /// mean the history is refused.
+    policy_refusals: Mutex<crate::policy_refusal_streak::PolicyRefusalStreak>,
     engine_turn_release: crate::engine_turn_release::EngineTurnRelease,
     engine_turn_input: Mutex<crate::engine_turn_input::EngineTurnInput>,
     /// senpi `_engineTurnStarts`: this process's own record of engine turns since the user's last message.
@@ -1680,6 +1696,38 @@ impl maho_ext_api::ModelRegistry for ExtensionModelRegistryView {
     ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::ResolvedRequestAuth> {
         self.get_api_key_and_headers_for_slot(model, None)
     }
+    fn get_api_key_and_headers_for_session<'a>(
+        &'a self,
+        model: &'a Model,
+        session_id: &'a str,
+    ) -> maho_ext_api::ExtensionFuture<'a, maho_ext_api::ResolvedRequestAuth> {
+        Box::pin(async move {
+            match self
+                .registry
+                .get_api_key_and_headers_for_session(model, session_id)
+                .await
+            {
+                crate::model_registry::ResolvedRequestAuth::Resolved {
+                    ambient,
+                    request_time_auth,
+                    auth,
+                    compatibility,
+                    env,
+                } => Ok(maho_ext_api::ResolvedRequestAuth {
+                    ambient,
+                    request_time_auth,
+                    auth,
+                    extra_body: compatibility.extra_body,
+                    upstream_model_id: compatibility.upstream_model_id,
+                    service_tier: compatibility.service_tier,
+                    env,
+                }),
+                crate::model_registry::ResolvedRequestAuth::Failed { error, class, code } => Err(
+                    maho_ext_api::ExtensionFailure::classified(error, class, code),
+                ),
+            }
+        })
+    }
     fn get_api_key_and_headers_for_slot<'a>(
         &'a self,
         model: &'a Model,
@@ -2029,6 +2077,26 @@ struct PendingCompactionAdmission {
 
 struct PromptStartGuard<'a>(&'a AgentSession);
 
+/// The prompt's own work-barrier guard, releasable from its abandonment listener as well as its own path
+/// (senpi#8061, senpi `5b0570bf50` `releaseStart`): whichever takes the guard releases it, once.
+struct SessionWorkRelease {
+    guard: std::sync::Mutex<Option<crate::session_work_barrier::SessionWorkGuard>>,
+}
+
+impl SessionWorkRelease {
+    fn release(&self) {
+        if let Some(guard) = lock(&self.guard).take() {
+            guard.finish();
+        }
+    }
+}
+
+impl Drop for SessionWorkRelease {
+    fn drop(&mut self) {
+        // A prompt that never reached the end of its body (an early refusal) still ends its work.
+        self.release();
+    }
+}
 struct MessagePersistenceGuard<'a> {
     session: &'a AgentSession,
     id: uuid::Uuid,
@@ -2136,6 +2204,9 @@ impl maho_ext_api::ExtensionSessionSettings for SessionExtensionActions {
             model_fallback: settings.model_fallback,
             chains: settings.chains.into_iter().collect(),
             revert_policy: match settings.revert_policy {
+                crate::retry_fallback::settings::FallbackRevertPolicy::Turn => {
+                    maho_ext_api::FallbackRevertPolicy::Turn
+                }
                 crate::retry_fallback::settings::FallbackRevertPolicy::Never => {
                     maho_ext_api::FallbackRevertPolicy::Never
                 }
@@ -2169,6 +2240,7 @@ impl maho_ext_api::ExtensionSessionSettings for SessionExtensionActions {
         Box::pin(async move {
             self.update_retry(|manager| {
                 manager.set_fallback_revert_policy(match policy {
+                    maho_ext_api::FallbackRevertPolicy::Turn => "turn",
                     maho_ext_api::FallbackRevertPolicy::Never => "never",
                     maho_ext_api::FallbackRevertPolicy::CooldownExpiry => "cooldown-expiry",
                 })
@@ -3049,16 +3121,7 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     },
                 ))
                 .await;
-            // senpi `_onCompactionContextChanged`.
-            let released = session
-                .retry_fallback
-                .lock()
-                .await
-                .as_mut()
-                .is_some_and(|controller| controller.notify_compaction_applied());
-            if released && !session.is_streaming() {
-                session.restore_fallback_primary().await;
-            }
+            // senpi#7989: a compaction releases no fallback pin - the refusal pin it existed for is gone.
             Ok(maho_ext_api::ApplyCompactionResult::Applied)
         })
     }
@@ -4250,15 +4313,16 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
                     to,
                     chain_key,
                     reason,
+                    scope,
                     limit,
                 } => AgentSessionEvent::RetryFallbackApplied {
                     from,
                     to,
                     chain_key,
                     limit,
+                    scope: scope.as_str().to_owned(),
                     reason: match reason {
                         FallbackReason::Transient => "transient",
-                        FallbackReason::Refusal => "refusal",
                         FallbackReason::HardError => "hard-error",
                         FallbackReason::Billing => "billing",
                     }
@@ -5134,6 +5198,8 @@ impl AgentSession {
                 before_session_invalidate: Mutex::new(None),
                 before_session_replace: Mutex::new(Vec::new()),
                 next_before_session_replace: AtomicU64::new(0),
+                after_session_swap: Mutex::new(None),
+                session_replacements: AtomicU64::new(0),
                 settled_delivery: Mutex::new(
                     crate::agent_settled_delivery::AgentSettledDelivery::new(),
                 ),
@@ -5145,6 +5211,7 @@ impl AgentSession {
                 ),
                 request_shape_recovery: Mutex::new(Default::default()),
                 engine_turn_hold,
+                policy_refusals: Mutex::new(Default::default()),
                 engine_turn_release: crate::engine_turn_release::EngineTurnRelease::new(),
                 engine_turn_input: Mutex::new(crate::engine_turn_input::EngineTurnInput::new()),
                 engine_turn_starts: Mutex::new(Vec::new()),
@@ -5571,31 +5638,10 @@ impl AgentSession {
                 controller.reset_turn();
             }
             let text = user_message_text(message);
-            let removed = {
-                let mut state = self.state();
-                if let Some(index) = state
-                    .steering_messages
-                    .iter()
-                    .position(|queued| queued == &text)
-                {
-                    state.steering_messages.remove(index);
-                    Some(StreamingBehavior::Steer)
-                } else if let Some(index) = state
-                    .follow_up_messages
-                    .iter()
-                    .position(|queued| queued == &text)
-                {
-                    state.follow_up_messages.remove(index);
-                    Some(StreamingBehavior::FollowUp)
-                } else {
-                    None
-                }
-            };
-            if let Some(mode) = removed {
+            if let Some(mode) = self.remove_delivered_queued_input(message, &text) {
                 if mode == StreamingBehavior::FollowUp {
                     self.clear_tool_barrier();
                 }
-                self.remove_queued_input(&text, mode);
                 self.emit_queue_update();
             }
         }
@@ -5629,6 +5675,16 @@ impl AgentSession {
         } else {
             false
         };
+        if !will_retry
+            && let AgentEvent::AgentEnd { messages } = &event
+            && let Some(tail) = messages.iter().rev().find_map(AgentMessage::as_assistant)
+            && !self.state().user_aborted
+            && maho_ai::utils::stop_details::is_classifier_refusal(tail)
+        {
+            // senpi#8003: a refusal the retry owner did not take over feeds the streak; at two for different
+            // inputs the history is the cause and automatic turns are held.
+            self.note_policy_refusal(tail);
+        }
         if will_retry {
             self.agent.suppress_queued_message_drain();
         }
@@ -5742,12 +5798,8 @@ impl AgentSession {
         }
         if matches!(event, AgentEvent::TurnEnd { .. }) {
             self.state().turn_index += 1;
-            let pending = std::mem::take(&mut self.state().pending_custom_messages);
-            for message in pending {
-                if let Err(error_message) = self.append_extension_custom_message(message) {
-                    self.emit(AgentSessionEvent::ContinuationError { error_message });
-                }
-            }
+            // A notice written at this tool boundary joins the run: its next request is built from the refreshed state (senpi#7964).
+            self.flush_pending_custom_messages();
         }
         if let Some(boundary) = &end_boundary {
             self.with_work_obligations(|registry| registry.settle_run(&lock(&self.custody_run_id)));
@@ -5959,6 +6011,8 @@ impl AgentSession {
                 )
                 && !maho_ai::utils::stop_details::is_classifier_refusal(assistant)
             {
+                // An answered turn ends the refusal streak and lifts its hold (senpi#8003).
+                self.clear_blocked_by_history();
                 if assistant.stop_reason != StopReason::Length {
                     self.state().overflow_recovery_rungs = 0;
                 }
@@ -6293,20 +6347,56 @@ impl AgentSession {
             &held_by,
             accept,
             |message, lane| {
+                let mut message = message;
+                // A notice never starts or joins a turn (senpi#7964): it is written into the transcript without a run.
+                let notice = lane == "notice";
+                // senpi `port.note`: custody is retained before the write, and the entry is written only once the
+                // ticket is on the message, so a crash in between replays it as a notice after a restart and closes
+                // its custody exactly once (senpi#7964). Detached like upstream's fire-and-forget `note`: the busy
+                // case parks it in the running run's pending custom messages, which the turn-end tool boundary writes.
+                if notice {
+                    let ticket = self
+                        .retain_external_delivery(&message)
+                        .map_err(|error| format!("Could not retain delivery: {error}"))?;
+                    let mut details = message["details"]
+                        .as_object()
+                        .cloned()
+                        .ok_or("notice delivery details are not an object")?;
+                    details.insert("ticketId".to_owned(), Value::String(ticket));
+                    message["details"] = Value::Object(details);
+                }
                 let custom = serde_json::from_value(message)
                     .map_err(|e| format!("invalid external message: {e}"))?;
-                self.send_custom_message_content_inner(
-                    custom,
-                    maho_ext_api::SendMessageOptions {
-                        trigger_turn: lane == "start",
-                        deliver_as: Some(if lane == "steer" {
-                            maho_ext_api::DeliverAs::Steer
-                        } else {
-                            maho_ext_api::DeliverAs::FollowUp
-                        }),
-                    },
-                )
-                .map_err(|e| e.message)
+                let result = self
+                    .send_custom_message_content_inner(
+                        custom,
+                        maho_ext_api::SendMessageOptions {
+                            trigger_turn: lane == "start",
+                            deliver_as: Some(if notice {
+                                maho_ext_api::DeliverAs::Notice
+                            } else if lane == "steer" {
+                                maho_ext_api::DeliverAs::Steer
+                            } else {
+                                maho_ext_api::DeliverAs::FollowUp
+                            }),
+                        },
+                    )
+                    .map_err(|e| e.message);
+                // senpi `port.note` is fire-and-forget: a failed write is logged, not answered to the sender, since
+                // custody already owns the delivery and a restart still writes it (senpi#7964).
+                if notice {
+                    if let Err(error) = &result {
+                        self.session_logger.warn(
+                            "external_notice_write_failed",
+                            Some(&serde_json::Map::from_iter([(
+                                "error".to_owned(),
+                                Value::String(error.clone()),
+                            )])),
+                        );
+                    }
+                    return Ok(());
+                }
+                result
             },
         );
         // While a blocking question waits, a delivery admitted into the run is offered to input handlers with
@@ -7134,12 +7224,73 @@ impl AgentSession {
         crate::run_holds::RunHolds::new(&mut lock(&self.engine_turn_hold)).stamp();
     }
     /// Whether the user's Stop or a parent's run hold is live: automatic connection input is then kept as a notice.
+    /// A history the model refuses holds automatic turns only, so it counts here too (senpi#8003); it never holds a
+    /// person's input, Stop or a model switch.
     pub fn automatic_input_hold_live(&self) -> bool {
         lock(&self.engine_turn_hold).holds().iter().any(|record| {
             (record.kind == crate::engine_turn_hold::HoldKind::SessionHold
                 && record.key != crate::engine_turn_hold::INTERRUPTED_RUN_HOLD_KEY)
                 || record.kind == crate::engine_turn_hold::HoldKind::InheritedHold
+                || record.kind == crate::engine_turn_hold::HoldKind::BlockedByHistory
         })
+    }
+
+    /// Set while the session's history, not its newest input, is what the model's provider refuses (senpi#8003).
+    ///
+    /// The streak lives in memory while the hold is persisted, so after a restart the restored hold's own data
+    /// (`{ model, refusals, since }`) is what the state reports until the next refusal or answer rebuilds the streak.
+    pub fn blocked_by_history(&self) -> Option<crate::policy_refusal_streak::BlockedByHistory> {
+        if let Some(blocked) = lock(&self.policy_refusals).blocked() {
+            return Some(blocked);
+        }
+        lock(&self.engine_turn_hold)
+            .holds()
+            .iter()
+            .find(|record| record.kind == crate::engine_turn_hold::HoldKind::BlockedByHistory)
+            .and_then(|record| record.data.clone())
+            .and_then(|data| serde_json::from_value(data).ok())
+    }
+
+    /// Records a turn a policy refusal ended. Once the history is the likely cause, automatic turns are held so the
+    /// engine does not send the same refused history again by itself; a person's input, Stop and a model switch stay
+    /// open (senpi#8003).
+    fn note_policy_refusal(&self, message: &maho_ai::types::AssistantMessage) {
+        let text = self
+            .messages()
+            .iter()
+            .rev()
+            .find(|entry| entry.role() == "user")
+            .map(user_message_text)
+            .unwrap_or_default();
+        let blocked = {
+            let mut streak = lock(&self.policy_refusals);
+            let scope = streak.refused(crate::policy_refusal_streak::RefusedTurn {
+                model: format!("{}/{}", message.provider, message.model),
+                input: text,
+                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            });
+            (scope == crate::policy_refusal_streak::PolicyRefusalScope::Context)
+                .then(|| streak.blocked())
+                .flatten()
+        };
+        if let Some(blocked) = blocked
+            && let Ok(data) = serde_json::to_value(blocked)
+        {
+            lock(&self.engine_turn_hold).add_hold(
+                crate::engine_turn_hold::HoldKind::BlockedByHistory,
+                Some(crate::policy_refusal_streak::BLOCKED_BY_HISTORY_HOLD_KEY),
+                Some(data),
+            );
+        }
+    }
+
+    /// An answered turn or a model switch ends the streak and lifts its hold (senpi#8003).
+    fn clear_blocked_by_history(&self) {
+        lock(&self.policy_refusals).reset();
+        let _ = lock(&self.engine_turn_hold).release(
+            &[crate::policy_refusal_streak::BLOCKED_BY_HISTORY_HOLD_KEY.to_owned()],
+            crate::engine_turn_hold::HoldReleaseCause::Input,
+        );
     }
 
     pub fn note_automatic_input(&self, text: &str) -> bool {
@@ -7555,15 +7706,79 @@ impl AgentSession {
         &self,
         message: maho_agent::harness::messages::CustomMessage,
     ) {
-        if let Err(error) = self.append_extension_custom_message(message) {
+        self.record_without_turn(message);
+    }
+
+    /// senpi `_recordWithoutTurn` (senpi#7964): records a message no turn runs (a refused engine turn's, a
+    /// notice's) and settles a delivery it carries. A message whose entry the file refuses leaves the context too:
+    /// its sender redelivers it, and it must not appear twice.
+    fn record_without_turn(&self, message: maho_agent::harness::messages::CustomMessage) {
+        let observed = json!({
+            "role": "custom",
+            "customType": message.custom_type,
+            "details": message.details,
+        });
+        match self.append_extension_custom_message(message) {
+            Ok(()) => self.external_admission.observe_persisted(&observed),
+            Err(error) => {
+                self.external_admission
+                    .observe_refused(&observed, error.clone());
+                self.session_logger.warn(
+                    "engine_turn_record_write_failed",
+                    Some(&serde_json::Map::from_iter([(
+                        "error".to_owned(),
+                        Value::String(error),
+                    )])),
+                );
+            }
+        }
+    }
+
+    /// senpi `_writeNotice` (senpi#7964): a notice's entry, written without a turn. It settles the delivery as a
+    /// refused engine turn's entry does, and only then closes its custody: until here a restart writes it again,
+    /// still without a turn.
+    fn write_notice(&self, message: maho_agent::harness::messages::CustomMessage) {
+        let ticket = message.details.as_ref().and_then(|details| {
+            details
+                .as_object()
+                .and_then(|details| details.get("ticketId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        self.record_without_turn(message);
+        if let Some(ticket) = ticket
+            && let Err(error) = self.with_work_obligations(|registry| registry.passive(&ticket))
+        {
             self.session_logger.warn(
-                "engine_turn_record_write_failed",
+                "external_notice_custody_close_failed",
                 Some(&serde_json::Map::from_iter([(
                     "error".to_owned(),
-                    Value::String(error),
+                    Value::String(error.to_string()),
                 )])),
             );
         }
+    }
+
+    /// senpi `_flushPendingCustomMessages` (senpi#7964): writes the custom messages a run held back; true when a
+    /// notice was among them, so the run's next request is built from the refreshed state.
+    fn flush_pending_custom_messages(&self) -> bool {
+        let pending = std::mem::take(&mut self.state().pending_custom_messages);
+        let mut wrote_notice = false;
+        for message in pending {
+            if crate::external_admission::is_notice_delivery_typed(
+                &message.custom_type,
+                message.details.as_ref(),
+            ) {
+                self.write_notice(message);
+                wrote_notice = true;
+            } else if let Err(error_message) = self.append_extension_custom_message(message) {
+                self.emit(AgentSessionEvent::ContinuationError { error_message });
+            }
+        }
+        if wrote_notice {
+            self.boundary_context_changed.store(true, Ordering::SeqCst);
+        }
+        wrote_notice
     }
 
     /// senpi `_userInputSources.set`: remembered until the message persists (bounded).
@@ -8293,6 +8508,41 @@ impl AgentSession {
         f(&mut crate::run_holds::RunHolds::new(&mut ledger))
     }
 
+    /// senpi `_canRunKeptQueue` (senpi#8002): an idle session with kept queued input and no hold keeping
+    /// automatic turns back may run that queue. NATIVE-DIVERGENCE: the fork's single queue branch also takes input
+    /// while compaction runs, where upstream has a separate branch; a run started mid-compaction would fight it, and
+    /// the compaction path drains the queue itself when it succeeds.
+    fn can_run_kept_queue(&self) -> bool {
+        !self.is_streaming()
+            && !self.is_compacting()
+            && !self.agent_run_active.load(Ordering::SeqCst)
+            && !self.automatic_input_hold_live()
+            && !self.requires_human_continuation()
+            && self.agent.has_queued_messages()
+    }
+
+    /// senpi `_runKeptQueue` (senpi#8002): the kept queue starts its own turn through the continuation a settled
+    /// run's queue takes, so admission, settling and a refused continuation behave as they do there. The run is
+    /// detached from the prompt that noticed it, whose own answer is already `queued` (upstream's
+    /// `_scheduleContinuationAfterCurrentEvent`), and its work guard keeps the session busy meanwhile.
+    fn run_kept_queue(&self) {
+        let guard = self.work_barrier.begin();
+        let session = self.clone();
+        self.spawn_session_task(async move {
+            session.continue_kept_queue().await;
+            drop(guard);
+        });
+    }
+
+    async fn continue_kept_queue(&self) {
+        let generation = self.user_abort_generation.load(Ordering::SeqCst);
+        if let Err(error) = heap_future(|| self.continue_session_internal(Some(generation))).await {
+            self.emit(AgentSessionEvent::ContinuationError {
+                error_message: error.to_string(),
+            });
+        }
+    }
+
     async fn prompt_with_readiness(
         &self,
         text: &str,
@@ -8427,9 +8677,19 @@ impl AgentSession {
             && options.source != Some(InputSource::Extension)
             && (self.is_streaming() || self.is_compacting() || self.work_barrier.has_active_work())
         {
-            self.work_barrier
-                .wait_for_settled(|| self.agent.wait_for_idle())
-                .await;
+            // senpi#8061: a preflight abandoned at the handoff grace stops waiting here too, instead of waiting on
+            // work that may never settle.
+            let abandon = maho_ai::utils::abort::operation_signal(options.preflight_abort.clone());
+            if race_prep_abort(
+                &abandon,
+                self.work_barrier
+                    .wait_for_settled(|| self.agent.wait_for_idle()),
+            )
+            .await
+            .is_none()
+            {
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+            }
             if options
                 .signal
                 .as_ref()
@@ -8466,6 +8726,25 @@ impl AgentSession {
                 )
             })
             .await?;
+            // senpi#8002: the run this input was meant for settled while it was being admitted (an `input` handler
+            // outlived it) and no continuation holds the queue: nothing else would ever drain it, so it starts its
+            // own turn. A pending prompt start takes the queue itself when it runs, so it is left alone.
+            if !self.work_barrier.has_active_work()
+                && !self.state().prompt_start_pending
+                && self.can_run_kept_queue()
+            {
+                self.session_logger.warn(
+                    "queued_input_on_idle_session",
+                    Some(&serde_json::Map::from_iter([(
+                        "mode".to_owned(),
+                        Value::String(match mode {
+                            StreamingBehavior::Steer => "steer".to_owned(),
+                            StreamingBehavior::FollowUp => "followUp".to_owned(),
+                        }),
+                    )])),
+                );
+                self.run_kept_queue();
+            }
             return Ok(PromptDisposition::Queued);
         }
         let _admission = if let Some(signal) = &options.signal {
@@ -8477,6 +8756,14 @@ impl AgentSession {
         } else {
             self.prompt_admission.lock().await
         };
+        // senpi#8061: an admission that resumed after its prompt was abandoned reaches no session.
+        if options
+            .preflight_abort
+            .as_ref()
+            .is_some_and(|signal| signal.aborted())
+        {
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
         let (prep_signal, prep_guard) = {
             let controller = maho_ai::utils::abort::AbortController::new();
             let signal = controller.signal();
@@ -8494,8 +8781,30 @@ impl AgentSession {
                 },
             )
         };
+        // senpi#8061: a draining RPC host abandons a preflight that outlived the handoff grace. Folding that into the
+        // preparation controller cancels every preparation step below through the path a user abort already uses; the
+        // run that starts after the `started` disposition never sees it.
+        let preflight_signal = options.preflight_abort.clone();
+        let _preflight_bridge = preflight_signal.clone().map(|signal| {
+            let weak = Arc::downgrade(&self.inner);
+            AbortSignalBridge(tokio::spawn(async move {
+                signal.cancelled().await;
+                if let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }.cancel_prompt_preflight();
+                }
+            }))
+        });
+        let preflight_abandoned = move || {
+            preflight_signal
+                .as_ref()
+                .is_some_and(|signal| signal.aborted())
+        };
+        let preflight_claim = options.preflight_claim.clone();
+        let preflight_claimed = move || preflight_claim.as_ref().is_none_or(|claim| claim());
         let prep_cancelled_result = |signal: &Option<maho_ai::utils::abort::AbortSignal>| {
-            if signal.as_ref().is_some_and(|signal| signal.aborted()) {
+            if preflight_abandoned() {
+                Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned())
+            } else if signal.as_ref().is_some_and(|signal| signal.aborted()) {
                 Err("Prompt cancelled".to_owned())
             } else {
                 Ok(PromptDisposition::Handled)
@@ -8512,6 +8821,32 @@ impl AgentSession {
         });
         let _work = self.work_barrier.begin();
         self.state().user_aborted = false;
+        // senpi#8061 (`5b0570bf50`): a preflight abandoned at the handoff grace stops counting as session work at the
+        // abort, even while an await it cannot leave (a hung extension handler) still holds it, so a draining host can
+        // park the session instead of keeping this generation alive. Releasing is once-only either way: the abort
+        // listener takes the guard, and the prompt's own path releases it when it unwinds.
+        let session_work = Arc::new(SessionWorkRelease {
+            guard: std::sync::Mutex::new(Some(_work)),
+        });
+        if let Some(signal) = options.preflight_abort.as_ref() {
+            let abandoned_work = Arc::downgrade(&session_work);
+            let weak = Arc::downgrade(&self.inner);
+            let _ = signal.add_abort_listener(move |_| {
+                if let Some(work) = abandoned_work.upgrade() {
+                    work.release();
+                }
+                // senpi `releaseStart(false)`: a cancelled preflight holds no prompt start either.
+                if let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }.state().prompt_start_pending = false;
+                }
+            });
+            // An already-aborted signal never fires a listener added after it: fail here instead.
+            if signal.aborted() {
+                session_work.release();
+                self.state().prompt_start_pending = false;
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+            }
+        }
         // senpi `prompt()` turn boundary: restore the primary model if the fallback cooldown expired.
         if !self.is_streaming()
             && race_prep_abort(&prep_signal, self.restore_fallback_primary())
@@ -8571,6 +8906,10 @@ impl AgentSession {
                     && matches!(lifecycle.status(), "failed" | "aborted"))
         };
         if compaction_failed {
+            // senpi#8061: the last await before the input may queue, so a cancelled prompt takes no queue slot.
+            if preflight_abandoned() {
+                return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+            }
             let mode = options
                 .streaming_behavior
                 .unwrap_or(StreamingBehavior::Steer);
@@ -8894,6 +9233,14 @@ impl AgentSession {
                 .splice(0..0, consumed);
             return prep_cancelled_result(&options.signal);
         }
+        // senpi#8061: the last await before the turn starts, so a cancelled prompt never writes the transcript. The
+        // claim decides atomically between this start and a drain's abandonment: whichever flips it first wins.
+        if preflight_abandoned() || !preflight_claimed() {
+            self.state()
+                .pending_next_turn_messages
+                .splice(0..0, consumed);
+            return Err(PREFLIGHT_ABANDONED_REFUSAL.to_owned());
+        }
         *disposition_reported = true;
         drop(readiness.take());
         if let Some(admitted) = &options.prompt_admitted {
@@ -8996,7 +9343,7 @@ impl AgentSession {
         let transcript_failure = lock(&self.transcript_write_failures).take_report();
         self.flush_pending_bash_messages();
         let required_compaction_error = self.state().required_compaction_admission_error.take();
-        drop(_work);
+        session_work.release();
         drop(_admission);
         heap_future(|| self.emit_agent_settled()).await;
         // senpi `_promptAgent`: the stored admission rejection surfaces as the prompt rejecting.
@@ -9642,6 +9989,18 @@ impl AgentSession {
         }
     }
 
+    /// Cancels a prompt's preparation phase only (senpi#8061): a draining RPC host abandons a preflight that outlived
+    /// its handoff grace. The session's own abort state, its queued input and any running turn are untouched, so the
+    /// turn that the abandonment prevents is the only thing it stops.
+    fn cancel_prompt_preflight(&self) {
+        if let Some(controller) = self.state().prompt_prep_abort.clone() {
+            controller.abort(Some(maho_ai::utils::abort::AbortReason::new(
+                "AbortError",
+                PREFLIGHT_ABANDONED_REFUSAL,
+            )));
+        }
+    }
+
     /// senpi `abortTurnForDeadline`: end the turn through the normal system abort, then wait out the
     /// grace, releasing the turn's held extension handlers when the run does not settle in it.
     async fn abort_for_deadline(&self) {
@@ -9808,17 +10167,21 @@ impl AgentSession {
     /// senpi `_maybeRestoreFallbackPrimary`: a failed revert clears the fallback state instead of
     /// failing the turn.
     async fn restore_fallback_primary(&self) {
-        let policy = self.with_settings_manager(|manager| {
-            crate::retry_fallback::settings::resolve_retry_fallback_settings(
-                manager.get_value("retry"),
-            )
-            .revert_policy
-        });
+        self.restore_fallback_primary_at(
+            crate::retry_fallback::controller_types::FallbackBoundary::Turn,
+        )
+        .await;
+    }
+
+    async fn restore_fallback_primary_at(
+        &self,
+        boundary: crate::retry_fallback::controller_types::FallbackBoundary,
+    ) {
         let mut guard = self.retry_fallback.lock().await;
         let Some(controller) = guard.as_mut() else {
             return;
         };
-        if let Err(error) = controller.maybe_restore_primary(policy).await {
+        if let Err(error) = controller.maybe_restore_primary(boundary).await {
             controller.clear();
             crate::output_guard::maho_write_stderr(&format!(
                 "fallback revert failed; cleared fallback state {error}\n"
@@ -10513,16 +10876,7 @@ impl AgentSession {
                     ))
                     .await;
                 }
-                // senpi `_onCompactionContextChanged`.
-                let released = self
-                    .retry_fallback
-                    .lock()
-                    .await
-                    .as_mut()
-                    .is_some_and(|controller| controller.notify_compaction_applied());
-                if released && !self.is_streaming() {
-                    self.restore_fallback_primary().await;
-                }
+                // senpi#7989: a compaction releases no fallback pin - the refusal pin it existed for is gone.
             }
             Err(error) => {
                 let error_message = if let Some(cause) = rejection {
@@ -10811,8 +11165,9 @@ impl AgentSession {
         }
         let retry_attempt = self.state().retry_attempt;
         if maho_ai::utils::stop_details::is_classifier_refusal(message) {
-            return retry_attempt.saturating_add(1) <= turn_max_retries
-                && self.can_try_fallback().await;
+            // senpi `_willRetryAfterAgentEnd` (senpi#7989): a policy refusal never falls back and is
+            // never retried - the turn ends and the next message is judged fresh.
+            return false;
         }
         if retry_attempt.saturating_add(1) > turn_max_retries {
             return self.can_try_fallback().await;
@@ -10972,7 +11327,7 @@ impl AgentSession {
                 .any(|content| matches!(content, maho_ai::types::ContentBlock::ToolCall(_)))
             && self
                 .can_try_fallback_refused(
-                    crate::provider_failure::is_request_level_refusal(message)
+                    crate::provider_failure::refuses_provider(message)
                         .then_some(message.provider.as_str()),
                 )
                 .await
@@ -11186,9 +11541,8 @@ impl AgentSession {
 
     /// The overflow predicate of senpi `_checkCompaction`: a confirmed context overflow from the same
     /// source (or while the current context is also at the limit), a recoverable `length` stop from the
-    /// same model, or a Cursor zero-token payload `resource_exhausted`. A refusal before any output
-    /// from the same model also compacts: the classifier scores the whole context, and resending it
-    /// unchanged gets the same verdict, while a summarized context usually passes.
+    /// same model, or a Cursor zero-token payload `resource_exhausted`. A policy refusal is not an overflow:
+    /// the turn ends and the refused exchange leaves the context (senpi#7989), so it never compacts.
     /// Like an overflow, it compacts only where automatic compaction is on (upstream's gate): a
     /// session that turned it off keeps the plain retry path.
     fn is_overflow_for_compaction(
@@ -11204,11 +11558,16 @@ impl AgentSession {
         }
         let recoverable_length = same_model
             && maho_ai::utils::overflow::is_recoverable_length(message, model.max_tokens);
-        (maho_ai::utils::overflow::is_context_overflow(message, Some(model.context_window))
-            && (same_model || current_context_needs_compaction))
-            || recoverable_length
-            || Self::is_cursor_payload_overflow(message)
-            || (same_model && maho_ai::utils::stop_details::is_pre_output_refusal(message))
+        // A fixed-overhead refusal cannot be compacted away: retrying or compacting it would loop (senpi#8071).
+        // A policy refusal is not an overflow either: the turn ends and the refused exchange leaves the
+        // context (senpi#7989), so it never compacts.
+        !maho_ai::utils::overflow::is_non_recoverable_fixed_overhead_overflow(message)
+            && ((maho_ai::utils::overflow::is_context_overflow(
+                message,
+                Some(model.context_window),
+            ) && (same_model || current_context_needs_compaction))
+                || recoverable_length
+                || Self::is_cursor_payload_overflow(message))
     }
 
     /// senpi `_truncateAgentMessagesToLastUserTurn`.
@@ -11869,13 +12228,6 @@ impl AgentSession {
                     .and_then(|usage| usage.tokens)
                     .is_some_and(|tokens| tokens > model.context_window.saturating_sub(reserve))
             };
-            // A pre-output refusal the compaction rungs could not clear leaves the episode to a
-            // configured refusal fallback (the retry path below): another model scores the context
-            // afresh, and `will_retry` already announced that attempt.
-            let refusal_left_to_fallback =
-                maho_ai::utils::stop_details::is_pre_output_refusal(&message)
-                    && self.state().overflow_recovery_rungs >= OVERFLOW_RECOVERY_RUNGS
-                    && self.can_try_fallback().await;
             if (self.auto_compaction_enabled()
                 || crate::compaction::is_turn_stuck_on_context_overflow(
                     &message,
@@ -11883,14 +12235,13 @@ impl AgentSession {
                 ))
                 && !self.is_compaction_delegated()
                 && !self.state().user_aborted
-                && !refusal_left_to_fallback
                 && self.is_overflow_for_compaction(
                     &message,
                     same_overflow_source,
                     current_context_needs_compaction,
                 )
             {
-                'refusal_compaction: {
+                {
                     self.flush_post_compaction_deferred_messages();
                     let will_retry = message.stop_reason != StopReason::Stop;
                     if will_retry && self.state().overflow_recovery_rungs >= OVERFLOW_RECOVERY_RUNGS
@@ -11903,14 +12254,7 @@ impl AgentSession {
                             will_retry: false,
                             accepted: None,
                             rejection_cause: None,
-                            error_message: Some(
-                                if maho_ai::utils::stop_details::is_pre_output_refusal(&message) {
-                                    REFUSAL_RECOVERY_FAILED_MESSAGE
-                                } else {
-                                    OVERFLOW_RECOVERY_FAILED_MESSAGE
-                                }
-                                .to_owned(),
-                            ),
+                            error_message: Some(OVERFLOW_RECOVERY_FAILED_MESSAGE.to_owned()),
                         });
                         return Ok(());
                     }
@@ -11946,31 +12290,6 @@ impl AgentSession {
                             maho_ai::utils::overflow::should_retry_overflow_without_compact(
                                 false, &error,
                             );
-                        // A refusal on a session too small to compact cannot be cleared by compacting;
-                        // a configured model fallback still can, so the episode goes to it (the retry
-                        // path below) instead of failing the turn with the compaction error.
-                        if too_small
-                            && maho_ai::utils::stop_details::is_pre_output_refusal(&message)
-                        {
-                            // Nothing was compacted, so nothing counts as an overflow compaction.
-                            overflow_compacted = false;
-                            if self.can_try_fallback().await {
-                                break 'refusal_compaction;
-                            }
-                            // No fallback either: end the episode with the refusal's own message, not
-                            // the compaction error, as the spent-rungs path does.
-                            self.emit(AgentSessionEvent::CompactionEnd {
-                                reason: maho_ext_api::CompactionReason::Overflow,
-                                request_id: None,
-                                result: None,
-                                aborted: false,
-                                will_retry: false,
-                                accepted: None,
-                                rejection_cause: None,
-                                error_message: Some(REFUSAL_RECOVERY_FAILED_MESSAGE.to_owned()),
-                            });
-                            return Ok(());
-                        }
                         self.state().compaction_skipped_too_small = too_small;
                         return Err(error);
                     }
@@ -12313,6 +12632,18 @@ impl AgentSession {
                 )
             });
             let refusal = maho_ai::utils::stop_details::is_classifier_refusal(&message);
+            if refusal {
+                // senpi agent-session.ts (senpi#7989): a policy refusal ends the turn. It is neither
+                // retried nor switched to a fallback: the next message is answered on this model, in a
+                // context the refused exchange no longer enters.
+                self.state().retry_attempt = 0;
+                self.reset_hint_tier_state();
+                // senpi `_commitBoundaryDrafts` + `_refreshFinalizedContext`: the session projection leaves
+                // every policy-refused turn out, so rebuilding the live context from it is what keeps the
+                // refused exchange out of the next request.
+                self.rebuild_session_context()?;
+                return Ok(());
+            }
             let same_model_remint =
                 maho_ai::utils::overflow::is_cursor_zero_token_resource_exhausted(
                     &maho_ai::utils::overflow::CursorExhaustionProbe::from_message(&message),
@@ -12398,9 +12729,8 @@ impl AgentSession {
                 same_model_native_recovery = true;
             }
             if needs_fallback && !same_model_native_recovery {
-                let reason = if refusal {
-                    FallbackReason::Refusal
-                } else if transient {
+                // senpi#7989: a policy refusal never reaches here - `refusal` returned above.
+                let reason = if transient {
                     FallbackReason::Transient
                 } else if crate::retry_fallback::billing::is_billing_error_message(Some(&error)) {
                     FallbackReason::Billing
@@ -12409,7 +12739,7 @@ impl AgentSession {
                 };
                 let mut controller = self.retry_fallback.lock().await;
                 if let Some(controller) = controller.as_mut() {
-                    if crate::provider_failure::is_request_level_refusal(&message) {
+                    if crate::provider_failure::refuses_provider(&message) {
                         controller.note_refused_provider(&message.provider);
                     }
                     switched = controller
@@ -12548,7 +12878,10 @@ impl AgentSession {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
             }
             self.state().retry_abort_controller = None;
-            self.restore_fallback_primary().await;
+            self.restore_fallback_primary_at(
+                crate::retry_fallback::controller_types::FallbackBoundary::Continuation,
+            )
+            .await;
             // Model fallback can select a smaller window after the earlier checks: re-check the canonical
             // context right before the continuation so a failed compaction never admits that model.
             let model = self.model();
@@ -13302,8 +13635,6 @@ impl AgentSession {
                     thinking_selection: None,
                 });
             }
-        } else {
-            self.apply_thinking_level(next_level, false, next_selection);
         }
         let restore = |session: &Self, previous: Model, old_prompt: String| {
             session.agent.set_model(previous);
@@ -13396,6 +13727,12 @@ impl AgentSession {
                     restore(self, previous, old_prompt);
                     return Err(error);
                 }
+                if thinking.is_none() {
+                    // The setter writes the level to the session journal, so it applies only once the switch is
+                    // admitted: a held or rejected switch leaves the active model's level and history alone
+                    // (senpi#3839).
+                    self.apply_thinking_level(next_level, false, next_selection);
+                }
                 (prompt != old_prompt).then(|| SystemPromptChangeEvent {
                     system_prompt: prompt,
                     previous_system_prompt: old_prompt,
@@ -13448,6 +13785,8 @@ impl AgentSession {
         {
             self.drop_model_switch_markers();
         }
+        // A model switch ends the refusal streak and lifts its hold (senpi#8003).
+        self.clear_blocked_by_history();
         self.state().current_service_tier = resolve_service_tier(
             &model,
             self.scoped_models()
@@ -13961,6 +14300,7 @@ impl AgentSession {
         self.run_before_session_replace();
         self.invalidate_extension_runtime().await;
         self.with_session_manager_mut(|manager| manager.new_session(options));
+        self.run_after_session_swap();
         self.finish_session_replacement(maho_ext_api::SessionReason::New, previous, previous_id)
             .await?;
         Ok(true)
@@ -14039,6 +14379,7 @@ impl AgentSession {
         // Nothing writes to the replaced manager any more, so it releases its writer claim.
         self.with_session_manager_mut(|manager| std::mem::replace(manager, target).dispose());
         self.state().cwd = self.with_session_manager(|manager| manager.cwd().to_owned());
+        self.run_after_session_swap();
         let cwd_changed = self.cwd() != previous_cwd;
         if cwd_changed {
             // senpi `createServices` for the target cwd: its project trust is decided before its settings and
@@ -14436,6 +14777,7 @@ impl AgentSession {
                 manager.append_entry_raw(entry);
             }
         });
+        self.run_after_session_swap();
         self.finish_session_replacement(maho_ext_api::SessionReason::Fork, previous, previous_id)
             .await?;
         Ok(AssistantEditResult {
@@ -15645,7 +15987,7 @@ impl AgentSession {
         let events = self.telemetry_callers_verdict().events;
         self.with_settings_manager(|manager| {
             crate::telemetry_consent::telemetry_permitted(
-                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                crate::telemetry::is_install_telemetry_enabled(manager, None, None),
                 events,
             )
         })
@@ -15656,7 +15998,7 @@ impl AgentSession {
         let attribution = self.telemetry_callers_verdict().attribution;
         self.with_settings_manager(|manager| {
             crate::telemetry_consent::telemetry_permitted(
-                crate::telemetry::is_install_telemetry_enabled(manager, None),
+                crate::telemetry::is_install_telemetry_enabled(manager, None, None),
                 attribution,
             )
         })
@@ -15922,7 +16264,6 @@ impl AgentSession {
         if self.state().disposed {
             return Ok(maho_ext_api::ReloadVetoDecision::default());
         }
-        self.invalidate_extension_runtime().await;
         let mut trust_epoch = self.with_settings_manager_mut(|manager| {
             manager.reload();
             manager.trust_epoch()
@@ -15932,16 +16273,28 @@ impl AgentSession {
         // reloading a clone re-reads models.json for the session's live catalog.
         self.model_runtime().clone().reload_config().await;
         self.state().discovered_resources = maho_ext_api::DiscoveredResources::default();
-        self.load_resources_with_refresh(true).await?;
-        // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not leave
-        // the session with what the previous trust allowed; load again until the trust stops moving.
-        while self.with_settings_manager(|manager| manager.trust_epoch()) != trust_epoch {
-            trust_epoch = self.with_settings_manager_mut(|manager| {
-                manager.reload();
-                manager.trust_epoch()
-            });
+        let loaded: Result<(), String> = async {
             self.load_resources_with_refresh(true).await?;
+            // senpi#3420 trust epoch: a trust change that landed while the resources loaded must not leave
+            // the session with what the previous trust allowed; load again until the trust stops moving.
+            while self.with_settings_manager(|manager| manager.trust_epoch()) != trust_epoch {
+                trust_epoch = self.with_settings_manager_mut(|manager| {
+                    manager.reload();
+                    manager.trust_epoch()
+                });
+                self.load_resources_with_refresh(true).await?;
+            }
+            Ok(())
         }
+        .await;
+        if let Err(error) = loaded {
+            // The old runner has not been replaced or invalidated, so it survives this failed reload:
+            // it was shut down above, and its handlers start again (senpi#8095, senpi#7546).
+            self.emit_reload_session_start().await;
+            return Err(error);
+        }
+        // Only a rebuild that got this far retires the old runner (senpi `_rebuildRuntimeForReload`).
+        self.invalidate_extension_runtime().await;
         self.refresh_eval_only_tool_names();
         self.rebuild_system_prompt();
         self.publish_eval_only_tool_hints();
@@ -16016,8 +16369,8 @@ impl AgentSession {
                 .to_vec(),
         ));
         self.set_favorite_models(resolve_scope(favorite_patterns));
-        // senpi emits the reload `session_start` only once a host bound the extensions (UI,
-        // command actions, shutdown or error handlers); an unbound session stays silent.
+        // Resource extension needs a host that bound the extensions (UI, command actions, shutdown or
+        // error handlers).
         let has_bindings = {
             let state = self.state();
             state.extension_lifecycle_started
@@ -16025,18 +16378,10 @@ impl AgentSession {
                 || state.extension_abort_handler.is_some()
                 || state.extension_error_listener.is_some()
         };
+        // A headless reload without bindings starts its extensions too; only resource extension needs a host
+        // that bound them (senpi#8095, senpi#7546).
+        self.emit_reload_session_start().await;
         if has_bindings {
-            let _settlement = self.begin_session_start_settlement();
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(
-                maho_ext_api::SessionStartEvent {
-                    sizes_only: false,
-                    reason: maho_ext_api::SessionReason::Reload,
-                    initial_model_provenance: None,
-                    previous_session_file: self.session_file(),
-                    attended: None,
-                },
-            ))
-            .await;
             self.extend_resources_from_extensions(maho_ext_api::SessionReason::Reload)
                 .await;
         }
@@ -16052,6 +16397,21 @@ impl AgentSession {
         // session sitting on a resume that the old runtime refused to admit.
         self.resume_parked_engine_wakes();
         Ok(maho_ext_api::ReloadVetoDecision::default())
+    }
+
+    /// The reload `session_start`, settled like any session start so a prompt waits for it.
+    async fn emit_reload_session_start(&self) {
+        let _settlement = self.begin_session_start_settlement();
+        self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(
+            maho_ext_api::SessionStartEvent {
+                sizes_only: false,
+                reason: maho_ext_api::SessionReason::Reload,
+                initial_model_provenance: None,
+                previous_session_file: self.session_file(),
+                attended: None,
+            },
+        ))
+        .await;
     }
 
     /// senpi `checkReloadVeto`: `{ cancelled, reason? }`, the reason only when cancelled.
@@ -19267,6 +19627,27 @@ impl AgentSession {
         }
     }
 
+    /// senpi `setAfterSessionSwap`: `hook` runs right after an in-place replacement (new, switch, import, fork) makes
+    /// the next session current, before anything can run against it, so a host that keeps its own record of the
+    /// session behind a handle brings that record in line there. `None` removes it.
+    pub fn set_after_session_swap(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *lock(&self.after_session_swap) = hook;
+    }
+
+    /// How many in-place replacements this session went through: one that waited across a replacement reads a
+    /// different count, though the session object is the same.
+    pub fn session_replacements(&self) -> u64 {
+        self.session_replacements.load(Ordering::SeqCst)
+    }
+
+    fn run_after_session_swap(&self) {
+        self.session_replacements.fetch_add(1, Ordering::SeqCst);
+        let hook = lock(&self.after_session_swap).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// senpi `setBeforeSessionInvalidate`.
     pub fn set_before_session_invalidate(&self, callback: Option<Arc<dyn Fn() + Send + Sync>>) {
         *lock(&self.before_session_invalidate) = callback;
@@ -21858,6 +22239,19 @@ impl AgentSession {
             self.state().pending_next_turn_messages.push(agent_message);
             return Ok(());
         }
+        // A notice never starts a turn and never adds one (senpi#7964): at once on an idle session, at the running
+        // run's next tool boundary otherwise. Either way it settles its delivery like a refused engine turn's entry.
+        if options.deliver_as == Some(maho_ext_api::DeliverAs::Notice) {
+            if let Some(receipt) = receipt.clone() {
+                self.track_queued_custom_receipt(message.clone(), receipt);
+            }
+            if self.is_streaming() || self.is_compacting() {
+                self.state().pending_custom_messages.push(message);
+            } else {
+                self.write_notice(message);
+            }
+            return Ok(());
+        }
         if (self.is_streaming() || self.is_compacting()) && options.trigger_turn {
             if let Some(receipt) = receipt {
                 self.track_queued_custom_receipt(message, receipt);
@@ -22938,25 +23332,78 @@ impl AgentSession {
         queued_id
     }
 
-    /// senpi `_removeQueuedInput`: a queued input reached a turn; forget its record and remember its id as
-    /// delivered.
-    fn remove_queued_input(&self, text: &str, mode: StreamingBehavior) {
+    /// senpi agent-session.ts `message_start`: the user message a run started with leaves the queue before the
+    /// queue update is emitted. The record is found by identity - the queued message itself, or the input's
+    /// `clientMessageId` - so an image-only input with no text to match removes its own record, not the first
+    /// empty-text one (senpi#3592, senpi#4064). `None`: no queued input delivered it.
+    fn remove_delivered_queued_input(
+        &self,
+        message: &AgentMessage,
+        text: &str,
+    ) -> Option<StreamingBehavior> {
         let mut state = self.state();
-        let Some(index) = state
-            .queued_input_order
-            .iter()
-            .position(|message| message.mode == mode && message.text == text)
-        else {
-            return;
-        };
-        let delivered = state.queued_input_order.remove(index);
-        state
-            .queued_messages
-            .retain(|(queued_id, _)| *queued_id != delivered.queued_id);
-        state.delivered_queued_ids.push_back(delivered.queued_id);
-        if state.delivered_queued_ids.len() > 256 {
-            state.delivered_queued_ids.pop_front();
+        // The message the queue handed the agent: exact for any input, image-only included.
+        let same_message = state.queued_input_order.iter().position(|input| {
+            state
+                .queued_messages
+                .iter()
+                .any(|(id, queued)| id == &input.queued_id && queued == message)
+        });
+        let client_message_id = message.try_as_llm().and_then(|message| match message {
+            maho_ai::types::Message::User(user) => user.client_message_id.clone(),
+            _ => None,
+        });
+        // The message a `message_start` reports need not be the very object the queue stored (a rebuilt message, a
+        // fresh timestamp), so the id it carries is the second identity: an image-only input has no text to fall back
+        // on and leaves through it too.
+        let queued = same_message.or_else(|| {
+            let client_message_id = client_message_id.as_deref()?;
+            state
+                .queued_input_order
+                .iter()
+                .position(|input| input.client_message_id.as_deref() == Some(client_message_id))
+        });
+        // An id the session queued nothing under delivers no queued input, and text alone must not guess one.
+        if queued.is_none() && (client_message_id.is_some() || text.is_empty()) {
+            return None;
         }
+        let mode = queued.map_or_else(
+            || {
+                if state.steering_messages.iter().any(|queued| queued == text) {
+                    StreamingBehavior::Steer
+                } else {
+                    StreamingBehavior::FollowUp
+                }
+            },
+            |index| state.queued_input_order[index].mode,
+        );
+        let text_index = match queued {
+            Some(index) => queued_text_index(&state, index, mode),
+            None => {
+                let texts = match mode {
+                    StreamingBehavior::Steer => &state.steering_messages,
+                    StreamingBehavior::FollowUp => &state.follow_up_messages,
+                };
+                texts.iter().position(|queued| queued == text)
+            }
+        }?;
+        let texts = match mode {
+            StreamingBehavior::Steer => &mut state.steering_messages,
+            StreamingBehavior::FollowUp => &mut state.follow_up_messages,
+        };
+        texts.remove(text_index);
+        let index = queued.or_else(|| {
+            state
+                .queued_input_order
+                .iter()
+                .position(|input| input.mode == mode && input.text == text)
+        });
+        // The record leaves under the same guard as its text: a re-lock could see the queue moved by another thread
+        // (an enqueue, a dequeue, a clear) and remove a different record at that index.
+        if let Some(index) = index {
+            forget_queued_input(&mut state, index);
+        }
+        Some(mode)
     }
 
     /// senpi `dequeueQueuedInput`: removes one queued input before it reaches a turn, from the visible lists and
@@ -23110,7 +23557,8 @@ impl AgentSession {
             };
             if expected_revision.is_some_and(|expected| expected != record.revision) {
                 // An input that already left the native queue answers already_delivered, as without a revision;
-                // replacing the message with itself is a read-only probe of that queue.
+                // replacing the message with itself is a read-only probe of that queue. A copy a failed claim
+                // holds outside the native queue (senpi#4045) still counts as queued for this probe.
                 let queued = message.as_ref().is_some_and(|message| {
                     deferred_index.is_some()
                         || self.agent.change_queued_message(
@@ -23119,6 +23567,10 @@ impl AgentSession {
                             occurrence,
                             Some(message.clone()),
                         )
+                        || self
+                            .pending_inputs
+                            .get()
+                            .is_some_and(|pending| pending.holds_retained(message))
                 });
                 return if queued {
                     QueuedInputChange::Conflict
@@ -23139,7 +23591,9 @@ impl AgentSession {
                     .is_some_and(|pending| pending.has_admitted(client_message_id))
             {
                 // The same message can also be waiting as a post-compaction deferred copy: a custody check that saw
-                // only the native queues split a copy that is still queued there.
+                // only the native queues split a copy that is still queued there. A copy a failed claim holds
+                // outside the native queue (senpi#4045) is still queued too, so fall through to the probe below,
+                // whose retained fallback applies the edit or removal to that copy.
                 let queued = message.as_ref().is_some_and(|message| {
                     deferred_index.is_some()
                         || self.agent.peek_queued_messages(true).contains(message)
@@ -23148,13 +23602,39 @@ impl AgentSession {
                             .iter()
                             .chain(state.post_compaction_deferred_follow_up_messages.iter())
                             .any(|queued| queued == message)
+                        || self
+                            .pending_inputs
+                            .get()
+                            .is_some_and(|pending| pending.holds_retained(message))
                 });
-                return if queued {
-                    QueuedInputChange::Conflict
-                } else {
-                    QueuedInputChange::AlreadyDelivered
-                };
+                if !queued {
+                    return QueuedInputChange::AlreadyDelivered;
+                }
+                if deferred_index.is_some()
+                    || message.as_ref().is_some_and(|message| {
+                        self.agent.peek_queued_messages(true).contains(message)
+                            || state
+                                .post_compaction_deferred_steering_messages
+                                .iter()
+                                .chain(state.post_compaction_deferred_follow_up_messages.iter())
+                                .any(|queued| queued == message)
+                    })
+                {
+                    return QueuedInputChange::Conflict;
+                }
             }
+            // A failed claim or release holds its drained copy outside the native queue until the next claim
+            // (senpi#4045): when the native queue no longer has the message, the edit or removal applies to
+            // that held copy instead, keeping its reservation.
+            let holds_retained = |message: &AgentMessage, next: Option<&AgentMessage>| {
+                let Some(pending) = self.pending_inputs.get() else {
+                    return false;
+                };
+                match next {
+                    Some(next) => pending.replace_retained(message, next),
+                    None => pending.remove_retained(message),
+                }
+            };
             let still_queued = message.as_ref().is_some_and(|message| {
                 deferred_index.is_some()
                     || self.agent.change_queued_message(
@@ -23163,6 +23643,7 @@ impl AgentSession {
                         occurrence,
                         next_message.clone(),
                     )
+                    || holds_retained(message, next_message.as_ref())
             });
             if !still_queued {
                 return QueuedInputChange::AlreadyDelivered;
@@ -23183,20 +23664,11 @@ impl AgentSession {
                     Some(next) => deferred[position] = next.clone(),
                 }
             }
-            let text_occurrence = state.queued_input_order[..index]
-                .iter()
-                .filter(|input| input.mode == record.mode && input.text == record.text)
-                .count();
+            let text_index = queued_text_index(state, index, record.mode);
             let texts = match record.mode {
                 StreamingBehavior::Steer => &mut state.steering_messages,
                 StreamingBehavior::FollowUp => &mut state.follow_up_messages,
             };
-            let text_index = texts
-                .iter()
-                .enumerate()
-                .filter(|(_, text)| **text == record.text)
-                .nth(text_occurrence)
-                .map(|(position, _)| position);
             match (next_text, next_message) {
                 (Some(text), Some(next_message)) => {
                     if let Some(position) = text_index {
@@ -24987,6 +25459,46 @@ fn user_message_text(message: &AgentMessage) -> String {
     }
 }
 
+/// senpi `_removeQueuedInput`: a queued input reached a turn; forget its record and remember its id as delivered.
+/// Free of the session so a caller can run it under the guard it already holds, with no second lock.
+fn forget_queued_input(state: &mut AgentSessionState, index: usize) {
+    if index >= state.queued_input_order.len() {
+        return;
+    }
+    let delivered = state.queued_input_order.remove(index);
+    state
+        .queued_messages
+        .retain(|(queued_id, _)| *queued_id != delivered.queued_id);
+    state.delivered_queued_ids.push_back(delivered.queued_id);
+    if state.delivered_queued_ids.len() > 256 {
+        state.delivered_queued_ids.pop_front();
+    }
+}
+
+/// senpi `_queuedTextIndex`: where the queued record at `index` sits in its mode's text list. Equal queued inputs are
+/// told apart by their place among the inputs queued in the same mode, an occurrence the flat text list does not show.
+fn queued_text_index(
+    state: &AgentSessionState,
+    index: usize,
+    mode: StreamingBehavior,
+) -> Option<usize> {
+    let record = state.queued_input_order.get(index)?;
+    let occurrence = state.queued_input_order[..index]
+        .iter()
+        .filter(|input| input.mode == record.mode && input.text == record.text)
+        .count();
+    let texts = match mode {
+        StreamingBehavior::Steer => &state.steering_messages,
+        StreamingBehavior::FollowUp => &state.follow_up_messages,
+    };
+    texts
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| **text == record.text)
+        .nth(occurrence)
+        .map(|(position, _)| position)
+}
+
 /// senpi `estimateMessagesTokens` (agent-session.ts module helper).
 fn estimate_messages_tokens(messages: &[Value]) -> u64 {
     messages
@@ -25148,10 +25660,11 @@ impl crate::work_obligations::CustodyStore for SessionCustodyStore {
     ) -> Result<(), String> {
         let inner = self.0.upgrade().ok_or("Session disposed")?;
         let mut manager = lock(&inner.session_manager);
-        manager.append_custom(
-            "work-custody",
-            Some(serde_json::to_value(record).map_err(|e| e.to_string())?),
-        );
+        let mut data = serde_json::to_value(record).map_err(|e| e.to_string())?;
+        // senpi `appendCustody`: every custody record names its owning session, so a reopened session replays only
+        // its own deliveries (senpi#7964).
+        data["sessionId"] = json!(manager.session_id());
+        manager.append_custom("work-custody", Some(data));
         manager.take_write_error().map_or(Ok(()), Err)
     }
     fn changed(&mut self) {
@@ -25322,6 +25835,32 @@ impl AgentSession {
                 }),
             );
         }
+    }
+
+    /// senpi `port.retain` (senpi#7964): retains an external delivery's durable custody before anything is written,
+    /// so a crash in between replays it after a restart. The notice lane is the one that needs it: it has no run to
+    /// carry its write, so without custody a crash would lose it.
+    fn retain_external_delivery(&self, message: &Value) -> Result<String, String> {
+        let custom_type = message["customType"].as_str().unwrap_or_default();
+        let delivery_id = message["details"]["delivery_id"]
+            .as_str()
+            .ok_or("missing delivery id")?;
+        let key = format!(
+            "{}{custom_type}:{delivery_id}",
+            maho_ext_api::ENGINE_DELIVERY_KEY_PREFIX
+        );
+        Ok(self.with_work_obligations(|registry| {
+            registry
+                .admit_external(
+                    &key,
+                    crate::work_custody_record::CustodyPayload {
+                        message: message.clone(),
+                        deliver_as: None,
+                        item_ids: None,
+                    },
+                )
+                .ok_or("custody could not be persisted")
+        })?)
     }
 
     /// Ticket admission precedes every write. Delivery is acknowledged only by the transcript receipt.

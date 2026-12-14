@@ -143,7 +143,7 @@ fn generate_id(exists: impl Fn(&str) -> bool) -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-fn entry_type(entry: &Value) -> &str {
+pub(crate) fn entry_type(entry: &Value) -> &str {
     entry
         .get("type")
         .and_then(Value::as_str)
@@ -438,6 +438,82 @@ fn get_session_context_settings(path: &[&Value]) -> ContextSettings {
     }
 }
 
+/// senpi policy-refusal-exchange.ts `refusedTurnIndexes` (senpi#7989): indexes of every message in a
+/// turn a provider policy refusal ended - from the input that started the turn to the next input,
+/// tool calls with their results. Replaying the refused input makes every later request refused
+/// again, on any model, so no request, compaction or summary may carry it. The refusal is recognized
+/// from the recorded message alone, so a session written before the refusal was marked recovers on
+/// load. Only user/assistant/toolResult roles are exchange messages.
+pub fn refused_turn_indexes(messages: &[Value]) -> std::collections::HashSet<usize> {
+    fn close_turn(
+        messages: &[Value],
+        turn_start: usize,
+        turn_refused: bool,
+        end: usize,
+        refused: &mut std::collections::HashSet<usize>,
+    ) {
+        if !turn_refused {
+            return;
+        }
+        for index in turn_start..end {
+            let role = messages
+                .get(index)
+                .and_then(|message| message.get("role"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(role, "user" | "assistant" | "toolResult") {
+                refused.insert(index);
+            }
+        }
+    }
+    let mut refused = std::collections::HashSet::new();
+    let mut turn_start = 0usize;
+    let mut turn_refused = false;
+    for (index, message) in messages.iter().enumerate() {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if role == "user" {
+            close_turn(messages, turn_start, turn_refused, index, &mut refused);
+            turn_start = index;
+            turn_refused = false;
+        } else if role == "assistant" && is_classifier_refusal_json(message) {
+            turn_refused = true;
+        }
+    }
+    close_turn(
+        messages,
+        turn_start,
+        turn_refused,
+        messages.len(),
+        &mut refused,
+    );
+    refused
+}
+
+/// The refusal a recorded assistant message carries, read from its provider fields only: typed
+/// `stopDetails`, the error text of a provider error, and the local-failure mark (senpi#7989).
+fn is_classifier_refusal_json(message: &Value) -> bool {
+    let stop_reason = message.get("stopReason").and_then(Value::as_str);
+    let typed = message
+        .get("stopDetails")
+        .and_then(|details| details.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind, "refusal" | "sensitive"));
+    if typed {
+        return matches!(stop_reason, Some("error" | "toolUse"));
+    }
+    stop_reason == Some("error")
+        && message.get("failureSource").and_then(Value::as_str) != Some("local")
+        && message
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .is_some_and(|text| {
+                maho_ai::utils::stop_details::message_has_policy_refusal_wording(text)
+            })
+}
+
 pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
     match entry_type(entry) {
         "message" => {
@@ -589,54 +665,6 @@ pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> Sessio
     })
 }
 
-/// The summary replaces the user's own turns, so it carries the language they were written in,
-/// read from the user messages before the compaction (omo#11527).
-fn annotate_compaction_user_language(projected: &mut [(&Value, Vec<Value>)], path: &[&Value]) {
-    let Some((head_entry, head_messages)) = projected.first_mut() else {
-        return;
-    };
-    if entry_type(head_entry) != "compaction" {
-        return;
-    }
-    let Some(end) = path
-        .iter()
-        .position(|entry| entry.get("id") == head_entry.get("id"))
-    else {
-        return;
-    };
-    let user_messages: Vec<Value> = path[..end]
-        .iter()
-        .filter_map(|entry| {
-            if entry_type(entry) == "message" {
-                entry
-                    .get("message")
-                    .filter(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-            } else {
-                None
-            }
-        })
-        .cloned()
-        .collect();
-    let Some(user_language) = crate::user_language::latest_reply_language(&user_messages) else {
-        return;
-    };
-    for message in head_messages.iter_mut() {
-        let is_compaction_summary =
-            message.get("role").and_then(Value::as_str) == Some("compactionSummary");
-        let object = if is_compaction_summary {
-            message.as_object_mut()
-        } else {
-            None
-        };
-        if let Some(object) = object {
-            object.insert(
-                "userLanguage".to_owned(),
-                Value::String(user_language.clone()),
-            );
-        }
-    }
-}
-
 /// `build_session_context` over an already-walked path. The settings scan and the entry selection
 /// read only short fields (type, id, parentId, model and thinking fields, firstKeptEntryId, the
 /// retention policy), so they run on the path as given; `materialize` turns just the selected
@@ -671,7 +699,7 @@ fn build_session_context_from_path<'a>(
         .zip(materialize(selected.clone()))
         .map(|(entry, full)| (entry, session_entry_to_context_messages(&full)))
         .collect();
-    annotate_compaction_user_language(&mut projected, &path);
+    crate::compaction_reply_language::annotate_compaction_user_language(&mut projected, &path);
     let mut retained_messages: Vec<Value> = Vec::new();
     if let Some(retained_ids) = &retained_ids {
         for (entry, messages) in &projected {
@@ -687,6 +715,15 @@ fn build_session_context_from_path<'a>(
             crate::retained_message_projection::project_retained_messages(&retained_messages);
     }
     let mut repaired = retained_messages.into_iter();
+    // senpi policy-refusal-exchange.ts (senpi#7989): a policy-refused turn never reaches the model
+    // again, also in a session file an earlier engine wrote - replaying the refused input makes every
+    // later request refused again, on any model. The transcript keeps the messages.
+    let refused = refused_turn_indexes(
+        &projected
+            .iter()
+            .flat_map(|(_, messages)| messages.iter().cloned())
+            .collect::<Vec<_>>(),
+    );
     let (entry_ids, messages) = projected
         .into_iter()
         .flat_map(|(entry, messages)| {
@@ -710,6 +747,9 @@ fn build_session_context_from_path<'a>(
                 })
                 .collect::<Vec<_>>()
         })
+        .enumerate()
+        .filter(|(index, _)| !refused.contains(index))
+        .map(|(_, pair)| pair)
         .unzip();
     SessionContext {
         messages,
@@ -1480,13 +1520,15 @@ impl SessionManager {
             crate::session_entry_file::ForkSource::Session(entries)
             | crate::session_entry_file::ForkSource::Headerless(entries) => entries,
         };
+        // Validate the id before creating anything (senpi#5930): checked after the folder was created, a
+        // trailing-separator id left an empty folder behind.
+        if let Some(id) = options.as_ref().and_then(|options| options.id.as_deref()) {
+            assert_valid_session_id(id);
+        }
         let dir = session_dir
             .map(|session_dir| normalize_path(session_dir, &PathInputOptions::default()))
             .unwrap_or_else(|| get_default_session_dir(&resolved_target_cwd));
         let _ = std::fs::create_dir_all(&dir);
-        if let Some(id) = options.as_ref().and_then(|options| options.id.as_deref()) {
-            assert_valid_session_id(id);
-        }
         let new_session_id = options
             .as_ref()
             .and_then(|options| options.id.clone())
@@ -2677,6 +2719,14 @@ impl SessionManager {
         }
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
+        }
+        // senpi compactionReplyLanguageFields(from.messages) (senpi#3519): read the reply language
+        // from the whole context this compaction replaces, before the resident mirror is trimmed
+        // to the new window, so chained checkpoints keep it.
+        for (field, value) in crate::compaction_reply_language::compaction_reply_language_fields(
+            &self.current_context().messages,
+        ) {
+            entry.insert(field, value);
         }
         let entry = Value::Object(entry);
         self.append_entry(entry.clone());
@@ -4593,6 +4643,41 @@ mod tests {
         forked.dispose();
     }
 
+    // senpi#5930 custom-session-id.test.ts: a fork id ending in a separator is refused before the session folder
+    // is created.
+    #[test]
+    fn fork_from_rejects_an_id_ending_in_a_separator_before_creating_the_session_folder() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let source_file = tmp.path().join("source.jsonl");
+        std::fs::write(
+            &source_file,
+            format!(
+                "{}\n",
+                serialize_entry(&header("source-session-id", Some(3), dir.as_str()))
+            ),
+        )
+        .expect("write source");
+        let target_dir = tmp.path().join("not-yet-created");
+        let (source, target) = (
+            source_file.to_string_lossy().into_owned(),
+            target_dir.to_string_lossy().into_owned(),
+        );
+        let forked = std::panic::catch_unwind(|| {
+            SessionManager::fork_from(
+                &source,
+                &dir,
+                Some(&target),
+                Some(NewSessionOptions {
+                    id: Some("copy-".to_owned()),
+                    ..Default::default()
+                }),
+            )
+        });
+        assert!(forked.is_err());
+        assert!(!target_dir.exists());
+    }
+
     #[test]
     fn fork_from_forks_a_headerless_source_and_names_what_it_refuses() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -6246,6 +6331,151 @@ mod tests {
 }
 
 #[cfg(test)]
+mod compaction_reply_language_tests {
+    use super::*;
+
+    fn long_output() -> String {
+        let sentence = "The build finished and every check reported green on this head. ";
+        sentence.repeat(4000usize.div_ceil(sentence.len()) + 1)
+    }
+
+    fn tool_call(manager: &mut SessionManager, id: &str) -> String {
+        let entry = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "toolCall", "id": id, "name": "read", "arguments": {}}],
+            "provider": "p", "model": "m", "stopReason": "toolUse", "timestamp": 2,
+        }));
+        entry["id"].as_str().expect("tool call id").to_owned()
+    }
+
+    fn tool_result(manager: &mut SessionManager, id: &str, text: &str) {
+        manager.append_message(json!({
+            "role": "toolResult", "toolCallId": id, "toolName": "read",
+            "content": [{"type": "text", "text": text}], "isError": false, "timestamp": 3,
+        }));
+    }
+
+    fn summary_note(messages: &[Value]) -> Option<Value> {
+        messages
+            .iter()
+            .find(|message| {
+                message.get("role").and_then(Value::as_str) == Some("compactionSummary")
+            })
+            .map(|message| {
+                json!({
+                    "userLanguage": message.get("userLanguage"),
+                    "userLanguageRequested": message.get("userLanguageRequested"),
+                })
+            })
+    }
+
+    #[test]
+    fn append_compaction_records_the_reply_language_and_the_summary_keeps_it() {
+        // Given a Korean user turn followed by a long English tool result.
+        let mut manager = SessionManager::in_memory("", None, None);
+        manager.append_message(json!({"role": "user", "content": "빌드 로그 확인하고 실패한 테스트 고쳐줘", "timestamp": 1}));
+        tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", &long_output());
+        let first_kept = tool_call(&mut manager, "call-2");
+        tool_result(&mut manager, "call-2", "ok");
+
+        // When the compaction is appended.
+        let entry = manager.append_compaction(
+            "## 1. User Requests (Verbatim)\n- Fix the failing test.",
+            &first_kept,
+            1000,
+            None,
+            None,
+            None,
+        );
+
+        // Then the entry records the language the turn established, and the projected summary
+        // carries the same record into convert_to_llm.
+        assert_eq!(entry["userLanguage"], json!("Korean"));
+        assert_eq!(entry["userLanguageRequested"], json!(false));
+        let context = manager.current_context();
+        assert_eq!(
+            summary_note(&context.messages),
+            Some(json!({"userLanguage": "Korean", "userLanguageRequested": false}))
+        );
+        let converted = crate::messages::convert_to_llm(&context.messages);
+        let note = crate::user_language::reply_language_note("Korean", false);
+        let noted = converted.iter().filter(|message| {
+            message["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(note.as_str()))
+                })
+            })
+        });
+        assert_eq!(noted.count(), 1);
+    }
+
+    #[test]
+    fn chained_compactions_keep_the_recorded_reply_language() {
+        // Given a first compaction that recorded a requested language.
+        let mut manager = SessionManager::in_memory("", None, None);
+        manager.append_message(json!({"role": "user", "content": "영어로 답해줘", "timestamp": 1}));
+        tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", &long_output());
+        let first_kept = tool_call(&mut manager, "call-2");
+        tool_result(&mut manager, "call-2", "ok");
+
+        let first = manager.append_compaction("first summary", &first_kept, 1000, None, None, None);
+        assert_eq!(first["userLanguage"], json!("English"));
+        assert_eq!(first["userLanguageRequested"], json!(true));
+
+        // And a second, chained compaction over the already-compacted context.
+        tool_call(&mut manager, "call-3");
+        tool_result(&mut manager, "call-3", &long_output());
+        let second_kept = tool_call(&mut manager, "call-4");
+        tool_result(&mut manager, "call-4", "ok");
+        let second =
+            manager.append_compaction("second summary", &second_kept, 1000, None, None, None);
+
+        // Then the second entry still records the requested language from the first summary.
+        assert_eq!(second["userLanguage"], json!("English"));
+        assert_eq!(second["userLanguageRequested"], json!(true));
+    }
+
+    #[test]
+    fn a_pre_record_compaction_falls_back_to_the_user_messages_on_the_path() {
+        // Given a compaction entry written before the record existed.
+        let mut manager = SessionManager::in_memory("", None, None);
+        manager.append_message(
+            json!({"role": "user", "content": "빌드 로그 확인해줘", "timestamp": 1}),
+        );
+        let first_kept = tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", "ok");
+        let entry = manager.append_compaction("legacy summary", &first_kept, 10, None, None, None);
+        assert_eq!(entry["userLanguage"], json!("Korean"));
+
+        let mut entries = manager.entries();
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| entry_type(entry) == "compaction")
+        {
+            entry
+                .as_object_mut()
+                .expect("compaction entry")
+                .remove("userLanguage");
+            entry
+                .as_object_mut()
+                .expect("compaction entry")
+                .remove("userLanguageRequested");
+        }
+        let context = build_session_context(&entries, None);
+
+        // Then the projection reads the language from the user messages still on the path.
+        assert_eq!(
+            summary_note(&context.messages),
+            Some(json!({"userLanguage": "Korean", "userLanguageRequested": false}))
+        );
+    }
+}
+
+#[cfg(test)]
 mod prune_sessions_tests {
     use super::*;
     use std::time::{Duration, SystemTime};
@@ -6626,5 +6856,107 @@ mod discard_header_only_file_tests {
         manager.append_message(json!({"role": "user", "content": "hi", "timestamp": 1}));
         assert!(!manager.discard_header_only_file());
         assert!(exists(&file));
+    }
+}
+
+#[cfg(test)]
+mod policy_refusal_exchange_tests {
+    use super::*;
+
+    fn user(text: &str) -> Value {
+        json!({"role": "user", "content": text, "timestamp": 0})
+    }
+
+    fn assistant(text: &str) -> Value {
+        serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+            text,
+            Default::default(),
+        ))
+        .expect("assistant")
+    }
+
+    fn refusal() -> Value {
+        serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+            "",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(maho_ai::types::StopReason::Error),
+                error_message: Some("The model refused to complete the request".to_owned()),
+                stop_details: Some(maho_ai::types::AssistantStopDetails::Refusal {
+                    explanation: None,
+                }),
+                ..Default::default()
+            },
+        ))
+        .expect("refusal")
+    }
+
+    /// senpi policy-refusal-exchange.ts: a refused turn is its input, everything after it up to the
+    /// next input, and the refusal itself. The turn before it is untouched.
+    #[test]
+    fn marks_the_input_tools_and_results_of_a_refused_turn_only() {
+        let messages = [
+            user("earlier task"),
+            assistant("earlier answer"),
+            user("flagged task"),
+            json!({"role": "assistant", "content": [{"type": "toolCall", "id": "t", "name": "read", "arguments": {}}], "timestamp": 2}),
+            json!({"role": "toolResult", "toolCallId": "t", "content": [], "timestamp": 3}),
+            refusal(),
+            user("later task"),
+            assistant("later answer"),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [2, 3, 4, 5]);
+    }
+
+    /// A refused last turn has no following input to close it: it ends the message list.
+    #[test]
+    fn a_refused_turn_at_the_end_is_still_marked() {
+        let messages = [
+            user("earlier"),
+            assistant("answer"),
+            user("flagged"),
+            refusal(),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        let ordered = (0..messages.len())
+            .filter(|index| refused.contains(index))
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [2, 3]);
+    }
+
+    /// A complete reply that merely mentions the classifier wording is ordinary content.
+    #[test]
+    fn a_reply_that_quotes_the_wording_marks_nothing() {
+        let messages = [
+            user("explain"),
+            assistant("The log said: Cyber safeguards flagged this message."),
+        ];
+        assert!(refused_turn_indexes(&messages).is_empty());
+    }
+
+    /// senpi#7989: a policy block delivered as error text, with no typed stop details, still marks
+    /// its turn - the recorded message alone is enough to recognize it on load.
+    #[test]
+    fn a_wording_only_refusal_without_typed_details_marks_its_turn() {
+        let messages = [
+            user("flagged task"),
+            json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Cyber safeguards flagged this message. (invalid_request)", "timestamp": 1}),
+        ];
+        let refused = refused_turn_indexes(&messages);
+        assert_eq!(refused, [0, 1].into_iter().collect());
+    }
+
+    /// The same wording on a locally-marked failure is local code reporting, not a classifier's
+    /// verdict, so its turn stays.
+    #[test]
+    fn a_locally_marked_failure_with_the_wording_marks_nothing() {
+        let messages = [
+            user("task"),
+            json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": "Cyber safeguards flagged this message.", "failureSource": "local", "timestamp": 1}),
+        ];
+        assert!(refused_turn_indexes(&messages).is_empty());
     }
 }
