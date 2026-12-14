@@ -2714,7 +2714,7 @@ impl HostCore {
                 };
                 let set = {
                     let registry = self.registry.lock().await;
-                    registry.get(&session_id).and_then(|entry| {
+                    registry.get(&session_id).map(|entry| {
                         entry
                             .runtime
                             .as_ref()
@@ -2722,7 +2722,16 @@ impl HostCore {
                     })
                 };
                 match set {
-                    Some(set) => self.success(
+                    // A retained row (an entry the registry holds with no runtime) has no live work yet: the empty
+                    // set is the truth, not an unknown session.
+                    Some(None) => self.success(
+                        connection,
+                        command.id.clone(),
+                        "list_background",
+                        Some(maho_core::background_set::BackgroundSet::default().to_value()),
+                        Some(session_id),
+                    ),
+                    Some(Some(set)) => self.success(
                         connection,
                         command.id.clone(),
                         "list_background",
@@ -9752,6 +9761,69 @@ done"#
         assert_eq!(next(&mut owner).await["type"], "agent_end");
         assert!(!core.attachments.lock().unwrap().owns(Some("observer"), "s"));
     }
+    /// senpi#7782 review 2: `list_background` answers three ways and each is its own reply - a loaded session's
+    /// set, a retained row's empty set, and a missing session id or an unknown session's refusal.
+    #[tokio::test]
+    async fn list_background_answers_a_loaded_retained_or_unknown_session() {
+        let core = idle_core();
+        let mut client = peer(&core, "c");
+        // No session id: a refusal naming what is missing, never an empty set for some other session.
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"n","type":"list_background"}).to_string(),
+        )
+        .await
+        .unwrap();
+        let missing = next(&mut client).await;
+        assert_eq!(missing["success"], false, "{missing}");
+        assert_eq!(missing["errorCode"], "invalid_request");
+        assert_eq!(
+            missing["errorData"]["detail"],
+            "list_background names a session"
+        );
+        // A session id no entry holds: the typed unknown-session refusal.
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"u","type":"list_background","sessionId":"rpc-404"})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let unknown = next(&mut client).await;
+        assert_eq!(unknown["success"], false, "{unknown}");
+        assert_eq!(unknown["errorCode"], "unknown_session");
+        // A retained row (an entry with no runtime yet) has no live work: the empty set is the truth.
+        let profile = crate::session_registry::RpcSessionLaunchProfile {
+            cwd: "/tmp".to_owned(),
+            ..Default::default()
+        };
+        let handle = {
+            let admission = core
+                .registry
+                .lock()
+                .await
+                .admit_open(profile, false, 0.0)
+                .unwrap();
+            let crate::session_registry::OpenAdmission::Create(handle) = admission else {
+                panic!("a new session should be admitted");
+            };
+            handle
+        };
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"r","type":"list_background","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let retained = next(&mut client).await;
+        assert_eq!(retained["success"], true, "{retained}");
+        assert_eq!(
+            retained["data"],
+            serde_json::json!({"items": []}),
+            "a retained row answers the empty set, not a refusal: {retained}"
+        );
+    }
+
     #[tokio::test]
     async fn a_dropped_connection_gives_up_every_attachment_it_held() {
         let core = idle_core();
