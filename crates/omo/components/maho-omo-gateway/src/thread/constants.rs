@@ -45,6 +45,9 @@ pub const GATEWAY_PROVENANCE_SENTENCE: &str = "This content was relayed by the g
 pub const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
 pub const SESSION_RELEASED_ENTRY_TYPE: &str = "session_released";
 
+/// One thread's metadata value, as JSON in UTF-8 bytes (#15221 row 25): a larger value is refused, never cut.
+pub const THREAD_METADATA_MAX_BYTES: usize = 4096;
+
 /// `DURABLE_ID_PATTERN` (`store-ops.ts`): what may name a target session or a delivery.
 pub fn is_durable_id(value: &str) -> bool {
     let bytes = value.as_bytes();

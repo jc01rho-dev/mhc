@@ -506,6 +506,7 @@ mod tests {
                 description: Some("Open.".into()),
                 await_spec: None,
                 wake: None,
+                outbound: None,
             },
         ]);
         assert_eq!(

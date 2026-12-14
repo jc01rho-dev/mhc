@@ -277,17 +277,24 @@ pub(crate) fn stripped_message_update(
 pub fn fallback_diagnostic(event: &maho_ext_api::AgentSessionEvent) -> Option<String> {
     use maho_ext_api::AgentSessionEvent;
     match event {
-        // senpi print-mode.ts: a usage limit names what hit it instead of the bare reason.
+        // senpi print-mode.ts: a usage limit names what hit it instead of the bare reason, and a turn-scoped
+        // fallback says so (senpi#7989).
         AgentSessionEvent::RetryFallbackApplied {
             from,
             to,
             reason,
+            scope,
             limit,
             ..
         } => Some(format!(
-            "Model fallback: {from} -> {to} ({})\n",
+            "Model fallback: {from} -> {to} ({}){}\n",
             maho_core::retry_fallback::usage_limit::usage_limit_cause(from, *limit)
-                .unwrap_or_else(|| reason.clone())
+                .unwrap_or_else(|| reason.clone()),
+            if scope == "turn" {
+                " this turn only"
+            } else {
+                ""
+            }
         )),
         AgentSessionEvent::RetryFallbackExhausted {
             chain_key,
@@ -559,6 +566,7 @@ mod tests {
             to: "openai/gpt-4o".into(),
             chain_key: "anthropic/claude-opus-4-6".into(),
             reason: "billing".into(),
+            scope: "session".into(),
             limit: None,
         };
         assert_eq!(
@@ -583,6 +591,29 @@ mod tests {
             Some("Model fallback reverted: openai/gpt-4o -> anthropic/claude-opus-4-6\n")
         );
     }
+    // senpi print-mode.ts: the `Model fallback:` line appends `this turn only` for a turn-scoped fallback (senpi#7989).
+    #[test]
+    fn a_turn_scoped_fallback_says_it_ends_with_the_turn() {
+        use maho_ext_api::AgentSessionEvent;
+        let applied = |scope: &str| AgentSessionEvent::RetryFallbackApplied {
+            from: "anthropic/claude-opus-4-6".into(),
+            to: "openai/gpt-4o".into(),
+            chain_key: "anthropic/claude-opus-4-6".into(),
+            reason: "transient".into(),
+            scope: scope.into(),
+            limit: None,
+        };
+        assert_eq!(
+            fallback_diagnostic(&applied("turn")).as_deref(),
+            Some(
+                "Model fallback: anthropic/claude-opus-4-6 -> openai/gpt-4o (transient) this turn only\n"
+            )
+        );
+        assert_eq!(
+            fallback_diagnostic(&applied("session")).as_deref(),
+            Some("Model fallback: anthropic/claude-opus-4-6 -> openai/gpt-4o (transient)\n")
+        );
+    }
     // senpi print-mode.ts `usageLimitCause(from, limit) ?? reason` and the `fallback-unusable` revert suffix.
     #[test]
     fn a_usage_limit_names_what_hit_it_and_a_stranded_revert_says_why() {
@@ -592,6 +623,7 @@ mod tests {
             to: "openai/gpt-4o".into(),
             chain_key: "anthropic/claude-opus-4-6".into(),
             reason: "billing".into(),
+            scope: "session".into(),
             limit,
         };
         assert_eq!(

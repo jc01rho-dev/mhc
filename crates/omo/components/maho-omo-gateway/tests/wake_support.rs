@@ -127,6 +127,7 @@ impl WakeHarness {
                 },
                 endpoint_kind: None,
                 collapse_key: None,
+                notice: None,
             })
             .expect("enqueue");
         assert!(
