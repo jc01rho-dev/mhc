@@ -40,22 +40,23 @@ pub fn session_grants_error(value: Option<&serde_json::Value>) -> Option<String>
     None
 }
 
-/// The resource-loader withholding a policy-governed session is built with: without `context.files` no
-/// context file is read; without `skills` / `prompt_templates` none is listed, whatever path supplied it
-/// (settings, the host's own `--skill` / `--prompt-template` flags, an extension's `resources_discover`).
-/// Empty for an unrestricted session. Applied last over the host's own inputs (senpi `grantedResourceLoaderOptions`).
+/// The resource-loader withholding a policy-governed session is built with (senpi `grantedResourceLoaderOptions`):
+/// without `context.files` no context file is read; without `skills` / `prompt_templates` the loader discovers
+/// none. Each flag follows its own grant and only ever turns on, so the host's own inputs stay in force; the
+/// session applies this over them on every store of its inputs. A skill or template an explicit path or
+/// `resources_discover` supplies is withheld where the session takes resources in
+/// (`AgentSession::set_prompt_resources_with_diagnostics`), not by these flags.
 pub fn apply_grants_to_inputs(
     inputs: &mut crate::resource_loader::ResourceLoaderInputs,
-    grants: Option<&[String]>,
+    held: Option<&std::collections::BTreeSet<String>>,
 ) {
-    let held = session_grant_set(grants);
-    if !grant_holds(held.as_ref(), GRANT_CONTEXT_FILES) {
+    if !grant_holds(held, GRANT_CONTEXT_FILES) {
         inputs.no_context_files = true;
     }
-    if !grant_holds(held.as_ref(), GRANT_SKILLS) {
+    if !grant_holds(held, GRANT_SKILLS) {
         inputs.no_skills = true;
     }
-    if !grant_holds(held.as_ref(), GRANT_PROMPT_TEMPLATES) {
+    if !grant_holds(held, GRANT_PROMPT_TEMPLATES) {
         inputs.no_prompt_templates = true;
     }
 }
@@ -94,15 +95,36 @@ mod tests {
         assert!(!grant_holds(empty.as_ref(), GRANT_SKILLS));
     }
 
+    // senpi#7944 review HIGH 1: each flag follows its own grant, whatever else the policy holds.
     #[test]
     fn grants_withhold_context_skills_and_prompt_templates_only() {
-        let mut inputs = crate::resource_loader::ResourceLoaderInputs::default();
-        apply_grants_to_inputs(&mut inputs, Some(&["skills".to_owned()]));
-        assert!(inputs.no_context_files);
-        assert!(!inputs.no_skills);
-        assert!(inputs.no_prompt_templates);
-        let mut open = crate::resource_loader::ResourceLoaderInputs::default();
-        apply_grants_to_inputs(&mut open, None);
-        assert!(!open.no_context_files && !open.no_skills && !open.no_prompt_templates);
+        let withheld = |grants: Option<&[&str]>| {
+            let names: Option<Vec<String>> =
+                grants.map(|names| names.iter().map(|name| (*name).to_owned()).collect());
+            let mut inputs = crate::resource_loader::ResourceLoaderInputs::default();
+            apply_grants_to_inputs(&mut inputs, session_grant_set(names.as_deref()).as_ref());
+            (
+                inputs.no_context_files,
+                inputs.no_skills,
+                inputs.no_prompt_templates,
+            )
+        };
+        assert_eq!(withheld(None), (false, false, false));
+        assert_eq!(withheld(Some(&[])), (true, true, true));
+        assert_eq!(withheld(Some(&["context.files"])), (false, true, true));
+        assert_eq!(withheld(Some(&["skills"])), (true, false, true));
+        assert_eq!(withheld(Some(&["prompt_templates"])), (true, true, false));
+        assert_eq!(
+            withheld(Some(&["context.files", "skills", "prompt_templates"])),
+            (false, false, false)
+        );
+        // The inputs the host brought stay in force: a policy only adds withholding.
+        let mut inputs = crate::resource_loader::ResourceLoaderInputs {
+            no_skills: true,
+            ..Default::default()
+        };
+        let held = session_grant_set(Some(&["skills".to_owned()]));
+        apply_grants_to_inputs(&mut inputs, held.as_ref());
+        assert!(inputs.no_skills);
     }
 }

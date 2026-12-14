@@ -694,6 +694,9 @@ impl ExtensionContextActions for ContextSessionManager {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.actions.get_session_env()
     }
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.actions.get_session_grants()
+    }
     fn get_kill_guard_session_env(
         &self,
         base: &BTreeMap<String, String>,
@@ -2663,9 +2666,31 @@ impl ExtensionRunner {
         self.runtime.assert_active()?;
         let mut event = ExtensionEvent::BeforeAgentStart(event);
         let mut combined = BeforeAgentStartCombinedResult::default();
-        for (path, handler) in self.handlers(EventKind::BeforeAgentStart) {
-            let policy_safe =
-                self.policy_safe_handler(&path, EventKind::BeforeAgentStart, &handler);
+        // senpi#7944: without the `extensions.prompt` grant every handler still runs, but only one registered
+        // `{ policySafe: true }` keeps the text it returns, its system prompt and its message alike.
+        let grants = self
+            .context_actions
+            .as_ref()
+            .and_then(|actions| actions.get_session_grants());
+        let prompt_granted = maho_ext_api::session_grants::grant_holds(
+            grants.as_ref(),
+            maho_ext_api::session_grants::GRANT_EXTENSIONS_PROMPT,
+        );
+        // Read off the registered handlers: `own_handlers` wraps each one, and a wrapper shares no identity with
+        // the registration its options belong to.
+        let registered = self.raw_handlers(EventKind::BeforeAgentStart);
+        let policy_safe_flags: Vec<bool> = registered
+            .iter()
+            .map(|(path, handler)| {
+                self.policy_safe_handler(path, EventKind::BeforeAgentStart, handler)
+            })
+            .collect();
+        for ((path, handler), policy_safe) in self
+            .own_handlers(registered)
+            .into_iter()
+            .zip(policy_safe_flags)
+        {
+            let keeps_text = prompt_granted || policy_safe;
             let mut context = self.create_context_for_extension(Some(&path))?;
             if let ExtensionEvent::BeforeAgentStart(current) = &event {
                 let prompt = current.system_prompt.clone();
@@ -2685,7 +2710,7 @@ impl ExtensionRunner {
                 Ok(
                     EventResult::BeforeAgentStart(next)
                     | EventResult::BeforeAgentStartPlaced(next, _),
-                ) => {
+                ) if keeps_text => {
                     let placement = placed.take();
                     parts = next.system_prompt_parts;
                     if let Some(message) = next.message {
@@ -2696,25 +2721,11 @@ impl ExtensionRunner {
                         }
                     }
                     if let Some(prompt) = next.system_prompt {
-                        // senpi#7944: without the `extensions.prompt` grant every handler still runs, but
-                        // only a policy-safe one's prompt change is kept.
-                        let prompt_held = {
-                            let grants = context
-                                .session_manager
-                                .extension_context_actions()
-                                .and_then(|actions| actions.get_session_grants());
-                            maho_ext_api::session_grants::grant_holds(
-                                grants.as_ref(),
-                                maho_ext_api::session_grants::GRANT_EXTENSIONS_PROMPT,
-                            ) || policy_safe
-                        };
-                        if prompt_held {
-                            if let ExtensionEvent::BeforeAgentStart(current) = &mut event {
-                                current.system_prompt = prompt.clone();
-                            }
-                            combined.system_prompt = Some(prompt);
-                            combined.system_prompt_parts = parts.clone();
+                        if let ExtensionEvent::BeforeAgentStart(current) = &mut event {
+                            current.system_prompt = prompt.clone();
                         }
+                        combined.system_prompt = Some(prompt);
+                        combined.system_prompt_parts = parts.clone();
                     }
                 }
                 Ok(_) => {}

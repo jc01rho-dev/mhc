@@ -23,8 +23,19 @@ fn persona_grants_are_validated_and_part_of_sameness() {
     assert!(!attach_persona_mismatch(Some(&reordered), Some(&held)));
     let other = parse_session_persona(Some(&json!({"grants":["skills"]}))).unwrap();
     assert!(attach_persona_mismatch(Some(&other), Some(&held)));
-    let unrestricted = parse_session_persona(Some(&json!({"tools":[]}))).unwrap();
-    assert!(attach_persona_mismatch(Some(&held), Some(&unrestricted)));
+    // Only `grants` differs below, so each answer is the grants comparison itself (a differing `tools` list would
+    // refuse the attach on its own).
+    let open = parse_session_persona(Some(&json!({}))).unwrap();
+    let nothing_granted = parse_session_persona(Some(&json!({"grants":[]}))).unwrap();
+    assert!(attach_persona_mismatch(Some(&held), Some(&open)));
+    assert!(attach_persona_mismatch(Some(&open), Some(&held)));
+    assert!(attach_persona_mismatch(Some(&nothing_granted), Some(&open)));
+    assert!(attach_persona_mismatch(Some(&open), Some(&nothing_granted)));
+    assert!(!attach_persona_mismatch(
+        Some(&nothing_granted),
+        Some(&nothing_granted)
+    ));
+    assert!(!attach_persona_mismatch(Some(&open), Some(&open)));
 }
 
 fn names(list: &[&str]) -> Option<Vec<String>> {
