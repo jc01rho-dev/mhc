@@ -199,6 +199,7 @@ impl Extension for UltraworkExtension {
             on_turn,
             ExtensionHandlerOptions {
                 preview_safe: true,
+                policy_safe: false,
                 mutates_messages: None,
                 tools: None,
             },

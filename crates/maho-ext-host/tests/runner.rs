@@ -407,6 +407,7 @@ fn preview_unsafe_handlers_are_reported_by_extension_path() {
         EventKind::BeforeAgentStart,
         vec![ExtensionHandlerOptions {
             preview_safe: true,
+            policy_safe: false,
             mutates_messages: None,
             tools: None,
         }],
@@ -1446,6 +1447,7 @@ fn context_with_mutation_option(
         EventKind::Context,
         vec![ExtensionHandlerOptions {
             preview_safe: false,
+            policy_safe: false,
             mutates_messages,
             tools: None,
         }],
