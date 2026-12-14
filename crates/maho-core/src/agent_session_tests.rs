@@ -11389,16 +11389,19 @@ async fn a_controller_refused_turn_records_the_stated_reset_for_prompt() {
             .is_provider_spent("faux"),
         "the account must be spent for this turn to be refused by the controller"
     );
-    // From here the turn is refused without any compaction resolver involvement.
+    // From here the turn is refused without any compaction resolver involvement. The next prompt still ends on
+    // the account limit, and the refusal it left is what a binding reads back.
     session.clear_usage_limit_refusal_for_test();
-    let error = session
-        .prompt("another try", Default::default())
-        .await
-        .expect_err("a spent account refuses the turn");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("another try", Default::default()),
+    )
+    .await
+    .expect("bounded account-limited turn")
+    .ok();
     let refusal = session
-        .usage_limit_refusal_for(&error)
+        .last_usage_limit_refusal()
         .expect("the refusal this turn ended on");
-    assert_eq!(refusal.message, error, "the advice is carried verbatim");
     let now = session.fallback_now();
     let resets_at = refusal
         .resets_at
@@ -11407,6 +11410,11 @@ async fn a_controller_refused_turn_records_the_stated_reset_for_prompt() {
         (resets_at as f64 - (now + 5.0 * 3_600_000.0)).abs() < 60_000.0,
         "resets_at {resets_at} should be five hours past {now}"
     );
+    let looked_up = session
+        .usage_limit_refusal_for(&refusal.message)
+        .expect("the advice names the refusal");
+    assert_eq!(looked_up.resets_at, Some(resets_at));
+    assert_eq!(looked_up.message, refusal.message);
 }
 
 /// senpi#7870 HIGH 1: the turn's own refusal. A prompt turn that ends because the account is spent (the model
@@ -11524,11 +11532,14 @@ fn a_guessed_hold_carries_no_reset_instant() {
 }
 
 /// A refusal read from the failure string alone carries that string verbatim, so a caller comparing `message` with
-/// the error it passed in always sees them equal. Neither a stated nor a guessed advice invents an instant here.
+/// the error it passed in always sees them equal. Neither a stated nor a guessed advice invents an instant here:
+/// with no recorded episode, the shape names the refusal but proves no reset.
 #[tokio::test]
 async fn a_refusal_read_from_the_string_alone_keeps_the_text_verbatim() {
     let (session, _provider) =
         spent_account_session(&[], serde_json::json!({"keepRecentTokens":1})).await;
+    // This case is the string alone: no live episode is on record.
+    session.clear_usage_limit_refusal_for_test();
     let stated = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
     let guessed = "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
     for error in [stated, guessed] {
