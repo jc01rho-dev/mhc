@@ -111,6 +111,10 @@ pub type FavoriteChangeHandler = Box<dyn FnMut(FavoriteModelIds, &[ModelEntry], 
 /// senpi's `settingsManager.setDefaultModelAndProvider` call.
 pub type DefaultModelChangeHandler = Box<dyn FnMut(&ModelEntry)>;
 
+/// senpi#7411 `MIN_VISIBLE_MODELS`: the picker never shows fewer than one model, even when its own hint lines
+/// wrap at phone width and leave it room for only a couple.
+pub const MIN_VISIBLE_MODELS: usize = 1;
+
 pub struct ModelSelectorFavoriteOptions {
     pub favorite_model_ids: FavoriteModelIds,
     pub on_favorite_change: Option<FavoriteChangeHandler>,
