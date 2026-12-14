@@ -68,30 +68,75 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 
 /// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
 ///
-/// senpi#7574: the path probe runs on the identity worker, so no synchronous filesystem call for a path
-/// a tool call supplied touches the thread the host decides on. A probe the worker could not answer -
-/// it never started, or the path's identity is unknown - fails closed, so a link into a denied directory
-/// is refused instead of matching by spelling (senpi#7796).
+/// Row 153 fail-closed: when canonicalize fails for a reason other than "does not exist" (ENOTDIR,
+/// EACCES, a loop), the path identity is unknown rather than merely missing, so the entry is excluded
+/// (deny) instead of being matched by spelling only - a link into a denied directory must not slip
+/// through because its identity could not be read. A missing path (ENOENT) keeps the old behaviour:
+/// it is judged by spelling.
 pub fn excludes(
     service: &PermissionService,
     walked: &Path,
     cwd: Option<&Path>,
     tool: &str,
 ) -> bool {
-    let Some(facts) = crate::path_facts::path_facts(walked) else {
-        return true;
+    let resolved = match std::fs::canonicalize(walked) {
+        Ok(path) => Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return true,
     };
-    if facts.unresolved {
-        return true;
-    }
-    let spellings = walk_entry_spellings(walked, facts.canonical.as_deref(), cwd);
-    let canonical = facts.canonical.as_ref().map(|path| CanonicalIdentity {
-        path: path.to_string_lossy().into_owned(),
-        folds_case: facts.folds_case,
-    });
+    let spellings = walk_entry_spellings(walked, resolved.as_deref(), cwd);
+    let canonical = resolved.as_deref().map(canonical_identity);
     walk_permissions(tool).iter().any(|permission| {
         service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
     })
+}
+
+#[cfg(test)]
+mod row153_tests {
+    use super::*;
+    use crate::events::PermissionEventEmitter;
+
+    fn service_with(action: Action, pattern: &str) -> PermissionService {
+        PermissionService::new(
+            vec![crate::types::Rule {
+                permission: "read".into(),
+                pattern: pattern.into(),
+                action,
+                preset: false,
+            }],
+            vec![],
+            PermissionEventEmitter::default(),
+        )
+    }
+
+    /// Row 153: a path whose identity cannot be resolved (here ENOTDIR: a regular file used as a
+    /// directory) fails closed - excluded even under an allow-all rule, instead of matching by spelling.
+    #[test]
+    fn an_unresolvable_identity_fails_closed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("afile");
+        std::fs::write(&file, "x").expect("write");
+        let impossible = file.join("child");
+        let allow_all = service_with(Action::Allow, "*");
+        assert!(
+            excludes(&allow_all, &impossible, Some(dir.path()), "grep"),
+            "unresolvable identity must fail closed"
+        );
+    }
+
+    /// Row 153 boundary: a merely missing path (ENOENT) is judged by spelling, not blanket-denied.
+    #[test]
+    fn a_missing_path_is_judged_by_spelling() {
+        let dir = tempfile::tempdir().expect("dir");
+        let missing = dir.path().join("nope.txt");
+        let deny = service_with(Action::Deny, &missing.to_string_lossy());
+        assert!(excludes(&deny, &missing, Some(dir.path()), "grep"));
+        let allow = service_with(Action::Allow, "*");
+        assert!(
+            !excludes(&allow, &missing, Some(dir.path()), "grep"),
+            "a missing path under an allow rule is not excluded"
+        );
+    }
 }
 
 /// The permissions a walked entry is judged under: grep reads what it walks, the listing tools only
@@ -192,59 +237,4 @@ fn volume_folds_case(path: &Path) -> bool {
         return identity == other;
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::events::PermissionEventEmitter;
-
-    fn deny_read(path: &str) -> PermissionService {
-        PermissionService::new(
-            vec![crate::types::Rule {
-                permission: "read".to_owned(),
-                pattern: path.to_owned(),
-                action: Action::Deny,
-                preset: false,
-            }],
-            vec![],
-            PermissionEventEmitter::default(),
-        )
-    }
-
-    /// A missing path is not "unresolved" (ENOENT is a known answer) so it is judged by spelling,
-    /// not blanket-denied as an unresolvable identity.
-    #[test]
-    fn a_missing_path_is_judged_by_spelling() {
-        let dir = tempfile::tempdir().expect("dir");
-        let missing = dir.path().join("nope.txt");
-        let service = deny_read(&missing.to_string_lossy());
-        assert!(excludes(&service, &missing, Some(dir.path()), "grep"));
-    }
-
-    /// A path the probe cannot resolve (broken worker answer simulated via unresolved fact path) is
-    /// fail-closed. We exercise the real code path by pointing at a name whose parent is a regular
-    /// file, which makes canonicalize fail with ENOTDIR (not ENOENT) => unresolved => deny.
-    #[test]
-    fn an_unresolvable_identity_fails_closed() {
-        let dir = tempfile::tempdir().expect("dir");
-        let file = dir.path().join("afile");
-        std::fs::write(&file, "x").expect("write");
-        // "<file>/child" => canonicalize returns ENOTDIR, treated as unresolved by probe()
-        let impossible = file.join("child");
-        let allow_all = PermissionService::new(
-            vec![crate::types::Rule {
-                permission: "read".to_owned(),
-                pattern: "*".to_owned(),
-                action: Action::Allow,
-                preset: false,
-            }],
-            vec![],
-            PermissionEventEmitter::default(),
-        );
-        assert!(
-            excludes(&allow_all, &impossible, Some(dir.path()), "grep"),
-            "unresolvable must be excluded"
-        );
-    }
 }

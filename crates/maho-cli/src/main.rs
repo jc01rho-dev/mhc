@@ -19,6 +19,19 @@ const POST_SESSION_BLOCKING_GRACE: std::time::Duration = std::time::Duration::fr
 const ENTRY_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
+    // senpi#7901: register the launch's engine-only names at every entry point - this binary entry
+    // (print/json, PTY shell, tool child paths) as well as the CLI runtime - before any child can
+    // spawn, so the central scrub withholds them on every child path, not only SDK-backed ones.
+    {
+        let launch_env: std::collections::HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        if maho_core::engine_only_env::engine_only_env_listed(&launch_env) {
+            maho_process_env::env_scrub::set_engine_only_names(
+                maho_core::engine_only_env::engine_only_env_names(&launch_env),
+            );
+        }
+    }
     // senpi#4170: the cwd guard comes first, as in senpi's entries. The kill guard, the memory hook and an internal role
     // all run before `run()`, and a deleted working directory must be recovered before any of them reads it.
     if let Err(error) = maho_cli::valid_cwd::ensure_valid_cwd() {
@@ -1041,10 +1054,7 @@ fn run() -> Result<i32, String> {
         }
         output(&format!(
             "{}\n",
-            maho_cli::cli::list_models::list_models(
-                &maho_core::model_registry::ModelRegistry::new(runtime),
-                Some(search),
-            )
+            maho_cli::cli::list_models::list_models(&runtime, Some(search))
         ))?;
         return Ok(0);
     }

@@ -975,26 +975,54 @@ mod shell_lifecycle_tests {
         );
     }
 
-    /// senpi#7901 review: engine-only names are withheld even when the caller left env_passthrough as
-    /// None (the default). The scrub must not depend on passthrough being configured.
+    /// senpi#7901 review (HIGH): a default-options bash tool (no `env_passthrough`) with a
+    /// registered engine-only name must not pass that name to the spawned child. The operations
+    /// stub observes the exact environment the tool would spawn with.
     #[tokio::test]
-    async fn engine_only_name_is_withheld_with_default_options() {
-        // Register a name as engine-only for this process (OnceLock: first writer wins; tests that need
-        // a different value must use the direct helper). We assert via the scrub helper directly so the
-        // test does not depend on process-global ordering.
-        let mut env = std::collections::BTreeMap::from([
-            ("OMO_SOCKET".to_owned(), "/tmp/secret.sock".to_owned()),
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
+    async fn registered_engine_only_name_is_withheld_by_default_options_bash() {
+        struct EnvCapture(std::sync::Arc<Mutex<Vec<String>>>);
+        impl BashOperations for EnvCapture {
+            fn exec<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a Path,
+                options: BashExecOptions,
+            ) -> ToolFuture<'a, BashExit> {
+                Box::pin(async move {
+                    *self.0.lock().expect("capture") = options.env.keys().cloned().collect();
+                    Ok(BashExit { exit_code: Some(0) })
+                })
+            }
+        }
+        crate::env_scrub::set_engine_only_names(vec![
+            "OMO_SOCKET".to_owned(),
+            "MAHO_ENGINE_ONLY_ENV".to_owned(),
         ]);
-        crate::env_scrub::withhold_names(&mut env, &["OMO_SOCKET".to_owned()]);
-        assert!(!env.contains_key("OMO_SOCKET"));
-        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
-        // And the registered/central path: withhold_registered is a no-op only when nothing registered,
-        // but it must never panic and must preserve unrelated keys.
-        let mut env2 =
-            std::collections::BTreeMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
-        crate::env_scrub::withhold_registered(&mut env2);
-        assert_eq!(env2.get("PATH").map(String::as_str), Some("/usr/bin"));
+        let captured = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let tool = create_bash_tool_definition(
+            ".".into(),
+            BashToolOptions {
+                operations: Some(Arc::new(EnvCapture(captured.clone()))),
+                ..Default::default()
+            },
+        );
+        let _ = (tool.execute)(ToolCall {
+            id: "engine-only".into(),
+            params: json!({"command": "true"}),
+            signal: AbortSignal::default(),
+            on_update: None,
+            context: None,
+        })
+        .await;
+        let keys = captured.lock().expect("capture").clone();
+        assert!(
+            !keys.iter().any(|k| k == "OMO_SOCKET"),
+            "registered engine-only name must be withheld: {keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|k| k == "MAHO_ENGINE_ONLY_ENV"),
+            "the list variable itself must be withheld: {keys:?}"
+        );
     }
 
     #[tokio::test]

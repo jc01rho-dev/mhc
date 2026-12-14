@@ -50,30 +50,14 @@ pub fn engine_only_env_names(env: &HashMap<String, String>) -> Vec<String> {
     names
 }
 
-/// Whether the launch listed at least one valid name: only then does anything need withholding.
-pub fn engine_only_env_active(env: &HashMap<String, String>) -> bool {
-    !listed_engine_only_names(env).is_empty()
-}
-
-/// `env` without every name in `names`: the withheld names are absent, including over a value the engine
-/// inherited. `windows` matches names case-insensitively, as a Windows environment does.
-pub fn without_engine_only_env(
-    env: &HashMap<String, String>,
-    names: &[String],
-    windows: bool,
-) -> HashMap<String, String> {
-    let key_of = |name: &str| {
-        if windows {
-            name.to_ascii_uppercase()
-        } else {
-            name.to_owned()
-        }
-    };
-    let withheld: Vec<String> = names.iter().map(|name| key_of(name)).collect();
-    env.iter()
-        .filter(|(key, _)| !withheld.contains(&key_of(key)))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
+/// Whether the launch set any brand `ENGINE_ONLY_ENV` variable at all. Registration happens
+/// whenever one is set - even when it lists no valid name - because [`engine_only_env_names`]
+/// always carries the list variables themselves, and a child must never inherit them (senpi#7901
+/// review: an empty list must not let the list variable itself leak).
+pub fn engine_only_env_listed(env: &HashMap<String, String>) -> bool {
+    brand_env_names(ENGINE_ONLY_ENV_SUFFIX, Some(&crate::brand::brand_profile()))
+        .iter()
+        .any(|name| env.contains_key(name))
 }
 
 #[cfg(test)]
@@ -108,41 +92,20 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_list_is_inactive_but_the_list_variables_stay_engine_only() {
+    fn an_unset_list_does_not_register_but_a_set_one_always_does() {
         let empty = env(&[]);
-        assert!(!engine_only_env_active(&empty));
+        assert!(!engine_only_env_listed(&empty));
         assert!(
             !engine_only_env_names(&empty).is_empty(),
             "the brand list variables are engine-only even with no entries"
         );
 
-        let listed = env(&[("MAHO_ENGINE_ONLY_ENV", "OMO_SOCKET")]);
-        assert!(engine_only_env_active(&listed));
-    }
-
-    /// senpi test: a namesake the engine inherited is withheld from the child, not merely deleted from a
-    /// copy that a spawner would rebuild from the real environment.
-    #[test]
-    fn a_withheld_name_is_absent_from_the_child_environment() {
-        let inherited = env(&[
-            ("OMO_SOCKET", "/run/omo.sock"),
-            ("PATH", "/usr/bin"),
-            ("MAHO_ENGINE_ONLY_ENV", "OMO_SOCKET"),
-        ]);
-        let names = engine_only_env_names(&inherited);
-        let child = without_engine_only_env(&inherited, &names, false);
-        assert!(!child.contains_key("OMO_SOCKET"), "{child:?}");
+        // Set but listing no valid name: still registered, so the list variable itself is withheld.
+        let listed = env(&[("MAHO_ENGINE_ONLY_ENV", "bad-name, 1BAD")]);
+        assert!(engine_only_env_listed(&listed));
         assert!(
-            !child.contains_key("MAHO_ENGINE_ONLY_ENV"),
-            "the child cannot learn the list: {child:?}"
+            engine_only_env_names(&listed).contains(&"MAHO_ENGINE_ONLY_ENV".to_owned()),
+            "an empty-but-set list still withholds its own variable"
         );
-        assert_eq!(child.get("PATH"), Some(&"/usr/bin".to_owned()));
-    }
-
-    #[test]
-    fn windows_matches_names_case_insensitively() {
-        let inherited = env(&[("Omo_Socket", "x"), ("MAHO_ENGINE_ONLY_ENV", "OMO_SOCKET")]);
-        let child = without_engine_only_env(&inherited, &engine_only_env_names(&inherited), true);
-        assert!(child.is_empty(), "{child:?}");
     }
 }

@@ -56,7 +56,6 @@ pub mod lockfile_policy;
 pub mod messages;
 pub mod model_config;
 pub mod model_config_schema;
-pub mod model_listing;
 pub mod model_reference_origins;
 pub mod model_registry;
 pub mod model_resolver;
@@ -389,7 +388,6 @@ pub(crate) mod test_support {
     }
 }
 
-pub mod engine_only_env;
 pub mod extensions;
 pub mod external_admission;
 pub mod file_lock;

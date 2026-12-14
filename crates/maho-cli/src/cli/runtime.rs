@@ -101,7 +101,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         let launch_env: std::collections::HashMap<String, String> = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
             .collect();
-        if maho_core::engine_only_env::engine_only_env_active(&launch_env) {
+        if maho_core::engine_only_env::engine_only_env_listed(&launch_env) {
             maho_process_env::env_scrub::set_engine_only_names(
                 maho_core::engine_only_env::engine_only_env_names(&launch_env),
             );

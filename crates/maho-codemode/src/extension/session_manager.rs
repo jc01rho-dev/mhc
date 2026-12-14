@@ -81,6 +81,21 @@ impl CodemodeSessionManager {
             maho_process_env::env_scrub::scrub_secrets(&mut scrubbed, passthrough);
             overlay.extend(scrubbed);
         }
+        // senpi#7901: engine-only names are withheld from the eval kernel unconditionally, even when
+        // no passthrough scrub ran above.
+        {
+            let mut overlay_map: std::collections::BTreeMap<_, _> = options
+                .session_env
+                .as_ref()
+                .map(|m| m.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            maho_process_env::env_scrub::withhold_registered(&mut overlay_map);
+            if let Some(overlay) = options.session_env.as_mut() {
+                *overlay = overlay_map.into_iter().collect();
+            }
+        }
         let mut environment = crate::kernels::session_env::apply_session_environment(
             &std::env::vars().collect(),
             options.session_env.as_ref(),
@@ -89,6 +104,12 @@ impl CodemodeSessionManager {
         if let Some(passthrough) = options.settings.env_passthrough.as_deref() {
             let mut scrubbed: std::collections::BTreeMap<_, _> = environment.drain().collect();
             maho_process_env::env_scrub::scrub_secrets(&mut scrubbed, passthrough);
+            environment.extend(scrubbed);
+        }
+        // senpi#7901: withhold unconditionally on the final kernel environment too.
+        {
+            let mut scrubbed: std::collections::BTreeMap<_, _> = environment.drain().collect();
+            maho_process_env::env_scrub::withhold_registered(&mut scrubbed);
             environment.extend(scrubbed);
         }
         let environments = Arc::new(crate::environments::js_environments::JsEnvironments::new(

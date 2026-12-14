@@ -28,6 +28,12 @@ pub fn scrub_host_env(
         maho_process_env::env_scrub::scrub_secrets(&mut scrubbed, passthrough);
         env.extend(scrubbed);
     }
+    // senpi#7901: engine-only names never reach the eval kernel child, with or without a passthrough.
+    {
+        let mut scrubbed: std::collections::BTreeMap<_, _> = env.drain().collect();
+        maho_process_env::env_scrub::withhold_registered(&mut scrubbed);
+        env.extend(scrubbed);
+    }
 }
 
 pub fn error_from_bridge(error: &Value) -> ProcessError {

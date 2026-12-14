@@ -300,3 +300,49 @@ async fn always_other_session_remains() {
     assert!(first.await.is_ok());
     assert!(second.await.is_ok());
 }
+
+#[test]
+fn refuse_approvals_converts_only_ask_to_deny() {
+    use maho_ext_permission_system::service::DecisionOptions;
+    let mut allow = PermissionService::new(
+        vec![rule(Action::Allow)],
+        vec![],
+        PermissionEventEmitter::default(),
+    );
+    allow.set_refuse_approvals(true);
+    assert_eq!(
+        allow
+            .decide("bash", "git commit", &DecisionOptions::default())
+            .action,
+        Action::Allow,
+        "Allow is kept in a refuse session"
+    );
+    let mut ask = PermissionService::new(vec![], vec![], PermissionEventEmitter::default());
+    ask.set_refuse_approvals(true);
+    assert_eq!(
+        ask.decide("bash", "git commit", &DecisionOptions::default())
+            .action,
+        Action::Deny,
+        "Ask becomes Deny in a refuse session"
+    );
+    let mut deny = PermissionService::new(
+        vec![rule(Action::Deny)],
+        vec![],
+        PermissionEventEmitter::default(),
+    );
+    deny.set_refuse_approvals(true);
+    assert_eq!(
+        deny.decide("bash", "git commit", &DecisionOptions::default())
+            .action,
+        Action::Deny,
+        "Deny is kept in a refuse session"
+    );
+    // Without the flag the same Ask stays Ask.
+    let plain = PermissionService::new(vec![], vec![], PermissionEventEmitter::default());
+    assert_eq!(
+        plain
+            .decide("bash", "git commit", &DecisionOptions::default())
+            .action,
+        Action::Ask
+    );
+}
