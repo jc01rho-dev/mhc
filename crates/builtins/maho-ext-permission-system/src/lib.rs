@@ -32,7 +32,7 @@ pub mod wildcard;
 
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
-    ExtensionFailure, FlagType, FlagValue, ToolCallEvent, ToolCallEventResult, ToolSessionManager,
+    ExtensionFailure, FlagType, FlagValue, ToolCallEvent, ToolCallEventResult,
 };
 use std::sync::{
     Arc, Mutex,
@@ -427,7 +427,7 @@ mod tests {
     use maho_ext_api::types::*;
     use maho_ext_api::{
         ExtensionSessionProfile, ExtensionUi, ExtensionUiDialogOptions, ModelRegistry,
-        SessionManager, ToolCallEvent, UiFuture,
+        SessionManager, ToolCallEvent, ToolSessionManager, UiFuture,
     };
     use std::collections::BTreeMap;
     use std::sync::Arc;
