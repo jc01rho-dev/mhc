@@ -183,6 +183,9 @@ pub struct SessionLifecycleOptions {
     pub read_runtime: Arc<dyn Fn() -> LifecycleRuntimeFacts + Send + Sync>,
     pub append_child: Option<Arc<dyn Fn(ChildLifecycleReport) + Send + Sync>>,
     pub entries: Vec<Value>,
+    /// The tickets the restoration fold closed (senpi `closedTickets`, senpi#7784): the registry adds them to its own,
+    /// so a ticket whose record the fold dropped still answers `closed`. `entries` may close more.
+    pub closed_tickets: crate::entry_id_set::EntryIdSet,
     pub append: LifecycleAppend,
     pub custody: Box<dyn crate::work_obligations::CustodyStore>,
 }
@@ -228,10 +231,12 @@ impl SessionLifecycleController {
             read_runtime,
             append_child,
             entries: _,
+            closed_tickets,
             append,
             custody,
         } = options;
-        let mut obligations = crate::work_obligations::SessionWorkObligations::new(custody);
+        let mut obligations =
+            crate::work_obligations::SessionWorkObligations::restored(custody, closed_tickets);
         obligations.settle_ended_runs(ledger.run_id.as_deref());
         Self {
             goal_service: maho_ext_api::goal_lifecycle::goal_lifecycle_service(&session_id),
@@ -898,6 +903,7 @@ mod tests {
             read_runtime: Arc::new(LifecycleRuntimeFacts::default),
             append_child: None,
             entries: vec![],
+            closed_tickets: crate::entry_id_set::EntryIdSet::default(),
             append: Arc::new(|_| Ok(())),
             custody: Box::new(Store),
         });
@@ -937,6 +943,7 @@ mod tests {
             read_runtime: Arc::new(LifecycleRuntimeFacts::default),
             append_child: None,
             entries: vec![],
+            closed_tickets: crate::entry_id_set::EntryIdSet::default(),
             append: Arc::new(|_| Ok(())),
             custody: Box::new(Store),
         })
@@ -975,6 +982,7 @@ mod tests {
             read_runtime: Arc::new(LifecycleRuntimeFacts::default),
             append_child: None,
             entries: vec![],
+            closed_tickets: crate::entry_id_set::EntryIdSet::default(),
             append: Arc::new(move |r| {
                 records.lock().expect("records").push(r.clone());
                 Ok(())
@@ -1148,6 +1156,7 @@ mod tests {
             read_runtime: Arc::new(LifecycleRuntimeFacts::default),
             append_child: None,
             entries: vec![],
+            closed_tickets: crate::entry_id_set::EntryIdSet::default(),
             append: Arc::new(|_| Ok(())),
             custody: Box::new(ConsumedStore),
         });

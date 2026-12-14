@@ -16,7 +16,7 @@ use indexmap::IndexMap;
 use serde_json::Value;
 
 use crate::entry_id_set::EntryIdSet;
-use crate::lifecycle_children::{read_child_report, replaces_child_report};
+use crate::lifecycle_children::{read_child_report, replace_child_report};
 use crate::lifecycle_record::read_lifecycle_record;
 use crate::session_history_reduce::HistoryReducer;
 use crate::work_custody_record::{custody_is_open, is_record, read_work_custody};
@@ -53,6 +53,15 @@ impl LifecycleFold {
         entries.extend(self.children.values().map(|(entry, _)| entry.clone()));
         entries.extend(self.interrupted.iter().cloned());
         entries
+    }
+
+    /// The child-lifecycle entries of the fold, and nothing else: a per-refresh reader of the children registry
+    /// (`refresh_lifecycle`) takes only these, so it does not clone the lifecycle, custody or interrupted state.
+    pub fn children_entries(&self) -> Vec<Value> {
+        self.children
+            .values()
+            .map(|(entry, _)| entry.clone())
+            .collect()
     }
 
     /// A copy of the tickets whose custody the session `sessionId` closed: a restored registry adds to its own.
@@ -121,7 +130,7 @@ impl LifecycleFold {
                     .unwrap_or_default()
                     .to_owned();
                 let key = format!("{}:{task}", Self::session_id(entry));
-                if replaces_child_report(self.children.get(&key).map(|(_, held)| held), &report) {
+                if replace_child_report(self.children.get(&key).map(|(_, held)| held), &report) {
                     self.children.insert(key, (entry.clone(), report));
                 }
             }
@@ -235,5 +244,62 @@ mod tests {
         let folded = lifecycle_history(&entries);
         assert_eq!(folded.len(), 1);
         assert_eq!(folded[0]["data"]["reason"], "crash");
+    }
+
+    fn child(session: &str, task: &str, epoch: u64, generation: u64, terminal: bool) -> Value {
+        let mut report = json!({"type":"custom","customType":"child-lifecycle","data":{"sessionId":session,"taskId":task,"childSessionId":format!("{session}-child"),"runEpoch":epoch,"generation":generation,"state":"working"}});
+        if terminal {
+            report["data"]["terminal"] = json!("completed");
+            report["data"]["state"] = json!("done");
+        }
+        report
+    }
+
+    /// senpi#7596: the fold keeps the child report the children registry would keep (`replacesChildReport`), so a later
+    /// generation of the same epoch wins, an earlier generation is ignored, and a later epoch replaces either.
+    #[test]
+    fn the_fold_keeps_the_child_report_the_registry_would() {
+        let entries = [
+            child("s", "t", 1, 1, false),
+            child("s", "t", 1, 2, false),
+            // An older generation of the same epoch is not the one the registry keeps.
+            child("s", "t", 1, 0, false),
+        ];
+        let mut fold = LifecycleFold::new();
+        for entry in &entries {
+            fold.add(entry);
+        }
+        let kept = fold.entries();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["data"]["generation"], 2);
+
+        // A later epoch replaces whatever the earlier one left, even a higher generation.
+        let mut fold = LifecycleFold::new();
+        for entry in [child("s", "t", 1, 9, false), child("s", "t", 2, 1, false)] {
+            fold.add(&entry);
+        }
+        let kept = fold.entries();
+        assert_eq!(kept[0]["data"]["runEpoch"], 2);
+    }
+
+    /// senpi#7596: a terminal report is final for its epoch, so a later generation of the same epoch and any older
+    /// epoch after it are both ignored.
+    #[test]
+    fn a_terminal_child_report_is_final_for_its_epoch() {
+        let mut fold = LifecycleFold::new();
+        for entry in [
+            child("s", "t", 2, 1, true),
+            // After the terminal report: a later generation of the same epoch.
+            child("s", "t", 2, 5, false),
+            // And an older epoch at any generation.
+            child("s", "t", 1, 9, false),
+        ] {
+            fold.add(&entry);
+        }
+        let kept = fold.entries();
+        assert_eq!(kept.len(), 1, "one report per task");
+        assert_eq!(kept[0]["data"]["runEpoch"], 2);
+        assert_eq!(kept[0]["data"]["generation"], 1);
+        assert_eq!(kept[0]["data"]["terminal"], "completed");
     }
 }

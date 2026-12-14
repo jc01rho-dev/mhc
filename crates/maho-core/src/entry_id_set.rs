@@ -4,12 +4,17 @@
 //! instead of strings: the ids a session's file holds but its mirror does not, and the delivery tickets whose custody
 //! closed. A hash collision only makes an id count as present, with odds of about one in 2^53 per id held: a fresh
 //! entry id then counts as taken, a label target as present, and an unknown ticket as closed (either refuses the send).
+//!
+//! The hashes are computed in memory only: nothing persists them, so the port reading the same file re-hashes the ids
+//! it reads. `hash53` matches senpi's bit for bit (see `hashes_match_senpi_golden_vectors`), so both sides agree on which
+//! ids a session holds.
 
 const FNV_OFFSET_HIGH: u32 = 0x811c_9dc5;
 const FNV_OFFSET_LOW: u32 = 0x050c_5d1f;
 const FNV_PRIME: u32 = 0x0100_0193;
 
-/// senpi `hash53`: 53 bits, so the value survives an `f64` exactly and a port reading the same file agrees.
+/// senpi `hash53`: 53 bits, so the value survives an `f64` exactly. Bit for bit the same as senpi's, which is what lets
+/// both sides agree on which ids a set holds.
 fn hash53(id: &str) -> u64 {
     let mut high = FNV_OFFSET_HIGH;
     let mut low = FNV_OFFSET_LOW;
@@ -55,6 +60,7 @@ impl EntryIdSet {
         if added.is_empty() {
             return;
         }
+        // One sort for the whole batch: a fold that adds a page of ids at a time does not pay an insertion per id.
         self.hashes.append(&mut added);
         self.hashes.sort_unstable();
         self.hashes.dedup();
@@ -120,7 +126,7 @@ mod tests {
         assert_eq!(set.len(), 3, "a copy does not share its storage");
     }
 
-    /// The value must stay below 2^53 so a port reading the same file agrees, and distinct ids must not collide.
+    /// The value must stay below 2^53 so it survives an `f64` and distinct ids must not collide.
     #[test]
     fn hashes_are_53_bit_and_distinct() {
         assert!(hash53("anything") < 1 << 53);
@@ -130,5 +136,25 @@ mod tests {
         hashes.sort_unstable();
         hashes.dedup();
         assert_eq!(hashes.len(), ids.len(), "no collision across 1000 ids");
+    }
+
+    /// Golden vectors from senpi's `hash53` at tag v2026.12.6 (`packages/coding-agent/src/core/session-entry-id-set.ts`),
+    /// computed the way `Math.imul` does it. A change to the hash here is a change to which ids a set holds, so a port
+    /// reading the same file would disagree; the UTF-16 cases pin the surrogate pair an emoji becomes.
+    #[test]
+    fn hashes_match_senpi_golden_vectors() {
+        for (id, expected) in [
+            ("", 4_542_716_992_070_027_u64),
+            ("a", 8_023_708_208_598_757),
+            ("entry-0", 4_033_026_967_882_836),
+            ("entry-1", 4_068_212_185_132_116),
+            ("t1", 290_947_976_678_816),
+            ("delivery:ctl-1", 3_670_090_667_264_559),
+            ("01234567-89ab-cdef-0123-456789abcdef", 540_385_851_009_097),
+            ("héllo", 8_511_004_566_999_170),
+            ("😀", 7_149_267_655_584_906),
+        ] {
+            assert_eq!(hash53(id), expected, "{id:?} matches senpi hash53");
+        }
     }
 }

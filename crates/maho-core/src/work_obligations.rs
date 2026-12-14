@@ -62,27 +62,42 @@ pub struct SessionWorkObligations {
     delivering: BTreeSet<String>,
     sending: BTreeSet<String>,
     published_sources: BTreeSet<String>,
+    /// The tickets whose custody closed, restoration's fold included (senpi#7784): all admission and the ticket
+    /// transitions read of a closed record. A record without a ticket leaves nothing here.
+    closed_tickets: crate::entry_id_set::EntryIdSet,
     store: Box<dyn CustodyStore>,
 }
 impl SessionWorkObligations {
     pub fn new(store: Box<dyn CustodyStore>) -> Self {
-        let mut records = BTreeMap::new();
-        for entry in store.entries() {
-            if entry["type"] == "custom"
-                && entry["customType"] == "work-custody"
-                && let Some(record) = read_work_custody(&entry["data"])
-            {
-                records.insert(record.id.clone(), record);
-            }
-        }
-        Self {
-            records,
+        Self::restored(store, crate::entry_id_set::EntryIdSet::default())
+    }
+
+    /// senpi `SessionWorkObligations(store, entries, closedTickets)`: the tickets the restoration history folded as
+    /// closed arrive here, so `admission` answers `closed` for a ticket whose record the fold dropped (senpi#7784).
+    pub fn restored(
+        store: Box<dyn CustodyStore>,
+        closed_tickets: crate::entry_id_set::EntryIdSet,
+    ) -> Self {
+        let mut registry = Self {
+            records: BTreeMap::new(),
             unpersisted: BTreeMap::new(),
             delivering: BTreeSet::new(),
             sending: BTreeSet::new(),
             published_sources: BTreeSet::new(),
+            closed_tickets,
             store,
+        };
+        // `keep` is what makes a restored closed record leave memory again: only an open record stays whole.
+        let entries = registry.store.entries();
+        for entry in entries {
+            if entry["type"] == "custom"
+                && entry["customType"] == "work-custody"
+                && let Some(record) = read_work_custody(&entry["data"])
+            {
+                registry.keep(record);
+            }
         }
+        registry
     }
     pub fn active(&self) -> Vec<&WorkCustodyRecord> {
         self.records
@@ -225,7 +240,11 @@ impl SessionWorkObligations {
             .values()
             .find(|r| r.ticket_id.as_deref() == Some(ticket))
         else {
-            return TicketAdmission::Unknown;
+            return if self.closed_tickets.has(ticket) {
+                TicketAdmission::Closed
+            } else {
+                TicketAdmission::Unknown
+            };
         };
         if !custody_is_open(r) {
             TicketAdmission::Closed
@@ -247,7 +266,9 @@ impl SessionWorkObligations {
             TicketAdmission::Admitted => {}
             _ => return Ok(false),
         }
-        let mut r = self.ticket_record(ticket)?;
+        let Some(mut r) = self.ticket_record(ticket)? else {
+            return Ok(false);
+        };
         // A restored queued ticket is re-sent plain; it keeps the item ids its batch was recorded with (senpi#4106).
         let mut payload = payload;
         if payload.item_ids.is_none() && r.state == State::Queued {
@@ -288,7 +309,9 @@ impl SessionWorkObligations {
         }
     }
     pub fn passive(&mut self, ticket: &str) -> Result<(), CustodyViolation> {
-        let r = self.ticket_record(ticket)?;
+        let Some(mut r) = self.ticket_record(ticket)? else {
+            return Ok(());
+        };
         if custody_is_open(&r) {
             self.close(&r.id, State::Passive, None)?;
         }
@@ -300,7 +323,9 @@ impl SessionWorkObligations {
         run_id: &str,
         transcript_entry_id: &str,
     ) -> Result<(), CustodyViolation> {
-        let mut r = self.ticket_record(ticket)?;
+        let Some(mut r) = self.ticket_record(ticket)? else {
+            return Ok(());
+        };
         if !custody_is_open(&r) || r.state == State::Consumed {
             return Ok(());
         }
@@ -313,7 +338,9 @@ impl SessionWorkObligations {
         Ok(())
     }
     pub fn failed(&mut self, ticket: &str) -> Result<(), CustodyViolation> {
-        let mut r = self.ticket_record(ticket)?;
+        let Some(mut r) = self.ticket_record(ticket)? else {
+            return Ok(());
+        };
         if !custody_is_open(&r) || r.state == State::Consumed {
             return Ok(());
         }
@@ -324,14 +351,18 @@ impl SessionWorkObligations {
         Ok(())
     }
     pub fn held(&mut self, ticket: &str, notice: &str) -> Result<(), CustodyViolation> {
-        let r = self.ticket_record(ticket)?;
+        let Some(r) = self.ticket_record(ticket)? else {
+            return Ok(());
+        };
         if custody_is_open(&r) {
             self.close(&r.id, State::Held, Some(notice.into()))?;
         }
         Ok(())
     }
     pub fn retire(&mut self, ticket: &str) -> Result<(), CustodyViolation> {
-        let mut r = self.ticket_record(ticket)?;
+        let Some(mut r) = self.ticket_record(ticket)? else {
+            return Ok(());
+        };
         if !custody_is_open(&r) || r.state == State::Consumed {
             return Ok(());
         }
@@ -343,7 +374,9 @@ impl SessionWorkObligations {
         Ok(())
     }
     pub fn cancel(&mut self, ticket: &str) -> Result<(), CustodyViolation> {
-        let r = self.ticket_record(ticket)?;
+        let Some(r) = self.ticket_record(ticket)? else {
+            return Ok(());
+        };
         if custody_is_open(&r) && r.state != State::Consumed {
             self.close(&r.id, State::Cancelled, None)?;
         }
@@ -387,7 +420,26 @@ impl SessionWorkObligations {
         } else {
             self.unpersisted.insert(record.id.clone(), record.clone());
         }
-        self.records.insert(record.id.clone(), record);
+        self.keep(record);
+    }
+
+    /// senpi `keep`: open custody stays whole and takes its ticket back out of the closed set; a closed record leaves
+    /// memory and leaves only its ticket, as a hash (senpi#7603, senpi#7784). The journal is untouched - the record is
+    /// appended as written above - so a reader or a replay still sees the closed record. A closed record without a
+    /// ticket leaves nothing behind.
+    fn keep(&mut self, record: WorkCustodyRecord) {
+        let id = record.id.clone();
+        if custody_is_open(&record) {
+            if let Some(ticket) = &record.ticket_id {
+                self.closed_tickets.delete(ticket);
+            }
+            self.records.insert(id, record);
+            return;
+        }
+        self.records.remove(&id);
+        if let Some(ticket) = &record.ticket_id {
+            self.closed_tickets.add(ticket);
+        }
     }
     pub fn flush(&mut self) -> Result<(), String> {
         let pending: Vec<_> = self.unpersisted.values().cloned().collect();
@@ -403,12 +455,20 @@ impl SessionWorkObligations {
             .cloned()
             .ok_or_else(|| violation(r.map_or(id, |r| &r.key)))
     }
-    fn ticket_record(&self, ticket: &str) -> Result<WorkCustodyRecord, CustodyViolation> {
-        self.records
+    /// The open record of a ticket. `None` for a ticket whose custody closed: only its ticket hash is left, and every
+    /// transition on it is a no-op (senpi `ticketRecord`). `Err` for one this registry never held.
+    fn ticket_record(&self, ticket: &str) -> Result<Option<WorkCustodyRecord>, CustodyViolation> {
+        if let Some(record) = self
+            .records
             .values()
             .find(|r| r.ticket_id.as_deref() == Some(ticket))
-            .cloned()
-            .ok_or_else(|| violation(ticket))
+        {
+            return Ok(Some(record.clone()));
+        }
+        if self.closed_tickets.has(ticket) {
+            return Ok(None);
+        }
+        Err(violation(ticket))
     }
     fn close(
         &mut self,
@@ -686,6 +746,49 @@ mod tests {
         assert!(r.active()[0].payload.is_none());
         r.held(&ticket, "notice").unwrap();
         assert_eq!(r.admission(&ticket), TicketAdmission::Closed);
+    }
+
+    /// senpi#7784/#7621: a closed record leaves memory and leaves only its ticket hash, which still answers `closed`,
+    /// and a re-queue on it is refused. A record opening the same ticket takes it back out.
+    #[test]
+    fn a_closed_record_leaves_memory_and_its_ticket_still_reads_closed() {
+        let (mut r, data) = registry();
+        let token = r.open("work", ObligationKind::Background, None);
+        let ticket = token.ticket(&mut r).unwrap();
+        r.queue(&ticket, payload()).unwrap();
+        r.end_delivery(&ticket);
+        r.passive(&ticket).unwrap();
+        assert_eq!(r.admission(&ticket), TicketAdmission::Closed);
+        assert!(r.active().is_empty(), "a closed record is not held");
+        assert!(
+            !r.queue(&ticket, payload()).unwrap(),
+            "a closed ticket takes no delivery"
+        );
+        // The journal keeps the record as written, so a reader or a replay still sees it.
+        assert!(
+            data.lock()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e["data"]["state"] == "passive")
+        );
+        // A restored registry rebuilds the closed ticket from the entries it reads, without holding the record.
+        let restored = SessionWorkObligations::new(Box::new(Store(data)));
+        assert_eq!(restored.admission(&ticket), TicketAdmission::Closed);
+        assert!(restored.active().is_empty());
+    }
+    /// senpi `SessionLifecycleOptions.closedTickets`: the tickets the fold closed reach the registry, so a ticket whose
+    /// record the fold dropped still reads `closed` instead of `unknown`.
+    #[test]
+    fn fold_closed_tickets_reach_the_registry_and_take_a_resend_to_closed() {
+        let mut closed = crate::entry_id_set::EntryIdSet::new();
+        closed.add("folded");
+        let registry = SessionWorkObligations::restored(
+            Box::new(Store(Arc::new(Mutex::new(Data::default())))),
+            closed,
+        );
+        assert_eq!(registry.admission("folded"), TicketAdmission::Closed);
+        assert_eq!(registry.admission("unknown"), TicketAdmission::Unknown);
     }
 
     #[test]

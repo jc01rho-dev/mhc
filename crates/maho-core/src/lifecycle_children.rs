@@ -213,7 +213,11 @@ impl LifecycleChildren {
         Ok(true)
     }
 }
-fn replace_child_report(previous: Option<&Value>, report: &Value) -> bool {
+
+/// Whether `report` is the one the children registry would keep over `previous` (senpi#7596): a later run epoch, or a
+/// later generation of the same epoch while that epoch is not yet terminal. The registry and the history fold share
+/// this precedence, so both keep the same report for a task.
+pub(crate) fn replace_child_report(previous: Option<&Value>, report: &Value) -> bool {
     let Some(previous) = previous else {
         return true;
     };
@@ -228,12 +232,6 @@ fn replace_child_report(previous: Option<&Value>, report: &Value) -> bool {
     // A terminal report is final for its epoch, and a generation only ever moves forward.
     previous.get("terminal").is_none()
         && report["generation"].as_u64() > previous["generation"].as_u64()
-}
-
-/// Whether `report` is the one the children registry would keep over `previous` (senpi#7596): a later run epoch, or a
-/// later generation of the same epoch while that epoch is not yet terminal.
-pub(crate) fn replaces_child_report(previous: Option<&Value>, report: &Value) -> bool {
-    replace_child_report(previous, report)
 }
 
 #[cfg(test)]

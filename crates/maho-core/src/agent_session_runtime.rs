@@ -1389,7 +1389,6 @@ impl AgentSessionRuntime {
         self.session
             .emit_session_shutdown_for_quit(process_exit)
             .await;
-        self.session.mark_session_shutdown_delivered();
         if let Some(callback) = &self.before_session_invalidate {
             callback();
         }

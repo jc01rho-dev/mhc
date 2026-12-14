@@ -70,6 +70,35 @@ impl Drop for HeldInputReservation {
     }
 }
 
+/// A queued input's deferred queue update (senpi#7582). The queue changed when its record was written, so the update
+/// must go out even when the prompt future is dropped between admitting the input and the flush: `Drop` emits it.
+/// `flush` emits it right after the client's answer and clears the guard. When no client awaits an answer there is
+/// nothing to order against, so the caller announces the update with the queue change and arms no guard.
+struct QueueUpdateOnDrop<'a> {
+    session: &'a AgentSession,
+    pending: bool,
+}
+impl QueueUpdateOnDrop<'_> {
+    fn armed(session: &AgentSession) -> QueueUpdateOnDrop<'_> {
+        QueueUpdateOnDrop {
+            session,
+            pending: true,
+        }
+    }
+    fn flush(mut self) {
+        if std::mem::take(&mut self.pending) {
+            self.session.emit_queue_update();
+        }
+    }
+}
+impl Drop for QueueUpdateOnDrop<'_> {
+    fn drop(&mut self) {
+        if std::mem::take(&mut self.pending) {
+            self.session.emit_queue_update();
+        }
+    }
+}
+
 struct ExtensionEventSignalSubscription {
     signal: maho_ai::utils::abort::AbortSignal,
     listener: maho_ai::utils::abort::ListenerId,
@@ -1416,12 +1445,11 @@ pub struct AgentSessionInner {
     >,
     /// Session-file repairs reported inside a session-manager append; emitted only after its lock is released.
     pending_session_recoveries: Mutex<Vec<crate::session_write_recovery::SessionRecovery>>,
+    /// The bound runner generation `session_shutdown` was already started on, if any (senpi `shutdownStarted`, PR
+    /// #7801, ledger row 150). A replacement binds a new generation, so the marker clears with it: the next `dispose`
+    /// still starts one for the new generation.
+    session_shutdown_started_epoch: std::sync::atomic::AtomicU64,
     /// senpi `_closedOnRequest`: the teardown's `session_shutdown` carries `closed: true` after a graceful close.
-    /// Whether `session_shutdown` was already delivered to this session's extensions (a quit path delivers it before
-    /// `dispose`). A bare `dispose()` delivers it itself (senpi#7785, ledger row 150).
-    session_shutdown_delivered: std::sync::atomic::AtomicBool,
-    /// Set once the host closed this session on the user's request (senpi `closedOnRequest`), so quit-time handlers
-    /// learn the close was asked for.
     closed_on_request: std::sync::atomic::AtomicBool,
 }
 
@@ -5260,7 +5288,7 @@ impl AgentSession {
                 queued_custom_receipts: Mutex::new(Vec::new()),
                 pending_session_recoveries: Mutex::new(Vec::new()),
                 closed_on_request: std::sync::atomic::AtomicBool::new(false),
-                session_shutdown_delivered: std::sync::atomic::AtomicBool::new(false),
+                session_shutdown_started_epoch: std::sync::atomic::AtomicU64::new(0),
             }),
         };
         // The hold's callbacks reach the session through this cell; a session that never gets here has no hold users.
@@ -5282,10 +5310,7 @@ impl AgentSession {
                 None,
             ));
 
-        *lock(&session.work_obligations) =
-            Some(crate::work_obligations::SessionWorkObligations::new(
-                Box::new(SessionCustodyStore(Arc::downgrade(&session.inner))),
-            ));
+        *lock(&session.work_obligations) = Some(session.restored_work_obligations());
         session.restore_queued_external_deliveries();
         // A torn session tail is reported once and replayed to later subscribers until the next prompt (senpi#4295).
         let recovery_cell = Arc::downgrade(&session.inner);
@@ -6821,9 +6846,10 @@ impl AgentSession {
         }
         let activity = self.activity_snapshot();
         let entries = self.with_session_manager(|manager| {
+            // senpi#7596: the reducer keeps only child reports for a refresh reader; the whole fold is not cloned.
             manager
                 .reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY)
-                .entries()
+                .children_entries()
         });
         let children = crate::lifecycle_children::LifecycleChildren::new(&entries);
         let pending = self.pending_message_count();
@@ -9017,6 +9043,12 @@ impl AgentSession {
                 .streaming_behavior
                 .unwrap_or(StreamingBehavior::Steer);
             let admitted = options.prompt_admitted.clone();
+            // senpi client-input-handler (senpi#7582): a queued input's response is written before the queue update
+            // announcing it, so a client that binds its ledger after subscribing never sees the update first. Without
+            // a response callback there is nothing to order against, so the update goes out with the queue change
+            // itself. With one, the guard flushes it after the answer and still emits it when this future is dropped
+            // in between: the queue has changed either way.
+            let update = admitted.as_ref().map(|_| QueueUpdateOnDrop::armed(self));
             self.queue_expanded_input_with_announce(
                 text,
                 images,
@@ -9025,7 +9057,7 @@ impl AgentSession {
                 options.source,
                 options.client_message_id.clone(),
                 options.ahead,
-                false,
+                admitted.is_none(),
             );
             heap_future(|| {
                 self.dispatch_extension_event(maho_ext_api::ExtensionEvent::InputDisposition {
@@ -9036,13 +9068,12 @@ impl AgentSession {
             .await;
             *disposition_reported = true;
             drop(readiness.take());
-            // senpi client-input-handler: a queued input's response is answered before the queue update announcing it
-            // and the user message delivering it (senpi#7582), so a client subscribing by first binding its ledger
-            // never sees the update first. The update is held here and flushed once the answer is written.
             if let Some(admitted) = &admitted {
                 admitted(PromptDisposition::Queued);
             }
-            self.emit_queue_update();
+            if let Some(update) = update {
+                update.flush();
+            }
             return Ok(PromptDisposition::Queued);
         }
         // senpi `prompt()`: refuse before any provider work when the model's provider has no auth.
@@ -14288,6 +14319,7 @@ impl AgentSession {
         reason: maho_ext_api::SessionReason,
         target_session_file: Option<String>,
     ) {
+        self.mark_session_shutdown_started();
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
@@ -14448,9 +14480,7 @@ impl AgentSession {
         // replacement announcement names both so a client can match it to the session it was bound to (senpi#6505).
         let previous_file = previous.clone();
         self.clear_queue(false);
-        *lock(&self.work_obligations) = Some(crate::work_obligations::SessionWorkObligations::new(
-            Box::new(SessionCustodyStore(Arc::downgrade(&self.inner))),
-        ));
+        *lock(&self.work_obligations) = Some(self.restored_work_obligations());
         *lock(&self.transcript_write_failures) = Default::default();
         self.state().pending_model_switch = None;
         self.state().retry_attempt = 0;
@@ -23462,21 +23492,28 @@ impl AgentSession {
         lock(&self.extension_rpc_event_forwarding).take();
         lock(&self.extension_rpc_event_listeners).clear();
         {
+            // senpi#7785 (PR #7801, ledger row 150): a bare dispose() delivers `session_shutdown` before retiring the
+            // generation, so a built-in timer (the handoff hint's prompt-cache ping) stops with the session instead
+            // of firing against a stale ctx. A quit path already delivered it (`emit_session_shutdown_for_quit`), and
+            // the claim makes that once per generation even when both run at once. The runner is cloned and the guard
+            // released first: a handler that re-locks `extension_runner` through its ctx must not deadlock dispose.
+            if let Some(mut runner) = self.claim_session_shutdown().await {
+                let event = maho_ext_api::SessionShutdownEvent {
+                    closed: self.closed_on_request.load(Ordering::SeqCst),
+                    reason: maho_ext_api::SessionReason::Quit,
+                    target_session_file: None,
+                    signal: Some(maho_ext_api::AbortSignal::default()),
+                };
+                // A handler that never returns must not hold dispose forever: the quit path's total budget bounds it.
+                let budget = self.session_shutdown_quit_budget();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(budget),
+                    runner.emit_session_shutdown_event(event, false),
+                )
+                .await;
+            }
             let mut guard = self.extension_runner.lock().await;
             if let Some(runner) = guard.as_mut() {
-                // senpi#7785 (ledger row 150): a bare dispose() delivers `session_shutdown` before retiring the
-                // generation, so a built-in timer (the handoff hint's prompt-cache ping) stops with the session instead
-                // of firing against a stale ctx. A quit path already delivered it (`emit_session_shutdown_for_quit`),
-                // so it is delivered once per session (senpi#7801).
-                if !self.session_shutdown_delivered.load(Ordering::SeqCst) {
-                    let event = maho_ext_api::SessionShutdownEvent {
-                        closed: self.closed_on_request.load(Ordering::SeqCst),
-                        reason: maho_ext_api::SessionReason::Quit,
-                        target_session_file: None,
-                        signal: Some(maho_ext_api::AbortSignal::default()),
-                    };
-                    let _ = runner.emit_session_shutdown_event(event, false).await;
-                }
                 runner.invalidate(
                     "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
                 );
@@ -24796,9 +24833,70 @@ impl AgentSession {
             .await;
     }
 
+    /// The total wait one `session_shutdown` emission may take: the configured quit budget, never below the shipped
+    /// default, so a handler that never returns cannot hold a teardown forever.
+    fn session_shutdown_quit_budget(&self) -> u64 {
+        let configured = self.with_settings_manager(|manager| {
+            manager
+                .get_session_shutdown_quit_budget_ms()
+                .unwrap_or(crate::settings_manager::DEFAULT_SESSION_SHUTDOWN_QUIT_BUDGET_MS)
+        });
+        configured.max(crate::settings_manager::DEFAULT_SESSION_SHUTDOWN_QUIT_BUDGET_MS)
+    }
+
+    /// Marks this generation as having started its `session_shutdown` (senpi `shutdownStarted = true`), so a later
+    /// `dispose()` / retirement does not start a second one for the same generation.
+    fn mark_session_shutdown_started(&self) {
+        let epoch = self.extension_runner_epoch.load(Ordering::SeqCst).max(1);
+        let mut started = self.session_shutdown_started_epoch.load(Ordering::SeqCst);
+        while started < epoch {
+            match self.session_shutdown_started_epoch.compare_exchange(
+                started,
+                epoch,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => started = actual,
+            }
+        }
+    }
+
+    /// Claims this generation's single retirement `session_shutdown` (senpi `invalidate`'s `if (!shutdownStarted)`),
+    /// returning a clone of the bound runner with the `extension_runner` guard already released. `None` when no runner
+    /// is bound or this generation already started one; the compare-and-swap means a concurrent quit and `dispose()`
+    /// start it once between them.
+    async fn claim_session_shutdown(&self) -> Option<ExtensionRunner> {
+        // The epoch is read under the same lock a bind writes both under, so the clone and the generation it names
+        // never disagree; the guard is released before any handler runs.
+        let (runner, epoch) = {
+            let guard = self.extension_runner.lock().await;
+            (
+                guard.clone(),
+                self.extension_runner_epoch.load(Ordering::SeqCst).max(1),
+            )
+        };
+        runner.as_ref()?;
+        let mut started = self.session_shutdown_started_epoch.load(Ordering::SeqCst);
+        loop {
+            if started >= epoch {
+                return None;
+            }
+            match self.session_shutdown_started_epoch.compare_exchange(
+                started,
+                epoch,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return runner,
+                Err(actual) => started = actual,
+            }
+        }
+    }
+
     /// Emit a `session_shutdown` event through the bound extension runner.
     pub async fn emit_session_shutdown(&self, reason: maho_ext_api::SessionReason) {
-        self.mark_session_shutdown_delivered();
+        self.mark_session_shutdown_started();
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
@@ -24809,13 +24907,6 @@ impl AgentSession {
             };
             let _ = runner.emit_session_shutdown_event(event, false).await;
         }
-    }
-
-    /// Records that `session_shutdown` reached this session's extensions, so a later `dispose()` does not deliver a
-    /// second one (senpi#7801).
-    pub fn mark_session_shutdown_delivered(&self) {
-        self.session_shutdown_delivered
-            .store(true, Ordering::SeqCst);
     }
 
     /// senpi `session.extensionRunner.emit(event)` for a `session_control_wake` event (the control
@@ -24852,7 +24943,7 @@ impl AgentSession {
     /// senpi `emitSessionShutdownEvent(runner, {reason: "quit"}, {processExit})`: with `process_exit` the
     /// handlers share the total quit budget counted from this request (senpi#3711).
     pub async fn emit_session_shutdown_for_quit(&self, process_exit: bool) {
-        self.mark_session_shutdown_delivered();
+        self.mark_session_shutdown_started();
         let closed_on_request = self.closed_on_request.load(Ordering::SeqCst);
         let mut guard = self.extension_runner.lock().await.clone();
         if let Some(runner) = guard.as_mut() {
@@ -25969,6 +26060,21 @@ impl crate::work_obligations::CustodyStore for SessionCustodyStore {
     }
 }
 impl AgentSession {
+    /// The custody registry a created or replaced session starts with: this session's `work-custody` entries plus the
+    /// tickets the lifecycle fold closed (senpi#7784). The fold is what restoration reads, so a ticket whose record it
+    /// dropped still answers `closed` to a resend instead of reading as unknown.
+    fn restored_work_obligations(&self) -> crate::work_obligations::SessionWorkObligations {
+        let closed_tickets = self.with_session_manager(|manager| {
+            manager
+                .reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY)
+                .closed_tickets(manager.session_id())
+        });
+        crate::work_obligations::SessionWorkObligations::restored(
+            Box::new(SessionCustodyStore(Arc::downgrade(&self.inner))),
+            closed_tickets,
+        )
+    }
+
     pub fn with_work_obligations<R>(
         &self,
         f: impl FnOnce(&mut crate::work_obligations::SessionWorkObligations) -> R,
