@@ -331,7 +331,6 @@ impl ExternalAdmission {
         // A run is streaming: the caller's own state, before a pending start is folded in below. That fold is what the
         // rest of this function means by busy, but a start that has not begun its run is not a running turn (senpi#7461).
         let run_streaming = busy;
-        let busy = busy || l.pending.values().any(|p| p == "start");
         // A notice takes no turn (senpi#7964): there is no turn to name, start, join or reserve, so no hold or cap keeps
         // it. It is written into the transcript without a run - at once on an idle session, at the running run's next
         // tool boundary otherwise - and the next turn, whatever starts it, reads it.
