@@ -41,6 +41,16 @@ pub fn register_mcp_lifecycle_with_tool_search(
         api.events.clone(),
         api.runtime.clone(),
     ));
+    // Upstream registers prompt commands on the same `pi` the `/mcp` command lives on. `api` cannot move into
+    // the session handler, so a second handle publishes through the shared runtime's live-command state, which
+    // the runner merges over the loaded set by name (a command this handle does not carry keeps the loaded one).
+    let prompt_api = Arc::new(std::sync::Mutex::new(ExtensionApi::new(
+        api.registered.clone(),
+        api.profile.clone(),
+        api.events.clone(),
+        api.runtime.clone(),
+    )));
+    let prompt_registered = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
     crate::commands::register_mcp_commands(
         api,
         crate::commands::McpCommandHost {
@@ -79,10 +89,16 @@ pub fn register_mcp_lifecycle_with_tool_search(
     // or replacement invalidation) aborts it so the old runtime's work stops with the runtime.
     let attach_publisher: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
     let start_publisher = attach_publisher.clone();
+    // The prompt re-registration watcher outlives `session_start` too; shutdown aborts it the same way.
+    let prompt_watcher: Arc<std::sync::Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
+    let start_prompt_watcher = prompt_watcher.clone();
+    let shutdown_prompt_watcher = prompt_watcher.clone();
     let start = service.clone();
     let start_registrar = registrar.clone();
     let start_search = tool_search.clone();
     let start_events = publish_events.clone();
+    let start_prompt_api = prompt_api.clone();
+    let start_prompt_registered = prompt_registered.clone();
     // The live binding, so the input hook rebinds presentation without waiting on an attach in flight.
     let binding: Arc<std::sync::Mutex<Option<Arc<crate::service::McpSessionBinding>>>> =
         Arc::default();
@@ -185,6 +201,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
             let tool_search = start_search.clone();
             let events = start_events.clone();
             let attach_publisher = start_publisher.clone();
+            let prompt_watcher_handle = start_prompt_watcher.clone();
             Box::pin(async move {
                 let env = std::env::vars().collect();
                 let mut service = service_handle.lock().await;
@@ -226,7 +243,57 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(service.session_binding());
+                // Upstream `promptCommands.register()` after attach, then a re-register on every later catalog
+                // generation (`onMcpRegistrationChanged`): a prompt that arrives in a later generation still
+                // becomes a command (senpi#7249). The commands read the service's published prompt snapshot at
+                // invocation time, so they always use the prompt the server offers now.
+                let prompt_live = service.prompt_servers_access();
+                let mut prompt_changes = service.on_registration_changed();
+                let session_prompt_api = start_prompt_api.clone();
+                let session_prompt_registered = start_prompt_registered.clone();
                 drop(service);
+                if let Ok(mut prompt_api) = session_prompt_api.lock() {
+                    let mut registered = session_prompt_registered
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let servers = prompt_live
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let _ = crate::prompts::register_mcp_prompt_commands(
+                        &mut prompt_api,
+                        &servers,
+                        &mut registered,
+                        &prompt_live,
+                    );
+                }
+                let prompt_watcher_task = tokio::spawn(async move {
+                    // `subscribe()` marks the generation this attach published as seen, so this fires only for a
+                    // catalog generation that completed later (startup race, list_changed).
+                    while prompt_changes.changed().await.is_ok() {
+                        // A reload invalidates this runtime while a registration may still fire: `register_command`
+                        // panics on a stale runtime, so a generation that arrives after invalidation is dropped.
+                        let Ok(mut prompt_api) = session_prompt_api.lock() else {
+                            return;
+                        };
+                        if prompt_api.runtime.assert_active().is_err() {
+                            return;
+                        }
+                        let mut registered = session_prompt_registered
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let servers = prompt_live
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        let _ = crate::prompts::register_mcp_prompt_commands(
+                            &mut prompt_api,
+                            &servers,
+                            &mut registered,
+                            &prompt_live,
+                        );
+                    }
+                });
                 // Attach no longer completes inside session_start, so publish the session-owned snapshot on
                 // the bound runner bus once the deferred startup connect settles (pinned
                 // `onWireStatusChanged`); later changes publish via the reconnect/command paths.
@@ -254,6 +321,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 {
                     previous.abort();
                 }
+                *prompt_watcher_handle
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(prompt_watcher_task.abort_handle());
                 Ok(EventResult::None)
             })
         }),
@@ -276,6 +347,13 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 .take()
             {
                 publisher.abort();
+            }
+            if let Some(watcher) = shutdown_prompt_watcher
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                watcher.abort();
             }
             let service = shutdown.clone();
             shutdown_reveal.forget_scope(ctx.session_manager.session_id());

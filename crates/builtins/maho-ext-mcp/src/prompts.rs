@@ -13,10 +13,30 @@ pub struct McpPromptServer {
     pub ensure_fresh: Option<crate::catalog::McpCatalogCallback>,
     pub bind_presentation: Option<crate::service_register::McpBindPresentation>,
 }
+/// The live prompt catalog (upstream `getMcpPromptServers`), published by the service after each completed
+/// catalog generation and read by a command handler when it runs, so the handler uses the prompt the server
+/// offers now rather than the one it was registered with (senpi#7249).
+pub type PromptServersHandle = Arc<std::sync::Mutex<Vec<McpPromptServer>>>;
+/// The server and prompt a command should use now, from the live catalog: a server the catalog no longer
+/// lists and a prompt it no longer offers are both `None`, and the command reports that instead of calling
+/// `prompts/get` (upstream `livePrompt`).
+fn live_prompt<'a>(
+    servers: &'a [McpPromptServer],
+    server_name: &str,
+    prompt_name: &str,
+) -> Option<(&'a McpPromptServer, &'a Value)> {
+    let server = servers.iter().find(|server| server.server == server_name)?;
+    let prompt = server
+        .prompts
+        .iter()
+        .find(|prompt| prompt.get("name").and_then(Value::as_str) == Some(prompt_name))?;
+    Some((server, prompt))
+}
 pub fn register_mcp_prompt_commands(
     api: &mut ExtensionApi,
     servers: &[McpPromptServer],
     registered: &mut BTreeSet<String>,
+    live: &PromptServersHandle,
 ) -> Vec<String> {
     let mut added = Vec::new();
     for server in servers {
@@ -35,17 +55,39 @@ pub fn register_mcp_prompt_commands(
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("MCP prompt {name} from {}", server.server));
             let server = server.clone();
-            let prompt = prompt.clone();
             let name = name.to_owned();
+            let live = live.clone();
             api.register_command(
                 &command,
                 Some(description),
                 None,
                 Arc::new(move |_, ctx| {
                     let server = server.clone();
-                    let prompt = prompt.clone();
                     let name = name.clone();
+                    let live = live.clone();
                     Box::pin(async move {
+                        // Resolve the prompt from the live catalog: a prompt the server stopped offering keeps
+                        // its command name (commands cannot be unregistered) and says so instead of calling
+                        // `prompts/get` (senpi#7249).
+                        let snapshot = live
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        let Some((live_server, live_entry)) =
+                            live_prompt(&snapshot, &server.server, &name)
+                                .map(|(server, prompt)| (server.clone(), prompt.clone()))
+                        else {
+                            ctx.ui.notify(
+                                &format!(
+                                    "MCP prompt {name} is no longer offered by {}.",
+                                    server.server
+                                ),
+                                NotificationType::Warning,
+                            );
+                            return Ok(());
+                        };
+                        let server = live_server;
+                        let prompt = live_entry;
                         if let Some(bind) = &server.bind_presentation {
                             bind(&ctx.ui);
                         }
