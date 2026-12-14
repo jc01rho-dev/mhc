@@ -664,59 +664,6 @@ async fn a_challenge_url_that_does_not_answer_falls_back_to_the_well_known_path(
     );
 }
 
-/// A server whose protected-resource and well-known discovery endpoints both answer 404, so only a configured
-/// `oauth.authServerMetadataUrl` can name an authorization server.
-async fn undiscoverable_server() -> Challenged {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("test fixture");
-    let base = format!("http://{}", listener.local_addr().expect("test fixture"));
-    let hits: Arc<Mutex<Vec<String>>> = Arc::default();
-    let state = (
-        base.clone(),
-        hits.clone(),
-        json!({
-            "issuer": base,
-            "authorization_endpoint": format!("{base}/authorize"),
-            "token_endpoint": format!("{base}/token"),
-            "code_challenge_methods_supported": ["S256"],
-        }),
-    );
-    let app = axum::Router::new()
-        .route(
-            "/as-metadata",
-            get({
-                let state = state.clone();
-                move || {
-                    let (_, hits, metadata) = state.clone();
-                    async move {
-                        hits.lock()
-                            .expect("test fixture")
-                            .push("as-metadata".into());
-                        Json(metadata)
-                    }
-                }
-            }),
-        )
-        .route(
-            "/.well-known/oauth-protected-resource",
-            get({
-                let state = state.clone();
-                move || {
-                    let (_, hits, _) = state.clone();
-                    async move {
-                        hits.lock().expect("test fixture").push("well-known".into());
-                        StatusCode::NOT_FOUND
-                    }
-                }
-            }),
-        )
-        .route("/authorize", get(|| async { StatusCode::OK }));
-    let task = std::sync::Arc::new(tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("test fixture");
-    }));
-    Challenged { base, hits, task }
-}
 /// senpi#7875 (review MEDIUM 4): the transports record the challenge under the key discovery reads. The modern POST
 /// path receives a 401 naming its metadata URL, and the sign-in that follows reads exactly that URL — a key or
 /// normalization mismatch would silently fall back to the well-known path here.
