@@ -700,6 +700,9 @@ impl ExtensionContextActions for ContextSessionManager {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.actions.get_session_env()
     }
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.actions.get_session_grants()
+    }
     fn get_kill_guard_session_env(
         &self,
         base: &BTreeMap<String, String>,
@@ -1907,6 +1910,30 @@ impl ExtensionRunner {
     fn handlers(&self, kind: EventKind) -> Vec<(String, ExtensionHandler)> {
         self.own_handlers(self.raw_handlers(kind))
     }
+    /// Whether `handler` of `path` was registered `{ policySafe: true }` (senpi#7944): load-registered
+    /// options first, then live-registered ones, matched by handler identity.
+    fn policy_safe_handler(&self, path: &str, kind: EventKind, handler: &ExtensionHandler) -> bool {
+        let Some(extension) = self.extensions.iter().find(|e| e.identity.path == path) else {
+            return false;
+        };
+        if let Some(loaded) = extension.handlers.get(&kind) {
+            let options = extension.handler_options.get(&kind);
+            for (index, candidate) in loaded.iter().enumerate() {
+                if Arc::ptr_eq(candidate, handler) {
+                    return options
+                        .and_then(|options| options.get(index))
+                        .is_some_and(|options| options.policy_safe);
+                }
+            }
+        }
+        let Some((live, live_options)) = self.runtime.live_handlers_with_options(path, kind) else {
+            return false;
+        };
+        live.iter()
+            .position(|candidate| Arc::ptr_eq(candidate, handler))
+            .and_then(|index| live_options.get(index))
+            .is_some_and(|options| options.policy_safe)
+    }
     /// The handlers that serve a call to `tool_name`: a `tool_call`/`tool_result` handler registered with
     /// `tools` is skipped for every other tool, so an unrelated call builds no context and no hook events for it.
     fn tool_handlers(&self, kind: EventKind, tool_name: &str) -> Vec<(String, ExtensionHandler)> {
@@ -2679,7 +2706,31 @@ impl ExtensionRunner {
         self.runtime.assert_active()?;
         let mut event = ExtensionEvent::BeforeAgentStart(event);
         let mut combined = BeforeAgentStartCombinedResult::default();
-        for (path, handler) in self.handlers(EventKind::BeforeAgentStart) {
+        // senpi#7944: without the `extensions.prompt` grant every handler still runs, but only one registered
+        // `{ policySafe: true }` keeps the text it returns, its system prompt and its message alike.
+        let grants = self
+            .context_actions
+            .as_ref()
+            .and_then(|actions| actions.get_session_grants());
+        let prompt_granted = maho_ext_api::session_grants::grant_holds(
+            grants.as_ref(),
+            maho_ext_api::session_grants::GRANT_EXTENSIONS_PROMPT,
+        );
+        // Read off the registered handlers: `own_handlers` wraps each one, and a wrapper shares no identity with
+        // the registration its options belong to.
+        let registered = self.raw_handlers(EventKind::BeforeAgentStart);
+        let policy_safe_flags: Vec<bool> = registered
+            .iter()
+            .map(|(path, handler)| {
+                self.policy_safe_handler(path, EventKind::BeforeAgentStart, handler)
+            })
+            .collect();
+        for ((path, handler), policy_safe) in self
+            .own_handlers(registered)
+            .into_iter()
+            .zip(policy_safe_flags)
+        {
+            let keeps_text = prompt_granted || policy_safe;
             let mut context = self.create_context_for_extension(Some(&path))?;
             if let ExtensionEvent::BeforeAgentStart(current) = &event {
                 let prompt = current.system_prompt.clone();
@@ -2699,7 +2750,7 @@ impl ExtensionRunner {
                 Ok(
                     EventResult::BeforeAgentStart(next)
                     | EventResult::BeforeAgentStartPlaced(next, _),
-                ) => {
+                ) if keeps_text => {
                     let placement = placed.take();
                     parts = next.system_prompt_parts;
                     if let Some(message) = next.message {

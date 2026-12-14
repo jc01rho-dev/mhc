@@ -22,6 +22,7 @@ pub fn durable_compaction_preparation(
         messages_to_summarize: preparation.messages_to_summarize.clone(),
         turn_prefix_messages: preparation.turn_prefix_messages.clone(),
         retained_tail: preparation.retained_tail.clone(),
+        first_user_message: preparation.first_user_message.clone(),
         is_split_turn: preparation.is_split_turn,
         tokens_before: preparation.tokens_before,
         previous_summary: preparation.previous_summary.clone(),
@@ -54,6 +55,7 @@ pub fn compaction_preparation(
             messages_to_summarize,
             turn_prefix_messages,
             retained_tail,
+            first_user_message,
             is_split_turn,
             tokens_before,
             previous_summary,
@@ -63,6 +65,7 @@ pub fn compaction_preparation(
             messages_to_summarize: messages_to_summarize.clone(),
             turn_prefix_messages: turn_prefix_messages.clone(),
             retained_tail: retained_tail.clone(),
+            first_user_message: first_user_message.clone(),
             is_split_turn: *is_split_turn,
             tokens_before: *tokens_before,
             previous_summary: previous_summary.clone(),
@@ -431,8 +434,9 @@ use crate::harness::compaction::branch_summarization::{
 };
 use crate::harness::compaction::compaction::{
     CompactGenerationOptions, CompactResult, SummaryRequest, compact_with_request,
-    estimate_messages_media_bytes, prepare_compaction, should_compact_with_media,
+    estimate_messages_media_bytes, estimate_tokens, prepare_compaction, should_compact_with_media,
 };
+use crate::harness::compaction::session_brief::{find_session_brief, same_message};
 use crate::harness::context::{Context, provider_telemetry_context, with_abort_signal};
 use crate::harness::events::{HarnessEvent, HarnessEventPayload, RunEndPayload};
 use crate::harness::execution::effect_gate::GateRefusal;
@@ -955,7 +959,16 @@ async fn publish_structural_outcome(
                         writes.push(insert_usage(row));
                     }
                     if let StructuralOutcome::Compaction { result_entry_id, result, from_hook } = &*outcome {
-                        let new_entry = NewEntry { id: result_entry_id.clone(), parent_id: state.tip_id.clone(), kind: EntryKind::Compaction { summary: result.summary.clone(), retained_tail: result.retained_tail.clone(), tokens_before: result.tokens_before, details: result.details.clone(), usage: result.usage, from_hook: *from_hook } };
+                        // The engine pins the brief whatever produced the summary, a hook included (senpi#8307).
+                        let stored = reader
+                            .get_value(&operation_preparation(&operation_id, &task.task_id), &drive_context)
+                            .await?;
+                        let brief = match stored.map(|stored| serde_json::from_value::<DurableStructuralPreparation>(stored.value)) {
+                            Some(Ok(DurableStructuralPreparation::Compaction { first_user_message, .. })) => first_user_message,
+                            _ => None,
+                        };
+                        let first_user_message = brief.filter(|brief| !result.retained_tail.iter().any(|message| same_message(message, brief)));
+                        let new_entry = NewEntry { id: result_entry_id.clone(), parent_id: state.tip_id.clone(), kind: EntryKind::Compaction { summary: result.summary.clone(), retained_tail: result.retained_tail.clone(), first_user_message, tokens_before: result.tokens_before, details: result.details.clone(), usage: result.usage, from_hook: *from_hook } };
                         let index = writes.len();
                         writes.push(insert_entry(new_entry.clone()));
                         writes.push(Write::Value(set_value(&branch_tip(&lane_name), serde_json::json!(result_entry_id))));
@@ -2035,6 +2048,13 @@ pub async fn prepare_overflow_compaction(
         LaneContinue::CancelRequested => return Ok(None),
         LaneContinue::Result { value } => value,
     };
+    // A brief that alone fills the window cannot be retried without dropping it, so the overflow stands
+    // (senpi#8307).
+    if let Some(brief) = find_session_brief(&path)
+        && estimate_tokens(&brief) >= generation.context_window
+    {
+        return Ok(None);
+    }
     let prepared = prepare_compaction(&path, generation.operation.settings.compaction)
         .map_err(|error| session_invariant_error(error.to_string()))?;
     let Some(prepared) = prepared.filter(summarizes_history) else {

@@ -20,11 +20,43 @@ const MIN_USEFUL_BYTES: usize = 1024;
 pub struct ContextFileLimits {
     pub max_bytes_per_file: Option<f64>,
     pub max_total_bytes: Option<f64>,
-    /// senpi `contextFiles.agentDirOnly` (#7561): keep every instruction file from the home directory
-    /// out of a run that brings its own agent dir, so an embedding host's files are the only ones read.
+    /// senpi `contextFiles.agentDirOnly` (#7665): no instruction file from the home directory reaches the
+    /// run, and an upward walk that starts inside the home directory stops below it. Already resolved:
+    /// `SettingsManager::get_context_files_limits` takes it from the environment and the user's own
+    /// settings, never from a project's.
     pub agent_dir_only: bool,
-    /// senpi `contextFiles.stopAt` (#7561): the ancestor walk stops at this directory instead of `/`.
+    /// senpi `contextFiles.stopAt` (#7665): the last directory an upward walk reads, inclusive. The raw
+    /// value; [`ContextFileLimits::stop_at_key`] resolves it.
     pub stop_at: Option<String>,
+}
+
+/// senpi `instructionPathKey` (instruction-scope.ts): a directory compared by its real path, so a symlinked
+/// spelling of one directory is the same key (lowercased on Windows, where the filesystem ignores case).
+pub fn instruction_path_key(path: &str) -> String {
+    let real = crate::paths::canonicalize_path(path);
+    if cfg!(windows) {
+        real.to_lowercase()
+    } else {
+        real
+    }
+}
+
+impl ContextFileLimits {
+    /// The key an upward walk compares each directory with to find the `contextFiles.stopAt` boundary
+    /// (senpi `resolveInstructionScope`): a blank value is unset, `~` expands, and a relative path
+    /// resolves against the agent dir, never against the process or session cwd.
+    pub fn stop_at_key(&self, agent_dir: &str, home_dir: &str) -> Option<String> {
+        let stop_at = self.stop_at.as_deref()?.trim();
+        if stop_at.is_empty() {
+            return None;
+        }
+        let resolved = crate::paths::resolve_path(
+            stop_at,
+            agent_dir,
+            &crate::paths::PathInputOptions::expanding_tilde(home_dir),
+        );
+        Some(instruction_path_key(&resolved))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
