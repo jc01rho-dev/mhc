@@ -79,10 +79,69 @@ pub enum SecretResolverAnswer {
 }
 
 /// What `ctx.resolveSecretForFill` answers: the value, or any refusal code.
+///
+/// Serializes to senpi's wire shape (secret-fill/resolvers.ts `SecretFillResolution`): `{ok: true, value}` or
+/// `{ok: false, code}`. The tag is the boolean the browser library tests, so it cannot be derived from the
+/// variant name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretFillResolution {
     Value(String),
     Refused(SecretResolutionCode),
+}
+
+impl serde::Serialize for SecretFillResolution {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("SecretFillResolution", 2)?;
+        match self {
+            Self::Value(value) => {
+                state.serialize_field("ok", &true)?;
+                state.serialize_field("value", value)?;
+            }
+            Self::Refused(code) => {
+                state.serialize_field("ok", &false)?;
+                // `SecretResolutionCode::Resolver` nests, but upstream's code is one flat string.
+                state.serialize_field("code", code.as_str())?;
+            }
+        }
+        state.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for SecretFillResolution {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+        #[derive(serde::Deserialize)]
+        struct Wire {
+            ok: bool,
+            #[serde(default)]
+            value: Option<String>,
+            #[serde(default)]
+            code: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        if wire.ok {
+            return wire
+                .value
+                .map(Self::Value)
+                .ok_or_else(|| D::Error::custom("a resolved fill carries a value"));
+        }
+        let code = wire
+            .code
+            .ok_or_else(|| D::Error::custom("a refused fill carries a code"))?;
+        let code = match SecretResolverCode::parse(&code) {
+            Some(resolver) => SecretResolutionCode::Resolver(resolver),
+            None if code == SecretResolutionCode::NoResolver.as_str() => {
+                SecretResolutionCode::NoResolver
+            }
+            None => {
+                return Err(D::Error::custom(format!(
+                    "unknown fill refusal code {code}"
+                )));
+            }
+        };
+        Ok(Self::Refused(code))
+    }
 }
 
 impl SecretFillResolution {
@@ -462,6 +521,9 @@ impl FilledSecretScrub {
             .flat_map(|value| encodings(value))
             .filter(|form| form.chars().count() >= FILLED_SECRET_MIN_LENGTH)
             .collect();
+        // The mask leads the alternation, so text scrubbed earlier keeps its masks whole on a later pass
+        // (upstream `[FILLED_SECRET_MASK, ...forms]`): without it, a value that contains the mask would nest.
+        forms.push(FILLED_SECRET_MASK.to_owned());
         forms.sort_by_key(|form| std::cmp::Reverse(form.chars().count()));
         forms.dedup();
         pattern.values = values;
@@ -469,6 +531,10 @@ impl FilledSecretScrub {
     }
 
     /// One pass, longest form first; idempotent, since an existing mask stays the mask.
+    ///
+    /// A form is replaced everywhere except inside an existing mask, so `[secret]` is never rewritten into
+    /// `[[secret]]`: upstream's single alternation leads with the mask and matches it as itself, which a
+    /// per-form loop has to reproduce by splitting the text on the mask.
     pub fn text(&self, text: &str) -> String {
         let pattern = self
             .pattern
@@ -479,9 +545,14 @@ impl FilledSecretScrub {
         }
         let mut scrubbed = text.to_owned();
         for form in &pattern.forms {
-            if scrubbed.contains(form.as_str()) {
-                scrubbed = scrubbed.replace(form.as_str(), FILLED_SECRET_MASK);
+            if !scrubbed.contains(form.as_str()) {
+                continue;
             }
+            scrubbed = scrubbed
+                .split(FILLED_SECRET_MASK)
+                .map(|segment| segment.replace(form.as_str(), FILLED_SECRET_MASK))
+                .collect::<Vec<_>>()
+                .join(FILLED_SECRET_MASK);
         }
         scrubbed
     }
@@ -521,11 +592,15 @@ impl FilledSecretScrub {
                 }
             }
             JsonValue::Object(map) => {
-                if is_image_bytes(map) {
-                    return;
-                }
+                // Only this block's `data` bytes are pixels: its other fields are still text and are masked
+                // (upstream `isImageBytes(node, key)` is a per-key test, not a per-node skip).
+                let keeps_data_bytes = is_image_bytes(map);
                 let mut rewritten = serde_json::Map::with_capacity(map.len());
                 for (key, mut value) in std::mem::take(map) {
+                    if keeps_data_bytes && key == "data" {
+                        rewritten.insert(key, value);
+                        continue;
+                    }
                     self.in_place_node(&mut value);
                     rewritten.insert(self.text(&key), value);
                 }
@@ -706,6 +781,62 @@ fn encodings(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // senpi codemode reserved-dispatch.ts `runSecretFill` returns `SecretFillResolution` straight to the
+    // cell: `{ok: true, value}` or `{ok: false, code}` (secret-fill/resolvers.ts). The tag is the boolean
+    // the browser library tests, so its serialized shape is a wire contract, not a Rust detail.
+    #[test]
+    fn a_resolution_serializes_to_the_wire_shape_the_cell_expects() {
+        assert_eq!(
+            serde_json::to_value(SecretFillResolution::Value("493817".into())).unwrap(),
+            serde_json::json!({"ok": true, "value": "493817"})
+        );
+        assert_eq!(
+            serde_json::to_value(SecretFillResolution::Refused(
+                SecretResolutionCode::NoResolver
+            ))
+            .unwrap(),
+            serde_json::json!({"ok": false, "code": "no_resolver"})
+        );
+        // A resolver code is one flat string on the wire, not a nested object.
+        assert_eq!(
+            serde_json::to_value(SecretFillResolution::Refused(
+                SecretResolutionCode::Resolver(SecretResolverCode::OriginMismatch)
+            ))
+            .unwrap(),
+            serde_json::json!({"ok": false, "code": "origin_mismatch"})
+        );
+    }
+
+    #[test]
+    fn a_wire_resolution_round_trips_and_rejects_a_malformed_one() {
+        for resolution in [
+            SecretFillResolution::Value("x".into()),
+            SecretFillResolution::Refused(SecretResolutionCode::Resolver(
+                SecretResolverCode::Unavailable,
+            )),
+            SecretFillResolution::Refused(SecretResolutionCode::NoResolver),
+        ] {
+            let wire = serde_json::to_value(&resolution).unwrap();
+            let back: SecretFillResolution = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(back, resolution, "{wire}");
+        }
+        // An `ok` answer must carry its value; a malformed one is an error, never a silent empty fill.
+        assert!(
+            serde_json::from_value::<SecretFillResolution>(serde_json::json!({"ok": true}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SecretFillResolution>(serde_json::json!({"ok": false}))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SecretFillResolution>(
+                serde_json::json!({"ok": false, "code": "nonsense"})
+            )
+            .is_err()
+        );
+    }
 
     fn fixed(prefix: &str, answer: SecretResolverAnswer) -> SecretResolverRegistration {
         SecretResolverRegistration {

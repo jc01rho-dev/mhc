@@ -9,6 +9,7 @@ use crate::bridge::reserved::{
 };
 use maho_ext_api::ExecuteToolOptions;
 use serde_json::Value;
+use std::sync::Arc;
 
 pub struct ReservedDispatchContext<'a> {
     pub call_id: &'a str,

@@ -90,6 +90,43 @@ async fn secret_fill_reaches_the_sessions_resolver_and_answers_unavailable_witho
     assert_eq!(unavailable["ok"], json!(false));
     assert_eq!(unavailable["code"], json!("unavailable"));
 }
+
+// senpi#7945: the value reaches only the requesting library. The dispatch answer is the one place it
+// appears, and nowhere in it is the reference mistaken for a value or a value echoed under another key.
+#[tokio::test]
+async fn a_resolved_value_appears_only_in_the_fill_answer() {
+    let resolver: SecretFillResolver = Arc::new(|_, _| {
+        Box::pin(async { Ok(maho_ext_api::SecretFillResolution::Value("493817".into())) })
+    });
+    let answer = run_with(
+        "__secret_fill__",
+        json!({"ref":"typevault://mail-otp/abc","origin":"https://accounts.example.com"}),
+        None,
+        Some(resolver),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer, json!({"ok": true, "value": "493817"}));
+    // A refusal never carries the value, and never the reference either: upstream sends `{ok, code}` only.
+    let refused = run_with(
+        "__secret_fill__",
+        json!({"ref":"typevault://mail-otp/abc","origin":"https://accounts.example.com"}),
+        None,
+        Some(Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(maho_ext_api::SecretFillResolution::Refused(
+                    maho_ext_api::SecretResolutionCode::Resolver(
+                        maho_ext_api::SecretResolverCode::NotAllowed,
+                    ),
+                ))
+            })
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused, json!({"ok": false, "code": "not_allowed"}));
+    assert!(!refused.to_string().contains("typevault"), "{refused}");
+}
 #[tokio::test]
 async fn routes_all_reserved_tools() {
     assert_eq!(
