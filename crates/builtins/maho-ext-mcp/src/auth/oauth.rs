@@ -763,7 +763,7 @@ pub async fn finish_authorization(
                     &tokens,
                     chrono::Utc::now().timestamp_millis() as f64,
                     Some(issuer.as_str()),
-                    named_by_metadata.then_some(resource.as_str()),
+                    Some(resource.as_str()),
                 )
                 .await?;
             Ok(())
@@ -921,7 +921,7 @@ pub async fn client_credentials_grant(
             &tokens,
             chrono::Utc::now().timestamp_millis() as f64,
             Some(issuer.as_str()),
-            named_by_metadata.then_some(resource.as_str()),
+            Some(resource.as_str()),
         )
         .await?;
     Ok(())

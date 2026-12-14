@@ -51,6 +51,12 @@ pub async fn modern_http_fetch(
             strip_protocol_headers(&mut merged);
             merged.extend(request.headers.clone());
             merged.retain(|name, _| !name.eq_ignore_ascii_case("mcp-session-id"));
+            if !merged
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("content-type"))
+            {
+                merged.insert("Content-Type".into(), "application/json".into());
+            }
             let mut builder = client
                 .post(url.clone())
                 .timeout(timeout)
