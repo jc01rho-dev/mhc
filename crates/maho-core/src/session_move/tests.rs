@@ -632,6 +632,52 @@ async fn payload_changed_after_verification_never_reaches_receiver_state() {
         }
     );
 }
+// senpi#3680: a bundle for a move this device never readied is declined `chunk_without_ready`, whatever the bundle or
+// the folder would have answered: one into another repository, then one that no longer verifies.
+#[tokio::test]
+async fn a_never_readied_move_is_declined_chunk_without_ready_before_the_bundle_or_folder_is_judged()
+ {
+    let f = Fixture::new().await;
+    let state = f._root.path().join("state");
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::write(state.join("data"), "original").expect("write");
+    f.export(Some(&state)).await.expect("export");
+    let other_repository = |_: &Path| -> Result<Option<RepositoryIdentity>, String> {
+        Ok(Some(RepositoryIdentity {
+            root_commits: vec!["b".repeat(40)],
+            origin_url: None,
+        }))
+    };
+    for tamper in [false, true] {
+        if tamper {
+            std::fs::write(f.bundle.join("state/data"), "tampered").expect("tamper");
+        }
+        let never_readied = MoveLedger::new(f._root.path().join(format!("ledger-{tamper}")));
+        let reader: import::RepositoryIdentityReader<'_> =
+            if tamper { &identity } else { &other_repository };
+        let refused = import::import_moved_session(import::ImportMovedSessionOptions {
+            bundle_dir: &f.bundle,
+            target_cwd: &f.receiver,
+            ledger: &never_readied,
+            session_dir: Some(&f.receiver),
+            from: None,
+            read_identity: Some(reader),
+        })
+        .await
+        .expect_err("never readied");
+        assert!(refused.contains("can no longer be imported"), "{refused}");
+        assert_eq!(
+            never_readied
+                .answer_status("m1", false)
+                .await
+                .expect("status"),
+            MoveStatus::Declined {
+                reason: move_ledger::DeclineReason::ChunkWithoutReady
+            }
+        );
+        assert!(!f.receiver.join("session.jsonl").exists());
+    }
+}
 #[tokio::test]
 async fn live_holder_fences_export_and_move_fences_holder_admission() {
     let f = Fixture::new().await;

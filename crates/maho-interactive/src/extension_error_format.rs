@@ -1,6 +1,9 @@
 //! Port of interactive/extension-error-format.ts.
 
-use maho_ext_api::types::RUNTIME_EXTENSION_PATH;
+use maho_core::extensions::error_notice::{ExtensionErrorNotice, extension_error_notice_lines};
+
+use crate::components::earendil_announcement::{NoticeLine, NoticeSpec};
+use crate::theme::ThemeColor;
 
 /// Remove OSC, CSI, and C0/C1 controls before entering ANSI-preserving rows.
 pub fn sanitize_tui_error_message(value: &str) -> String {
@@ -58,20 +61,21 @@ pub fn sanitize_tui_error_message(value: &str) -> String {
     output
 }
 
-pub fn format_extension_error_headline(path: &str, event: Option<&str>, error: &str) -> String {
-    let message = sanitize_tui_error_message(error);
-    if path == RUNTIME_EXTENSION_PATH {
-        match event.filter(|event| !event.is_empty()) {
-            Some(event) => format!(
-                "Runtime error ({}): {message}",
-                sanitize_tui_error_message(event)
-            ),
-            None => format!("Runtime error: {message}"),
-        }
-    } else {
-        format!(
-            "Extension \"{}\" error: {message}",
-            sanitize_tui_error_message(path)
-        )
+/// senpi `extensionErrorNoticeSpec`: the notice as a warning box, every line sanitized for the TUI.
+pub fn extension_error_notice_spec(notice: &ExtensionErrorNotice) -> NoticeSpec {
+    let mut lines = extension_error_notice_lines(notice).into_iter();
+    let title = lines.next().unwrap_or_default();
+    let why = lines.next().unwrap_or_default();
+    NoticeSpec {
+        title: sanitize_tui_error_message(&title),
+        tone: Some(ThemeColor::Warning),
+        why: sanitize_tui_error_message(&why),
+        extra: lines
+            .map(|text| NoticeLine {
+                text: sanitize_tui_error_message(&text),
+                tone: None,
+            })
+            .collect(),
+        expanded_line: None,
     }
 }

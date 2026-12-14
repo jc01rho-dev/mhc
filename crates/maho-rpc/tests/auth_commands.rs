@@ -307,3 +307,366 @@ async fn login_start_prompt_response_emits_exact_url_and_success_events() {
     );
     handler.dispose().await;
 }
+
+/// senpi#7900 (host-session-accounts.test.ts): an `account_remove` refused before anything changed carries its
+/// `errorCode`.
+#[tokio::test]
+async fn account_remove_refusals_carry_their_error_code() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    let response = send(
+        &handler,
+        json!({"id":"remove","type":"account_remove","provider":"faux","name":"ghost"}),
+    )
+    .await;
+    assert_eq!(response["success"], false);
+    assert_eq!(response["errorCode"], "account_not_found");
+    assert_eq!(response["error"], "Provider account not found: ghost");
+    handler.dispose().await;
+}
+
+/// senpi#7912 (host-session-accounts.test.ts, account-remove-next.test.ts): `account_remove` names the account that
+/// takes over the session's next turn - the pin while several remain, the one account left once the stream no
+/// longer rotates - and `null` after the last one is gone.
+#[tokio::test]
+async fn account_remove_names_the_account_that_takes_over() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    session
+        .model_registry()
+        .auth_storage
+        .set(
+            "faux",
+            Some(json!({
+                "type":"api_key","key":"sk-pool-a","pinned":"a",
+                "accounts":[
+                    {"name":"a","key":"sk-pool-a","source":"login"},
+                    {"name":"b","key":"sk-pool-b","source":"login"},
+                    {"name":"c","key":"sk-pool-c","source":"login"}
+                ]
+            })),
+        )
+        .expect("seed the pool");
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    let remove = |name: &str| json!({"id":format!("remove-{name}"),"type":"account_remove","provider":"faux","name":name});
+    let removed_b = send(&handler, remove("b")).await;
+    assert_eq!(removed_b["success"], true);
+    assert_eq!(removed_b["data"]["next"], json!({"name":"a"}));
+    let removed_a = send(&handler, remove("a")).await;
+    assert_eq!(removed_a["success"], true);
+    assert_eq!(removed_a["data"]["next"], json!({"name":"c"}));
+    let removed_c = send(&handler, remove("c")).await;
+    assert_eq!(removed_c["success"], true);
+    assert_eq!(removed_c["data"], json!({"next":null}));
+    handler.dispose().await;
+}
+
+/// senpi#7407 (rpc-auth-and-connection-handler.test.ts): a client signs out the sign-in it showed
+/// (`get_auth_providers` `loginId`); a newer one is kept and the stale request is refused as `stale_login`.
+#[tokio::test]
+async fn logout_signs_out_only_the_sign_in_named_by_expected_login_id() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let storage = session.model_registry().auth_storage.clone();
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    async fn shown_login_id(handler: &RpcConnectionHandler) -> Option<String> {
+        let reply = send(
+            handler,
+            json!({"id":"providers","type":"get_auth_providers"}),
+        )
+        .await;
+        reply["data"]["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .filter(|row| row["id"] == "faux")
+            .find_map(|row| row["loginId"].as_str())
+            .map(str::to_owned)
+    }
+    let first = send(
+        &handler,
+        json!({"id":"first","type":"login_api_key","provider":"faux","key":"sk-FAKEKEY-first"}),
+    )
+    .await;
+    assert_eq!(first["success"], true);
+    let confirmed = shown_login_id(&handler).await.expect("a sign-in id");
+    let second = send(
+        &handler,
+        json!({"id":"second","type":"login_api_key","provider":"faux","key":"sk-FAKEKEY-second"}),
+    )
+    .await;
+    assert_eq!(second["success"], true);
+    let newer = shown_login_id(&handler).await.expect("a sign-in id");
+    assert_ne!(newer, confirmed);
+    let newer_entry = storage.get("faux");
+    let stale = send(
+        &handler,
+        json!({"id":"stale","type":"logout","provider":"faux","expectedLoginId":confirmed}),
+    )
+    .await;
+    assert_eq!(stale["success"], false);
+    assert_eq!(stale["errorCode"], "stale_login");
+    assert_eq!(storage.get("faux"), newer_entry);
+    assert_eq!(shown_login_id(&handler).await, Some(newer.clone()));
+    let current = send(
+        &handler,
+        json!({"id":"current","type":"logout","provider":"faux","expectedLoginId":newer}),
+    )
+    .await;
+    assert_eq!(current["success"], true);
+    assert_eq!(storage.get("faux"), None);
+    handler.dispose().await;
+}
+
+#[derive(Default)]
+struct DeviceIdOAuth {
+    seen_device_id: Arc<std::sync::Mutex<Option<Option<String>>>>,
+}
+
+#[async_trait::async_trait]
+impl maho_ai::auth::types::OAuthAuth for DeviceIdOAuth {
+    fn name(&self) -> &str {
+        "Requires Device ID Fixture"
+    }
+    async fn login(
+        &self,
+        interaction: &maho_ai::auth::types::ProviderAuthInteraction,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
+        let device_id = interaction.device_id().map(str::to_owned);
+        *self.seen_device_id.lock().expect("lock") = Some(device_id.clone());
+        let device_id = device_id.ok_or_else(|| anyhow::anyhow!("device ID missing"))?;
+        uuid::Uuid::parse_str(&device_id)?;
+        Ok(maho_ai::auth::types::OAuthCredential::new(
+            "fixture-access",
+            "fixture-refresh",
+            1.0,
+        ))
+    }
+    async fn refresh(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+        _: &maho_ai::utils::abort::AbortSignal,
+    ) -> anyhow::Result<maho_ai::auth::types::OAuthCredential> {
+        Ok(Default::default())
+    }
+    async fn to_auth(
+        &self,
+        _: &maho_ai::auth::types::OAuthCredential,
+    ) -> anyhow::Result<maho_ai::auth::types::ModelAuth> {
+        Ok(Default::default())
+    }
+}
+
+/// senpi#7133 (7127-rpc-siwc-device-id.test.ts): a sign-in started over RPC reaches the flow with this
+/// installation's device ID, instead of failing before any URL is shown.
+#[tokio::test]
+async fn login_start_supplies_this_installations_device_id() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let flow = DeviceIdOAuth {
+        seen_device_id: Arc::clone(&seen),
+    };
+    session
+        .model_registry()
+        .auth_storage
+        .register_oauth_provider("chatgpt-subscription", Arc::new(flow));
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let handler = RpcConnectionHandler::create(
+        session.clone(),
+        Arc::new(move |event| {
+            let _ = event_tx.send(event);
+        }),
+        Vec::new(),
+    )
+    .await;
+    let started = send(
+        &handler,
+        json!({"id":"start","type":"login_start","provider":"chatgpt-subscription"}),
+    )
+    .await;
+    assert_eq!(started["success"], true);
+    let mut ended = None;
+    while ended.is_none() {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("the login settles")
+            .expect("an event");
+        if event["type"] == "auth_login_end" {
+            ended = Some(event);
+        }
+    }
+    let ended = ended.expect("one end event");
+    let device_id = seen
+        .lock()
+        .expect("lock")
+        .clone()
+        .flatten()
+        .expect("the login flow saw a device id");
+    assert!(uuid::Uuid::parse_str(&device_id).is_ok(), "{device_id}");
+    let expected =
+        maho_ai::cli::get_or_create_device_id_in(std::path::Path::new(&session.agent_dir()))
+            .expect("device id");
+    assert_eq!(device_id, expected);
+    assert_eq!(ended["success"], true);
+    handler.dispose().await;
+}
+
+/// senpi#7407 + senpi#7815 (review HIGH): `expectedLoginId` must not delete a linked store's credential — the
+/// same refusal `logout` gives, with the `linked_signin` code.
+#[tokio::test]
+async fn logout_with_expected_login_id_refuses_a_linked_store() {
+    let temp = tempfile::tempdir().expect("root");
+    let owner_dir = temp.path().join("owner");
+    let dori_dir = temp.path().join("dori");
+    std::fs::create_dir_all(&owner_dir).expect("owner dir");
+    std::fs::create_dir_all(&dori_dir).expect("dori dir");
+    let owner_auth = owner_dir.join("auth.json");
+    std::fs::write(
+        &owner_auth,
+        "{\"faux\":{\"type\":\"api_key\",\"key\":\"secret\",\"loginId\":\"owner-login\"}}",
+    )
+    .expect("owner store");
+    let dori_auth = dori_dir.join("auth.json");
+    std::os::unix::fs::symlink(&owner_auth, &dori_auth).expect("link");
+    let before = std::fs::read(&owner_auth).expect("owner bytes");
+
+    let storage = std::sync::Arc::new(maho_core::auth_storage::AuthStorage::create(
+        &dori_auth.to_string_lossy(),
+    ));
+    let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+        credentials: Some(storage.clone()),
+        allow_model_network: Some(false),
+        refresh_on_create: Some(false),
+        auth_path: Some(dori_auth.clone()),
+        ..Default::default()
+    })
+    .expect("runtime");
+    let mut options = CreateAgentSessionOptions {
+        cwd: Some(dori_dir.to_string_lossy().into_owned()),
+        agent_dir: Some(dori_dir.to_string_lossy().into_owned()),
+        model_runtime: Some(runtime),
+        session_manager: Some(SessionManager::in_memory(
+            &dori_dir.to_string_lossy(),
+            None,
+            None,
+        )),
+        settings_manager: Some(SettingsManager::from_storage(
+            Box::new(InMemorySettingsStorage::default()),
+            false,
+        )),
+        no_tools: Some(NoToolsMode::All),
+        auto_title_sessions: Some(false),
+        ..Default::default()
+    };
+    options.model = None;
+    let session = create_agent_session(options)
+        .await
+        .expect("session")
+        .session;
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    let response = send(
+        &handler,
+        json!({"id":"out","type":"logout","provider":"faux","expectedLoginId":"owner-login"}),
+    )
+    .await;
+    assert_eq!(response["success"], false);
+    assert_eq!(response["errorCode"], "linked_signin");
+    assert_eq!(std::fs::read(&owner_auth).expect("owner bytes"), before);
+    handler.dispose().await;
+}
+
+/// senpi#7912 (review LOW): when the only account left is blocked, `next` is `null`, not omitted.
+#[tokio::test]
+async fn account_remove_with_only_a_blocked_account_left_answers_next_null() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    session
+        .model_registry()
+        .auth_storage
+        .set(
+            "faux",
+            Some(json!({
+                "type":"api_key","key":"sk-a",
+                "accounts":[
+                    {"name":"a","key":"sk-a","source":"login"},
+                    {"name":"b","key":"sk-b","source":"login","blockedReason":"auth_error","blockedUntil":4102444800000_u64}
+                ]
+            })),
+        )
+        .expect("seed the pool");
+    let handler = RpcConnectionHandler::create(session, Arc::new(|_| {}), Vec::new()).await;
+    let removed = send(
+        &handler,
+        json!({"id":"remove-a","type":"account_remove","provider":"faux","name":"a"}),
+    )
+    .await;
+    assert_eq!(removed["success"], true, "{removed}");
+    assert_eq!(removed["data"], json!({"next":null}));
+    handler.dispose().await;
+}
+
+/// senpi#7407 (review LOW): an OAuth sign-in stores a fresh `loginId`, and `get_auth_providers` carries it on
+/// the OAuth row.
+#[tokio::test]
+async fn login_start_oauth_sign_in_stores_a_login_id() {
+    let temp = tempfile::tempdir().expect("root");
+    let session = make_session(temp.path()).await;
+    let flow = DeviceIdOAuth {
+        seen_device_id: Arc::new(std::sync::Mutex::new(None)),
+    };
+    session
+        .model_registry()
+        .auth_storage
+        .register_oauth_provider("chatgpt-subscription", Arc::new(flow));
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let handler = RpcConnectionHandler::create(
+        session.clone(),
+        Arc::new(move |event| {
+            let _sent = event_tx.send(event);
+        }),
+        Vec::new(),
+    )
+    .await;
+    let started = send(
+        &handler,
+        json!({"id":"start","type":"login_start","provider":"chatgpt-subscription"}),
+    )
+    .await;
+    assert_eq!(started["success"], true);
+    let mut ended = None;
+    while ended.is_none() {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv())
+            .await
+            .expect("the login settles")
+            .expect("an event");
+        if event["type"] == "auth_login_end" {
+            ended = Some(event);
+        }
+    }
+    assert_eq!(ended.expect("one end event")["success"], true);
+    let stored = session
+        .model_registry()
+        .auth_storage
+        .get("chatgpt-subscription")
+        .expect("stored credential");
+    let login_id = stored["loginId"]
+        .as_str()
+        .expect("the oauth sign-in stores a loginId");
+    assert!(uuid::Uuid::parse_str(login_id).is_ok(), "{login_id}");
+    let providers = send(
+        &handler,
+        json!({"id":"providers","type":"get_auth_providers"}),
+    )
+    .await;
+    assert!(
+        providers["data"]["providers"]
+            .as_array()
+            .expect("providers")
+            .iter()
+            .any(|row| row["id"] == "chatgpt-subscription" && row["loginId"] == login_id),
+        "{providers}"
+    );
+    handler.dispose().await;
+}

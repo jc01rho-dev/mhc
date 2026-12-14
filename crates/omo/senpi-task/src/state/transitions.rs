@@ -230,11 +230,12 @@ fn apply_transition_fields(record: &TaskRecord, transition: &TaskTransition) -> 
             // RPC suspension keeps the last pid so reconcile can still reap the orphaned process.
             next.host_pid = None;
         }
+        // A resumed run is a new authority: a provisional exit recorded while paused is stale.
+        TaskTransition::Unpause { .. } => next.provisional_exit = None,
         TaskTransition::Evict { .. }
         | TaskTransition::Dispose { .. }
         | TaskTransition::MarkResident { .. }
-        | TaskTransition::Pause { .. }
-        | TaskTransition::Unpause { .. } => {}
+        | TaskTransition::Pause { .. } => {}
     }
     next
 }

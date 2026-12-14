@@ -430,6 +430,7 @@ fn user_extension_load_error(
         extension_path: error.path,
         event: "load".into(),
         stack: None,
+        user_facing: None,
     }
 }
 
