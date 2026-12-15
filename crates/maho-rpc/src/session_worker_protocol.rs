@@ -257,6 +257,12 @@ pub enum HostToSessionWorker {
     Display {
         display: WorkerDisplay,
     },
+    /// senpi#7212 `replayRpcState`: the worker replays its extensions' current state as ordinary output
+    /// frames, tagged with `connection` so only the attaching connection receives them.
+    ReplayExtensionState {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        connection: Option<String>,
+    },
     CancelUi,
     /// senpi#7572: whether one of the run's designated answerers is attached; the flag only, never the key.
     #[serde(rename = "answerer_presence")]
@@ -462,6 +468,8 @@ pub enum McpFormCancelLifetime {
 pub enum WorkerControlKind {
     Display,
     CancelUi,
+    /// senpi#7212: the worker finished replaying its extension state to an attaching connection.
+    ReplayExtensionState,
 }
 /// The launch profile on the worker wire (senpi posts the `RpcSessionLaunchProfile` object itself).
 pub fn profile_to_wire(

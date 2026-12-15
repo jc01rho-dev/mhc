@@ -158,9 +158,11 @@ pub fn attach_to_open_session(
 
 /// The live launch choices shared by attach-on-open and claiming an already-built session.
 pub fn apply_attached_profile(entry: &mut RpcSessionEntry, profile: &RpcSessionLaunchProfile) {
-    // senpi#7572: the designated-answerer flag follows the opener, as the surface and browser engine do.
-    if profile.designated_answerer.is_some() {
-        entry.profile.designated_answerer = profile.designated_answerer;
+    // senpi#7572: the designated-answerer flag follows the opener, as the surface and browser engine do —
+    // but an attach only ever RAISES it to true. Clearing the opener's rule from a second surface would let
+    // that surface answer a run it never opened, so `false` (and `None`) never clears an existing `true`.
+    if profile.designated_answerer == Some(true) {
+        entry.profile.designated_answerer = Some(true);
     }
     // The surface, browser engine and permission preset follow the client: an attach that names one moves the
     // live session to it; an attach without one keeps what the session has. Each is applied even when the record
@@ -333,6 +335,33 @@ mod tests {
         apply_attached_profile(&mut entry, &RpcSessionLaunchProfile::default());
         assert_eq!(entry.profile.prompt_surface.as_deref(), Some("terminal"));
         assert_eq!(entry.profile.browser_engine.as_deref(), Some("chromium"));
+    }
+    // senpi#7572 (security): an attach only ever raises the designated-answerer rule to true; an attach with
+    // `designated_answerer = false` (or none) must never clear the opener's `true`.
+    #[test]
+    fn an_attach_never_clears_the_openers_designated_answerer_rule() {
+        let mut entry = open_entry("/p");
+        entry.profile.designated_answerer = Some(true);
+        apply_attached_profile(
+            &mut entry,
+            &RpcSessionLaunchProfile {
+                designated_answerer: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(entry.profile.designated_answerer, Some(true));
+        apply_attached_profile(&mut entry, &RpcSessionLaunchProfile::default());
+        assert_eq!(entry.profile.designated_answerer, Some(true));
+        // Raising still works: an opener without the rule is given one by an attach that asks for it.
+        let mut entry = open_entry("/p");
+        apply_attached_profile(
+            &mut entry,
+            &RpcSessionLaunchProfile {
+                designated_answerer: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(entry.profile.designated_answerer, Some(true));
     }
     // senpi#7570: an attach naming another persona is refused `session_path_in_use` (`persona_mismatch`) and takes no
     // attachment; the same persona, or none, attaches.

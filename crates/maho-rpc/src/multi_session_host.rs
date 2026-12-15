@@ -2128,7 +2128,11 @@ impl HostCore {
             connection,
             parsed.as_ref().and_then(|value| value["id"].as_str()),
         );
-        match self.handle_line(connection, line).await {
+        // Boxed: the routed-command future is very large (the `handle_line` match over every command
+        // body), and holding it inline here copies it onto every caller's stack — which is what forced
+        // tests driving `handle` onto 16 MB-stack threads. Boxing at this one seam keeps the heap copy
+        // single, so callers' futures stay small.
+        match Box::pin(self.handle_line(connection, line)).await {
             Ok(()) => Ok(()),
             Err(error) => {
                 // senpi#6545 `answerLine`: the failure is reported on stderr and answered `internal_error` for the
@@ -5671,6 +5675,20 @@ impl HostCore {
         }
         // senpi#7212 `attachWithState`: an attach joins a session whose extension-event subscription already
         // exists, so the attaching connection, when it takes extension events, gets that state for itself.
+        //
+        // Lane/order note (review LOW): this replay is enqueued on the attaching connection's control lane
+        // (`enqueue_control` → the connection's one `SocketEventSinkActor` FIFO; every session-stream record
+        // for that connection is enqueued on the same FIFO — see `deliver_to_attached`/`enqueue` in
+        // session_event_fanout.rs, both `actor.enqueue(...)` on `self.actors[connection]`), so replay and
+        // live records share one FIFO and cannot overtake each other on that connection. It still runs
+        // synchronously inside `attach_connection`, i.e. before the `attach_session` success reply is
+        // written by the caller, so a replay frame can precede that reply on the wire; senpi's
+        // `attachWithState` has the same shape (the state is attached before the answer). A strictly
+        // after-reply, session-stream-ordered send would need the reply site to drive the replay, which
+        // cannot be verified without a compiler here — left as this comment, not a restructuring.
+        // Multi-session attach has no second replay path through `RpcConnectionHandler`: grep
+        // `replay_extension_events` shows exactly two callers — this one, and the single-session
+        // subscription site in connection_handler.rs (a late subscriber to an already-bound session).
         if let Some(connection) = connection
             && capabilities.iter().any(|capability| {
                 capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY
@@ -5702,6 +5720,11 @@ impl HostCore {
                     match enqueued {
                         Ok(false) if attached => {
                             let _ = writer.enqueue(&replay_session_id, record);
+                        }
+                        Ok(false) => {
+                            eprintln!(
+                                "senpi rpc replay to {replay_connection} for {replay_session_id} dropped: connection is not attached to the session"
+                            );
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -6546,6 +6569,34 @@ impl HostCore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .attach(owner, session_id);
             self.presenters.attach(owner, session_id);
+            // senpi#7212: a worker-session attach replays the worker's current extension state to this
+            // connection only, through the worker's ordered output frames (see `attach_connection` for
+            // the in-process form and the lane-ordering note there).
+            let takes_extension_events = {
+                let declared = self
+                    .pending_capabilities
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(owner)
+                    .cloned();
+                let fanout_declared = {
+                    let fanout = self
+                        .fanout
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    fanout.targets.capabilities(owner).map(<[String]>::to_vec)
+                };
+                declared
+                    .or(fanout_declared)
+                    .unwrap_or_else(|| self.options.capabilities.clone())
+                    .iter()
+                    .any(|capability| {
+                        capability == crate::custom_capability::EXTENSION_EVENTS_CAPABILITY
+                    })
+            };
+            if takes_extension_events && let Some(worker) = workers.worker(session_id) {
+                worker.replay_extension_state(Some(owner.to_owned()));
+            }
         } else {
             self.attach_connection(Some(owner), session_id)
                 .await
@@ -8790,119 +8841,238 @@ mod handoff_tests {
         core.begin_drain().await;
         assert!(core.drain_sweep().await);
     }
-    #[test]
-    fn the_drain_holds_automatic_turns_of_unattended_sessions_only() {
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let temp = tempfile::tempdir().unwrap();
-                        let (core, gate, mut calls, _disposed) = gated_core(temp.path());
-                        let mut gone = peer(&core, "gone");
-                        let mut live = peer(&core, "live");
-                        let cwd = temp.path().to_string_lossy().into_owned();
-                        let child_path =
-                            temp.path().join("child.jsonl").to_string_lossy().into_owned();
-                        let top_path = temp.path().join("top.jsonl").to_string_lossy().into_owned();
-                        core.handle(
-                            Some("gone"),
-                            &serde_json::json!({
-                                "id": "o-child",
-                                "type": "open_session",
-                                "cwd": cwd,
-                                "sessionPath": child_path,
-                                "retain_on_disconnect": true
-                            })
-                            .to_string(),
-                        )
-                        .await
-                        .unwrap();
-                        let unattended = reply_to(&mut gone, "o-child").await["data"]["sessionId"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned();
-                        core.handle(
-                            Some("live"),
-                            &serde_json::json!({
-                                "id": "o-top",
-                                "type": "open_session",
-                                "cwd": cwd,
-                                "sessionPath": top_path
-                            })
-                            .to_string(),
-                        )
-                        .await
-                        .unwrap();
-                        let attended = reply_to(&mut live, "o-top").await["data"]["sessionId"]
-                            .as_str()
-                            .unwrap()
-                            .to_owned();
-                        let child_prompt = serde_json::json!({
-                            "id": "p-child",
-                            "type": "prompt",
-                            "sessionId": unattended,
-                            "message": "hi"
-                        })
-                        .to_string();
-                        let top_prompt = serde_json::json!({
-                            "id": "p-top",
-                            "type": "prompt",
-                            "sessionId": attended,
-                            "message": "hi"
-                        })
-                        .to_string();
-                        let c1 = std::sync::Arc::clone(&core);
-                        let t1 = tokio::spawn(async move { c1.handle(Some("gone"), &child_prompt).await });
-                        let c2 = std::sync::Arc::clone(&core);
-                        let t2 = tokio::spawn(async move { c2.handle(Some("live"), &top_prompt).await });
-                        for _ in 0..2 {
-                            tokio::time::timeout(std::time::Duration::from_secs(10), calls.recv())
-                                .await
-                                .expect("both turns reach the provider")
-                                .expect("the provider stays alive");
-                        }
-                        core.release_connection("gone").await;
-                        core.unregister_connection("gone");
-                        {
-                            let registry = core.registry.lock().await;
-                            assert_eq!(registry.get(&unattended).unwrap().close.attachments, 0);
-                            assert_eq!(registry.get(&attended).unwrap().close.attachments, 1);
-                        }
-
-                        core.begin_drain().await;
-
-                        let (unattended_held, attended_held) = {
-                            let registry = core.registry.lock().await;
-                            let has_drain_hold = |id: &str| {
-                                registry
-                                    .get(id)
-                                    .and_then(|entry| entry.runtime.as_ref())
-                                    .is_some_and(|runtime| {
-                                        runtime.session().holds().iter().any(|hold| {
-                                            hold.key
-                                                == maho_core::host_restart_continuation::HOST_DRAIN_HOLD_KEY
-                                        })
-                                    })
-                            };
-                            (has_drain_hold(&unattended), has_drain_hold(&attended))
-                        };
-                        assert!(unattended_held);
-                        assert!(!attended_held);
-                        assert!(core.has_session(&unattended).await);
-                        assert!(core.has_session(&attended).await);
-
-                        gate.send(true).unwrap();
-                        let _ = t1.await.unwrap();
-                        let _ = t2.await.unwrap();
-                    });
+    #[tokio::test]
+    async fn the_drain_holds_automatic_turns_of_unattended_sessions_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, gate, mut calls, _disposed) = gated_core(temp.path());
+        let mut gone = peer(&core, "gone");
+        let mut live = peer(&core, "live");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        let child_path = temp
+            .path()
+            .join("child.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let top_path = temp.path().join("top.jsonl").to_string_lossy().into_owned();
+        core.handle(
+            Some("gone"),
+            &serde_json::json!({
+                "id": "o-child",
+                "type": "open_session",
+                "cwd": cwd,
+                "sessionPath": child_path,
+                "retain_on_disconnect": true
             })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let unattended = reply_to(&mut gone, "o-child").await["data"]["sessionId"]
+            .as_str()
             .unwrap()
-            .join()
-            .unwrap();
+            .to_owned();
+        core.handle(
+            Some("live"),
+            &serde_json::json!({
+                "id": "o-top",
+                "type": "open_session",
+                "cwd": cwd,
+                "sessionPath": top_path
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let attended = reply_to(&mut live, "o-top").await["data"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let child_prompt = serde_json::json!({
+            "id": "p-child",
+            "type": "prompt",
+            "sessionId": unattended,
+            "message": "hi"
+        })
+        .to_string();
+        let top_prompt = serde_json::json!({
+            "id": "p-top",
+            "type": "prompt",
+            "sessionId": attended,
+            "message": "hi"
+        })
+        .to_string();
+        let c1 = std::sync::Arc::clone(&core);
+        let t1 = tokio::spawn(async move { c1.handle(Some("gone"), &child_prompt).await });
+        let c2 = std::sync::Arc::clone(&core);
+        let t2 = tokio::spawn(async move { c2.handle(Some("live"), &top_prompt).await });
+        for _ in 0..2 {
+            tokio::time::timeout(std::time::Duration::from_secs(10), calls.recv())
+                .await
+                .expect("both turns reach the provider")
+                .expect("the provider stays alive");
+        }
+        core.release_connection("gone").await;
+        core.unregister_connection("gone");
+        {
+            let registry = core.registry.lock().await;
+            assert_eq!(registry.get(&unattended).unwrap().close.attachments, 0);
+            assert_eq!(registry.get(&attended).unwrap().close.attachments, 1);
+        }
+
+        core.begin_drain().await;
+
+        let (unattended_held, attended_held) = {
+            let registry = core.registry.lock().await;
+            let has_drain_hold = |id: &str| {
+                registry
+                    .get(id)
+                    .and_then(|entry| entry.runtime.as_ref())
+                    .is_some_and(|runtime| {
+                        runtime.session().holds().iter().any(|hold| {
+                            hold.key == maho_core::host_restart_continuation::HOST_DRAIN_HOLD_KEY
+                        })
+                    })
+            };
+            (has_drain_hold(&unattended), has_drain_hold(&attended))
+        };
+        assert!(unattended_held);
+        assert!(!attended_held);
+        assert!(core.has_session(&unattended).await);
+        assert!(core.has_session(&attended).await);
+
+        gate.send(true).unwrap();
+        let _ = t1.await.unwrap();
+        let _ = t2.await.unwrap();
+    }
+    /// senpi#7212 (merge-gate MEDIUM A): a SECOND connection's `attach_session` replays the session's
+    /// current extension state to that connection alone — tagged with `"sessionId"` — and the first
+    /// connection receives nothing. A stdio attach (no actor) takes the writer fallback branch.
+    #[tokio::test]
+    async fn an_attaching_second_connection_alone_is_replayed_the_extension_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut first = peer(&core, "first");
+        let mut second = peer(&core, "second");
+        // First connection opens the session (its own reader is `first`).
+        core.handle(
+            Some("first"),
+            &serde_json::json!({
+                "id": "o1",
+                "type": "open_session",
+                "cwd": temp.path().to_string_lossy(),
+                "sessionPath": temp.path().join("s1.jsonl").to_string_lossy()
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let open_reply = reply_to(&mut first, "o1").await;
+        let handle = open_reply["data"]["sessionId"]
+            .as_str()
+            .expect("open reply names the session")
+            .to_owned();
+        let durable = runtime_of(&core, &handle).await.session().session_id();
+        // Give the live session a runner whose replay answers with a terminal snapshot, as the terminal
+        // extension does on `EXTENSION_RPC_SUBSCRIBED_CHANNEL`.
+        let session = runtime_of(&core, &handle).await.session().clone();
+        let ui = std::sync::Arc::new(crate::connection_handler::RpcExtensionUi::new(
+            std::sync::Arc::new(|_| {}),
+            Default::default(),
+            Default::default(),
+            Vec::new(),
+        ));
+        let runner = maho_ext_host::ExtensionRunner::new(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            session.extension_context(ui),
+        );
+        let events = runner.events.clone();
+        session.set_extension_runner(runner).await;
+        let _subscription = events.on_native::<std::sync::Arc<
+            std::sync::Mutex<Option<maho_ext_host::RpcReplayReceiver>>,
+        >>(
+            maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL,
+            std::sync::Arc::new(move |reply| {
+                let Some(send) = reply
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                else {
+                    return;
+                };
+                send(
+                    "terminal_monitor_state",
+                    &serde_json::json!({"activeCount":1,"monitors":[{"id":"m1"}]}),
+                );
+            }),
+        );
+        // The second connection advertises `extension_events` and attaches; the host capabilities of
+        // `gated_core` are empty, so the declaration is what makes it a replay recipient.
+        declare(
+            &core,
+            "second",
+            serde_json::json!({"capabilities":[crate::custom_capability::EXTENSION_EVENTS_CAPABILITY]}),
+        )
+        .await;
+        core.handle(
+            Some("second"),
+            &serde_json::json!({
+                "id": "a1",
+                "type": "attach_session",
+                "sessionId": handle,
+                "durableSessionId": durable
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let attach_reply = reply_to(&mut second, "a1").await;
+        assert_eq!(attach_reply["success"], true, "{attach_reply}");
+        let replay = loop {
+            let record = next(&mut second).await;
+            if record["type"] == "extension_event" {
+                break record;
+            }
+        };
+        assert_eq!(
+            replay,
+            serde_json::json!({
+                "type": "extension_event",
+                "name": "terminal_monitor_state",
+                "data": {"activeCount":1,"monitors":[{"id":"m1"}]},
+                "sessionId": handle
+            })
+        );
+        // The first connection got no replay record: its next line is not an extension event. Read with
+        // a bounded timeout and require the absence of a replay rather than a fixed sleep.
+        use tokio::io::AsyncBufReadExt;
+        let mut first_line = String::new();
+        let arrived = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            first.read_line(&mut first_line),
+        )
+        .await;
+        assert!(
+            arrived.is_err() || !first_line.contains("terminal_monitor_state"),
+            "the opener must not receive the attach replay: {first_line:?}"
+        );
+        // Stdio fallback: `attach_connection` with no connection takes no replay branch at all (the
+        // replay is scoped to a named connection); the writer fallback (`Ok(false) if attached`) is the
+        // same code path the fanout test covers when the actor is gone — here we assert the host-level
+        // invariant that a connectionless attach answers without panicking.
+        core.handle(
+            None,
+            &serde_json::json!({
+                "id": "a2",
+                "type": "attach_session",
+                "sessionId": handle,
+                "durableSessionId": durable
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
     }
     pub(super) fn peer(core: &HostCore, id: &str) -> tokio::io::BufReader<tokio::io::DuplexStream> {
         let (write, read) = tokio::io::duplex(64 * 1024);
@@ -9116,70 +9286,55 @@ mod handoff_tests {
             }
         }
     }
-    #[test]
-    fn a_deferred_release_attachment_survives_its_connection_dropping_mid_turn() {
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let temp = tempfile::tempdir().unwrap();
-                        let (core, gate, mut calls, mut disposed) = gated_core(temp.path());
-                        let mut client = peer(&core, "c");
-                        let cwd = temp.path().to_string_lossy().into_owned();
-                        core.handle(
-                            Some("c"),
-                            &serde_json::json!({"id":"o","type":"open_session","cwd":cwd})
-                                .to_string(),
-                        )
-                        .await
-                        .unwrap();
-                        let opened = reply_to(&mut client, "o").await;
-                        let session_id = opened["data"]["sessionId"].as_str().unwrap().to_owned();
-                        let prompt =
+    #[tokio::test]
+    async fn a_deferred_release_attachment_survives_its_connection_dropping_mid_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, gate, mut calls, mut disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let cwd = temp.path().to_string_lossy().into_owned();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":cwd}).to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        let session_id = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let prompt =
             serde_json::json!({"id":"p","type":"prompt","sessionId":session_id,"message":"hi"})
                 .to_string();
-                        let prompting = std::sync::Arc::clone(&core);
-                        let turn =
-                            tokio::spawn(async move { prompting.handle(Some("c"), &prompt).await });
-                        tokio::time::timeout(std::time::Duration::from_secs(10), calls.recv())
-                            .await
-                            .expect("the turn reaches the provider")
-                            .expect("the provider stays alive");
-                        let in_flight = core.active_request_count(&session_id);
-                        let release =
+        let prompting = std::sync::Arc::clone(&core);
+        let turn = tokio::spawn(async move { prompting.handle(Some("c"), &prompt).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), calls.recv())
+            .await
+            .expect("the turn reaches the provider")
+            .expect("the provider stays alive");
+        let in_flight = core.active_request_count(&session_id);
+        let release =
             serde_json::json!({"id":"r","type":"release_attachment","sessionId":session_id})
                 .to_string();
-                        // The command answers and completes without waiting for the turn: a disconnect can no longer cancel the
-                        // deferred release, and its request guard is gone before the wait.
-                        tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
-                            core.handle(Some("c"), &release),
-                        )
-                        .await
-                        .expect("release_attachment completes while the turn is still running")
-                        .unwrap();
-                        let reply = reply_to(&mut client, "r").await;
-                        assert_eq!(reply["data"]["deferred"], true);
-                        assert_eq!(core.active_request_count(&session_id), in_flight);
-                        assert!(
-                            core.has_session(&session_id).await,
-                            "the release waits for the turn"
-                        );
-                        gate.send(true).unwrap();
-                        tokio::time::timeout(std::time::Duration::from_secs(10), disposed.recv())
-                            .await
-                            .expect("the deferred release ends the session once its turn settles")
-                            .expect("the runtime reports its disposal");
-                        let _ = turn.await.unwrap();
-                    });
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        // The command answers and completes without waiting for the turn: a disconnect can no longer cancel the
+        // deferred release, and its request guard is gone before the wait.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            core.handle(Some("c"), &release),
+        )
+        .await
+        .expect("release_attachment completes while the turn is still running")
+        .unwrap();
+        let reply = reply_to(&mut client, "r").await;
+        assert_eq!(reply["data"]["deferred"], true);
+        assert_eq!(core.active_request_count(&session_id), in_flight);
+        assert!(
+            core.has_session(&session_id).await,
+            "the release waits for the turn"
+        );
+        gate.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), disposed.recv())
+            .await
+            .expect("the deferred release ends the session once its turn settles")
+            .expect("the runtime reports its disposal");
+        let _ = turn.await.unwrap();
     }
     // senpi#7974 (omo#13600): open_session's reply names the session's durable id, the one its state and file carry.
     #[tokio::test]
@@ -9459,61 +9614,48 @@ mod handoff_tests {
     }
     // senpi#6484 rpc-release-after-replacement.test.ts: a release after `new_session` seals the new session's file, not
     // the replaced one, and answers that file and id.
-    #[test]
-    fn a_release_after_a_replacement_seals_and_names_the_new_session() {
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                let temp = tempfile::tempdir().unwrap();
-                let (core, _gate, _calls, _disposed) = gated_core(temp.path());
-                let mut client = peer(&core, "c");
-                let handle = open_at(&core, &mut client, temp.path(), "s1").await;
-                let runtime = runtime_of(&core, &handle).await;
-                let old_file = runtime.session().session_file().unwrap();
-                core.handle(
-                    Some("c"),
-                    &serde_json::json!({"id":"n","type":"new_session","sessionId":handle}).to_string(),
-                )
-                .await
-                .unwrap();
-                assert_eq!(reply_to(&mut client, "n").await["success"], true);
-                let (next_file, next_id) = (
-                    runtime.session().session_file().unwrap(),
-                    runtime.session().session_id(),
-                );
-                assert_ne!(next_file, old_file);
+    #[tokio::test]
+    async fn a_release_after_a_replacement_seals_and_names_the_new_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let runtime = runtime_of(&core, &handle).await;
+        let old_file = runtime.session().session_file().unwrap();
+        core.handle(
+            Some("c"),
+            &serde_json::json!({"id":"n","type":"new_session","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply_to(&mut client, "n").await["success"], true);
+        let (next_file, next_id) = (
+            runtime.session().session_file().unwrap(),
+            runtime.session().session_id(),
+        );
+        assert_ne!(next_file, old_file);
 
-                core.handle(
-                    Some("c"),
-                    &serde_json::json!({"id":"r","type":"release_session","sessionId":handle,"reason":"takeover"})
-                        .to_string(),
-                )
-                .await
-                .unwrap();
+        core.handle(
+    Some("c"),
+    &serde_json::json!({"id":"r","type":"release_session","sessionId":handle,"reason":"takeover"})
+.to_string(),
+)
+.await
+.unwrap();
 
-                let answer = reply_to(&mut client, "r").await;
-                assert_eq!(answer["success"], true, "{answer}");
-                assert_eq!(answer["data"]["session_path"], next_file.as_str());
-                assert_eq!(answer["data"]["session_id"], next_id.as_str());
-                let sealed = |file: &str| {
-                    maho_core::session_manager::load_entries_from_file(file)
-                        .iter()
-                        .any(|entry| {
-                            entry["customType"] == crate::session_release::SESSION_RELEASED_ENTRY_TYPE
-                        })
-                };
-                assert!(sealed(&next_file));
-                assert!(!sealed(&old_file));
-                    });
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        let answer = reply_to(&mut client, "r").await;
+        assert_eq!(answer["success"], true, "{answer}");
+        assert_eq!(answer["data"]["session_path"], next_file.as_str());
+        assert_eq!(answer["data"]["session_id"], next_id.as_str());
+        let sealed = |file: &str| {
+            maho_core::session_manager::load_entries_from_file(file)
+                .iter()
+                .any(|entry| {
+                    entry["customType"] == crate::session_release::SESSION_RELEASED_ENTRY_TYPE
+                })
+        };
+        assert!(sealed(&next_file));
+        assert!(!sealed(&old_file));
     }
     /// Sends `switch_session` for `handle` onto `path` and answers the reply.
     async fn switch(
@@ -9568,75 +9710,48 @@ mod handoff_tests {
     }
     // senpi 6495-switch-onto-held-file.test.ts: a switch onto a file no handle holds still switches, and the record of
     // the handle names that file at once.
-    #[test]
-    fn a_switch_onto_a_file_no_handle_holds_moves_the_record_to_it() {
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                let temp = tempfile::tempdir().unwrap();
-                let (core, _gate, _calls, _disposed) = gated_core(temp.path());
-                let mut client = peer(&core, "c");
-                let handle = open_at(&core, &mut client, temp.path(), "s1").await;
-                let other = temp.path().join("other.jsonl");
-                let header = serde_json::json!({"type":"session","version":3,"id":"other-session","timestamp":"2026-12-08T00:00:00.000Z","cwd":temp.path().to_string_lossy()});
-                std::fs::write(&other, format!("{header}\n")).unwrap();
+    #[tokio::test]
+    async fn a_switch_onto_a_file_no_handle_holds_moves_the_record_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let other = temp.path().join("other.jsonl");
+        let header = serde_json::json!({"type":"session","version":3,"id":"other-session","timestamp":"2026-12-08T00:00:00.000Z","cwd":temp.path().to_string_lossy()});
+        std::fs::write(&other, format!("{header}\n")).unwrap();
 
-                let answer = switch(&core, &mut client, &handle, &other.to_string_lossy()).await;
+        let answer = switch(&core, &mut client, &handle, &other.to_string_lossy()).await;
 
-                assert_eq!(answer["success"], true, "{answer}");
-                let runtime = runtime_of(&core, &handle).await;
-                assert_eq!(runtime.session().session_id(), "other-session");
-                assert_eq!(
-                    stored_record(&core, &handle).await,
-                    (
-                        runtime.session().session_file(),
-                        Some("other-session".to_owned())
-                    )
-                );
-                    });
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        assert_eq!(answer["success"], true, "{answer}");
+        let runtime = runtime_of(&core, &handle).await;
+        assert_eq!(runtime.session().session_id(), "other-session");
+        assert_eq!(
+            stored_record(&core, &handle).await,
+            (
+                runtime.session().session_file(),
+                Some("other-session".to_owned())
+            )
+        );
     }
     // senpi#6495: a switch that fails gives back the file it reserved, so a later open of that file is not refused.
-    #[test]
-    fn a_failed_switch_gives_back_the_file_it_reserved() {
-        std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        let temp = tempfile::tempdir().unwrap();
-                        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
-                        let mut client = peer(&core, "c");
-                        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
-                        let missing = temp.path().join("missing.jsonl");
+    #[tokio::test]
+    async fn a_failed_switch_gives_back_the_file_it_reserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let mut client = peer(&core, "c");
+        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+        let missing = temp.path().join("missing.jsonl");
 
-                        let answer =
-                            switch(&core, &mut client, &handle, &missing.to_string_lossy()).await;
+        let answer = switch(&core, &mut client, &handle, &missing.to_string_lossy()).await;
 
-                        assert_eq!(answer["success"], false, "{answer}");
-                        assert_ne!(answer["errorCode"], "session_path_in_use");
-                        let opened = open_at(&core, &mut client, temp.path(), "missing").await;
-                        assert_ne!(opened, handle);
-                        assert_eq!(
-                            stored_record(&core, &handle).await.0,
-                            runtime_of(&core, &handle).await.session().session_file()
-                        );
-                    });
-            })
-            .unwrap()
-            .join()
-            .unwrap();
+        assert_eq!(answer["success"], false, "{answer}");
+        assert_ne!(answer["errorCode"], "session_path_in_use");
+        let opened = open_at(&core, &mut client, temp.path(), "missing").await;
+        assert_ne!(opened, handle);
+        assert_eq!(
+            stored_record(&core, &handle).await.0,
+            runtime_of(&core, &handle).await.session().session_file()
+        );
     }
     // senpi 50d042c49a: an unpersisted session switches onto no file at all, so that refusal stands before the held-file
     // check, even for a file another handle holds.

@@ -97,6 +97,10 @@ pub struct TerminalExtensionState {
     /// Bumped by every monitor state event before it is published, so a wake-state publication prepared earlier can
     /// tell that a newer event exists and must not overwrite it.
     pub wake_generation: WakeGeneration,
+    /// The last durability any live wake-source publication judged (`writer_is_durable`), mirrored so
+    /// the senpi#7212 replay reads it without taking the lifecycle lock: a contended `try_lock()` there
+    /// used to report `durable=false` and replay a `wake_source_state` that disagreed with live.
+    pub last_durable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// See [`TerminalExtensionState::wake_generation`].
@@ -115,6 +119,7 @@ async fn publish_latest_wake_state(
     sender: &ExtensionApi,
     generation: &WakeGeneration,
     lifecycle: &Lifecycle,
+    last_durable: &Arc<std::sync::atomic::AtomicBool>,
     mut read: impl FnMut() -> Vec<MonitorSnapshotEntry>,
 ) {
     use std::sync::atomic::Ordering::SeqCst;
@@ -122,7 +127,9 @@ async fn publish_latest_wake_state(
         let seen = generation.load(SeqCst);
         let durable = {
             let slot = lifecycle.lock().await;
-            writer_is_durable(&slot)
+            let durable = writer_is_durable(&slot);
+            last_durable.store(durable, SeqCst);
+            durable
         };
         let snapshot = read();
         if generation.load(SeqCst) != seen {
@@ -176,15 +183,22 @@ pub fn publish_backgrounds(backgrounds: &Backgrounds, sender: &ExtensionApi) {
     emit_background_state(&snapshot, sender);
 }
 
-fn emit_background_state(snapshot: &[BackgroundSession], sender: &ExtensionApi) {
-    let items = snapshot
+/// The one payload builder for the `terminal-background-sessions` wake source, shared by the live
+/// emitter (`emit_background_state`) and the senpi#7212 replay (`replay_terminal_state`), so replay and
+/// live can never drift into two schemas.
+fn background_wake_state(items: &[BackgroundSession]) -> Value {
+    let items = items
         .iter()
         .map(|entry| json!({"id":entry.id,"description":entry.description,"startedAtMs":entry.started_at_ms}))
         .collect::<Vec<_>>();
-    sender.events.emit(
-        crate::shared::WAKE_SOURCE_STATE_EVENT,
-        &json!({"source":"terminal-background-sessions","activeCount":items.len(),"items":items}),
-    );
+    json!({"source":"terminal-background-sessions","activeCount":items.len(),"items":items})
+}
+
+fn emit_background_state(snapshot: &[BackgroundSession], sender: &ExtensionApi) {
+    let payload = background_wake_state(snapshot);
+    sender
+        .events
+        .emit(crate::shared::WAKE_SOURCE_STATE_EVENT, &payload);
 }
 
 /// `state.notifier?.notifyCompletion(id, runtime)`: the once-only completion notice of a background session, read
@@ -256,10 +270,6 @@ pub fn background_snapshot_values(backgrounds: &Backgrounds) -> Vec<BackgroundSe
     items
 }
 
-fn background_wake_state(items: &[BackgroundSession]) -> Value {
-    json!({"source":"terminal-background-sessions","activeCount":items.len(),"items":items.iter().map(|item|json!({"id":item.id,"description":item.description,"startedAtMs":item.started_at_ms})).collect::<Vec<_>>()})
-}
-
 /// senpi#7212 `replayTerminalState`: the current terminal monitor and wake-source state, for a subscriber that
 /// arrived after they were published.
 pub fn replay_terminal_state(
@@ -317,19 +327,21 @@ pub fn publish_monitor_wake_state(
     monitors: &Arc<Mutex<crate::monitor_registry::MonitorRegistry>>,
     lifecycle: &Lifecycle,
     generation: &WakeGeneration,
+    last_durable: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
     generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let (sender, monitors, lifecycle, generation) = (
+    let (sender, monitors, lifecycle, generation, last_durable) = (
         sender.clone(),
         monitors.clone(),
         lifecycle.clone(),
         generation.clone(),
+        last_durable.clone(),
     );
     handle.spawn(async move {
-        publish_latest_wake_state(&sender, &generation, &lifecycle, || {
+        publish_latest_wake_state(&sender, &generation, &lifecycle, &last_durable, || {
             monitors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -349,19 +361,21 @@ fn republish_wake_state_of(
     lifecycle: &Lifecycle,
     monitors: &MonitorSlot,
     generation: &WakeGeneration,
+    last_durable: &Arc<std::sync::atomic::AtomicBool>,
 ) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let (sender, held, lifecycle, monitors, generation) = (
+    let (sender, held, lifecycle, monitors, generation, last_durable) = (
         sender.clone(),
         held.to_vec(),
         lifecycle.clone(),
         monitors.clone(),
         generation.clone(),
+        last_durable.clone(),
     );
     handle.spawn(async move {
-        publish_latest_wake_state(&sender, &generation, &lifecycle, || {
+        publish_latest_wake_state(&sender, &generation, &lifecycle, &last_durable, || {
             let registry = monitors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -542,7 +556,13 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             let durable = match monitor_state.lifecycle.try_lock() {
-                Ok(slot) => writer_is_durable(&slot),
+                Ok(slot) => {
+                    let durable = writer_is_durable(&slot);
+                    monitor_state
+                        .last_durable
+                        .store(durable, std::sync::atomic::Ordering::SeqCst);
+                    durable
+                }
                 Err(_) => {
                     if transition {
                         republish_wake_state_of(
@@ -551,6 +571,7 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
                             &monitor_state.lifecycle,
                             &monitor_state.monitors,
                             &monitor_state.wake_generation,
+                            &monitor_state.last_durable,
                         );
                     }
                     false
@@ -740,6 +761,7 @@ mod tests {
             ensure_persistence: Arc::default(),
             monitors: Arc::default(),
             wake_generation: Arc::default(),
+            last_durable: Arc::default(),
         }
     }
 
@@ -899,6 +921,7 @@ mod tests {
             &state.sender,
             &state.wake_generation,
             &state.lifecycle,
+            &state.last_durable,
             || {
                 reads += 1;
                 if reads == 1 {
@@ -936,6 +959,7 @@ mod tests {
             &state.sender,
             &state.wake_generation,
             &state.lifecycle,
+            &state.last_durable,
             || {
                 reads += 1;
                 if reads == 1 {

@@ -215,6 +215,8 @@ pub enum WorkerControl {
     Display(WorkerDisplay),
     CancelUi,
     AnswererPresence(bool),
+    /// senpi#7212: ask the worker to replay its extensions' current state to `connection` only.
+    ReplayExtensionState(Option<String>),
 }
 #[derive(Default)]
 pub struct WorkerControls {
@@ -242,7 +244,7 @@ impl WorkerControls {
                 }
                 self.cancel_pending = true;
             }
-            WorkerControl::AnswererPresence(_) => {}
+            WorkerControl::AnswererPresence(_) | WorkerControl::ReplayExtensionState(_) => {}
         }
         Some(control)
     }
@@ -274,6 +276,11 @@ impl WorkerControls {
             WorkerControl::AnswererPresence(present) => {
                 crate::session_worker_protocol::HostToSessionWorker::AnswererPresence { present }
             }
+            WorkerControl::ReplayExtensionState(connection) => {
+                crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
+                    connection,
+                }
+            }
         })
     }
     pub fn receive_control_done(
@@ -291,6 +298,11 @@ impl WorkerControls {
                 WorkerControl::AnswererPresence(present) => {
                     crate::session_worker_protocol::HostToSessionWorker::AnswererPresence {
                         present,
+                    }
+                }
+                WorkerControl::ReplayExtensionState(connection) => {
+                    crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
+                        connection,
                     }
                 }
             })
@@ -1270,7 +1282,8 @@ impl SessionWorkerClient {
             && self.inner.accept_grant_response(id, connection.as_deref()) == Some(false)
         {
             // senpi#7290: the refusal is acknowledged with the answer frame's own id, as an in-process session does.
-            if let Some(frame_id) = command.get("id").and_then(Value::as_str) {
+            // The id is echoed unchanged, string or number (finding D) — only an absent/null id has nothing to echo.
+            if let Some(frame_id) = command.get("id").filter(|id| !id.is_null()) {
                 (self.inner.callbacks.output)(
                     crate::extension_ui_response::refused_extension_ui_response(
                         frame_id,
@@ -1293,6 +1306,12 @@ impl SessionWorkerClient {
     }
     pub fn cancel_pending_extension_ui_requests(&self) {
         self.inner.post(WorkerControl::CancelUi);
+    }
+    /// senpi#7212: ask the worker to replay its extensions' current state to one attaching connection,
+    /// through the ordinary ordered output path, so the replay keeps session-stream order.
+    pub fn replay_extension_state(&self, connection: Option<String>) {
+        self.inner
+            .post(WorkerControl::ReplayExtensionState(connection));
     }
     /// senpi#7572: tells the worker whether one of the run's designated answerers is attached.
     pub fn set_answerer_presence(&self, present: bool) {
@@ -1686,6 +1705,22 @@ mod tests {
             let (result, ()) = tokio::join!(call, reply);
             assert_eq!(result, Ok(()));
         }
+    }
+
+    /// Finding D: a refused grant answer whose frame id is a NUMBER is still acknowledged, echoing the
+    /// numeric id unchanged (the old string-only path dropped it silently).
+    #[tokio::test]
+    async fn a_refused_grant_answer_with_a_numeric_frame_id_is_acknowledged_with_that_id() {
+        let (client, mut outbox, replies) = grant_gate_client();
+        let long = serde_json::json!({"id": 42, "uiRequestId": "grant"});
+        assert_eq!(answer(&client, &mut outbox, "question-only", long), 0);
+        assert_eq!(
+            lock(&replies).as_slice(),
+            [(
+                Some("question-only".to_owned()),
+                serde_json::json!({"type":"response","command":"extension_ui_response","id":42,"success":false,"error":"grant_answer_refused"})
+            )]
+        );
     }
 
     #[tokio::test]

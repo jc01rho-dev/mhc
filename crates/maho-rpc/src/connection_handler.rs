@@ -3256,14 +3256,18 @@ impl RpcConnectionHandler {
                 let mut reply = reply_to();
                 reply["success"] = error.is_none().into();
                 if let Some(error) = error {
-                    reply["error"] = error.into();
-                    let disposition = match error {
-                        "question_already_resolved" => Some("already_answered"),
-                        "unknown_extension_ui_request" => Some("unknown"),
-                        _ => None,
-                    };
-                    if let Some(disposition) = disposition {
-                        reply["disposition"] = disposition.into();
+                    // The refusal shape (including the already-answered/unknown dispositions) is the
+                    // shared `refused_extension_ui_response` builder's, so the in-process and worker
+                    // refusal paths cannot drift (review LOW 4).
+                    let frame_id = parsed
+                        .as_ref()
+                        .map_or_else(|| serde_json::Value::Null, |frame| frame["id"].clone());
+                    let refused = crate::extension_ui_response::refused_extension_ui_response(
+                        &frame_id, error,
+                    );
+                    reply["error"] = refused["error"].clone();
+                    if let Some(disposition) = refused.get("disposition") {
+                        reply["disposition"] = disposition.clone();
                     }
                 } else if is_response {
                     reply["disposition"] = "applied".into();

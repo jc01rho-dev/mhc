@@ -604,6 +604,34 @@ impl WorkerState {
                 self.current().ok_or("session_closing")?;
                 Err("permission_preset_unsupported".into())
             }
+            // senpi#7212: a worker-session attach replays the extensions' current state through the same
+            // ordered output path as live records (`publish_output`), scoped to the attaching connection by
+            // the task-local the host named, so the replay keeps session-stream order behind earlier frames.
+            H::ReplayExtensionState { connection } => {
+                let session = self.current().ok_or("session_closing")?;
+                let port = std::sync::Arc::clone(&self.port);
+                let weak = session.runtime.session().weak_accessor();
+                WORKER_CONNECTION
+                    .scope(connection, async {
+                        if let Some(live) = weak() {
+                            live.replay_extension_events(std::sync::Arc::new(move |name, data| {
+                                let record = serde_json::json!({
+                                    "type": "extension_event",
+                                    "name": name,
+                                    "data": data,
+                                });
+                                if let Some(live) = weak() {
+                                    publish_output(&port, &live, record);
+                                }
+                            }));
+                        }
+                    })
+                    .await;
+                Ok(Some(W::ControlDone {
+                    control:
+                        crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState,
+                }))
+            }
             H::Display { .. } => Ok(Some(W::ControlDone {
                 control: crate::session_worker_protocol::WorkerControlKind::Display,
             })),

@@ -23174,6 +23174,51 @@ async fn abort_keep_queued_keeps_the_queue_waiting_under_a_stop_hold() {
     );
 }
 
+/// senpi#7861 merge-gate (MEDIUM 3): the hold a person's Stop-with-keepQueued leaves behind must be
+/// released by an explicit `resume_session`, and the queued follow-up then delivers exactly once.
+#[tokio::test]
+async fn resume_session_releases_the_stop_hold_left_by_a_keep_queued_stop() {
+    let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+    let session = keep_queued_session(Some(started));
+    let stop = async {
+        starts.recv().await.expect("first request started");
+        session
+            .follow_up(
+                "held by stop until resume",
+                None,
+                QueuedInputOptions::default(),
+            )
+            .await
+            .expect("follow up");
+        // A person's Stop: stamp the run hold, then keep-queued abort the running turn.
+        session.stop_for_run();
+        assert!(session.automatic_input_hold_live());
+        session.abort_keep_queued().await;
+        assert_eq!(
+            session.get_follow_up_messages(),
+            ["held by stop until resume"]
+        );
+    };
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.prompt("start", Default::default()), stop)
+    })
+    .await
+    .expect("bounded held stop");
+    assert!(session.automatic_input_hold_live(), "the Stop hold is live");
+    session.resume_session().await.expect("resume");
+    assert!(
+        !session.automatic_input_hold_live(),
+        "resume releases the Stop hold"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.get_follow_up_messages().is_empty(),
+        "the kept follow-up delivered after resume"
+    );
+}
+
 #[tokio::test]
 async fn abort_keep_queued_without_a_queue_is_a_noop_abort() {
     let session = keep_queued_session(None);
