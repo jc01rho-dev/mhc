@@ -235,6 +235,56 @@ mod tests {
         );
     }
 
+    /// senpi#7583: `live_row_hold` builds the row from `session_row_hold(&holds, 0)` and then writes the admission
+    /// ledger's pending count into it. That is only sound while `session_row_hold` reads its `queue_depth` argument
+    /// as the row's `queueDepth` and nothing else, so this pins the three cases the argument must hold for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_hold_reports_the_pending_count_it_has_not_how_it_counts() {
+        fn owned() -> maho_core::external_admission::RestoredOwnership {
+            std::sync::Arc::new(|| true)
+        }
+
+        let session = crate::connection_handler::test_support::session();
+        session.hold_automatic_turns();
+        assert_eq!(
+            live_row_hold(&session)
+                .expect("a held session reports its hold")
+                .queue_depth,
+            0
+        );
+
+        let admission = session.external_admission();
+        admission.restore_queued("delivery-1", owned());
+        let hold = live_row_hold(&session).expect("a held session reports its hold");
+        assert_eq!(hold.queue_depth, 1);
+        let bare: crate::session_row_hold::SessionRowHold = serde_json::from_value(
+            crate::session_row_hold::session_row_hold(&session.holds(), 0).expect("the same hold"),
+        )
+        .expect("a readable row");
+        assert_eq!(
+            (&hold.kind, &hold.key, &hold.since, &hold.data),
+            (&bare.kind, &bare.key, &bare.since, &bare.data),
+            "the pending count must move only the queue depth"
+        );
+
+        for id in ["delivery-2", "delivery-3"] {
+            admission.restore_queued(id, owned());
+        }
+        assert_eq!(
+            live_row_hold(&session)
+                .expect("a held session reports its hold")
+                .queue_depth,
+            admission.pending_count()
+        );
+
+        let unheld = crate::connection_handler::test_support::session();
+        unheld
+            .external_admission()
+            .restore_queued("delivery-9", owned());
+        assert_eq!(unheld.external_admission().pending_count(), 1);
+        assert_eq!(live_row_hold(&unheld), None);
+    }
     /// senpi#7583: a worker reads the holds the session-state builder publishes - the same hold the live session
     /// reports, with the published held-input count as its queue depth.
     #[cfg(unix)]
