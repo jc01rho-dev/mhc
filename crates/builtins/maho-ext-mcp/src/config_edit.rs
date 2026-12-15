@@ -156,9 +156,12 @@ pub fn add_mcp_server_entry(
 /// Removes one declaration; `Ok(false)` when the file or the server is not there, so a caller can say where
 /// the server actually lives instead of failing silently.
 pub fn remove_mcp_server_entry(path: &Path, name: &str) -> Result<bool, McpConfigValidationError> {
-    let Ok(mut config) = read_editable_config(path) else {
+    // A missing file is "not there"; a file we cannot read or parse is a real failure and must not read as "not
+    // found", or the caller reports "this server lives elsewhere" over a broken config.
+    if !path.exists() {
         return Ok(false);
-    };
+    }
+    let mut config = read_editable_config(path)?;
     let Some(servers) = config
         .as_object_mut()
         .and_then(|object| object.get_mut("mcpServers"))

@@ -108,19 +108,16 @@ pub async fn run_cli_list(
     }
     let json = parsed.flags.contains("json");
     let report = list_servers(deps).await;
+    // A load failure has no rows at all, so its diagnostics alone decide the code. The code is computed once here so
+    // `list` and `list --json` never disagree about whether the same run succeeded.
+    let code =
+        i32::from(report.failed() || (report.rows.is_empty() && !report.diagnostics.is_empty()));
     if json {
         (deps.log)(&report.to_json());
         for diagnostic in &report.diagnostics {
             (deps.error)(diagnostic);
         }
-        // A load failure has no rows at all, so its diagnostics alone decide the code.
-        return Ok(
-            if report.failed() || (report.rows.is_empty() && !report.diagnostics.is_empty()) {
-                1
-            } else {
-                0
-            },
-        );
+        return Ok(code);
     }
     for line in report.lines() {
         (deps.log)(&line);
@@ -128,7 +125,7 @@ pub async fn run_cli_list(
     for diagnostic in &report.diagnostics {
         (deps.error)(diagnostic);
     }
-    Ok(i32::from(report.failed()))
+    Ok(code)
 }
 
 /// Lists every configured server. A load failure is the report's one diagnostic and no rows.
