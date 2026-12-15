@@ -5717,20 +5717,16 @@ impl ExtensionRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(pending) = pending {
-            // Validate the whole batch before committing any of it: a refusal part-way would otherwise leave
-            // the state half-committed, with the resolvers it already registered behind it (senpi#7945).
-            for registration in &pending.secret_resolvers {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .secret_resolvers
-                    .assert_registrable(registration)?;
-            }
             {
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Validate and insert the whole secret-resolver batch under one state lock before
+                // applying any other staged state, so a concurrent conflict never half-commits (senpi#7945).
+                state
+                    .secret_resolvers
+                    .register_batch(pending.secret_resolvers)?;
                 for (name, value) in pending.flags {
                     state.flags.entry(name).or_insert(value);
                 }
@@ -5752,9 +5748,6 @@ impl ExtensionRuntime {
                 state.tool_generation += 1;
                 if let Some(host) = pending.eval_handle_host {
                     state.eval_handle_host = Some(host);
-                }
-                for registration in pending.secret_resolvers {
-                    state.secret_resolvers.register(registration)?;
                 }
             }
             for change in pending.providers {
@@ -8243,6 +8236,65 @@ mod memory_reporter_tests {
             .secret_resolvers
             .owns_prefix("test://code/");
         assert!(!cleared, "the prefix must be cleared on reload");
+    }
+
+    // A commit-time secret-resolver conflict rolls back the whole staged batch: neither flags nor
+    // earlier resolvers in the batch are committed.
+    #[test]
+    fn commit_registration_conflict_leaves_staged_flags_and_resolvers_uncommitted() {
+        use crate::secret_fill::{SecretResolverAnswer, SecretResolverRegistration};
+
+        let runtime = ExtensionRuntime::default();
+        let mut first = api_for_path("first", runtime.registration_scope());
+        let mut second = api_for_path("second", runtime.registration_scope());
+        first
+            .register_secret_resolver(SecretResolverRegistration {
+                prefix: "test://shared/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("111111".into())) })
+                }),
+                extension_path: "first".into(),
+            })
+            .expect("stage first");
+        second.register_flag(
+            "staged-flag",
+            FlagType::Boolean {
+                default: Some(true),
+            },
+            None,
+        );
+        second
+            .register_secret_resolver(SecretResolverRegistration {
+                prefix: "test://unique/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("222222".into())) })
+                }),
+                extension_path: "second".into(),
+            })
+            .expect("stage second unique");
+        second
+            .register_secret_resolver(SecretResolverRegistration {
+                prefix: "test://shared/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("333333".into())) })
+                }),
+                extension_path: "second".into(),
+            })
+            .expect("stage second shared before first commits");
+
+        first.runtime.commit_registration().expect("commit first");
+        assert!(second.runtime.commit_registration().is_err());
+        assert!(
+            !runtime
+                .secret_resolvers()
+                .expect("active")
+                .owns_prefix("test://unique/"),
+            "earlier resolver in the conflicting batch must not be committed"
+        );
+        assert!(
+            runtime.get_flag("staged-flag").is_none(),
+            "staged flag must not be committed when resolver batch conflicts"
+        );
     }
 }
 

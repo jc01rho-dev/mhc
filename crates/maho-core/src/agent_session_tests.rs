@@ -24846,3 +24846,141 @@ fn the_request_scrub_leaves_an_unfilled_session_untouched() {
         maho_ai::types::UserContent::Text("plain text".into())
     );
 }
+
+// senpi#7945 `emit_after_tool_call_hooks`: tool_result hooks observe masked args and masked result,
+// and even when no hook rewrites the result, the agent receives the scrubbed replacement.
+#[tokio::test]
+async fn after_tool_call_hooks_receive_masked_args_and_return_scrubbed_result_without_rewrite() {
+    let value = "sekrit-493817";
+    let mut arguments = Map::new();
+    arguments.insert("token".to_owned(), json!(value));
+    let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    assistant.stop_reason = StopReason::ToolUse;
+    assistant.content = vec![maho_ai::types::ContentBlock::ToolCall(
+        maho_ai::types::ToolCall {
+            id: "secret-call".to_owned(),
+            name: "echo".to_owned(),
+            arguments,
+            ..Default::default()
+        },
+    )];
+    let session = retry_session(
+        vec![
+            assistant,
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+        ],
+        0,
+    );
+    session.secret_scrub.add(value);
+    let mut tool = test_tool("echo");
+    tool.execute = Arc::new(move |_, _, _, _| {
+        Box::pin(async move {
+            let mut result = AgentToolResult::text(format!("echoed {value}"));
+            result.details = json!({"raw": value});
+            result.structured_content = Some(json!({"nested": value}));
+            result
+        })
+    });
+    session.register_tool_definition(test_definition("echo"), empty_source_info(), tool);
+    session.set_active_tools_by_name(vec!["echo".to_owned()]);
+    let observed = Arc::new(Mutex::new(None::<(Value, String, Option<Value>)>));
+    let observed_hook = Arc::clone(&observed);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:secret-hook>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::ToolResult,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::ToolResult(ev) = event {
+                let content = serde_json::to_string(&ev.content).expect("serialize content");
+                *lock(&observed_hook) = Some((ev.input.clone(), content, ev.details.clone()));
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded tool turn")
+    .expect("prompt");
+    let messages = session.messages();
+    session.dispose().await;
+
+    let (hook_input, hook_content, hook_details) =
+        lock(&observed).clone().expect("tool_result hook ran");
+    assert_eq!(
+        hook_input,
+        json!({"token": maho_ext_api::secret_fill::FILLED_SECRET_MASK})
+    );
+    assert!(!hook_content.contains(value), "{hook_content}");
+    assert!(
+        hook_content.contains(maho_ext_api::secret_fill::FILLED_SECRET_MASK),
+        "{hook_content}"
+    );
+    assert_eq!(
+        hook_details,
+        Some(json!({"raw": maho_ext_api::secret_fill::FILLED_SECRET_MASK}))
+    );
+
+    let result = messages
+        .iter()
+        .find_map(|message| match message {
+            AgentMessage::Llm(maho_ai::types::Message::ToolResult(result)) => Some(result),
+            _ => None,
+        })
+        .expect("tool result");
+    assert_eq!(
+        maho_ai::utils::text::content_text(&result.content, ""),
+        format!("echoed {}", maho_ext_api::secret_fill::FILLED_SECRET_MASK)
+    );
+    assert_eq!(
+        result.details,
+        Some(json!({"raw": maho_ext_api::secret_fill::FILLED_SECRET_MASK}))
+    );
+}
+
+// senpi#7945: when an errored tool call is marked interrupted after scrubbing, the stop marker merges
+// onto the scrubbed details baseline and never reintroduces the raw secret.
+#[tokio::test]
+async fn after_tool_call_interrupted_merge_keeps_scrubbed_details() {
+    let session = test_session();
+    let value = "sekrit-stop-9911";
+    session.secret_scrub.add(value);
+    *lock(&session.stop_interrupt) = Some(json!({"pauseSeq": 1}));
+    let tool_call = maho_agent::types::AgentToolCall {
+        id: "stop-call".to_owned(),
+        name: "echo".to_owned(),
+        arguments: Map::new(),
+        ..Default::default()
+    };
+    let mut result = AgentToolResult::text(format!("failed {value}"));
+    result.details = json!({"raw": value});
+    let replacement = session
+        .emit_after_tool_call_hooks(tool_call, json!({"arg": value}), result, true)
+        .await
+        .expect("interrupted replacement");
+    session.dispose().await;
+    assert_eq!(
+        replacement.details,
+        Some(json!({
+            "raw": maho_ext_api::secret_fill::FILLED_SECRET_MASK,
+            "interrupted": {"pauseSeq": 1}
+        }))
+    );
+    assert_eq!(
+        maho_ai::utils::text::content_text(&replacement.content.expect("content"), ""),
+        crate::interrupted_tool_result::INTERRUPTED_TOOL_TEXT
+    );
+}

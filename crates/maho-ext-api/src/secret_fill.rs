@@ -213,7 +213,7 @@ impl SecretResolverConflict {
 }
 
 /// Whether `origin` is a serialized URL origin: `scheme://host[:port]`, never `null`, with no path,
-/// query, fragment or credentials.
+/// query, fragment, credentials, uppercase host, or scheme default port.
 fn is_serialized_origin(origin: &str) -> bool {
     let Some((scheme, rest)) = origin.split_once("://") else {
         return false;
@@ -226,41 +226,62 @@ fn is_serialized_origin(origin: &str) -> bool {
     {
         return false;
     }
-    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ', '\t', '\n', '\r']) {
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', '\\', ' ', '\t', '\n', '\r']) {
         return false;
     }
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (rest, None),
+    let (host, port) = if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.chars().any(|c| c.is_ascii_uppercase())
+            || ipv6.parse::<std::net::Ipv6Addr>().is_err()
+        {
+            return false;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port) = tail.strip_prefix(':') {
+            Some(port)
+        } else {
+            return false;
+        };
+        (None, port)
+    } else {
+        let (host, port) = match rest.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (rest, None),
+        };
+        (Some(host), port)
     };
-    if host.is_empty()
-        || !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
+    if let Some(host) = host
+        && !host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
     {
         return false;
     }
-    if let Some(port) = port
-        && (port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()))
-    {
-        return false;
-    }
-    // A serialized origin writes its host lowercased, brackets an IPv6 literal, and leaves out the
-    // scheme's default port, so any other spelling is not one and is refused here.
-    if host.chars().any(|c| c.is_ascii_uppercase()) {
-        return false;
-    }
-    if host.contains(':') && !host.starts_with('[') {
-        return false;
-    }
-    let default_port = match scheme {
-        "http" | "ws" => "80",
-        "https" | "wss" => "443",
-        "ftp" => "21",
-        _ => "",
-    };
-    if port == Some(default_port) && !default_port.is_empty() {
-        return false;
+    if let Some(port) = port {
+        if port.is_empty()
+            || (port.len() > 1 && port.starts_with('0'))
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+        let default_port = match scheme {
+            "http" | "ws" => "80",
+            "https" | "wss" => "443",
+            "ftp" => "21",
+            _ => "",
+        };
+        if port == default_port && !default_port.is_empty() {
+            return false;
+        }
     }
     true
 }
@@ -295,19 +316,72 @@ impl SecretResolvers {
         }
     }
 
-    /// Registers one prefix. Refuses a malformed prefix and a prefix already owned.
+    fn check_registrable(
+        registered: &BTreeMap<String, RegisteredResolver>,
+        registration: &SecretResolverRegistration,
+    ) -> Result<(), ExtensionFailure> {
+        validate_secret_prefix(&registration.prefix)?;
+        if let Some(existing) = registered.get(&registration.prefix) {
+            return Err(SecretResolverConflict {
+                prefix: registration.prefix.clone(),
+                owner: existing.registration.extension_path.clone(),
+                extension_path: registration.extension_path.clone(),
+            }
+            .to_failure());
+        }
+        Ok(())
+    }
+
+    /// Registers one prefix atomically under a single lock. Refuses a malformed prefix or one already owned.
     pub fn register(
         &self,
         registration: SecretResolverRegistration,
     ) -> Result<(), ExtensionFailure> {
-        self.assert_registrable(&registration)?;
-        self.inner
+        let mut inner = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::check_registrable(&inner, &registration)?;
+        inner.insert(
+            registration.prefix.clone(),
+            RegisteredResolver { registration },
+        );
+        Ok(())
+    }
+
+    /// Validates and inserts a batch atomically under a single lock: any malformed prefix, existing owner,
+    /// or intra-batch duplicate refuses the whole batch without mutating the table.
+    pub fn register_batch(
+        &self,
+        registrations: Vec<SecretResolverRegistration>,
+    ) -> Result<(), ExtensionFailure> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut staged: BTreeMap<&str, &str> = BTreeMap::new();
+            for registration in &registrations {
+                Self::check_registrable(&inner, registration)?;
+                if let Some(owner) = staged.insert(
+                    registration.prefix.as_str(),
+                    registration.extension_path.as_str(),
+                ) {
+                    return Err(SecretResolverConflict {
+                        prefix: registration.prefix.clone(),
+                        owner: owner.to_owned(),
+                        extension_path: registration.extension_path.clone(),
+                    }
+                    .to_failure());
+                }
+            }
+        }
+        for registration in registrations {
+            inner.insert(
                 registration.prefix.clone(),
                 RegisteredResolver { registration },
             );
+        }
         Ok(())
     }
 
@@ -317,22 +391,11 @@ impl SecretResolvers {
         &self,
         registration: &SecretResolverRegistration,
     ) -> Result<(), ExtensionFailure> {
-        validate_secret_prefix(&registration.prefix)?;
-        let existing = self
+        let inner = self
             .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&registration.prefix)
-            .map(|existing| existing.registration.extension_path.clone());
-        if let Some(owner) = existing {
-            return Err(SecretResolverConflict {
-                prefix: registration.prefix.clone(),
-                owner,
-                extension_path: registration.extension_path.clone(),
-            }
-            .to_failure());
-        }
-        Ok(())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::check_registrable(&inner, registration)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -363,12 +426,15 @@ impl SecretResolvers {
     }
 
     fn resolver_for(&self, reference: &str) -> Option<SecretResolverRegistration> {
-        let prefix = self.matching_prefix(reference)?;
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&prefix)
-            .map(|registered| registered.registration.clone())
+            .iter()
+            .filter(|(prefix, _)| {
+                reference.starts_with(prefix.as_str()) && reference.len() > prefix.len()
+            })
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, registered)| registered.registration.clone())
     }
 
     /// Whether a prefix is currently registered, so a caller can see what a reload retired.
@@ -401,17 +467,38 @@ impl SecretResolvers {
                 SecretResolverCode::Unavailable,
             ));
         };
+        // Fail closed before invoking the resolver if the caller already aborted.
+        if signal.as_ref().is_some_and(SecretFillSignal::aborted) {
+            return SecretFillResolution::Refused(SecretResolutionCode::Resolver(
+                SecretResolverCode::Unavailable,
+            ));
+        }
         // The resolver sees a signal that aborts on the deadline or on the caller's abort, so it can stop
         // work it no longer needs to finish; either way the fill is answered `unavailable`.
         let controller = maho_ai::utils::abort::AbortController::new();
+        let _caller_abort_guard = signal.as_ref().map(|caller| {
+            let resolver_controller = controller.clone();
+            let id = caller.add_abort_listener(move |_| resolver_controller.abort(None));
+            AbortListenerGuard { signal: caller, id }
+        });
+        if signal.as_ref().is_some_and(SecretFillSignal::aborted) {
+            return SecretFillResolution::Refused(SecretResolutionCode::Resolver(
+                SecretResolverCode::Unavailable,
+            ));
+        }
         let deadline = std::time::Duration::from_millis(self.timeout_ms);
         let answer = (resolver.resolve)(SecretResolverRequest {
             reference: request.reference.clone(),
             origin: request.origin.clone(),
             signal: controller.signal(),
         });
-        let answer = await_answer(answer, signal, deadline).await;
+        let answer = await_answer(answer, signal.as_ref(), deadline).await;
         controller.abort(None);
+        if signal.as_ref().is_some_and(SecretFillSignal::aborted) {
+            return SecretFillResolution::Refused(SecretResolutionCode::Resolver(
+                SecretResolverCode::Unavailable,
+            ));
+        }
         match answer {
             Some(Ok(SecretResolverAnswer::Value(value))) if !value.is_empty() => {
                 scrub.add(&value);
@@ -430,19 +517,32 @@ impl SecretResolvers {
     }
 }
 
+struct AbortListenerGuard<'a> {
+    signal: &'a SecretFillSignal,
+    id: maho_ai::utils::abort::ListenerId,
+}
+
+impl Drop for AbortListenerGuard<'_> {
+    fn drop(&mut self) {
+        self.signal.remove_abort_listener(self.id);
+    }
+}
+
 /// The resolver's answer, or `None` when the deadline or the caller's abort ended the wait first.
 async fn await_answer(
-    mut answer: ExtensionFuture<'static, SecretResolverAnswer>,
-    signal: Option<SecretFillSignal>,
+    answer: ExtensionFuture<'static, SecretResolverAnswer>,
+    signal: Option<&SecretFillSignal>,
     deadline: std::time::Duration,
 ) -> Option<Result<SecretResolverAnswer, ExtensionFailure>> {
+    if signal.is_some_and(SecretFillSignal::aborted) {
+        return None;
+    }
     let bounded = async {
         match signal {
-            Some(signal) => tokio::select! {
-                biased;
-                answer = &mut answer => Some(answer),
-                () = signal.cancelled() => None,
-            },
+            Some(signal) => maho_ai::utils::abort::race_with_abort_signal(answer, signal)
+                .await
+                .ok()
+                .filter(|_| !signal.aborted()),
             None => Some(answer.await),
         }
     };
@@ -481,8 +581,10 @@ pub fn validate_secret_prefix(prefix: &str) -> Result<(), ExtensionFailure> {
 #[derive(Debug, Default)]
 struct ScrubPattern {
     values: Vec<String>,
-    /// Every form of every value, longest first.
+    /// Every encoded form plus `FILLED_SECRET_MASK` once active, sorted longest byte length first.
     forms: Vec<String>,
+    /// Indices into `forms` bucketed by first UTF-8 byte, preserving longest-first order within each bucket.
+    by_first_byte: Vec<Vec<usize>>,
 }
 
 /// The session's resolved secrets. Append-only for the session's lifetime: a value once handed to a
@@ -506,7 +608,7 @@ impl FilledSecretScrub {
             .is_empty()
     }
 
-    /// Records a value and every common encoding of it. A value shorter than four characters is ignored.
+    /// Records a value and every common encoding of it incrementally. Values shorter than four characters are ignored.
     pub fn add(&self, value: &str) {
         if value.chars().count() < FILLED_SECRET_MIN_LENGTH {
             return;
@@ -518,47 +620,81 @@ impl FilledSecretScrub {
         if pattern.values.iter().any(|existing| existing == value) {
             return;
         }
-        let mut values = pattern.values.clone();
-        values.push(value.to_owned());
-        let mut forms: Vec<String> = values
-            .iter()
-            .flat_map(|value| encodings(value))
-            .filter(|form| form.chars().count() >= FILLED_SECRET_MIN_LENGTH)
-            .collect();
-        // The mask leads the alternation, so text scrubbed earlier keeps its masks whole on a later pass
-        // (upstream `[FILLED_SECRET_MASK, ...forms]`): without it, a value that contains the mask would nest.
-        forms.push(FILLED_SECRET_MASK.to_owned());
-        forms.sort_by_key(|form| std::cmp::Reverse(form.chars().count()));
-        forms.dedup();
-        pattern.values = values;
-        pattern.forms = forms;
+        pattern.values.push(value.to_owned());
+        if pattern.forms.is_empty() {
+            // Including the mask in the same longest-match table preserves existing masks whole while
+            // letting longer secrets that contain `[secret]` still match and be masked in full.
+            pattern.forms.push(FILLED_SECRET_MASK.to_owned());
+        }
+        for form in encodings(value) {
+            if form.chars().count() >= FILLED_SECRET_MIN_LENGTH && !pattern.forms.contains(&form) {
+                pattern.forms.push(form);
+            }
+        }
+        pattern.forms.sort_by(|left, right| {
+            right
+                .len()
+                .cmp(&left.len())
+                .then_with(|| (right == FILLED_SECRET_MASK).cmp(&(left == FILLED_SECRET_MASK)))
+                .then_with(|| left.cmp(right))
+        });
+        let mut by_first_byte = vec![Vec::new(); 256];
+        for (index, form) in pattern.forms.iter().enumerate() {
+            if let Some(&first) = form.as_bytes().first() {
+                by_first_byte[usize::from(first)].push(index);
+            }
+        }
+        pattern.by_first_byte = by_first_byte;
     }
 
-    /// One pass, longest form first; idempotent, since an existing mask stays the mask.
-    ///
-    /// A form is replaced everywhere except inside an existing mask, so `[secret]` is never rewritten into
-    /// `[[secret]]`: upstream's single alternation leads with the mask and matches it as itself, which a
-    /// per-form loop has to reproduce by splitting the text on the mask.
+    /// Single-pass longest-match scan indexed by leading byte; idempotent, never nests `[secret]`,
+    /// and masks secrets that themselves contain `[secret]` in full.
     pub fn text(&self, text: &str) -> String {
         let pattern = self
             .pattern
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pattern.forms.is_empty() {
+        if pattern.forms.is_empty() || text.len() < FILLED_SECRET_MIN_LENGTH {
             return text.to_owned();
         }
-        let mut scrubbed = text.to_owned();
-        for form in &pattern.forms {
-            if !scrubbed.contains(form.as_str()) {
-                continue;
+        let bytes = text.as_bytes();
+        let mut out: Option<String> = None;
+        let mut copied = 0usize;
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let bucket = &pattern.by_first_byte[usize::from(bytes[pos])];
+            let matched = if bucket.is_empty() {
+                None
+            } else {
+                bucket
+                    .iter()
+                    .map(|&index| pattern.forms[index].as_str())
+                    .find(|form| bytes[pos..].starts_with(form.as_bytes()))
+            };
+            if let Some(form) = matched {
+                if form != FILLED_SECRET_MASK {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    buf.push_str(&text[copied..pos]);
+                    buf.push_str(FILLED_SECRET_MASK);
+                    copied = pos + form.len();
+                }
+                pos += form.len();
+            } else {
+                let step = if bytes[pos] < 0x80 {
+                    1
+                } else {
+                    text[pos..].chars().next().map_or(1, char::len_utf8)
+                };
+                pos += step;
             }
-            scrubbed = scrubbed
-                .split(FILLED_SECRET_MASK)
-                .map(|segment| segment.replace(form.as_str(), FILLED_SECRET_MASK))
-                .collect::<Vec<_>>()
-                .join(FILLED_SECRET_MASK);
         }
-        scrubbed
+        match out {
+            Some(mut buf) => {
+                buf.push_str(&text[copied..]);
+                buf
+            }
+            None => text.to_owned(),
+        }
     }
 
     /// A scrubbed copy, for values the session records but does not own (a tool call's arguments): the
@@ -609,7 +745,9 @@ impl FilledSecretScrub {
                         key
                     } else {
                         // Two keys that mask to the same text must not collapse into one: keep both values.
-                        unique_key(&rewritten, &self.text(&key))
+                        unique_key(&self.text(&key), |candidate| {
+                            rewritten.contains_key(candidate)
+                        })
                     };
                     rewritten.insert(key, value);
                 }
@@ -723,7 +861,10 @@ impl FilledSecretScrub {
             Message::System(system) => {
                 self.scrub_user_content(&mut system.content);
                 for (key, section) in std::mem::take(&mut system.sections) {
-                    let key = self.text(&key);
+                    let masked_key = self.text(&key);
+                    let key = unique_key(&masked_key, |candidate| {
+                        system.sections.contains_key(candidate)
+                    });
                     let section = section.as_deref().map(|section| self.text(section));
                     system.sections.insert(key, section);
                 }
@@ -921,7 +1062,7 @@ impl FilledSecretScrub {
         let mut masked = serde_json::Map::with_capacity(map.len());
         for (key, mut value) in map {
             self.in_place_node(&mut value);
-            let key = unique_key(&masked, &self.text(&key));
+            let key = unique_key(&self.text(&key), |candidate| masked.contains_key(candidate));
             masked.insert(key, value);
         }
         masked
@@ -936,13 +1077,13 @@ fn is_image_bytes(map: &serde_json::Map<String, JsonValue>) -> bool {
 }
 
 /// Keeps two keys that mask to the same text from collapsing into one and dropping a value.
-fn unique_key(taken: &serde_json::Map<String, JsonValue>, wanted: &str) -> String {
-    if !taken.contains_key(wanted) {
+fn unique_key(wanted: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    if !is_taken(wanted) {
         return wanted.to_string();
     }
     for suffix in 2.. {
         let candidate = format!("{wanted}#{suffix}");
-        if !taken.contains_key(&candidate) {
+        if !is_taken(&candidate) {
             return candidate;
         }
     }
@@ -1541,5 +1682,190 @@ mod tests {
             Some(vec![format!("{FILLED_SECRET_MASK}-tool")])
         );
         assert!(!result.is_error && result.timestamp == 1);
+    }
+
+    #[tokio::test]
+    async fn an_already_aborted_caller_never_invokes_a_ready_resolver_or_records_a_secret() {
+        let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&invoked);
+        let resolvers = SecretResolvers::new();
+        resolvers
+            .register(SecretResolverRegistration {
+                prefix: "test://fast/".into(),
+                resolve: Arc::new(move |_| {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
+                }),
+                extension_path: "test".into(),
+            })
+            .unwrap();
+        let controller = maho_ai::utils::abort::AbortController::new();
+        controller.abort(None);
+        let scrub = FilledSecretScrub::new();
+        assert_eq!(
+            resolvers
+                .resolve(
+                    &SecretFillRequest {
+                        reference: "test://fast/1".into(),
+                        origin: origin(),
+                    },
+                    Some(&scrub),
+                    Some(controller.signal()),
+                )
+                .await,
+            SecretFillResolution::Refused(SecretResolutionCode::Resolver(
+                SecretResolverCode::Unavailable
+            ))
+        );
+        assert!(!invoked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!scrub.is_active());
+    }
+
+    #[tokio::test]
+    async fn a_caller_aborted_during_resolution_fails_closed_without_scrubbing() {
+        let controller = maho_ai::utils::abort::AbortController::new();
+        let abort_during_resolve = controller.clone();
+        let resolvers = SecretResolvers::new();
+        resolvers
+            .register(SecretResolverRegistration {
+                prefix: "test://race/".into(),
+                resolve: Arc::new(move |_| {
+                    abort_during_resolve.abort(None);
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
+                }),
+                extension_path: "test".into(),
+            })
+            .unwrap();
+        let scrub = FilledSecretScrub::new();
+        assert_eq!(
+            resolvers
+                .resolve(
+                    &SecretFillRequest {
+                        reference: "test://race/1".into(),
+                        origin: origin(),
+                    },
+                    Some(&scrub),
+                    Some(controller.signal()),
+                )
+                .await,
+            SecretFillResolution::Refused(SecretResolutionCode::Resolver(
+                SecretResolverCode::Unavailable
+            ))
+        );
+        assert!(!scrub.is_active());
+    }
+
+    #[test]
+    fn register_batch_is_all_or_nothing_on_conflict_and_duplicates() {
+        let resolvers = SecretResolvers::new();
+        resolvers
+            .register(fixed(
+                "test://owned/",
+                SecretResolverAnswer::Value("x".into()),
+            ))
+            .unwrap();
+        let conflict = resolvers.register_batch(vec![
+            fixed("test://fresh/", SecretResolverAnswer::Value("a".into())),
+            fixed("test://owned/", SecretResolverAnswer::Value("b".into())),
+        ]);
+        assert!(conflict.is_err());
+        assert!(!resolvers.owns_prefix("test://fresh/"));
+
+        let dup = resolvers.register_batch(vec![
+            fixed("test://dup/", SecretResolverAnswer::Value("a".into())),
+            fixed("test://dup/", SecretResolverAnswer::Value("b".into())),
+        ]);
+        assert!(dup.is_err());
+        assert!(!resolvers.owns_prefix("test://dup/"));
+    }
+
+    #[test]
+    fn a_secret_containing_the_mask_is_scrubbed_in_full_without_nesting() {
+        for secret in ["pre[secret]post", "[secret]suffix", "prefix[secret]"] {
+            let scrub = FilledSecretScrub::new();
+            scrub.add(secret);
+            let once = scrub.text(&format!("val={secret} ok=[secret]"));
+            assert_eq!(
+                once,
+                format!("val={FILLED_SECRET_MASK} ok={FILLED_SECRET_MASK}"),
+                "secret {secret:?}"
+            );
+            assert_eq!(scrub.text(&once), once, "idempotent for {secret:?}");
+        }
+    }
+
+    #[test]
+    fn serialized_origin_accepts_ipv6_literals_and_rejects_malformed_hosts_and_ports() {
+        for valid in [
+            "https://accounts.example.com",
+            "http://localhost:3000",
+            "http://127.0.0.1:8080",
+            "http://[::1]",
+            "http://[::1]:8443",
+            "https://[2001:db8::1]:65535",
+        ] {
+            assert!(is_serialized_origin(valid), "{valid:?} must be accepted");
+        }
+        for invalid in [
+            "http://a:b:80",
+            "https://a..b",
+            "https://.example.com",
+            "https://example.com.",
+            "https://-bad.example.com",
+            "https://Accounts.Example.com",
+            "http://[2001:DB8::1]",
+            "http://example.com:80",
+            "https://example.com:443",
+            "ws://example.com:80",
+            "wss://example.com:443",
+            "ftp://example.com:21",
+            "http://[::1]:80",
+            "https://example.com:0443",
+            "https://example.com:65536",
+            "https://example.com:",
+            "http://[::1]:65536",
+            "http://[not-ipv6]",
+            "http://[::1]extra",
+            "https://accounts.example.com/",
+            "null",
+        ] {
+            assert!(
+                !is_serialized_origin(invalid),
+                "{invalid:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn system_message_sections_preserve_colliding_masked_keys() {
+        let value = "sekrit-493817";
+        let encoded = hex(value.as_bytes());
+        let scrub = FilledSecretScrub::new();
+        scrub.add(value);
+        let mut message = maho_ai::types::Message::System(maho_ai::types::SystemMessage {
+            content: maho_ai::types::UserContent::Text(format!("sys {value}")),
+            sections: [
+                (format!("k-{value}"), Some(format!("first {value}"))),
+                (format!("k-{encoded}"), Some(format!("second {encoded}"))),
+            ]
+            .into_iter()
+            .collect(),
+            tools_added: Vec::new(),
+            tools_removed: Vec::new(),
+            timestamp: 0,
+        });
+        scrub.scrub_llm_message(&mut message);
+        let maho_ai::types::Message::System(system) = message else {
+            panic!("still a system message");
+        };
+        assert_eq!(system.sections.len(), 2, "{:?}", system.sections);
+        assert_eq!(
+            system.sections.get(&format!("k-{FILLED_SECRET_MASK}")),
+            Some(&Some(format!("first {FILLED_SECRET_MASK}")))
+        );
+        assert_eq!(
+            system.sections.get(&format!("k-{FILLED_SECRET_MASK}#2")),
+            Some(&Some(format!("second {FILLED_SECRET_MASK}")))
+        );
     }
 }

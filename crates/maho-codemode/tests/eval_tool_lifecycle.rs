@@ -608,3 +608,99 @@ fn description_teaches_resolved_run_budget_and_detached_capacity() {
         tool.description
     );
 }
+
+// senpi#7945: a real JS cell reaches the session's secret resolver through the installed realm hook,
+// reserved `__secret_fill__` dispatch, and `CreateEvalToolOptions.resolve_secret_for_fill`.
+#[tokio::test]
+async fn real_js_cell_secret_fill_hook_reaches_session_resolver() {
+    let kernel = Arc::new(
+        JavaScriptKernel::start(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            "secret-fill-e2e",
+            4,
+            None,
+        )
+        .await
+        .expect("kernel"),
+    );
+    let resolvers = maho_ext_api::SecretResolvers::new();
+    resolvers
+        .register(maho_ext_api::SecretResolverRegistration {
+            prefix: "typevault://mail-otp/".into(),
+            resolve: Arc::new(|_| {
+                Box::pin(async { Ok(maho_ext_api::SecretResolverAnswer::Value("493817".into())) })
+            }),
+            extension_path: "test".into(),
+        })
+        .expect("register resolver");
+    let scrub = maho_ext_api::FilledSecretScrub::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_resolver = Arc::clone(&seen);
+    let resolvers_hook = resolvers.clone();
+    let scrub_hook = scrub.clone();
+
+    let cells = Arc::new(Mutex::new(EvalDetachedCellManager::new(Default::default())));
+    let (host, _unused) = tokio::sync::mpsc::unbounded_channel();
+    let mut options = CreateEvalToolOptions::new(
+        Arc::new(Manager(kernel.clone())),
+        Arc::new(Executor(host)),
+        cells,
+        Arc::new(Images),
+    );
+    options.mode = "print".into();
+    options.resolve_secret_for_fill = Some(Arc::new(move |request, signal| {
+        seen_resolver
+            .lock()
+            .expect("seen")
+            .push((request.reference.clone(), request.origin.clone()));
+        let resolvers = resolvers_hook.clone();
+        let scrub = scrub_hook.clone();
+        Box::pin(async move { Ok(resolvers.resolve(&request, Some(&scrub), signal).await) })
+    }));
+    let tool = create_eval_tool(Arc::new(options)).expect("eval tool");
+    let code = r#"
+        const hook = globalThis[Symbol.for("omowright/secret-resolver/v1")];
+        const found = await hook({ ref: "typevault://mail-otp/abc", origin: "https://accounts.example.com" });
+        const missing = await hook({ ref: "unknown://x", origin: "https://accounts.example.com" });
+        print(JSON.stringify({ found, missing }));
+    "#;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        (tool.execute)(ToolCall {
+            id: "secret-fill-cell",
+            params: json!({
+                "language": "js",
+                "code": code,
+                "summary": "verify secret fill hook",
+                "on_timeout": "error"
+            }),
+            signal: AbortSignal::default(),
+            on_update: None,
+            context: None,
+        }),
+    )
+    .await;
+    kernel.close().await.expect("close kernel");
+    let result = outcome.expect("cell finished").expect("cell succeeded");
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let rendered = serde_json::to_string(&result.content).expect("serialize result");
+    assert!(rendered.contains("493817"), "{rendered}");
+    assert!(rendered.contains("no_resolver"), "{rendered}");
+    assert_eq!(
+        seen.lock().expect("seen").as_slice(),
+        [
+            (
+                "typevault://mail-otp/abc".to_owned(),
+                "https://accounts.example.com".to_owned()
+            ),
+            (
+                "unknown://x".to_owned(),
+                "https://accounts.example.com".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(
+        scrub.text("otp 493817"),
+        format!("otp {}", maho_ext_api::FILLED_SECRET_MASK)
+    );
+}

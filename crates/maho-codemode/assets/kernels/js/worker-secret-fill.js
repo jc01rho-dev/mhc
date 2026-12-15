@@ -11,6 +11,9 @@ const SECRET_RESOLVER_HOOK = Symbol.for("omowright/secret-resolver/v1");
 const RESERVED_SECRET_FILL_TOOL = "__secret_fill__";
 
 export function installSecretResolverHook(callTool) {
+	if (Object.prototype.hasOwnProperty.call(globalThis, SECRET_RESOLVER_HOOK)) {
+		return;
+	}
 	Object.defineProperty(globalThis, SECRET_RESOLVER_HOOK, {
 		value: ({ ref, origin }) => callTool(RESERVED_SECRET_FILL_TOOL, { ref, origin }),
 		writable: false,
