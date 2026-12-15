@@ -5994,6 +5994,229 @@ async fn take_queued_deliveries_removes_only_delivery_carriers_and_drops_their_a
     assert!(matches!(receipt.outcome(), Some(Err(_))));
 }
 
+// senpi#7513 (review point 4): the real admit path, per lane. A followUp delivery admitted while the
+// session is idle is retained in custody BEFORE its positive receipt, writes its brief stamped with
+// the ticket when the turn runs, and closes custody exactly once when the run settles.
+#[tokio::test]
+async fn a_followup_delivery_is_retained_before_its_receipt_and_closed_once_when_written() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    keep_custom_messages(&session);
+    let admitted = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "fu-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect("admit");
+    assert_eq!(admitted["kind"], "started");
+    // Custody was retained before the positive receipt returned: a queued ticket names the delivery.
+    let tickets: Vec<String> = session.with_work_obligations(|registry| {
+        registry
+            .active()
+            .iter()
+            .filter(|record| record.state == crate::work_custody_record::CustodyState::Queued)
+            .filter_map(|record| record.ticket_id.clone())
+            .collect()
+    });
+    assert_eq!(tickets.len(), 1, "one retained ticket: {tickets:?}");
+    let ticket = tickets[0].clone();
+    // Wait for the admitted turn to write the brief and settle; custody closes once and leaves no active record.
+    session.wait_for_idle().await;
+    let written_for_ticket = session.with_session_manager(|manager| {
+        manager
+            .entries_of_types(&["custom_message"])
+            .into_iter()
+            .filter(|entry| {
+                entry.pointer("/details/ticketId").and_then(Value::as_str) == Some(ticket.as_str())
+            })
+            .count()
+    });
+    assert_eq!(written_for_ticket, 1, "brief written once with its ticket");
+    assert_eq!(custody_state(&session, &ticket).as_deref(), Some("settled"));
+    assert!(session.with_work_obligations(|registry| registry.active().is_empty()));
+    session.dispose().await;
+}
+
+// senpi#7513 (review point 1): a delivery that cannot be retained answers exactly
+// `delivery_not_persisted: ...` and leaves no admission behind, so a restart cannot replay it.
+#[tokio::test]
+async fn a_delivery_that_cannot_be_retained_answers_delivery_not_persisted() {
+    let session = test_session();
+    // The live session retains fine (positive control): a retained delivery never answers the refusal.
+    let admitted = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "np-ok", "text": "probe", "deliverAs": "followUp", "whenIdle": "queue"}),
+            &serde_json::json!({}),
+        )
+        .expect("a retainable delivery is admitted");
+    assert_eq!(admitted["kind"], "queued");
+    assert!(!session.with_work_obligations(|registry| registry.active().is_empty()));
+    session.dispose().await;
+    // After dispose, custody appends fail ("Session disposed"): the admission refuses with the
+    // exact delivery_not_persisted prefix and leaves np-1 out of pending admissions.
+    let error = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "np-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect_err("a disposed session cannot retain custody");
+    assert!(
+        error.starts_with("delivery_not_persisted:"),
+        "exact refusal prefix, got: {error}"
+    );
+    let pending = session.external_admission().list()["pending"].clone();
+    assert!(
+        !pending
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "np-1")),
+        "refused delivery must not remain pending: {pending}"
+    );
+}
+
+// senpi#7513 (review points 2+3): the unload take keeps a ticketed carrier queued and admitted
+// (custody replays it on reopen), while the interrupt take removes it and settles its waiting send
+// as cleared - the two modes are distinct, and neither duplicates a delivery.
+#[tokio::test]
+async fn ticketed_deliveries_survive_unload_but_settle_cleared_on_interrupt() {
+    let session = test_session();
+    let _admitted = session
+        .external_admission()
+        .admit(
+            &serde_json::json!({"delivery_id": "d1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+            true,
+            |_, _| Ok(()),
+        )
+        .expect("admit");
+    let mut carrier = queued_delivery_carrier("d1");
+    if let Some(details) = carrier.details.as_mut()
+        && let Some(object) = details.as_object_mut()
+    {
+        object.insert(
+            "ticketId".into(),
+            serde_json::Value::String("ticket-1".into()),
+        );
+    }
+    let carrier_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        carrier.clone(),
+    ));
+    let delivery_receipt = maho_ext_api::MessageDeliveryReceipt::pending();
+    session.track_queued_custom_receipt(carrier.clone(), delivery_receipt.clone());
+    session.agent.follow_up(carrier_message.clone());
+
+    // Unload mode: stays queued + admitted and its waiting send stays pending (custody replays on reopen).
+    session.take_queued_deliveries_for_unload();
+    assert!(session.agent.contains_queued_message(&carrier_message));
+    assert_eq!(
+        session.external_admission().list()["pending"],
+        serde_json::json!(["d1"])
+    );
+    assert!(delivery_receipt.outcome().is_none());
+
+    // Interrupt mode: leaves the queue, drops the admission, and the waiting send settles cleared.
+    session.take_queued_deliveries();
+    assert!(!session.agent.contains_queued_message(&carrier_message));
+    assert_eq!(
+        session.external_admission().list()["pending"],
+        serde_json::json!([])
+    );
+    assert!(matches!(delivery_receipt.outcome(), Some(Err(_))));
+}
+
+// senpi#7513 (review points 3+4): a non-notice delivery retained before its positive receipt
+// survives an unload before any turn wrote its brief, replays exactly once on reopen, and does
+// not duplicate on a second restore.
+#[tokio::test]
+async fn an_unwritten_retained_delivery_replays_once_on_reopen_after_unload() {
+    let session_id = "delivery-unload-reopen";
+    let original = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        Some(crate::session_manager::NewSessionOptions {
+            id: Some(session_id.into()),
+            ..Default::default()
+        }),
+        None,
+    ));
+    let admitted = original
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "d-reopen", "text": "replay me", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect("admit");
+    assert_eq!(admitted["kind"], "started");
+    // Snapshot the persisted entries before the spawned turn polls (unloaded before the brief was written).
+    assert!(
+        original.with_session_manager(|manager| manager
+            .entries_of_types(&["custom_message"])
+            .is_empty()),
+        "brief not yet written at unload"
+    );
+    original.take_queued_deliveries_for_unload();
+    let entries = original.with_session_manager(|manager| {
+        let mut entries = manager.header().into_iter().collect::<Vec<_>>();
+        entries.extend(manager.entries());
+        entries
+    });
+    let ticket = entries
+        .iter()
+        .find(|entry| entry["customType"] == "work-custody")
+        .and_then(|entry| entry["data"]["ticketId"].as_str())
+        .expect("retained custody ticket")
+        .to_owned();
+    original.dispose().await;
+
+    let restored = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        Some(crate::session_manager::NewSessionOptions {
+            id: Some(session_id.into()),
+            ..Default::default()
+        }),
+        Some(entries),
+    ));
+    let (restored, _provider) = attach_faux(
+        &restored,
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("replayed", Default::default()).into(),
+        ],
+    );
+    keep_custom_messages(&restored);
+    let mut binding = restored.bind_session_lifecycle();
+    binding.restore().await.expect("restore");
+    restored.wait_for_idle().await;
+
+    let count_for_ticket = |session: &AgentSession| {
+        session.with_session_manager(|manager| {
+            manager
+                .entries_of_types(&["custom_message"])
+                .into_iter()
+                .filter(|entry| {
+                    entry.pointer("/details/ticketId").and_then(Value::as_str)
+                        == Some(ticket.as_str())
+                })
+                .count()
+        })
+    };
+    assert_eq!(
+        count_for_ticket(&restored),
+        1,
+        "replayed brief written once"
+    );
+    assert!(
+        matches!(
+            custody_state(&restored, &ticket).as_deref(),
+            Some("consumed" | "settled")
+        ),
+        "replayed custody closed: {:?}",
+        custody_state(&restored, &ticket)
+    );
+    let mut second = restored.bind_session_lifecycle();
+    second.restore().await.expect("second restore");
+    restored.wait_for_idle().await;
+    assert_eq!(count_for_ticket(&restored), 1, "no duplicate replay");
+    restored.dispose().await;
+}
+
 #[test]
 fn take_queued_deliveries_with_nothing_queued_changes_nothing() {
     let session = test_session();

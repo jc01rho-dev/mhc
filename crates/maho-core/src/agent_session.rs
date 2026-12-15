@@ -6494,53 +6494,119 @@ impl AgentSession {
                 let mut message = message;
                 // A notice never starts or joins a turn (senpi#7964): it is written into the transcript without a run.
                 let notice = lane == "notice";
-                // senpi `port.note`: custody is retained before the write, and the entry is written only once the
-                // ticket is on the message, so a crash in between replays it as a notice after a restart and closes
-                // its custody exactly once (senpi#7964). Detached like upstream's fire-and-forget `note`: the busy
-                // case parks it in the running run's pending custom messages, which the turn-end tool boundary writes.
-                if notice {
-                    let ticket = self
-                        .retain_external_delivery(&message)
-                        .map_err(|error| format!("Could not retain delivery: {error}"))?;
+                // senpi#7513: custody is retained before the receipt on every lane, not only notices. A positive
+                // receipt tells the sender it may discard its copy, so a delivery the session cannot persist is
+                // refused (`delivery_not_persisted`) and the sender retries; one it retained replays after an
+                // unload even if the first turn never wrote the brief. The ticket rides on the carrier so the
+                // write, the queue and the replay all name the same custody.
+                {
+                    // senpi#7513 review: the details shape is validated BEFORE custody is retained, so a
+                    // malformed carrier can never leak a ticket; and once retained, every failure below
+                    // releases the ticket again, answering exactly `delivery_not_persisted: ...` so the
+                    // sender's retry contract is the same on every lane.
                     let mut details = message["details"]
                         .as_object()
                         .cloned()
-                        .ok_or("notice delivery details are not an object")?;
-                    details.insert("ticketId".to_owned(), Value::String(ticket));
-                    message["details"] = Value::Object(details);
-                }
-                let custom = serde_json::from_value(message)
-                    .map_err(|e| format!("invalid external message: {e}"))?;
-                let result = self
-                    .send_custom_message_content_inner(
-                        custom,
-                        maho_ext_api::SendMessageOptions {
-                            trigger_turn: lane == "start",
-                            deliver_as: Some(if notice {
-                                maho_ext_api::DeliverAs::Notice
-                            } else if lane == "steer" {
-                                maho_ext_api::DeliverAs::Steer
-                            } else {
-                                maho_ext_api::DeliverAs::FollowUp
-                            }),
-                        },
-                    )
-                    .map_err(|e| e.message);
-                // senpi `port.note` is fire-and-forget: a failed write is logged, not answered to the sender, since
-                // custody already owns the delivery and a restart still writes it (senpi#7964).
-                if notice {
-                    if let Err(error) = &result {
-                        self.session_logger.warn(
-                            "external_notice_write_failed",
-                            Some(&serde_json::Map::from_iter([(
-                                "error".to_owned(),
-                                Value::String(error.clone()),
-                            )])),
-                        );
+                        .ok_or("delivery_not_persisted: delivery details are not an object")?;
+                    let ticket = self.retain_external_delivery(&message).map_err(|error| {
+                        format!("delivery_not_persisted: Could not retain delivery: {error}")
+                    })?;
+                    details.insert("ticketId".to_owned(), Value::String(ticket.clone()));
+                    message["details"] = Value::Object(details.clone());
+                    let release_ticket = |session: &AgentSession| {
+                        session.with_work_obligations(|registry| {
+                            let _ = registry.cancel(&ticket);
+                            registry.end_delivery(&ticket);
+                        });
+                    };
+                    let custom = match serde_json::from_value::<
+                        maho_agent::harness::messages::CustomMessage,
+                    >(message.clone())
+                    {
+                        Ok(custom) => custom,
+                        Err(error) => {
+                            release_ticket(self);
+                            return Err(format!(
+                                "delivery_not_persisted: invalid external message: {error}"
+                            ));
+                        }
+                    };
+                    let delivery_receipt = if notice {
+                        None
+                    } else {
+                        let receipt = maho_ext_api::MessageDeliveryReceipt::pending();
+                        let weak = Arc::downgrade(&self.inner);
+                        let ticket_id = ticket.clone();
+                        receipt.on_settled(move |outcome| {
+                            if let Some(inner) = weak.upgrade() {
+                                let session = AgentSession { inner };
+                                let run_id = lock(&session.custody_run_id).clone();
+                                let entry_id = session.with_session_manager(|manager| {
+                                    crate::lifecycle_delivery::lifecycle_delivery_entries(
+                                        &manager.entries_of_types(&["custom_message"]),
+                                    )
+                                    .get(&ticket_id)
+                                    .cloned()
+                                });
+                                session.with_work_obligations(|registry| {
+                                    let result = if outcome.is_ok() {
+                                        if let Some(entry_id) = entry_id.as_deref() {
+                                            registry.consumed(&ticket_id, &run_id, entry_id)
+                                        } else {
+                                            Ok(())
+                                        }
+                                    } else {
+                                        registry.failed(&ticket_id)
+                                    };
+                                    registry.end_delivery(&ticket_id);
+                                    if let Err(error) = result {
+                                        session.emit(AgentSessionEvent::ContinuationError {
+                                            error_message: error.to_string(),
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                        Some(receipt)
+                    };
+                    let result = self
+                        .send_custom_message_content_with_receipt(
+                            custom,
+                            maho_ext_api::SendMessageOptions {
+                                trigger_turn: lane == "start",
+                                deliver_as: Some(if notice {
+                                    maho_ext_api::DeliverAs::Notice
+                                } else if lane == "steer" {
+                                    maho_ext_api::DeliverAs::Steer
+                                } else {
+                                    maho_ext_api::DeliverAs::FollowUp
+                                }),
+                            },
+                            delivery_receipt,
+                        )
+                        .map_err(|e| e.message);
+                    // senpi `port.note` is fire-and-forget: a failed write is logged, not answered, since
+                    // custody still owns the delivery and a restart writes it (senpi#7964). Every other
+                    // lane's failure releases the ticket and answers `delivery_not_persisted`, so no
+                    // unpersisted delivery replays after a restart.
+                    if notice {
+                        if let Err(error) = &result {
+                            self.session_logger.warn(
+                                "external_notice_write_failed",
+                                Some(&serde_json::Map::from_iter([(
+                                    "error".to_owned(),
+                                    Value::String(error.clone()),
+                                )])),
+                            );
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    if let Err(error) = result {
+                        release_ticket(self);
+                        return Err(format!("delivery_not_persisted: {error}"));
+                    }
+                    Ok(())
                 }
-                result
             },
         );
         // While a blocking question waits, a delivery admitted into the run is offered to input handlers with
@@ -22865,6 +22931,11 @@ impl AgentSession {
                 let noted = serde_json::to_value(&message)
                     .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                 hold.note(&source, Some(noted));
+                // Release `engine_turn_hold` before resolving the delivery receipt: synchronous
+                // `on_settled` hooks (e.g. external-admission custody settlement) call
+                // `with_work_obligations` -> `refresh_lifecycle` -> `holds()`, which re-acquires
+                // `engine_turn_hold`.
+                drop(hold);
                 if let Some(receipt) = receipt {
                     receipt.resolve_delivered();
                 }
@@ -24059,7 +24130,20 @@ impl AgentSession {
             .collect()
     }
 
-    fn release_queued_deliveries(&self, _tickets: &[String], _cause: &str) {}
+    /// Release the custody of queued deliveries a clear/interrupt removed unwritten (senpi#7513 review):
+    /// each ticket is cancelled and its delivery ended, so no retained copy replays after the sender was
+    /// told the delivery cleared. A ticket already consumed by a written brief is left alone.
+    fn release_queued_deliveries(&self, tickets: &[String], _cause: &str) {
+        if tickets.is_empty() {
+            return;
+        }
+        self.with_work_obligations(|registry| {
+            for ticket in tickets {
+                let _ = registry.cancel(ticket);
+                registry.end_delivery(ticket);
+            }
+        });
+    }
 
     /// senpi `_recordQueuedInput`: the queued record at revision 1, under the id the store admitted it with or a
     /// newly minted one.
@@ -24616,19 +24700,56 @@ impl AgentSession {
     /// senpi `takeQueuedDeliveries`: takes every queued cross-session delivery out of the queues unwritten and settles
     /// it as `clear_queue` does (its custody released, a send waiting on it failed, its admission dropped), leaving
     /// user input queued. An interrupt does this once the aborted work settled, so a delivery the aborted run left
-    /// queued never pins the session; its sender redelivers it (oh-my-openagent#14169).
+    /// queued never pins the session; its sender redelivers it (oh-my-openagent#14169). senpi#7513: a delivery
+    /// whose custody was retained before its positive receipt is not handed back - it stays queued and its
+    /// admission pending, and replays after the unload even if no turn wrote it.
+    /// What a queued-delivery take does with a custody-retained (ticketed) carrier (senpi#7513 review):
+    /// an unload keeps it queued so custody replays it on the reopen, while an interrupt/clear removes
+    /// it (a delivery an aborted run left queued never pins the session) and releases its custody, so a
+    /// send waiting on it settles as cleared instead of hanging.
     pub fn take_queued_deliveries(&self) {
+        self.take_queued_deliveries_mode(true);
+    }
+
+    /// `take_queued_deliveries_for_unload` (senpi#7513 review): the unload hand-back - ticketed carriers
+    /// stay queued and admitted (custody replays them), unticketed ones leave unwritten.
+    pub fn take_queued_deliveries_for_unload(&self) {
+        self.take_queued_deliveries_mode(false);
+    }
+
+    fn take_queued_deliveries_mode(&self, interrupt: bool) {
         let removed: Vec<AgentMessage> = self
             .agent
             .peek_queued_messages(true)
             .into_iter()
             .filter(|queued| queued_delivery_id(queued).is_some())
             .collect();
-        for message in &removed {
+        // Compute what's handed back BEFORE partitioning (senpi#7513 review LOW 5): in interrupt mode every
+        // queued delivery carrier leaves and its custody releases (so waiting sends settle as cleared); in
+        // unload mode only unticketed carriers leave, ticketed ones stay queued and replay from custody.
+        let (ticketed, unticketed): (Vec<_>, Vec<_>) = removed
+            .into_iter()
+            .partition(|message| message_ticket(message).is_some());
+        let (handed_back, kept_ids): (Vec<AgentMessage>, Vec<String>) = if interrupt {
+            (
+                ticketed.iter().chain(unticketed.iter()).cloned().collect(),
+                Vec::new(),
+            )
+        } else {
+            (
+                unticketed.clone(),
+                ticketed.iter().filter_map(queued_delivery_id).collect(),
+            )
+        };
+        // Custody to release is exactly the handed-back carriers' tickets, computed before any removal.
+        let tickets: Vec<String> = handed_back.iter().filter_map(message_ticket).collect();
+        for message in &handed_back {
             self.agent.remove_queued_message(message);
         }
-        let tickets: Vec<String> = removed.iter().filter_map(message_ticket).collect();
-        self.release_queued_deliveries(&tickets, "cleared");
+        if interrupt {
+            self.release_queued_deliveries(&tickets, "cleared");
+        }
+        let removed: Vec<AgentMessage> = handed_back;
         // A removed carrier is never written: every send waiting on it settles now as cleared (senpi#4106), unless
         // its message is already in the transcript, where its own append settles it.
         for message in removed {
@@ -24647,7 +24768,7 @@ impl AgentSession {
                 );
             }
         }
-        self.external_admission.drop_queued();
+        self.external_admission.drop_queued_except(&kept_ids);
         self.emit_queue_update();
     }
 
@@ -26526,6 +26647,9 @@ impl crate::work_obligations::CustodyStore for SessionCustodyStore {
         record: &crate::work_custody_record::WorkCustodyRecord,
     ) -> Result<(), String> {
         let inner = self.0.upgrade().ok_or("Session disposed")?;
+        if inner.lifecycle_disposed.load(Ordering::SeqCst) {
+            return Err("Session disposed".to_owned());
+        }
         let mut manager = lock(&inner.session_manager);
         let mut data = serde_json::to_value(record).map_err(|e| e.to_string())?;
         // senpi `appendCustody`: every custody record names its owning session, so a reopened session replays only
