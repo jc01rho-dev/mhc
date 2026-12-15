@@ -53,3 +53,16 @@ async fn built_in_tool_call_reaches_the_session_dispatchers_observers() {
     assert_eq!(dispatched[0].placement, ToolPlacement::Server);
     assert!(!dispatched[0].tool_call_id.is_empty());
 }
+
+/// senpi#5345 (review of #347): maho-ext-bash-timeout recognises core bash by exact parameter equality, so the
+/// agent harness bash tool carries exactly the core bash schema.
+#[test]
+fn the_harness_bash_tool_carries_the_core_bash_schema() {
+    let tool = maho_agent::harness::tools::create_bash_tool::<
+        maho_agent::harness::tools::ExecutionToolContext,
+    >(maho_agent::harness::tools::BashToolOptions::default());
+    assert_eq!(
+        tool.tool.parameters,
+        maho_tools::bash::core_bash_parameters()
+    );
+}

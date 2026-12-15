@@ -1689,3 +1689,170 @@ fn hosted_provider_urls_extract_or_fall_back_like_pinned_hosts() {
         assert_eq!(actual_ref.as_deref(), reference, "{source}");
     }
 }
+
+fn manager_at<'a>(
+    cwd: &Path,
+    agent_dir: &Path,
+    home: &Path,
+    settings: &'a mut SettingsManager,
+) -> DefaultPackageManager<'a> {
+    let mut manager = DefaultPackageManager::with_runner(
+        PackageManagerOptions {
+            cwd: &cwd.to_string_lossy(),
+            agent_dir: &agent_dir.to_string_lossy(),
+            settings_manager: settings,
+        },
+        Arc::new(FakeRunner::default()),
+    );
+    manager.env.clear();
+    manager.home_dir = home.to_string_lossy().into_owned();
+    manager
+}
+
+fn set_context_files(settings: &mut SettingsManager, context_files: Value) {
+    let mut values = Settings::new();
+    values.insert("contextFiles".into(), context_files);
+    settings
+        .set(SettingsScope::Global, &values)
+        .expect("settings");
+}
+
+/// The names of the fixture skills (every one ends in `-fx`) that `resolve` discovers, sorted.
+async fn auto_skill_names(manager: &DefaultPackageManager<'_>) -> Vec<String> {
+    let paths = manager.resolve(None).await.expect("resolve");
+    let mut names: Vec<String> = paths
+        .skills
+        .iter()
+        .filter_map(|resource| {
+            let name = Path::new(&resource.path)
+                .parent()?
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
+            name.ends_with("-fx").then_some(name)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+async fn skill_names_stopping_at(
+    cwd: &Path,
+    agent_dir: &Path,
+    home: &Path,
+    stop_at: &str,
+) -> Vec<String> {
+    let mut configured = settings(true);
+    set_context_files(&mut configured, json!({ "stopAt": stop_at }));
+    auto_skill_names(&manager_at(cwd, agent_dir, home, &mut configured)).await
+}
+
+#[tokio::test]
+async fn agent_dir_only_keeps_the_user_skills_dir_out_but_not_the_repository_ancestors() {
+    // Given: a user skills dir, and a repository that carries its own
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let agent_dir = dir.path().join("agent");
+    let repo = dir.path().join("repo");
+    let cwd = repo.join("pkg").join("src");
+    std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    skill_file(&home.join(".agents/skills"), "home-fx", "", &[]);
+    skill_file(&repo.join(".agents/skills"), "repo-fx", "", &[]);
+    let mut off = settings(true);
+    let mut on = settings(true);
+    set_context_files(&mut on, json!({"agentDirOnly": true}));
+    // When
+    let without = auto_skill_names(&manager_at(&cwd, &agent_dir, &home, &mut off)).await;
+    let with = auto_skill_names(&manager_at(&cwd, &agent_dir, &home, &mut on)).await;
+    // Then
+    assert_eq!(without, vec!["home-fx", "repo-fx"]);
+    assert_eq!(with, vec!["repo-fx"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_dir_only_keeps_the_user_skills_dir_out_when_home_is_spelled_through_a_symlink() {
+    // Given: the ancestor walk reaches the home directory by its real path, while the manager knows it by a link
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_home = dir.path().join("real-home");
+    let link_home = dir.path().join("link-home");
+    let agent_dir = dir.path().join("agent");
+    let cwd = real_home.join("proj");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::os::unix::fs::symlink(&real_home, &link_home).expect("symlink");
+    skill_file(&real_home.join(".agents/skills"), "home-fx", "", &[]);
+    let mut off = settings(true);
+    let mut on = settings(true);
+    set_context_files(&mut on, json!({"agentDirOnly": true}));
+    // When
+    let without = auto_skill_names(&manager_at(&cwd, &agent_dir, &link_home, &mut off)).await;
+    let with = auto_skill_names(&manager_at(&cwd, &agent_dir, &link_home, &mut on)).await;
+    // Then
+    assert_eq!(without, vec!["home-fx"]);
+    assert!(with.is_empty(), "{with:?}");
+}
+
+#[tokio::test]
+async fn stop_at_bounds_the_ancestor_skills_walk_inclusively() {
+    // Given: a repository whose root, a package and the cwd each carry a skill
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let agent_dir = dir.path().join("agent");
+    let repo = dir.path().join("repo");
+    let pkg = repo.join("pkg");
+    let cwd = pkg.join("src");
+    std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    skill_file(&repo.join(".agents/skills"), "repo-fx", "", &[]);
+    skill_file(&pkg.join(".agents/skills"), "pkg-fx", "", &[]);
+    skill_file(&cwd.join(".agents/skills"), "src-fx", "", &[]);
+    let pkg_path = pkg.to_string_lossy().into_owned();
+    let prefix_of_pkg = repo.join("pk").to_string_lossy().into_owned();
+    let elsewhere = dir.path().join("elsewhere").to_string_lossy().into_owned();
+    // When / Then: the stop directory's own skills stay and the ones above it go; a relative value
+    // resolves against the agent dir
+    let bounded = vec!["pkg-fx", "src-fx"];
+    assert_eq!(
+        skill_names_stopping_at(&cwd, &agent_dir, &home, &pkg_path).await,
+        bounded
+    );
+    assert_eq!(
+        skill_names_stopping_at(&cwd, &agent_dir, &home, "../repo/pkg").await,
+        bounded
+    );
+    // A string prefix of a directory name, a directory the walk never reaches and a blank value bound nothing
+    let unbounded = vec!["pkg-fx", "repo-fx", "src-fx"];
+    for stop_at in [prefix_of_pkg.as_str(), elsewhere.as_str(), "  "] {
+        assert_eq!(
+            skill_names_stopping_at(&cwd, &agent_dir, &home, stop_at).await,
+            unbounded,
+            "stopAt {stop_at:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_at_spelled_through_a_symlink_still_bounds_the_skills_walk() {
+    // Given: the walk runs under the real path, and stopAt names the same directory through a link
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let agent_dir = dir.path().join("agent");
+    let repo = dir.path().join("repo");
+    let pkg = repo.join("pkg");
+    let cwd = pkg.join("src");
+    let link = dir.path().join("link-pkg");
+    std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::os::unix::fs::symlink(&pkg, &link).expect("symlink");
+    skill_file(&repo.join(".agents/skills"), "repo-fx", "", &[]);
+    skill_file(&pkg.join(".agents/skills"), "pkg-fx", "", &[]);
+    skill_file(&cwd.join(".agents/skills"), "src-fx", "", &[]);
+    let link_path = link.to_string_lossy().into_owned();
+    // When / Then
+    assert_eq!(
+        skill_names_stopping_at(&cwd, &agent_dir, &home, &link_path).await,
+        vec!["pkg-fx", "src-fx"]
+    );
+}

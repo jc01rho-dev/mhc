@@ -29,6 +29,11 @@ pub async fn spawn_process_worker(
         options.cwd.to_string_lossy().into_owned(),
     );
     super::worker_host::scrub_host_env(&mut env, options.env_passthrough);
+    // senpi#7901: the kernel process and its children never inherit an engine-only name.
+    super::worker_host::withhold_engine_only_env(
+        &mut env,
+        &maho_process_env::env_scrub::engine_only_names(),
+    );
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut process = SubprocessProcess::spawn_with_frame_token(
         "bun",

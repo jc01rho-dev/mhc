@@ -44,6 +44,14 @@ pub struct SpawnToolChildOptions {
 }
 
 pub fn spawn_tool_child(options: SpawnToolChildOptions) -> std::io::Result<Child> {
+    spawn_tool_child_withholding(options, &maho_process_env::env_scrub::engine_only_names())
+}
+
+/// [`spawn_tool_child`] with the launch's engine-only names passed in, so a test needs no process-global registry.
+fn spawn_tool_child_withholding(
+    options: SpawnToolChildOptions,
+    engine_only: &[String],
+) -> std::io::Result<Child> {
     let mut env = options.env;
     env.extend(options.channel_env);
     env.insert(TOOL_CHILD_ROLE_ENV.to_string(), "tool-child".to_string());
@@ -56,6 +64,9 @@ pub fn spawn_tool_child(options: SpawnToolChildOptions) -> std::io::Result<Child
     let reentry = serde_json::to_string(&options.command).map_err(std::io::Error::other)?;
     env.insert(TOOL_CHILD_REENTRY_ENV.to_string(), reentry);
     env.insert(TOOL_CHILD_LEDGER_ENV.to_string(), options.ledger_path);
+    // senpi#7901: names the launch declared engine-only stay in the engine and its extensions; the tool child
+    // runs the model's terminal jobs, so every child it starts inherits this view (senpi `tool-child/client.ts`).
+    maho_process_env::env_scrub::withhold_names(&mut env, engine_only);
 
     let mut command = Command::new(&options.command.command);
     command
@@ -102,6 +113,54 @@ mod tests {
             serde_json::from_str::<ToolChildCommand>(&raw).expect("parse"),
             command
         );
+    }
+
+    /// senpi#7901 (`modes/rpc/tool-child/client.ts`): the tool child runs the model's terminal jobs, so an
+    /// engine-only name the launch declared is absent from its environment - and so from every child it starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_withholds_a_launch_declared_engine_only_name() {
+        let engine_only = [
+            "X_SECRET_SOCKET".to_owned(),
+            "SENPI_ENGINE_ONLY_ENV".to_owned(),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let command = ToolChildCommand {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf '%s|%s|%s' \"${X_SECRET_SOCKET:-unset}\" \"${SENPI_ENGINE_ONLY_ENV:-unset}\" \"${ENGINE_ONLY_KEEP:-unset}\"".into(),
+            ],
+        };
+        let child = spawn_tool_child_withholding(
+            SpawnToolChildOptions {
+                generation: 1,
+                channel_env: HashMap::new(),
+                env: HashMap::from([
+                    (
+                        "X_SECRET_SOCKET".to_string(),
+                        "/synthetic/engine-only.sock".to_string(),
+                    ),
+                    (
+                        "SENPI_ENGINE_ONLY_ENV".to_string(),
+                        " X_SECRET_SOCKET ".to_string(),
+                    ),
+                    ("ENGINE_ONLY_KEEP".to_string(), "keep".to_string()),
+                ]),
+                command,
+                cwd: dir.path().to_path_buf(),
+                refs_root: "/refs".into(),
+                ledger_path: "/ledger".into(),
+            },
+            &engine_only,
+        )
+        .expect("spawn");
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+                .await
+                .expect("exit in time")
+                .expect("output");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|unset|keep");
     }
 
     #[cfg(unix)]

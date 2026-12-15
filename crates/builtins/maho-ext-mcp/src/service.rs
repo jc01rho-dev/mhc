@@ -45,6 +45,19 @@ pub enum McpServiceError {
     #[error(transparent)]
     Extension(#[from] maho_ext_api::ExtensionFailure),
 }
+impl McpServiceError {
+    /// The cause chain of a failure the caller may classify (senpi#7498): a reconnect that needed sign-in surfaces
+    /// as the auth failure inside it, whichever wrapper it arrived in.
+    pub fn mcp_failure_cause(&self) -> Option<&crate::errors::McpError> {
+        match self {
+            Self::Connection(error) => Some(error),
+            Self::SessionConnection(
+                crate::service_connection::SessionConnectionError::Connection(error),
+            ) => Some(error),
+            _ => None,
+        }
+    }
+}
 /// Native equivalent of upstream's MCP-owned `nativeToolSearch` gate. The resolved
 /// `settings.nativeToolSearch` lives behind the service's async mutex, but the shared
 /// tool-search adapter asks for it synchronously (`isMcpNativeToolSearchEnabled`), so
@@ -89,6 +102,8 @@ pub struct McpRegistrationInputs {
     pub tool_search:
         Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 }
+/// How many credential re-keys a manual reconnect follows before it gives up and names the way back (senpi#7650).
+const MAX_RECONNECT_REKEY_HOPS: usize = 3;
 pub struct McpService {
     pub registry: Arc<HostMcpRegistry>,
     pub config: Option<ResolvedMcpConfig>,
@@ -125,6 +140,34 @@ pub struct McpService {
     /// The published skill-reveal snapshot (upstream `getTierBSearchable` + `activateSkillMcpTools`), read by
     /// the input/read reveal hooks without taking this service's mutex.
     skill_reveal_access: crate::skill_reveal::SkillRevealHandle,
+    /// Upstream `#serverStateListeners`: every server connection's state transitions (senpi#8310).
+    server_state_listeners: ServerStateListeners,
+}
+type ServerStateListeners = Arc<
+    std::sync::Mutex<
+        Vec<
+            tokio::sync::mpsc::UnboundedSender<
+                crate::connection::ServerConnectionStateChangedEvent,
+            >,
+        >,
+    >,
+>;
+
+fn reject_server_state_waiters(
+    listeners: &Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::mpsc::UnboundedSender<
+                    crate::connection::ServerConnectionStateChangedEvent,
+                >,
+            >,
+        >,
+    >,
+) {
+    listeners
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 /// Upstream `McpSessionBinding`: lifetime, presentation and declared sources of one session's binding.
 #[derive(Default)]
@@ -390,6 +433,7 @@ impl McpService {
             binding: Arc::default(),
             registration_events: tokio::sync::watch::Sender::new(0),
             skill_reveal_access: Arc::default(),
+            server_state_listeners: Arc::default(),
         }
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
@@ -1052,6 +1096,27 @@ impl McpService {
         let mut entry = entry_handle.lock().await;
         let weak = self.self_weak.clone();
         let name_owned = name.to_owned();
+        // senpi#8310: forward every state transition to the service's #serverStateListeners; the listener is wired
+        // here, when the connection is registered, before its first connect starts.
+        let mut state_changes = entry.connection.on_state_change();
+        let listeners = Arc::clone(&self.server_state_listeners);
+        let forwarder = tokio::spawn(async move {
+            loop {
+                let event = match state_changes.recv().await {
+                    Ok(event) => event,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let mut listeners = listeners
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                listeners
+                    .retain(|sender| !sender.is_closed() && sender.send(event.clone()).is_ok());
+            }
+        });
+        if let Some(previous) = entry.state_forwarder.replace(forwarder) {
+            previous.abort();
+        }
         let sink = crate::wrap::McpAsyncErrorSink::from_logger(entry.logger.clone());
         let (task, coalescer) = crate::service_tools_changed::subscribe_mcp_tools_changed(
             &entry,
@@ -1371,19 +1436,61 @@ impl McpService {
         }
         Ok(())
     }
-    pub async fn reconnect_server(&self, name: &str) -> Result<(), McpServiceError> {
-        let connection = self.connections.get(name).ok_or_else(|| {
+    pub async fn reconnect_server(&mut self, name: &str) -> Result<(), McpServiceError> {
+        // service.ts `reconnectServer`: a credentials re-key retires the connection a manual reconnect acts on, and a
+        // reconnect on a retired connection answers quietly. Re-key a stale connection first, then reconnect the one that
+        // is current; that first re-key spends none of the hop budget.
+        if !self.current_connection(name)?.credentials_current() {
+            self.resync_current_config().await?;
+        }
+        let mut connection = self.current_connection(name)?;
+        // `#reconnectCurrent` (senpi#7650/#7655/#7663): every connection takes the same path. A re-key that lands during
+        // the attempt retires the connection it acted on, so that outcome describes a dead transport: land the re-key,
+        // follow the connection that is current and act again, a bounded number of times.
+        let mut hop = 0;
+        loop {
+            hop += 1;
+            if connection.credentials_current() {
+                let result = if let Some(shared) = &connection.shared {
+                    shared.renew().await
+                } else if let Some(reconnect) = &connection.reconnect {
+                    reconnect.reconnect_now().await
+                } else {
+                    Ok(())
+                };
+                if connection.credentials_current() {
+                    return result.map_err(Into::into);
+                }
+            }
+            // senpi#7648: past the bound the reconnect would act on a moving target; say so and name the way back.
+            if hop >= MAX_RECONNECT_REKEY_HOPS {
+                return Err(crate::errors::McpError::new(
+                    crate::errors::McpErrorKind::Connect,
+                    format!("MCP server {name} kept re-keying its credentials during the reconnect ({hop} times in a row); run /mcp reconnect {name} again."),
+                )
+                .into());
+            }
+            self.resync_current_config().await?;
+            // senpi#7653: a server removed from the config while it reconnected has nothing left to reconnect.
+            connection = self.connections.get(name).cloned().ok_or_else(|| {
+                crate::errors::McpError::new(
+                    crate::errors::McpErrorKind::Connect,
+                    format!(
+                        "MCP server {name} is no longer configured; there is nothing to reconnect."
+                    ),
+                )
+            })?;
+        }
+    }
+    /// The connection `name` maps to now (upstream `#entryForName`).
+    fn current_connection(&self, name: &str) -> Result<McpSessionConnection, McpServiceError> {
+        self.connections.get(name).cloned().ok_or_else(|| {
             crate::errors::McpError::new(
                 crate::errors::McpErrorKind::Connect,
                 format!("Unknown MCP server: {name}"),
             )
-        })?;
-        if let Some(shared) = &connection.shared {
-            shared.renew().await?;
-        } else if let Some(reconnect) = &connection.reconnect {
-            reconnect.reconnect_now().await?;
-        }
-        Ok(())
+            .into()
+        })
     }
     /// Upstream `getAuthTarget`: what `/mcp auth*` needs for a configured server.
     pub fn auth_target(&self, name: &str) -> Option<McpAuthTarget> {
@@ -1447,6 +1554,59 @@ impl McpService {
         self.connections
             .get(name)
             .filter(|connection| (connection.credentials_current)())
+    }
+    /// Upstream `onServerStateChanged` (senpi#8310): subscribe to every server connection's state
+    /// transitions. A connection's first transition is reported: the listener is wired when the
+    /// connection is registered, before its first connect starts. Read `get_connection(name)` in the
+    /// same tick as subscribing to observe a connection with no transition still to come.
+    pub fn on_server_state_changed(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::connection::ServerConnectionStateChangedEvent>
+    {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut listeners = self
+            .server_state_listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        listeners.retain(|sender| !sender.is_closed());
+        listeners.push(sender);
+        receiver
+    }
+    /// The raced attach-time connect's outcome (senpi#8310): resolves once the connection is
+    /// `connected`, and rejects with the connection's own error on a terminal state. Resolves on the
+    /// connect's outcome, never on a clock; the caller bounds the wait with its own timeout.
+    pub async fn await_connected(&self, name: &str) -> Result<(), String> {
+        let mut changes = self.on_server_state_changed();
+        loop {
+            if let Some(connection) = self.get_connection(name) {
+                let entry = connection.entry.lock().await;
+                let state = entry.connection.state();
+                if state == crate::connection::ServerConnectionState::Connected {
+                    return Ok(());
+                }
+                // Upstream TERMINAL_CONNECTION_STATES: states a connection does not leave without a new attach or a
+                // manual reconnect. The enum has no Failed/Error variant; Degraded reconnects on a schedule.
+                if matches!(
+                    state,
+                    crate::connection::ServerConnectionState::Disabled
+                        | crate::connection::ServerConnectionState::Suspended
+                        | crate::connection::ServerConnectionState::NeedsAuth
+                        | crate::connection::ServerConnectionState::NeedsClientRegistration
+                ) {
+                    let detail = entry
+                        .connection
+                        .last_error()
+                        .map(|error| error.to_string())
+                        .unwrap_or_else(|| "no error".to_string());
+                    return Err(format!("MCP server {name} ended {state:?}: {detail}"));
+                }
+            } else if !self.connections.contains_key(name) {
+                return Err(format!("MCP server {name} ended without a connection"));
+            }
+            if changes.recv().await.is_none() {
+                return Err(format!("MCP server {name} ended without a connection"));
+            }
+        }
     }
     /// Upstream `#serverSnapshot`: a stale-credential connection is hidden; a server whose references failed is
     /// degraded with the reference error; a `needs_auth` connection whose credential identity is gone reports
@@ -1747,6 +1907,7 @@ impl McpService {
     }
     pub async fn dispose(&mut self) -> Result<(), McpServiceError> {
         self.binding.release();
+        reject_server_state_waiters(&self.server_state_listeners);
         let connections = std::mem::take(&mut self.connections);
         // Mirrors upstream `await Promise.all(entries.map(disposeEntryConnection))`: every dispose runs to completion, first error wins.
         let results =
@@ -1757,6 +1918,18 @@ impl McpService {
         for result in results {
             result?;
         }
+        // senpi#7271 (service.ts `whenAttachSettled`): disposal waits for the startup continuations still in flight,
+        // within the disposal deadline; the wait is abandoned, not skipped, when the deadline passes. The registrations
+        // those continuations queue first take this service's lock, which disposal holds (index.rs disposes under it), so
+        // waiting for them could only spend the deadline; they run once disposal returns.
+        let deadline = std::time::Duration::from_millis(
+            crate::startup_race::resolve_mcp_deferred_dispose_timeout_ms(
+                self.session_env
+                    .get(crate::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV)
+                    .map(String::as_str),
+            ),
+        );
+        self.deferred.wait(deadline).await;
         self.output_artifacts.cleanup()?;
         self.config = None;
         self.agent_dir = None;

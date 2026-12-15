@@ -1048,11 +1048,16 @@ fn run() -> Result<i32, String> {
     // MIT profile: first-run setup prompts before the first interactive session on a terminal.
     #[cfg(not(feature = "omo"))]
     maho_cli::cli::first_run::first_run_gate(&parsed);
+    // senpi#7494: the OSC 7577 token is read and removed here, on the single-threaded entry thread and before the
+    // runtime, `AgentSession`, or any child exists. Doing it inside the interactive loop would race `getenv`/spawn on
+    // a multithreaded process and would leave children spawned earlier holding the token; only interactive mode can
+    // write the report, so non-interactive runs just lose it from their environment.
+    let resume_token = maho_tui::program_resume_reporter::take_program_resume_token();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(maho_cli::cli::runtime::run(parsed));
+    let result = runtime.block_on(maho_cli::cli::runtime::run(parsed, resume_token));
     // senpi returns as soon as `dispose()` resolves; Rust's `Runtime::drop` waits forever for
     // `spawn_blocking` closures, so a memory settle save that outlived its deadline kept mhc alive
     // after the TUI had already stopped and printed its resume hint. Bound that wait here.
