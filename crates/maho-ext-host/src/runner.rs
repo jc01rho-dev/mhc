@@ -1016,7 +1016,7 @@ struct LiveBindings {
 }
 pub type RuntimeFactory =
     Arc<dyn Fn(ExtensionContext) -> ExtensionFuture<'static, ExtensionRunner> + Send + Sync>;
-pub type RpcReplayReceiver = Arc<dyn Fn(&str, &JsonValue) + Send + Sync>;
+pub type RpcReplayReceiver = maho_ext_api::ExtensionRpcReplaySender;
 struct SharedExtension(Arc<dyn Extension>);
 impl Extension for SharedExtension {
     fn register(&self, api: &mut ExtensionApi) {
@@ -1028,7 +1028,8 @@ impl ExtensionRunner {
     /// new subscription gets it. The replay belongs to this one call; a bus listener must not keep a live
     /// client callback.
     pub fn replay_rpc_state(&self, receiver: RpcReplayReceiver) {
-        let slot = Arc::new(std::sync::Mutex::new(Some(receiver)));
+        let slot: maho_ext_api::ExtensionRpcReplaySlot =
+            Arc::new(std::sync::Mutex::new(Some(receiver)));
         let reply = std::sync::Arc::clone(&slot);
         self.events
             .emit_native(maho_ext_api::EXTENSION_RPC_SUBSCRIBED_CHANNEL, &reply);

@@ -89,12 +89,12 @@ async fn decide_interrupt<F, Fut, G, GFut>(
     requested_turn_id: Option<&Value>,
     stops_background: bool,
     stop: F,
-    stop_background: G,
+    mut stop_background: G,
 ) -> InterruptOutcome
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
-    G: FnOnce(String) -> GFut,
+    G: FnMut(String) -> GFut,
     GFut: Future<Output = RunBackgroundStopOutcome>,
 {
     let nothing = || stops_background.then(RunBackgroundStopOutcome::default);
@@ -122,10 +122,27 @@ where
             background: None,
         };
     }
-    // senpi#7986: the turn's jobs are taken before its abort begins - the abort also ends the eval cells the turn
-    // detached, and a cell it ended first would go unnamed in the answer. Both stops run at once.
-    let stop_background = stop_background(turn_id.clone());
-    let (background, ()) = tokio::join!(stop_background, stop());
+    // senpi#7986: take and stop the turn's jobs concurrently with `stop()` so eval cells the turn's
+    // own abort would end are still named, then run a post-stop pass so any job registered between
+    // the initial take and abort settling is stopped and named too.
+    let (mut background, ()) = tokio::join!(stop_background(turn_id.clone()), stop());
+    let late = stop_background(turn_id.clone()).await;
+    for job in late.stopped {
+        if !background
+            .stopped
+            .iter()
+            .any(|existing| existing.kind == job.kind && existing.id == job.id)
+        {
+            background.stopped.push(job);
+        }
+    }
+    for failure in late.failed {
+        if !background.failed.iter().any(|existing| {
+            existing.job.kind == failure.job.kind && existing.job.id == failure.job.id
+        }) {
+            background.failed.push(failure);
+        }
+    }
     InterruptOutcome {
         interrupted: true,
         turn_id: Some(turn_id),
@@ -251,12 +268,12 @@ mod tests {
             },
         )
         .await;
-        // senpi#7986: the turn's jobs are taken before its abort begins (both stops run at once), so a cell the
-        // turn's own abort would end is still stopped and named.
-        assert_eq!(
-            log.lock().expect("log").first().map(String::as_str),
-            Some("background of 3")
-        );
+        // senpi#7986: the turn's jobs are taken before abort begins, the turn abort runs, and a
+        // post-stop pass catches any job registered while abort was in flight (deduplicated).
+        let events = log.lock().expect("log").clone();
+        assert_eq!(events.first().map(String::as_str), Some("background of 3"));
+        assert!(events.iter().any(|entry| entry == "turn"), "{events:?}");
+        assert_eq!(events.last().map(String::as_str), Some("background of 3"));
         assert_eq!(
             serde_json::to_value(&outcome).expect("wire"),
             json!({
@@ -270,31 +287,54 @@ mod tests {
         );
     }
 
-    /// senpi#7986 (7984-interrupt-names-turn-cells.test.ts): a detached eval cell is stopped and named even though
-    /// the turn's own abort would have ended (and released) it first.
+    /// senpi#7986 review: a job registered while turn abort is still running is caught by the
+    /// post-stop pass and merged alongside jobs captured before abort began.
     #[tokio::test]
-    async fn a_detached_eval_cell_is_stopped_and_named() {
+    async fn late_background_job_registered_during_abort_is_still_stopped_and_named() {
+        let pass = std::sync::atomic::AtomicUsize::new(0);
+        let pass = &pass;
         let outcome = decide_interrupt(
             true,
             "3".into(),
             None,
             true,
             || async {},
-            |_turn_id| async move {
-                RunBackgroundStopOutcome {
-                    stopped: vec![StoppedRunBackgroundJob {
-                        kind: RunBackgroundJobKind::EvalCell,
-                        id: "cell-1".into(),
-                        description: Some("watch the page".into()),
-                    }],
-                    failed: Vec::new(),
+            move |_turn_id| async move {
+                if pass.fetch_add(1, Ordering::SeqCst) == 0 {
+                    RunBackgroundStopOutcome {
+                        stopped: vec![StoppedRunBackgroundJob {
+                            kind: RunBackgroundJobKind::EvalCell,
+                            id: "cell-1".into(),
+                            description: Some("watch the page".into()),
+                        }],
+                        failed: Vec::new(),
+                    }
+                } else {
+                    RunBackgroundStopOutcome {
+                        stopped: vec![
+                            StoppedRunBackgroundJob {
+                                kind: RunBackgroundJobKind::EvalCell,
+                                id: "cell-1".into(),
+                                description: Some("watch the page".into()),
+                            },
+                            StoppedRunBackgroundJob {
+                                kind: RunBackgroundJobKind::Bash,
+                                id: "bash-late".into(),
+                                description: Some("late spawn".into()),
+                            },
+                        ],
+                        failed: Vec::new(),
+                    }
                 }
             },
         )
         .await;
         assert_eq!(
             serde_json::to_value(&outcome).expect("wire")["background"]["stopped"],
-            json!([{"kind": "eval_cell", "id": "cell-1", "description": "watch the page"}])
+            json!([
+                {"kind": "eval_cell", "id": "cell-1", "description": "watch the page"},
+                {"kind": "bash", "id": "bash-late", "description": "late spawn"}
+            ])
         );
     }
 

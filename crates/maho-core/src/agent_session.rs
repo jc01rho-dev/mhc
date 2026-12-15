@@ -21569,8 +21569,6 @@ impl AgentSession {
         }
     }
 
-    /// senpi `extensionRunner.onRpcEvent`: receive every `senpi:extension-rpc-event` the bound
-    /// runner publishes, across runner reloads, for the rest of this session's lifetime.
     /// senpi#7212 `AgentSession` replay: sends the bound extensions' current state to one receiver, as a new
     /// RPC subscription gets it (a client that attaches to an already open session).
     pub fn replay_extension_events(&self, receiver: ExtensionRpcEventListener) {
@@ -21579,6 +21577,8 @@ impl AgentSession {
         }
     }
 
+    /// senpi `extensionRunner.onRpcEvent`: receive every `senpi:extension-rpc-event` the bound
+    /// runner publishes, across runner reloads, for the rest of this session's lifetime.
     pub fn add_extension_rpc_event_listener(&self, listener: ExtensionRpcEventListener) {
         lock(&self.extension_rpc_event_listeners).push(listener);
     }

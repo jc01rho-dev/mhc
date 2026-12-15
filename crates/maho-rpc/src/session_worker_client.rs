@@ -1270,17 +1270,15 @@ impl SessionWorkerClient {
             && self.inner.accept_grant_response(id, connection.as_deref()) == Some(false)
         {
             // senpi#7290: the refusal is acknowledged with the answer frame's own id, as an in-process session does.
-            let frame_id = command
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            (self.inner.callbacks.output)(
-                crate::extension_ui_response::refused_extension_ui_response(
-                    frame_id,
-                    "grant_answer_refused",
-                ),
-                connection,
-            );
+            if let Some(frame_id) = command.get("id").and_then(Value::as_str) {
+                (self.inner.callbacks.output)(
+                    crate::extension_ui_response::refused_extension_ui_response(
+                        frame_id,
+                        "grant_answer_refused",
+                    ),
+                    connection,
+                );
+            }
             return Ok(());
         }
         let mut message =

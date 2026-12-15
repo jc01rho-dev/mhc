@@ -5166,6 +5166,7 @@ impl HostCore {
             && let Some(runtime) = runtime.as_ref()
         {
             let fanout = std::sync::Arc::clone(&self.fanout);
+            let writer = std::sync::Arc::clone(&self.default_writer);
             let replay_session_id = session_id.to_owned();
             let replay_connection = connection.to_owned();
             runtime
@@ -5174,11 +5175,29 @@ impl HostCore {
                     let record = serde_json::json!({
                         "type":"extension_event","name":name,"data":data, "sessionId":replay_session_id
                     });
-                    let enqueued = fanout
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .enqueue_for_attachment(&replay_session_id, &replay_connection, &record);
-                    let _enqueued = enqueued;
+                    let (enqueued, attached) = {
+                        let guard = fanout
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let attached = guard.attached_to(&replay_connection, &replay_session_id);
+                        let enqueued = guard.enqueue_for_attachment(
+                            &replay_session_id,
+                            &replay_connection,
+                            &record,
+                        );
+                        (enqueued, attached)
+                    };
+                    match enqueued {
+                        Ok(false) if attached => {
+                            let _ = writer.enqueue(&replay_session_id, record);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            eprintln!(
+                                "senpi rpc replay to {replay_connection} for {replay_session_id} failed: {error}"
+                            );
+                        }
+                    }
                 }));
         }
         let Some(runtime) = runtime else {

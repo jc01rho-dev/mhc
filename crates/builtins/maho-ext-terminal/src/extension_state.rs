@@ -244,18 +244,16 @@ pub fn monitor_state_payload(snapshot: &[MonitorSnapshotEntry]) -> Value {
     json!({"activeCount":snapshot.len(),"monitors":monitors})
 }
 
-fn replay_monitor_wake_state(snapshot: &[MonitorSnapshotEntry]) -> Value {
-    json!({"source":"terminal-monitors","activeCount":snapshot.len(),"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()})
-}
-
 /// The live backgrounds in start order (upstream `bundle.backgroundSnapshot()` without a bound bundle).
 pub fn background_snapshot_values(backgrounds: &Backgrounds) -> Vec<BackgroundSession> {
-    backgrounds
+    let mut items: Vec<BackgroundSession> = backgrounds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .cloned()
-        .collect()
+        .collect();
+    items.sort_by(|left, right| left.started_at_ms.total_cmp(&right.started_at_ms));
+    items
 }
 
 fn background_wake_state(items: &[BackgroundSession]) -> Value {
@@ -267,6 +265,7 @@ fn background_wake_state(items: &[BackgroundSession]) -> Value {
 pub fn replay_terminal_state(
     monitors: &[MonitorSnapshotEntry],
     backgrounds: &[BackgroundSession],
+    durable: bool,
 ) -> Vec<(String, Value)> {
     vec![
         (
@@ -275,7 +274,7 @@ pub fn replay_terminal_state(
         ),
         (
             crate::shared::WAKE_SOURCE_STATE_EVENT.to_owned(),
-            replay_monitor_wake_state(monitors),
+            monitor_wake_state(monitors, durable),
         ),
         (
             crate::shared::WAKE_SOURCE_STATE_EVENT.to_owned(),

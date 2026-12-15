@@ -286,6 +286,10 @@ impl SessionEventFanout {
         }
         Ok(None)
     }
+    /// Whether `connection` is currently attached to `session_id`.
+    pub fn attached_to(&self, connection: &str, session_id: &str) -> bool {
+        self.targets.attached_to(connection, session_id)
+    }
     /// Queue one session record for a single attached connection, outside the session's stream (senpi#7212
     /// `enqueueForAttachment`): it is neither retained for later attachments nor delivered to the session's
     /// other connections.
@@ -1778,5 +1782,48 @@ mod tests {
         assert!(!fanout.is_registered("presenter"));
         assert!(fanout.grants_for_connection("presenter").is_empty());
         assert!(fanout.attached_connections("s1").is_empty());
+    }
+
+    /// senpi#7212 review (MEDIUM 3): `enqueue_for_attachment` returns `Ok(false)` for an
+    /// unattached connection and delivers replay records only to the attaching connection.
+    #[tokio::test]
+    async fn enqueue_for_attachment_delivers_only_to_target_attached_connection() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut fanout = SessionEventFanout::default();
+        let (w1, r1) = tokio::io::duplex(4096);
+        let (w2, mut r2) = tokio::io::duplex(4096);
+        fanout.register("c1", test_actor(w1));
+        fanout.register("c2", test_actor(w2));
+        let replay = json!({
+            "type": "extension_event",
+            "name": "terminal_monitor_state",
+            "sessionId": "s1"
+        });
+        assert!(!fanout.attached_to("c1", "s1"));
+        assert!(!fanout.enqueue_for_attachment("s1", "c1", &replay).unwrap());
+        fanout.attach("c1", "s1", 0.0).unwrap();
+        fanout.attach("c2", "s1", 0.0).unwrap();
+        assert!(fanout.attached_to("c1", "s1"));
+        assert!(fanout.enqueue_for_attachment("s1", "c1", &replay).unwrap());
+        let mut line = String::new();
+        let mut reader1 = BufReader::new(r1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader1.read_line(&mut line),
+        )
+        .await
+        .expect("c1 replay timely")
+        .expect("c1 read");
+        assert!(
+            line.contains("terminal_monitor_state"),
+            "c1 should receive replay: {line:?}"
+        );
+        let mut buf2 = [0u8; 64];
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), r2.read(&mut buf2),)
+                .await
+                .is_err(),
+            "c2 must not receive c1's replay"
+        );
     }
 }
