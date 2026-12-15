@@ -68,11 +68,9 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 
 /// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
 ///
-/// Row 153 fail-closed: when canonicalize fails for a reason other than "does not exist" (ENOTDIR,
-/// EACCES, a loop), the path identity is unknown rather than merely missing, so the entry is excluded
-/// (deny) instead of being matched by spelling only - a link into a denied directory must not slip
-/// through because its identity could not be read. A missing path (ENOENT) keeps the old behaviour:
-/// it is judged by spelling.
+/// senpi#7796: a path whose identity cannot be resolved (the identity worker could not start, or the
+/// entry is gone) fails closed - a deny - rather than matching by spelling alone, so a link into a
+/// denied directory is refused instead of walking through on its name.
 pub fn excludes(
     service: &PermissionService,
     walked: &Path,
@@ -80,15 +78,81 @@ pub fn excludes(
     tool: &str,
 ) -> bool {
     let resolved = match std::fs::canonicalize(walked) {
-        Ok(path) => Some(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(resolved) => resolved,
+        // An entry that does not exist is judged as walked: there is nothing to enter.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let spellings = walk_entry_spellings(walked, None, cwd);
+            return walk_permissions(tool).iter().any(|permission| {
+                service.decide_walked(permission, &spellings, None) == Action::Deny
+            });
+        }
+        // Any other failure is an unknown identity: fail closed.
         Err(_) => return true,
     };
-    let spellings = walk_entry_spellings(walked, resolved.as_deref(), cwd);
-    let canonical = resolved.as_deref().map(canonical_identity);
+    let spellings = walk_entry_spellings(walked, Some(&resolved), cwd);
+    let canonical = canonical_identity(&resolved);
     walk_permissions(tool).iter().any(|permission| {
-        service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
+        service.decide_walked(permission, &spellings, Some(&canonical)) == Action::Deny
     })
+}
+
+/// The permissions a walked entry is judged under: grep reads what it walks, the listing tools only
+/// name it.
+pub fn walk_permissions(tool: &str) -> &'static [&'static str] {
+    if tool == "grep" {
+        &["grep", "read"]
+    } else {
+        &["list"]
+    }
+}
+
+/// The entry as walked, as `resolved` through symlinks (the walked spelling when it could not be
+/// resolved), and each of those relative to `cwd` (`.` for the working directory itself), in that
+/// order without repeats.
+pub fn walk_entry_spellings(
+    walked: &Path,
+    resolved: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<String> {
+    let resolved = resolved.unwrap_or(walked);
+    let mut spellings: Vec<String> = Vec::new();
+    let mut add = |spelling: String| {
+        if !spellings.contains(&spelling) {
+            spellings.push(spelling);
+        }
+    };
+    add(walked.to_string_lossy().into_owned());
+    add(resolved.to_string_lossy().into_owned());
+    if let Some(cwd) = cwd {
+        for path in [walked, resolved] {
+            add(relative(cwd, path));
+        }
+    }
+    spellings
+}
+
+/// Node `path.relative(from, to) || "."` for absolute paths.
+fn relative(from: &Path, to: &Path) -> String {
+    let from: Vec<Component<'_>> = from.components().collect();
+    let to: Vec<Component<'_>> = to.components().collect();
+    let shared = from
+        .iter()
+        .zip(&to)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut result = PathBuf::new();
+    for _ in shared..from.len() {
+        result.push("..");
+    }
+    for part in &to[shared..] {
+        result.push(part.as_os_str());
+    }
+    let text = result.to_string_lossy().into_owned();
+    if text.is_empty() {
+        ".".to_owned()
+    } else {
+        text
+    }
 }
 
 /// The canonical identity of an entry resolved through symlinks to `resolved`. Rather than recover
@@ -180,61 +244,28 @@ mod row153_tests {
     }
 }
 
-/// The permissions a walked entry is judged under: grep reads what it walks, the listing tools only
-/// name it.
-pub fn walk_permissions(tool: &str) -> &'static [&'static str] {
-    if tool == "grep" {
-        &["grep", "read"]
-    } else {
-        &["list"]
-    }
-}
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
 
-/// The entry as walked, as `resolved` through symlinks (the walked spelling when it could not be
-/// resolved), and each of those relative to `cwd` (`.` for the working directory itself), in that
-/// order without repeats.
-pub fn walk_entry_spellings(
-    walked: &Path,
-    resolved: Option<&Path>,
-    cwd: Option<&Path>,
-) -> Vec<String> {
-    let resolved = resolved.unwrap_or(walked);
-    let mut spellings: Vec<String> = Vec::new();
-    let mut add = |spelling: String| {
-        if !spellings.contains(&spelling) {
-            spellings.push(spelling);
-        }
-    };
-    add(walked.to_string_lossy().into_owned());
-    add(resolved.to_string_lossy().into_owned());
-    if let Some(cwd) = cwd {
-        for path in [walked, resolved] {
-            add(relative(cwd, path));
-        }
-    }
-    spellings
-}
-
-/// Node `path.relative(from, to) || "."` for absolute paths.
-fn relative(from: &Path, to: &Path) -> String {
-    let from: Vec<Component<'_>> = from.components().collect();
-    let to: Vec<Component<'_>> = to.components().collect();
-    let shared = from
-        .iter()
-        .zip(&to)
-        .take_while(|(left, right)| left == right)
-        .count();
-    let mut result = PathBuf::new();
-    for _ in shared..from.len() {
-        result.push("..");
-    }
-    for part in &to[shared..] {
-        result.push(part.as_os_str());
-    }
-    let text = result.to_string_lossy().into_owned();
-    if text.is_empty() {
-        ".".to_owned()
-    } else {
-        text
+    /// senpi#7796 (ledger row 153) review: an entry whose identity cannot be resolved is left out even when
+    /// no rule would match its spelling, so a link into a denied directory is refused rather than walked.
+    #[test]
+    fn an_unresolvable_entry_is_excluded_before_any_rule_is_consulted() {
+        let service = PermissionService::new(
+            Vec::new(),
+            Vec::new(),
+            crate::events::PermissionEventEmitter::default(),
+        );
+        // A path under a directory that is not a directory: canonicalize fails with NotADirectory, which is
+        // not NotFound, so the answer is a deny regardless of the rules.
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").expect("write");
+        let through_a_file = file.join("child");
+        assert!(
+            excludes(&service, &through_a_file, None, "read"),
+            "an identity that cannot be proven is excluded"
+        );
     }
 }

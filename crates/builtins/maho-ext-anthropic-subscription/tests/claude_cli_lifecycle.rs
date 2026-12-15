@@ -220,6 +220,18 @@ async fn add_account_commits_cli_slot_before_the_connection_probe() {
             .join("login")
             .is_file()
     );
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .dir(slot["dirId"].as_str().expect("dir ID"))
+                .join(".senpi-account.json"),
+        )
+        .expect("owner record"),
+    )
+    .expect("owner record json");
+    assert_eq!(record["name"], slot["name"]);
+    assert_eq!(record["signedInAt"], slot["signedInAt"]);
+    assert!(record["signedInAt"].is_u64());
 }
 
 #[tokio::test]

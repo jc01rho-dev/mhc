@@ -1,4 +1,5 @@
 //! Native deferred-tool discovery.
+pub mod activation_history;
 pub mod engine;
 pub mod index;
 pub mod native_search;

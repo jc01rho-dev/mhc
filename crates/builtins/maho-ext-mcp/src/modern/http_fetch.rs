@@ -51,6 +51,12 @@ pub async fn modern_http_fetch(
             strip_protocol_headers(&mut merged);
             merged.extend(request.headers.clone());
             merged.retain(|name, _| !name.eq_ignore_ascii_case("mcp-session-id"));
+            if !merged
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("content-type"))
+            {
+                merged.insert("Content-Type".into(), "application/json".into());
+            }
             let mut builder = client
                 .post(url.clone())
                 .timeout(timeout)
@@ -105,6 +111,10 @@ pub async fn modern_http_fetch(
         }
     };
     let (response, www) = send(false).await?;
+    // senpi#7875: a 401/403 names where this deployment publishes its metadata; the next sign-in reads it there.
+    if matches!(response.status, 401 | 403) {
+        crate::auth::oauth::record_challenge(url.as_str(), www.as_deref());
+    }
     if authorize_resend && auth.is_some() && (response.status == 401 || response.status == 403) {
         let insufficient = www
             .as_deref()

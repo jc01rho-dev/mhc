@@ -65,6 +65,7 @@ impl Extension for OmoWish {
             }),
             ExtensionHandlerOptions {
                 preview_safe: true,
+                policy_safe: false,
                 mutates_messages: None,
                 tools: None,
             },
