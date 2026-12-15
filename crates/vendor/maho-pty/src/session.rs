@@ -1,5 +1,5 @@
 use crate::session_input::PtyInput;
-use crate::session_threads::{spawn_reader, spawn_timeout, TimeoutGuard};
+use crate::session_threads::{TimeoutGuard, TimeoutKillHook, spawn_reader, spawn_timeout};
 use crate::signals::{kill_signal, process_group, send_signal, signal_signal};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::fmt::{Display, Formatter};
@@ -128,9 +128,14 @@ pub struct PtySession {
 }
 
 impl PtySession {
-    pub fn start(
+    pub fn start(opts: PtySessionOptions, on_chunk: impl FnMut(&[u8]) + Send + 'static) -> PtyResult<Self> {
+        Self::start_with_timeout_hook(opts, on_chunk, None)
+    }
+
+    pub fn start_with_timeout_hook(
         opts: PtySessionOptions,
         mut on_chunk: impl FnMut(&[u8]) + Send + 'static,
+        on_timeout_kill: Option<TimeoutKillHook>,
     ) -> PtyResult<Self> {
         let pty_system = portable_pty::native_pty_system();
         let pair = pty_system
@@ -229,8 +234,10 @@ impl PtySession {
                 Arc::clone(&finished),
                 Arc::clone(&cancelled),
                 Arc::clone(&timed_out),
+                pid,
                 process_group,
                 timeout_killer,
+                on_timeout_kill,
             )
         });
 
