@@ -1091,11 +1091,6 @@ mod supervisor_policy {
 
     /// Root of the isolated fixture a probe runs in; set only by [`run_isolated`].
     const PROBE_ROOT_ENV: &str = "MAHO_HOST_RUNTIME_PROBE_ROOT";
-    const PROBE_STACK_ENV: &str = "RUST_MIN_STACK";
-    const PROBE_STACK_BYTES: &str = "16777216";
-    // Stack the probe's test thread gets. The mount chain in a policy probe runs close to the default
-    // test-thread stack, so a small change elsewhere in the tree tips it into a stack overflow; the
-    // assertion is unchanged, the child just gets room.
 
     /// Stack the probe's test thread gets. The mount chain in a policy probe runs close to the
     /// default test-thread stack, so a small change elsewhere in the tree tips it into a stack
