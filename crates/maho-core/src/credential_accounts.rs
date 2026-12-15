@@ -1384,6 +1384,7 @@ mod tests {
                 last_success_at: None,
                 credential_revision: None,
                 lease: None,
+                refused_grant: false,
             })
         })
         .await
@@ -1450,6 +1451,7 @@ mod tests {
                 last_success_at: None,
                 credential_revision: None,
                 lease: None,
+                refused_grant: false,
             })
         })
         .await
@@ -1507,6 +1509,7 @@ mod tests {
                 last_success_at: None,
                 credential_revision: None,
                 lease: None,
+                refused_grant: false,
             })
         })
         .await
@@ -1569,6 +1572,7 @@ mod tests {
                 last_success_at: None,
                 credential_revision: Some(revision),
                 lease: None,
+                refused_grant: false,
             })
         })
         .await
@@ -1621,6 +1625,7 @@ mod tests {
                     last_success_at: (name == "default").then_some(last_success_at),
                     credential_revision: Some(revision),
                     lease: None,
+                    refused_grant: false,
                 })
             })
             .await
@@ -1703,6 +1708,7 @@ mod tests {
                 last_success_at: None,
                 credential_revision: None,
                 lease: None,
+                refused_grant: false,
             })
         })
         .await

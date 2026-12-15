@@ -515,7 +515,12 @@ async fn begin_authorization_inner(
             query.append_pair("redirect_uri", redirect);
         }
         if let Some(scopes) = provider.effective_scopes() {
-            query.append_pair("scope", &scopes.join(" "));
+            // senpi#7855 (D-10): an OpenID Connect style server issues a refresh token only with `offline_access`,
+            // and only when it lists the scope itself.
+            let scope = authorization_scope_for(&scopes, &info.authorization_server_metadata);
+            if let Some(scope) = scope {
+                query.append_pair("scope", &scope);
+            }
         }
     }
     provider
@@ -840,4 +845,74 @@ pub fn is_rejected_authorization_code(message: &str) -> bool {
     message.contains("authorization code invalid")
         || (message.contains("authorization code") && message.contains("used"))
         || message.contains("pkce verification failed")
+}
+
+/// The `scope` query value for an interactive authorization request (senpi#7855, D-10): configured/effective
+/// scopes plus `offline_access` only when the authorization server advertises it for a refresh-token grant.
+fn authorization_scope_for(
+    scopes: &[String],
+    authorization_server_metadata: &Value,
+) -> Option<String> {
+    crate::auth::scope::select_authorization_scope(&crate::auth::scope::AuthorizationScopeInput {
+        scopes_supported: Some(scopes),
+        authorization_server_scopes: crate::auth::scope::scopes_supported(
+            authorization_server_metadata,
+        ),
+        refresh_token_grant: true,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scopes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|scope| (*scope).to_owned()).collect()
+    }
+
+    /// senpi#7855 (row 74): the authorization request asks for `offline_access` only when the server offers it,
+    /// so an OpenID Connect style server can issue refresh tokens; the chosen scope is what begin_authorization
+    /// writes into the URL.
+    #[test]
+    fn the_authorization_scope_requests_offline_access_when_the_server_offers_it() {
+        let offering = serde_json::json!({
+            "scopes_supported": ["openid", "offline_access", "profile"]
+        });
+        assert_eq!(
+            authorization_scope_for(&scopes(&["mcp"]), &offering).as_deref(),
+            Some("mcp offline_access")
+        );
+        // Server does not offer offline_access: scope is sent unchanged.
+        let no_offline = serde_json::json!({
+            "scopes_supported": ["openid", "profile"]
+        });
+        assert_eq!(
+            authorization_scope_for(&scopes(&["mcp"]), &no_offline).as_deref(),
+            Some("mcp")
+        );
+        // No scope to send means no scope parameter at all (never send offline_access alone).
+        assert_eq!(authorization_scope_for(&[], &offering), None);
+    }
+
+    /// The selected scope is written into the authorization URL's `scope` query parameter.
+    #[test]
+    fn the_authorization_url_carries_the_selected_scope() {
+        let offering = serde_json::json!({
+            "scopes_supported": ["openid", "offline_access"]
+        });
+        let scope = authorization_scope_for(&scopes(&["mcp"]), &offering).expect("scope");
+        let mut url = url::Url::parse("https://auth.example.test/authorize").expect("url");
+        url.query_pairs_mut().append_pair("scope", &scope);
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == "scope" && v == "mcp offline_access"),
+            "{pairs:?}"
+        );
+    }
 }
