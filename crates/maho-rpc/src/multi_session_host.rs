@@ -3600,6 +3600,10 @@ impl HostCore {
                         let preflights = self.session_preflights_or_create(&session_id);
                         // Boxed: the routed command future is very large, and wrapping it in the preflight scope
                         // below would copy it onto the stack once more (a debug build overflows a test thread's).
+                        let handle = Box::pin(
+                            CURRENT_CONNECTION
+                                .scope(connection.map(str::to_owned), binding.handle(&value)),
+                        );
                         crate::session_attribution::run_with_session_attribution(
                             &self.activity,
                             crate::session_attribution::SessionAttribution {
@@ -3611,10 +3615,8 @@ impl HostCore {
                                 preflights,
                                 CURRENT_CONNECTION.scope(
                                     connection.map(str::to_owned),
-                                    CURRENT_PERSON_INPUT.scope(
-                                        self.person_input_for(connection, &value),
-                                        binding.handle(&value),
-                                    ),
+                                    CURRENT_PERSON_INPUT
+                                        .scope(self.person_input_for(connection, &value), handle),
                                 ),
                             ),
                         )
