@@ -202,6 +202,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
             let events = start_events.clone();
             let attach_publisher = start_publisher.clone();
             let prompt_watcher_handle = start_prompt_watcher.clone();
+            // The async block below runs on every SessionStart, so the two prompt handles are cloned here rather
+            // than moved out of the `Fn` closure (which could only be consumed once).
+            let start_prompt_api = start_prompt_api.clone();
+            let start_prompt_registered = start_prompt_registered.clone();
             Box::pin(async move {
                 let env = std::env::vars().collect();
                 let mut service = service_handle.lock().await;

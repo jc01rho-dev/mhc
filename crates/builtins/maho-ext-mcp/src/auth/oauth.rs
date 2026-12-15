@@ -248,17 +248,8 @@ pub fn reset_discovery_cache() {
     locked(&DISCOVERY_INFLIGHT).clear();
     locked(&CHALLENGE_METADATA).clear();
 }
-/// A resource metadata URL a 401 challenge names is fetched as written, so it must not travel in the clear:
-/// https, or http on a loopback host (upstream `trustedMetadataUrl`).
-fn trusted_metadata_url(value: &str) -> bool {
-    url::Url::parse(value).is_ok_and(|url| {
-        url.scheme() == "https"
-            || (url.scheme() == "http"
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
-    })
-}
-/// The configured `oauth.authServerMetadataUrl` is trusted as written, so it must not travel in the clear:
-/// https, or http on a loopback host (upstream `trustedMetadataUrl`).
+/// A metadata URL (named by a 401 challenge or by the configured `oauth.authServerMetadataUrl`) is trusted as
+/// written, so it must not travel in the clear: https, or http on a loopback host (upstream `trustedMetadataUrl`).
 fn trusted_metadata_url(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|url| {
         url.scheme() == "https"
