@@ -428,8 +428,8 @@ pub struct TerminalRuntimeSession {
     screen: Arc<Mutex<Option<crate::screen::TerminalScreen>>>,
     final_screen: Arc<Mutex<Option<TerminalScreenSnapshot>>>,
     redaction: Option<Redaction>,
-    /// The descendants the last tree kill signalled, kept so an escalation still reaches those reparented since.
-    signalled_descendants: Option<crate::process_descendants::DescendantSnapshot>,
+    /// The descendants the last tree kill (or timeout kill) signalled, kept so an escalation still reaches those reparented since.
+    signalled_descendants: Arc<Mutex<Option<crate::process_descendants::DescendantSnapshot>>>,
 }
 
 impl TerminalRuntimeSession {
@@ -502,16 +502,67 @@ impl TerminalRuntimeSession {
                 );
             }
         };
-        let (session, waiter) =
-            if should_use_pipe_fallback(std::env::var("SENPI_PTY_FORCE_PIPE").ok().as_deref()) {
-                let mut session = PipeFallbackSession::start(&options, on_chunk)?;
-                let waiter = session.wait_in_background()?;
-                (TerminalSessionBackend::PipeFallback(session), waiter)
-            } else {
-                let mut session = PtySession::start(options, on_chunk)?;
-                let waiter = session.wait_in_background()?;
-                (TerminalSessionBackend::Native(session), waiter)
-            };
+        let signalled_descendants: Arc<
+            Mutex<Option<crate::process_descendants::DescendantSnapshot>>,
+        > = Arc::new(Mutex::new(None));
+        let (session, waiter) = if should_use_pipe_fallback(
+            std::env::var("SENPI_PTY_FORCE_PIPE").ok().as_deref(),
+        ) {
+            let mut session = PipeFallbackSession::start_with_timeout_descendants(
+                &options,
+                on_chunk,
+                Some(Arc::clone(&signalled_descendants)),
+            )?;
+            let waiter = session.wait_in_background()?;
+            (TerminalSessionBackend::PipeFallback(session), waiter)
+        } else {
+            // senpi#7863: capture descendants before the timeout's SIGKILL tears down the root
+            // shell, otherwise escaped children are reparented before the grace-expiry kill runs.
+            let timeout_hook: Option<maho_pty::TimeoutKillHook> = options.timeout.map(|_| {
+                    let timeout_descendants = Arc::clone(&signalled_descendants);
+                    let hook: maho_pty::TimeoutKillHook = Box::new(move |pid, kill_group| {
+                        let snapshot = match pid {
+                            Some(pid) if !cfg!(windows) => {
+                                crate::process_descendants::snapshot_descendants(
+                                    pid,
+                                    crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+                                )
+                            }
+                            _ => None,
+                        };
+                        kill_group();
+                        if let Some(snapshot) = snapshot {
+                            crate::process_descendants::signal_descendants(&snapshot, "SIGKILL");
+                            *timeout_descendants
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(snapshot);
+                        } else if !cfg!(windows)
+                            && let Some(pid) = pid
+                        {
+                            let earlier = timeout_descendants
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clone();
+                            if let Some(earlier) = earlier {
+                                crate::process_descendants::signal_surviving_descendants(
+                                    &earlier,
+                                    "SIGKILL",
+                                    crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+                                );
+                            } else {
+                                maho_ext_api::diagnostic(&format!(
+                                    "terminal: descendant snapshot unavailable for pid {pid}; signalled the process group only (SIGKILL)"
+                                ));
+                            }
+                        }
+                    });
+                    hook
+                });
+            let mut session = PtySession::start_with_timeout_hook(options, on_chunk, timeout_hook)?;
+            let waiter = session.wait_in_background()?;
+            (TerminalSessionBackend::Native(session), waiter)
+        };
         let started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
@@ -583,7 +634,7 @@ impl TerminalRuntimeSession {
             screen,
             final_screen,
             redaction,
-            signalled_descendants: None,
+            signalled_descendants,
         })
     }
 
@@ -817,7 +868,11 @@ impl TerminalRuntimeSession {
         if let Some(snapshot) = &snapshot {
             crate::process_descendants::signal_descendants(snapshot, signal);
         }
-        let earlier = self.signalled_descendants.take();
+        let earlier = self
+            .signalled_descendants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(earlier) = &earlier
             && Some(earlier) != snapshot.as_ref()
         {
@@ -828,15 +883,24 @@ impl TerminalRuntimeSession {
             );
         }
         if let Some(snapshot) = snapshot {
-            self.signalled_descendants = Some(snapshot);
+            *self
+                .signalled_descendants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
         } else if root_live {
-            if let Some(pid) = self.pid() {
+            if earlier.is_none()
+                && !cfg!(windows)
+                && let Some(pid) = self.pid()
+            {
                 maho_ext_api::diagnostic(&format!(
                     "terminal: descendant snapshot unavailable for pid {pid}; signalled the process group only ({signal})"
                 ));
             }
             // Keep the earlier snapshot so a later kill can still reach any of those descendants that survived.
-            self.signalled_descendants = earlier;
+            *self
+                .signalled_descendants
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = earlier;
         }
         result
     }
