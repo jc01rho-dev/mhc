@@ -1159,9 +1159,6 @@ pub struct SessionManager {
     resident_store: crate::session_resident_store::ResidentStringStore,
     resident_blobs_dir: Arc<Mutex<Option<String>>>,
     mirror_trimmed: bool,
-    /// Whether a load (set_session_file) folds the history before the latest compaction. Disabled for
-    /// reloads that exist to bring trimmed entries back into the resident mirror (e.g. set_leaf).
-    trim_at_load: bool,
     /// senpi `fullEntryCount`: non-header entries in the full history, kept across mirror trims.
     full_entry_count: usize,
     /// `full_entry_count` at the latest mirror trim: entries before it may be missing from the mirror.
@@ -1287,7 +1284,6 @@ impl SessionManager {
             resident_store,
             resident_blobs_dir,
             mirror_trimmed: false,
-            trim_at_load: true,
             full_entry_count: 0,
             trimmed_entry_count: 0,
             write_fence: crate::session_write_fence::SessionWriteFence::new(),
@@ -1754,18 +1750,22 @@ impl SessionManager {
         {
             return Ok(());
         }
-        // A reload exists to bring entries that a mirror trim dropped (e.g. a set_leaf onto a
-        // pre-compaction entry) back into the resident mirror, so the load must not trim again.
-        self.trim_at_load = false;
-        let result = self.set_session_file(&session_file, None);
-        self.trim_at_load = true;
-        result
+        self.set_session_file_inner(&session_file, None, false)
     }
 
     pub fn set_session_file(
         &mut self,
         session_file: &str,
         options: Option<NewSessionOptions>,
+    ) -> Result<(), String> {
+        self.set_session_file_inner(session_file, options, true)
+    }
+
+    fn set_session_file_inner(
+        &mut self,
+        session_file: &str,
+        options: Option<NewSessionOptions>,
+        trim_at_load: bool,
     ) -> Result<(), String> {
         self.owned_header_file = None;
         let session_file = resolve_moved_session_path(session_file);
@@ -1790,13 +1790,12 @@ impl SessionManager {
         self.session_file = Some(resolved_file);
         self.transcript_file.reset();
         self.mirror_trimmed = false;
-        self.trim_at_load = true;
         self.trimmed_entry_count = 0;
         self.resident_store.clear();
         let Some(current) = self.session_file.clone() else {
             return Ok(());
         };
-        let result = self.load_session_file(&current, options, recovery_cause);
+        let result = self.load_session_file(&current, options, recovery_cause, trim_at_load);
         if result.is_ok() {
             self.journal_replace();
         }
@@ -1808,6 +1807,7 @@ impl SessionManager {
         current: &str,
         options: Option<NewSessionOptions>,
         recovery_cause: crate::session_write_recovery::SessionRecoveryCause,
+        trim_at_load: bool,
     ) -> Result<(), String> {
         let current = current.to_owned();
         if Path::new(&current).exists() {
@@ -1899,7 +1899,9 @@ impl SessionManager {
             // whole-history read, so an open folds it into one stub-sized mirror now instead of keeping
             // every pre-compaction entry of a long session resident. The same trim a live compaction
             // applies, applied to the file's own last compaction.
-            self.trim_mirror_at_load();
+            if trim_at_load {
+                self.trim_mirror_at_load();
+            }
         } else {
             // A caller-chosen id (or the id the file name carries) is already held in the caller's own
             // records: the file has to answer to it now, or a reopen before the first reply would mint another.
@@ -1988,7 +1990,6 @@ impl SessionManager {
         self.verbatim_from_count = 0;
         self.invalidate_entries_cache();
         self.mirror_trimmed = false;
-        self.trim_at_load = true;
         self.trimmed_entry_count = 0;
         self.full_entry_count = 0;
         self.resident_store.clear();
@@ -2816,7 +2817,7 @@ impl SessionManager {
     /// entry until the next compaction happens. Only the newest compaction is honoured: the window it
     /// declares is what every later read uses, so an older one would only keep extra entries resident.
     fn trim_mirror_at_load(&mut self) {
-        if !self.persist || !self.flushed || self.mirror_trimmed || !self.trim_at_load {
+        if !self.persist || !self.flushed || self.mirror_trimmed {
             return;
         }
         let last_compaction = self
@@ -2868,29 +2869,53 @@ impl SessionManager {
                 .saturating_sub(self.verbatim_from_count),
         );
         if first_kept_index >= verbatim_start {
-            // The retained window now runs from the first kept entry to the end of the file, so its
-            // length (and thus the verbatim tail) includes the entries appended after the compaction.
             self.verbatim_from_count = self
                 .full_entry_count
-                .saturating_sub(self.file_entries.len().saturating_sub(first_kept_index));
+                .saturating_sub(self.file_entries.len() - first_kept_index);
         }
         let header = self
             .file_entries
             .iter()
             .find(|entry| entry_type(entry) == "session")
             .cloned();
-        let mut retained: Vec<Value> = crate::session_loaded_tail::retained_before_window(
+        let mut retained_before: Vec<Value> = crate::session_loaded_tail::retained_before_window(
             &self.file_entries[..first_kept_index],
             &branch_id_refs,
         )
         .into_iter()
         .cloned()
-        .chain(self.file_entries[first_kept_index..].iter().cloned())
         .collect();
         let mut parent_id = Value::Null;
-        for entry in &mut retained {
+        let mut kept_ids = std::collections::HashSet::new();
+        for entry in &mut retained_before {
             entry["parentId"] = parent_id;
-            parent_id = entry.get("id").cloned().unwrap_or(Value::Null);
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                kept_ids.insert(id.to_owned());
+                parent_id = Value::String(id.to_owned());
+            } else {
+                parent_id = Value::Null;
+            }
+        }
+        let mut retained = retained_before;
+        for (offset, mut entry) in self.file_entries[first_kept_index..]
+            .iter()
+            .cloned()
+            .enumerate()
+        {
+            let parent_dropped = entry
+                .get("parentId")
+                .and_then(Value::as_str)
+                .is_some_and(|pid| !kept_ids.contains(pid));
+            if offset == 0 || parent_dropped {
+                entry["parentId"] = parent_id.clone();
+            }
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                kept_ids.insert(id.to_owned());
+                parent_id = Value::String(id.to_owned());
+            } else {
+                parent_id = Value::Null;
+            }
+            retained.push(entry);
         }
         self.resident_store.spill_resident();
         self.mirror_trimmed = true;
@@ -6304,7 +6329,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
         let mut writer = SessionManager::create(&dir, Some(&dir), None);
-        writer.persist_header_now().expect("persist header");
+        writer.persist_header_now().expect("persist");
         for turn in 0..20 {
             writer.append_message(
                 json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
@@ -6352,7 +6377,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
         let mut writer = SessionManager::create(&dir, Some(&dir), None);
-        writer.persist_header_now().expect("persist header");
+        writer.persist_header_now().expect("persist");
         for turn in 0..5 {
             writer.append_message(
                 json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
