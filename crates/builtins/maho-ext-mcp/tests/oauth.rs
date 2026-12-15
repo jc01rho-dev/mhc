@@ -541,3 +541,137 @@ async fn a_token_endpoint_that_never_answers_fails_transiently_within_the_bound(
         Some("fixture-refresh")
     );
 }
+
+#[tokio::test]
+async fn a_non_forced_refresh_in_flight_hands_back_a_rejected_token_then_refreshes_once() {
+    use maho_ext_mcp::auth::{oauth_provider::McpOAuthProvider, token_store::McpTokenStore};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::{Semaphore, mpsc};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let observed = hits.clone();
+    let gate = Arc::new(Semaphore::new(0));
+    let gate_handler = gate.clone();
+    let (entered, mut requests) = mpsc::unbounded_channel::<()>();
+    let entered_handler = entered.clone();
+
+    let app = axum::Router::new().route(
+        "/token",
+        axum::routing::post(move || {
+            let hits = observed.clone();
+            let gate = gate_handler.clone();
+            let entered = entered_handler.clone();
+            async move {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                entered.send(()).unwrap();
+                gate.acquire().await.unwrap().forget();
+                let body = if n == 0 {
+                    json!({"access_token":"fixture-stale","refresh_token":"fixture-next","token_type":"Bearer","expires_in":3600})
+                } else {
+                    json!({"access_token":"fixture-fresh","refresh_token":"fixture-next","token_type":"Bearer","expires_in":3600})
+                };
+                (axum::http::StatusCode::OK, axum::Json(body))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (shutdown, closed) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = closed.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let store = McpTokenStore::new(root.path(), "joined", &base);
+    store
+        .write(McpStoredAuth {
+            access_token: Some("fixture-old".into()),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_at: Some(0.0),
+            issuer: Some(base.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let info = OAuthServerInfo {
+        authorization_server_url: base.clone(),
+        authorization_server_metadata: json!({"issuer":base.clone(),"token_endpoint":format!("{base}/token")}),
+        resource_metadata: serde_json::Value::Null,
+    };
+
+    let make_manager = || {
+        let store = McpTokenStore::new(root.path(), "joined", &base);
+        let mut provider = McpOAuthProvider::new(store);
+        provider.client_id = Some("fixture-client".into());
+        provider.require_https = false;
+        let info = info.clone();
+        let discover: DiscoverFn = Arc::new(move |_| {
+            let info = info.clone();
+            Box::pin(async move { Ok(info) })
+        });
+        McpRefreshManager::new_with_options(
+            Arc::new(provider),
+            reqwest::Client::new(),
+            RefreshManagerOptions {
+                discover: Some(discover),
+                ..Default::default()
+            },
+        )
+    };
+
+    let first = Arc::new(make_manager());
+    let second = Arc::new(make_manager());
+
+    // A non-forced refresh() for token A is started and kept in flight.
+    let owner = tokio::spawn({
+        let first = first.clone();
+        async move { first.refresh().await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // refresh_rejected(A) joins it for the same URL while that refresh is in flight.
+    let joined = tokio::spawn({
+        let second = second.clone();
+        async move { second.refresh_rejected("fixture-stale").await }
+    });
+
+    // Let the owner finish, handing back the rejected token A.
+    gate.add_permits(1);
+    let owner_result = tokio::time::timeout(std::time::Duration::from_secs(5), owner)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner_result.access_token, "fixture-stale");
+
+    // The joiner must not accept A: it re-runs one forced refresh under the lock.
+    tokio::time::timeout(std::time::Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    gate.add_permits(1);
+    let joined_result = tokio::time::timeout(std::time::Duration::from_secs(5), joined)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_ne!(joined_result.access_token, "fixture-stale");
+    assert_eq!(joined_result.access_token, "fixture-fresh");
+    // Exactly one more token request (no duplicate forced refresh).
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(!is_refresh_in_progress(&base));
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+}
