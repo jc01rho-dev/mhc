@@ -33,7 +33,31 @@ fn evaluate_with(
     rulesets: &[&[Rule]],
     external: Option<&ExternalPathMatcher<'_>>,
 ) -> Rule {
-    evaluate_last_match(permission, patterns, rulesets, external).unwrap_or_else(|| Rule {
+    let matched = evaluate_last_match(permission, patterns, rulesets, external);
+    // When the path-identity worker was unavailable, identity-based deny rules could not be checked:
+    // fail closed to Deny if any deny rule exists for this permission, and never return Allow.
+    if external.is_some_and(ExternalPathMatcher::worker_unavailable) {
+        if let Some(rule) = matched.as_ref().filter(|rule| rule.action == Action::Deny) {
+            return rule.clone();
+        }
+        if let Some(deny) = rulesets
+            .iter()
+            .rev()
+            .flat_map(|rules| rules.iter().rev())
+            .find(|rule| {
+                rule.action == Action::Deny && wildcard::matches(permission, &rule.permission)
+            })
+        {
+            return deny.clone();
+        }
+        return Rule {
+            preset: false,
+            action: Action::Ask,
+            permission: permission.into(),
+            pattern: "*".into(),
+        };
+    }
+    matched.unwrap_or_else(|| Rule {
         preset: false,
         action: Action::Ask,
         permission: permission.into(),
@@ -67,4 +91,49 @@ fn matches_pattern(value: &str, pattern: &str) -> bool {
         || pattern
             .strip_suffix(" *")
             .is_some_and(|prefix| wildcard::matches(value, prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ext_rule(pattern: &str, action: Action) -> Rule {
+        Rule {
+            preset: false,
+            permission: "external_directory".into(),
+            pattern: pattern.into(),
+            action,
+        }
+    }
+
+    #[test]
+    fn worker_unavailable_fails_closed_to_deny_when_a_deny_rule_exists() {
+        let rules = [
+            ext_rule("/secret/*", Action::Deny),
+            ext_rule("*", Action::Allow),
+        ];
+        let matcher = create_external_path_matcher(false, None);
+        matcher.mark_worker_unavailable();
+        let decided = evaluate_with(
+            "external_directory",
+            &["/tmp/alias"],
+            &[&rules],
+            Some(&matcher),
+        );
+        assert_eq!(decided.action, Action::Deny);
+    }
+
+    #[test]
+    fn worker_unavailable_downgrades_allow_to_ask_without_deny_rules() {
+        let rules = [ext_rule("*", Action::Allow)];
+        let matcher = create_external_path_matcher(false, None);
+        matcher.mark_worker_unavailable();
+        let decided = evaluate_with(
+            "external_directory",
+            &["/tmp/alias"],
+            &[&rules],
+            Some(&matcher),
+        );
+        assert_eq!(decided.action, Action::Ask);
+    }
 }

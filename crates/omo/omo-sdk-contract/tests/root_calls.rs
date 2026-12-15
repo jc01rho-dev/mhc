@@ -447,3 +447,61 @@ fn a_custody_answer_is_the_closed_record_the_custody_slice_carries() {
     ));
     assert!(!answer_accepts("threads.nothing", &json!({})));
 }
+
+/// senpi#7891 (ledger row 76): `engine.models.list` accepts an optional boolean `available` filter
+/// and every answer row carries the required boolean `available` flag.
+#[test]
+fn engine_models_list_accepts_available_filter_and_requires_available_on_every_row() {
+    assert!(input_accepts("engine.models.list", &json!({})));
+    assert!(input_accepts(
+        "engine.models.list",
+        &json!({ "available": true })
+    ));
+    assert!(input_accepts(
+        "engine.models.list",
+        &json!({ "pattern": "claude", "available": false })
+    ));
+    assert!(!input_accepts(
+        "engine.models.list",
+        &json!({ "available": "true" })
+    ));
+    assert!(!input_accepts(
+        "engine.models.list",
+        &json!({ "available": 1 })
+    ));
+    assert!(answer_accepts(
+        "engine.models.list",
+        &json!([{
+            "provider": "openai",
+            "model": "gpt-5",
+            "context": 128000,
+            "max_out": 16384,
+            "thinking": true,
+            "images": true,
+            "available": true
+        }])
+    ));
+    assert!(!answer_accepts(
+        "engine.models.list",
+        &json!([{
+            "provider": "openai",
+            "model": "gpt-5",
+            "context": 128000,
+            "max_out": 16384,
+            "thinking": true,
+            "images": true
+        }])
+    ));
+    assert!(!answer_accepts(
+        "engine.models.list",
+        &json!([{
+            "provider": "openai",
+            "model": "gpt-5",
+            "context": 128000,
+            "max_out": 16384,
+            "thinking": true,
+            "images": true,
+            "available": "yes"
+        }])
+    ));
+}
