@@ -166,26 +166,4 @@ mod tests {
         assert!(!record.to_string().contains("Bearer t"), "{record}");
         assert!(record.get("baseUrl").is_none() && record.get("headers").is_none());
     }
-
-    /// The two very different things senpi spells `available` stay distinguishable: the listing's is a
-    /// catalog count, a model's is an auth flag.
-    #[test]
-    fn the_catalog_count_and_a_models_auth_flag_are_different_types() {
-        let listing = ModelListing {
-            load_error: None,
-            catalog_size: 3,
-            models: vec![ListedModel {
-                provider: "p".into(),
-                id: "m".into(),
-                context_window: 1,
-                max_tokens: 1,
-                reasoning: false,
-                images: false,
-                available: false,
-            }],
-        };
-        assert_eq!(listing.catalog_size, 3, "a count over the whole catalog");
-        assert!(!listing.models[0].available, "one model's auth flag");
-        assert_eq!(listing.models[0].to_json()["available"], json!(false));
-    }
 }

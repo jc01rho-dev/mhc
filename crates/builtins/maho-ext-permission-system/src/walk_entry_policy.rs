@@ -86,7 +86,13 @@ pub fn excludes(
         return true;
     }
     let spellings = walk_entry_spellings(walked, facts.canonical.as_deref(), cwd);
-    let canonical = facts.canonical.as_deref().map(canonical_identity);
+    let canonical = facts
+        .canonical
+        .as_deref()
+        .map(|resolved| CanonicalIdentity {
+            path: resolved.to_string_lossy().into_owned(),
+            folds_case: facts.folds_case,
+        });
     walk_permissions(tool).iter().any(|permission| {
         service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
     })
@@ -184,10 +190,21 @@ fn volume_folds_case(path: &Path) -> bool {
         if swapped == name {
             continue;
         }
-        let (Ok(identity), Ok(other)) = (
+        let (identity, other) = (
             lstat_identity(&ancestor.to_string_lossy()),
             lstat_identity(&parent.join(&swapped).to_string_lossy()),
-        ) else {
+        );
+        if let Err(ref error) = identity
+            && crate::path_facts::is_worker_unavailable(error)
+        {
+            return true;
+        }
+        if let Err(ref error) = other
+            && crate::path_facts::is_worker_unavailable(error)
+        {
+            return true;
+        }
+        let (Ok(identity), Ok(other)) = (identity, other) else {
             return false;
         };
         return identity == other;

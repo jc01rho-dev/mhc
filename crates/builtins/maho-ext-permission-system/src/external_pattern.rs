@@ -9,7 +9,7 @@
 
 use crate::wildcard;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     io,
     path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR, Path},
@@ -100,12 +100,25 @@ fn swap_case(name: &str) -> String {
     swapped
 }
 
-fn may_have_other_case(parent: &str, part: &str, identity: Identity) -> bool {
+fn may_have_other_case(
+    parent: &str,
+    part: &str,
+    identity: Identity,
+    worker_unavailable: &mut bool,
+) -> bool {
     let swapped = swap_case(part);
     if swapped == part {
         return false;
     }
-    lstat_identity(&join_sep(parent, &swapped)).is_ok_and(|other| other == identity)
+    match lstat_identity(&join_sep(parent, &swapped)) {
+        Ok(other) => other == identity,
+        Err(error) => {
+            if crate::path_facts::is_worker_unavailable(&error) {
+                *worker_unavailable = true;
+            }
+            false
+        }
+    }
 }
 
 /// Recover on-disk case without replacing any lexical ancestor with its symlink target.
@@ -117,8 +130,17 @@ pub(crate) fn canonical_path_case_with(
     value: &str,
     list: &mut dyn FnMut(&str) -> io::Result<Vec<String>>,
 ) -> String {
+    canonical_path_case_checked(value, list).0
+}
+
+/// Recover on-disk case and report whether the path-identity worker was unavailable, so callers
+/// fail closed rather than trusting the uncanonicalized spelling.
+pub(crate) fn canonical_path_case_checked(
+    value: &str,
+    list: &mut dyn FnMut(&str) -> io::Result<Vec<String>>,
+) -> (String, bool) {
     if !is_absolute(value) {
-        return value.to_owned();
+        return (value.to_owned(), false);
     }
     let root = root_of(value);
     let mut parts: Vec<String> = value[root.len()..]
@@ -127,14 +149,16 @@ pub(crate) fn canonical_path_case_with(
         .map(str::to_owned)
         .collect();
     let mut parent = root;
+    let mut worker_unavailable = false;
     for index in 0..parts.len() {
         let attempt = (|| -> io::Result<()> {
             let identity = lstat_identity(&join_sep(&parent, &parts[index]))?;
-            let entries = if may_have_other_case(&parent, &parts[index], identity) {
-                list(&parent)?
-            } else {
-                vec![parts[index].clone()]
-            };
+            let entries =
+                if may_have_other_case(&parent, &parts[index], identity, &mut worker_unavailable) {
+                    list(&parent)?
+                } else {
+                    vec![parts[index].clone()]
+                };
             if !entries.contains(&parts[index]) {
                 let mut spelling = None;
                 for entry in &entries {
@@ -152,17 +176,32 @@ pub(crate) fn canonical_path_case_with(
             }
             Ok(())
         })();
-        if attempt.is_err() {
+        if let Err(error) = attempt {
+            if crate::path_facts::is_worker_unavailable(&error) {
+                worker_unavailable = true;
+            }
             // Missing or unreadable components have no proven alternative spelling.
-            return join_sep(&parent, &parts[index..].join(MAIN_SEPARATOR_STR));
+            return (
+                join_sep(&parent, &parts[index..].join(MAIN_SEPARATOR_STR)),
+                worker_unavailable,
+            );
         }
         parent = join_sep(&parent, &parts[index]);
     }
-    parent
+    (parent, worker_unavailable)
 }
 
 /// Case aliases must name the same component, not merely symlinks to the same destination.
 pub fn same_lexical_path(left: &str, right: &str) -> bool {
+    let mut worker_unavailable = false;
+    same_lexical_path_checked(left, right, &mut worker_unavailable)
+}
+
+pub(crate) fn same_lexical_path_checked(
+    left: &str,
+    right: &str,
+    worker_unavailable: &mut bool,
+) -> bool {
     if left == right {
         return true;
     }
@@ -187,6 +226,16 @@ pub fn same_lexical_path(left: &str, right: &str) -> bool {
             "{right_root}{}",
             right_prefix.join(MAIN_SEPARATOR_STR)
         ));
+        if let Err(ref error) = a
+            && crate::path_facts::is_worker_unavailable(error)
+        {
+            *worker_unavailable = true;
+        }
+        if let Err(ref error) = b
+            && crate::path_facts::is_worker_unavailable(error)
+        {
+            *worker_unavailable = true;
+        }
         match (a, b) {
             (Ok(a), Ok(b)) if a == b => {}
             _ => return false,
@@ -201,6 +250,7 @@ pub struct ExternalPathMatcher<'a> {
     canonical_case: Option<&'a dyn Fn(&str) -> String>,
     resolved: RefCell<HashMap<String, String>>,
     identities: RefCell<HashMap<String, Result<Identity, io::ErrorKind>>>,
+    worker_unavailable: Cell<bool>,
 }
 
 pub fn create_external_path_matcher<'a>(
@@ -212,17 +262,36 @@ pub fn create_external_path_matcher<'a>(
         canonical_case,
         resolved: RefCell::default(),
         identities: RefCell::default(),
+        worker_unavailable: Cell::new(false),
     }
 }
 
 impl ExternalPathMatcher<'_> {
+    pub(crate) fn worker_unavailable(&self) -> bool {
+        self.worker_unavailable.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_worker_unavailable(&self) {
+        self.worker_unavailable.set(true);
+    }
+
     fn realpath(&self, value: &str) -> String {
         if let Some(result) = self.resolved.borrow().get(value) {
             return result.clone();
         }
         let result = if self.preserve_ancestry {
-            self.canonical_case
-                .map_or_else(|| canonical_path_case(value), |canonical| canonical(value))
+            match self.canonical_case {
+                Some(canonical) => canonical(value),
+                None => {
+                    let (path, unavailable) =
+                        canonical_path_case_checked(value, &mut list_directory);
+                    if unavailable {
+                        self.worker_unavailable.set(true);
+                    }
+                    path
+                }
+            }
         } else {
             crate::external_dir::resolve_without_open(Path::new(value))
                 .to_string_lossy()
@@ -239,6 +308,9 @@ impl ExternalPathMatcher<'_> {
             return *result;
         }
         let result = stat_identity(value).map_err(|error| {
+            if crate::path_facts::is_worker_unavailable(&error) {
+                self.worker_unavailable.set(true);
+            }
             if is_missing(&error) {
                 io::ErrorKind::NotFound
             } else {
@@ -249,6 +321,15 @@ impl ExternalPathMatcher<'_> {
             .borrow_mut()
             .insert(value.to_owned(), result);
         result
+    }
+
+    fn same_lexical(&self, left: &str, right: &str) -> bool {
+        let mut unavailable = false;
+        let same = same_lexical_path_checked(left, right, &mut unavailable);
+        if unavailable {
+            self.worker_unavailable.set(true);
+        }
+        same
     }
 
     /// Match the literal prefix and glob components by filesystem identity. This also covers
@@ -296,13 +377,13 @@ impl ExternalPathMatcher<'_> {
             match self.stat(&ancestor) {
                 Ok(candidate)
                     if candidate == identity
-                        && (!self.preserve_ancestry || same_lexical_path(&ancestor, &prefix)) =>
+                        && (!self.preserve_ancestry || self.same_lexical(&ancestor, &prefix)) =>
                 {
                     if tail.is_empty() && !suffix.is_empty() {
                         return false;
                     }
                     let suffix = suffix.join("/").replace(MAIN_SEPARATOR, "/");
-                    return matches_suffix(&ancestor, &tail, &suffix);
+                    return matches_suffix(&ancestor, &tail, &suffix, &self.worker_unavailable);
                 }
                 Ok(_) | Err(io::ErrorKind::NotFound) => {}
                 Err(_) => return false,
@@ -317,7 +398,12 @@ impl ExternalPathMatcher<'_> {
     }
 }
 
-fn matches_component(parent: &str, value: &str, pattern: &str) -> bool {
+fn matches_component(
+    parent: &str,
+    value: &str,
+    pattern: &str,
+    worker_unavailable: &Cell<bool>,
+) -> bool {
     if wildcard::matches(value, pattern) {
         return true;
     }
@@ -366,10 +452,24 @@ fn matches_component(parent: &str, value: &str, pattern: &str) -> bool {
         return false;
     }
     let spelling: String = spelling.into_iter().collect();
-    same_lexical_path(&join_sep(parent, value), &join_sep(parent, &spelling))
+    let mut unavailable = false;
+    let same = same_lexical_path_checked(
+        &join_sep(parent, value),
+        &join_sep(parent, &spelling),
+        &mut unavailable,
+    );
+    if unavailable {
+        worker_unavailable.set(true);
+    }
+    same
 }
 
-fn matches_suffix(parent: &str, parts: &[String], pattern: &str) -> bool {
+fn matches_suffix(
+    parent: &str,
+    parts: &[String],
+    pattern: &str,
+    worker_unavailable: &Cell<bool>,
+) -> bool {
     if wildcard::matches(&parts.join("/"), pattern) {
         return true;
     }
@@ -381,7 +481,12 @@ fn matches_suffix(parent: &str, parts: &[String], pattern: &str) -> bool {
         let mut next = std::collections::BTreeSet::new();
         for &start in &positions {
             if index == parts.len() - 1 {
-                if matches_component(&parent, value, &slice(start, pattern_chars.len())) {
+                if matches_component(
+                    &parent,
+                    value,
+                    &slice(start, pattern_chars.len()),
+                    worker_unavailable,
+                ) {
                     return true;
                 }
                 continue;
@@ -394,7 +499,7 @@ fn matches_suffix(parent: &str, parts: &[String], pattern: &str) -> bool {
                     continue;
                 }
                 let component = slice(start, if token == '*' { end + 1 } else { end });
-                if matches_component(&parent, value, &component) {
+                if matches_component(&parent, value, &component, worker_unavailable) {
                     next.insert(if token == '*' { end } else { end + 1 });
                 }
                 if token == '/' {

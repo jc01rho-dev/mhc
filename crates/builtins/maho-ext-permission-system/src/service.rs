@@ -63,9 +63,9 @@ pub struct PermissionService {
     emitter: PermissionEventEmitter,
     id_counter: u64,
     preset: Option<ActivePermissionPreset>,
-    /// Frozen `open_session.context.approvals="refuse"` for this service (ledger row 267's
-    /// validation lives in `maho-rpc`; enforcement is #384's, kept in step here): an Ask becomes
-    /// Deny, while Allow and Deny are unchanged, so a refusing session can still run allowed tools.
+    /// Frozen `open_session.context.approvals="refuse"` for this service (row 267, validated in
+    /// `maho-rpc` and bound at `SessionStart` in `maho-ext-permission-system`): an `Ask` becomes
+    /// `Deny`, while `Allow` and `Deny` stay unchanged so a refusing session can still run allowed tools.
     refuse_approvals: bool,
 }
 fn target_is_protected_store(target: &str, store: &Path) -> bool {
@@ -102,8 +102,7 @@ impl PermissionService {
             refuse_approvals: false,
         }
     }
-    /// Sets the frozen refuse-approvals flag (#384 wires the session context to this; #372 only
-    /// validates the value at the RPC boundary and keeps the decision semantics consistent).
+    /// Sets the frozen refuse-approvals flag bound from `open_session.context.approvals="refuse"`.
     pub fn set_refuse_approvals(&mut self, refuse: bool) {
         self.refuse_approvals = refuse;
     }
@@ -376,12 +375,10 @@ impl PermissionService {
         let action = self.decide(permission, walked, &options).action;
         // `decide` already applied the refuse conversion (Ask -> Deny); a walked Ask in a refuse
         // session therefore arrives here as Deny and is excluded, exactly like a direct call.
-        if action == Action::Deny || self.refuse_approvals {
-            return if self.refuse_approvals && action == Action::Ask {
-                Action::Deny
-            } else {
-                action
-            };
+        // Only `Action::Deny` returns early so an `Allow` rule still reaches the case-folded deny
+        // check below even when `refuse_approvals` is set.
+        if action == Action::Deny {
+            return action;
         }
         if !canonical.is_some_and(|canonical| canonical.folds_case) {
             return action;

@@ -20,13 +20,7 @@ const SAFE_HIDDEN_NAMES: &[&str] = &[
     ".markdownlint.json",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TargetKind {
-    File,
-    Directory,
-    Missing,
-    Other,
-}
+pub use crate::path_facts::TargetKind;
 
 fn lexical_resolve(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {

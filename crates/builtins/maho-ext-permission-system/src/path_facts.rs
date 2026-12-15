@@ -6,27 +6,83 @@
 //! monitor or message could be served (senpi#4565).
 //!
 //! The worker owns every synchronous path probe the permission system makes. A caller hands it a path and
-//! receives what the probe saw; the caller's own thread performs no filesystem call for a path a tool call
-//! supplies. A probe whose worker never started answers `None`, and every caller fails closed (a deny)
-//! rather than deciding by spelling alone (senpi#7796).
+//! receives what the probe saw within a bounded deadline; the caller's own thread performs no filesystem
+//! call for a path a tool call supplies. When the worker cannot start, times out on a wedged mount, or
+//! dies, the wedged generation is retired so subsequent probes spawn a fresh worker, and the failed probe
+//! returns a typed worker-unavailable error (distinct from `ErrorKind::Unsupported`) so every caller fails
+//! closed rather than deciding by spelling alone (senpi#7796).
 
-use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// A filesystem identity: `dev:ino` on unix. On other targets no stable pair exists, so an identity probe
 /// answers `ErrorKind::Unsupported` exactly as the inline probes did.
 pub type Identity = (u64, u64);
 
-/// What a decision needs to know about one path, gathered off the caller's thread.
+/// Bound on one path probe before the caller fails closed and isolates the wedged worker thread.
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Marker error carried inside `std::io::Error` when the path-identity worker could not serve a probe
+/// (spawn failure, timeout, or worker thread panic). Distinct from a platform's `ErrorKind::Unsupported`.
+#[derive(Debug)]
+struct WorkerUnavailableError;
+
+impl std::fmt::Display for WorkerUnavailableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the path-identity worker is unavailable")
+    }
+}
+
+impl std::error::Error for WorkerUnavailableError {}
+
+/// Whether `error` reports that the path-identity worker failed to start, timed out, or died.
+/// Callers fail closed when this is true instead of treating it like a platform without file identity.
+pub fn is_worker_unavailable(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<WorkerUnavailableError>())
+}
+
+fn worker_unavailable(kind: ErrorKind) -> std::io::Error {
+    std::io::Error::new(kind, WorkerUnavailableError)
+}
+
+/// Preserved I/O error across the worker channel so callers keep the original `raw_os_error` and message.
+#[derive(Debug)]
+struct ProbeError {
+    kind: ErrorKind,
+    raw_os_error: Option<i32>,
+    message: String,
+}
+
+impl ProbeError {
+    fn from_io(error: std::io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            raw_os_error: error.raw_os_error(),
+            message: error.to_string(),
+        }
+    }
+
+    fn into_io(self) -> std::io::Error {
+        if let Some(code) = self.raw_os_error {
+            std::io::Error::from_raw_os_error(code)
+        } else {
+            std::io::Error::new(self.kind, self.message)
+        }
+    }
+}
+
+/// What a decision needs to know about one path, gathered off the caller's thread in one round-trip.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PathFacts {
-    /// The canonical identity (`dev:ino` on unix, the canonical path elsewhere), when it resolved.
-    pub identity: Option<String>,
     /// The resolved canonical path, when it resolved.
     pub canonical: Option<PathBuf>,
+    /// Whether the volume holding `canonical` folds case, probed on the worker in the same trip.
+    pub folds_case: bool,
     /// The path does not exist: a known answer, judged by spelling rather than failed closed.
     pub missing: bool,
     /// The probe could not answer (permission denied, a mount that does not respond, or a broken
@@ -34,10 +90,19 @@ pub struct PathFacts {
     pub unresolved: bool,
 }
 
+/// What sits at a path without opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    File,
+    Directory,
+    Missing,
+    Other,
+}
+
 /// The probe a caller asks the worker for.
 #[derive(Debug)]
 enum Ask {
-    /// `canonicalize` plus the identity of the resolved path.
+    /// `canonicalize` plus case-folding check for the resolved path.
     Facts(PathBuf),
     /// `stat` identity (follows a final link).
     Stat(String),
@@ -45,7 +110,7 @@ enum Ask {
     Lstat(String),
     /// A directory listing, by entry name.
     Entries(String),
-    /// `stat` succeeds: the path exists (following a final link).
+    /// `stat` succeeds: the path exists (following a final link), on every platform.
     Exists(String),
     /// `stat` succeeds and names a regular file.
     IsFile(String),
@@ -61,21 +126,12 @@ enum Ask {
 #[derive(Debug)]
 enum Answer {
     Facts(PathFacts),
-    Identity(Result<Identity, ErrorKind>),
-    Entries(Result<Vec<String>, ErrorKind>),
+    Identity(Result<Identity, ProbeError>),
+    Entries(Result<Vec<String>, ProbeError>),
     /// The yes/no answers: `Err` is a probe that could not answer.
-    Flag(Result<bool, ErrorKind>),
+    Flag(Result<bool, ProbeError>),
     /// A resolved path's kind, as the four-way answer the auto paths need.
-    Kind(Result<Kind, ErrorKind>),
-}
-
-/// What sits at a path, as `auto_paths::TargetKind` names it, without opening it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    File,
-    Directory,
-    Missing,
-    Other,
+    Kind(Result<TargetKind, ProbeError>),
 }
 
 /// One probe the worker performs.
@@ -91,12 +147,14 @@ pub trait PathProbe: Send + Sync {
     fn stat(&self, path: &Path) -> std::io::Result<Identity>;
     fn lstat(&self, path: &Path) -> std::io::Result<Identity>;
     fn entries(&self, path: &Path) -> std::io::Result<Vec<String>>;
+    /// Whether the path exists (`stat`, following a final link) without requiring a Unix identity.
+    fn exists(&self, path: &Path) -> std::io::Result<bool>;
     /// Whether the path names a regular file (`stat`, following a final link).
     fn is_file(&self, path: &Path) -> std::io::Result<bool>;
     /// Whether the path's own entry is a symbolic link (`lstat`, not its target).
     fn is_symlink(&self, path: &Path) -> std::io::Result<bool>;
     /// What sits at the path (`lstat`, not its target).
-    fn kind(&self, path: &Path) -> std::io::Result<Kind>;
+    fn kind(&self, path: &Path) -> std::io::Result<TargetKind>;
 }
 
 /// The real probe: `std::fs` only.
@@ -141,61 +199,81 @@ impl PathProbe for SystemProbe {
             .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
             .collect()
     }
+    fn exists(&self, path: &Path) -> std::io::Result<bool> {
+        std::fs::metadata(path).map(|_| true)
+    }
     fn is_file(&self, path: &Path) -> std::io::Result<bool> {
         std::fs::metadata(path).map(|meta| meta.is_file())
     }
     fn is_symlink(&self, path: &Path) -> std::io::Result<bool> {
         std::fs::symlink_metadata(path).map(|meta| meta.file_type().is_symlink())
     }
-    fn kind(&self, path: &Path) -> std::io::Result<Kind> {
+    fn kind(&self, path: &Path) -> std::io::Result<TargetKind> {
         std::fs::symlink_metadata(path).map(|meta| {
             if meta.is_file() {
-                Kind::File
+                TargetKind::File
             } else if meta.is_dir() {
-                Kind::Directory
+                TargetKind::Directory
             } else {
-                Kind::Other
+                TargetKind::Other
             }
         })
     }
 }
 
-/// The identity of a canonical path: `dev:ino` on unix, the path itself elsewhere.
-fn identity_text(probe: &dyn PathProbe, canonical: &Path) -> String {
-    #[cfg(unix)]
-    {
-        match probe.stat(canonical) {
-            Ok((dev, ino)) => format!("{dev}:{ino}"),
-            Err(_) => canonical.to_string_lossy().into_owned(),
+/// Whether the volume holding `path` opens a name under another case: the deepest component whose
+/// case can change is looked up under the swapped case and compared by filesystem identity.
+fn volume_folds_case_with(probe: &dyn PathProbe, path: &Path) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    for ancestor in path.ancestors() {
+        let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        let lower = name.to_lowercase();
+        let swapped = if lower == name {
+            name.to_uppercase()
+        } else {
+            lower
+        };
+        if swapped == name {
+            continue;
         }
+        let (Ok(identity), Ok(other)) =
+            (probe.lstat(ancestor), probe.lstat(&parent.join(&swapped)))
+        else {
+            return false;
+        };
+        return identity == other;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = probe;
-        canonical.to_string_lossy().into_owned()
-    }
+    false
 }
 
 /// What a probe of `path` answers, over any [`PathProbe`]. This is the whole decision; the worker only
 /// decides which thread runs it.
 pub fn facts_with(probe: &dyn PathProbe, path: &Path) -> PathFacts {
     match probe.canonicalize(path) {
-        Ok(canonical) => PathFacts {
-            identity: Some(identity_text(probe, &canonical)),
-            canonical: Some(canonical),
-            missing: false,
-            unresolved: false,
-        },
+        Ok(canonical) => {
+            let folds_case = volume_folds_case_with(probe, &canonical);
+            PathFacts {
+                canonical: Some(canonical),
+                folds_case,
+                missing: false,
+                unresolved: false,
+            }
+        }
         Err(error) if error.kind() == ErrorKind::NotFound => PathFacts {
-            identity: None,
             canonical: None,
+            folds_case: false,
             missing: true,
             unresolved: false,
         },
         // Any other failure is an unknown identity: the caller fails closed.
         Err(_) => PathFacts {
-            identity: None,
             canonical: None,
+            folds_case: false,
             missing: false,
             unresolved: true,
         },
@@ -203,143 +281,209 @@ pub fn facts_with(probe: &dyn PathProbe, path: &Path) -> PathFacts {
 }
 
 fn answer(probe: &dyn PathProbe, ask: &Ask) -> Answer {
-    let kind = |error: std::io::Error| error.kind();
     match ask {
         Ask::Facts(path) => Answer::Facts(facts_with(probe, path)),
-        Ask::Stat(path) => Answer::Identity(probe.stat(Path::new(path)).map_err(kind)),
-        Ask::Lstat(path) => Answer::Identity(probe.lstat(Path::new(path)).map_err(kind)),
-        Ask::Entries(path) => Answer::Entries(probe.entries(Path::new(path)).map_err(kind)),
-        Ask::Exists(path) => Answer::Flag(probe.stat(Path::new(path)).map(|_| true).map_err(kind)),
-        Ask::IsFile(path) => Answer::Flag(probe.is_file(Path::new(path)).map_err(kind)),
-        Ask::IsSymlink(path) => Answer::Flag(
-            probe
-                .is_symlink(Path::new(path))
-                .or_else(|error| match error.kind() {
-                    // A missing path is not a link: the inline `is_ok_and` probes answered the same.
-                    ErrorKind::NotFound => Ok(false),
-                    _ => Err(error),
-                })
-                .map_err(kind),
-        ),
-        Ask::ExistsAtName(path) => Answer::Flag(
-            probe
-                .is_symlink(Path::new(path))
-                .map(|_| true)
-                .or_else(|error| match error.kind() {
-                    // Only a name nothing holds is absent; any refusal is reported as taken, so the
-                    // caller checks it as a path and that check asks.
-                    ErrorKind::NotFound => Ok(false),
-                    _ => Ok(true),
-                })
-                .map_err(kind),
-        ),
-        Ask::Kind(path) => Answer::Kind(
-            probe
-                .kind(Path::new(path))
-                .or_else(|error| match error.kind() {
-                    ErrorKind::NotFound => Ok(Kind::Missing),
-                    _ => Err(error),
-                })
-                .map_err(kind),
-        ),
+        Ask::Stat(path) => {
+            Answer::Identity(probe.stat(Path::new(path)).map_err(ProbeError::from_io))
+        }
+        Ask::Lstat(path) => {
+            Answer::Identity(probe.lstat(Path::new(path)).map_err(ProbeError::from_io))
+        }
+        Ask::Entries(path) => {
+            Answer::Entries(probe.entries(Path::new(path)).map_err(ProbeError::from_io))
+        }
+        Ask::Exists(path) => {
+            Answer::Flag(probe.exists(Path::new(path)).map_err(ProbeError::from_io))
+        }
+        Ask::IsFile(path) => {
+            Answer::Flag(probe.is_file(Path::new(path)).map_err(ProbeError::from_io))
+        }
+        Ask::IsSymlink(path) => Answer::Flag(match probe.is_symlink(Path::new(path)) {
+            Ok(link) => Ok(link),
+            // A missing path is not a link: the inline `is_ok_and` probes answered the same.
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(ProbeError::from_io(error)),
+        }),
+        Ask::ExistsAtName(path) => Answer::Flag(Ok(match probe.is_symlink(Path::new(path)) {
+            Ok(_) => true,
+            // Only a name nothing holds is absent; any refusal is reported as taken, so the
+            // caller checks it as a path and that check asks.
+            Err(error) => error.kind() != ErrorKind::NotFound,
+        })),
+        Ask::Kind(path) => Answer::Kind(match probe.kind(Path::new(path)) {
+            Ok(kind) => Ok(kind),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(TargetKind::Missing),
+            Err(error) => Err(ProbeError::from_io(error)),
+        }),
     }
 }
 
-type Worker = Mutex<Sender<Request>>;
-
-static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
-
-/// The shared worker's sender, started on first use. `None` when the worker thread could not start:
-/// every caller then fails closed.
-fn worker() -> Option<&'static Worker> {
-    WORKER
-        .get_or_init(|| {
-            let (sender, receiver) = channel::<Request>();
-            std::thread::Builder::new()
-                .name("maho-path-identity".to_owned())
-                .spawn(move || serve(&receiver))
-                .ok()
-                .map(|_| Mutex::new(sender))
-        })
-        .as_ref()
+struct WorkerHandle {
+    generation: u64,
+    sender: Sender<Request>,
 }
 
-fn serve(receiver: &Receiver<Request>) {
-    // The worker runs until the last sender drops; it never exits mid-request.
+struct WorkerState {
+    next_generation: u64,
+    active: Option<WorkerHandle>,
+}
+
+/// Manages a lazily spawned worker thread with bounded request waits and generation-based retirement:
+/// a timed-out or panicked worker is detached so subsequent probes spawn a fresh thread immediately.
+struct PathWorker {
+    probe: Arc<dyn PathProbe>,
+    timeout: Duration,
+    state: Mutex<WorkerState>,
+}
+
+impl PathWorker {
+    fn new(probe: Arc<dyn PathProbe>, timeout: Duration) -> Self {
+        Self {
+            probe,
+            timeout,
+            state: Mutex::new(WorkerState {
+                next_generation: 0,
+                active: None,
+            }),
+        }
+    }
+
+    fn acquire(&self) -> Option<(u64, Sender<Request>)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(handle) = &state.active {
+            return Some((handle.generation, handle.sender.clone()));
+        }
+        let (sender, receiver) = channel::<Request>();
+        let probe = Arc::clone(&self.probe);
+        std::thread::Builder::new()
+            .name("maho-path-identity".to_owned())
+            .spawn(move || serve(probe.as_ref(), &receiver))
+            .ok()?;
+        state.next_generation = state.next_generation.wrapping_add(1);
+        let generation = state.next_generation;
+        state.active = Some(WorkerHandle {
+            generation,
+            sender: sender.clone(),
+        });
+        Some((generation, sender))
+    }
+
+    fn retire(&self, generation: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .active
+            .as_ref()
+            .is_some_and(|handle| handle.generation == generation)
+        {
+            state.active = None;
+        }
+    }
+
+    fn ask(&self, ask: Ask) -> Result<Answer, ErrorKind> {
+        let (generation, sender) = self.acquire().ok_or(ErrorKind::Other)?;
+        let (reply, answers) = channel();
+        let request = Request { ask, reply };
+        let (generation, answers) = match sender.send(request) {
+            Ok(()) => (generation, answers),
+            Err(send_err) => {
+                // The previous worker exited between acquire and send (e.g. panicked): retire it and
+                // retry once on a fresh worker.
+                self.retire(generation);
+                let (fresh_gen, fresh_sender) = self.acquire().ok_or(ErrorKind::Other)?;
+                let (fresh_reply, fresh_answers) = channel();
+                let retry = Request {
+                    ask: send_err.0.ask,
+                    reply: fresh_reply,
+                };
+                fresh_sender.send(retry).map_err(|_| {
+                    self.retire(fresh_gen);
+                    ErrorKind::Other
+                })?;
+                (fresh_gen, fresh_answers)
+            }
+        };
+        match answers.recv_timeout(self.timeout) {
+            Ok(answer) => Ok(answer),
+            Err(RecvTimeoutError::Timeout) => {
+                self.retire(generation);
+                Err(ErrorKind::TimedOut)
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.retire(generation);
+                Err(ErrorKind::Other)
+            }
+        }
+    }
+}
+
+static WORKER: OnceLock<PathWorker> = OnceLock::new();
+
+fn global_worker() -> &'static PathWorker {
+    WORKER.get_or_init(|| PathWorker::new(Arc::new(SystemProbe), DEFAULT_PROBE_TIMEOUT))
+}
+
+fn serve(probe: &dyn PathProbe, receiver: &Receiver<Request>) {
+    // The worker runs until the last sender drops (or a panic unwinds the thread and disconnects its
+    // channel, causing the caller to fail closed and spawn a fresh worker on the next request).
     for request in receiver {
-        let answer = answer(&SystemProbe, &request.ask);
-        // A caller that gave up on this path is gone; the next request is still served.
+        let answer = answer(probe, &request.ask);
+        // A caller that timed out on this path is gone; the next request is still served.
         let _ = request.reply.send(answer);
     }
 }
 
-/// Sends one ask and waits for its answer; `None` when the worker is unavailable.
-fn ask(ask: Ask) -> Option<Answer> {
-    let worker = worker()?;
-    let (reply, answers) = channel();
-    let request = Request { ask, reply };
-    worker.lock().ok()?.send(request).ok()?;
-    answers.recv().ok()
-}
-
 /// The facts for `path`, probed on the worker thread.
 ///
-/// The caller's thread waits for the answer but performs no filesystem call itself. A worker that never
-/// started, or one that dropped the request, answers `None` and the caller must fail closed.
+/// The caller's thread waits for the answer within a bounded deadline and performs no filesystem call
+/// itself. A worker that could not start, timed out, or dropped the request answers `None` and the
+/// caller must fail closed.
 pub fn path_facts(path: &Path) -> Option<PathFacts> {
-    match ask(Ask::Facts(path.to_path_buf()))? {
+    match global_worker().ask(Ask::Facts(path.to_path_buf())).ok()? {
         Answer::Facts(facts) => Some(facts),
         _ => None,
     }
 }
 
-/// The facts for many paths, keyed by the path as given. The worker serves them one at a time; the
-/// caller still performs no filesystem call of its own.
-pub fn path_facts_for<'a>(
-    paths: impl IntoIterator<Item = &'a Path>,
-) -> BTreeMap<PathBuf, Option<PathFacts>> {
-    paths
-        .into_iter()
-        .map(|path| (path.to_path_buf(), path_facts(path)))
-        .collect()
-}
-
-/// `stat` identity (follows a final link), probed on the worker thread. A worker that never started
-/// answers `Unsupported`, so a caller treats it exactly like a platform that has no identity.
+/// `stat` identity (follows a final link), probed on the worker thread. A worker failure returns a
+/// typed worker-unavailable error (checkable via [`is_worker_unavailable`], distinct from platform
+/// `ErrorKind::Unsupported`) so callers fail closed.
 pub fn stat_identity(path: &str) -> std::io::Result<Identity> {
-    match ask(Ask::Stat(path.to_owned())) {
-        Some(Answer::Identity(result)) => {
-            result.map_err(|kind| std::io::Error::new(kind, path.to_owned()))
-        }
-        _ => Err(worker_unavailable()),
+    match global_worker().ask(Ask::Stat(path.to_owned())) {
+        Ok(Answer::Identity(result)) => result.map_err(ProbeError::into_io),
+        Ok(_) => Err(worker_unavailable(ErrorKind::Other)),
+        Err(kind) => Err(worker_unavailable(kind)),
     }
 }
 
 /// `lstat` identity (does not follow a final link), probed on the worker thread.
 pub fn lstat_identity(path: &str) -> std::io::Result<Identity> {
-    match ask(Ask::Lstat(path.to_owned())) {
-        Some(Answer::Identity(result)) => {
-            result.map_err(|kind| std::io::Error::new(kind, path.to_owned()))
-        }
-        _ => Err(worker_unavailable()),
+    match global_worker().ask(Ask::Lstat(path.to_owned())) {
+        Ok(Answer::Identity(result)) => result.map_err(ProbeError::into_io),
+        Ok(_) => Err(worker_unavailable(ErrorKind::Other)),
+        Err(kind) => Err(worker_unavailable(kind)),
     }
 }
 
 /// A directory's entry names, read on the worker thread.
 pub fn list_directory(path: &str) -> std::io::Result<Vec<String>> {
-    match ask(Ask::Entries(path.to_owned())) {
-        Some(Answer::Entries(result)) => {
-            result.map_err(|kind| std::io::Error::new(kind, path.to_owned()))
-        }
-        _ => Err(worker_unavailable()),
+    match global_worker().ask(Ask::Entries(path.to_owned())) {
+        Ok(Answer::Entries(result)) => result.map_err(ProbeError::into_io),
+        Ok(_) => Err(worker_unavailable(ErrorKind::Other)),
+        Err(kind) => Err(worker_unavailable(kind)),
     }
 }
 
-/// Whether `path` exists (`stat` succeeds), probed on the worker thread.
+/// Whether `path` exists (`stat` succeeds), probed on the worker thread on every platform.
 pub fn exists(path: &str) -> bool {
     matches!(
-        ask(Ask::Exists(path.to_owned())),
-        Some(Answer::Flag(Ok(true)))
+        global_worker().ask(Ask::Exists(path.to_owned())),
+        Ok(Answer::Flag(Ok(true)))
     )
 }
 
@@ -347,16 +491,16 @@ pub fn exists(path: &str) -> bool {
 /// file, exactly as the inline `is_ok_and(|meta| meta.is_file())` answered.
 pub fn is_file(path: &str) -> bool {
     matches!(
-        ask(Ask::IsFile(path.to_owned())),
-        Some(Answer::Flag(Ok(true)))
+        global_worker().ask(Ask::IsFile(path.to_owned())),
+        Ok(Answer::Flag(Ok(true)))
     )
 }
 
 /// Whether `path`'s own entry is a symbolic link, probed on the worker thread. A missing path is not a
 /// link; a path the worker could not probe answers `true`, so a caller that trusts a root fails closed.
 pub fn is_symlink(path: &str) -> bool {
-    match ask(Ask::IsSymlink(path.to_owned())) {
-        Some(Answer::Flag(Ok(link))) => link,
+    match global_worker().ask(Ask::IsSymlink(path.to_owned())) {
+        Ok(Answer::Flag(Ok(link))) => link,
         _ => true,
     }
 }
@@ -365,38 +509,45 @@ pub fn is_symlink(path: &str) -> bool {
 /// on the worker thread. A name the worker could not probe answers `true`, so the caller checks it as a
 /// path and that check asks.
 pub fn exists_at_name(path: &str) -> bool {
-    match ask(Ask::ExistsAtName(path.to_owned())) {
-        Some(Answer::Flag(Ok(exists))) => exists,
+    match global_worker().ask(Ask::ExistsAtName(path.to_owned())) {
+        Ok(Answer::Flag(Ok(exists))) => exists,
         _ => true,
     }
 }
 
 /// What sits at `path`, probed on the worker thread. A path the worker could not probe is `Other`,
 /// exactly as the inline probe answered, so a caller that would approve a file does not.
-pub fn kind(path: &str) -> crate::auto_paths::TargetKind {
-    match ask(Ask::Kind(path.to_owned())) {
-        Some(Answer::Kind(Ok(Kind::File))) => crate::auto_paths::TargetKind::File,
-        Some(Answer::Kind(Ok(Kind::Directory))) => crate::auto_paths::TargetKind::Directory,
-        Some(Answer::Kind(Ok(Kind::Missing))) => crate::auto_paths::TargetKind::Missing,
-        _ => crate::auto_paths::TargetKind::Other,
+pub fn kind(path: &str) -> TargetKind {
+    match global_worker().ask(Ask::Kind(path.to_owned())) {
+        Ok(Answer::Kind(Ok(kind))) => kind,
+        _ => TargetKind::Other,
     }
-}
-
-fn worker_unavailable() -> std::io::Error {
-    std::io::Error::new(
-        ErrorKind::Unsupported,
-        "the path-identity worker is unavailable",
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Condvar;
 
     /// A probe with scripted answers, so the decision code runs without touching the filesystem.
     struct Scripted {
         canonical: BTreeMap<PathBuf, Result<PathBuf, ErrorKind>>,
         names: BTreeMap<PathBuf, Vec<String>>,
+        stat_unsupported: bool,
+    }
+
+    impl Scripted {
+        fn new(
+            canonical: BTreeMap<PathBuf, Result<PathBuf, ErrorKind>>,
+            names: BTreeMap<PathBuf, Vec<String>>,
+        ) -> Self {
+            Self {
+                canonical,
+                names,
+                stat_unsupported: false,
+            }
+        }
     }
 
     impl PathProbe for Scripted {
@@ -408,16 +559,38 @@ mod tests {
             }
         }
         fn stat(&self, _: &Path) -> std::io::Result<Identity> {
-            Ok((1, 2))
+            if self.stat_unsupported {
+                Err(std::io::Error::new(
+                    ErrorKind::Unsupported,
+                    "no file identity on this platform",
+                ))
+            } else {
+                Ok((1, 2))
+            }
         }
         fn lstat(&self, _: &Path) -> std::io::Result<Identity> {
-            Ok((3, 4))
+            if self.stat_unsupported {
+                Err(std::io::Error::new(
+                    ErrorKind::Unsupported,
+                    "no file identity on this platform",
+                ))
+            } else {
+                Ok((3, 4))
+            }
         }
         fn entries(&self, path: &Path) -> std::io::Result<Vec<String>> {
             self.names
                 .get(path)
                 .cloned()
                 .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "scripted"))
+        }
+        fn exists(&self, path: &Path) -> std::io::Result<bool> {
+            if self.names.contains_key(path) || self.canonical.get(path).is_some_and(Result::is_ok)
+            {
+                Ok(true)
+            } else {
+                Err(std::io::Error::new(ErrorKind::NotFound, "scripted"))
+            }
         }
         fn is_file(&self, path: &Path) -> std::io::Result<bool> {
             Ok(self.names.contains_key(path))
@@ -428,32 +601,31 @@ mod tests {
                 .map(|_| false)
                 .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "scripted"))
         }
-        fn kind(&self, path: &Path) -> std::io::Result<Kind> {
+        fn kind(&self, path: &Path) -> std::io::Result<TargetKind> {
             Ok(if self.names.contains_key(path) {
-                Kind::Directory
+                TargetKind::Directory
             } else {
-                Kind::Missing
+                TargetKind::Missing
             })
         }
     }
 
-    /// senpi#7574: a path that resolves answers its identity; a missing path is a known answer, not an
-    /// unresolved probe; any other failure is unresolved so every caller fails closed.
+    /// senpi#7574: a path that resolves answers its canonical path and case folding; a missing path
+    /// is a known answer, not an unresolved probe; any other failure is unresolved so callers fail closed.
     #[test]
-    fn facts_answer_identity_missing_and_unresolved_distinctly() {
+    fn facts_answer_canonical_missing_and_unresolved_distinctly() {
         let present = PathBuf::from("/mnt/present.txt");
         let denied = PathBuf::from("/mnt/denied.txt");
         let absent = PathBuf::from("/mnt/absent.txt");
-        let probe = Scripted {
-            canonical: BTreeMap::from([
+        let probe = Scripted::new(
+            BTreeMap::from([
                 (present.clone(), Ok(PathBuf::from("/mnt/real.txt"))),
                 (denied.clone(), Err(ErrorKind::PermissionDenied)),
             ]),
-            names: BTreeMap::new(),
-        };
+            BTreeMap::new(),
+        );
 
         let facts = facts_with(&probe, &present);
-        assert_eq!(facts.identity.as_deref(), Some("1:2"));
         assert_eq!(facts.canonical.as_deref(), Some(Path::new("/mnt/real.txt")));
         assert!(!facts.missing && !facts.unresolved);
 
@@ -466,14 +638,15 @@ mod tests {
         assert!(!facts.missing);
     }
 
-    /// A scripted probe answers every ask shape the worker serves.
+    /// A scripted probe answers every ask shape the worker serves, including `Exists` on a platform
+    /// whose `stat` identity returns `ErrorKind::Unsupported`.
     #[test]
     fn every_ask_shape_is_answered_over_the_same_probe() {
         let dir = PathBuf::from("/mnt/dir");
-        let probe = Scripted {
-            canonical: BTreeMap::from([(dir.clone(), Ok(dir.clone()))]),
-            names: BTreeMap::from([(dir.clone(), vec!["a".to_owned(), "b".to_owned()])]),
-        };
+        let probe = Scripted::new(
+            BTreeMap::from([(dir.clone(), Ok(dir.clone()))]),
+            BTreeMap::from([(dir.clone(), vec!["a".to_owned(), "b".to_owned()])]),
+        );
         assert!(matches!(
             answer(&probe, &Ask::Facts(dir.clone())),
             Answer::Facts(_)
@@ -490,6 +663,163 @@ mod tests {
             answer(&probe, &Ask::Entries(dir.to_string_lossy().into_owned())),
             Answer::Entries(Ok(names)) if names == ["a", "b"]
         ));
+
+        let mut windows_like = Scripted::new(
+            BTreeMap::from([(dir.clone(), Ok(dir.clone()))]),
+            BTreeMap::new(),
+        );
+        windows_like.stat_unsupported = true;
+        assert!(matches!(
+            answer(
+                &windows_like,
+                &Ask::Exists(dir.to_string_lossy().into_owned())
+            ),
+            Answer::Flag(Ok(true))
+        ));
+    }
+
+    /// Worker-unavailable errors carry a dedicated marker distinct from platform `Unsupported`, and
+    /// real probe errors preserve their `raw_os_error`.
+    #[test]
+    fn worker_unavailable_is_distinct_from_unsupported_and_probe_errors_keep_raw_os_error() {
+        let timed_out = worker_unavailable(ErrorKind::TimedOut);
+        assert_eq!(timed_out.kind(), ErrorKind::TimedOut);
+        assert!(is_worker_unavailable(&timed_out));
+
+        let died = worker_unavailable(ErrorKind::Other);
+        assert_eq!(died.kind(), ErrorKind::Other);
+        assert!(is_worker_unavailable(&died));
+
+        let unsupported = std::io::Error::new(ErrorKind::Unsupported, "no file identity");
+        assert!(!is_worker_unavailable(&unsupported));
+
+        let raw = std::io::Error::from_raw_os_error(2);
+        let round_trip = ProbeError::from_io(raw).into_io();
+        assert_eq!(round_trip.raw_os_error(), Some(2));
+        assert!(!is_worker_unavailable(&round_trip));
+    }
+
+    /// A probe that hangs on an unresponsive mount times out rather than freezing the caller, and
+    /// retires the wedged worker generation so the next probe spawns a fresh worker and succeeds.
+    #[test]
+    fn slow_probe_times_out_and_isolates_wedged_worker_so_next_probe_succeeds() {
+        struct BlockingProbe {
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl PathProbe for BlockingProbe {
+            fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+                if path == Path::new("/mnt/hung") {
+                    let (lock, cvar) = &*self.gate;
+                    let guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _guard = cvar
+                        .wait_while(guard, |released| !*released)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                Ok(path.to_path_buf())
+            }
+            fn stat(&self, _: &Path) -> std::io::Result<Identity> {
+                Ok((1, 2))
+            }
+            fn lstat(&self, _: &Path) -> std::io::Result<Identity> {
+                Ok((1, 2))
+            }
+            fn entries(&self, _: &Path) -> std::io::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn exists(&self, _: &Path) -> std::io::Result<bool> {
+                Ok(true)
+            }
+            fn is_file(&self, _: &Path) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn is_symlink(&self, _: &Path) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn kind(&self, _: &Path) -> std::io::Result<TargetKind> {
+                Ok(TargetKind::File)
+            }
+        }
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (lock, cvar) = &*self.0;
+                *lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                cvar.notify_all();
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release = ReleaseOnDrop(Arc::clone(&gate));
+        let worker = PathWorker::new(
+            Arc::new(BlockingProbe {
+                gate: Arc::clone(&gate),
+            }),
+            Duration::from_millis(50),
+        );
+
+        let hung = worker.ask(Ask::Facts(PathBuf::from("/mnt/hung")));
+        assert_eq!(hung.unwrap_err(), ErrorKind::TimedOut);
+
+        // Even while the wedged generation is still blocked inside the gate, the next call spawns a
+        // fresh worker and completes within its own budget.
+        let ok = worker
+            .ask(Ask::Facts(PathBuf::from("/mnt/ok")))
+            .expect("fresh worker answers healthy path");
+        assert!(matches!(
+            ok,
+            Answer::Facts(facts) if facts.canonical.as_deref() == Some(Path::new("/mnt/ok"))
+        ));
+    }
+
+    /// A worker thread that panics fails the in-flight probe closed and recovers on the next probe.
+    #[test]
+    fn panicking_probe_fails_closed_and_recovers_on_next_call() {
+        struct PanickingProbe;
+        impl PathProbe for PanickingProbe {
+            fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+                if path == Path::new("/mnt/panic") {
+                    panic!("simulated probe panic");
+                }
+                Ok(path.to_path_buf())
+            }
+            fn stat(&self, _: &Path) -> std::io::Result<Identity> {
+                Ok((1, 2))
+            }
+            fn lstat(&self, _: &Path) -> std::io::Result<Identity> {
+                Ok((1, 2))
+            }
+            fn entries(&self, _: &Path) -> std::io::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            fn exists(&self, _: &Path) -> std::io::Result<bool> {
+                Ok(true)
+            }
+            fn is_file(&self, _: &Path) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn is_symlink(&self, _: &Path) -> std::io::Result<bool> {
+                Ok(false)
+            }
+            fn kind(&self, _: &Path) -> std::io::Result<TargetKind> {
+                Ok(TargetKind::File)
+            }
+        }
+
+        let worker = PathWorker::new(Arc::new(PanickingProbe), Duration::from_secs(1));
+        let crashed = worker.ask(Ask::Facts(PathBuf::from("/mnt/panic")));
+        assert_eq!(crashed.unwrap_err(), ErrorKind::Other);
+
+        let recovered = worker
+            .ask(Ask::Facts(PathBuf::from("/mnt/ok")))
+            .expect("next call spawns a fresh worker");
+        assert!(matches!(
+            recovered,
+            Answer::Facts(facts) if facts.canonical.as_deref() == Some(Path::new("/mnt/ok"))
+        ));
     }
 
     /// senpi#7574: the worker answers over real paths, and identity probes agree with the inline calls
@@ -502,34 +832,37 @@ mod tests {
 
         let facts = path_facts(&file).expect("worker answers");
         assert!(!facts.unresolved && !facts.missing);
-        assert!(facts.identity.is_some(), "{facts:?}");
         assert_eq!(
             facts.canonical.as_deref(),
             Some(std::fs::canonicalize(&file).expect("canonical").as_path())
         );
 
-        let missing = path_facts(&dir.path().join("absent.txt")).expect("worker answers");
+        let absent = dir.path().join("absent.txt");
+        let missing = path_facts(&absent).expect("worker answers");
         assert!(missing.missing && !missing.unresolved);
 
         let path = file.to_string_lossy().into_owned();
-        assert_eq!(
-            stat_identity(&path).expect("identity"),
-            std::fs::metadata(&file)
-                .map(|meta| {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.dev(), meta.ino())
-                })
-                .expect("stat")
-        );
-        assert_eq!(
-            lstat_identity(&path).expect("identity"),
-            std::fs::symlink_metadata(&file)
-                .map(|meta| {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.dev(), meta.ino())
-                })
-                .expect("lstat")
-        );
+        assert!(exists(&path));
+        assert!(!exists(&absent.to_string_lossy()));
+        assert!(is_file(&path));
+        assert_eq!(kind(&path), TargetKind::File);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                stat_identity(&path).expect("identity"),
+                std::fs::metadata(&file)
+                    .map(|meta| (meta.dev(), meta.ino()))
+                    .expect("stat")
+            );
+            assert_eq!(
+                lstat_identity(&path).expect("identity"),
+                std::fs::symlink_metadata(&file)
+                    .map(|meta| (meta.dev(), meta.ino()))
+                    .expect("lstat")
+            );
+        }
         assert_eq!(
             list_directory(&dir.path().to_string_lossy()).expect("entries"),
             ["present.txt"]

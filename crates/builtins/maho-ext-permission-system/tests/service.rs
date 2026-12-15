@@ -346,3 +346,37 @@ fn refuse_approvals_converts_only_ask_to_deny() {
         Action::Ask
     );
 }
+
+#[test]
+fn refuse_approvals_walked_allow_still_enforces_case_folded_deny() {
+    use maho_ext_permission_system::walk_entry_policy::CanonicalIdentity;
+    let mut service = PermissionService::new(
+        vec![
+            Rule {
+                preset: false,
+                permission: "read".into(),
+                pattern: "*".into(),
+                action: Action::Allow,
+            },
+            Rule {
+                preset: false,
+                permission: "read".into(),
+                pattern: "/Vault/Secret.txt".into(),
+                action: Action::Deny,
+            },
+        ],
+        vec![],
+        PermissionEventEmitter::default(),
+    );
+    service.set_refuse_approvals(true);
+    let walked = vec!["/vault/secret.txt".to_owned()];
+    let canonical = CanonicalIdentity {
+        path: "/vault/secret.txt".to_owned(),
+        folds_case: true,
+    };
+    assert_eq!(
+        service.decide_walked("read", &walked, Some(&canonical)),
+        Action::Deny,
+        "an Allow rule in a refuse-approvals session must not skip the case-folded Deny check"
+    );
+}

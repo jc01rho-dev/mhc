@@ -363,9 +363,8 @@ pub fn session_policy_error(
             "context {SUPERVISOR_TOOLS_CONTEXT_KEY} must be \"{SUPERVISOR_TOOLS_WORK}\", got \"{value}\"."
         ));
     }
-    // Row 267 (#384 owns enforcement): `approvals` is validated here so an unrecognised value is
-    // rejected as invalid session context instead of silently believed; until #384 binds it into
-    // the permission service this PR does not claim enforcement (unsupported, not fail-open).
+    // Row 267: `approvals` accepts only `"refuse"`; `maho-ext-permission-system` reads the session
+    // profile's context and binds it into both `authorize_tool_call` and `PermissionService::set_refuse_approvals`.
     if let Some(value) = context
         .get(APPROVALS_CONTEXT_KEY)
         .filter(|value| value.as_str() != APPROVALS_REFUSE)

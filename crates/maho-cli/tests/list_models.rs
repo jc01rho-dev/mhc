@@ -189,19 +189,105 @@ fn an_unconfigured_provider_is_listed_as_unavailable_and_dropped_by_available_on
     assert_eq!(list_models(&registry, None).lines().count(), 2);
 }
 
-/// Row 76's naming cleanup: senpi spells the listing's catalog count and a model's auth flag both
-/// `available`; here they are `catalog_size` and `available`, so neither can be read as the other.
+/// senpi#7891 (ledger row 76): a registry holding both a configured provider and an unconfigured
+/// provider marks `available` per model from the registry's available set, emits the 7 closed
+/// `engine.models.list` contract fields without `catalog_size`/`headers`/`baseUrl`, and drops only
+/// the unconfigured model when `available_only` is requested while keeping `catalog_size` intact.
 #[test]
-fn the_listing_count_and_the_per_model_flag_do_not_share_a_name() {
-    let (_dir, registry) = registry_with(&[("qa-one", false)]);
-    let listing = maho_core::model_listing::list_models_of(
+fn mixed_providers_produce_contract_shaped_rows_and_available_only_filters_unconfigured() {
+    let dir = tempfile::tempdir().expect("isolated model runtime");
+    let mut runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+        maho_core::model_runtime::CreateModelRuntimeOptions {
+            models_path: Some(dir.path().join("models.json")),
+            auth_path: Some(dir.path().join("auth.json")),
+            providers: Some(Vec::new()),
+            ..Default::default()
+        },
+    )
+    .expect("valid model runtime");
+    let configured = maho_ai::providers::faux::faux_provider(
+        maho_ai::providers::faux::RegisterFauxProviderOptions {
+            provider: Some("faux-authed".into()),
+            models: Some(vec![maho_ai::providers::faux::FauxModelDefinition {
+                id: "qa-ready".into(),
+                reasoning: Some(true),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+    )
+    .expect("valid authed faux provider");
+    let unconfigured = maho_ai::providers::faux::faux_provider(
+        maho_ai::providers::faux::RegisterFauxProviderOptions {
+            provider: Some("faux-noauth".into()),
+            models: Some(vec![maho_ai::providers::faux::FauxModelDefinition {
+                id: "qa-unauthed".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        },
+    )
+    .expect("valid unauthed faux provider");
+    runtime.register_native_provider(configured.provider.clone());
+    runtime.register_native_provider(unconfigured.provider.clone());
+    runtime
+        .register_provider(
+            "faux-authed",
+            maho_core::provider_composer::ProviderConfigInput {
+                config: maho_core::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("fixture-key".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("configured provider");
+    let registry = maho_core::model_registry::ModelRegistry::new(runtime);
+
+    let every = maho_core::model_listing::list_models_of(
         &registry,
         &maho_core::model_listing::ModelsListInput::default(),
     );
-    assert_eq!(listing.catalog_size, 1);
-    assert!(listing.models[0].available);
-    assert!(
-        listing.models[0].to_json().get("catalog_size").is_none(),
-        "the count is the listing's, not a model's"
+    assert_eq!(every.catalog_size, 2);
+    assert_eq!(every.models.len(), 2);
+    assert_eq!(every.models[0].provider, "faux-authed");
+    assert!(every.models[0].available);
+    assert_eq!(every.models[1].provider, "faux-noauth");
+    assert!(!every.models[1].available);
+    for row in every
+        .models
+        .iter()
+        .map(maho_core::model_listing::ListedModel::to_json)
+    {
+        let obj = row.as_object().expect("contract row object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "available",
+                "context",
+                "images",
+                "max_out",
+                "model",
+                "provider",
+                "thinking",
+            ]
+        );
+    }
+
+    let available_only = maho_core::model_listing::list_models_of(
+        &registry,
+        &maho_core::model_listing::ModelsListInput {
+            pattern: None,
+            available_only: true,
+        },
+    );
+    assert_eq!(available_only.catalog_size, 2);
+    assert_eq!(available_only.models.len(), 1);
+    assert_eq!(available_only.models[0].provider, "faux-authed");
+    assert_eq!(
+        available_only.models[0].to_json()["available"],
+        serde_json::json!(true)
     );
 }
