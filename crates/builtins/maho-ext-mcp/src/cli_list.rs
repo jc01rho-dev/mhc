@@ -36,6 +36,7 @@ impl McpCliListReport {
         self.rows
             .iter()
             .any(|row| row.state == "invalid" || (row.enabled && row.state != "connected"))
+            || (self.rows.is_empty() && !self.diagnostics.is_empty())
     }
 
     pub fn to_json(&self) -> String {
@@ -108,10 +109,8 @@ pub async fn run_cli_list(
     }
     let json = parsed.flags.contains("json");
     let report = list_servers(deps).await;
-    // A load failure has no rows at all, so its diagnostics alone decide the code. The code is computed once here so
-    // `list` and `list --json` never disagree about whether the same run succeeded.
-    let code =
-        i32::from(report.failed() || (report.rows.is_empty() && !report.diagnostics.is_empty()));
+    // The code is computed once here so `list` and `list --json` never disagree about whether the same run succeeded.
+    let code = i32::from(report.failed());
     if json {
         (deps.log)(&report.to_json());
         for diagnostic in &report.diagnostics {

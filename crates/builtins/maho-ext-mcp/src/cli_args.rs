@@ -80,6 +80,9 @@ pub fn parse_mcp_cli_args(
             return Err(McpCliUsageError(format!("Unknown option {raw_name}.")));
         };
         if kind == McpCliOptionKind::Flag {
+            if inline.is_some() {
+                return Err(McpCliUsageError(format!("--{name} takes no value.")));
+            }
             parsed.flags.insert(name.to_owned());
             index += 1;
             continue;

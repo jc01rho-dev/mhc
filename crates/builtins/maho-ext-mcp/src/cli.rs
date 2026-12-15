@@ -103,7 +103,7 @@ pub async fn run_mcp_cli(args: &[String], deps: &McpCliDeps) -> i32 {
     match outcome {
         Ok(code) => code,
         Err(error) => {
-            // A usage mistake names its remedy; a runtime refusal does not, as upstream.
+            // Only usage errors reach here; runtime refusals are reported where they happen without the hint.
             let message = format!("{error}");
             (deps.error)(&format!("{message}\n{HELP_HINT}"));
             1
@@ -141,8 +141,13 @@ fn add(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageError> {
     }
     let entry = build_entry(&parsed)?;
     let path = config_path(&parsed, deps);
-    crate::config_edit::add_mcp_server_entry(&path, &name, entry)
-        .map_err(|error| McpCliUsageError(error.to_string()))?;
+    match crate::config_edit::add_mcp_server_entry(&path, &name, entry) {
+        Ok(()) => {}
+        Err(error) => {
+            (deps.error)(&error.to_string());
+            return Ok(1);
+        }
+    }
     (deps.log)(&format!(
         "Added MCP server \"{name}\" to {}.",
         path.display()
@@ -275,9 +280,14 @@ fn remove(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsageError> {
     let parsed = parse_mcp_cli_args(args, &[("local", McpCliOptionKind::Flag)])?;
     let name = single_name(&parsed, "remove <server> [-l]")?;
     let path = config_path(&parsed, deps);
-    if crate::config_edit::remove_mcp_server_entry(&path, &name)
-        .map_err(|error| McpCliUsageError(error.to_string()))?
-    {
+    let removed = match crate::config_edit::remove_mcp_server_entry(&path, &name) {
+        Ok(value) => value,
+        Err(error) => {
+            (deps.error)(&error.to_string());
+            return Ok(1);
+        }
+    };
+    if removed {
         (deps.log)(&format!(
             "Removed MCP server \"{name}\" from {}.",
             path.display()

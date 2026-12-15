@@ -98,24 +98,41 @@ fn write_editable_config(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| McpConfigValidationError(e.to_string()))?;
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    let payload = format!(
+        "{}\n",
+        serde_json::to_string_pretty(config)
+            .map_err(|e| McpConfigValidationError(e.to_string()))?
+    );
+    // Write to a temp file in the same directory, then rename, so a crash or write error can never leave
+    // `mcp.json` truncated or empty. The mode is applied to the temp file before the rename, so it holds
+    // for pre-existing files too (not only newly created ones).
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mcp.json")
+    ));
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = opts
+            .open(&tmp)
+            .map_err(|e| McpConfigValidationError(e.to_string()))?;
+        use std::io::Write;
+        file.write_all(payload.as_bytes())
+            .map_err(|e| McpConfigValidationError(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| McpConfigValidationError(e.to_string()))?;
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| McpConfigValidationError(e.to_string()))?;
-    use std::io::Write;
-    writeln!(
-        file,
-        "{}",
-        serde_json::to_string_pretty(config)
-            .map_err(|e| McpConfigValidationError(e.to_string()))?
-    )
-    .map_err(|e| McpConfigValidationError(e.to_string()))
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, payload.as_bytes()).map_err(|e| McpConfigValidationError(e.to_string()))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| McpConfigValidationError(e.to_string()))?;
+    Ok(())
 }
 
 /// Adds one declaration to `path` (upstream `addMcpServerEntry`).
@@ -162,14 +179,19 @@ pub fn remove_mcp_server_entry(path: &Path, name: &str) -> Result<bool, McpConfi
         return Ok(false);
     }
     let mut config = read_editable_config(path)?;
-    let Some(servers) = config
-        .as_object_mut()
-        .and_then(|object| object.get_mut("mcpServers"))
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return Ok(false);
+    let removed = {
+        let servers = match config
+            .as_object_mut()
+            .and_then(|object| object.get_mut("mcpServers"))
+        {
+            None => return Ok(false),
+            Some(value) => value
+                .as_object_mut()
+                .ok_or_else(|| McpConfigValidationError("mcpServers must be an object.".into()))?,
+        };
+        servers.remove(name).is_some()
     };
-    if servers.remove(name).is_none() {
+    if !removed {
         return Ok(false);
     }
     write_editable_config(path, &config)?;

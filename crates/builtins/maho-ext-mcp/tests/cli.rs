@@ -102,6 +102,19 @@ fn missing_server_command() -> Vec<String> {
     vec!["/nonexistent/mhc-mcp-missing-server".into()]
 }
 
+// A runtime refusal (an existing name) does not carry the usage hint.
+#[tokio::test]
+async fn an_existing_name_refusal_does_not_print_the_help_hint() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = Cli::new(root.path());
+    cli.write_global(serde_json::json!({"fx": {"command": "/bin/true"}}));
+
+    assert_eq!(cli.run(&["add", "fx", "--", "/bin/true"]).await, 1);
+    let stderr = Recording::lines(&cli.out, Which::Stderr).join("\n");
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert!(!stderr.contains("mhc mcp help"), "{stderr}");
+}
+
 // senpi cli.test.ts "adds a stdio server once and refuses the same name again without touching the file":
 // the first `add` writes the declaration, and a repeat refuses *and leaves the file byte-identical*.
 #[tokio::test]
@@ -280,6 +293,26 @@ async fn removing_an_absent_server_exits_1() {
     );
 }
 
+// Removing from a file whose `mcpServers` is not an object reports the parse/validation error instead of
+// "server absent".
+#[tokio::test]
+async fn remove_reports_a_non_object_mcp_servers() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = Cli::new(root.path());
+    std::fs::write(
+        cli.agent_dir.join("mcp.json"),
+        serde_json::json!({"mcpServers": 7}).to_string(),
+    )
+    .unwrap();
+
+    assert_eq!(cli.run(&["remove", "fx"]).await, 1);
+    assert!(
+        Recording::lines(&cli.out, Which::Stderr)
+            .iter()
+            .any(|line| line.contains("mcpServers must be an object")),
+    );
+}
+
 // Upstream `remove`: the file the server is *not* in is named, so the next call is one flag away.
 #[tokio::test]
 async fn removing_from_the_wrong_file_points_at_the_right_one() {
@@ -393,12 +426,20 @@ async fn list_exits_1_when_an_enabled_server_does_not_connect() {
     assert_eq!(code, 1);
 }
 
+// A broken mcp.json makes `list` (plain) exit 1, not 0.
+#[tokio::test]
+async fn list_exits_1_on_a_config_load_failure_in_plain_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = Cli::new(root.path());
+    std::fs::write(cli.agent_dir.join("mcp.json"), "{not json").unwrap();
+
+    assert_eq!(cli.run(&["list"]).await, 1);
+}
+
 // A disabled server is never started, so `list` stays cheap and truthful about it.
 #[tokio::test]
 async fn list_reports_a_disabled_server_without_connecting_it() {
     let root = tempfile::tempdir().unwrap();
-    let cli = Cli::new(root.path());
-    let missing = missing_server_command();
     cli.write_global(serde_json::json!({"off": {"command": missing[0], "enabled": false}}));
 
     let code = cli.run(&["list"]).await;
@@ -408,6 +449,20 @@ async fn list_reports_a_disabled_server_without_connecting_it() {
         vec!["off disabled source=global".to_owned()]
     );
     assert_eq!(code, 0);
+}
+
+// A flag never consumes an inline value: `--json=false` is a usage mistake, not "flag on".
+#[tokio::test]
+async fn a_flag_rejects_an_inline_value() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = Cli::new(root.path());
+
+    assert_eq!(cli.run(&["list", "--json=false"]).await, 1);
+    assert!(
+        Recording::lines(&cli.out, Which::Stderr)
+            .iter()
+            .any(|line| line.contains("takes no value")),
+    );
 }
 
 // Upstream: `list` takes `--json` and nothing else.
@@ -465,6 +520,23 @@ async fn login_and_logout_refuse_an_unknown_or_misplaced_server() {
             .any(|line| line.contains("not in the project; omit -l")),
         "{:?}",
         Recording::lines(&cli.out, Which::Stderr)
+    );
+}
+
+// `--timeout 1e20` (beyond u64::MAX seconds) must not panic: it is a usage error.
+#[tokio::test]
+async fn login_rejects_an_out_of_range_timeout_without_panicking() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = Cli::new(root.path());
+    cli.write_global(serde_json::json!({
+        "srv": {"url": "https://srv.example/mcp"},
+    }));
+
+    assert_eq!(cli.run(&["login", "srv", "--timeout", "1e20"]).await, 1);
+    assert!(
+        Recording::lines(&cli.out, Which::Stderr)
+            .iter()
+            .any(|line| line.contains("positive number of seconds")),
     );
 }
 

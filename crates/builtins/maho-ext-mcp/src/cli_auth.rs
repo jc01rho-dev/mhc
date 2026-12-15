@@ -81,6 +81,8 @@ pub async fn login(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsag
             "--timeout must be a positive number of seconds.".into(),
         ));
     }
+    let timeout = Duration::try_from_secs_f64(timeout_seconds)
+        .map_err(|_| McpCliUsageError("--timeout must be a positive number of seconds.".into()))?;
     let config = resolve(&name, &parsed, deps)?;
     if config.url.as_deref().unwrap_or_default().is_empty() {
         return Err(McpCliUsageError(format!(
@@ -122,7 +124,7 @@ pub async fn login(args: &[String], deps: &McpCliDeps) -> Result<i32, McpCliUsag
     };
     let sign_in = run_auth(&auth_deps);
     // The flow waits for a browser redirect that may never come; the bound is the CLI's own.
-    let bounded = tokio::time::timeout(Duration::from_secs_f64(timeout_seconds), sign_in).await;
+    let bounded = tokio::time::timeout(timeout, sign_in).await;
     match bounded {
         Err(_) => {
             (deps.error)(&format!(
