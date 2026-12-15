@@ -619,12 +619,16 @@ impl WorkerState {
                     .scope(connection, async {
                         if let Some(live) = weak() {
                             live.replay_extension_events(std::sync::Arc::new(move |name, data| {
-                                let record = serde_json::json!({
+                                let mut record = serde_json::json!({
                                     "type": "extension_event",
                                     "name": name,
                                     "data": data,
                                     "sessionId": replay_session_id,
                                 });
+                                // Marks the replay so the host scopes it to `connection` alone and keeps live
+                                // `extension_event`s on the broadcast path; the host strips the marker.
+                                record[crate::multi_session_host::WORKER_REPLAY_MARKER] =
+                                    serde_json::Value::Bool(true);
                                 if let Some(live) = weak() {
                                     publish_output(&port, &live, record);
                                 }
