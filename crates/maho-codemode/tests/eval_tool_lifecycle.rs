@@ -725,7 +725,7 @@ async fn detached_eval_cell_job_stop_terminates_cell_and_is_idempotent() {
     assert_eq!(job_id, "stop-cell");
     assert_eq!(description.as_deref(), Some("watch work"));
 
-    tokio::time::timeout(Duration::from_secs(10), stop_fn("turn-1".into()))
+    tokio::time::timeout(Duration::from_secs(10), stop_fn(Some("turn-1".to_owned())))
         .await
         .expect("stop bounded")
         .expect("detached cell stop succeeds");
@@ -751,7 +751,7 @@ async fn detached_eval_cell_job_stop_terminates_cell_and_is_idempotent() {
     );
 
     // Calling the stop closure again once settled stays idempotent (no spurious failure under abort race).
-    tokio::time::timeout(Duration::from_secs(5), stop_fn("turn-1".into()))
+    tokio::time::timeout(Duration::from_secs(5), stop_fn(Some("turn-1".to_owned())))
         .await
         .expect("idempotent stop bounded")
         .expect("idempotent stop after settlement");
