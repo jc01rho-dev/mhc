@@ -6900,11 +6900,15 @@ impl AgentSession {
             return;
         }
         let activity = self.activity_snapshot();
-        let entries = self.with_session_manager(|manager| {
-            // senpi#7596: the reducer keeps only child reports for a refresh reader; the whole fold is not cloned.
+        let entries: Vec<Value> = self.with_session_manager(|manager| {
+            // senpi#7596: a per-turn refresh reader needs only the child reports, so it folds the child-lifecycle
+            // entries alone (`CHILDREN_HISTORY`); the whole `LifecycleFold` (lifecycle/custody/interrupted) is never
+            // cloned on a refresh. The fold's memo advances incrementally over the appended entries.
             manager
-                .reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY)
-                .children_entries()
+                .reduce_history(&crate::lifecycle_history::CHILDREN_HISTORY)
+                .values()
+                .map(|(entry, _)| entry.clone())
+                .collect()
         });
         let children = crate::lifecycle_children::LifecycleChildren::new(&entries);
         let pending = self.pending_message_count();
@@ -14509,8 +14513,8 @@ impl AgentSession {
         reason: maho_ext_api::SessionReason,
         target_session_file: Option<String>,
     ) {
-        self.mark_session_shutdown_started();
-        let mut guard = self.extension_runner.lock().await.clone();
+        let (mut guard, epoch) = self.bound_session_shutdown_runner().await;
+        self.mark_session_shutdown_epoch_started(epoch);
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
                 closed: false,
@@ -25192,22 +25196,28 @@ impl AgentSession {
         });
     }
 
-    /// The total wait one `session_shutdown` emission may take: the configured quit budget, never below the shipped
-    /// default, so a handler that never returns cannot hold a teardown forever.
+    /// The total wait one `session_shutdown` emission may take. Uses the same configured quit budget as the quit path
+    /// (`set_shutdown_quit_budget_resolver`), so a user-set shorter budget is honoured in dispose too; a disabled (0)
+    /// or unreadable setting falls back to the shipped default, since dispose must still attempt delivery and cannot
+    /// wait forever on a handler that never returns.
     fn session_shutdown_quit_budget(&self) -> u64 {
         let configured = self.with_settings_manager(|manager| {
             manager
                 .get_session_shutdown_quit_budget_ms()
                 .unwrap_or(crate::settings_manager::DEFAULT_SESSION_SHUTDOWN_QUIT_BUDGET_MS)
         });
-        configured.max(crate::settings_manager::DEFAULT_SESSION_SHUTDOWN_QUIT_BUDGET_MS)
+        if configured == 0 {
+            crate::settings_manager::DEFAULT_SESSION_SHUTDOWN_QUIT_BUDGET_MS
+        } else {
+            configured
+        }
     }
 
-    /// Marks this generation as having started its `session_shutdown` (senpi `shutdownStarted = true`), so a later
-    /// `dispose()` / retirement does not start a second one for the same generation. A session with no bound runner yet
-    /// (generation 0) marks nothing: the first runner it binds still gets its own delivery.
-    fn mark_session_shutdown_started(&self) {
-        let epoch = self.extension_runner_epoch.load(Ordering::SeqCst);
+    /// Marks `epoch` as having started its `session_shutdown` (senpi `shutdownStarted = true`), so a later
+    /// `dispose()` / retirement does not start a second one for the same generation. Generation 0 marks nothing: the
+    /// first runner it binds still gets its own delivery. `epoch` must be the generation the bound runner was read
+    /// under, so a concurrent rebind cannot mark a generation the runner is not.
+    fn mark_session_shutdown_epoch_started(&self, epoch: u64) {
         if epoch == 0 {
             return;
         }
@@ -25225,6 +25235,16 @@ impl AgentSession {
         }
     }
 
+    /// The bound runner and the generation it belongs to, read under the same lock: the epoch and the clone never
+    /// disagree, so a concurrent rebind cannot mark a generation the runner is not.
+    async fn bound_session_shutdown_runner(&self) -> (Option<ExtensionRunner>, u64) {
+        let guard = self.extension_runner.lock().await;
+        (
+            guard.clone(),
+            self.extension_runner_epoch.load(Ordering::SeqCst),
+        )
+    }
+
     /// Claims this generation's single retirement `session_shutdown` (senpi `invalidate`'s `if (!shutdownStarted)`),
     /// returning a clone of the bound runner with the `extension_runner` guard already released. `None` when no runner
     /// is bound or this generation already started one; the compare-and-swap means a concurrent quit and `dispose()`
@@ -25232,13 +25252,7 @@ impl AgentSession {
     async fn claim_session_shutdown(&self) -> Option<ExtensionRunner> {
         // The epoch is read under the same lock a bind writes both under, so the clone and the generation it names
         // never disagree; the guard is released before any handler runs.
-        let (runner, epoch) = {
-            let guard = self.extension_runner.lock().await;
-            (
-                guard.clone(),
-                self.extension_runner_epoch.load(Ordering::SeqCst),
-            )
-        };
+        let (runner, epoch) = self.bound_session_shutdown_runner().await;
         // No bound runner, or a generation 0 that never had one: nothing to deliver to.
         let runner = runner?;
         if epoch == 0 {
@@ -25263,8 +25277,8 @@ impl AgentSession {
 
     /// Emit a `session_shutdown` event through the bound extension runner.
     pub async fn emit_session_shutdown(&self, reason: maho_ext_api::SessionReason) {
-        self.mark_session_shutdown_started();
-        let mut guard = self.extension_runner.lock().await.clone();
+        let (mut guard, epoch) = self.bound_session_shutdown_runner().await;
+        self.mark_session_shutdown_epoch_started(epoch);
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
                 closed: false,
@@ -25310,9 +25324,9 @@ impl AgentSession {
     /// senpi `emitSessionShutdownEvent(runner, {reason: "quit"}, {processExit})`: with `process_exit` the
     /// handlers share the total quit budget counted from this request (senpi#3711).
     pub async fn emit_session_shutdown_for_quit(&self, process_exit: bool) {
-        self.mark_session_shutdown_started();
+        let (mut guard, epoch) = self.bound_session_shutdown_runner().await;
         let closed_on_request = self.closed_on_request.load(Ordering::SeqCst);
-        let mut guard = self.extension_runner.lock().await.clone();
+        self.mark_session_shutdown_epoch_started(epoch);
         if let Some(runner) = guard.as_mut() {
             let event = maho_ext_api::SessionShutdownEvent {
                 closed: closed_on_request,

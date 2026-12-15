@@ -449,6 +449,9 @@ impl SessionWorkObligations {
         }
         Ok(())
     }
+    /// An id-based custody lookup: a closed record leaves memory (senpi#7784), so it is reported as a violation
+    /// naming the id rather than the record's key, and a never-held id is the same violation. Callers that only
+    /// know a ticket, not an id, go through `ticket_record`, which answers `None` for a closed ticket.
     fn owned(&self, id: &str) -> Result<WorkCustodyRecord, CustodyViolation> {
         let r = self.records.get(id);
         r.filter(|r| custody_is_open(r))
@@ -777,8 +780,36 @@ mod tests {
         assert_eq!(restored.admission(&ticket), TicketAdmission::Closed);
         assert!(restored.active().is_empty());
     }
-    /// senpi `SessionLifecycleOptions.closedTickets`: the tickets the fold closed reach the registry, so a ticket whose
-    /// record the fold dropped still reads `closed` instead of `unknown`.
+    /// senpi#7784: once a custody closes, its id-based token ops (id `owned`) answer a `CustodyViolation` instead of
+    /// silently resurrecting or reusing the closed record. Ticket-based transitions are the no-op path.
+    #[test]
+    fn a_closed_custody_token_is_not_reused() {
+        let (mut r, _) = registry();
+        let token = r.open("work", ObligationKind::Background, None);
+        let ticket = token.ticket(&mut r).unwrap();
+        r.queue(&ticket, payload()).unwrap();
+        r.end_delivery(&ticket);
+        r.passive(&ticket).unwrap();
+        assert_eq!(r.admission(&ticket), TicketAdmission::Closed);
+        assert!(
+            token.ticket(&mut r).is_err(),
+            "ticket on closed custody is a violation"
+        );
+        assert!(
+            token.close(&mut r, State::Cancelled).is_err(),
+            "close on closed custody is a violation"
+        );
+        assert!(
+            token.held_as_notice(&mut r, "notice").is_err(),
+            "notice on closed custody is a violation"
+        );
+        assert!(
+            token.transfer(&mut r, "other", None).is_err(),
+            "transfer on closed custody is a violation"
+        );
+    }
+    /// senpi#7784: the tickets the fold closed reach the registry (via `LifecycleFold::closed_tickets`/`closed_tickets_of`),
+    /// so a ticket whose record the fold dropped still reads `closed` instead of `unknown`.
     #[test]
     fn fold_closed_tickets_reach_the_registry_and_take_a_resend_to_closed() {
         let mut closed = crate::entry_id_set::EntryIdSet::new();
@@ -789,6 +820,32 @@ mod tests {
         );
         assert_eq!(registry.admission("folded"), TicketAdmission::Closed);
         assert_eq!(registry.admission("unknown"), TicketAdmission::Unknown);
+    }
+
+    /// senpi#7784: when the store no longer returns the closed record (the fold dropped it), the fold's own closed
+    /// ticket set, derived from the entries via `closed_tickets_of`, is enough to answer `closed`.
+    #[test]
+    fn the_fold_alone_closes_a_ticket_whose_record_left_the_store() {
+        let entries = vec![serde_json::json!({
+            "type": "custom",
+            "customType": "work-custody",
+            "data": {
+                "sessionId": "s",
+                "id": "w1",
+                "key": "delivery:peer-1",
+                "kind": "background",
+                "state": "passive",
+                "ticketId": "folded-ticket",
+            }
+        })];
+        let closed = crate::lifecycle_history::closed_tickets_of(&entries, "s");
+        assert!(closed.has("folded-ticket"));
+        let registry = SessionWorkObligations::restored(
+            Box::new(Store(Arc::new(Mutex::new(Data::default())))),
+            closed,
+        );
+        assert_eq!(registry.admission("folded-ticket"), TicketAdmission::Closed);
+        assert!(registry.active().is_empty());
     }
 
     #[test]

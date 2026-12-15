@@ -42,7 +42,9 @@ impl LifecycleFold {
         }
     }
 
-    /// The folded entries restoration reads.
+    /// The folded entries restoration reads. Grouped by kind (lifecycle, custody, children, interrupted) rather
+    /// than in file order; every consumer is a keyed lookup (`LifecycleLedger::new` takes the newest lifecycle record
+    /// by `seq`, custody by id, children by task), so the grouping does not change restoration behaviour.
     pub fn entries(&self) -> Vec<Value> {
         let mut entries: Vec<Value> = self
             .lifecycle
@@ -53,15 +55,6 @@ impl LifecycleFold {
         entries.extend(self.children.values().map(|(entry, _)| entry.clone()));
         entries.extend(self.interrupted.iter().cloned());
         entries
-    }
-
-    /// The child-lifecycle entries of the fold, and nothing else: a per-refresh reader of the children registry
-    /// (`refresh_lifecycle`) takes only these, so it does not clone the lifecycle, custody or interrupted state.
-    pub fn children_entries(&self) -> Vec<Value> {
-        self.children
-            .values()
-            .map(|(entry, _)| entry.clone())
-            .collect()
     }
 
     /// A copy of the tickets whose custody the session `sessionId` closed: a restored registry adds to its own.
@@ -120,20 +113,7 @@ impl LifecycleFold {
                     self.closed.entry(session_id).or_default().add(ticket);
                 }
             }
-            Some("child-lifecycle") => {
-                let Some(report) = read_child_report(&data) else {
-                    return;
-                };
-                let task = report
-                    .get("taskId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let key = format!("{}:{task}", Self::session_id(entry));
-                if replace_child_report(self.children.get(&key).map(|(_, held)| held), &report) {
-                    self.children.insert(key, (entry.clone(), report));
-                }
-            }
+            Some("child-lifecycle") => Self::accept_child(&mut self.children, entry),
             Some("interrupted-run") => self.interrupted.push(entry.clone()),
             _ => {}
         }
@@ -146,6 +126,50 @@ pub static LIFECYCLE_HISTORY: HistoryReducer<LifecycleFold> = HistoryReducer {
     initial: LifecycleFold::new,
     add: |fold, entry| fold.add(entry),
 };
+
+/// Fold the child-lifecycle records of `entries` alone: `refresh_lifecycle` reads only these on every turn, so its
+/// memoized state is the child reports alone and never clones the lifecycle, custody or interrupted state of the
+/// whole fold (senpi#7596). The same `accept_child` keeps both folds in sync.
+pub static CHILDREN_HISTORY: HistoryReducer<IndexMap<String, (Value, Value)>> = HistoryReducer {
+    initial: IndexMap::new,
+    add: |children, entry| LifecycleFold::accept_child(children, entry),
+};
+
+impl LifecycleFold {
+    /// The child-lifecycle branch of the fold, shared with `CHILDREN_HISTORY` so the two folds never disagree.
+    pub(crate) fn accept_child(children: &mut IndexMap<String, (Value, Value)>, entry: &Value) {
+        let data = entry.get("data").cloned().unwrap_or(Value::Null);
+        let Some(report) = read_child_report(&data) else {
+            return;
+        };
+        let task = report
+            .get("taskId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let session_id = entry
+            .get("data")
+            .filter(|data| is_record(data))
+            .and_then(|data| data.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let key = format!("{session_id}:{task}");
+        if replace_child_report(children.get(&key).map(|(_, held)| held), &report) {
+            children.insert(key, (entry.clone(), report));
+        }
+    }
+}
+
+/// The tickets the restoration fold closes out of `entries` for `session_id` (senpi#7784): a controller restored from
+/// its own entries closes what they closed, whatever set its caller had.
+pub fn closed_tickets_of(entries: &[Value], session_id: &str) -> EntryIdSet {
+    let mut fold = LifecycleFold::new();
+    for entry in entries {
+        fold.add(entry);
+    }
+    fold.closed_tickets(session_id)
+}
 
 /// The bookkeeping entries a restored session reads, folded (senpi#7596).
 pub fn lifecycle_history(entries: &[Value]) -> Vec<Value> {
@@ -247,7 +271,7 @@ mod tests {
     }
 
     fn child(session: &str, task: &str, epoch: u64, generation: u64, terminal: bool) -> Value {
-        let mut report = json!({"type":"custom","customType":"child-lifecycle","data":{"sessionId":session,"taskId":task,"childSessionId":format!("{session}-child"),"runEpoch":epoch,"generation":generation,"state":"working"}});
+        let mut report = json!({"type":"custom","customType":"child-lifecycle","data":{"sessionId":session,"taskId":task,"childSessionId":format!("{session}-child"),"runEpoch":epoch,"generation":generation,"state":"running"}});
         if terminal {
             report["data"]["terminal"] = json!("completed");
             report["data"]["state"] = json!("done");

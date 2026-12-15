@@ -9716,8 +9716,10 @@ async fn a_queued_answer_precedes_the_queue_update_announcing_it() {
         prompted.expect("retained prompt"),
         PromptDisposition::Queued
     );
-    session.clear_queue(false);
+    // Snapshot before clearing: `clear_queue` emits its own `queue_update`, which must not be counted in the
+    // answer→update ordering the test pins.
     let seen = lock(&order).clone();
+    session.clear_queue(false);
     session.dispose().await;
     assert_eq!(
         seen,
@@ -13795,9 +13797,15 @@ async fn a_restored_session_refuses_a_closed_tickets_resend() {
             .reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY)
             .entries()
     });
+    // Narrow to custody: a session-lifecycle record may be written at session creation, so only custody entries
+    // must be empty after the fold drops the closed record.
     assert!(
-        folded_entries.is_empty(),
-        "the closed record left the fold: only its ticket is left"
+        folded_entries
+            .iter()
+            .filter(|e| e["customType"] == "work-custody")
+            .count()
+            == 0,
+        "the closed custody record left the fold: only its ticket is left"
     );
     assert_eq!(
         session.with_work_obligations(|registry| registry.admission("closed-ticket")),
