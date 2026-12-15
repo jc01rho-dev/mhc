@@ -210,16 +210,17 @@ pub async fn run_abort(
     run_abort_dispatched(ctx, command, dispatch, None).await
 }
 
-/// run_abort with dispatched: fields the dispatch decided (a Stop's kept inputs, senpi#7985) added to the
-/// answer.
+/// Fields an abort's dispatch decides (a Stop's kept inputs, senpi#7985), awaited once the dispatch was spawned.
+pub type DispatchedFields = Box<dyn FnOnce() -> BoxFuture<'static, Value> + Send>;
+
+/// run_abort with dispatched: fields the dispatch decided added to the answer. A replay spawns no dispatch,
+/// so it answers with the recorded effect alone and never awaits them.
 pub async fn run_abort_dispatched(
     ctx: &EffectCommandContext,
     command: &Value,
     dispatch: BoxFuture<'static, ()>,
-    dispatched: Option<Box<dyn FnOnce() -> Value + Send>>,
+    dispatched: Option<DispatchedFields>,
 ) -> Value {
-    // Evaluated at each answer below, never before the dispatch runs: the kept ids are decided by the dispatch.
-    let mut dispatched = dispatched;
     if let Some(invalid) = invalid_grace(command) {
         return invalid;
     }
@@ -231,11 +232,11 @@ pub async fn run_abort_dispatched(
     match begin_if_effect(ctx, EffectCommandKind::Abort, command).await {
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(status))) => {
-            let mut data = object(effect_answer(&status, ctx.session_id.as_deref(), true));
-            if let Some(decided) = dispatched.take() {
-                data.extend(object(decided()));
-            }
-            return respond(id, "abort", Some(Value::Object(data)));
+            return respond(
+                id,
+                "abort",
+                Some(effect_answer(&status, ctx.session_id.as_deref(), true)),
+            );
         }
         Ok(_) => {}
     }
@@ -279,20 +280,15 @@ pub async fn run_abort_dispatched(
         )
     };
     if !quiesced {
-        let data = match (&status, &dispatched) {
-            (Some(status), Some(_)) => {
-                let mut data = object(effect_answer(status, ctx.session_id.as_deref(), false));
-                data.extend(object(dispatched.take().expect("dispatched raced")()));
-                Some(Value::Object(data))
-            }
-            (Some(status), None) => Some(effect_answer(status, ctx.session_id.as_deref(), false)),
-            (None, Some(_)) => Some(Value::Object(object(dispatched
-                .take()
-                .expect("dispatched raced")(
-            )))),
-            (None, None) => None,
+        let answer = status
+            .as_ref()
+            .map(|status| effect_answer(status, ctx.session_id.as_deref(), false));
+        let Some(decided) = dispatched else {
+            return respond(id, "abort", answer);
         };
-        return respond(id, "abort", data);
+        let mut data = answer.map(object).unwrap_or_default();
+        data.extend(object(decided().await));
+        return respond(id, "abort", Some(Value::Object(data)));
     }
     let idle = if await_idle {
         let grace = command["graceMs"]
@@ -314,8 +310,8 @@ pub async fn run_abort_dispatched(
     data.insert("stopped".into(), idle.into());
     data.insert("idle".into(), idle.into());
     data.insert("cleared".into(), cleared.into());
-    if let Some(decided) = dispatched.take() {
-        data.extend(object(decided()));
+    if let Some(decided) = dispatched {
+        data.extend(object(decided().await));
     }
     respond(id, "abort", Some(Value::Object(data)))
 }

@@ -339,22 +339,14 @@ async fn abort(
     let keep_person = stop && command["keepQueued"] == true;
     let session = context.session.clone();
     // The dispatch decides the kept inputs; the answer waits for that decision (senpi#7985).
+    // Only the dispatch holds the sender: a dispatch that never runs (a replay) ends the wait with no ids.
     let (kept_tx, kept_rx) =
         tokio::sync::oneshot::channel::<maho_core::agent_session::KeptPersonInput>();
-    let kept_cell = std::sync::Arc::new(std::sync::Mutex::new(Some(kept_tx)));
-    let kept_tx_for_stop = kept_cell.clone();
     let dispatch: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
         // The abort completes on its own; a host reports a failure out of band and never waits on it.
         if stop {
             if keep_person {
-                let input = session.keep_person_queued_through_stop();
-                if let Some(tx) = kept_tx_for_stop
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                {
-                    let _sent = tx.send(input);
-                }
+                let _sent = kept_tx.send(session.keep_person_queued_through_stop());
             }
             session.stop().await;
         } else {
@@ -385,26 +377,24 @@ async fn abort(
         };
         return success(command.get("id"), "abort", data);
     };
-    let mut kept_rx = Some(kept_rx);
     let release_cell = std::sync::Arc::new(std::sync::Mutex::new(
         None::<maho_core::agent_session::KeptPersonInput>,
     ));
     let release_for_decided = release_cell.clone();
-    let decided: Box<dyn FnOnce() -> Value + Send> = Box::new(move || {
-        // Blocking recv is safe: run_abort_dispatched evaluates this only after the dispatch ran.
-        let input = match kept_rx.take() {
-            Some(rx) => rx.blocking_recv().ok(),
-            None => None,
-        };
-        let ids = input
-            .as_ref()
-            .map(|input| input.client_message_ids.clone())
-            .unwrap_or_default();
-        *release_for_decided
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = input;
-        json!({"keptClientMessageIds": ids})
-    });
+    let decided: maho_rpc::effect_commands::DispatchedFields =
+        Box::new(move || -> futures::future::BoxFuture<'static, Value> {
+            Box::pin(async move {
+                let input = kept_rx.await.ok();
+                let ids = input
+                    .as_ref()
+                    .map(|input| input.client_message_ids.clone())
+                    .unwrap_or_default();
+                *release_for_decided
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = input;
+                json!({"keptClientMessageIds": ids})
+            })
+        });
     let answer = maho_rpc::effect_commands::run_abort_dispatched(
         &effects,
         command,

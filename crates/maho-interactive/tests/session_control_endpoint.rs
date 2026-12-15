@@ -1025,6 +1025,32 @@ async fn abort_effects_and_effect_status_are_served_from_the_sessions_ledger() {
     fixture.endpoint.dispose().await;
 }
 
+// senpi#7985: a person's Stop with `keepQueued` names its kept inputs once the dispatch decided them, and a
+// replay of the same effect (which runs no dispatch) answers from the ledger instead of waiting on one.
+#[tokio::test]
+async fn a_kept_stop_answers_its_kept_ids_and_its_replay_does_not_wait_on_a_dispatch() {
+    let fixture = start_endpoint(None).await;
+    let mut client = SocketClient::connect(&fixture.socket).await;
+    let declared = client
+        .request(json!({"type": "set_client_info", "capabilities": ["interactive_user"]}))
+        .await;
+    assert_eq!(declared["success"], true, "{declared}");
+    let stop =
+        json!({"type": "abort", "intent": "stop", "keepQueued": true, "effectId": "e-stop-1"});
+    let stopped = client.request(stop.clone()).await;
+    assert_eq!(stopped["success"], true, "{stopped}");
+    assert_eq!(stopped["data"]["effectId"], "e-stop-1", "{stopped}");
+    assert_eq!(
+        stopped["data"]["keptClientMessageIds"],
+        json!([]),
+        "{stopped}"
+    );
+    let replayed = client.request(stop).await;
+    assert_eq!(replayed["success"], true, "{replayed}");
+    assert_eq!(replayed["data"]["replayed"], true, "{replayed}");
+    fixture.endpoint.dispose().await;
+}
+
 #[test]
 fn public_control_surface_preserves_literal_updates_and_disconnected_answers() {
     use maho_interactive::session_control_surface::{
