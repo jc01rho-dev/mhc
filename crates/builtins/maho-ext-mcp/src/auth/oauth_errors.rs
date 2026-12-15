@@ -81,6 +81,15 @@ pub fn describe_oauth_error(error: &OAuthFlowError) -> String {
     }
 }
 
+/// The authorization server refused the client itself (RFC 6749 section 5.2 `invalid_client` or
+/// `unauthorized_client`), not the code: such a client cannot sign in again.
+pub fn oauth_error_is_rejected_client(error: &OAuthFlowError) -> bool {
+    matches!(
+        error.oauth_error.as_deref(),
+        Some("invalid_client" | "unauthorized_client")
+    )
+}
+
 pub fn is_invalid_grant(error: &Value) -> bool {
     if let Some(code) = error.get("errorCode").and_then(Value::as_str) {
         return [
