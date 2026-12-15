@@ -22684,6 +22684,11 @@ impl AgentSession {
                 let noted = serde_json::to_value(&message)
                     .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                 hold.note(&source, Some(noted));
+                // Release `engine_turn_hold` before resolving the delivery receipt: synchronous
+                // `on_settled` hooks (e.g. external-admission custody settlement) call
+                // `with_work_obligations` -> `refresh_lifecycle` -> `holds()`, which re-acquires
+                // `engine_turn_hold`.
+                drop(hold);
                 if let Some(receipt) = receipt {
                     receipt.resolve_delivered();
                 }
