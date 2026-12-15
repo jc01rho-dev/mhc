@@ -1750,13 +1750,22 @@ impl SessionManager {
         {
             return Ok(());
         }
-        self.set_session_file(&session_file, None)
+        self.set_session_file_inner(&session_file, None, false)
     }
 
     pub fn set_session_file(
         &mut self,
         session_file: &str,
         options: Option<NewSessionOptions>,
+    ) -> Result<(), String> {
+        self.set_session_file_inner(session_file, options, true)
+    }
+
+    fn set_session_file_inner(
+        &mut self,
+        session_file: &str,
+        options: Option<NewSessionOptions>,
+        trim_at_load: bool,
     ) -> Result<(), String> {
         self.owned_header_file = None;
         let session_file = resolve_moved_session_path(session_file);
@@ -1786,7 +1795,7 @@ impl SessionManager {
         let Some(current) = self.session_file.clone() else {
             return Ok(());
         };
-        let result = self.load_session_file(&current, options, recovery_cause);
+        let result = self.load_session_file(&current, options, recovery_cause, trim_at_load);
         if result.is_ok() {
             self.journal_replace();
         }
@@ -1798,6 +1807,7 @@ impl SessionManager {
         current: &str,
         options: Option<NewSessionOptions>,
         recovery_cause: crate::session_write_recovery::SessionRecoveryCause,
+        trim_at_load: bool,
     ) -> Result<(), String> {
         let current = current.to_owned();
         if Path::new(&current).exists() {
@@ -1889,7 +1899,9 @@ impl SessionManager {
             // whole-history read, so an open folds it into one stub-sized mirror now instead of keeping
             // every pre-compaction entry of a long session resident. The same trim a live compaction
             // applies, applied to the file's own last compaction.
-            self.trim_mirror_at_load();
+            if trim_at_load {
+                self.trim_mirror_at_load();
+            }
         } else {
             // A caller-chosen id (or the id the file name carries) is already held in the caller's own
             // records: the file has to answer to it now, or a reopen before the first reply would mint another.
@@ -2859,29 +2871,51 @@ impl SessionManager {
         if first_kept_index >= verbatim_start {
             self.verbatim_from_count = self
                 .full_entry_count
-                .saturating_sub(compaction_index + 1 - first_kept_index);
+                .saturating_sub(self.file_entries.len() - first_kept_index);
         }
         let header = self
             .file_entries
             .iter()
             .find(|entry| entry_type(entry) == "session")
             .cloned();
-        let mut retained: Vec<Value> = crate::session_loaded_tail::retained_before_window(
+        let mut retained_before: Vec<Value> = crate::session_loaded_tail::retained_before_window(
             &self.file_entries[..first_kept_index],
             &branch_id_refs,
         )
         .into_iter()
         .cloned()
-        .chain(
-            self.file_entries[first_kept_index..=compaction_index]
-                .iter()
-                .cloned(),
-        )
         .collect();
         let mut parent_id = Value::Null;
-        for entry in &mut retained {
+        let mut kept_ids = std::collections::HashSet::new();
+        for entry in &mut retained_before {
             entry["parentId"] = parent_id;
-            parent_id = entry.get("id").cloned().unwrap_or(Value::Null);
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                kept_ids.insert(id.to_owned());
+                parent_id = Value::String(id.to_owned());
+            } else {
+                parent_id = Value::Null;
+            }
+        }
+        let mut retained = retained_before;
+        for (offset, mut entry) in self.file_entries[first_kept_index..]
+            .iter()
+            .cloned()
+            .enumerate()
+        {
+            let parent_dropped = entry
+                .get("parentId")
+                .and_then(Value::as_str)
+                .is_some_and(|pid| !kept_ids.contains(pid));
+            if offset == 0 || parent_dropped {
+                entry["parentId"] = parent_id.clone();
+            }
+            if let Some(id) = entry.get("id").and_then(Value::as_str) {
+                kept_ids.insert(id.to_owned());
+                parent_id = Value::String(id.to_owned());
+            } else {
+                parent_id = Value::Null;
+            }
+            retained.push(entry);
         }
         self.resident_store.spill_resident();
         self.mirror_trimmed = true;
@@ -6295,6 +6329,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
         let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
         for turn in 0..20 {
             writer.append_message(
                 json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
@@ -6342,6 +6377,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
         let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
         for turn in 0..5 {
             writer.append_message(
                 json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
