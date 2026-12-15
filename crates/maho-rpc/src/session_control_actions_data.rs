@@ -223,11 +223,23 @@ where
             background: None,
         };
     }
-    // senpi#7986: take and stop the turn's jobs concurrently with `stop()` so eval cells the turn's
-    // own abort would end are still named, then run a post-stop pass so any job registered between
-    // the initial take and abort settling is stopped and named too (#391); #337 then stops the rest
-    // of the session's set (senpi#7862).
-    let (mut background, ()) = tokio::join!(stop_background(turn_id.clone()), stop());
+    // senpi#7986: the turn's current jobs are taken before the abort starts, so eval cells the turn's
+    // own abort would end are still named. `RunBackgroundJobs::stop` takes the turn's jobs synchronously
+    // under its lock before its first await, so one pinned poll of `stop_background` applies that take
+    // explicitly instead of relying on `tokio::join!` poll order; the remaining stop work then runs
+    // concurrently with `stop()`. A post-stop pass catches any job registered between the initial take
+    // and abort settling (#391); #337 then stops the rest of the session's set (senpi#7862).
+    let mut first_pass = Box::pin(stop_background(turn_id.clone()));
+    let mut background = match futures::poll!(&mut first_pass) {
+        std::task::Poll::Ready(outcome) => {
+            stop().await;
+            outcome
+        }
+        std::task::Poll::Pending => {
+            let (outcome, ()) = tokio::join!(first_pass, stop());
+            outcome
+        }
+    };
     let late = stop_background(turn_id.clone()).await;
     for job in late.stopped {
         if !background
@@ -396,10 +408,10 @@ mod tests {
         // pass catches any job registered while abort was in flight (deduplicated), then the rest of
         // the session's set stops (senpi#7862).
         let events = log.lock().expect("log").clone();
-        assert_eq!(events.first().map(String::as_str), Some("background of 3"));
-        assert!(events.iter().any(|entry| entry == "turn"), "{events:?}");
-        assert_eq!(events.first().map(String::as_str), Some("background of 3"));
-        assert_eq!(events.last().map(String::as_str), Some("whole set"));
+        assert_eq!(
+            events,
+            ["background of 3", "turn", "background of 3", "whole set"]
+        );
         assert_eq!(
             serde_json::to_value(&outcome).expect("wire"),
             json!({

@@ -758,6 +758,287 @@ async fn detached_eval_cell_job_stop_terminates_cell_and_is_idempotent() {
     kernel.close().await.expect("close kernel");
 }
 
+/// senpi#7986 (PR #391 review): the closest real-component path the split crates allow without new
+/// production hooks - a real `AgentSession` running a turn, a real codemode detached eval cell
+/// registered into that session's run-background registry with the same registrar shape
+/// `crates/maho-codemode/src/lib.rs` builds (`RunBackgroundJobKind::EvalCell` + the
+/// `register_detached_cell_job` stop closure over `EvalDetachedCellManager::stop`), then
+/// `interrupt { background: "stop" }` through `maho_rpc::interrupt_running_turn`. Asserts the answer
+/// names `{"kind":"eval_cell","id":"stop-cell"}` and the cell actually ended (`Cancelled`). The full
+/// production wiring (lib.rs registrar through session start) remains covered by
+/// `detached_eval_cell_job_stop_terminates_cell_and_is_idempotent` for the stop closure itself.
+#[tokio::test]
+async fn interrupt_background_stop_names_real_detached_eval_cell_and_ends_it() {
+    use maho_ai::providers::faux::{
+        FauxAssistantMessageOptions, RegisterFauxProviderOptions, faux_assistant_message,
+        faux_provider, faux_streams,
+    };
+    use maho_ai::types::{ContentBlock, StopReason, ToolCall};
+    use maho_core::agent_session::{AgentSession, AgentSessionConfig};
+
+    let directory = tempfile::tempdir().expect("directory");
+    let cwd = directory.path().to_string_lossy().into_owned();
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        api: Some("faux".into()),
+        provider: Some("faux".into()),
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let model = provider.get_model(Some("faux-1")).expect("model");
+    provider.set_responses(vec![
+        faux_assistant_message(
+            vec![ContentBlock::ToolCall(ToolCall {
+                id: "call-hold".into(),
+                name: "hold".into(),
+                arguments: Default::default(),
+                ..Default::default()
+            })],
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::ToolUse),
+                timestamp: Some(0),
+                ..Default::default()
+            },
+        )
+        .into(),
+        faux_assistant_message(
+            "unreached",
+            FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Stop),
+                timestamp: Some(0),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let stream_fn: maho_agent::types::StreamFn = Arc::new(move |model, context, options| {
+        let mut context = context.clone();
+        context.system_prompt = context.system_prompt.filter(|prompt| !prompt.is_empty());
+        streams.stream_simple(model, &context, options.map(|options| options.simple))
+    });
+    let auth_path = directory.path().join("auth.json");
+    maho_core::auth_storage::AuthStorage::create(&auth_path.to_string_lossy())
+        .set("faux", Some(json!({"type": "api_key", "key": "faux-key"})))
+        .expect("seed faux credential");
+    let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+        maho_core::model_runtime::CreateModelRuntimeOptions {
+            models_path: Some(directory.path().join("models.json")),
+            auth_path: Some(auth_path),
+            providers: Some(vec![provider.provider.clone()]),
+            agent_dir: Some(directory.path().to_owned()),
+            allow_model_network: Some(false),
+            refresh_on_create: Some(false),
+            ..Default::default()
+        },
+    )
+    .expect("valid model runtime");
+    let session = AgentSession::new(AgentSessionConfig {
+        agent: maho_agent::Agent::new(maho_agent::AgentOptions {
+            initial_state: Some(maho_agent::agent::PartialAgentState {
+                model: Some(model),
+                ..Default::default()
+            }),
+            stream_fn: Some(stream_fn),
+            ..Default::default()
+        }),
+        session_manager: maho_core::session_manager::SessionManager::in_memory(&cwd, None, None),
+        settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
+            Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        ),
+        cwd: cwd.clone(),
+        agent_dir: Some(cwd),
+        fallback_now: Some(Arc::new(|| 0.0)),
+        retry_random: Some(Arc::new(|| 0.5)),
+        scoped_models: Vec::new(),
+        favorite_models: Vec::new(),
+        flag_values: Default::default(),
+        custom_tools: Vec::new(),
+        model_runtime: Some(runtime),
+        model_registry: None,
+        uses_default_stream_function: Some(false),
+        initial_active_tool_names: None,
+        default_tool_names: None,
+        eval_only_tool_names: None,
+        allowed_tool_names: None,
+        excluded_tool_names: None,
+        base_tools_override: None,
+        session_start_event: None,
+        auto_title_sessions: Some(false),
+    })
+    .expect("session");
+    let session = Arc::new(session);
+
+    // The turn parks inside this tool until the interrupt aborts it, so the session is genuinely
+    // streaming (and the run is active) when the cell registers and the interrupt lands.
+    let (hold_started_tx, mut hold_started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (hold_release_tx, hold_release_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let hold_release = Arc::new(tokio::sync::Mutex::new(hold_release_rx));
+    let hold_started = Arc::new(hold_started_tx);
+    let hold_tool = maho_agent::types::AgentTool {
+        label: "hold".into(),
+        prepare_arguments: None,
+        execute: Arc::new(move |_, _, signal, _| {
+            let hold_started = hold_started.clone();
+            let hold_release = hold_release.clone();
+            Box::pin(async move {
+                hold_started.send(()).expect("hold start receiver");
+                let signal = signal.expect("running tool cancellation signal");
+                tokio::select! {
+                    _ = signal.cancelled() => {}
+                    result = async { hold_release.lock().await.recv().await } => {
+                        result.expect("hold release");
+                    }
+                }
+                maho_agent::types::AgentToolResult::text("released")
+            })
+        }),
+        replay: None,
+        execution_mode: None,
+        tool: maho_ai::types::Tool {
+            name: "hold".into(),
+            description: "Hold".into(),
+            parameters: json!({"type": "object"}),
+            output_schema: None,
+            freeform: None,
+            constrained_sampling: None,
+        },
+    };
+    session.agent().set_tools(vec![hold_tool]);
+
+    let session_for_prompt = session.clone();
+    let prompt_task = tokio::spawn(async move {
+        session_for_prompt
+            .prompt("keep going", Default::default())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), hold_started_rx.recv())
+        .await
+        .expect("hold tool start deadline")
+        .expect("hold tool started");
+    assert!(session.is_streaming());
+
+    // A real detached codemode cell, registered into the real session exactly as lib.rs'
+    // registrar does: `RunBackgroundJobKind::EvalCell` under the running turn, stop closure from
+    // `register_detached_cell_job` over the real cell manager.
+    let kernel = Arc::new(
+        JavaScriptKernel::start(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            "interrupt-stop-session",
+            4,
+            None,
+        )
+        .await
+        .expect("kernel"),
+    );
+    let cells = Arc::new(Mutex::new(EvalDetachedCellManager::new(Default::default())));
+    let (entered, mut host_calls) = tokio::sync::mpsc::unbounded_channel();
+    let mut options = CreateEvalToolOptions::new(
+        Arc::new(Manager(kernel.clone())),
+        Arc::new(Executor(entered)),
+        cells.clone(),
+        Arc::new(Images),
+    );
+    options.mode = "tui".into();
+    let session_for_register = session.clone();
+    options.register_detached_cell_job = Some(Arc::new(move |cell_id, description, stop| {
+        session_for_register.register_run_background_job(maho_ext_api::RunBackgroundJob {
+            kind: maho_ext_api::RunBackgroundJobKind::EvalCell,
+            id: cell_id,
+            description,
+            stop,
+        })
+    }));
+    let options = Arc::new(options);
+    let _tool = create_eval_tool(options.clone()).expect("eval tool");
+    let steering = maho_ext_api::AbortSignal::default();
+    let steering_signal = steering.clone();
+    let run = tokio::spawn(async move {
+        maho_codemode::tool::run_eval_cell::run_eval_cell(
+            options,
+            EvalCellInvocation {
+                cell_id: "stop-cell".into(),
+                input: EvalToolInput {
+                    language: EvalLanguage::Js,
+                    code: "await tool.park({})".into(),
+                    summary: "watch work".into(),
+                    action: None,
+                    timeout: None,
+                    on_timeout: Some(TimeoutBehavior::Detach),
+                    reset: None,
+                    isolate: None,
+                },
+                signal: maho_ai::utils::abort::AbortController::new().signal(),
+                steering_signal: Some(steering_signal),
+                on_update: None,
+                context: None,
+                model: None,
+                mode: "tui".into(),
+                owner_session_id: None,
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), host_calls.recv())
+        .await
+        .expect("host started")
+        .expect("host event");
+    steering.abort();
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("detached")
+        .expect("join")
+        .expect("result");
+    assert_eq!(result.details["cells"][0]["status"], "detached");
+
+    // `interrupt { background: "stop" }` through the real RPC entry point.
+    let session_for_abort = session.clone();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        maho_rpc::session_control_actions_data::interrupt_running_turn(
+            &session,
+            None,
+            Some("stop"),
+            || async move { session_for_abort.abort().await },
+        ),
+    )
+    .await
+    .expect("interrupt bounded");
+    assert!(outcome.interrupted);
+    let background = outcome.background.expect("background stop outcome");
+    assert!(
+        background.stopped.iter().any(|job| {
+            job.kind == maho_ext_api::RunBackgroundJobKind::EvalCell && job.id == "stop-cell"
+        }),
+        "stopped names the eval cell: {background:?}"
+    );
+    assert_eq!(
+        serde_json::to_value(&background).expect("wire")["stopped"],
+        json!([{"kind": "eval_cell", "id": "stop-cell", "description": "watch work"}])
+    );
+
+    let _ = hold_release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(10), prompt_task)
+        .await
+        .expect("interrupted prompt deadline")
+        .expect("prompt task")
+        .expect("prompt result");
+    assert!(!session.is_streaming());
+
+    let state = cells
+        .lock()
+        .expect("cells")
+        .peek("stop-cell")
+        .expect("snapshot")
+        .state;
+    assert_eq!(
+        state,
+        maho_codemode::tool::detached_cell_contract::EvalDetachedCellState::Cancelled
+    );
+    kernel.close().await.expect("close kernel");
+}
+
 // senpi#7945: a real JS cell reaches the session's secret resolver through the installed realm hook,
 // reserved `__secret_fill__` dispatch, and `CreateEvalToolOptions.resolve_secret_for_fill`.
 #[tokio::test]
