@@ -25749,7 +25749,7 @@ async fn a_usage_hold_with_a_servable_fallback_dispatches_instead_of_refusing() 
     session.with_settings_manager_mut(|manager| {
         manager.apply_overrides(&Map::from_iter([(
             "retry".to_owned(),
-            serde_json::json!({"enabled":false,"modelFallback":true,"fallbackChains":{"faux":["roomy/roomy"]}}),
+            serde_json::json!({"enabled":true,"modelFallback":true,"fallbackChains":{"faux/primary":["roomy/roomy"]}}),
         )]))
     });
     assert!(
