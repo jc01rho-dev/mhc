@@ -3,7 +3,10 @@
 
 use std::sync::Arc;
 
-use maho_ext_api::{Extension, ExtensionApi, NotificationType, SessionStopReport};
+use maho_ext_api::{
+    Extension, ExtensionApi, ExtensionContext, ExtensionFailure, NotificationType,
+    SessionStopReport,
+};
 
 pub const STOP_USAGE: &str = "Usage: /stop all - end the goal, every monitor (persistent ones included), background shells and child tasks, so nothing resumes or comes back after a restart.";
 const LABEL_MAX: usize = 60;
@@ -128,6 +131,56 @@ pub fn stop_tool_result(report: &SessionStopReport) -> maho_ext_api::AgentToolRe
     }
 }
 
+/// Default budget for waiting on an active turn to settle after aborting in `/stop all`,
+/// matching `ExtensionRunner::shutdown_timeout_ms` so a stuck turn cannot block owner cleanup.
+pub const STOP_WAIT_FOR_IDLE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(10_000);
+
+/// `/stop all`: end the turn in flight first, so it cannot arm a monitor or spawn a child after the owners were
+/// stopped, then stop every owner and print what each one answered.
+pub async fn stop_all_for_user(
+    ctx: &ExtensionContext,
+) -> Result<SessionStopReport, ExtensionFailure> {
+    stop_all_for_user_with_timeout(ctx, STOP_WAIT_FOR_IDLE_TIMEOUT).await
+}
+
+/// `stop_all_for_user` with an explicit wait budget for the active turn to become idle.
+pub async fn stop_all_for_user_with_timeout(
+    ctx: &ExtensionContext,
+    idle_timeout: std::time::Duration,
+) -> Result<SessionStopReport, ExtensionFailure> {
+    let mut turn_failures: Vec<String> = Vec::new();
+    if !ctx.is_idle() {
+        // Use a full user abort (`None` -> `begin_user_abort(false)`), which suppresses queued
+        // message drain instead of keeping queued follow-ups ready to start a new turn.
+        match ctx.abort(None) {
+            Ok(()) => {
+                if tokio::time::timeout(idle_timeout, ctx.wait_for_idle())
+                    .await
+                    .is_err()
+                {
+                    turn_failures.push(format!(
+                        "timed out waiting for the active turn to finish after {}ms",
+                        idle_timeout.as_millis()
+                    ));
+                }
+            }
+            Err(error) => {
+                turn_failures.push(format!("abort failed: {}", error.message));
+            }
+        }
+    }
+    let mut report = ctx.stop_session("user").await?;
+    if !turn_failures.is_empty() {
+        report.owners.push(maho_ext_api::SessionStopOwnerReport {
+            owner: "<builtin:stop>".into(),
+            stopped: Vec::new(),
+            failed: turn_failures,
+        });
+    }
+    Ok(report)
+}
+
 #[derive(Default, Debug)]
 pub struct StopExtension;
 
@@ -143,7 +196,7 @@ impl Extension for StopExtension {
                         ctx.ui.notify(STOP_USAGE, NotificationType::Warning);
                         return Ok(());
                     }
-                    let (text, severity) = stop_notification(ctx.stop_session("user").await);
+                    let (text, severity) = stop_notification(stop_all_for_user(ctx).await);
                     ctx.ui.notify(&text, severity);
                     Ok(())
                 })
