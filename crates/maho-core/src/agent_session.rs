@@ -6483,8 +6483,46 @@ impl AgentSession {
                             ));
                         }
                     };
+                    let delivery_receipt = if notice {
+                        None
+                    } else {
+                        let receipt = maho_ext_api::MessageDeliveryReceipt::pending();
+                        let weak = Arc::downgrade(&self.inner);
+                        let ticket_id = ticket.clone();
+                        receipt.on_settled(move |outcome| {
+                            if let Some(inner) = weak.upgrade() {
+                                let session = AgentSession { inner };
+                                let run_id = lock(&session.custody_run_id).clone();
+                                let entry_id = session.with_session_manager(|manager| {
+                                    crate::lifecycle_delivery::lifecycle_delivery_entries(
+                                        &manager.entries_of_types(&["custom_message"]),
+                                    )
+                                    .get(&ticket_id)
+                                    .cloned()
+                                });
+                                session.with_work_obligations(|registry| {
+                                    let result = if outcome.is_ok() {
+                                        if let Some(entry_id) = entry_id.as_deref() {
+                                            registry.consumed(&ticket_id, &run_id, entry_id)
+                                        } else {
+                                            Ok(())
+                                        }
+                                    } else {
+                                        registry.failed(&ticket_id)
+                                    };
+                                    registry.end_delivery(&ticket_id);
+                                    if let Err(error) = result {
+                                        session.emit(AgentSessionEvent::ContinuationError {
+                                            error_message: error.to_string(),
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                        Some(receipt)
+                    };
                     let result = self
-                        .send_custom_message_content_inner(
+                        .send_custom_message_content_with_receipt(
                             custom,
                             maho_ext_api::SendMessageOptions {
                                 trigger_turn: lane == "start",
@@ -6496,6 +6534,7 @@ impl AgentSession {
                                     maho_ext_api::DeliverAs::FollowUp
                                 }),
                             },
+                            delivery_receipt,
                         )
                         .map_err(|e| e.message);
                     // senpi `port.note` is fire-and-forget: a failed write is logged, not answered, since
@@ -26324,6 +26363,9 @@ impl crate::work_obligations::CustodyStore for SessionCustodyStore {
         record: &crate::work_custody_record::WorkCustodyRecord,
     ) -> Result<(), String> {
         let inner = self.0.upgrade().ok_or("Session disposed")?;
+        if inner.lifecycle_disposed.load(Ordering::SeqCst) {
+            return Err("Session disposed".to_owned());
+        }
         let mut manager = lock(&inner.session_manager);
         let mut data = serde_json::to_value(record).map_err(|e| e.to_string())?;
         // senpi `appendCustody`: every custody record names its owning session, so a reopened session replays only
