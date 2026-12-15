@@ -193,12 +193,18 @@ impl PipeFallbackSession {
                         ));
                     }
                     if let Some(snapshot) = snapshot {
-                        crate::process_descendants::signal_descendants(&snapshot, "SIGTERM");
+                        // Re-verify start instants after `terminate_child_tree` so a pid reused
+                        // between the snapshot and the descendant signal is never hit.
+                        let _ = crate::process_descendants::signal_surviving_descendants(
+                            &snapshot,
+                            "SIGTERM",
+                            crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+                        );
                         if let Some(slot) = &signalled_descendants {
-                            *slot
+                            let mut guard = slot
                                 .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(snapshot);
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.get_or_insert_default().pids.extend(snapshot.pids);
                         }
                     }
                 }

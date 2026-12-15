@@ -396,18 +396,42 @@ pub async fn execute_configured_bash_with_launch(
                 + Duration::from_millis(crate::shared::KILLED_SESSION_EXIT_GRACE_MS)
         });
     // The stop is issued at the moment the abort or the timeout lands, while the command is still running
-    // (senpi#7863): `runtime.kill()` snapshots the descendant tree from the command's shell, and that shell is
-    // only named by its pid until it exits.
+    // (senpi#7863): the process-table snapshot runs on a blocking thread off the manager lock so an async
+    // worker and other terminal sessions never stall on `/proc` or `ps`.
     let stop_manager = manager.clone();
     let stop_id = id.clone();
-    let mut tree_kill = move || {
-        let mut manager = stop_manager
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(runtime) = manager.get(&stop_id)
-            && let Err(error) = runtime.kill()
-        {
-            maho_ext_api::diagnostic(&format!("terminal tree kill failed: {error}"));
+    let tree_kill = move || {
+        let stop_manager = stop_manager.clone();
+        let stop_id = stop_id.clone();
+        async move {
+            let probe = {
+                let mut manager = stop_manager
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                manager
+                    .get(&stop_id)
+                    .map(|runtime| runtime.tree_kill_probe())
+            };
+            let Some((root_live, pid, has_earlier)) = probe else {
+                return;
+            };
+            let (snapshot, table) = tokio::task::spawn_blocking(move || {
+                crate::runtime_session::TerminalRuntimeSession::collect_tree_kill_snapshot(
+                    root_live,
+                    pid,
+                    has_earlier,
+                )
+            })
+            .await
+            .unwrap_or((None, None));
+            let mut manager = stop_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(runtime) = manager.get(&stop_id)
+                && let Err(error) = runtime.kill_with_snapshot(root_live, snapshot, table)
+            {
+                maho_ext_api::diagnostic(&format!("terminal tree kill failed: {error}"));
+            }
         }
     };
     let outcome = super::foreground_detach::foreground_outcome(
@@ -415,7 +439,7 @@ pub async fn execute_configured_bash_with_launch(
         &call.signal,
         detach_delay,
         timeout_grace,
-        &mut tree_kill,
+        tree_kill,
     );
     tokio::pin!(outcome);
     let mut updates = if call.on_update.is_some() {
@@ -1201,10 +1225,19 @@ mod tests {
         matches!(after_comm.split_whitespace().next(), Some("Z" | "X" | "x"))
     }
     #[cfg(target_os = "linux")]
+    struct EscapedDescendantGuard(std::path::PathBuf);
+    #[cfg(target_os = "linux")]
+    impl Drop for EscapedDescendantGuard {
+        fn drop(&mut self) {
+            kill_escaped(&self.0);
+        }
+    }
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn abort_releases_while_an_escaped_descendant_holds_the_pty_open() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("orphan.pid");
+        let _cleanup = EscapedDescendantGuard(pid_file.clone());
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
         let signal = maho_tools::definition::AbortSignal::default();
         let cancel = signal.clone();
@@ -1239,20 +1272,22 @@ mod tests {
         })
         .await
         .expect("abort releases the tool while the PTY is held open");
+        let gone = wait_escaped_gone(&pid_file);
+        kill_escaped(&pid_file);
+        crate::manager::teardown_shared(&manager).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(text_of(&result).contains("Command aborted"));
         assert!(
-            wait_escaped_gone(&pid_file),
+            gone,
             "the abort must kill the escaped descendant too (senpi#7863)"
         );
-        kill_escaped(&pid_file);
-        crate::manager::teardown_shared(&manager).await.unwrap();
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn timeout_releases_while_an_escaped_descendant_holds_the_pty_open() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("orphan.pid");
+        let _cleanup = EscapedDescendantGuard(pid_file.clone());
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
         let result = tokio::time::timeout(
             Duration::from_secs(15),
@@ -1264,6 +1299,9 @@ mod tests {
         .await
         .expect("timeout releases the tool while the PTY is held open")
         .unwrap();
+        let gone = wait_escaped_gone(&pid_file);
+        kill_escaped(&pid_file);
+        crate::manager::teardown_shared(&manager).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(
             text_of(&result).contains("Command timed out after 1 seconds"),
@@ -1271,11 +1309,9 @@ mod tests {
             text_of(&result)
         );
         assert!(
-            wait_escaped_gone(&pid_file),
+            gone,
             "the timeout must kill the escaped descendant too (senpi#7863)"
         );
-        kill_escaped(&pid_file);
-        crate::manager::teardown_shared(&manager).await.unwrap();
     }
     #[tokio::test]
     async fn subscribed_progress_reports_output_before_child_is_released() {

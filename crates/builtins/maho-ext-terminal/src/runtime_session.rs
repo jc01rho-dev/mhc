@@ -521,41 +521,67 @@ impl TerminalRuntimeSession {
             let timeout_hook: Option<maho_pty::TimeoutKillHook> = options.timeout.map(|_| {
                     let timeout_descendants = Arc::clone(&signalled_descendants);
                     let hook: maho_pty::TimeoutKillHook = Box::new(move |pid, kill_group| {
-                        let snapshot = match pid {
-                            Some(pid) if !cfg!(windows) => {
-                                crate::process_descendants::snapshot_descendants(
-                                    pid,
-                                    crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
-                                )
+                        let has_earlier = timeout_descendants
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_ref()
+                            .is_some_and(|snapshot| !snapshot.pids.is_empty());
+                        let table = if !cfg!(windows) && (pid.is_some() || has_earlier) {
+                            crate::process_descendants::read_process_table(
+                                crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+                            )
+                        } else {
+                            None
+                        };
+                        let snapshot = match (pid, &table) {
+                            (Some(pid), Some(table)) => {
+                                crate::process_descendants::snapshot_descendants_in(table, pid)
                             }
                             _ => None,
                         };
                         kill_group();
-                        if let Some(snapshot) = snapshot {
-                            crate::process_descendants::signal_descendants(&snapshot, "SIGKILL");
-                            *timeout_descendants
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some(snapshot);
-                        } else if !cfg!(windows)
+                        if let Some(snapshot) = &snapshot {
+                            crate::process_descendants::signal_descendants(snapshot, "SIGKILL");
+                        }
+                        let earlier = timeout_descendants
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        let mut retained = snapshot.unwrap_or_default();
+                        if let Some(earlier) = earlier {
+                            if let Some(table) = &table {
+                                let remaining = crate::process_descendants::DescendantSnapshot {
+                                    pids: earlier
+                                        .pids
+                                        .into_iter()
+                                        .filter(|(pid, _)| !retained.pids.contains_key(pid))
+                                        .collect(),
+                                };
+                                let survivors =
+                                    crate::process_descendants::signal_surviving_descendants_in(
+                                        table,
+                                        &remaining,
+                                        "SIGKILL",
+                                    );
+                                retained.pids.extend(survivors.pids);
+                            } else {
+                                // Table read failed: preserve earlier pids so a later escalation can still reach them.
+                                for (pid, start) in earlier.pids {
+                                    retained.pids.entry(pid).or_insert(start);
+                                }
+                            }
+                        } else if table.is_none()
+                            && !cfg!(windows)
                             && let Some(pid) = pid
                         {
-                            let earlier = timeout_descendants
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone();
-                            if let Some(earlier) = earlier {
-                                crate::process_descendants::signal_surviving_descendants(
-                                    &earlier,
-                                    "SIGKILL",
-                                    crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
-                                );
-                            } else {
-                                maho_ext_api::diagnostic(&format!(
-                                    "terminal: descendant snapshot unavailable for pid {pid}; signalled the process group only (SIGKILL)"
-                                ));
-                            }
+                            maho_ext_api::diagnostic(&format!(
+                                "terminal: descendant snapshot unavailable for pid {pid}; signalled the process group only (SIGKILL)"
+                            ));
                         }
+                        *timeout_descendants
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            (!retained.pids.is_empty()).then_some(retained);
                     });
                     hook
                 });
@@ -847,6 +873,53 @@ impl TerminalRuntimeSession {
     pub fn kill(&mut self) -> Result<(), RuntimeError> {
         self.signal_tree("SIGKILL")
     }
+    /// Reads the lock-free inputs needed to snapshot the process tree off the manager lock and
+    /// off an async worker thread (senpi#7863).
+    pub(crate) fn tree_kill_probe(&self) -> (bool, Option<u32>, bool) {
+        let root_live = matches!(self.exited(), Ok(false));
+        let has_earlier = self
+            .signalled_descendants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.pids.is_empty());
+        (root_live, self.pid(), has_earlier)
+    }
+
+    /// Reads the process table and snapshots descendants without holding any session or manager lock.
+    pub(crate) fn collect_tree_kill_snapshot(
+        root_live: bool,
+        pid: Option<u32>,
+        has_earlier: bool,
+    ) -> (
+        Option<crate::process_descendants::DescendantSnapshot>,
+        Option<crate::process_descendants::ProcessTable>,
+    ) {
+        if cfg!(windows) || (!(root_live && pid.is_some()) && !has_earlier) {
+            return (None, None);
+        }
+        let Some(table) = crate::process_descendants::read_process_table(
+            crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+        ) else {
+            return (None, None);
+        };
+        let snapshot = match (root_live, pid) {
+            (true, Some(pid)) => crate::process_descendants::snapshot_descendants_in(&table, pid),
+            _ => None,
+        };
+        (snapshot, Some(table))
+    }
+
+    /// Finishes an async tree kill using a snapshot collected off-lock on a blocking thread.
+    pub(crate) fn kill_with_snapshot(
+        &mut self,
+        root_live: bool,
+        snapshot: Option<crate::process_descendants::DescendantSnapshot>,
+        table: Option<crate::process_descendants::ProcessTable>,
+    ) -> Result<(), RuntimeError> {
+        self.signal_tree_with("SIGKILL", root_live, snapshot, table)
+    }
+
     /// `kill` plus every descendant of the running command, found by the parent chain rather than the
     /// process group: a child that left the group (`timeout` calls setpgid, `setsid`, daemons) is signalled
     /// too (senpi#7863). The snapshot is taken right before the signals and bounded in time; when it cannot
@@ -854,16 +927,18 @@ impl TerminalRuntimeSession {
     /// they are provably the same processes.
     fn signal_tree(&mut self, signal: &str) -> Result<(), RuntimeError> {
         // Only an unsettled root is still unreaped, so only then does its pid still name the command's shell.
-        let root_live = matches!(self.exited(), Ok(false));
-        let snapshot = match (root_live, self.pid()) {
-            (true, Some(pid)) if !cfg!(windows) => {
-                crate::process_descendants::snapshot_descendants(
-                    pid,
-                    crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
-                )
-            }
-            _ => None,
-        };
+        let (root_live, pid, has_earlier) = self.tree_kill_probe();
+        let (snapshot, table) = Self::collect_tree_kill_snapshot(root_live, pid, has_earlier);
+        self.signal_tree_with(signal, root_live, snapshot, table)
+    }
+
+    fn signal_tree_with(
+        &mut self,
+        signal: &str,
+        root_live: bool,
+        snapshot: Option<crate::process_descendants::DescendantSnapshot>,
+        table: Option<crate::process_descendants::ProcessTable>,
+    ) -> Result<(), RuntimeError> {
         let result = self.signal(signal);
         if let Some(snapshot) = &snapshot {
             crate::process_descendants::signal_descendants(snapshot, signal);
@@ -873,35 +948,41 @@ impl TerminalRuntimeSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(earlier) = &earlier
-            && Some(earlier) != snapshot.as_ref()
-        {
-            crate::process_descendants::signal_surviving_descendants(
-                earlier,
-                signal,
-                crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
-            );
-        }
-        if let Some(snapshot) = snapshot {
-            *self
-                .signalled_descendants
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
-        } else if root_live {
-            if earlier.is_none()
-                && !cfg!(windows)
-                && let Some(pid) = self.pid()
-            {
-                maho_ext_api::diagnostic(&format!(
-                    "terminal: descendant snapshot unavailable for pid {pid}; signalled the process group only ({signal})"
-                ));
+        let mut retained = snapshot.unwrap_or_default();
+        if let Some(earlier) = earlier {
+            if let Some(table) = &table {
+                let remaining = crate::process_descendants::DescendantSnapshot {
+                    pids: earlier
+                        .pids
+                        .into_iter()
+                        .filter(|(pid, _)| !retained.pids.contains_key(pid))
+                        .collect(),
+                };
+                let survivors = crate::process_descendants::signal_surviving_descendants_in(
+                    table, &remaining, signal,
+                );
+                retained.pids.extend(survivors.pids);
+            } else {
+                // Fresh table could not be read: keep the earlier snapshot intact even after root exit
+                // so a subsequent escalation can still reach reparented survivors.
+                for (pid, start) in earlier.pids {
+                    retained.pids.entry(pid).or_insert(start);
+                }
             }
-            // Keep the earlier snapshot so a later kill can still reach any of those descendants that survived.
-            *self
-                .signalled_descendants
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = earlier;
+        } else if table.is_none()
+            && root_live
+            && !cfg!(windows)
+            && let Some(pid) = self.pid()
+        {
+            maho_ext_api::diagnostic(&format!(
+                "terminal: descendant snapshot unavailable for pid {pid}; signalled the process group only ({signal})"
+            ));
         }
+        *self
+            .signalled_descendants
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (!retained.pids.is_empty()).then_some(retained);
         result
     }
     fn signal(&mut self, signal: &str) -> Result<(), RuntimeError> {

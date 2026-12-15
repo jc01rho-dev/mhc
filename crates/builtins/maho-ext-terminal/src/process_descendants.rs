@@ -7,8 +7,6 @@
 //! still shows the same start instant, so a reused pid is never hit.
 
 use std::collections::BTreeMap;
-// Only the `ps` fallback below waits on a clock; the Linux table read has no deadline of its own.
-#[cfg(not(target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 /// Upper bound on one process-table read. Past it the caller signals the process group alone, as before senpi#7863: a
@@ -36,8 +34,7 @@ pub struct DescendantSnapshot {
 pub fn read_process_table(timeout_ms: u64) -> Option<ProcessTable> {
     #[cfg(target_os = "linux")]
     {
-        let _ = timeout_ms;
-        read_linux_table().ok()
+        read_linux_table(timeout_ms)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -46,9 +43,17 @@ pub fn read_process_table(timeout_ms: u64) -> Option<ProcessTable> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_table() -> std::io::Result<ProcessTable> {
+fn read_linux_table(timeout_ms: u64) -> Option<ProcessTable> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    if Instant::now() >= deadline {
+        return None;
+    }
     let mut table = ProcessTable::new();
-    for entry in std::fs::read_dir("/proc")? {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let Ok(entry) = entry else {
             continue;
         };
@@ -71,11 +76,12 @@ fn read_linux_table() -> std::io::Result<ProcessTable> {
         let start = fields.get(19).and_then(|start| start.parse::<u64>().ok());
         table.insert(pid, ProcessRow { ppid, start });
     }
-    Ok(table)
+    Some(table)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn read_ps_table(timeout_ms: u64) -> Option<ProcessTable> {
+    use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid=,lstart="])
@@ -85,20 +91,33 @@ fn read_ps_table(timeout_ms: u64) -> Option<ProcessTable> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    // Drain stdout concurrently so a large process table cannot block `ps` on a full pipe buffer.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    while child.try_wait().ok()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
+    };
+    let stdout = reader.join().ok()?;
+    if !status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let mut table = ProcessTable::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
@@ -257,20 +276,49 @@ pub fn signal_descendants(snapshot: &DescendantSnapshot, signal: &str) {
     }
 }
 
-/// Signal the pids of an older snapshot that are still the same processes: a fresh table read must show each pid with
-/// the start instant it had in the snapshot, so a reused pid is never hit. An unreadable table signals nothing.
-pub fn signal_surviving_descendants(snapshot: &DescendantSnapshot, signal: &str, timeout_ms: u64) {
-    if snapshot.pids.is_empty() {
-        return;
-    }
-    let Some(table) = read_process_table(timeout_ms) else {
-        return;
-    };
-    for (pid, start) in &snapshot.pids {
-        if table.get(pid).is_some_and(|row| row.start == Some(*start)) {
-            signal_pid(*pid, signal);
+/// Filter `snapshot` to the pids that still appear in `table` with the exact same start instant,
+/// so a reused pid is never matched and surviving reparented children stay tracked.
+pub fn filter_surviving_descendants(
+    table: &ProcessTable,
+    snapshot: &DescendantSnapshot,
+) -> DescendantSnapshot {
+    let mut survivors = BTreeMap::new();
+    for (&pid, &start) in &snapshot.pids {
+        if table.get(&pid).is_some_and(|row| row.start == Some(start)) {
+            survivors.insert(pid, start);
         }
     }
+    DescendantSnapshot { pids: survivors }
+}
+
+/// Signal the pids of `snapshot` that still appear in `table` with the exact same start instant,
+/// returning the surviving subset (so a reused pid is never hit and surviving reparented children stay tracked).
+pub fn signal_surviving_descendants_in(
+    table: &ProcessTable,
+    snapshot: &DescendantSnapshot,
+    signal: &str,
+) -> DescendantSnapshot {
+    let survivors = filter_surviving_descendants(table, snapshot);
+    signal_descendants(&survivors, signal);
+    survivors
+}
+
+/// Signal the pids of an older snapshot that are still the same processes: a fresh table read must show each pid with
+/// the start instant it had in the snapshot, so a reused pid is never hit. Returns `true` when the table was read
+/// (or `snapshot` was empty) and `false` when the table could not be read so callers can retain `snapshot`.
+pub fn signal_surviving_descendants(
+    snapshot: &DescendantSnapshot,
+    signal: &str,
+    timeout_ms: u64,
+) -> bool {
+    if snapshot.pids.is_empty() {
+        return true;
+    }
+    let Some(table) = read_process_table(timeout_ms) else {
+        return false;
+    };
+    let _ = signal_surviving_descendants_in(&table, snapshot, signal);
+    true
 }
 
 #[cfg(test)]
@@ -342,9 +390,30 @@ mod tests {
         assert!(snapshot_descendants_in(&table, 100).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_live_table_lists_this_process() {
         let table = read_process_table(DESCENDANT_SNAPSHOT_TIMEOUT_MS).expect("this host's table");
         assert!(table.contains_key(&std::process::id()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zero_timeout_bounds_linux_table_read() {
+        assert!(read_process_table(0).is_none());
+    }
+
+    #[test]
+    fn surviving_snapshot_retains_only_matching_start_instants() {
+        let old = DescendantSnapshot {
+            pids: BTreeMap::from([(999_991, 100), (999_992, 200), (999_993, 300)]),
+        };
+        let fresh = table(&[
+            (999_991, 1, Some(100)), // still the same process
+            (999_992, 1, Some(999)), // reused pid with different start
+                                     // 999_993 exited
+        ]);
+        let survivors = filter_surviving_descendants(&fresh, &old);
+        assert_eq!(survivors.pids, BTreeMap::from([(999_991, 100)]));
     }
 }
