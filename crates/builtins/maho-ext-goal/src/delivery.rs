@@ -912,14 +912,29 @@ fn failure(error: impl std::fmt::Display) -> ExtensionFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Capture(Mutex<Vec<maho_ext_api::CustomMessage>>);
+    struct Capture {
+        messages: Mutex<Vec<maho_ext_api::CustomMessage>>,
+        /// Signalled after every queued continuation, so a paused-clock test waits on the event
+        /// instead of polling `messages` (a busy poll keeps the runtime non-idle and freezes the
+        /// paused clock forever).
+        sent: tokio::sync::Notify,
+    }
+    impl Capture {
+        fn new() -> Self {
+            Self {
+                messages: Mutex::new(Vec::new()),
+                sent: tokio::sync::Notify::new(),
+            }
+        }
+    }
     impl maho_ext_api::ExtensionActions for Capture {
         fn send_message(
             &self,
             message: maho_ext_api::CustomMessage,
             _: maho_ext_api::SendMessageOptions,
         ) -> Result<(), ExtensionFailure> {
-            self.0.lock().unwrap().push(message);
+            self.messages.lock().unwrap().push(message);
+            self.sent.notify_one();
             Ok(())
         }
         fn send_user_message(
@@ -986,7 +1001,7 @@ mod tests {
             actions: session.extension_context_actions(),
         });
         ctx.session_manager = branch.clone();
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1015,7 +1030,7 @@ mod tests {
                 .unwrap(),
             "waiting"
         );
-        assert!(capture.0.lock().unwrap().is_empty());
+        assert!(capture.messages.lock().unwrap().is_empty());
         for expected in ["delivered", "delivered", "capped", "cap"] {
             assert_eq!(
                 backstop
@@ -1024,7 +1039,7 @@ mod tests {
                 expected
             );
         }
-        assert_eq!(capture.0.lock().unwrap().len(), 2);
+        assert_eq!(capture.messages.lock().unwrap().len(), 2);
         branch.entries.lock().unwrap()[0] = entry(false);
         assert_eq!(
             backstop
@@ -1032,7 +1047,7 @@ mod tests {
                 .unwrap(),
             "delivered"
         );
-        assert_eq!(capture.0.lock().unwrap().len(), 3);
+        assert_eq!(capture.messages.lock().unwrap().len(), 3);
         backstop.reset_chain();
         assert_eq!(
             backstop
@@ -1091,7 +1106,7 @@ mod tests {
         let resolver: crate::accounting_hooks::GoalStoreReference =
             Arc::new(move |_| stored.clone());
         let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = maho_ext_api::ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1118,7 +1133,7 @@ mod tests {
         );
         first.unwrap();
         second.unwrap();
-        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
         assert_eq!(
             crate::store::read_goal(&reference)
                 .unwrap()
@@ -1126,7 +1141,7 @@ mod tests {
                 .consecutive_continuations,
             Some(1)
         );
-        assert!(!capture.0.lock().unwrap()[0].display);
+        assert!(!capture.messages.lock().unwrap()[0].display);
         runtime
             .event(
                 &ExtensionEvent::SessionShutdown(maho_ext_api::SessionShutdownEvent {
@@ -1156,7 +1171,7 @@ mod tests {
         let goal = crate::store::create_goal(&reference, "work", None, 0)
             .await
             .unwrap();
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1197,7 +1212,7 @@ mod tests {
             .event(&ExtensionEvent::AgentSettled, &context, Some(&goal))
             .await
             .unwrap();
-        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
         assert_eq!(
             crate::store::read_goal(&reference)
                 .unwrap()
@@ -1236,7 +1251,7 @@ mod tests {
         let goal = crate::store::create_goal(&reference, "work", None, 0)
             .await
             .unwrap();
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1306,7 +1321,7 @@ mod tests {
         let goal = crate::store::create_goal(&reference, "work", None, 0)
             .await
             .unwrap();
-        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let capture = Arc::new(Capture::new());
         let transport = ExtensionRuntime::default();
         transport.bind(capture.clone());
         let api = ExtensionApi::new(
@@ -1351,7 +1366,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
         let flood = vec![
             SessionEntry {
                 id: "c".into(),
@@ -1400,7 +1415,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        assert_eq!(capture.messages.lock().unwrap().len(), 1);
         runtime
             .event(
                 &ExtensionEvent::SessionShutdown(SessionShutdownEvent {
@@ -1600,6 +1615,10 @@ mod tests {
         fn answer_entry(answer: Answer) -> SessionEntry {
             let mut message =
                 maho_ai::providers::faux::faux_assistant_message("", Default::default());
+            // The harness clock starts at the paused runtime's epoch (see `Reopen::start`); the faux
+            // message otherwise stamps a real wall-clock instant that is ~55 years ahead of the frozen
+            // fixture clock, which would re-arm a restart wait no paused advance can reach.
+            message.timestamp = 0;
             match answer {
                 Answer::Served => {
                     message.stop_reason = StopReason::Stop;
@@ -1682,9 +1701,16 @@ mod tests {
                 let stored = reference.clone();
                 let resolver: crate::accounting_hooks::GoalStoreReference =
                     Arc::new(move |_| stored.clone());
-                let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
+                // One clock for the runtime, the delivery owner and the fixture messages: it tracks the
+                // (possibly paused) tokio clock, so `tokio::time::advance` moves both the armed timer and
+                // the `now()` the due-check compares against. Production uses wall-clock epoch ms; the
+                // absolute offset is irrelevant because the restart delay only measures differences.
+                let clock_base = tokio::time::Instant::now();
+                let now: Arc<dyn Fn() -> f64 + Send + Sync> =
+                    Arc::new(move || clock_base.elapsed().as_secs_f64() * 1000.0);
+                let runtime = Arc::new(GoalRuntime::new(resolver.clone(), now.clone()));
                 runtime.set_owner();
-                let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+                let capture = Arc::new(Capture::new());
                 let transport = ExtensionRuntime::default();
                 transport.bind(capture.clone());
                 let api = ExtensionApi::new(
@@ -1696,7 +1722,7 @@ mod tests {
                 let owner = Arc::new(GoalDelivery::new(
                     runtime.clone(),
                     resolver,
-                    Arc::new(|| 0.0),
+                    now.clone(),
                     &api,
                 ));
                 let mut context = crate::test_context::context();
@@ -1768,7 +1794,7 @@ mod tests {
             }
             fn sent(&self) -> Vec<String> {
                 self.capture
-                    .0
+                    .messages
                     .lock()
                     .unwrap()
                     .iter()
@@ -1782,18 +1808,32 @@ mod tests {
                 self.ui.notices.lock().unwrap().clone()
             }
             /// senpi#7449/#4085: a startup or resume re-arms the refused wake's retry instead of
-            /// asking again during start, so the re-check lands only after the restart floor
-            /// (1s wake margin + under one 15s base spread). Advance the paused clock past that
-            /// bound and wait, bounded, for the one queued continuation.
+            /// asking again during start, so the re-check lands only after the restart floor. Advance
+            /// the paused clock to the armed wait's actual due time (the backoff depends on the attempt
+            /// count, so a fixed 16s would not cover the capped ladder), then await the queued
+            /// continuation's signal. The signal is awaited, not polled: a `yield_now` spin keeps the
+            /// paused runtime non-idle, so its clock can never auto-advance and the deadline assert
+            /// could never trip.
             async fn wake_after_restart(&self) {
-                tokio::time::advance(std::time::Duration::from_millis(16_000)).await;
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                while self.sent().is_empty() {
-                    assert!(
-                        tokio::time::Instant::now() < deadline,
-                        "the restart re-armed wake never queued a continuation"
-                    );
-                    tokio::task::yield_now().await;
+                let due_at_ms = {
+                    let monitor = self.runtime.monitor.lock().unwrap();
+                    monitor
+                        .armed_timer
+                        .as_ref()
+                        .expect("a restart that waits a provider error out arms one wait")
+                        .due_at_ms
+                };
+                let now_ms = (self.owner.now)();
+                let advance_ms = (due_at_ms - now_ms).max(0.0) as u64 + 1;
+                // Register the wake before advancing so the send cannot be missed.
+                let notified = self.capture.sent.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                tokio::time::advance(std::time::Duration::from_millis(advance_ms)).await;
+                if self.sent().is_empty() {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+                        .await
+                        .expect("the restart re-armed wake never queued a continuation");
                 }
             }
             async fn finish(self) {
@@ -1881,6 +1921,42 @@ mod tests {
             harness.finish().await;
         }
 
+        /// senpi#7449: a goal whose newest run ended on a non-limit provider error (a 503 outage) is
+        /// re-armed on restart just like a refused limit wake, as long as it is below the flood cap:
+        /// the general session-start path calls the restart resume for any trailing provider failure,
+        /// not only for limit waits. It sends nothing during start and re-checks after the restart floor.
+        #[tokio::test(start_paused = true)]
+        async fn reopen_rearms_a_non_limit_provider_error_after_restart() {
+            for reason in [SessionReason::Startup, SessionReason::Resume] {
+                let harness = Reopen::start(wakes(1, &[Answer::Outage]), false, None).await;
+                harness.reopen(reason).await;
+                assert!(
+                    harness.sent().is_empty(),
+                    "{reason:?} sends nothing during start for an outage either"
+                );
+                let kind = harness
+                    .runtime
+                    .monitor
+                    .lock()
+                    .unwrap()
+                    .armed_timer
+                    .as_ref()
+                    .map(|timer| timer.kind);
+                assert_eq!(
+                    kind,
+                    Some(crate::wait_progress::GoalWaitKind::ProviderRetry),
+                    "{reason:?} re-arms the outage's retry wait"
+                );
+                harness.wake_after_restart().await;
+                assert_eq!(
+                    harness.sent(),
+                    vec!["goal-continuation".to_owned()],
+                    "{reason:?} re-checks after the restart floor"
+                );
+                harness.finish().await;
+            }
+        }
+
         #[tokio::test]
         async fn reopen_holds_the_recheck_while_engine_turns_are_held() {
             let harness =
@@ -1890,6 +1966,18 @@ mod tests {
             assert_eq!(
                 harness.branch.held_wakes.lock().unwrap().clone(),
                 vec!["goal".to_owned()]
+            );
+            // The held guard returns before re-arming: a held engine records the wake but arms no
+            // provider-retry timer (senpi#7449 guard `engineTurnsHeld() !== true`).
+            assert!(
+                harness
+                    .runtime
+                    .monitor
+                    .lock()
+                    .unwrap()
+                    .armed_timer
+                    .is_none(),
+                "held turns do not re-arm a retry wait"
             );
             harness.finish().await;
         }
@@ -2132,7 +2220,7 @@ mod tests {
                 let resolver: crate::accounting_hooks::GoalStoreReference =
                     Arc::new(move |_| stored.clone());
                 let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 0.0)));
-                let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+                let capture = Arc::new(Capture::new());
                 let transport = ExtensionRuntime::default();
                 transport.bind(capture.clone());
                 let api = ExtensionApi::new(
@@ -2199,7 +2287,7 @@ mod tests {
                 .await;
             }
             fn sent(&self) -> usize {
-                self.capture.0.lock().unwrap().len()
+                self.capture.messages.lock().unwrap().len()
             }
             fn goal(&self) -> Goal {
                 crate::store::read_goal(&self.reference).unwrap().unwrap()
@@ -2333,7 +2421,7 @@ mod tests {
             .unwrap();
         let runtime = Arc::new(GoalRuntime::new(reference.clone(), Arc::new(|| 1000.0)));
         let transport = ExtensionRuntime::default();
-        transport.bind(Arc::new(Capture(Mutex::new(Vec::new()))));
+        transport.bind(Arc::new(Capture::new()));
         let api = ExtensionApi::new(
             LoadedExtension::new("goal", dir.path().into(), Default::default()),
             Default::default(),

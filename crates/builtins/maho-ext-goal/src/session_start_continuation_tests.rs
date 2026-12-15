@@ -208,3 +208,13 @@ fn the_oldest_run_of_a_branch_counts_too() {
     assert_eq!(trailing.attempts, 2);
     assert_eq!(trailing.failure.stop_reason, StopReason::Error);
 }
+
+/// A branch whose very first entry is a failed assistant (no leading continuation) still counts that run
+/// through the `index == -1` sentinel step, rather than dropping it (senpi#7449 review F13).
+#[test]
+fn a_branch_opening_on_a_failed_assistant_counts_through_the_sentinel() {
+    let entries = vec![answer_entry(Answer::RateLimit)];
+    let trailing = read_trailing_provider_failure(&entries).expect("a failed branch");
+    assert_eq!(trailing.attempts, 1);
+    assert_eq!(trailing.failure.stop_reason, StopReason::Error);
+}

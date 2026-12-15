@@ -540,9 +540,10 @@ impl SessionPendingInputs {
         self.clears.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// senpi `rejectBeforeDispatch` (senpi#6868): record the refusal of `client_message_ids` before the native copies
-    /// come out, so a reopen never queues an input the session already refused. The caller removes the native
-    /// copies inside the same transaction.
+    /// senpi `rejectBeforeDispatch` (senpi#6868): record the refusal of `client_message_ids` in the journal first,
+    /// then remove the native copies (via `remove_native`), so a reopen never queues an input the session already
+    /// refused. The native removal happens after the commit, not inside the same transaction; if the write fails
+    /// the inputs stay queued and the caller hears about it.
     pub async fn reject_before_dispatch(
         &self,
         client_message_ids: &[String],

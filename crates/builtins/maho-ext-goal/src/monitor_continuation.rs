@@ -560,8 +560,6 @@ impl MonitorAwareGoalContinuation {
             self.scheduled_cache = None;
         }
     }
-    /// `afterAgentEnd`: a turn that did not end in a provider failure resets the backoff, so a
-    /// later outage starts over at an immediate first retry.
     /// senpi `resumeProviderRetryAfterRestart` (senpi#7449): a restart reopened a goal whose newest run ended on a
     /// provider error, so re-arm that run's retry wait instead of asking the provider again during start.
     pub fn resume_provider_retry_after_restart(
@@ -589,6 +587,8 @@ impl MonitorAwareGoalContinuation {
         self.arm_timer(GoalWaitKind::ProviderRetry, delay_ms, delay_ms, false, now);
     }
 
+    /// `afterAgentEnd`: a turn that did not end in a provider failure resets the backoff, so a
+    /// later outage starts over at an immediate first retry.
     pub fn reset_provider_retry_backoff(&mut self) {
         self.provider_retry_attempts = 0;
         self.provider_retry_delay_ms = None;

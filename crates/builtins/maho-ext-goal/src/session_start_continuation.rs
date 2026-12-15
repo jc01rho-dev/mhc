@@ -87,6 +87,10 @@ pub fn read_trailing_provider_failure(
     let mut failure: Option<maho_ai::types::AssistantMessage> = None;
     let mut attempts = 0u32;
     let mut newest_of_run: Option<maho_ai::types::AssistantMessage> = None;
+    // Whether the current run has had its first (newest, scanning backwards) assistant message examined.
+    // Without this, a message that fails to parse leaves `newest_of_run` empty and an older assistant
+    // in the same run gets adopted as the run's answer (senpi#7449 review F12).
+    let mut saw_assistant = false;
     // One step past the oldest entry, like senpi's `index >= -1` loop: a branch that opens on a failed answer still
     // counts that run.
     let mut index = entries.len() as i64 - 1;
@@ -107,7 +111,8 @@ pub fn read_trailing_provider_failure(
             .and_then(|message| message.get("role"))
             .and_then(serde_json::Value::as_str);
         if entry.kind == "message" && role == Some("assistant") {
-            if newest_of_run.is_none() {
+            if !saw_assistant {
+                saw_assistant = true;
                 newest_of_run = entry
                     .data
                     .get("message")
@@ -131,6 +136,7 @@ pub fn read_trailing_provider_failure(
         let Some(newest) = newest_of_run.take() else {
             break;
         };
+        saw_assistant = false;
         if newest.stop_reason != maho_ai::types::StopReason::Error {
             break;
         }
@@ -139,6 +145,7 @@ pub fn read_trailing_provider_failure(
         if !continuation {
             break;
         }
+        saw_assistant = false;
         index -= 1;
     }
     failure.map(|failure| TrailingProviderFailure { failure, attempts })

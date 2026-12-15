@@ -12421,7 +12421,7 @@ impl AgentSession {
             // senpi `queuedUsageHold`: a spent account (or a held model family) refuses the queued input explicitly
             // instead of dispatching it into a request that cannot serve, so the waiting sender gets a terminal
             // receipt rather than redelivering forever.
-            if let Some(refusal) = self.queued_usage_hold() {
+            if let Some(refusal) = self.queued_usage_hold().await {
                 self.reject_queued_inputs_for_usage_hold(&refusal).await;
                 self.clear_tool_barrier();
                 return Ok(());
@@ -13332,7 +13332,8 @@ impl AgentSession {
                     .agent
                     .stream_keep_alive_timeout_ms()
                     .filter(|cap| *cap > 0)
-                    .map(|cap| std::time::Instant::now() + std::time::Duration::from_millis(cap));
+                    // The runtime's clock, not `std`'s: a paused-clock test must see this cap.
+                    .map(|cap| tokio::time::Instant::now() + std::time::Duration::from_millis(cap));
                 let aborted = {
                     let activity = std::sync::Arc::clone(&activity);
                     let stream_start_timeout_ms = self.agent.stream_start_timeout_ms();
@@ -13342,7 +13343,7 @@ impl AgentSession {
                                 std::time::Duration::from_millis(timeout),
                                 |deadline| {
                                     deadline
-                                        .saturating_duration_since(std::time::Instant::now())
+                                        .saturating_duration_since(tokio::time::Instant::now())
                                         .min(std::time::Duration::from_millis(timeout))
                                 },
                             );
@@ -24424,9 +24425,12 @@ impl AgentSession {
     }
 
     /// senpi `queuedUsageHold` (senpi#6868): a queued continuation is automatic, so it cannot use a fresh human
-    /// prompt's hold bypass (#3131). The refusal of the spend the provider still holds, or of the model family a
-    /// weekly limit holds, or `None` when nothing is held.
-    fn queued_usage_hold(
+    /// prompt's hold bypass (#3131). Returns the typed refusal when the account or gateway upstream serving the
+    /// current model is still held (senpi#4577) and no fallback route can serve the queued turn; `None` when
+    /// nothing is held or a servable fallback takes it (`_guardAccountHolds("agent")` tries the chain first).
+    /// mhc has no separate held-model-family mechanism (senpi#5596 not ported): a family/upstream bind is
+    /// recorded as the gateway-upstream hold that `SpentAccounts::spent_error` already reads.
+    async fn queued_usage_hold(
         &self,
     ) -> Option<crate::retry_fallback::usage_limit::AccountUsageLimitRefusal> {
         let model = self
@@ -24434,15 +24438,21 @@ impl AgentSession {
             .map_or_else(|| self.model(), |pending| pending.model);
         let spent = self.state().spent_accounts.clone();
         let now = self.fallback_now();
-        let raw = spent.account_error(&model.provider, now);
+        // senpi#4577: the hold may bind the gateway upstream serving this model rather than the account.
+        let raw = spent.spent_error(&model, now)?;
+        // senpi#6868 `_guardAccountHolds("agent")`: a fallback candidate that can serve takes the queued
+        // turn instead of refusing it; the request-level retry/fallback machinery routes the dispatch.
+        if self.can_try_fallback().await {
+            return None;
+        }
         let resets_at = spent.account_reset_at(&model.provider, now);
-        raw.map(|raw| {
+        Some(
             crate::retry_fallback::usage_limit::account_usage_limit_refusal(
                 &model.provider,
                 Some(&raw),
                 resets_at,
-            )
-        })
+            ),
+        )
     }
 
     /// senpi `_rejectQueuedInputsForUsageHold`: every queued input the hold rules out fails it explicitly, its
@@ -24452,16 +24462,13 @@ impl AgentSession {
         &self,
         refusal: &crate::retry_fallback::usage_limit::AccountUsageLimitRefusal,
     ) {
-        let rejected: Vec<String> = self
-            .get_queued_inputs()
-            .into_iter()
-            .filter_map(|input| input.client_message_id)
+        // One snapshot: the rejected client ids and the native queued ids are two views of the same inputs.
+        let inputs = self.get_queued_inputs();
+        let rejected: Vec<String> = inputs
+            .iter()
+            .filter_map(|input| input.client_message_id.clone())
             .collect();
-        let queued_ids: Vec<String> = self
-            .get_queued_inputs()
-            .into_iter()
-            .map(|input| input.queued_id)
-            .collect();
+        let queued_ids: Vec<String> = inputs.iter().map(|input| input.queued_id.clone()).collect();
         if let Some(pending) = self.pending_inputs.get() {
             let session = self.clone();
             let ids = queued_ids.clone();
@@ -24472,7 +24479,22 @@ impl AgentSession {
                     Some(crate::retry_fallback::usage_limit::AccountUsageLimitRefusal::CODE),
                     move || {
                         for queued_id in &ids {
-                            let _ = session.change_queued_input_now(queued_id, None, None, true);
+                            match session.change_queued_input_now(queued_id, None, None, true) {
+                                QueuedInputChange::Removed => {}
+                                // The journal already recorded the rejection and the sender has a failure
+                                // receipt. A native copy already delivered, not found, or losing a revision
+                                // race can still dispatch (the "rejected but delivered" double result), so
+                                // make the non-removal visible instead of swallowing it (review F7).
+                                outcome => {
+                                    session.session_logger.warn(
+                                        "pending_input_native_removal_failed",
+                                        Some(&serde_json::Map::from_iter([
+                                            ("queued_id".to_owned(), json!(queued_id.as_str())),
+                                            ("outcome".to_owned(), json!(outcome.as_str())),
+                                        ])),
+                                    );
+                                }
+                            }
                         }
                     },
                 )
