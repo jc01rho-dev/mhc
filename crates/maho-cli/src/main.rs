@@ -654,6 +654,20 @@ fn run() -> Result<i32, String> {
         let code = runtime.block_on(schedule_command::run_schedule_command(&argv[1..]))?;
         return Ok(code);
     }
+    if argv.first().map(String::as_str) == Some("mcp") {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        let code = runtime
+            .block_on(maho_cli::cli::mcp_command::run_mcp_command(
+                &argv,
+                &startup_env,
+                &maho_core::config::home_dir(),
+            ))
+            .unwrap_or(0);
+        return Ok(code);
+    }
     match argv.first().map(String::as_str) {
         Some("doctor") => {
             let code = maho_cli::cli::doctor::run_doctor(&argv[1..])?;

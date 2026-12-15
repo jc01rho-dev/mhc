@@ -14,6 +14,8 @@ Commands:
                                  Open TUI to enable/disable package resources (Tab switches scope)
   mhc host <ensure|status|stop|handoff> [--launch-spec <file>]
                                  Get, inspect or end the shared RPC daemon (one JSON line per call)
+  mhc mcp <add|remove|list|login|logout> [options]
+                                 Manage MCP servers from a shell; -l targets the project's .omo/mcp.json
   mhc auth <command>            Print credentials or check provider readiness
   mhc doctor                    Run diagnostics on configuration, trust, and resources
   mhc doctor --fix [--dry-run]  Release stale reflection locks and dead-owner runtime locks (omo build only)
