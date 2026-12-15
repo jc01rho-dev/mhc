@@ -5,6 +5,37 @@ use maho_agent::harness::compaction::compaction::{
 use maho_agent::harness::compaction::utils::FileOperations;
 use maho_agent::harness::runtime::structural::*;
 use maho_agent::harness::session::types::{ResultBoundary, SummaryTask, SummaryTaskReason};
+use maho_agent::types::AgentMessage;
+use maho_ai::types::{ContentBlock, Message, UserContent, UserMessage};
+
+#[test]
+fn compaction_preparation_round_trips_the_pinned_first_user_message() {
+    let brief = AgentMessage::Llm(Message::User(UserMessage {
+        content: UserContent::Blocks(vec![ContentBlock::text("brief")]),
+        timestamp: 1,
+        client_message_id: None,
+    }));
+    let preparation = CompactionPreparation {
+        messages_to_summarize: vec![],
+        turn_prefix_messages: vec![],
+        retained_tail: vec![],
+        first_user_message: Some(Box::new(brief.clone())),
+        is_split_turn: false,
+        tokens_before: 1,
+        previous_summary: None,
+        file_ops: FileOperations::default(),
+        settings: DEFAULT_COMPACTION_SETTINGS,
+    };
+
+    let durable = durable_compaction_preparation(&preparation);
+
+    assert_eq!(
+        serde_json::to_value(&durable).expect("durable json")["firstUserMessage"]["role"],
+        "user"
+    );
+    let restored = compaction_preparation(&durable).expect("restored");
+    assert_eq!(restored.first_user_message, Some(Box::new(brief)));
+}
 
 #[test]
 fn compaction_preparation_preserves_all_durable_fields() {
@@ -12,6 +43,7 @@ fn compaction_preparation_preserves_all_durable_fields() {
         messages_to_summarize: vec![],
         turn_prefix_messages: vec![],
         retained_tail: vec![],
+        first_user_message: None,
         is_split_turn: true,
         tokens_before: 123,
         previous_summary: Some("previous".into()),

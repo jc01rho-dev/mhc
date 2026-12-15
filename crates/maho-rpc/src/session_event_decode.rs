@@ -92,6 +92,10 @@ fn budget(value: &Value) -> Option<ModelBudget> {
             .get("safetyMarginProfile")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        kept_first_message_tokens: value
+            .get("keptFirstMessageTokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
     })
 }
 

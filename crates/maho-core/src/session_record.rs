@@ -181,12 +181,16 @@ pub struct VisibleMessage {
     pub time: Option<i64>,
 }
 
-/// Deserializes one JSONL line. Malformed lines are skipped, matching full-file session loading.
+/// Deserializes one JSONL line. Malformed lines are skipped, matching full-file session loading,
+/// except for a whole entry another writer appended after a torn fragment (senpi#3904).
 pub fn parse_entry_line(line: &str) -> Option<Value> {
     if line.trim().is_empty() {
         return None;
     }
-    serde_json::from_str(line).ok()
+    match serde_json::from_str(line) {
+        Ok(entry) => Some(entry),
+        Err(_) => crate::session_torn_line::entry_after_torn_prefix(line).map(|(entry, _)| entry),
+    }
 }
 
 fn extract_text_content(message: &Value) -> String {

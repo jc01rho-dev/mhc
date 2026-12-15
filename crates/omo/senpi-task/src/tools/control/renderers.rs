@@ -284,6 +284,14 @@ fn task_send_result_row(details: &SendResultDetails) -> ResultRow {
             ThemeColor::Success,
             format!("task_send revived {task_id} epoch {run_epoch}"),
         ),
+        SendResultDetails::Uncertain {
+            task_id,
+            run_epoch,
+            reason,
+        } => row(
+            ThemeColor::Warning,
+            format!("task_send uncertain {task_id} epoch {run_epoch}: {reason}"),
+        ),
         SendResultDetails::Stale {
             task_id,
             run_epoch,

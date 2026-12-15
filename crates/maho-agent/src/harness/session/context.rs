@@ -57,12 +57,15 @@ pub fn session_entry_to_context_messages(entry: &Entry) -> Vec<AgentMessage> {
         EntryKind::Compaction {
             summary,
             retained_tail,
+            first_user_message,
             tokens_before,
             ..
         } => {
-            let mut messages = vec![AgentMessage::Custom(CustomAgentMessage::CompactionSummary(
+            let mut messages: Vec<AgentMessage> =
+                first_user_message.as_deref().cloned().into_iter().collect();
+            messages.push(AgentMessage::Custom(CustomAgentMessage::CompactionSummary(
                 create_compaction_summary_message(summary.clone(), *tokens_before, entry.timestamp),
-            ))];
+            )));
             messages.extend(
                 retained_tail
                     .iter()

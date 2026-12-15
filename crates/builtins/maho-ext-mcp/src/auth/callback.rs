@@ -1,4 +1,7 @@
-use super::oauth_errors::{OAuthFailureKind, OAuthFlowError};
+use super::{
+    oauth::OAuthRequestError,
+    oauth_errors::{OAuthFailureKind, OAuthFlowError},
+};
 use axum::{
     Router,
     extract::State,
@@ -187,33 +190,50 @@ async fn handle(State(state): State<HandlerState>, uri: Uri) -> (StatusCode, Htm
     let mut code = None;
     let mut csrf = None;
     let mut error = None;
+    let mut description = None;
     let mut iss = None;
     for (key, value) in query {
         match key.as_ref() {
             "code" if code.is_none() => code = Some(value.into_owned()),
             "state" if csrf.is_none() => csrf = Some(value.into_owned()),
             "error" if error.is_none() => error = Some(value.into_owned()),
+            "error_description" if description.is_none() => description = Some(value.into_owned()),
             "iss" if iss.is_none() => iss = Some(value.into_owned()),
             _ => (),
         }
     }
-    let valid =
-        error.is_none() && code.is_some() && csrf.is_some() && (state.validate)(csrf.as_deref());
-    let result = if valid {
+    // Spec 2026-07-28 security considerations: an answer with a missing or unknown state belongs to another sign-in;
+    // it is discarded with a 400 and this sign-in keeps waiting for its own answer (senpi#7859).
+    if csrf.is_none() || !(state.validate)(csrf.as_deref()) {
+        return (StatusCode::BAD_REQUEST, Html(FAILURE_HTML));
+    }
+    // An answer carrying this sign-in's state but no code is a refusal: show the server's own reason, bounded.
+    let result = if let Some(error) = error {
+        Err(
+            match super::oauth::authorization_denied(&state.name, &error, description.as_deref()) {
+                OAuthRequestError::Flow(flow) => *flow,
+                _ => OAuthFlowError::new(
+                    OAuthFailureKind::NeedsAuth,
+                    format!("MCP server {} authorization failed", state.name),
+                ),
+            },
+        )
+    } else if let Some(code) = code {
         Ok(CallbackResult {
-            code: code.unwrap_or_default(),
+            code,
             state: csrf,
             iss,
         })
     } else {
         Err(OAuthFlowError::new(
-            OAuthFailureKind::StateMismatch,
+            OAuthFailureKind::NeedsAuth,
             format!(
-                "MCP server {} authorization state did not match (possible CSRF or a stale/replayed link); restart the auth flow.",
+                "MCP server {} authorization response has neither a code nor an error; restart the auth flow.",
                 state.name
             ),
         ))
     };
+    let accepted = result.is_ok();
     state.result.send_if_modified(|current| {
         if current.is_some() {
             false
@@ -222,7 +242,7 @@ async fn handle(State(state): State<HandlerState>, uri: Uri) -> (StatusCode, Htm
             true
         }
     });
-    if valid {
+    if accepted {
         (StatusCode::OK, Html(SUCCESS_HTML))
     } else {
         (StatusCode::BAD_REQUEST, Html(FAILURE_HTML))

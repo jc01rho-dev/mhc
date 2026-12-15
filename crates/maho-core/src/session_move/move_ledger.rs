@@ -424,6 +424,30 @@ impl MoveLedger {
         .await
     }
 
+    /// Declines a bundle for a move this device never readied (`chunk_without_ready`) before anything about the
+    /// bundle is judged, so its answer never depends on whether the bundle verifies or the folder matches (senpi#3680).
+    /// A move with any record is left to the import's later checks; only the absent record takes the lock.
+    pub async fn refuse_unreadied(&self, move_id: &str) -> Result<(), MoveLedgerError> {
+        if self.read(move_id)?.is_some() {
+            return Ok(());
+        }
+        self.locked(move_id, || {
+            if self.current(move_id)?.is_some() {
+                return Ok(());
+            }
+            let declined = MoveRecord::Status(MoveStatus::Declined {
+                reason: DeclineReason::ChunkWithoutReady,
+            });
+            self.write(move_id, &declined)?;
+            Err(MoveFencedError {
+                move_id: move_id.into(),
+                record: declined,
+            }
+            .into())
+        })
+        .await
+    }
+
     /// Declines a ready move whose window has passed; any other record is returned unchanged.
     pub async fn expire(&self, move_id: &str) -> Result<Option<MoveRecord>, MoveLedgerError> {
         self.locked(move_id, || self.current(move_id)).await
@@ -523,7 +547,9 @@ impl MoveLedger {
         prepare: impl Future<Output = Result<(), String>>,
     ) -> Result<T, MoveLedgerError> {
         self.locked_async(move_id, async {
-            let record = self.read(move_id)?;
+            // Like every other writer, read through `current()`: a ready window that passed is recorded declined first
+            // (senpi#3680).
+            let record = self.current(move_id)?;
             let landing = self.landing(move_id)?;
             if !lands_at(record.as_ref(), &landing, target, self.same_target.as_ref()) {
                 return Err(self.fenced(move_id, record));
@@ -882,6 +908,56 @@ mod tests {
                 ledger.prepare("m1").await,
                 Err(MoveLedgerError::Fenced(_))
             ));
+        });
+    }
+
+    // senpi#3680: a commit reads the record through its ready window, so a window that passed is declined as expired.
+    #[test]
+    fn a_commit_after_the_ready_window_passed_is_fenced_with_the_move_declined_as_expired() {
+        run(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let clock = Arc::new(AtomicI64::new(1_000_000));
+            let ledger = ledger(dir.path(), &clock);
+            ledger.prepare("m1").await.expect("prepare");
+            clock.store(1_000_000 + READY_TTL_MS, Ordering::SeqCst);
+            let refusal = ledger
+                .commit("m1", "/target", async { Ok(()) }, async { Ok(()) })
+                .await
+                .expect_err("expired");
+            assert!(
+                matches!(refusal, MoveLedgerError::Fenced(ref fenced) if fenced.record == MoveRecord::Status(MoveStatus::Declined { reason: DeclineReason::Expired })),
+                "{refusal}"
+            );
+        });
+    }
+
+    // senpi#3680: only an absent record is declined `chunk_without_ready`; a readied move is left to the import.
+    #[test]
+    fn refuse_unreadied_declines_only_a_move_with_no_record() {
+        run(async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let clock = Arc::new(AtomicI64::new(0));
+            let ledger = ledger(dir.path(), &clock);
+            ledger.prepare("m1").await.expect("prepare");
+            ledger.refuse_unreadied("m1").await.expect("readied");
+            assert_eq!(
+                ledger.answer_status("m1", false).await.expect("answer"),
+                MoveStatus::Receiving
+            );
+            let unknown = ledger
+                .refuse_unreadied("m2")
+                .await
+                .expect_err("never readied");
+            assert!(
+                matches!(unknown, MoveLedgerError::Fenced(ref fenced) if fenced.record == MoveRecord::Status(MoveStatus::Declined { reason: DeclineReason::ChunkWithoutReady })),
+                "{unknown}"
+            );
+            assert_eq!(
+                ledger.answer_status("m2", false).await.expect("answer"),
+                MoveStatus::Declined {
+                    reason: DeclineReason::ChunkWithoutReady
+                }
+            );
         });
     }
 

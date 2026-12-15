@@ -1,4 +1,5 @@
 //! RPC move transaction dispatch. File custody stays in the engine ledger.
+use crate::session_move_wire::RpcMovePrepareSession;
 use crate::session_move_wire::{MOVE_INLINE_MAX_BYTES, MOVE_INLINE_MAX_FILES};
 use base64::Engine as _;
 use maho_core::session_move::{
@@ -8,7 +9,7 @@ use maho_core::session_move::{
     landed_file::LandedFile,
     move_ledger::{DeclineReason, MoveLedger, MoveRecord, MoveStatus},
     ownership::{RefusedState, SessionOwnership, session_ownership},
-    prepare::{PrepareMoveOptions, prepare_move},
+    prepare::{PrepareLanding, PrepareMoveOptions, prepare_move},
     repository_check::read_repository_identity,
 };
 use serde_json::{Value, json};
@@ -263,6 +264,7 @@ pub fn validate_move_request(command: &Value) -> Result<(), String> {
                     );
                 }
             }
+            let _ = parse_prepare_landing(command, cwd)?;
         }
         "cancel" => {}
         "status" => {
@@ -357,6 +359,73 @@ pub fn validate_move_request(command: &Value) -> Result<(), String> {
     Ok(())
 }
 
+enum PrepareLandingWire<'a> {
+    None,
+    Parsed {
+        session: RpcMovePrepareSession,
+        session_dir: Option<&'a str>,
+    },
+}
+
+/// The `session` a `prepare` names and the `sessionDir` its import will be given (senpi#6471). A `sessionDir` with
+/// no `session` is refused: nothing would be looked at, and the caller would believe something had been.
+fn parse_prepare_landing<'a>(
+    command: &'a Value,
+    cwd: Option<&Value>,
+) -> Result<PrepareLandingWire<'a>, String> {
+    let session = command.get("session");
+    let session_dir = command.get("sessionDir");
+    if session.is_none() {
+        return if session_dir.is_none() {
+            Ok(PrepareLandingWire::None)
+        } else {
+            Err(
+                "prepare needs session, the session the move brings, together with sessionDir."
+                    .into(),
+            )
+        };
+    }
+    if cwd.is_none() || cwd.and_then(Value::as_str).is_none() {
+        return Err(
+            "prepare needs cwd to be the folder the move lands in, together with session.".into(),
+        );
+    }
+    let Some(obj) = session.and_then(Value::as_object) else {
+        return Err(
+            "prepare session must be { id, fileName }: the session's id and its file's name."
+                .into(),
+        );
+    };
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|value| bundle::is_plain_id_str(value))
+        .ok_or("prepare session id must be a plain id: a letter or digit, then letters, digits, '.', '_' or '-', at most 128 characters.")?;
+    let file_name = obj
+        .get("fileName")
+        .and_then(Value::as_str)
+        .filter(|value| bundle::is_session_file_name(value))
+        .ok_or(
+            "prepare session fileName must be a session file's own name, with no folder in it.",
+        )?;
+    let session_dir_str = match session_dir {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|value| !value.is_empty() && Path::new(value).has_root())
+                .ok_or("sessionDir must be an absolute path.")?,
+        ),
+    };
+    Ok(PrepareLandingWire::Parsed {
+        session: RpcMovePrepareSession {
+            id: id.to_owned(),
+            file_name: file_name.to_owned(),
+        },
+        session_dir: session_dir_str,
+    })
+}
+
 const PLAIN_ID_RULE: &str =
     "a letter or digit, then letters, digits, '.', '_' or '-', at most 128 characters";
 
@@ -442,7 +511,7 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             None,
         );
     }
-    if op == "import"
+    if (op == "import" || op == "prepare")
         && let Some(not_a_folder) =
             session_dir_refusal(command.get("sessionDir").and_then(Value::as_str)).await
     {
@@ -456,11 +525,42 @@ pub async fn move_session(agent_dir: &str, hosted_paths: &[String], command: &Va
             "prepare" => {
                 let cwd = command.get("cwd").and_then(Value::as_str).map(Path::new);
                 let repo = command.get("repository").and_then(parse_wire_repository);
+                let mut folder_buf: Option<PathBuf> = None;
+                let mut session_buf: Option<RpcMovePrepareSession> = None;
+                if let PrepareLandingWire::Parsed {
+                    session,
+                    session_dir,
+                } = parse_prepare_landing(command, command.get("cwd"))?
+                {
+                    session_buf = Some(session);
+                    folder_buf = Some(match session_dir {
+                        Some(dir) => PathBuf::from(dir),
+                        None => {
+                            PathBuf::from(maho_core::session_manager::get_default_session_dir_path(
+                                cwd.ok_or_else(|| {
+                                    "prepare with session was validated to carry cwd".to_string()
+                                })?
+                                .to_string_lossy()
+                                .as_ref(),
+                                agent_dir,
+                            ))
+                        }
+                    });
+                }
+                let landing = match (&session_buf, &folder_buf) {
+                    (Some(session), Some(folder)) => Some(PrepareLanding {
+                        session_id: &session.id,
+                        session_file_name: &session.file_name,
+                        session_dir: folder,
+                    }),
+                    _ => None,
+                };
                 prepare_move(PrepareMoveOptions {
                     ledger: &ledger,
                     move_id: id,
                     cwd,
                     repository: repo.as_ref(),
+                    landing,
                 })
                 .await
                 .map(wire)
@@ -1039,6 +1139,101 @@ mod tests {
         .await;
         assert_eq!(status_landing["success"], true);
         assert_eq!(status_landing["data"]["state"], "receiving");
+    }
+
+    #[test]
+    fn validate_move_request_accepts_a_prepare_that_names_its_session_and_refuses_the_rest() {
+        let repo = "/repo";
+        let named = json!({"op":"prepare","moveId":"m1","cwd":repo,"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}});
+        assert!(validate_move_request(&named).is_ok());
+        let with_dir = json!({"op":"prepare","moveId":"m1","cwd":repo,"sessionDir":"/custom","session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}});
+        assert!(validate_move_request(&with_dir).is_ok());
+        for bad in [
+            json!({"op":"prepare","moveId":"m1","session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}}),
+            json!({"op":"prepare","moveId":"m1","cwd":null,"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}}),
+            json!({"op":"prepare","moveId":"m1","cwd":42,"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}}),
+            json!({"op":"prepare","moveId":"m1","cwd":repo,"session":"plain"}),
+            json!({"op":"prepare","moveId":"m1","cwd":repo,"session":{"id":"../escape","fileName":"2026-01-01_s1.jsonl"}}),
+            json!({"op":"prepare","moveId":"m1","cwd":repo,"session":{"id":"s1","fileName":"sub/2026-01-01_s1.jsonl"}}),
+            json!({"op":"prepare","moveId":"m1","cwd":repo,"sessionDir":"relative","session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"}}),
+            json!({"op":"prepare","moveId":"m1","cwd":repo,"sessionDir":"/custom"}),
+        ] {
+            assert!(validate_move_request(&bad).is_err(), "{bad}");
+        }
+        let unnamed = json!({"op":"prepare","moveId":"m1","cwd":repo,"repository":{"rootCommits":["a".repeat(40)]}});
+        assert!(
+            validate_move_request(&unnamed).is_ok(),
+            "an unnamed prepare still readies the move"
+        );
+    }
+
+    /// A real checkout, so a `prepare` can record the root commit `identity` answers for it.
+    fn init_checkout(dir: &Path) -> String {
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(output.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "root"]);
+        git(&["rev-list", "--max-parents=0", "HEAD"])
+    }
+
+    #[tokio::test]
+    async fn prepare_that_names_its_session_refuses_occupied_and_readies_free_landing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        let repo_dir = temp.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let root = init_checkout(&repo_dir);
+        let landing_dir = temp.path().join("custom-sessions");
+        std::fs::create_dir_all(&landing_dir).unwrap();
+        let landing = landing_dir.join("2026-01-01_s1.jsonl");
+        std::fs::write(
+            &landing,
+            format!(
+                "{}\n{}",
+                json!({"type":"session","id":"s2","cwd":repo_dir.to_string_lossy()}),
+                json!({"type":"message","id":"m1"})
+            ),
+        )
+        .unwrap();
+        let prepare = |move_id: &str, recorded_root: &str| json!({"id":move_id,"op":"prepare","moveId":move_id,"cwd":repo_dir.to_string_lossy(),"repository":{"rootCommits":[recorded_root]},"session":{"id":"s1","fileName":"2026-01-01_s1.jsonl"},"sessionDir":landing_dir.to_string_lossy()});
+
+        let occupied =
+            move_session(&agent_dir.to_string_lossy(), &[], &prepare("m-occ", &root)).await;
+        assert_eq!(occupied["success"], false);
+        assert_eq!(occupied["errorCode"], "move_target_occupied");
+        assert!(
+            !agent_dir.join("session-moves/ledger/m-occ.json").exists()
+                && !agent_dir.join("session-moves/ledger").exists(),
+            "a refused occupied prepare journals no ledger at all"
+        );
+
+        let other_repository = "b".repeat(40);
+        let mismatch = move_session(
+            &agent_dir.to_string_lossy(),
+            &[],
+            &prepare("m-other", &other_repository),
+        )
+        .await;
+        assert_eq!(
+            mismatch["errorCode"], "move_repository_mismatch",
+            "the repository refusal comes first"
+        );
+
+        std::fs::remove_file(&landing).unwrap();
+        let ready =
+            move_session(&agent_dir.to_string_lossy(), &[], &prepare("m-free", &root)).await;
+        assert_eq!(ready["success"], true, "{ready}");
+        assert_eq!(ready["data"]["state"], "ready");
+        assert!(!landing.exists(), "prepare only reads");
     }
 
     /// A session `s1` in `folder` that moved away (sealed for move `m-1`, then `session_moved`): this host refuses

@@ -92,8 +92,14 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
     });
 }
 
-pub async fn run(mut parsed: Args) -> Result<(), String> {
+pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), String> {
     super::setup::register_builtin_apis();
+    // senpi#7901: read the launch's engine-only names once, before this process can start any child, so
+    // every spawn path here withholds them. The first registration wins, as in senpi's shared registry.
+    {
+        let (names, active) = maho_core::engine_only_env::launch_engine_only_env();
+        maho_process_env::env_scrub::set_engine_only_env(names, active);
+    }
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
     // senpi#7556: a stdio RPC client sees nothing until startup ends, so a stall names its last phase on
@@ -1177,11 +1183,9 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                             maho_ext_api::ExtensionMode::Print
                         }),
                         // senpi print-mode.ts:123-125.
-                        on_error: Some(Arc::new(|error: &maho_ext_api::ExtensionError| {
-                            maho_core::output_guard::maho_write_stderr(&format!(
-                                "Extension error ({}): {}\n",
-                                error.extension_path, error.error
-                            ));
+                        // senpi#4990: the same calm notice every surface shows, never the stack.
+                        on_error: Some(maho_rpc::print_mode::extension_error_printer(|text| {
+                            maho_core::output_guard::maho_write_stderr(text);
                         })),
                         ..Default::default()
                     })
@@ -1270,6 +1274,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     migrations.migrated_auth_providers.clone(),
                     model_fallback_message.clone(),
                     startup_benchmark,
+                    resume_token,
                 )
                 .await
                 .map(|()| 0)

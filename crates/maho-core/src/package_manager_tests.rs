@@ -257,6 +257,127 @@ async fn a_trusted_project_loads_every_project_skill_and_reports_no_untrusted_on
 }
 
 #[tokio::test]
+async fn each_selected_skill_root_is_reported_once_however_many_skills_it_holds() {
+    // senpi#4215: one provenance per selected root, not one per skill, so a consumer walking skill_roots never
+    // re-walks a root it already walked.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut settings = settings(false);
+    let skills_root = dir.path().join("agent/skills");
+    for name in ["alpha", "beta", "gamma"] {
+        skill_file(&skills_root, name, "", &[]);
+    }
+    let mut values = Settings::new();
+    values.insert("skills".into(), json!(["skills"]));
+    settings
+        .set(SettingsScope::Global, &values)
+        .expect("settings");
+    let manager = manager(&dir, &mut settings, Arc::new(FakeRunner::default()));
+    // When
+    let paths = manager.resolve(None).await.expect("resolve");
+    // Then
+    let selected = skills_root.to_string_lossy().into_owned();
+    assert_eq!(
+        paths
+            .skills
+            .iter()
+            .filter(|resource| resource.path.starts_with(&selected))
+            .count(),
+        3
+    );
+    assert_eq!(
+        paths
+            .skill_roots
+            .iter()
+            .filter(|root| root.selected_root == selected)
+            .count(),
+        1,
+        "{:?}",
+        paths.skill_roots
+    );
+}
+
+#[tokio::test]
+async fn skills_from_a_second_root_keep_their_own_provenance_and_first_seen_order() {
+    // senpi#4215: one entry per (kind, selectedRoot, projectRoot), in first-seen order, each keeping every field —
+    // two skills of the same selected root share one entry even when their own provenance differs.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut settings = settings(false);
+    let selected_root = dir.path().join("agent/skills");
+    let auto_root = dir.path().join(".agents/skills");
+    for name in ["alpha", "beta"] {
+        skill_file(&selected_root, name, "", &[]);
+    }
+    for name in ["gamma", "delta"] {
+        skill_file(&auto_root, name, "", &[]);
+    }
+    let mut values = Settings::new();
+    values.insert("skills".into(), json!(["skills"]));
+    settings
+        .set(SettingsScope::Global, &values)
+        .expect("settings");
+    let manager = manager(&dir, &mut settings, Arc::new(FakeRunner::default()));
+    // When
+    let paths = manager.resolve(None).await.expect("resolve");
+    // Then
+    let roots = &paths.skill_roots;
+    let selected = selected_root.to_string_lossy().into_owned();
+    let auto = auto_root.to_string_lossy().into_owned();
+    assert_eq!(
+        roots
+            .iter()
+            .filter(|root| root.selected_root == selected)
+            .count(),
+        1,
+        "two skills of one selected root never produce two entries: {roots:?}"
+    );
+    assert_eq!(
+        roots
+            .iter()
+            .filter(|root| root.selected_root == auto)
+            .count(),
+        1,
+        "a second root keeps its own entry: {roots:?}"
+    );
+    // First-seen order follows the skills themselves, and every entry keeps the fields it was resolved with.
+    let order: Vec<&str> = roots
+        .iter()
+        .map(|root| root.selected_root.as_str())
+        .collect();
+    let first_seen: Vec<String> = paths
+        .skills
+        .iter()
+        .filter(|resource| resource.enabled)
+        .filter_map(|resource| resource.metadata.skill_provenance.as_ref())
+        .map(|provenance| provenance.selected_root.clone())
+        .collect();
+    let expected: Vec<&str> = first_seen
+        .iter()
+        .fold(Vec::new(), |mut unique: Vec<&str>, root| {
+            if !unique.contains(&root.as_str()) {
+                unique.push(root.as_str());
+            }
+            unique
+        });
+    assert_eq!(order, expected, "first-seen order of the skills themselves");
+    assert_eq!(order.len(), 2, "exactly one entry per root: {roots:?}");
+    // Every entry keeps the kind its own root resolved with, and a project root. Both roots here sit under the
+    // temp dir, so the explicitly listed one resolves as a user root and the auto-discovered `.agents` one as a
+    // project root — and the two kinds differ, which is exactly why the key carries the kind.
+    for root in roots {
+        let expected_kind = if root.selected_root == selected {
+            crate::skill_access::SkillProvenanceKind::User
+        } else {
+            crate::skill_access::SkillProvenanceKind::ProjectAuto
+        };
+        assert_eq!(
+            root.kind, expected_kind,
+            "the entry keeps the kind its root resolved with: {root:?}"
+        );
+        assert!(root.project_root.is_some(), "{root:?}");
+    }
+}
+
+#[tokio::test]
 async fn builtin_rows_when_global_overrides_ignore_plain_entries_and_prioritize_exclusions() {
     // Given
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1567,4 +1688,171 @@ fn hosted_provider_urls_extract_or_fall_back_like_pinned_hosts() {
         assert_eq!(actual_path, path);
         assert_eq!(actual_ref.as_deref(), reference, "{source}");
     }
+}
+
+fn manager_at<'a>(
+    cwd: &Path,
+    agent_dir: &Path,
+    home: &Path,
+    settings: &'a mut SettingsManager,
+) -> DefaultPackageManager<'a> {
+    let mut manager = DefaultPackageManager::with_runner(
+        PackageManagerOptions {
+            cwd: &cwd.to_string_lossy(),
+            agent_dir: &agent_dir.to_string_lossy(),
+            settings_manager: settings,
+        },
+        Arc::new(FakeRunner::default()),
+    );
+    manager.env.clear();
+    manager.home_dir = home.to_string_lossy().into_owned();
+    manager
+}
+
+fn set_context_files(settings: &mut SettingsManager, context_files: Value) {
+    let mut values = Settings::new();
+    values.insert("contextFiles".into(), context_files);
+    settings
+        .set(SettingsScope::Global, &values)
+        .expect("settings");
+}
+
+/// The names of the fixture skills (every one ends in `-fx`) that `resolve` discovers, sorted.
+async fn auto_skill_names(manager: &DefaultPackageManager<'_>) -> Vec<String> {
+    let paths = manager.resolve(None).await.expect("resolve");
+    let mut names: Vec<String> = paths
+        .skills
+        .iter()
+        .filter_map(|resource| {
+            let name = Path::new(&resource.path)
+                .parent()?
+                .file_name()?
+                .to_string_lossy()
+                .into_owned();
+            name.ends_with("-fx").then_some(name)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+async fn skill_names_stopping_at(
+    cwd: &Path,
+    agent_dir: &Path,
+    home: &Path,
+    stop_at: &str,
+) -> Vec<String> {
+    let mut configured = settings(true);
+    set_context_files(&mut configured, json!({ "stopAt": stop_at }));
+    auto_skill_names(&manager_at(cwd, agent_dir, home, &mut configured)).await
+}
+
+#[tokio::test]
+async fn agent_dir_only_keeps_the_user_skills_dir_out_but_not_the_repository_ancestors() {
+    // Given: a user skills dir, and a repository that carries its own
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let agent_dir = dir.path().join("agent");
+    let repo = dir.path().join("repo");
+    let cwd = repo.join("pkg").join("src");
+    std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    skill_file(&home.join(".agents/skills"), "home-fx", "", &[]);
+    skill_file(&repo.join(".agents/skills"), "repo-fx", "", &[]);
+    let mut off = settings(true);
+    let mut on = settings(true);
+    set_context_files(&mut on, json!({"agentDirOnly": true}));
+    // When
+    let without = auto_skill_names(&manager_at(&cwd, &agent_dir, &home, &mut off)).await;
+    let with = auto_skill_names(&manager_at(&cwd, &agent_dir, &home, &mut on)).await;
+    // Then
+    assert_eq!(without, vec!["home-fx", "repo-fx"]);
+    assert_eq!(with, vec!["repo-fx"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_dir_only_keeps_the_user_skills_dir_out_when_home_is_spelled_through_a_symlink() {
+    // Given: the ancestor walk reaches the home directory by its real path, while the manager knows it by a link
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_home = dir.path().join("real-home");
+    let link_home = dir.path().join("link-home");
+    let agent_dir = dir.path().join("agent");
+    let cwd = real_home.join("proj");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::os::unix::fs::symlink(&real_home, &link_home).expect("symlink");
+    skill_file(&real_home.join(".agents/skills"), "home-fx", "", &[]);
+    let mut off = settings(true);
+    let mut on = settings(true);
+    set_context_files(&mut on, json!({"agentDirOnly": true}));
+    // When
+    let without = auto_skill_names(&manager_at(&cwd, &agent_dir, &link_home, &mut off)).await;
+    let with = auto_skill_names(&manager_at(&cwd, &agent_dir, &link_home, &mut on)).await;
+    // Then
+    assert_eq!(without, vec!["home-fx"]);
+    assert!(with.is_empty(), "{with:?}");
+}
+
+#[tokio::test]
+async fn stop_at_bounds_the_ancestor_skills_walk_inclusively() {
+    // Given: a repository whose root, a package and the cwd each carry a skill
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let agent_dir = dir.path().join("agent");
+    let repo = dir.path().join("repo");
+    let pkg = repo.join("pkg");
+    let cwd = pkg.join("src");
+    std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    skill_file(&repo.join(".agents/skills"), "repo-fx", "", &[]);
+    skill_file(&pkg.join(".agents/skills"), "pkg-fx", "", &[]);
+    skill_file(&cwd.join(".agents/skills"), "src-fx", "", &[]);
+    let pkg_path = pkg.to_string_lossy().into_owned();
+    let prefix_of_pkg = repo.join("pk").to_string_lossy().into_owned();
+    let elsewhere = dir.path().join("elsewhere").to_string_lossy().into_owned();
+    // When / Then: the stop directory's own skills stay and the ones above it go; a relative value
+    // resolves against the agent dir
+    let bounded = vec!["pkg-fx", "src-fx"];
+    assert_eq!(
+        skill_names_stopping_at(&cwd, &agent_dir, &home, &pkg_path).await,
+        bounded
+    );
+    assert_eq!(
+        skill_names_stopping_at(&cwd, &agent_dir, &home, "../repo/pkg").await,
+        bounded
+    );
+    // A string prefix of a directory name, a directory the walk never reaches and a blank value bound nothing
+    let unbounded = vec!["pkg-fx", "repo-fx", "src-fx"];
+    for stop_at in [prefix_of_pkg.as_str(), elsewhere.as_str(), "  "] {
+        assert_eq!(
+            skill_names_stopping_at(&cwd, &agent_dir, &home, stop_at).await,
+            unbounded,
+            "stopAt {stop_at:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_at_spelled_through_a_symlink_still_bounds_the_skills_walk() {
+    // Given: the walk runs under the real path, and stopAt names the same directory through a link
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let agent_dir = dir.path().join("agent");
+    let repo = dir.path().join("repo");
+    let pkg = repo.join("pkg");
+    let cwd = pkg.join("src");
+    let link = dir.path().join("link-pkg");
+    std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    std::os::unix::fs::symlink(&pkg, &link).expect("symlink");
+    skill_file(&repo.join(".agents/skills"), "repo-fx", "", &[]);
+    skill_file(&pkg.join(".agents/skills"), "pkg-fx", "", &[]);
+    skill_file(&cwd.join(".agents/skills"), "src-fx", "", &[]);
+    let link_path = link.to_string_lossy().into_owned();
+    // When / Then
+    assert_eq!(
+        skill_names_stopping_at(&cwd, &agent_dir, &home, &link_path).await,
+        vec!["pkg-fx", "src-fx"]
+    );
 }

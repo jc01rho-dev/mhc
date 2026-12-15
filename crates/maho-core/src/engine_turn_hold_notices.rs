@@ -404,6 +404,46 @@ fn forget(wake: &mut HeldWake, ids: &[String]) {
     }
 }
 
+/// senpi `peerMessageDeliveryId` (engine-turn-hold-notices.ts, senpi#7490): the ledger id a peer message carries.
+pub fn peer_message_delivery_id(message: &Value) -> Option<&str> {
+    if message["customType"]
+        != crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE
+    {
+        return None;
+    }
+    if !crate::extensions::session_control_types::is_session_control_delivery_details(
+        &message["details"],
+    ) {
+        return None;
+    }
+    message["details"]["delivery_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+}
+
+/// senpi `heldNoticePeerDeliveries` (senpi#7490): the `(ledgerId, message)` pairs a `session-notice` payload holds.
+pub fn held_notice_peer_deliveries(data: &Value) -> Vec<(String, Value)> {
+    let notices: Vec<&Value> = data["notices"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_else(|| vec![data]);
+    let mut out = Vec::new();
+    for notice in notices {
+        if notice["producer"]
+            != crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE
+        {
+            continue;
+        }
+        let Some(message) = notice.get("message") else {
+            continue;
+        };
+        if let Some(id) = peer_message_delivery_id(message) {
+            out.push((id.to_owned(), message.clone()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,5 +661,63 @@ mod itemized_tests {
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].message["content"], "one");
         assert_eq!(messages[1].message["content"], "two");
+    }
+}
+
+#[cfg(test)]
+mod peer_delivery_tests {
+    use super::*;
+    use crate::extensions::session_control_types::SESSION_CONTROL_DELIVERY_TYPE;
+
+    fn peer_message(id: &str, content: &str) -> Value {
+        json!({
+            "customType": SESSION_CONTROL_DELIVERY_TYPE,
+            "content": content,
+            "details": {"delivery_id": id, "source": "session_control", "deliverAs": "followUp"}
+        })
+    }
+
+    fn notice(producer: &str, message: Value) -> Value {
+        json!({"producer": producer, "message": message})
+    }
+
+    #[test]
+    fn a_peer_message_names_its_ledger_id_only_when_it_is_a_well_formed_delivery() {
+        assert_eq!(
+            peer_message_delivery_id(&peer_message("rpc:local/X", "hi")),
+            Some("rpc:local/X")
+        );
+        assert_eq!(peer_message_delivery_id(&peer_message("", "hi")), None);
+        let mut other_type = peer_message("rpc:local/X", "hi");
+        other_type["customType"] = json!("something_else");
+        assert_eq!(peer_message_delivery_id(&other_type), None);
+        let mut no_source = peer_message("rpc:local/X", "hi");
+        no_source["details"]["source"] = json!("other");
+        assert_eq!(peer_message_delivery_id(&no_source), None);
+    }
+
+    #[test]
+    fn a_session_notice_holds_the_peer_deliveries_of_one_notice_or_an_array() {
+        let single = notice(
+            SESSION_CONTROL_DELIVERY_TYPE,
+            peer_message("rpc:local/A", "one"),
+        );
+        let held = held_notice_peer_deliveries(&single);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].0, "rpc:local/A");
+        assert_eq!(held[0].1["content"], "one");
+
+        let batch = json!({"notices": [
+            notice(SESSION_CONTROL_DELIVERY_TYPE, peer_message("rpc:local/A", "one")),
+            notice("monitor", peer_message("rpc:local/B", "other producer")),
+            notice(SESSION_CONTROL_DELIVERY_TYPE, peer_message("", "empty id")),
+            json!({"producer": SESSION_CONTROL_DELIVERY_TYPE}),
+            notice(SESSION_CONTROL_DELIVERY_TYPE, peer_message("device:phone/C", "three")),
+        ]});
+        let ids: Vec<String> = held_notice_peer_deliveries(&batch)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, ["rpc:local/A", "device:phone/C"]);
     }
 }
