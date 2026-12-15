@@ -6000,7 +6000,7 @@ async fn take_queued_deliveries_removes_only_delivery_carriers_and_drops_their_a
 #[tokio::test]
 async fn a_followup_delivery_is_retained_before_its_receipt_and_closed_once_when_written() {
     let (session, _provider) = ledger_session(vec![
-        faux_assistant_message("done", Default::default()).into(),
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
     ]);
     keep_custom_messages(&session);
     let admitted = session
@@ -6083,7 +6083,7 @@ async fn a_delivery_that_cannot_be_retained_answers_delivery_not_persisted() {
 #[tokio::test]
 async fn ticketed_deliveries_survive_unload_but_settle_cleared_on_interrupt() {
     let session = test_session();
-    let receipt = session
+    let _receipt = session
         .external_admission()
         .admit(
             &serde_json::json!({"delivery_id": "d1", "text": "probe", "deliverAs": "followUp"}),
