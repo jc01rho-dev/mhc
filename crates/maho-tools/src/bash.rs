@@ -254,9 +254,13 @@ pub fn create_local_shell_operations(
     }
 }
 /// Git Bash turns a cmd.exe-style `>nul` into a literal `nul` file; this routes such redirects to
-/// `/dev/null` before the command reaches the shell (senpi#3765).
+/// `/dev/null` before the command reaches the shell (senpi#3765). The shell kind decides (senpi
+/// 8b1f6709a9 `commandForShell`): cmd.exe and PowerShell keep their own `nul` device, a command with
+/// no `nul` runs as written without resolving the shell, and a shell that cannot be resolved maps
+/// nothing (the inner operations report that failure themselves).
 pub struct WindowsNulBashOperations<T: BashOperations> {
     inner: T,
+    resolve_shell_config: ShellConfigResolver,
 }
 impl<T: BashOperations> BashOperations for WindowsNulBashOperations<T> {
     fn exec<'a>(
@@ -266,7 +270,12 @@ impl<T: BashOperations> BashOperations for WindowsNulBashOperations<T> {
         options: BashExecOptions,
     ) -> ToolFuture<'a, BashExit> {
         Box::pin(async move {
-            let mapped = crate::windows_nul_redirect::map_windows_nul_redirects(command);
+            // This wrapper is installed only on a Windows host, the machine the shell runs on.
+            let mapped = crate::windows_nul_redirect::command_for_shell(command, true, || {
+                (self.resolve_shell_config)()
+                    .ok()
+                    .and_then(|shell| shell.kind)
+            });
             self.inner.exec(&mapped, cwd, options).await
         })
     }
@@ -278,14 +287,15 @@ pub fn core_bash_parameters() -> serde_json::Value {
 }
 pub fn create_local_bash_operations(shell: Option<&str>) -> Arc<dyn BashOperations> {
     let shell_path = shell.map(str::to_owned);
-    let operations = create_local_shell_operations(
-        "bash",
-        Arc::new(move || {
-            crate::shell::get_shell_config(shell_path.as_deref()).map_err(ToolError::Message)
-        }),
-    );
+    let resolve_shell_config: ShellConfigResolver = Arc::new(move || {
+        crate::shell::get_shell_config(shell_path.as_deref()).map_err(ToolError::Message)
+    });
+    let operations = create_local_shell_operations("bash", Arc::clone(&resolve_shell_config));
     if cfg!(windows) {
-        return Arc::new(WindowsNulBashOperations { inner: operations });
+        return Arc::new(WindowsNulBashOperations {
+            inner: operations,
+            resolve_shell_config,
+        });
     }
     Arc::new(operations)
 }
@@ -1011,31 +1021,93 @@ mod shell_lifecycle_tests {
         }
     }
 
-    #[tokio::test]
-    async fn windows_nul_wrapper_hands_the_shell_dev_null() {
+    fn nul_wrapper_options() -> BashExecOptions {
+        BashExecOptions {
+            on_data: Arc::new(|_, _| Ok(())),
+            redact_secrets_in_output: false,
+            signal: AbortSignal::default(),
+            timeout: None,
+            env: BTreeMap::new(),
+            session_id: None,
+        }
+    }
+
+    fn shell_of_kind(kind: crate::shell::ShellKind) -> ShellConfigResolver {
+        Arc::new(move || {
+            Ok(crate::shell::ShellConfig {
+                shell: "shell".into(),
+                args: Vec::new(),
+                command_transport: None,
+                kind: Some(kind),
+            })
+        })
+    }
+
+    async fn commands_the_inner_operations_see(
+        resolve_shell_config: ShellConfigResolver,
+        command: &str,
+    ) -> Vec<String> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let operations = WindowsNulBashOperations {
             inner: RecordingOperations(Arc::clone(&seen)),
+            resolve_shell_config,
         };
         operations
-            .exec(
-                "echo kept 2>nul; echo tail >>nul",
-                Path::new("."),
-                BashExecOptions {
-                    on_data: Arc::new(|_, _| Ok(())),
-                    redact_secrets_in_output: false,
-                    signal: AbortSignal::default(),
-                    timeout: None,
-                    env: BTreeMap::new(),
-                    session_id: None,
-                },
-            )
+            .exec(command, Path::new("."), nul_wrapper_options())
             .await
             .expect("execute");
+        let commands = seen.lock().expect("commands");
+        commands.clone()
+    }
+
+    #[tokio::test]
+    async fn windows_nul_wrapper_hands_a_posix_shell_dev_null() {
+        for kind in [crate::shell::ShellKind::Bash, crate::shell::ShellKind::Sh] {
+            assert_eq!(
+                commands_the_inner_operations_see(
+                    shell_of_kind(kind),
+                    "echo kept 2>nul; echo tail >>nul"
+                )
+                .await,
+                ["echo kept 2>/dev/null; echo tail >>/dev/null"],
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_nul_wrapper_leaves_cmd_and_powershell_their_own_nul() {
+        for kind in [
+            crate::shell::ShellKind::Cmd,
+            crate::shell::ShellKind::Powershell,
+        ] {
+            assert_eq!(
+                commands_the_inner_operations_see(shell_of_kind(kind), "dir 2>nul").await,
+                ["dir 2>nul"],
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_nul_wrapper_resolves_the_shell_only_for_a_command_that_names_nul() {
+        let resolved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&resolved);
+        let resolver: ShellConfigResolver = Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(ToolError::Message("no shell".into()))
+        });
         assert_eq!(
-            *seen.lock().expect("commands"),
-            ["echo kept 2>/dev/null; echo tail >>/dev/null"]
+            commands_the_inner_operations_see(Arc::clone(&resolver), "echo hi").await,
+            ["echo hi"]
         );
+        assert_eq!(resolved.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A shell that cannot be resolved maps nothing: the inner operations report that failure themselves.
+        assert_eq!(
+            commands_the_inner_operations_see(resolver, "echo hi 2>nul").await,
+            ["echo hi 2>nul"]
+        );
+        assert_eq!(resolved.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// senpi#5345: a session is on core bash when its `bash` tool carries exactly this schema.
