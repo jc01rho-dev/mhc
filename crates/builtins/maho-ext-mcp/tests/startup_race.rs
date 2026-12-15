@@ -19,6 +19,29 @@ fn timeout_override_matches_numeric_precedence() {
     }
     assert_eq!(resolve_mcp_startup_timeout_ms(None, None), 250.0);
 }
+/// service.ts `resolveMcpDeferredDisposeTimeoutMs` (senpi#7271): only a finite, non-negative `Number(raw)` replaces
+/// the disposal default; NaN, a negative or an infinite value never zeroes or unbounds the wait.
+#[test]
+fn deferred_dispose_timeout_takes_only_finite_non_negative_values() {
+    for (raw, expected) in [(" 0 ", 0), ("2500.9", 2500), ("1e3", 1000), ("0x10", 16)] {
+        assert_eq!(
+            resolve_mcp_deferred_dispose_timeout_ms(Some(raw)),
+            expected,
+            "{raw}"
+        );
+    }
+    for raw in ["", "  ", "bad", "-1", "NaN", "inf", "Infinity", "-Infinity"] {
+        assert_eq!(
+            resolve_mcp_deferred_dispose_timeout_ms(Some(raw)),
+            MCP_DEFERRED_DISPOSE_TIMEOUT_MS,
+            "{raw}"
+        );
+    }
+    assert_eq!(
+        resolve_mcp_deferred_dispose_timeout_ms(None),
+        MCP_DEFERRED_DISPOSE_TIMEOUT_MS
+    );
+}
 #[tokio::test(start_paused = true)]
 async fn deadline_does_not_cancel_background_connection() {
     let (send, receive) = tokio::sync::oneshot::channel();

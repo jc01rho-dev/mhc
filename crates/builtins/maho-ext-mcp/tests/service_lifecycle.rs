@@ -773,3 +773,141 @@ fn registration_identity_tracks_tool_contracts_resources_and_prompts() {
         r#"[[["t","d",{"type":"object"},null,false,null]],[{"uri":"r"}],[]]"#
     );
 }
+
+/// senpi#8310: the wait resolves on the connect outcome, never on a clock. Armed on a cached lazy server, so no
+/// connect is in flight, it stays unresolved through ten seconds of paused clock, then resolves on the connected
+/// transition of an on-demand connect.
+#[tokio::test]
+async fn await_connected_resolves_on_the_connect_outcome_not_a_clock() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let declaration = declaration("fx", root.path(), &["--tools", "1"]);
+    seed_cache(root.path(), "fx", &declaration);
+    service
+        .attach_session(
+            root.path(),
+            root.path(),
+            &Default::default(),
+            true,
+            &[declaration],
+        )
+        .await
+        .unwrap();
+    {
+        let waiting = service.await_connected("fx");
+        tokio::pin!(waiting);
+        tokio::time::pause();
+        let settled_by_clock = tokio::select! {
+            biased;
+            outcome = &mut waiting => Some(outcome),
+            () = tokio::time::sleep(std::time::Duration::from_millis(10_050)) => None,
+        };
+        assert!(
+            settled_by_clock.is_none(),
+            "ten seconds of clock must not settle the wait"
+        );
+        tokio::time::resume();
+        let (outcome, connected) = tokio::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(90), &mut waiting),
+            service.connect_server("fx"),
+        );
+        connected.unwrap();
+        assert_eq!(
+            outcome.expect("the connect outcome settles the wait"),
+            Ok(())
+        );
+    }
+    let entry = service.connections["fx"].entry.clone();
+    assert_eq!(
+        entry.lock().await.connection.state(),
+        ServerConnectionState::Connected
+    );
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+/// senpi#8310: a wait armed on a connection that is not connected yet rejects with the connection's own error
+/// once it reaches a terminal state. The server is a cached lazy one, so no real connect races the transition.
+#[tokio::test]
+async fn await_connected_rejects_on_a_terminal_state() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let handle = Arc::new(tokio::sync::Mutex::new(McpService::new(
+        registry.clone(),
+        1,
+    )));
+    let declaration = declaration("fx", root.path(), &[]);
+    seed_cache(root.path(), "fx", &declaration);
+    handle
+        .lock()
+        .await
+        .attach_session(
+            root.path(),
+            root.path(),
+            &Default::default(),
+            true,
+            &[declaration],
+        )
+        .await
+        .unwrap();
+    let entry = handle.lock().await.connections["fx"].entry.clone();
+    let connection = entry.lock().await.connection.clone();
+    assert_eq!(connection.state(), ServerConnectionState::Idle);
+    let waiting_handle = Arc::clone(&handle);
+    let waiting = tokio::spawn(async move {
+        let service = waiting_handle.lock().await;
+        service.await_connected("fx").await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "an idle connection must not settle the wait"
+    );
+    let error = maho_ext_mcp::errors::McpError::new(
+        maho_ext_mcp::errors::McpErrorKind::Connect,
+        "synthetic auth refusal",
+    );
+    connection.mark_failure(ServerConnectionState::NeedsAuth, Some(error));
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), waiting)
+        .await
+        .expect("the terminal transition settles the wait")
+        .expect("task");
+    let message = outcome.expect_err("a terminal state must reject");
+    assert!(message.contains("fx"), "{message}");
+    assert!(message.contains("NeedsAuth"), "{message}");
+    assert!(message.contains("synthetic auth refusal"), "{message}");
+    handle.lock().await.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+/// senpi#8310: a connection that was never attached settles the wait with an error instead of parking it.
+#[tokio::test]
+async fn await_connected_rejects_when_the_connection_is_missing() {
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        service.await_connected("fx"),
+    )
+    .await
+    .expect("a missing connection settles the wait");
+    assert!(outcome.is_err(), "{outcome:?}");
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+/// senpi#8310: dispose drops every registered state listener sender, so a receiver parked before it
+/// observes the channel closing instead of waiting forever.
+#[tokio::test]
+async fn dispose_closes_subscribed_state_receivers() {
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let mut changes = service.on_server_state_changed();
+    service.dispose().await.unwrap();
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(15), changes.recv())
+        .await
+        .expect("dispose settles the receiver");
+    assert!(closed.is_none());
+    registry.dispose().await.unwrap();
+}

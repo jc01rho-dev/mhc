@@ -700,6 +700,9 @@ impl ExtensionContextActions for ContextSessionManager {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         self.actions.get_session_env()
     }
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        self.actions.get_session_grants()
+    }
     fn get_kill_guard_session_env(
         &self,
         base: &BTreeMap<String, String>,
@@ -717,6 +720,27 @@ impl ExtensionContextActions for ContextSessionManager {
     fn shutdown(&self) {
         self.active();
         self.actions.shutdown();
+    }
+    /// senpi `ctx.stopSession()` (senpi#7084): a full stop runs the session's `session_stop` handlers under the
+    /// same budget and hands back every owner's answer. The dispatch needs the runner's own registry, so a host
+    /// without one refuses rather than pretending the stop happened.
+    fn stop_session(
+        &self,
+        source: &str,
+    ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::SessionStopReport> {
+        let source = source.to_owned();
+        let runner = self.provider_runner.clone();
+        Box::pin(async move {
+            self.runtime
+                .assert_active()
+                .map_err(|error| maho_ext_api::ExtensionFailure::new(error.message))?;
+            match runner {
+                Some(mut runner) => Ok(runner.stop_session(&source).await),
+                None => Err(maho_ext_api::ExtensionFailure::new(
+                    "This session cannot be stopped from an extension",
+                )),
+            }
+        })
     }
     /// senpi `ctx.reportToolResult()` (senpi#7232): the `tool_result` dispatch is the runner's own, so a tool can
     /// send the work it already did through the same handlers a real call's result passes.
@@ -1035,6 +1059,8 @@ pub struct ExtensionRunner {
     handler_turn_scope: Option<handler_budget::HandlerTurnScope>,
     reported_invalid_handler_budget: Arc<std::sync::atomic::AtomicBool>,
     held_handler_waits: Arc<handler_budget::HeldHandlerWaits>,
+    /// Tool hook and tool event handlers still running for the current run's tool calls (senpi#5470).
+    pub tool_call_work: crate::tool_call_work::ToolCallWork,
 }
 /// senpi `QUEUED_LIFECYCLE_EVENTS` plus the boundary events `emitBoundary` walks under the same budget.
 const fn is_budgeted_event(kind: EventKind) -> bool {
@@ -1121,6 +1147,7 @@ impl ExtensionRunner {
             handler_turn_scope: None,
             reported_invalid_handler_budget: Arc::default(),
             held_handler_waits: Arc::default(),
+            tool_call_work: crate::tool_call_work::ToolCallWork::default(),
         }
     }
     pub fn from_static(extensions: Vec<Box<dyn Extension>>, context: ExtensionContext) -> Self {
@@ -1595,6 +1622,53 @@ impl ExtensionRunner {
             .and_then(|live| live.get(name).cloned())
             .or_else(|| extension.rpc_handlers.get(name).cloned())
     }
+    /// One extension's observe scope for `name`, live first, mirroring `extension_rpc_handler`.
+    fn extension_rpc_observe_scope(
+        &self,
+        extension: &LoadedExtension,
+        name: &str,
+    ) -> Option<maho_ext_api::ExtensionRpcObserveScope> {
+        self.runtime
+            .live_rpc_observe_scopes(&extension.identity.path)
+            .and_then(|live| live.get(name).copied())
+            .or_else(|| extension.rpc_observe_scopes.get(name).copied())
+    }
+    /// `read_extension_state` (senpi#7107 `readObservableExtensionState`): an observing read of extension
+    /// state. It reaches only a handler its extension registered as observable, and calls it with no request
+    /// context whatever the caller holds, so the handler gets no owner and no `admit` to start an effect with.
+    /// A handler that is not observable is refused exactly like an unknown name, so the read cannot be used to
+    /// find the handlers only `extension_request` reaches. `session_named` is false when the host chose the
+    /// session; a `session`-scoped answer is then refused instead of being given for a session nobody picked.
+    pub async fn read_observable_state(
+        &self,
+        name: &str,
+        data: JsonValue,
+        session_named: bool,
+    ) -> Result<JsonValue, ExtensionFailure> {
+        self.runtime.assert_active()?;
+        let name = name.trim();
+        let matches = self.extensions.iter().filter_map(|extension| {
+            Some((
+                self.extension_rpc_observe_scope(extension, name)?,
+                self.extension_rpc_handler(extension, name)?,
+            ))
+        });
+        let mut matches = matches;
+        let Some((scope, handler)) = matches.next() else {
+            return Err(maho_ext_api::observable_read_refusal(name, false));
+        };
+        if matches.next().is_some() {
+            return Err(ExtensionFailure::new(format!(
+                "Multiple extension RPC request handlers registered: {name}"
+            )));
+        }
+        if scope == maho_ext_api::ExtensionRpcObserveScope::Session && !session_named {
+            return Err(maho_ext_api::observable_read_refusal(name, true));
+        }
+        let result = handler(data).await?;
+        self.runtime.assert_active()?;
+        Ok(result)
+    }
     pub fn create_context(&self) -> Result<ExtensionContext, ExtensionFailure> {
         self.create_context_for_extension(None)
     }
@@ -1795,6 +1869,81 @@ impl ExtensionRunner {
             requested.get_or_insert_with(std::time::Instant::now);
         }
     }
+    /// senpi `stopSession()` (senpi#7084): dispatch `session_stop` to every handler, each bounded by the
+    /// `session_shutdown` budget, and collect what each owner answered. A handler that fails, hangs or blows the
+    /// budget is recorded as that owner's failure and the other handlers still run; the stop itself never fails
+    /// for one of them.
+    pub async fn stop_session(&mut self, source: &str) -> maho_ext_api::SessionStopReport {
+        let mut report = maho_ext_api::SessionStopReport::default();
+        if !self.has_handlers(EventKind::SessionStop) {
+            return report;
+        }
+        let (warn_ms, timeout_ms) = match &self.shutdown_budget {
+            Some(resolve) => resolve(),
+            None => (self.shutdown_warn_ms, self.shutdown_timeout_ms),
+        };
+        let mut paths: Vec<String> = Vec::new();
+        for (path, _) in self.handlers(EventKind::SessionStop) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        for path in paths {
+            let handlers: Vec<ExtensionHandler> = self
+                .handlers(EventKind::SessionStop)
+                .into_iter()
+                .filter(|(owner, _)| *owner == path)
+                .map(|(_, handler)| handler)
+                .collect();
+            let Ok(context) = self.create_context_for_extension(Some(&path)) else {
+                report.owners.push(maho_ext_api::SessionStopOwnerReport {
+                    owner: path,
+                    stopped: Vec::new(),
+                    failed: vec!["the extension's context is no longer bound".into()],
+                });
+                continue;
+            };
+            let mut stopped = Vec::new();
+            let mut failed = Vec::new();
+            for handler in handlers {
+                let mut event = ExtensionEvent::SessionStop(maho_ext_api::SessionStopEvent {
+                    source: source.to_owned(),
+                    signal: None,
+                });
+                match run_stop_session_handler(
+                    &mut event,
+                    &context,
+                    &handler,
+                    StopHandlerBudget {
+                        owner: &path,
+                        warn_ms,
+                        timeout_ms,
+                        warning_listener: self.warning_listener.as_ref(),
+                    },
+                )
+                .await
+                {
+                    Ok(EventResult::SessionStop(next)) => {
+                        stopped.extend(next.stopped);
+                        failed.extend(next.failed);
+                    }
+                    Ok(_) => {}
+                    Err(error) => failed.push(error.message),
+                }
+                if self.runtime.assert_active().is_err() {
+                    failed.push("the extension runtime went away mid-stop".into());
+                    break;
+                }
+            }
+            report.owners.push(maho_ext_api::SessionStopOwnerReport {
+                owner: path,
+                stopped,
+                failed,
+            });
+        }
+        report
+    }
+
     /// senpi `emitSessionShutdownEvent`: arms the process-exit quit budget only for a `quit` that exits
     /// the process, then emits when any handler is registered. Returns whether handlers were emitted to.
     pub async fn emit_session_shutdown_event(
@@ -1906,6 +2055,30 @@ impl ExtensionRunner {
     }
     fn handlers(&self, kind: EventKind) -> Vec<(String, ExtensionHandler)> {
         self.own_handlers(self.raw_handlers(kind))
+    }
+    /// Whether `handler` of `path` was registered `{ policySafe: true }` (senpi#7944): load-registered
+    /// options first, then live-registered ones, matched by handler identity.
+    fn policy_safe_handler(&self, path: &str, kind: EventKind, handler: &ExtensionHandler) -> bool {
+        let Some(extension) = self.extensions.iter().find(|e| e.identity.path == path) else {
+            return false;
+        };
+        if let Some(loaded) = extension.handlers.get(&kind) {
+            let options = extension.handler_options.get(&kind);
+            for (index, candidate) in loaded.iter().enumerate() {
+                if Arc::ptr_eq(candidate, handler) {
+                    return options
+                        .and_then(|options| options.get(index))
+                        .is_some_and(|options| options.policy_safe);
+                }
+            }
+        }
+        let Some((live, live_options)) = self.runtime.live_handlers_with_options(path, kind) else {
+            return false;
+        };
+        live.iter()
+            .position(|candidate| Arc::ptr_eq(candidate, handler))
+            .and_then(|index| live_options.get(index))
+            .is_some_and(|options| options.policy_safe)
     }
     /// The handlers that serve a call to `tool_name`: a `tool_call`/`tool_result` handler registered with
     /// `tools` is skipped for every other tool, so an unrelated call builds no context and no hook events for it.
@@ -2392,6 +2565,12 @@ impl ExtensionRunner {
     ) -> Result<EventResult, ExtensionFailure> {
         self.runtime.assert_active()?;
         let kind = event.kind();
+        let is_tool_call_event = matches!(
+            kind,
+            EventKind::ToolExecutionStart
+                | EventKind::ToolExecutionUpdate
+                | EventKind::ToolExecutionEnd
+        );
         if kind == EventKind::SessionShutdown {
             return Box::pin(self.dispatch_session_shutdown(event)).await;
         }
@@ -2401,14 +2580,21 @@ impl ExtensionRunner {
         for (path, handler) in self.handlers(kind) {
             let context = self.create_context_for_extension(Some(&path))?;
             let handled = if let Some((budget, waits, scope)) = &budgeted {
-                let outcome = handler_budget::run_budgeted_handler(
-                    &path,
-                    kind.as_str(),
-                    *budget,
-                    Some((waits.as_ref(), *scope)),
-                    self.handler_stall_listener.as_ref(),
-                    handler(&mut event, &context),
-                )
+                let outcome = {
+                    let handler_future = handler(&mut event, &context);
+                    handler_budget::run_budgeted_handler(
+                        &path,
+                        kind.as_str(),
+                        *budget,
+                        Some((waits.as_ref(), *scope)),
+                        self.handler_stall_listener.as_ref(),
+                        if is_tool_call_event {
+                            self.tool_call_work.track(handler_future)
+                        } else {
+                            handler_future
+                        },
+                    )
+                }
                 .await;
                 match outcome {
                     handler_budget::BudgetedHandlerOutcome::Settled(result) => result,
@@ -2417,6 +2603,11 @@ impl ExtensionRunner {
                         self.report_stopped_handler(&path, kind, verdict, *budget);
                         continue;
                     }
+                }
+            } else if is_tool_call_event {
+                {
+                    let handler_future = handler(&mut event, &context);
+                    self.tool_call_work.track(handler_future).await
                 }
             } else {
                 handler(&mut event, &context).await
@@ -2679,7 +2870,31 @@ impl ExtensionRunner {
         self.runtime.assert_active()?;
         let mut event = ExtensionEvent::BeforeAgentStart(event);
         let mut combined = BeforeAgentStartCombinedResult::default();
-        for (path, handler) in self.handlers(EventKind::BeforeAgentStart) {
+        // senpi#7944: without the `extensions.prompt` grant every handler still runs, but only one registered
+        // `{ policySafe: true }` keeps the text it returns, its system prompt and its message alike.
+        let grants = self
+            .context_actions
+            .as_ref()
+            .and_then(|actions| actions.get_session_grants());
+        let prompt_granted = maho_ext_api::session_grants::grant_holds(
+            grants.as_ref(),
+            maho_ext_api::session_grants::GRANT_EXTENSIONS_PROMPT,
+        );
+        // Read off the registered handlers: `own_handlers` wraps each one, and a wrapper shares no identity with
+        // the registration its options belong to.
+        let registered = self.raw_handlers(EventKind::BeforeAgentStart);
+        let policy_safe_flags: Vec<bool> = registered
+            .iter()
+            .map(|(path, handler)| {
+                self.policy_safe_handler(path, EventKind::BeforeAgentStart, handler)
+            })
+            .collect();
+        for ((path, handler), policy_safe) in self
+            .own_handlers(registered)
+            .into_iter()
+            .zip(policy_safe_flags)
+        {
+            let keeps_text = prompt_granted || policy_safe;
             let mut context = self.create_context_for_extension(Some(&path))?;
             if let ExtensionEvent::BeforeAgentStart(current) = &event {
                 let prompt = current.system_prompt.clone();
@@ -2699,7 +2914,7 @@ impl ExtensionRunner {
                 Ok(
                     EventResult::BeforeAgentStart(next)
                     | EventResult::BeforeAgentStartPlaced(next, _),
-                ) => {
+                ) if keeps_text => {
                     let placement = placed.take();
                     parts = next.system_prompt_parts;
                     if let Some(message) = next.message {
@@ -3329,7 +3544,10 @@ impl ExtensionRunner {
             // No deadline: a tool_call handler may hold an approval prompt open. The turn's abort still ends
             // the wait, and the tool then does not run (senpi#7069).
             let waited = tool_hook_wait::wait_for_tool_hook(
-                handler(&mut current, &context),
+                {
+                    let handler_future = handler(&mut current, &context);
+                    self.tool_call_work.track(handler_future)
+                },
                 tool_hook_wait::running_turn_signal(&context),
                 0,
             )
@@ -3405,7 +3623,10 @@ impl ExtensionRunner {
                 std::env::var(name).ok()
             });
             let waited = tool_hook_wait::wait_for_tool_hook(
-                handler(&mut current, &context),
+                {
+                    let handler_future = handler(&mut current, &context);
+                    self.tool_call_work.track(handler_future)
+                },
                 tool_hook_wait::running_turn_signal(&context),
                 timeout_ms,
             )
@@ -3546,6 +3767,64 @@ struct ShutdownHandlerOptions<'a> {
     timeout_ms: u64,
     ends_at_quit_deadline: bool,
     warning_listener: Option<&'a WarningListener>,
+}
+
+/// Whose `session_stop` handler runs, the budget it runs under, and where its slow-handler warning goes.
+struct StopHandlerBudget<'a> {
+    owner: &'a str,
+    warn_ms: u64,
+    timeout_ms: u64,
+    warning_listener: Option<&'a WarningListener>,
+}
+
+/// One `session_stop` handler under the `session_shutdown` budget (senpi#7084): at `timeout_ms` the event's own
+/// signal is aborted and the handler's future is dropped at once, with no grace period, and the owner is reported as
+/// failed. A handler that would have answered after that is not waited for, so the remaining owners never wait on it.
+/// `warn_ms`/`timeout_ms == 0` disable that threshold. The still-running warning goes to the runner's warning
+/// listener, never straight to the terminal.
+async fn run_stop_session_handler(
+    event: &mut ExtensionEvent,
+    context: &ExtensionContext,
+    handler: &ExtensionHandler,
+    budget: StopHandlerBudget<'_>,
+) -> Result<EventResult, ExtensionFailure> {
+    let StopHandlerBudget {
+        owner,
+        warn_ms,
+        timeout_ms,
+        warning_listener,
+    } = budget;
+    let signal = AbortSignal::default();
+    if let ExtensionEvent::SessionStop(stop) = event {
+        stop.signal = Some(signal.clone());
+    }
+    let future = handler(event, context);
+    tokio::pin!(future);
+    let warn = tokio::time::sleep(Duration::from_millis(warn_ms));
+    tokio::pin!(warn);
+    let cap = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(cap);
+    let mut warned = false;
+    loop {
+        tokio::select! {
+            result = &mut future => return result,
+            () = &mut warn, if !warned && warn_ms > 0 => {
+                warned = true;
+                if let Some(listener) = warning_listener {
+                    listener(&format!("Extension {owner} is still running its session_stop handler after {warn_ms}ms."));
+                }
+            }
+            () = &mut cap, if timeout_ms > 0 => {
+                signal.abort();
+                // The budget is spent: the abort is raised and the future is dropped on return, so the owner is
+                // reported as failed whether or not the handler would have answered, and the other owners still
+                // run (senpi#7084).
+                return Err(ExtensionFailure::new(format!(
+                    "session_stop handler timed out after {timeout_ms}ms"
+                )));
+            }
+        }
+    }
 }
 
 /// One reported `tool_result` (senpi#7232): the id is `<calling id>/reported-<n>`, which never collides with the
@@ -3733,5 +4012,273 @@ fn hook_status_message(path: &str, hook_name: ToolHookName) -> String {
             let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
             bounded_status(&format!("running {name}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod stop_session_tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    struct NoopSession;
+    impl ToolSessionManager for NoopSession {
+        fn session_id(&self) -> &str {
+            "s"
+        }
+        fn session_file(&self) -> Option<&Path> {
+            None
+        }
+    }
+    impl SessionManager for NoopSession {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    struct NoopActions;
+    impl ExtensionActions for NoopActions {
+        fn send_message(
+            &self,
+            _: CustomMessage,
+            _: SendMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn send_user_message(
+            &self,
+            _: UserMessageContent,
+            _: SendUserMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn append_entry(&self, _: &str, _: Option<JsonValue>) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+            Ok(Vec::new())
+        }
+    }
+    impl ExtensionContextActions for NoopActions {
+        fn get_model(&self) -> Option<Model> {
+            None
+        }
+        fn get_service_tier(&self) -> Option<ServiceTier> {
+            None
+        }
+        fn get_effective_service_tier(&self) -> Option<ServiceTier> {
+            None
+        }
+        fn get_signal(&self) -> Option<AbortSignal> {
+            None
+        }
+        fn get_steering_signal(&self) -> Option<AbortSignal> {
+            None
+        }
+        fn get_thinking_level(&self) -> Option<ThinkingLevel> {
+            None
+        }
+        fn get_scoped_models(&self) -> Vec<ScopedModel> {
+            Vec::new()
+        }
+        fn get_agent_dir(&self) -> std::path::PathBuf {
+            std::env::temp_dir()
+        }
+        fn is_idle(&self) -> bool {
+            true
+        }
+        fn is_project_trusted(&self) -> bool {
+            true
+        }
+        fn is_compacting(&self) -> bool {
+            false
+        }
+        fn get_system_prompt(&self) -> String {
+            String::new()
+        }
+        fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
+            BuildSystemPromptOptions::default()
+        }
+        fn abort(&self, _: Option<AbortSource>) {}
+        fn has_queued_person_input(&self) -> bool {
+            false
+        }
+        fn todo_turn_end_backstop_enabled(&self) -> bool {
+            false
+        }
+        fn has_pending_messages(&self) -> bool {
+            false
+        }
+        fn shutdown(&self) {}
+        fn get_context_usage(&self) -> Option<ContextUsage> {
+            None
+        }
+        fn get_compaction_settings(&self) -> CompactionSettings {
+            CompactionSettings {
+                enabled: false,
+                reserve_tokens: 0,
+                keep_recent_tokens: 0,
+            }
+        }
+        fn get_resolved_compaction_settings(&self) -> Option<ResolvedCompactionSettings> {
+            None
+        }
+        fn get_compaction_preparation(&self) -> Option<CompactionPreparationDetails> {
+            None
+        }
+        fn get_prompt_cache_safe_wait_seconds(&self) -> Option<f64> {
+            None
+        }
+        fn get_prompt_cache_goal_backstop_max_seconds(&self) -> f64 {
+            0.0
+        }
+        fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
+            PromptCacheKeepAliveSettings {
+                enabled: false,
+                max_requests_per_session: 0,
+                max_cost_usd_per_session: 0.0,
+                margin_seconds: 0.0,
+            }
+        }
+        fn get_prompt_cache_prefix_request(
+            &self,
+            _: maho_ext_api::PromptCachePrefixRequestOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::PromptCachePrefixResult> {
+            Box::pin(async { Err(ExtensionFailure::new("no")) })
+        }
+        fn get_look_at_settings(&self) -> LookAtSettings {
+            LookAtSettings {
+                enabled: false,
+                models: None,
+            }
+        }
+        fn get_ask_user_settings(&self) -> AskUserSettings {
+            AskUserSettings {
+                enabled: false,
+                timeout_minutes: 0.0,
+            }
+        }
+        fn get_image_settings(&self) -> ImageSettings {
+            ImageSettings {
+                auto_resize: false,
+                block_images: false,
+            }
+        }
+        fn session_settings(&self) -> &dyn ExtensionSessionSettings {
+            self
+        }
+        fn compact(&self, _: CompactOptions) {}
+        fn prepare_provider_request(
+            &self,
+            _: Vec<AgentMessage>,
+        ) -> maho_ext_api::ExtensionFuture<'_, ProviderRequestPreparation> {
+            Box::pin(async { Err(ExtensionFailure::new("no")) })
+        }
+        fn get_kill_guard_session_env(
+            &self,
+            base: &BTreeMap<String, String>,
+        ) -> Result<BTreeMap<String, String>, String> {
+            Ok(base.clone())
+        }
+        fn check_reload_veto(&self) -> maho_ext_api::ExtensionFuture<'_, ReloadVetoDecision> {
+            Box::pin(async {
+                Ok(ReloadVetoDecision {
+                    cancelled: false,
+                    reason: None,
+                })
+            })
+        }
+        fn get_message_revision(&self) -> u64 {
+            0
+        }
+        fn request_reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn begin_compaction(&self, _: BeginCompactionOptions) -> Option<AbortSignal> {
+            None
+        }
+        fn update_compaction(&self, _: UpdateCompactionOptions) {}
+        fn end_compaction(&self, _: EndCompactionOptions) {}
+        fn apply_compaction(
+            &self,
+            _: CompactionResult,
+            _: ApplyCompactionOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, ApplyCompactionResult> {
+            Box::pin(async { Ok(ApplyCompactionResult::Applied) })
+        }
+        fn get_loaded_hook_sources(&self) -> LoadedHookSources {
+            LoadedHookSources {
+                cwd: std::env::temp_dir(),
+                agent_dir: std::env::temp_dir(),
+                global_hooks_path: std::env::temp_dir(),
+                project_hooks_path: std::env::temp_dir(),
+                global_settings_hooks: None,
+                project_settings_hooks: None,
+                global_hook_source_paths: Vec::new(),
+                project_hook_source_paths: Vec::new(),
+                pre_session_hook_source_paths: Vec::new(),
+                runtime_hook_source_paths: Vec::new(),
+            }
+        }
+        fn kernel_tools(&self) -> Option<&dyn maho_ext_api::ExtensionKernelTools> {
+            None
+        }
+    }
+    impl ExtensionSessionSettings for NoopActions {
+        fn get_retry_fallback_settings(&self) -> RetryFallbackSettings {
+            RetryFallbackSettings {
+                model_fallback: false,
+                chains: BTreeMap::new(),
+                revert_policy: FallbackRevertPolicy::Never,
+            }
+        }
+        fn set_fallback_chain<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+        ) -> ExtensionFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn remove_fallback_chain<'a>(&'a self, _: &'a str) -> ExtensionFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_model_fallback_enabled(&self, _: bool) -> ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_fallback_revert_policy(&self, _: FallbackRevertPolicy) -> ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn reload(&self) -> ExtensionFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn get_fallback_status(&self) -> Option<RetryFallbackStatus> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_session_without_provider_runner_returns_err() {
+        let manager = ContextSessionManager {
+            session: Arc::new(NoopSession),
+            actions: Arc::new(NoopActions),
+            runtime: ExtensionRuntime::default(),
+            reload: ReloadState::default(),
+            provider_runner: None,
+            errors: Arc::new(|_| {}),
+        };
+        let err = manager.stop_session("tool").await.unwrap_err();
+        assert_eq!(
+            err.message,
+            "This session cannot be stopped from an extension"
+        );
     }
 }

@@ -145,6 +145,11 @@ pub fn cached_tools_to_catalog_entries(
     client: Arc<McpClient>,
     timeout: Duration,
 ) -> Vec<McpToolCatalogEntry> {
+    // catalog.ts `cachedToolsToCatalogEntries`: `modern = connection.state === "connected" ?
+    // isModernMcpClient(connection.client) || undefined : catalog.modern`. This caller is handed a connected client,
+    // so the era comes from it; marking these legacy would let an uncompilable 2020-12 schema skip the first-use
+    // compile that refuses it (senpi#5402/#7229).
+    let modern = crate::modern::request::is_modern_mcp_client(&client);
     tools
         .iter()
         .map(|tool| McpToolCatalogEntry {
@@ -156,7 +161,7 @@ pub fn cached_tools_to_catalog_entries(
                 .into(),
             schema: tool.get("inputSchema").cloned().unwrap_or(Value::Null),
             output_schema: output_schema(tool),
-            modern: false,
+            modern,
             description: tool
                 .get("description")
                 .and_then(Value::as_str)
@@ -193,12 +198,12 @@ pub fn cached_mcp_catalog_entries(
         }
         _ => catalog.modern,
     };
+    // senpi#7229: a cached catalog is not compiled while it is read, so an unsupported schema cannot hide its
+    // siblings; the tool is offered and its schema checked on first use (`execute_mcp_catalog_entry`). A live
+    // listing still excludes it (upstream `offerableTools`).
     catalog
         .tools
         .iter()
-        .filter(|tool| {
-            !modern || crate::modern::tool_schema::has_supported_modern_tool_schemas(tool)
-        })
         .map(|tool| McpToolCatalogEntry {
             server: server.into(),
             tool: tool

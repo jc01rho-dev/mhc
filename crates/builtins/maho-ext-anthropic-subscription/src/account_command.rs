@@ -182,6 +182,7 @@ pub fn register(
             let outcome: anyhow::Result<()> = async {
                 if let Some(command) = maho_ext_builtin_loose::account_display_name::parse_display_name_command(raw).map_err(anyhow::Error::msg)? {
                     let mutation_runtime=runtime.clone();
+                    let agent_dir = ctx.agent_dir.clone();
                     store.modify(PROVIDER, Box::new(move |current| Box::pin(async move {
                         mutation_runtime.assert_active()?;
                         let current = current.ok_or_else(|| anyhow::anyhow!("Stored provider account not found: {}", command.account_id))?;
@@ -189,10 +190,15 @@ pub fn register(
                         let next = maho_ai::auth::pool::slots::rename_slot_display_name(&pooled, &command.account_id, command.display_name.as_deref()).map_err(anyhow::Error::msg)?;
                         let mut current = current.into_oauth().ok_or_else(|| anyhow::anyhow!("Provider account management requires an OAuth credential"))?;
                         let display = next.accounts.into_iter().flatten().find(|slot| slot.name == command.account_id).ok_or_else(|| anyhow::anyhow!("Stored provider account not found: {}", command.account_id))?.display_name;
+                        let mut renamed_slot: Option<crate::accounts::AccountSlot> = None;
                         for slot in current.extra.get_mut("accounts").and_then(serde_json::Value::as_array_mut).ok_or_else(|| anyhow::anyhow!("Stored provider account not found: {}", command.account_id))? {
                             if slot["name"] == command.account_id && let Some(object) = slot.as_object_mut() {
                                 if let Some(display) = &display { object.insert("displayName".into(), serde_json::json!(display)); } else { object.remove("displayName"); }
+                                renamed_slot = serde_json::from_value(serde_json::Value::Object(object.clone())).ok();
                             }
+                        }
+                        if let Some(slot) = renamed_slot {
+                            let _ = crate::claude_cli_account_dir::rename_account_link(std::path::Path::new(&agent_dir), Some(&slot)).await;
                         }
                         Ok(Some(maho_ai::auth::types::Credential::OAuth(current)))
                     })), None).await?;

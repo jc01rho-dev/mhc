@@ -32,6 +32,20 @@ pub struct NewSessionOptions {
     pub spawned_by: Option<crate::session_lifecycle_types::SpawnedBy>,
 }
 
+/// The optional parts of an appended compaction entry: senpi `appendCompaction`'s `details`, `usage`, `fromHook`
+/// and `replyLanguage`.
+#[derive(Debug, Default)]
+pub struct CompactionEntryExtras {
+    pub details: Option<Value>,
+    pub usage: Option<Value>,
+    pub from_hook: Option<bool>,
+    /// The reply language the caller read from the context this compaction replaces
+    /// (`compaction_reply_language_fields` over a read it already holds, omo#11527), before the resident mirror is
+    /// trimmed to the new window so chained checkpoints keep it. The append itself reads no history (senpi#8472),
+    /// so `None` records no reply language.
+    pub reply_language: Option<crate::compaction_reply_language::CompactionReplyLanguageFields>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageTotals {
     pub input: i64,
@@ -227,8 +241,7 @@ pub fn parse_session_entries(content: &str) -> Vec<Value> {
     content
         .trim()
         .split('\n')
-        .filter(|line| !line.trim().is_empty())
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(parse_session_entry_line)
         .collect()
 }
 
@@ -249,7 +262,11 @@ pub(crate) fn parse_session_entry_line(line: &str) -> Option<Value> {
     if line.trim().is_empty() {
         return None;
     }
-    serde_json::from_str::<Value>(line).ok()
+    // A malformed line is skipped, except for a whole entry another writer appended after a torn fragment (senpi#3904).
+    match serde_json::from_str::<Value>(line) {
+        Ok(entry) => Some(entry),
+        Err(_) => crate::session_torn_line::entry_after_torn_prefix(line).map(|(entry, _)| entry),
+    }
 }
 
 pub fn get_latest_compaction_entry(entries: &[Value]) -> Option<Value> {
@@ -582,21 +599,39 @@ pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
                     .unwrap_or_default(),
             )]
         }
-        "compaction" => vec![create_compaction_summary_message(
-            entry
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            entry
-                .get("tokensBefore")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            entry
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            entry.get("details").cloned(),
-        )],
+        "compaction" => {
+            let summary = create_compaction_summary_message(
+                entry
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                entry
+                    .get("tokensBefore")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                entry
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                entry.get("details").cloned(),
+            );
+            let system = entry.get("systemMessage").cloned().map(|mut m| {
+                m["timestamp"] = Value::from(parse_entry_timestamp(entry));
+                m
+            });
+            let pinned = entry
+                .get("firstUserMessage")
+                .and_then(|pin| pin.get("message"))
+                .cloned();
+            [
+                system.into_iter().collect::<Vec<_>>(),
+                pinned.into_iter().collect::<Vec<_>>(),
+                vec![summary],
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -2695,6 +2730,8 @@ impl SessionManager {
         entry
     }
 
+    /// senpi `appendCompaction` without a reply language: the append reads no history (senpi#8472), so the entry
+    /// records none. A caller that holds the context this compaction replaces uses `append_compaction_with`.
     pub fn append_compaction(
         &mut self,
         summary: &str,
@@ -2704,6 +2741,34 @@ impl SessionManager {
         usage: Option<Value>,
         from_hook: Option<bool>,
     ) -> Value {
+        self.append_compaction_with(
+            summary,
+            first_kept_entry_id,
+            tokens_before,
+            CompactionEntryExtras {
+                details,
+                usage,
+                from_hook,
+                reply_language: None,
+            },
+        )
+    }
+
+    /// senpi `appendCompaction(..., replyLanguage)`: `extras.reply_language` is what the caller read from the
+    /// context this compaction replaces; the entry records it as it was handed in.
+    pub fn append_compaction_with(
+        &mut self,
+        summary: &str,
+        first_kept_entry_id: &str,
+        tokens_before: i64,
+        extras: CompactionEntryExtras,
+    ) -> Value {
+        let CompactionEntryExtras {
+            details,
+            usage,
+            from_hook,
+            reply_language,
+        } = extras;
         let mut entry = self.base_entry("compaction");
         entry.insert("summary".to_owned(), Value::from(summary));
         entry.insert(
@@ -2720,18 +2785,61 @@ impl SessionManager {
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
         }
-        // senpi compactionReplyLanguageFields(from.messages) (senpi#3519): read the reply language
-        // from the whole context this compaction replaces, before the resident mirror is trimmed
-        // to the new window, so chained checkpoints keep it.
-        for (field, value) in crate::compaction_reply_language::compaction_reply_language_fields(
-            &self.current_context().messages,
-        ) {
+        if let Some(brief) = self.brief_before_kept_window(first_kept_entry_id) {
+            entry.insert("firstUserMessage".to_owned(), brief);
+        }
+        for (field, value) in reply_language.into_iter().flatten() {
             entry.insert(field, value);
         }
         let entry = Value::Object(entry);
         self.append_entry(entry.clone());
         self.trim_mirror_after_compaction(&entry);
         entry
+    }
+
+    fn brief_before_kept_window(&self, first_kept_entry_id: &str) -> Option<Value> {
+        let path = self.current_branch();
+        let located = crate::session_brief::find_session_brief_in_entries(&path)?;
+        if located.holder.get("type").and_then(Value::as_str) == Some("message")
+            && !first_kept_entry_id.is_empty()
+        {
+            let kept_index = path.iter().position(|entry| {
+                entry.get("id").and_then(Value::as_str) == Some(first_kept_entry_id)
+            });
+            let holder_index = path.iter().position(|entry| {
+                entry.get("id").and_then(Value::as_str)
+                    == located.holder.get("id").and_then(Value::as_str)
+            });
+            if let (Some(kept), Some(holder)) = (kept_index, holder_index)
+                && holder >= kept
+            {
+                return None;
+            }
+        }
+        let holder = self
+            .materialize_refs(std::iter::once(&located.holder))
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| located.holder.clone());
+        let brief = if holder.get("type").and_then(Value::as_str) == Some("compaction") {
+            holder.get("firstUserMessage").cloned()
+        } else if holder.get("type").and_then(Value::as_str) == Some("message") {
+            holder.get("message").and_then(|message| {
+                (message.get("role").and_then(Value::as_str) == Some("user")).then(|| {
+                    json!({
+                        "entryId": holder.get("id").and_then(Value::as_str).unwrap_or_default(),
+                        "message": message.clone(),
+                    })
+                })
+            })
+        } else {
+            None
+        }?;
+        let message = brief.get("message")?.clone();
+        Some(json!({
+            "entryId": brief.get("entryId").and_then(Value::as_str).unwrap_or_default(),
+            "message": self.resident_store.materialize(&message),
+        }))
     }
 
     fn trim_mirror_after_compaction(&mut self, compaction: &Value) {
@@ -2754,6 +2862,13 @@ impl SessionManager {
         if compaction_index < first_kept_index {
             return;
         }
+        let branch_ids: std::collections::HashSet<String> = self
+            .resident_path_refs(self.leaf_id.as_deref())
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let branch_id_refs: std::collections::HashSet<&str> =
+            branch_ids.iter().map(String::as_str).collect();
         let verbatim_start = self.file_entries.len().saturating_sub(
             self.full_entry_count
                 .saturating_sub(self.verbatim_from_count),
@@ -2768,16 +2883,18 @@ impl SessionManager {
             .iter()
             .find(|entry| entry_type(entry) == "session")
             .cloned();
-        let mut retained: Vec<Value> = self.file_entries[..first_kept_index]
-            .iter()
-            .filter(|entry| !matches!(entry_type(entry), "message" | "session"))
-            .cloned()
-            .chain(
-                self.file_entries[first_kept_index..=compaction_index]
-                    .iter()
-                    .cloned(),
-            )
-            .collect();
+        let mut retained: Vec<Value> = crate::session_loaded_tail::retained_before_window(
+            &self.file_entries[..first_kept_index],
+            &branch_id_refs,
+        )
+        .into_iter()
+        .cloned()
+        .chain(
+            self.file_entries[first_kept_index..=compaction_index]
+                .iter()
+                .cloned(),
+        )
+        .collect();
         let mut parent_id = Value::Null;
         for entry in &mut retained {
             entry["parentId"] = parent_id;
@@ -3124,6 +3241,18 @@ impl SessionManager {
     ) -> S {
         self.history_reductions
             .reduce(reducer, &ManagerHistory(self))
+    }
+
+    /// `reduce_history` for a fold the caller keys itself (senpi#7600): an extension-side `'static` reducer is
+    /// addressed by its own address, and its state lives in this session for as long as the history does.
+    pub(crate) fn reduce_history_keyed<S: Clone + Send + 'static>(
+        &self,
+        key: usize,
+        initial: fn() -> S,
+        add: fn(&mut S, &Value),
+    ) -> S {
+        self.history_reductions
+            .reduce_keyed(key, initial, add, &ManagerHistory(self))
     }
 
     fn appended_since(&self, count: usize) -> Option<Vec<Value>> {
@@ -4587,6 +4716,39 @@ mod tests {
             .next()
             .expect("header");
         assert!(first.get("engineVersion").is_none(), "{first}");
+    }
+
+    /// senpi#3904 (fc4e6459de): an entry another writer appended after a torn fragment on the same
+    /// line still loads; the fragment itself is skipped.
+    #[test]
+    fn loads_an_entry_appended_after_a_torn_fragment() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let a = json!({ "type": "custom", "id": "a", "parentId": null, "timestamp": "t", "customType": "fixture", "data": "a" });
+        let torn_full = serialize_entry(
+            &json!({ "type": "custom", "id": "torn", "parentId": null, "timestamp": "t", "customType": "fixture", "data": { "nested": { "kept": false } } }),
+        );
+        let b = json!({ "type": "custom", "id": "b", "parentId": "a", "timestamp": "t", "customType": "fixture", "data": { "x": 1 } });
+        let path = tmp.path().join("torn.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}{}\n\n",
+                serialize_entry(&header(
+                    "legacy",
+                    Some(CURRENT_SESSION_VERSION),
+                    dir.as_str()
+                )),
+                serialize_entry(&a),
+                &torn_full[..60],
+                serialize_entry(&b),
+            ),
+        )
+        .expect("write torn fixture");
+        let entries = load_entries_from_file(path.to_str().expect("path"));
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        assert_eq!(entries[1], a);
+        assert_eq!(entries[2], b);
     }
 
     #[test]
@@ -6120,7 +6282,8 @@ mod tests {
         manager.append_compaction("digest", &kept_id, 10, None, None, None);
         let after =
             manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 3 }));
-        // Pre-compaction messages leave the mirror; non-message settings entries stay.
+        // Pre-compaction messages leave the mirror; the newest thinking-level marker stays
+        // (senpi#8168: only the newest marker of each kind before the window is resident).
         assert_eq!(manager.file_entries.len(), 5);
         assert_eq!(manager.entries().len(), 6);
         let first_id = manager.entries()[0]["id"]
@@ -6132,13 +6295,78 @@ mod tests {
             "old"
         );
         let context = manager.build_context(after["id"].as_str());
-        assert_eq!(context.messages.len(), 3);
+        assert_eq!(context.messages.len(), 4);
         assert_eq!(context.thinking_level, "high");
         manager
             .set_leaf(Some(&first_id))
             .expect("reload trimmed history");
         assert_eq!(manager.leaf_id(), Some(first_id.as_str()));
         assert_eq!(manager.file_entries.len(), 7);
+    }
+
+    // senpi#8168: after each compaction the resident mirror kept every delivered custom_message and every
+    // per-turn custom state entry from before the kept window, so it grew with the session's age.
+    #[test]
+    fn the_resident_mirror_holds_the_same_entries_after_many_compactions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let mut resident = Vec::new();
+        for round in 0..30 {
+            let mut last_user = Value::Null;
+            for turn in 0..3 {
+                last_user = manager.append_message(
+                    json!({ "role": "user", "content": format!("round {round} turn {turn}"), "timestamp": 0 }),
+                );
+                for delivery in 0..4 {
+                    manager.append_custom_message(
+                        "session_control_delivery",
+                        json!(format!("delivery {round}.{turn}.{delivery}")),
+                        true,
+                        None,
+                    );
+                }
+                manager.append_custom(
+                    "my-ext.state",
+                    Some(json!({ "round": round, "turn": turn })),
+                );
+                manager.append_message(
+                    json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+                );
+            }
+            manager.append_compaction(
+                &format!("summary {round}"),
+                last_user["id"].as_str().expect("last user id"),
+                1000,
+                None,
+                None,
+                None,
+            );
+            resident.push(manager.file_entries.len());
+        }
+        assert!(manager.mirror_trimmed);
+        assert_eq!(
+            resident[29], resident[2],
+            "the resident mirror stops growing with the number of compactions: {resident:?}"
+        );
+        let state: Vec<&Value> = manager
+            .file_entries
+            .iter()
+            .filter(|entry| entry["customType"] == "my-ext.state")
+            .collect();
+        assert!(
+            state.iter().all(|entry| entry["data"]["round"] == 29),
+            "only the newest state marker of the last rounds stays resident"
+        );
+        assert_eq!(
+            manager
+                .file_entries
+                .iter()
+                .filter(|entry| entry["type"] == "custom_message")
+                .count(),
+            4,
+            "delivered messages before the window stay in the file, not in the mirror"
+        );
     }
 
     #[test]
@@ -6328,6 +6556,79 @@ mod tests {
         manager.new_session(None);
         assert_eq!(manager.reduce_history(&COUNT_MESSAGES), 0);
     }
+
+    static KEYED_FOLD_ADDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn keyed_fold_initial() -> Value {
+        json!({ "entries": [] })
+    }
+
+    fn keyed_fold_add(state: &mut Value, entry: &Value) {
+        KEYED_FOLD_ADDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(entries) = state["entries"].as_array_mut() {
+            entries.push(entry.clone());
+        }
+    }
+
+    fn walked_entries(manager: &SessionManager) -> Vec<Value> {
+        let mut walked = Vec::new();
+        manager.for_each_entry(&|_| true, &mut |entry| walked.push(entry));
+        walked
+    }
+
+    /// senpi#7600: a fold the caller keys itself keeps its state in the session, so a later call folds only the entries
+    /// appended since and still ends where a walk of the whole history does.
+    #[test]
+    fn reduce_history_keyed_folds_only_the_entries_appended_since_the_last_call() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "first" }));
+        manager.append_message(json!({ "role": "user", "content": "second" }));
+        let key = 0x7600;
+        let adds = || KEYED_FOLD_ADDS.load(std::sync::atomic::Ordering::SeqCst);
+
+        let first = manager.reduce_history_keyed(key, keyed_fold_initial, keyed_fold_add);
+        let held = walked_entries(&manager);
+        assert_eq!(
+            first["entries"],
+            json!(held),
+            "the first fold sees every entry for_each_entry visits, in the same form"
+        );
+        assert_eq!(adds(), held.len());
+
+        manager.append_message(json!({ "role": "user", "content": "third" }));
+        let second = manager.reduce_history_keyed(key, keyed_fold_initial, keyed_fold_add);
+        let all = walked_entries(&manager);
+        assert!(all.len() > held.len(), "the append added an entry");
+        assert_eq!(
+            second["entries"],
+            json!(all),
+            "the memoized state ends where a walk of the whole history does"
+        );
+        assert_eq!(
+            adds(),
+            all.len(),
+            "each entry is folded once across both calls, so the second call folded only the appended ones"
+        );
+
+        let unchanged = manager.reduce_history_keyed(key, keyed_fold_initial, keyed_fold_add);
+        assert_eq!(unchanged, second);
+        assert_eq!(adds(), all.len(), "an unchanged history folds nothing");
+
+        let other = manager.reduce_history_keyed(key + 1, keyed_fold_initial, keyed_fold_add);
+        assert_eq!(
+            other, second,
+            "a fold under a key of its own starts from the whole history"
+        );
+        assert_eq!(adds(), 2 * all.len());
+
+        manager.new_session(None);
+        let restarted = manager.reduce_history_keyed(key, keyed_fold_initial, keyed_fold_add);
+        assert_eq!(
+            restarted["entries"],
+            json!(walked_entries(&manager)),
+            "a new session never inherits the old history's state"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -6346,6 +6647,18 @@ mod compaction_reply_language_tests {
             "provider": "p", "model": "m", "stopReason": "toolUse", "timestamp": 2,
         }));
         entry["id"].as_str().expect("tool call id").to_owned()
+    }
+
+    /// The caller's half of the append: the reply language read from the context the compaction replaces.
+    fn replacing_context_extras(manager: &SessionManager) -> CompactionEntryExtras {
+        CompactionEntryExtras {
+            reply_language: Some(
+                crate::compaction_reply_language::compaction_reply_language_fields(
+                    &manager.current_context().messages,
+                ),
+            ),
+            ..Default::default()
+        }
     }
 
     fn tool_result(manager: &mut SessionManager, id: &str, text: &str) {
@@ -6379,14 +6692,13 @@ mod compaction_reply_language_tests {
         let first_kept = tool_call(&mut manager, "call-2");
         tool_result(&mut manager, "call-2", "ok");
 
-        // When the compaction is appended.
-        let entry = manager.append_compaction(
+        // When the compaction is appended with the language read from the context it replaces.
+        let extras = replacing_context_extras(&manager);
+        let entry = manager.append_compaction_with(
             "## 1. User Requests (Verbatim)\n- Fix the failing test.",
             &first_kept,
             1000,
-            None,
-            None,
-            None,
+            extras,
         );
 
         // Then the entry records the language the turn established, and the projected summary
@@ -6422,7 +6734,8 @@ mod compaction_reply_language_tests {
         let first_kept = tool_call(&mut manager, "call-2");
         tool_result(&mut manager, "call-2", "ok");
 
-        let first = manager.append_compaction("first summary", &first_kept, 1000, None, None, None);
+        let extras = replacing_context_extras(&manager);
+        let first = manager.append_compaction_with("first summary", &first_kept, 1000, extras);
         assert_eq!(first["userLanguage"], json!("English"));
         assert_eq!(first["userLanguageRequested"], json!(true));
 
@@ -6431,8 +6744,8 @@ mod compaction_reply_language_tests {
         tool_result(&mut manager, "call-3", &long_output());
         let second_kept = tool_call(&mut manager, "call-4");
         tool_result(&mut manager, "call-4", "ok");
-        let second =
-            manager.append_compaction("second summary", &second_kept, 1000, None, None, None);
+        let extras = replacing_context_extras(&manager);
+        let second = manager.append_compaction_with("second summary", &second_kept, 1000, extras);
 
         // Then the second entry still records the requested language from the first summary.
         assert_eq!(second["userLanguage"], json!("English"));
@@ -6448,7 +6761,8 @@ mod compaction_reply_language_tests {
         );
         let first_kept = tool_call(&mut manager, "call-1");
         tool_result(&mut manager, "call-1", "ok");
-        let entry = manager.append_compaction("legacy summary", &first_kept, 10, None, None, None);
+        let extras = replacing_context_extras(&manager);
+        let entry = manager.append_compaction_with("legacy summary", &first_kept, 10, extras);
         assert_eq!(entry["userLanguage"], json!("Korean"));
 
         let mut entries = manager.entries();
@@ -6472,6 +6786,46 @@ mod compaction_reply_language_tests {
             summary_note(&context.messages),
             Some(json!({"userLanguage": "Korean", "userLanguageRequested": false}))
         );
+    }
+
+    #[test]
+    fn the_append_itself_reads_no_history_for_the_reply_language() {
+        // Given a Korean user turn in the context the compaction replaces.
+        let mut manager = SessionManager::in_memory("", None, None);
+        manager.append_message(json!({"role": "user", "content": "빌드 로그 확인하고 실패한 테스트 고쳐줘", "timestamp": 1}));
+        let first_kept = tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", "ok");
+
+        // When the compaction is appended without a language the caller read.
+        let entry = manager.append_compaction("summary", &first_kept, 10, None, None, None);
+
+        // Then the entry records none: the append read no history for it (senpi#8472).
+        assert!(entry.get("userLanguage").is_none());
+        assert!(entry.get("userLanguageRequested").is_none());
+    }
+
+    #[test]
+    fn the_reply_language_is_read_from_the_text_of_a_spilled_user_turn() {
+        // Given a Korean user turn long enough to live in the resident store as a token (omo#11527).
+        let mut manager = SessionManager::in_memory("", None, None);
+        let korean = "빌드 로그 확인하고 실패한 테스트 고쳐줘. ".repeat(2_000);
+        manager.append_message(json!({"role": "user", "content": korean, "timestamp": 1}));
+        let spilled = manager.file_entries.last().expect("user row")["message"]["content"]
+            .as_str()
+            .is_some_and(|text| {
+                text.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+            });
+        assert!(spilled, "the turn is resident out of line");
+        let first_kept = tool_call(&mut manager, "call-1");
+        tool_result(&mut manager, "call-1", "ok");
+
+        // When the caller reads the language from the context the compaction replaces.
+        let extras = replacing_context_extras(&manager);
+        let entry = manager.append_compaction_with("summary", &first_kept, 10, extras);
+
+        // Then it is read from the user's own words, not from the token that stands for them.
+        assert_eq!(entry["userLanguage"], json!("Korean"));
+        assert_eq!(entry["userLanguageRequested"], json!(false));
     }
 }
 
