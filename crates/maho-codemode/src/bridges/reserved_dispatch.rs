@@ -22,8 +22,8 @@ pub struct ReservedDispatchContext<'a> {
     pub emit_status: Option<AgentStatusEmitter>,
     pub agent_bridge: &'a AgentBridge,
     pub environments: Option<&'a dyn crate::bridges::packages_install::PackagesInstallEnvironments>,
-    /// The session's `ctx.resolveSecretForFill` (senpi#7945). Only the JS kernel's own route carries it;
-    /// every other caller answers `unavailable`.
+    /// The session's `ctx.resolveSecretForFill` (senpi#7945). The cell route carries it, which is the
+    /// only route that does; a cell an embedding caller starts without it answers `unavailable`.
     pub resolve_secret_for_fill: Option<SecretFillResolver>,
 }
 

@@ -245,6 +245,23 @@ fn is_serialized_origin(origin: &str) -> bool {
     {
         return false;
     }
+    // A serialized origin writes its host lowercased, brackets an IPv6 literal, and leaves out the
+    // scheme's default port, so any other spelling is not one and is refused here.
+    if host.chars().any(|c| c.is_ascii_uppercase()) {
+        return false;
+    }
+    if host.contains(':') && !host.starts_with('[') {
+        return false;
+    }
+    let default_port = match scheme {
+        "http" | "ws" => "80",
+        "https" | "wss" => "443",
+        "ftp" => "21",
+        _ => "",
+    };
+    if port == Some(default_port) && !default_port.is_empty() {
+        return false;
+    }
     true
 }
 
@@ -459,20 +476,6 @@ pub fn validate_secret_prefix(prefix: &str) -> Result<(), ExtensionFailure> {
         return Err(refusal());
     }
     Ok(())
-}
-
-/// Thrown when a graph holding a filled secret cannot be rewritten: the output must not leave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub struct FilledSecretScrubError;
-
-impl FilledSecretScrubError {
-    pub const MESSAGE: &'static str =
-        "A filled secret could not be masked in a read-only value; the output was withheld.";
-
-    pub fn to_failure(self) -> ExtensionFailure {
-        ExtensionFailure::new(Self::MESSAGE)
-    }
 }
 
 #[derive(Debug, Default)]
