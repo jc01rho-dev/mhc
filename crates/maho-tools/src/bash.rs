@@ -995,10 +995,7 @@ mod shell_lifecycle_tests {
             }
         }
         crate::env_scrub::set_engine_only_env(
-            vec![
-                "OMO_SOCKET".to_owned(),
-                "MAHO_ENGINE_ONLY_ENV".to_owned(),
-            ],
+            vec!["OMO_SOCKET".to_owned(), "MAHO_ENGINE_ONLY_ENV".to_owned()],
             true,
         );
         let captured = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));

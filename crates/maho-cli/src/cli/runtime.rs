@@ -100,7 +100,6 @@ pub async fn run(mut parsed: Args, resume_token: Option<String>) -> Result<(), S
         let (names, active) = maho_core::engine_only_env::launch_engine_only_env();
         maho_process_env::env_scrub::set_engine_only_env(names, active);
     }
-    }
     let stdin_tty = std::io::stdin().is_terminal();
     let mode = startup::resolve_app_mode(&parsed, stdin_tty, std::io::stdout().is_terminal());
     // senpi#7556: a stdio RPC client sees nothing until startup ends, so a stall names its last phase on

@@ -86,7 +86,6 @@ impl CodemodeSessionManager {
         if let Some(overlay) = options.session_env.as_mut() {
             maho_process_env::env_scrub::withhold_registered(overlay);
         }
-        }
         let mut environment = crate::kernels::session_env::apply_session_environment(
             &std::env::vars().collect(),
             options.session_env.as_ref(),
