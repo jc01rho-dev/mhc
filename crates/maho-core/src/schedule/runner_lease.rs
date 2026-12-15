@@ -88,21 +88,8 @@ fn read_native_boot_at_ms() -> std::result::Result<u64, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "kern.boottime"])
-            .env("LC_ALL", "C")
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!("/usr/sbin/sysctl: {}", output.status));
-        }
-        let boot = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        boot.split("sec = ")
-            .nth(1)
-            .and_then(|tail| tail.split(',').next())
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .and_then(|seconds| seconds.checked_mul(1000))
-            .ok_or_else(|| "cannot read boot instant".into())
+        // In process: spawning /usr/sbin/sysctl fails with EPERM inside the macOS sandbox.
+        darwin_boot_at_ms()
     }
     #[cfg(windows)]
     {
@@ -145,26 +132,13 @@ fn read_native_own_start_ms(boot: u64) -> std::result::Result<u64, String> {
     #[cfg(target_os = "macos")]
     {
         let _ = boot;
-        let run = |program: &str, args: &[&str]| -> std::result::Result<String, String> {
-            let output = std::process::Command::new(program)
-                .args(args)
-                .env("LC_ALL", "C")
-                .output()
-                .map_err(|error| error.to_string())?;
-            if !output.status.success() {
-                return Err(format!("{program}: {}", output.status));
-            }
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        };
-        let start = run(
-            "/bin/ps",
-            &["-o", "lstart=", "-p", &std::process::id().to_string()],
-        )?;
-        let start = run("/bin/date", &["-j", "-f", "%a %b %e %T %Y", &start, "+%s"])?;
-        start
-            .parse::<u64>()
-            .ok()
-            .and_then(|seconds| seconds.checked_mul(1000))
+        // In process via libproc: spawning /bin/ps fails with EPERM inside the macOS sandbox, and a
+        // cached failure here makes every session write lose its hold. Second precision, matching
+        // the `ps -o lstart=` values older binaries wrote.
+        let pid = i32::try_from(std::process::id()).map_err(|error| error.to_string())?;
+        let info = libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 0)?;
+        info.pbi_start_tvsec
+            .checked_mul(1000)
             .ok_or_else(|| "cannot read process start".into())
     }
     #[cfg(windows)]
@@ -223,6 +197,40 @@ pub(crate) fn native_identity() -> std::result::Result<(u64, u64), String> {
     let start = read_native_own_start_ms(boot)?;
     *cached = Some(start);
     Ok((boot, start))
+}
+
+/// darwin boot instant (ms, second precision) from `kern.boottime`, read in process without a
+/// `sysctl` spawn so it also works inside the macOS sandbox.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn darwin_boot_at_ms() -> std::result::Result<u64, String> {
+    let mut boot = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut size = std::mem::size_of::<libc::timeval>();
+    // SAFETY: the name is a NUL-terminated literal, and `boot`/`size` are live locals describing
+    // a buffer of exactly `size` bytes; no new value is written (null/0).
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            std::ptr::from_mut(&mut boot).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "kern.boottime: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    u64::try_from(boot.tv_sec)
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .ok_or_else(|| "cannot read boot instant".into())
 }
 
 #[derive(Debug)]
@@ -969,6 +977,30 @@ mod holder_tests {
         // Then: the stale lock no longer blocks admission.
         assert!(result.is_ok());
         assert!(holders.join("101.json").try_exists()?);
+        Ok(())
+    }
+
+    /// The macOS identity is read in process (libproc + sysctl), so it must succeed and agree with
+    /// the wall clock: boot before start, start no later than now and within this test's lifetime.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_native_identity_is_read_in_process() -> std::result::Result<(), String> {
+        let now = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|error| error.to_string())?
+                .as_millis(),
+        )
+        .map_err(|error| error.to_string())?;
+        let (boot, start) = native_identity()?;
+        assert_eq!(boot, darwin_boot_at_ms()?);
+        assert!(boot > 0 && boot <= start, "boot {boot} start {start}");
+        assert!(start <= now + 1_000, "start {start} now {now}");
+        assert!(
+            now - start < 3_600_000,
+            "start {start} is not this test process (now {now})"
+        );
+        assert_eq!(start % 1000, 0);
         Ok(())
     }
 }
