@@ -109,6 +109,7 @@ pub mod startup;
 pub mod startup_loading_indicator;
 pub mod startup_ui;
 pub mod stdout_guard;
+pub mod stop_extension;
 pub mod supervisor_work_tools;
 #[cfg(feature = "omo")]
 pub mod task_host;

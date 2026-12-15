@@ -12,7 +12,7 @@ use maho_core::{
 pub const RPC_ERROR_SESSION_HELD: &str = "session_held";
 /// Admission is conservative: a new command must pass the guard unless it is explicitly a read or a control needed
 /// to finish or cancel an already-admitted turn (senpi `READ_ONLY_OR_CONTROL`).
-pub const READ_ONLY_OR_CONTROL: [&str; 41] = [
+pub const READ_ONLY_OR_CONTROL: [&str; 42] = [
     "get_state",
     "get_snapshot",
     "get_effect_status",
@@ -54,6 +54,8 @@ pub const READ_ONLY_OR_CONTROL: [&str; 41] = [
     "extension_ui_response",
     "extension_ui_progress",
     "host_response",
+    // senpi#7107: a session-less observing read of extension state starts no work.
+    "read_extension_state",
 ];
 /// Whether a session command must pass the session-held guard before it reaches the binding (senpi
 /// `dispatchSessionBinding`): everything but a read or a control of an admitted turn.

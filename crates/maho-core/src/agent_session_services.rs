@@ -66,6 +66,8 @@ pub struct CreateAgentSessionFromServicesOptions {
     pub prompt_surface: Option<maho_ext_api::PromptSurface>,
     /// senpi `browserEngine`: absent means none was chosen.
     pub browser_engine: Option<String>,
+    /// senpi `sessionGrants` (senpi#7944): the session's grant policy; `None` is unrestricted.
+    pub session_grants: Option<Vec<String>>,
 }
 
 pub struct MountedAgentSessionServices {
@@ -162,6 +164,7 @@ pub async fn create_agent_session_from_services(
         tool_runtime: options.tool_runtime,
         prompt_surface: options.prompt_surface,
         browser_engine: options.browser_engine,
+        session_grants: options.session_grants.clone(),
         ..Default::default()
     })
     .await?;

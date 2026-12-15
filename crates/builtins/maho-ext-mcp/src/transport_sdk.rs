@@ -76,6 +76,8 @@ pub struct ModernRoute {
     pub client_info: crate::modern::wire::ModernClientInfo,
     pub client_capabilities: Value,
     pub http: Option<crate::modern::transport::ModernHttpTransport>,
+    /// The configured log level, carried on stdio requests to a server that declares `logging` (senpi#7883).
+    pub log_level: Option<String>,
     pub subscriptions: Arc<crate::modern::subscriptions::ModernSubscriptions>,
     /// stdio: the whole JSON-RPC ids (as serialized) of in-flight requests whose operation already sent a private
     /// answer; their error replies keep no server text (the HTTP transport reads the mark per request). An id leaves
@@ -103,6 +105,15 @@ pub fn mcp_probe_options() -> crate::modern::era::ProbeOptions {
         client_info: mcp_client_info(),
         client_capabilities: json!({}),
         supported_versions: vec![crate::modern::wire::MODERN_PROTOCOL_VERSION.into()],
+        log_level: None,
+    }
+}
+/// Upstream dispatch `probeOptions` with the connection's configured log level (senpi#7883). The level is only ever
+/// sent to a server that declares `logging`.
+pub fn mcp_probe_options_with_level(log_level: Option<String>) -> crate::modern::era::ProbeOptions {
+    crate::modern::era::ProbeOptions {
+        log_level,
+        ..mcp_probe_options()
     }
 }
 /// One modern stdio message from the child: subscription routing, then the privacy filter.
@@ -1024,6 +1035,12 @@ impl McpClient {
             &route.client_capabilities,
             &route.version,
             message.get("params"),
+            // Never on a notification: only a request asking for an answer names a log level (senpi#7883).
+            message
+                .get("id")
+                .is_some()
+                .then_some(route.log_level.as_deref())
+                .flatten(),
         );
         if message.get("id").is_none()
             && let Some(object) = request.as_object_mut()
@@ -1646,6 +1663,17 @@ impl McpClient {
         version: &str,
         http: Option<crate::modern::transport::ModernHttpTransport>,
     ) -> Result<(), McpError> {
+        self.speak_modern_with_log_level(discovery, version, http, None)
+    }
+    /// `speak_modern` with the configured log level, carried on requests when the server declares `logging`
+    /// (senpi#7883).
+    pub fn speak_modern_with_log_level(
+        &self,
+        discovery: &crate::modern::era::DiscoveryResult,
+        version: &str,
+        http: Option<crate::modern::transport::ModernHttpTransport>,
+        log_level: Option<String>,
+    ) -> Result<(), McpError> {
         let initialize = crate::modern::sdk_bridge::modern_initialize_result(discovery, version)
             .map_err(|error| failure(&self.server, McpErrorKind::Connect, error.0, "connect"))?;
         let weak = self.this.clone();
@@ -1673,6 +1701,7 @@ impl McpClient {
             client_info: mcp_client_info(),
             client_capabilities: json!({}),
             http,
+            log_level: crate::modern::era::declared_log_level(discovery, log_level),
             subscriptions: crate::modern::subscriptions::ModernSubscriptions::new(
                 send,
                 capabilities,

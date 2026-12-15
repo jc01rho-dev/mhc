@@ -17,7 +17,12 @@ use crate::context::RemoteContext;
 
 fn root_with(ids: &[&str]) -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().expect("temp dir");
-    let memory_root = temp.path().join("memory");
+    // MemoryRepos answers with canonicalized paths, so the fixture root must be spelled the same
+    // way: on macOS the temp dir sits under /var, a symlink to /private/var, and the product
+    // returns the resolved spelling.
+    let memory_root = std::fs::canonicalize(temp.path())
+        .unwrap_or_else(|_| temp.path().to_path_buf())
+        .join("memory");
     for id in ids {
         std::fs::create_dir_all(build_identity_paths(&memory_root, id).repo.join(".git"))
             .expect("repo");

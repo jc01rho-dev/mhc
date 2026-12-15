@@ -129,6 +129,18 @@ pub fn map_send_outcome(outcome: SendOutcome) -> Result<SendToolResult, SendInva
             &format!("Revived {task_id} (run epoch {run_epoch})."),
             SendResultDetails::Revived { task_id, run_epoch },
         ),
+        SendOutcome::Uncertain {
+            task_id,
+            run_epoch,
+            reason,
+        } => tool_result(
+            &reason,
+            SendResultDetails::Uncertain {
+                task_id,
+                run_epoch,
+                reason: reason.clone(),
+            },
+        ),
         SendOutcome::Stale {
             task_id,
             run_epoch,
@@ -214,6 +226,25 @@ pub fn map_send_outcome(outcome: SendOutcome) -> Result<SendToolResult, SendInva
 #[cfg(test)]
 mod parity_tests {
     use super::*;
+    #[test]
+    fn uncertain_send_preserves_wire_identity() {
+        let result = map_send_outcome(SendOutcome::Uncertain {
+            task_id: "task-two".into(),
+            run_epoch: 3,
+            reason: "Delivery could not be confirmed.".into(),
+        })
+        .expect("map uncertain");
+        let value = serde_json::to_value(&result.details).expect("serialize");
+        assert_eq!(value["kind"], "uncertain");
+        assert_eq!(value["task_id"], "task-two");
+        assert_eq!(value["run_epoch"], 3);
+        assert_eq!(value["reason"], "Delivery could not be confirmed.");
+        assert!(matches!(
+            result.details,
+            SendResultDetails::Uncertain { .. }
+        ));
+    }
+
     #[test]
     fn held_send_preserves_wire_identity() {
         let result = map_send_outcome(SendOutcome::Held {

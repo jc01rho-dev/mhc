@@ -35,6 +35,7 @@ fn bound_session_and_tool_response_reach_checker() {
     let event = ToolResultEvent {
         tool_name: "write".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"content":"written"}),
         content: vec![ToolContent::text("original")],
         details: Some(serde_json::json!({"retained":true})),
@@ -61,6 +62,7 @@ fn edit_aliases_preserve_precedence_and_filter_invalid_entries() {
     let event = ToolResultEvent {
         tool_name: "edit".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"old_string":"primary","oldText":"fallback","newText":"new",
             "edits":[{"oldText":"a","newText":"b"},null,{"old_string":"c"},{"old_string":"d","new_string":"e","oldText":"ignored"}]}),
         content: Vec::new(),
@@ -109,6 +111,7 @@ fn absent_session_uses_upstream_unknown_fallback() {
     let event = ToolResultEvent {
         tool_name: "write".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({}),
         content: Vec::new(),
         details: None,

@@ -1394,8 +1394,35 @@ async fn run_prompt_command(
                 error_data,
             ));
         }
+        if let Err(error) = &result
+            && let Some(response) = usage_limit_refusal_response(session, command, "prompt", error)
+        {
+            return Some(response);
+        }
         Some(command_response(session, command, "prompt", result))
     }
+}
+/// senpi#7843/#7870: a refusal no account can serve answers its `errorCode`, and the reset the provider stated
+/// as `errorData.resetsAt` when there is one, so a client can tell a definite refusal from a lost frame and say
+/// when the limit lifts.
+fn usage_limit_refusal_response(
+    session: &AgentSession,
+    command: &RpcCommand,
+    kind: &str,
+    error: &str,
+) -> Option<RpcResponse> {
+    let refusal = session.usage_limit_refusal_for(error)?;
+    let error_data = refusal
+        .resets_at
+        .map(|resets_at| serde_json::json!({ "resetsAt": resets_at }));
+    Some(command_response_coded(
+        session,
+        command,
+        kind,
+        Err(error.to_owned()),
+        Some(maho_core::retry_fallback::usage_limit::AccountUsageLimitRefusal::CODE),
+        error_data,
+    ))
 }
 fn command_response(
     session: &AgentSession,
@@ -1612,13 +1639,22 @@ async fn handle_session_command_with_sink(
                 Ok(None)
             });("set_thinking_level",result)
         },
-        RpcCommandBody::Compact{custom_instructions}=>("compact",session.compact(custom_instructions.as_deref()).await.map(|result|{
-            let mut value=serde_json::json!({"summary":result.summary,"firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before});
-            if let Some(tokens)=result.estimated_tokens_after{value["estimatedTokensAfter"]=tokens.into();}
-            if let Some(usage)=result.usage{value["usage"]=serde_json::json!(usage);}
-            if let Some(details)=result.details{value["details"]=details;}
-            Some(value)
-        })),
+        RpcCommandBody::Compact{custom_instructions}=>("compact",{
+            let result=session.compact(custom_instructions.as_deref()).await;
+            // senpi#7843/#7870: a usage-limit refusal answers its code and the stated reset, not a bare failure.
+            if let Err(error)=&result
+                && let Some(response)=usage_limit_refusal_response(session,command,"compact",error)
+            {
+                return Some(response);
+            }
+            result.map(|result|{
+                let mut value=serde_json::json!({"summary":result.summary,"firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before});
+                if let Some(tokens)=result.estimated_tokens_after{value["estimatedTokensAfter"]=tokens.into();}
+                if let Some(usage)=result.usage{value["usage"]=serde_json::json!(usage);}
+                if let Some(details)=result.details{value["details"]=details;}
+                Some(value)
+            })
+        }),
         RpcCommandBody::GetAvailableModels=>{let models=session.model_registry().get_available().into_iter().map(|model|{let mut value=serde_json::json!(model);value["supportedThinkingLevels"]=serde_json::json!(maho_core::thinking_levels::get_supported_thinking_levels(&model));value}).collect::<Vec<_>>();("get_available_models",Ok(Some(serde_json::json!({"models":models}))))},
         RpcCommandBody::SetModel{provider,model_id}=>{
             let model=session.model_registry().get_available().into_iter().find(|model|&model.provider==provider&&&model.id==model_id);
@@ -1662,9 +1698,20 @@ async fn handle_session_command_with_sink(
             ("resolve_path",Ok(Some(resolved_message_path_json(maho_core::message_path_resolution::resolve_message_path(path,&cwd,root.as_deref())))))
         },
         RpcCommandBody::GetSubscriptionLimits=>("get_subscription_limits",serde_json::to_value(maho_core::subscription_limits::limit_store::subscription_limits().snapshot()).map(|accounts|Some(serde_json::json!({"accounts":accounts}))).map_err(|error|error.to_string())),
-        RpcCommandBody::VerifyApiKey{provider,key}=>{
-            let verification=maho_core::verify_api_key::verify_api_key(&session.model_registry().get_all(),provider,key,maho_core::verify_api_key::fetch_probe_status).await;
-            ("verify_api_key",Ok(Some(api_key_verification_json(verification))))
+        RpcCommandBody::VerifyApiKey{provider,key,region}=>{
+            // senpi#5649: a region moves the probe to the host the region's accounts live on; without one the
+            // catalog host is probed, as before.
+            let base_url=match region{
+                None=>Ok(None),
+                Some(region)=>crate::api_key_login_credential::verify_api_key_region_base_url(session.model_runtime().get_provider(provider).as_deref(),key,region).await,
+            };
+            match base_url{
+                Err(error)=>("verify_api_key",Err(error)),
+                Ok(base_url)=>{
+                    let verification=maho_core::verify_api_key::verify_api_key_at(&session.model_registry().get_all(),provider,key,base_url.as_deref(),maho_core::verify_api_key::fetch_probe_status).await;
+                    ("verify_api_key",Ok(Some(api_key_verification_json(verification))))
+                }
+            }
         },
         RpcCommandBody::AccountOrder{provider,names}=>{
             let result=session.model_registry().order_credential_accounts(provider,names.as_deref(),&session.agent_dir()).await;
@@ -1948,6 +1995,18 @@ async fn handle_session_command_with_sink(
                 Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"extension_request".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:error.message,error_code:error.code,error_data:default_error_data(session,"extension_request")}}),
             }}
         },
+        RpcCommandBody::ReadExtensionState{name,data,..}=>{
+            let name=name.trim();
+            if name.is_empty(){("read_extension_state",Err("Extension RPC request name cannot be empty".into()))}
+            else {
+                // A classic binding answers one session, so a `session`-scoped handler is always named here.
+                match session.extension_runner_read_observable(name,data.clone().unwrap_or(serde_json::Value::Null),true).await{
+                    Ok(value)=>("read_extension_state",Ok(Some(value))),
+                    // `unknown_observable_request` / `ambiguous_observable_request` travel as `errorCode`.
+                    Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"read_extension_state".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:error.message,error_code:error.code,error_data:default_error_data(session,"read_extension_state")}}),
+                }
+            }
+        },
         RpcCommandBody::SetClientInfo{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"set_client_info".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Success{data:None}}),
         RpcCommandBody::GetProtocolInfo=>{
             // Classic connection-handler `get_protocol_info`: the same identity as the multi host, `mode:"classic"`.
@@ -1976,6 +2035,8 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::AttachSession{..}|RpcCommandBody::ReleaseAttachment|RpcCommandBody::ReclaimSession{..}=>{let kind=match &command.body{RpcCommandBody::AttachSession{..}=>"attach_session",RpcCommandBody::ReleaseAttachment=>"release_attachment",_=>"reclaim_session"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:format!("Unknown command: {kind}"),error_code:None,error_data:None}});},
         RpcCommandBody::SubscribeSessions|RpcCommandBody::UnsubscribeSessions=>{let kind=if matches!(command.body,RpcCommandBody::SubscribeSessions){"subscribe_sessions"}else{"unsubscribe_sessions"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:format!("Unknown command: {kind}"),error_code:None,error_data:None}});},
         RpcCommandBody::ListSessions{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"list_sessions".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: list_sessions".into(),error_code:None,error_data:None}}),
+        // senpi#7862: only a multi-session host advertises the background set; the classic handler has no such command.
+        RpcCommandBody::ListBackground=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"list_background".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: list_background".into(),error_code:None,error_data:None}}),
         // senpi: a classic binding carries no agent-directory session store, so there is nothing to retire by id.
         RpcCommandBody::RetireSession{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"retire_session".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: retire_session".into(),error_code:None,error_data:None}}),
         // senpi: only a multi-session host tracks attachments per connection; the classic handler has no such command.
@@ -2773,9 +2834,10 @@ impl RpcConnectionHandler {
             mode: Some(maho_ext_api::ExtensionMode::Rpc),
             on_error: Some(std::sync::Arc::new(
                 move |error: &maho_ext_api::ExtensionError| {
-                    (sink)(
-                        serde_json::json!({"type":"extension_error","extensionPath":error.extension_path,"event":error.event,"error":error.error}),
-                    );
+                    (sink)(crate::extension_error_event::extension_error_event(
+                        error,
+                        &maho_core::extensions::error_notice::display_debug_log_path(),
+                    ));
                 },
             )),
             shutdown_handler: Some(std::sync::Arc::new(move || match &shutdown_handler {
@@ -4656,6 +4718,46 @@ mod new_session_tests {
             "Extension RPC request name cannot be empty"
         );
     }
+    // senpi#7107: a classic binding answers `read_extension_state` for its one session; an empty name is
+    // refused, and a session with no extension runner bound answers the typed `extension_runtime_unavailable`.
+    // The reads of a bound runner (answers, `unknown_observable_request`) are in `tests/read_extension_state.rs`.
+    #[tokio::test]
+    async fn read_extension_state_refuses_an_empty_name_and_an_unbound_runner() {
+        let empty = serde_json::to_value(
+            handle_session_command(
+                &session(),
+                &serde_json::from_value(
+                    serde_json::json!({"id":"r1","type":"read_extension_state","name":"  "}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty["command"], "read_extension_state");
+        assert_eq!(empty["success"], false);
+        assert_eq!(empty["error"], "Extension RPC request name cannot be empty");
+        // `session()` binds no extension runner, so there is nothing to answer the read.
+        let unbound = serde_json::to_value(
+            handle_session_command(
+                &session(),
+                &serde_json::from_value(serde_json::json!({
+                    "id":"r2",
+                    "type":"read_extension_state",
+                    "name":"probe.device",
+                    "observe":true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unbound["command"], "read_extension_state");
+        assert_eq!(unbound["success"], false);
+        assert_eq!(unbound["errorCode"], "extension_runtime_unavailable");
+    }
     #[tokio::test]
     async fn unserved_owner_memory_requests_are_typed_memory_unavailable() {
         // No memory extension registered its handlers in this session.
@@ -6289,6 +6391,98 @@ mod client_message_id_wire_tests {
                 client_message_id, ..
             } => assert_eq!(client_message_id.as_deref(), Some("sl:C1:1.3")),
             other => panic!("expected a steer, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod usage_limit_refusal_tests {
+    use super::*;
+
+    fn command(kind: &str) -> RpcCommand {
+        // `prompt` requires a message; `compact`'s only field is optional.
+        let body = match kind {
+            "prompt" => serde_json::json!({"id":"ul","type":kind,"message":"hi"}),
+            _ => serde_json::json!({"id":"ul","type":kind}),
+        };
+        serde_json::from_value(body).expect("command decodes")
+    }
+
+    /// senpi#7843 (row 128) and senpi#7870 (row 22): a refusal no account can serve answers
+    /// `errorCode: "account_usage_limit"`, and the reset the provider stated as `errorData.resetsAt`
+    /// so a client tells a definite refusal from a lost frame and says when the limit lifts.
+    #[tokio::test]
+    async fn a_usage_limit_refusal_answers_its_code_and_the_stated_reset() {
+        let session = new_session_tests::session();
+        let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+        // The refusal a turn ended on, recorded with its stated instant.
+        let recorded = session
+            .record_usage_limit_refusal(advice, Some(1_800_000_000_000.0))
+            .expect("the advice is a usage-limit refusal");
+        assert_eq!(recorded.resets_at, Some(1_800_000_000_000));
+        for kind in ["prompt", "compact"] {
+            let response = serde_json::to_value(
+                usage_limit_refusal_response(&session, &command(kind), kind, advice)
+                    .expect("a typed refusal"),
+            )
+            .expect("wire");
+            assert_eq!(response["success"], false, "{response}");
+            assert_eq!(response["command"], kind);
+            assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+            assert_eq!(
+                response["errorData"]["resetsAt"], 1_800_000_000_000i64,
+                "{response}"
+            );
+            assert_eq!(response["error"], advice);
+        }
+        // The same advice with no stated instant: the code still travels, the data does not.
+        let session = new_session_tests::session();
+        let guessed = "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+        let response = serde_json::to_value(
+            usage_limit_refusal_response(&session, &command("prompt"), "prompt", guessed)
+                .expect("a typed refusal"),
+        )
+        .expect("wire");
+        assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+        // A guessed hold states no instant, so `errorData` is absent rather than an empty object.
+        assert!(
+            response["errorData"].is_null()
+                && !response.as_object().unwrap().contains_key("errorData"),
+            "{response}"
+        );
+        // An unrelated failure keeps its bare response.
+        assert!(
+            usage_limit_refusal_response(
+                &session,
+                &command("prompt"),
+                "prompt",
+                "Authentication failed for \"faux\"."
+            )
+            .is_none()
+        );
+    }
+
+    /// A refusal read from the advice text alone answers in the text verbatim: `message == error` holds, so a
+    /// client comparing the two never sees a re-phrased advice (senpi#7870).
+    #[tokio::test]
+    async fn a_text_only_refusal_carries_the_text_verbatim() {
+        let session = new_session_tests::session();
+        for advice in [
+            "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.",
+            "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.",
+        ] {
+            let response = serde_json::to_value(
+                usage_limit_refusal_response(&session, &command("prompt"), "prompt", advice)
+                    .expect("the advice names the refusal"),
+            )
+            .expect("wire");
+            assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+            assert_eq!(response["error"], advice, "{response}");
+            // The text alone states no instant, so no data rides along.
+            assert!(
+                !response.as_object().unwrap().contains_key("errorData"),
+                "{response}"
+            );
         }
     }
 }

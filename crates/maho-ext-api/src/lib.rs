@@ -14,11 +14,17 @@ pub mod run_background_jobs;
 pub use run_background_jobs::*;
 pub mod secret_fill;
 pub mod secret_input;
+pub mod session_grants;
 pub mod settle_observer;
 pub use secret_fill::*;
 pub use secret_input::*;
+pub use session_grants::{
+    GRANT_CONTEXT_FILES, GRANT_EXTENSIONS_PROMPT, GRANT_MEMORY_READ, GRANT_MEMORY_WRITE,
+    GRANT_PROMPT_TEMPLATES, GRANT_SKILLS, grant_holds, session_grant_set,
+};
 pub use settle_observer::*;
 pub mod types;
+pub mod user_facing_error;
 pub use blocking_question_registry::{
     BlockingQuestionReader, has_blocking_question, register_blocking_question_reader,
 };
@@ -27,6 +33,10 @@ pub use maho_tui::utils::wrap_text_with_ansi as notice_wrap_text;
 pub use offload::*;
 pub use rpc_remote_source::*;
 pub use types::*;
+pub use user_facing_error::{
+    ExtensionFailureFields, UserFacingError, UserFacingErrorInfo, extension_failure_fields,
+    user_facing_error_of,
+};
 
 /// Write one diagnostic line to the process stderr sink. While the interactive TUI owns the
 /// terminal this lands in the hidden debug log instead of corrupting the rendered frame.

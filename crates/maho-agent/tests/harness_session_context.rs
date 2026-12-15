@@ -49,12 +49,40 @@ fn compaction_entry(id: &str, summary: &str, retained_tail: Vec<AgentMessage>, s
         kind: EntryKind::Compaction {
             summary: summary.to_owned(),
             retained_tail,
+            first_user_message: None,
             tokens_before: 1234,
             details: None,
             usage: None,
             from_hook: false,
         },
     }
+}
+
+#[test]
+fn a_compaction_entry_projects_its_pinned_first_user_message_before_the_summary() {
+    let entry = Entry {
+        id: "c1".to_owned(),
+        parent_id: None,
+        seq: 1,
+        timestamp: 1,
+        kind: EntryKind::Compaction {
+            summary: "summary".to_owned(),
+            retained_tail: vec![user_message("tail", 3)],
+            first_user_message: Some(Box::new(user_message("brief", 2))),
+            tokens_before: 10,
+            details: None,
+            usage: None,
+            from_hook: false,
+        },
+    };
+
+    let messages = session_entry_to_context_messages(&entry);
+
+    assert_eq!(
+        messages.iter().map(AgentMessage::role).collect::<Vec<_>>(),
+        vec!["user", "compactionSummary", "user"]
+    );
+    assert_eq!(messages[0], user_message("brief", 2));
 }
 
 #[test]
