@@ -916,6 +916,8 @@ pub enum EventKind {
     SessionCompact,
     SessionCompactFailed,
     SessionShutdown,
+    /// `session_stop` (senpi#7084): a full stop, where every owner must end its work for good.
+    SessionStop,
     SessionAbort,
     SessionMoveExport,
     SessionMoveImport,
@@ -952,11 +954,12 @@ pub enum EventKind {
     ProviderStreamEvent,
     AgentBeforeSettle,
     SessionControlWake,
+    ExternalMessageAdmitted,
     ToolActivated,
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 54] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -971,6 +974,7 @@ impl EventKind {
         Self::SessionCompact,
         Self::SessionCompactFailed,
         Self::SessionShutdown,
+        Self::SessionStop,
         Self::SessionAbort,
         Self::SessionMoveExport,
         Self::SessionMoveImport,
@@ -1007,6 +1011,7 @@ impl EventKind {
         Self::ProviderStreamEvent,
         Self::AgentBeforeSettle,
         Self::SessionControlWake,
+        Self::ExternalMessageAdmitted,
         Self::ToolActivated,
         Self::HeldWakesReleased,
     ];
@@ -1026,6 +1031,7 @@ impl EventKind {
             Self::SessionCompact => "session_compact",
             Self::SessionCompactFailed => "session_compact_failed",
             Self::SessionShutdown => "session_shutdown",
+            Self::SessionStop => "session_stop",
             Self::SessionAbort => "session_abort",
             Self::SessionMoveExport => "session_move_export",
             Self::SessionMoveImport => "session_move_import",
@@ -1062,6 +1068,7 @@ impl EventKind {
             Self::ProviderStreamEvent => "provider_stream_event",
             Self::AgentBeforeSettle => "agent_before_settle",
             Self::SessionControlWake => "session_control_wake",
+            Self::ExternalMessageAdmitted => "external_message_admitted",
             Self::ToolActivated => "tool_activated",
             Self::HeldWakesReleased => "held_wakes_released",
         }
@@ -1872,6 +1879,23 @@ pub trait ExtensionContextActions: Send + Sync {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
         Ok(())
     }
+    /// senpi `ctx.resolveSecretForFill` (senpi#7945): resolve a secret reference for a browser fill through
+    /// the session's registered resolvers. The value is added to the session scrub before this returns.
+    /// Meant for the eval kernel's fill bridge only: the value must go to the browser field, never into a
+    /// tool result. A host without resolvers answers `unavailable`.
+    fn resolve_secret_for_fill(
+        &self,
+        _request: crate::secret_fill::SecretFillRequest,
+        _signal: Option<crate::secret_fill::SecretFillSignal>,
+    ) -> ExtensionFuture<'static, crate::secret_fill::SecretFillResolution> {
+        Box::pin(async {
+            Ok(crate::secret_fill::SecretFillResolution::Refused(
+                crate::secret_fill::SecretResolutionCode::Resolver(
+                    crate::secret_fill::SecretResolverCode::Unavailable,
+                ),
+            ))
+        })
+    }
     fn set_approved_monitor_parent(
         &self,
         _tool_call_id: &str,
@@ -2002,6 +2026,17 @@ pub trait ExtensionContextActions: Send + Sync {
     fn is_compacting(&self) -> bool;
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision>;
     fn shutdown(&self);
+    /// senpi `ctx.stopSession()` (senpi#7084): ask every `session_stop` handler to end the work it owns for
+    /// good — a task engine's children, a codemode cell — and hand back what each owner answered. Bounded by
+    /// the `session_shutdown` handler budget; a failing or hung handler is reported in the report.
+    fn stop_session(&self, source: &str) -> ExtensionFuture<'_, SessionStopReport> {
+        let _ = source;
+        Box::pin(async {
+            Err(ExtensionFailure::new(
+                "This session cannot be stopped from an extension",
+            ))
+        })
+    }
     /// senpi `ctx.reportToolResult()` (senpi#7232): run the session's `tool_result` handlers for work a tool
     /// already did outside the pipeline. Hosts that cannot reach the dispatch refuse instead of pretending.
     fn report_tool_result(
@@ -2968,6 +3003,24 @@ impl ExtensionContext {
             Err(error) => Box::pin(async move { Err(error) }),
         }
     }
+    /// senpi `ctx.resolveSecretForFill` (senpi#7945). A host that binds no context actions answers
+    /// `unavailable`, never a value.
+    pub fn resolve_secret_for_fill(
+        &self,
+        request: crate::secret_fill::SecretFillRequest,
+        signal: Option<crate::secret_fill::SecretFillSignal>,
+    ) -> ExtensionFuture<'static, crate::secret_fill::SecretFillResolution> {
+        match self.actions() {
+            Ok(actions) => actions.resolve_secret_for_fill(request, signal),
+            Err(_) => Box::pin(async {
+                Ok(crate::secret_fill::SecretFillResolution::Refused(
+                    crate::secret_fill::SecretResolutionCode::Resolver(
+                        crate::secret_fill::SecretResolverCode::Unavailable,
+                    ),
+                ))
+            }),
+        }
+    }
     pub fn abort(&self, source: Option<AbortSource>) -> Result<(), ExtensionFailure> {
         self.actions()?.abort(source);
         Ok(())
@@ -2992,6 +3045,15 @@ impl ExtensionContext {
     pub fn shutdown(&self) -> Result<(), ExtensionFailure> {
         self.actions()?.shutdown();
         Ok(())
+    }
+    /// senpi `ctx.stopSession()` (senpi#7084): every `session_stop` handler ends the work it owns, and the
+    /// report names each owner's answer. An owner's failure is listed in the report; the call itself fails only when
+    /// this session cannot be stopped from an extension (the host has no stop support, or the session is no longer
+    /// active).
+    pub async fn stop_session(&self, source: &str) -> Result<SessionStopReport, ExtensionFailure> {
+        let report = self.actions()?.stop_session(source).await?;
+        self.actions()?;
+        Ok(report)
     }
     /// senpi `ctx.reportToolResult()` (senpi#7232): run the session's `tool_result` handlers for work this call
     /// already did outside the tool pipeline, for example a file a codemode cell wrote on its own. No tool runs and
@@ -3610,6 +3672,49 @@ pub struct SessionStartEvent {
     /// Whether a human is attending this session (`None` = unknown).
     pub attended: Option<bool>,
 }
+/// What one `session_stop` handler stopped (senpi#7084). Stopping nothing is the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStopOwnerAnswer {
+    /// Human-readable lines naming what this owner stopped; the report prints them.
+    pub stopped: Vec<String>,
+    /// Why this owner could not stop something; a non-empty list marks the whole stop as failed.
+    pub failed: Vec<String>,
+}
+
+/// One `session_stop` handler's answer (senpi#7084): what it stopped, or why it could not.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStopOwnerReport {
+    /// The extension path that owns the stopped work.
+    pub owner: String,
+    /// Human-readable lines naming what this owner stopped.
+    pub stopped: Vec<String>,
+    /// Why this owner could not stop something; a non-empty list marks the whole stop as failed.
+    pub failed: Vec<String>,
+}
+
+/// What a full stop stopped, owner by owner (senpi#7084).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SessionStopReport {
+    pub owners: Vec<SessionStopOwnerReport>,
+}
+
+impl SessionStopReport {
+    /// Whether an owner left work it could not stop.
+    pub fn failed(&self) -> bool {
+        self.owners.iter().any(|owner| !owner.failed.is_empty())
+    }
+}
+
+/// `session_stop` (senpi#7084): what one stop asked for and what each owner answered.
+#[derive(Clone, Debug)]
+pub struct SessionStopEvent {
+    /// Who asked: a person through `/stop all`, or the `stop_session` tool.
+    pub source: String,
+    /// Aborts a handler still working when the stop's budget runs out.
+    pub signal: Option<AbortSignal>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionShutdownEvent {
     pub reason: SessionReason,
@@ -3709,6 +3814,9 @@ pub enum ExtensionEvent {
         from_extension: bool,
     },
     SessionShutdown(SessionShutdownEvent),
+    /// `session_stop` (senpi#7084): every owner ends its work for good; the answers are the dispatch's
+    /// outcome, not part of the event.
+    SessionStop(SessionStopEvent),
     SessionAbort,
     SessionMoveExport {
         move_id: String,
@@ -3862,6 +3970,13 @@ pub enum ExtensionEvent {
     ToolActivated {
         tool_names: Vec<String>,
     },
+    /// senpi `ExternalMessageAdmittedEvent` (senpi#7610): a delivery another session sent was admitted into this
+    /// runtime (started, queued, steered or held), emitted at admission, before any turn takes it. Once per delivery
+    /// id, never for a refused delivery. It carries only the delivery's id and the text the model will read.
+    ExternalMessageAdmitted {
+        delivery_id: String,
+        text: String,
+    },
     /// Sources released by real input or an explicit Resume; handlers revalidate current state.
     HeldWakesReleased {
         sources: BTreeMap<String, u32>,
@@ -3884,6 +3999,7 @@ impl ExtensionEvent {
             Self::SessionCompact(_) => EventKind::SessionCompact,
             Self::SessionCompactFailed { .. } => EventKind::SessionCompactFailed,
             Self::SessionShutdown(_) => EventKind::SessionShutdown,
+            Self::SessionStop(_) => EventKind::SessionStop,
             Self::SessionAbort => EventKind::SessionAbort,
             Self::SessionMoveExport { .. } => EventKind::SessionMoveExport,
             Self::SessionMoveImport { .. } => EventKind::SessionMoveImport,
@@ -3920,6 +4036,7 @@ impl ExtensionEvent {
             Self::ProviderStreamEvent { .. } => EventKind::ProviderStreamEvent,
             Self::AgentBeforeSettle { .. } => EventKind::AgentBeforeSettle,
             Self::SessionControlWake { .. } => EventKind::SessionControlWake,
+            Self::ExternalMessageAdmitted { .. } => EventKind::ExternalMessageAdmitted,
             Self::ToolActivated { .. } => EventKind::ToolActivated,
             Self::HeldWakesReleased { .. } => EventKind::HeldWakesReleased,
         }
@@ -4080,6 +4197,10 @@ pub enum EventResult {
         result: Option<maho_tools::bash_executor::BashResult>,
     },
     Input(InputEventResult),
+    /// A `session_stop` handler's answer (senpi#7084): the work it stopped and the part it could not stop
+    /// (`SessionStopOwnerAnswer::failed`, listed under its owner in the report). A handler that stops nothing
+    /// returns `None`; one that errors, hangs or overruns the budget is reported by the host as that owner's failure.
+    SessionStop(SessionStopOwnerAnswer),
 }
 pub type ExtensionHandler = Arc<
     dyn for<'a> Fn(&'a mut ExtensionEvent, &'a ExtensionContext) -> ExtensionFuture<'a, EventResult>
@@ -4162,6 +4283,8 @@ pub struct McpOAuth {
     pub callback_port: Option<u16>,
     pub scopes: Option<Vec<String>>,
     pub client_metadata_url: Option<String>,
+    /// `oauth.authServerMetadataUrl`: an authorization server metadata document used instead of discovery.
+    pub auth_server_metadata_url: Option<String>,
     pub flow: Option<OAuthFlow>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -5485,6 +5608,8 @@ struct RuntimeState {
     tool_generation: u64,
     extension_tool_executors: BTreeMap<(String, String), ExtensionToolExecutor>,
     eval_handle_host: Option<SharedEvalHandleHost>,
+    /// `registerSecretResolver` registrations (senpi#7945), resolved through `ctx.resolve_secret_for_fill`.
+    secret_resolvers: crate::secret_fill::SecretResolvers,
 }
 pub type LiveCommandRegistrations = (
     Vec<RegisteredCommand>,
@@ -5516,6 +5641,10 @@ struct RegistrationPending {
     tool_renderers: BTreeMap<String, BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>>,
     erased_tool_renderers: BTreeMap<String, BTreeMap<String, Arc<dyn ErasedToolRenderers>>>,
     eval_handle_host: Option<SharedEvalHandleHost>,
+    /// Prefixes this loading extension staged (senpi#7945): registering one twice in the same load fails at once,
+    /// and a load that fails leaves no resolver behind because nothing was committed.
+    secret_prefixes: std::collections::BTreeSet<String>,
+    secret_resolvers: Vec<crate::secret_fill::SecretResolverRegistration>,
 }
 enum ProviderRegistrationChange {
     Register(ProviderRegistration, String),
@@ -5606,6 +5735,11 @@ impl ExtensionRuntime {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Validate and insert the whole secret-resolver batch under one state lock before
+                // applying any other staged state, so a concurrent conflict never half-commits (senpi#7945).
+                state
+                    .secret_resolvers
+                    .register_batch(pending.secret_resolvers)?;
                 for (name, value) in pending.flags {
                     state.flags.entry(name).or_insert(value);
                 }
@@ -5793,6 +5927,59 @@ impl ExtensionRuntime {
             .eval_handle_host
             .clone())
     }
+    /// The runtime's secret resolvers (senpi#7945): what `ctx.resolveSecretForFill` dispatches to.
+    pub fn secret_resolvers(
+        &self,
+    ) -> Result<crate::secret_fill::SecretResolvers, ExtensionFailure> {
+        self.assert_active()?;
+        Ok(self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .secret_resolvers
+            .clone())
+    }
+    /// `pi.registerSecretResolver` (senpi#7945). A loading extension stages the registration, so an extension
+    /// that fails to load leaves no resolver behind. It is refused at once when the prefix is malformed, was
+    /// already staged by this load, or another extension already owns it.
+    pub fn register_secret_resolver(
+        &self,
+        path: &str,
+        registration: crate::secret_fill::SecretResolverRegistration,
+    ) -> Result<(), ExtensionFailure> {
+        self.assert_active()?;
+        {
+            let mut pending = self
+                .registration_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pending) = pending.as_mut() {
+                crate::secret_fill::validate_secret_prefix(&registration.prefix)?;
+                // A prefix another extension already owns is refused here, not only at commit: the commit
+                // refuses it after the state it already wrote, which would leave it half-committed.
+                self.state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .secret_resolvers
+                    .assert_registrable(&registration)?;
+                if !pending.secret_prefixes.insert(registration.prefix.clone()) {
+                    return Err(crate::secret_fill::SecretResolverConflict {
+                        prefix: registration.prefix.clone(),
+                        owner: path.into(),
+                        extension_path: path.into(),
+                    }
+                    .to_failure());
+                }
+                pending.secret_resolvers.push(registration);
+                return Ok(());
+            }
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .secret_resolvers
+            .register(registration)
+    }
     pub fn provide_eval_handle_host(
         &self,
         host: SharedEvalHandleHost,
@@ -5871,6 +6058,8 @@ impl ExtensionRuntime {
         state.extension_tool_executors.clear();
         state.tool_generation += 1;
         state.eval_handle_host = None;
+        // A reload rebinds the runner, so resolvers registered by the retired generation leave with it.
+        state.secret_resolvers = crate::secret_fill::SecretResolvers::new();
         state.live_mcp_servers.clear();
         state.live_message_renderers.clear();
         state.live_entry_renderers.clear();
@@ -6356,6 +6545,19 @@ impl ExtensionApi {
         if let Err(error) = self.runtime.provide_eval_handle_host(host) {
             std::panic::panic_any(error);
         }
+    }
+    /// `pi.registerSecretResolver` (senpi#7945): the resolver for one secret reference prefix, so a browser
+    /// library in the eval kernel can fill a field by reference without the value reaching the model.
+    ///
+    /// # Errors
+    /// Refuses a malformed prefix and a prefix another extension already owns. A loading extension stages
+    /// the registration, so an extension that fails to load leaves no resolver behind.
+    pub fn register_secret_resolver(
+        &mut self,
+        registration: crate::secret_fill::SecretResolverRegistration,
+    ) -> Result<(), ExtensionFailure> {
+        self.runtime
+            .register_secret_resolver(&self.registered.identity.path, registration)
     }
     /// Adds figures read only when a memory report is requested.
     ///
@@ -7817,6 +8019,7 @@ pub struct ModelBudget {
     pub required_tokens: u64,
     pub shortfall_tokens: u64,
     pub safety_margin_profile: Option<String>,
+    pub kept_first_message_tokens: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolHookName {
@@ -7970,6 +8173,142 @@ mod memory_reporter_tests {
         // Then
         assert!(weak.upgrade().is_none());
         assert!(runtime.memory_reporters("<memory-test>").is_empty());
+    }
+
+    fn api_for_path(path: &str, runtime: ExtensionRuntime) -> ExtensionApi {
+        ExtensionApi::new(
+            LoadedExtension::new(path, PathBuf::new(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            runtime,
+        )
+    }
+
+    // A prefix another extension already owns is refused while staging, not only at commit: a commit-time
+    // refusal would come after the state it already wrote.
+    #[test]
+    fn a_cross_extension_prefix_conflict_is_refused_while_staging() {
+        use crate::secret_fill::{
+            SecretResolverAnswer, SecretResolverRegistration, validate_secret_prefix,
+        };
+
+        let runtime = ExtensionRuntime::default();
+        let mut first = api_for_path("first", runtime.registration_scope());
+        first
+            .register_secret_resolver(SecretResolverRegistration {
+                prefix: "test://code/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
+                }),
+                extension_path: "first".into(),
+            })
+            .expect("stage first");
+        first.runtime.commit_registration().expect("commit first");
+
+        let mut second = api_for_path("second", runtime.registration_scope());
+        let refused = second.register_secret_resolver(SecretResolverRegistration {
+            prefix: "test://code/".into(),
+            resolve: Arc::new(|_| {
+                Box::pin(async { Ok(SecretResolverAnswer::Value("000000".into())) })
+            }),
+            extension_path: "second".into(),
+        });
+        assert!(refused.is_err(), "the owner is checked at staging time");
+        assert!(validate_secret_prefix("test://code/").is_ok());
+    }
+
+    // A reload retires the generation that registered the resolvers, so its prefixes are free again.
+    #[test]
+    fn reload_clears_registered_secret_resolvers() {
+        use crate::secret_fill::{SecretResolverAnswer, SecretResolverRegistration};
+
+        let runtime = ExtensionRuntime::default();
+        let mut api = api(runtime.registration_scope());
+        api.register_secret_resolver(SecretResolverRegistration {
+            prefix: "test://code/".into(),
+            resolve: Arc::new(|_| {
+                Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
+            }),
+            extension_path: "<memory-test>".into(),
+        })
+        .expect("stage");
+        api.runtime.commit_registration().expect("commit");
+        assert!(
+            runtime
+                .secret_resolvers()
+                .expect("active")
+                .owns_prefix("test://code/")
+        );
+
+        runtime.invalidate("reloaded");
+        // After a reload the retired generation's resolvers are gone: the state no longer owns the prefix.
+        // `secret_resolvers()` needs an active generation, so read the retired state directly.
+        let cleared = runtime
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .secret_resolvers
+            .owns_prefix("test://code/");
+        assert!(!cleared, "the prefix must be cleared on reload");
+    }
+
+    // A commit-time secret-resolver conflict rolls back the whole staged batch: neither flags nor
+    // earlier resolvers in the batch are committed.
+    #[test]
+    fn commit_registration_conflict_leaves_staged_flags_and_resolvers_uncommitted() {
+        use crate::secret_fill::{SecretResolverAnswer, SecretResolverRegistration};
+
+        let runtime = ExtensionRuntime::default();
+        let mut first = api_for_path("first", runtime.registration_scope());
+        let mut second = api_for_path("second", runtime.registration_scope());
+        first
+            .register_secret_resolver(SecretResolverRegistration {
+                prefix: "test://shared/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("111111".into())) })
+                }),
+                extension_path: "first".into(),
+            })
+            .expect("stage first");
+        second.register_flag(
+            "staged-flag",
+            FlagType::Boolean {
+                default: Some(true),
+            },
+            None,
+        );
+        second
+            .register_secret_resolver(SecretResolverRegistration {
+                prefix: "test://unique/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("222222".into())) })
+                }),
+                extension_path: "second".into(),
+            })
+            .expect("stage second unique");
+        second
+            .register_secret_resolver(SecretResolverRegistration {
+                prefix: "test://shared/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("333333".into())) })
+                }),
+                extension_path: "second".into(),
+            })
+            .expect("stage second shared before first commits");
+
+        first.runtime.commit_registration().expect("commit first");
+        assert!(second.runtime.commit_registration().is_err());
+        assert!(
+            !runtime
+                .secret_resolvers()
+                .expect("active")
+                .owns_prefix("test://unique/"),
+            "earlier resolver in the conflicting batch must not be committed"
+        );
+        assert!(
+            runtime.get_flag("staged-flag").is_none(),
+            "staged flag must not be committed when resolver batch conflicts"
+        );
     }
 }
 

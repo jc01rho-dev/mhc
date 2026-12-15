@@ -46,6 +46,9 @@ pub const STABLE_LAST_RESORT_CONTEXT_WINDOW: u64 = 196_608;
 pub const STABLE_LAST_RESORT_MAX_TOKENS: u64 = 65_536;
 
 pub const MAX_TOKENS_CEIL: u64 = 250_000;
+/// Owner, 2026-12-15: every Gemini model is capped at a 205k context window, matching the OmOMeow
+/// registry and omo-cpa PR #14.
+pub const GEMINI_CONTEXT_CAP: u64 = 205_000;
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 8_192;
 pub const DEFAULT_MAX_TOKENS: u64 = 4_096;
 pub const DEFAULT_MAX_TOKENS_FOR_DEFAULT_CONTEXT: u64 = 2_048;
@@ -896,6 +899,9 @@ pub fn to_provider_model(
         stats.defaulted_context += 1;
     }
     context_window = context_window.min(CONTEXT_WINDOW_CEIL);
+    if model.id.to_lowercase().starts_with("gemini") {
+        context_window = context_window.min(GEMINI_CONTEXT_CAP);
+    }
 
     let reported_max = curated_entry
         .map(|(_, curated_max)| curated_max)
@@ -1283,6 +1289,29 @@ mod tests {
         assert_eq!(gpt.max_tokens, DEFAULT_MAX_TOKENS_FOR_DEFAULT_CONTEXT);
         assert_eq!(tiered.stats.defaulted_context, 2);
         assert!(gpt.thinking_level_map.is_some());
+    }
+
+    #[test]
+    fn a_gemini_model_is_capped_at_205k_and_others_are_untouched() {
+        let mut neon = catalog(&[("gemini-4-neon-xhigh", Some("1048576"))]).remove(0);
+        neon.max_tokens = Some(250_000);
+        let pro = catalog(&[("gemini-3.1-pro", Some("200000"))]).remove(0);
+        let gpt = catalog(&[("gpt-5.6-sol", Some("1048576"))]).remove(0);
+        let tiered = build_provider_registration(&data(vec![neon, pro, gpt]));
+        let window = |id: &str| {
+            tiered
+                .primary_models
+                .iter()
+                .chain(tiered.last_models.iter())
+                .find(|model| model.id == id)
+                .map(|model| (model.context_window, model.max_tokens))
+                .expect("model")
+        };
+        let (neon_window, neon_max) = window("gemini-4-neon-xhigh");
+        assert_eq!(neon_window, GEMINI_CONTEXT_CAP);
+        assert!(neon_max < GEMINI_CONTEXT_CAP);
+        assert_eq!(window("gemini-3.1-pro").0, 200_000);
+        assert_eq!(window("gpt-5.6-sol").0, 1_048_576);
     }
 
     #[test]

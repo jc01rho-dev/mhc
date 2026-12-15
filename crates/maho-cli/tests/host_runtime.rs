@@ -1097,6 +1097,12 @@ mod supervisor_policy {
     // test-thread stack, so a small change elsewhere in the tree tips it into a stack overflow; the
     // assertion is unchanged, the child just gets room.
 
+    /// Stack the probe's test thread gets. The mount chain in a policy probe runs close to the
+    /// default test-thread stack, so a small change elsewhere in the tree tips it into a stack
+    /// overflow; the assertion is unchanged, the child just gets room.
+    const PROBE_STACK_ENV: &str = "RUST_MIN_STACK";
+    const PROBE_STACK_BYTES: &str = "16777216";
+
     /// The mount reads the process env and cwd (HOME, `~/.omo` config, the memory root, agent dir), so
     /// each policy probe runs as an `#[ignore]` test of this binary in a child process with a cleared
     /// environment, an isolated HOME whose `~/.omo/omo.json` pins memory on, and the fixture project as

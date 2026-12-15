@@ -35,6 +35,7 @@ pub fn build_provider(
         provider.client_id = oauth.client_id.clone();
         provider.client_secret = oauth.client_secret.clone();
         provider.client_metadata_url = oauth.client_metadata_url.clone();
+        provider.auth_server_metadata_url = oauth.auth_server_metadata_url.clone();
         provider.client_registration = oauth.client_registration;
         provider.client_name = oauth.client_name.clone();
         provider.scopes = oauth.scopes.clone();

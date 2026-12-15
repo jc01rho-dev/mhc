@@ -140,6 +140,9 @@ pub struct McpService {
     /// The published skill-reveal snapshot (upstream `getTierBSearchable` + `activateSkillMcpTools`), read by
     /// the input/read reveal hooks without taking this service's mutex.
     skill_reveal_access: crate::skill_reveal::SkillRevealHandle,
+    /// The published prompt-server snapshot (upstream `getMcpPromptServers`), read by the prompt-command
+    /// registrar after each catalog generation without taking this service's mutex.
+    prompt_servers_access: crate::prompts::PromptServersHandle,
     /// Upstream `#serverStateListeners`: every server connection's state transitions (senpi#8310).
     server_state_listeners: ServerStateListeners,
 }
@@ -433,6 +436,7 @@ impl McpService {
             binding: Arc::default(),
             registration_events: tokio::sync::watch::Sender::new(0),
             skill_reveal_access: Arc::default(),
+            prompt_servers_access: Arc::default(),
             server_state_listeners: Arc::default(),
         }
     }
@@ -1279,10 +1283,25 @@ impl McpService {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
+        // Upstream `getMcpPromptServers` reads `binding.registration.promptServers`; publish the same field for
+        // the registrar, which re-runs on every generation without taking this mutex.
+        *self
+            .prompt_servers_access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self
+            .registration
+            .as_ref()
+            .map(|registration| registration.prompt_servers.clone())
+            .unwrap_or_default();
         // Upstream `for (const listener of this.#registrationListeners) listener()`.
         self.registration_events
             .send_modify(|generation| *generation += 1);
         Ok(())
+    }
+    /// The published prompt-server snapshot (upstream `getMcpPromptServers`), read by the prompt-command
+    /// registrar so a prompt that arrives in a later catalog generation still becomes a command (senpi#7249).
+    pub fn prompt_servers_access(&self) -> crate::prompts::PromptServersHandle {
+        self.prompt_servers_access.clone()
     }
     /// Upstream `onMcpRegistrationChanged`: a receiver whose `changed()` fires after each completed
     /// catalog registration. Dropping it is the unsubscribe.
@@ -1950,6 +1969,10 @@ impl McpService {
             .skill_reveal_access
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .prompt_servers_access
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Vec::new();
         self.tier_b_registry = Default::default();
         self.native_tool_search_gate.publish(None);
         self.registration_inputs = None;

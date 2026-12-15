@@ -59,8 +59,17 @@ pub fn build_rpc_commands(
         }))
         .collect()
 }
+/// A fixed-size SHA-256 digest of a JSON-serializable value (senpi#7772 `contentDigest`), for state kept only to
+/// tell whether the value changed: the serialized value itself would cost its whole size for as long as the
+/// comparison is wanted.
+pub fn content_digest(value: &impl Serialize) -> Result<String, serde_json::Error> {
+    use sha2::Digest;
+    Ok(hex::encode(sha2::Sha256::digest(serde_json::to_vec(
+        value,
+    )?)))
+}
 pub fn rpc_command_list_digest(commands: &[RpcSlashCommand]) -> Result<String, serde_json::Error> {
-    serde_json::to_string(commands)
+    content_digest(&commands)
 }
 pub fn registered_extension_commands(
     commands: &[maho_ext_api::ResolvedCommand],
@@ -184,6 +193,25 @@ mod tests {
             .unwrap(),
             None
         );
+    }
+    /// senpi#7772 (rpc-commands-changed.test.ts): the digest has the same size however large the command list is.
+    #[test]
+    fn keeps_a_digest_of_the_same_size_however_large_the_command_list_is() {
+        let commands_of = |count: usize| {
+            let inputs = (0..count)
+                .map(|index| RpcCommandInput {
+                    name: format!("command-{index}"),
+                    description: Some("d".repeat(200)),
+                    source_info: json!({"source":"test"}),
+                })
+                .collect::<Vec<_>>();
+            build_rpc_commands(&inputs, &[], &[])
+        };
+        let one = rpc_command_list_digest(&commands_of(1)).unwrap();
+        let many = rpc_command_list_digest(&commands_of(400)).unwrap();
+        assert_eq!(many.len(), one.len());
+        assert_ne!(many, one);
+        assert_eq!(rpc_command_list_digest(&commands_of(400)).unwrap(), many);
     }
     #[test]
     fn changed_surface_emits_new_snapshot() {

@@ -62,6 +62,9 @@ pub const GRANT_SELECT_CAPABILITY: &str = "grant_select";
 pub const OBSERVE_READS_CAPABILITY: &str = "observe_reads";
 /// `get_entries` accepts `before` and `tail` and answers `next_before` (senpi#4267).
 pub const ENTRIES_TAIL_CAPABILITY: &str = "entries_tail";
+/// Session state (`get_state`, `open_session.state`, `get_snapshot.state`) carries the effective
+/// `streamStartTimeoutMs`; 0 means the guard is off (senpi#7889).
+pub const STREAM_START_TIMEOUT_STATE_CAPABILITY: &str = "stream_start_timeout_state";
 /// A terminal control endpoint serves the host's observe-and-drive command set (senpi#4267).
 pub const TUI_OBSERVER_CAPABILITY: &str = "tui_observer";
 /// `get_snapshot` answers state and history captured together with a `snapshot_marker` cursor.

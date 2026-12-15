@@ -591,6 +591,7 @@ async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
                 callback_port: None,
                 scopes: None,
                 client_metadata_url: None,
+                auth_server_metadata_url: None,
                 flow: None,
             }),
             lifecycle: Some(maho_ext_api::McpLifecycle::Lazy),

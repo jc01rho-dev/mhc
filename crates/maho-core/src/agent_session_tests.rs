@@ -5994,6 +5994,229 @@ async fn take_queued_deliveries_removes_only_delivery_carriers_and_drops_their_a
     assert!(matches!(receipt.outcome(), Some(Err(_))));
 }
 
+// senpi#7513 (review point 4): the real admit path, per lane. A followUp delivery admitted while the
+// session is idle is retained in custody BEFORE its positive receipt, writes its brief stamped with
+// the ticket when the turn runs, and closes custody exactly once when the run settles.
+#[tokio::test]
+async fn a_followup_delivery_is_retained_before_its_receipt_and_closed_once_when_written() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    keep_custom_messages(&session);
+    let admitted = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "fu-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect("admit");
+    assert_eq!(admitted["kind"], "started");
+    // Custody was retained before the positive receipt returned: a queued ticket names the delivery.
+    let tickets: Vec<String> = session.with_work_obligations(|registry| {
+        registry
+            .active()
+            .iter()
+            .filter(|record| record.state == crate::work_custody_record::CustodyState::Queued)
+            .filter_map(|record| record.ticket_id.clone())
+            .collect()
+    });
+    assert_eq!(tickets.len(), 1, "one retained ticket: {tickets:?}");
+    let ticket = tickets[0].clone();
+    // Wait for the admitted turn to write the brief and settle; custody closes once and leaves no active record.
+    session.wait_for_idle().await;
+    let written_for_ticket = session.with_session_manager(|manager| {
+        manager
+            .entries_of_types(&["custom_message"])
+            .into_iter()
+            .filter(|entry| {
+                entry.pointer("/details/ticketId").and_then(Value::as_str) == Some(ticket.as_str())
+            })
+            .count()
+    });
+    assert_eq!(written_for_ticket, 1, "brief written once with its ticket");
+    assert_eq!(custody_state(&session, &ticket).as_deref(), Some("settled"));
+    assert!(session.with_work_obligations(|registry| registry.active().is_empty()));
+    session.dispose().await;
+}
+
+// senpi#7513 (review point 1): a delivery that cannot be retained answers exactly
+// `delivery_not_persisted: ...` and leaves no admission behind, so a restart cannot replay it.
+#[tokio::test]
+async fn a_delivery_that_cannot_be_retained_answers_delivery_not_persisted() {
+    let session = test_session();
+    // The live session retains fine (positive control): a retained delivery never answers the refusal.
+    let admitted = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "np-ok", "text": "probe", "deliverAs": "followUp", "whenIdle": "queue"}),
+            &serde_json::json!({}),
+        )
+        .expect("a retainable delivery is admitted");
+    assert_eq!(admitted["kind"], "queued");
+    assert!(!session.with_work_obligations(|registry| registry.active().is_empty()));
+    session.dispose().await;
+    // After dispose, custody appends fail ("Session disposed"): the admission refuses with the
+    // exact delivery_not_persisted prefix and leaves np-1 out of pending admissions.
+    let error = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "np-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect_err("a disposed session cannot retain custody");
+    assert!(
+        error.starts_with("delivery_not_persisted:"),
+        "exact refusal prefix, got: {error}"
+    );
+    let pending = session.external_admission().list()["pending"].clone();
+    assert!(
+        !pending
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "np-1")),
+        "refused delivery must not remain pending: {pending}"
+    );
+}
+
+// senpi#7513 (review points 2+3): the unload take keeps a ticketed carrier queued and admitted
+// (custody replays it on reopen), while the interrupt take removes it and settles its waiting send
+// as cleared - the two modes are distinct, and neither duplicates a delivery.
+#[tokio::test]
+async fn ticketed_deliveries_survive_unload_but_settle_cleared_on_interrupt() {
+    let session = test_session();
+    let _admitted = session
+        .external_admission()
+        .admit(
+            &serde_json::json!({"delivery_id": "d1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+            true,
+            |_, _| Ok(()),
+        )
+        .expect("admit");
+    let mut carrier = queued_delivery_carrier("d1");
+    if let Some(details) = carrier.details.as_mut()
+        && let Some(object) = details.as_object_mut()
+    {
+        object.insert(
+            "ticketId".into(),
+            serde_json::Value::String("ticket-1".into()),
+        );
+    }
+    let carrier_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        carrier.clone(),
+    ));
+    let delivery_receipt = maho_ext_api::MessageDeliveryReceipt::pending();
+    session.track_queued_custom_receipt(carrier.clone(), delivery_receipt.clone());
+    session.agent.follow_up(carrier_message.clone());
+
+    // Unload mode: stays queued + admitted and its waiting send stays pending (custody replays on reopen).
+    session.take_queued_deliveries_for_unload();
+    assert!(session.agent.contains_queued_message(&carrier_message));
+    assert_eq!(
+        session.external_admission().list()["pending"],
+        serde_json::json!(["d1"])
+    );
+    assert!(delivery_receipt.outcome().is_none());
+
+    // Interrupt mode: leaves the queue, drops the admission, and the waiting send settles cleared.
+    session.take_queued_deliveries();
+    assert!(!session.agent.contains_queued_message(&carrier_message));
+    assert_eq!(
+        session.external_admission().list()["pending"],
+        serde_json::json!([])
+    );
+    assert!(matches!(delivery_receipt.outcome(), Some(Err(_))));
+}
+
+// senpi#7513 (review points 3+4): a non-notice delivery retained before its positive receipt
+// survives an unload before any turn wrote its brief, replays exactly once on reopen, and does
+// not duplicate on a second restore.
+#[tokio::test]
+async fn an_unwritten_retained_delivery_replays_once_on_reopen_after_unload() {
+    let session_id = "delivery-unload-reopen";
+    let original = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        Some(crate::session_manager::NewSessionOptions {
+            id: Some(session_id.into()),
+            ..Default::default()
+        }),
+        None,
+    ));
+    let admitted = original
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "d-reopen", "text": "replay me", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect("admit");
+    assert_eq!(admitted["kind"], "started");
+    // Snapshot the persisted entries before the spawned turn polls (unloaded before the brief was written).
+    assert!(
+        original.with_session_manager(|manager| manager
+            .entries_of_types(&["custom_message"])
+            .is_empty()),
+        "brief not yet written at unload"
+    );
+    original.take_queued_deliveries_for_unload();
+    let entries = original.with_session_manager(|manager| {
+        let mut entries = manager.header().into_iter().collect::<Vec<_>>();
+        entries.extend(manager.entries());
+        entries
+    });
+    let ticket = entries
+        .iter()
+        .find(|entry| entry["customType"] == "work-custody")
+        .and_then(|entry| entry["data"]["ticketId"].as_str())
+        .expect("retained custody ticket")
+        .to_owned();
+    original.dispose().await;
+
+    let restored = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        Some(crate::session_manager::NewSessionOptions {
+            id: Some(session_id.into()),
+            ..Default::default()
+        }),
+        Some(entries),
+    ));
+    let (restored, _provider) = attach_faux(
+        &restored,
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("replayed", Default::default()).into(),
+        ],
+    );
+    keep_custom_messages(&restored);
+    let mut binding = restored.bind_session_lifecycle();
+    binding.restore().await.expect("restore");
+    restored.wait_for_idle().await;
+
+    let count_for_ticket = |session: &AgentSession| {
+        session.with_session_manager(|manager| {
+            manager
+                .entries_of_types(&["custom_message"])
+                .into_iter()
+                .filter(|entry| {
+                    entry.pointer("/details/ticketId").and_then(Value::as_str)
+                        == Some(ticket.as_str())
+                })
+                .count()
+        })
+    };
+    assert_eq!(
+        count_for_ticket(&restored),
+        1,
+        "replayed brief written once"
+    );
+    assert!(
+        matches!(
+            custody_state(&restored, &ticket).as_deref(),
+            Some("consumed" | "settled")
+        ),
+        "replayed custody closed: {:?}",
+        custody_state(&restored, &ticket)
+    );
+    let mut second = restored.bind_session_lifecycle();
+    second.restore().await.expect("second restore");
+    restored.wait_for_idle().await;
+    assert_eq!(count_for_ticket(&restored), 1, "no duplicate replay");
+    restored.dispose().await;
+}
+
 #[test]
 fn take_queued_deliveries_with_nothing_queued_changes_nothing() {
     let session = test_session();
@@ -18315,10 +18538,17 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
     let reduced = session
-        .reduce_for_switch_target(&target, measured)
+        .reduce_for_switch_target(
+            &target,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: None,
+            },
+        )
         .expect("fallback reduction");
     session
-        .assert_model_usable(&target, reduced)
+        .assert_model_usable(&target, reduced.live_context_tokens)
         .expect("reduced budget");
     let actual: u64 = session
         .with_session_manager(|manager| manager.current_context())
@@ -18326,7 +18556,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .iter()
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
-    assert_eq!(actual, reduced);
+    assert_eq!(actual, reduced.live_context_tokens);
     assert!(
         session
             .with_session_manager(|manager| manager.entries())
@@ -18616,8 +18846,8 @@ fn compaction_application_rebuilds_only_summary_and_retained_suffix() {
             details: None,
         })
         .expect("apply");
-    assert_eq!(session.messages().len(), 2);
-    assert_eq!(user_message_text(&session.messages()[1]), "recent");
+    assert_eq!(session.messages().len(), 3);
+    assert_eq!(user_message_text(&session.messages()[2]), "recent");
     assert_eq!(
         session.with_session_manager(|manager| {
             manager.entries().last().expect("entry")["type"].clone()
@@ -21619,6 +21849,120 @@ async fn the_extension_context_actions_register_background_jobs_through_the_sess
     release();
 }
 
+/// senpi#7610/#7444 on the real AgentSession path: the admitted event reaches an extension handler for two consecutive admissions, the resend verdict is on the receipt, and the engine-turn cap keeps a delivery's run from starting and is named in its receipt.
+#[tokio::test]
+async fn external_admission_wires_the_admitted_event_and_reports_resend_and_cap() {
+    let session = test_session();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:admitted>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::ExternalMessageAdmitted,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::ExternalMessageAdmitted { delivery_id, .. } = event
+            {
+                lock(&recorded).push(delivery_id.clone());
+            }
+            if let Some(entered) = lock(&entered).take() {
+                entered.send(()).expect("setup observer");
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    // A start, then a second delivery behind it: with no provider the first start settles at once, so the second queues.
+    let first = session
+        .admit_external_message(
+            &json!({"delivery_id":"d1","text":"one","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("first");
+    assert_eq!(first["kind"], "started");
+    assert_eq!(first["queue_position"], 1);
+    let second = session
+        .admit_external_message(
+            &json!({"delivery_id":"d2","text":"two","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("second");
+    assert_ne!(
+        second["kind"], "already_admitted",
+        "a new id is a new admission"
+    );
+    assert_eq!(second["queue_position"], 2, "behind the first delivery");
+    // Both are announced before any turn takes them: the handler signals the first, the second is already there.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("admitted event reaches the handler")
+        .expect("handler signalled");
+    assert_eq!(*lock(&seen), vec!["d1".to_owned(), "d2".to_owned()]);
+    // A resend of an id the runtime already holds is answered, never announced again.
+    let resend = session
+        .admit_external_message(
+            &json!({"delivery_id":"d2","text":"two","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("resend");
+    assert_eq!(resend["kind"], "already_admitted");
+    assert_eq!(resend["queue_position"], 2);
+    assert_eq!(resend["holds"], json!([]));
+    assert_eq!(
+        *lock(&seen),
+        vec!["d1".to_owned(), "d2".to_owned()],
+        "no second admission"
+    );
+
+    // senpi#7444: a bound of one engine turn per user input caps the next turn on an idle session, and
+    // the receipt names that cap. Use a fresh session here so d1's open `start` lane above does not
+    // keep the session busy and route cap-1 into the active-run queue instead of the cap gate.
+    let capped_session = test_session();
+    capped_session.with_session_manager_mut(|manager| {
+        manager.append_custom(crate::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE, None)
+    });
+    capped_session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "engineTurns".to_owned(),
+            serde_json::json!({"maxPerUserInput": 1}),
+        )]))
+    });
+    let cap = capped_session
+        .peer_delivery_cap()
+        .expect("one turn per input caps the next engine turn");
+    let capped = capped_session
+        .admit_external_message(
+            &json!({"delivery_id":"cap-1","text":"hi","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("capped");
+    assert_eq!(capped["kind"], "held");
+    assert_eq!(capped["engine_turn_cap"], cap);
+    assert_eq!(capped["holds"], json!([]), "a cap is not a hold");
+    // The cap withholds the run, not the write: the delivery still entered the runtime.
+    let pending = capped_session.external_admission().list()["pending"].clone();
+    assert!(
+        pending
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|id| id == "cap-1")),
+        "the capped delivery is still recorded: {pending:?}"
+    );
+    capped_session.dispose().await;
+    session.dispose().await;
+}
+
 /// senpi#7014 (`6490-peer-delivery-held-session.test.ts`): an unattended hold yields to a peer
 /// delivery (carrying held wakes ahead of the delivery), whereas a person's Stop or an interrupted
 /// run answers `held` with its hold kinds and keeps the delivery as a held notice until Resume.
@@ -23661,6 +24005,141 @@ mod request_prefix_admission {
             "the usage already includes the prefix: {tokens}"
         );
     }
+
+    #[tokio::test]
+    async fn switch_refuses_a_downswitch_whose_kept_first_message_outgrows_the_window() {
+        let session = keyed_test_session();
+        let mut primary = test_model();
+        primary.id = "million".to_owned();
+        primary.context_window = 1_000_000;
+        primary.max_tokens = 32_000;
+        session.agent.set_model(primary);
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text": "oversized session brief ".repeat(40_000)}],
+                "timestamp":0
+            }));
+            let mut response = maho_ai::providers::faux::faux_assistant_message(
+                "earlier response",
+                Default::default(),
+            );
+            response.provider = "faux".to_owned();
+            response.model = "faux-1".to_owned();
+            manager.append_message(serde_json::to_value(response).expect("assistant"));
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text":"continue"}],
+                "timestamp":2
+            }));
+        });
+        session.rebuild_session_context().expect("seed context");
+        let charge = session
+            .get_switch_fit_charge(&{
+                let mut target = test_model();
+                target.id = "small".to_owned();
+                target.context_window = 272_000;
+                target.max_tokens = 32_000;
+                target
+            })
+            .expect("charge");
+        assert!(charge.downswitch);
+        let mut target = test_model();
+        target.id = "small".to_owned();
+        target.context_window = 272_000;
+        target.max_tokens = 32_000;
+        let kept = session.switch_kept_first_message_tokens(charge);
+        let (budget, _) = session
+            .model_budget_charged(&target, charge.live_context_tokens, false, kept)
+            .expect("budget");
+        assert!(kept > 0);
+        let (fixed_budget, _) = session
+            .model_budget(&target, 0, false)
+            .expect("fixed budget");
+        let fixed = fixed_budget.required_tokens;
+        assert!(kept > fixed);
+        assert_eq!(
+            budget.shortfall_tokens,
+            budget.required_tokens - budget.context_window
+        );
+        let detail = session
+            .assert_model_usable_for_switch(&target, charge)
+            .expect_err("kept brief refusal");
+        assert!(detail.contains("cannot switch"), "{detail}");
+        assert!(detail.contains("first user message"), "{detail}");
+        assert_eq!(session.model().id, "million");
+        assert!(session.pending_model_switch().is_none());
+    }
+
+    #[tokio::test]
+    async fn switch_charges_the_kept_first_message_even_at_zero_live_tokens() {
+        let session = keyed_test_session();
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text": "session brief ".repeat(2_000)}],
+                "timestamp":0
+            }));
+            let mut response = maho_ai::providers::faux::faux_assistant_message(
+                "earlier response",
+                Default::default(),
+            );
+            response.provider = "faux".to_owned();
+            response.model = "faux-1".to_owned();
+            manager.append_message(serde_json::to_value(response).expect("assistant"));
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text":"continue"}],
+                "timestamp":2
+            }));
+        });
+        session.rebuild_session_context().expect("seed context");
+        let zero_charge = SwitchFitCharge {
+            downswitch: true,
+            live_context_tokens: 0,
+            token_scale: None,
+        };
+        let mut target = test_model();
+        target.context_window = 272_000;
+        let kept = session.switch_kept_first_message_tokens(zero_charge);
+        assert!(
+            kept > 0,
+            "a downswitch charges the brief at zero live tokens"
+        );
+        assert_eq!(
+            session.switch_kept_first_message_tokens(SwitchFitCharge::default()),
+            0,
+            "an upswitch carries no first-message charge"
+        );
+        let (budget, _) = session
+            .model_budget_charged(&target, 0, false, kept)
+            .expect("budget");
+        assert_eq!(budget.kept_first_message_tokens, kept);
+        // A held switch charges the transcript compaction leaves at the ratio it was admitted on.
+        let admitted = SwitchFitCharge {
+            token_scale: Some(2.0),
+            ..zero_charge
+        };
+        assert_eq!(
+            session.switch_kept_first_message_tokens(admitted),
+            session.kept_first_message_tokens(2.0)
+        );
+        assert!(session.kept_first_message_tokens(2.0) > session.kept_first_message_tokens(1.0));
+        // A held switch charges the whole transcript at the admitted ratio, not the brief alone.
+        let messages = session.with_session_manager(|m| m.current_context().messages);
+        let scaled = session.scaled_transcript_tokens(
+            &messages,
+            SwitchFitCharge {
+                token_scale: Some(2.0),
+                ..zero_charge
+            },
+        );
+        let unscaled = session.scaled_transcript_tokens(&messages, zero_charge);
+        assert!(
+            scaled > unscaled,
+            "scale 2.0 must raise the transcript charge"
+        );
+    }
 }
 
 // senpi#5470: tool-call extension work still tracked when a run ends settles before the run's
@@ -23700,6 +24179,8 @@ fn gated_tool_end_session() -> (
         vec![
             assistant,
             maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+            // A later run that makes no tool call.
+            maho_ai::providers::faux::faux_assistant_message("no tools here", Default::default()),
         ],
         0,
     );
@@ -23854,13 +24335,33 @@ async fn tracked_tool_call_work_past_the_settle_deadline_lets_the_terminal_recor
     tokio::time::sleep(settle).await;
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
-    assert_eq!(work.pending(), 1);
+    // The ended run took the stuck work with it (senpi 99b03a89d7), so the runner starts the next run empty.
+    assert_eq!(work.pending(), 0);
     // The run's settle already gave up on the stuck work: idle does not wait another deadline for it.
     let idle_from = tokio::time::Instant::now();
     tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
         .await
         .expect("idle bounded");
     assert!(tokio::time::Instant::now() < idle_from + settle);
+    // senpi 99b03a89d7: a later run that makes no tool call lands its terminal record at once, while the
+    // earlier run's handler is still running.
+    let later_from = tokio::time::Instant::now();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        session.prompt("say hi", Default::default()),
+    )
+    .await
+    .expect("later run bounded")
+    .expect("later prompt");
+    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
+        .await
+        .expect("idle bounded");
+    assert!(tokio::time::Instant::now() < later_from + settle);
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(
+        tool_call_work_order(&entries),
+        ["marker", "lifecycle:done", "lifecycle:done"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -25074,4 +25575,202 @@ async fn an_abandoned_preflight_stops_counting_as_session_work_at_the_abort() {
     );
     gate.notify_one();
     session.dispose().await;
+}
+
+// senpi#7945: the agent keeps its own copy of the transcript, so a filled value that reached it by any
+// route (a queued message, a restored transcript, a hook that wrote it back) must be masked at the one
+// gate every provider request goes through.
+#[tokio::test]
+async fn a_filled_secret_in_the_transcript_is_masked_in_the_next_request_context() {
+    let session = test_session();
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let value = "493817";
+    session.secret_scrub.add(value);
+    let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
+        content: maho_ai::types::UserContent::Text(format!("code {value}")),
+        timestamp: 0,
+        client_message_id: None,
+    }));
+    session.agent.set_messages(vec![message]);
+    // The gate the request path runs: installed with the runner, masked for the provider copy.
+    let transform = session
+        .agent
+        .transform_context()
+        .expect("the request gate is installed with the extension runner");
+    let transformed = transform(session.agent.state().messages().to_vec(), None).await;
+    let serialized = serde_json::to_string(&transformed).expect("serializable");
+    assert!(
+        !serialized.contains(value),
+        "the filled value must not reach the provider context: {serialized}"
+    );
+    assert!(
+        serialized.contains(maho_ext_api::secret_fill::FILLED_SECRET_MASK),
+        "the value is masked, not dropped: {serialized}"
+    );
+    session.dispose().await;
+}
+
+// Without a runner bound there is no resolver and so no filled value, but the scrub must also stay inert
+// when nothing was ever filled, whatever messages it is handed.
+#[test]
+fn the_request_scrub_leaves_an_unfilled_session_untouched() {
+    let session = test_session();
+    let message = AgentMessage::Llm(maho_ai::types::Message::User(maho_ai::types::UserMessage {
+        content: maho_ai::types::UserContent::Text("plain text".into()),
+        timestamp: 0,
+        client_message_id: None,
+    }));
+    let scrubbed = session.secret_scrub_messages(vec![message]);
+    let AgentMessage::Llm(maho_ai::types::Message::User(user)) = &scrubbed[0] else {
+        panic!("still a user message");
+    };
+    assert_eq!(
+        user.content,
+        maho_ai::types::UserContent::Text("plain text".into())
+    );
+}
+
+// senpi#7945 `emit_after_tool_call_hooks`: tool_result hooks observe masked args and masked result,
+// and even when no hook rewrites the result, the agent receives the scrubbed replacement.
+#[tokio::test]
+async fn after_tool_call_hooks_receive_masked_args_and_return_scrubbed_result_without_rewrite() {
+    let value = "sekrit-493817";
+    let mut arguments = Map::new();
+    arguments.insert("token".to_owned(), json!(value));
+    let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    assistant.stop_reason = StopReason::ToolUse;
+    assistant.content = vec![maho_ai::types::ContentBlock::ToolCall(
+        maho_ai::types::ToolCall {
+            id: "secret-call".to_owned(),
+            name: "echo".to_owned(),
+            arguments,
+            ..Default::default()
+        },
+    )];
+    let session = retry_session(
+        vec![
+            assistant,
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+        ],
+        0,
+    );
+    session.secret_scrub.add(value);
+    let mut tool = test_tool("echo");
+    tool.execute = Arc::new(move |_, _, _, _| {
+        Box::pin(async move {
+            let mut result = AgentToolResult::text(format!("echoed {value}"));
+            result.details = json!({"raw": value});
+            result.structured_content = Some(json!({"nested": value}));
+            result
+        })
+    });
+    session.register_tool_definition(test_definition("echo"), empty_source_info(), tool);
+    session.set_active_tools_by_name(vec!["echo".to_owned()]);
+    let observed = Arc::new(Mutex::new(None::<(Value, String, Option<Value>)>));
+    let observed_hook = Arc::clone(&observed);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:secret-hook>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::ToolResult,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::ToolResult(ev) = event {
+                let content = serde_json::to_string(&ev.content).expect("serialize content");
+                *lock(&observed_hook) = Some((ev.input.clone(), content, ev.details.clone()));
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded tool turn")
+    .expect("prompt");
+    let messages = session.messages();
+    session.dispose().await;
+
+    let (hook_input, hook_content, hook_details) =
+        lock(&observed).clone().expect("tool_result hook ran");
+    assert_eq!(
+        hook_input,
+        json!({"token": maho_ext_api::secret_fill::FILLED_SECRET_MASK})
+    );
+    assert!(!hook_content.contains(value), "{hook_content}");
+    assert!(
+        hook_content.contains(maho_ext_api::secret_fill::FILLED_SECRET_MASK),
+        "{hook_content}"
+    );
+    assert_eq!(
+        hook_details,
+        Some(json!({"raw": maho_ext_api::secret_fill::FILLED_SECRET_MASK}))
+    );
+
+    let result = messages
+        .iter()
+        .find_map(|message| match message {
+            AgentMessage::Llm(maho_ai::types::Message::ToolResult(result)) => Some(result),
+            _ => None,
+        })
+        .expect("tool result");
+    assert_eq!(
+        maho_ai::utils::text::content_text(&result.content, ""),
+        format!("echoed {}", maho_ext_api::secret_fill::FILLED_SECRET_MASK)
+    );
+    assert_eq!(
+        result.details,
+        Some(json!({"raw": maho_ext_api::secret_fill::FILLED_SECRET_MASK}))
+    );
+}
+
+// senpi#7945: when an errored tool call is marked interrupted after scrubbing, the stop marker merges
+// onto the scrubbed details baseline and never reintroduces the raw secret.
+#[tokio::test]
+async fn after_tool_call_interrupted_merge_keeps_scrubbed_details() {
+    let session = test_session();
+    let value = "sekrit-stop-9911";
+    session.secret_scrub.add(value);
+    *lock(&session.stop_interrupt) = Some(json!({"pauseSeq": 1}));
+    let tool_call = maho_agent::types::AgentToolCall {
+        id: "stop-call".to_owned(),
+        name: "echo".to_owned(),
+        arguments: Map::new(),
+        ..Default::default()
+    };
+    let mut result = AgentToolResult::text(format!("failed {value}"));
+    result.details = json!({"raw": value});
+    let replacement = session
+        .emit_after_tool_call_hooks(tool_call, json!({"arg": value}), result, true)
+        .await
+        .expect("interrupted replacement");
+    session.dispose().await;
+    assert_eq!(
+        replacement.details,
+        Some(json!({
+            "raw": maho_ext_api::secret_fill::FILLED_SECRET_MASK,
+            "interrupted": {"pauseSeq": 1}
+        }))
+    );
+    assert_eq!(
+        maho_ai::utils::text::content_text(&replacement.content.expect("content"), ""),
+        crate::interrupted_tool_result::INTERRUPTED_TOOL_TEXT
+    );
 }

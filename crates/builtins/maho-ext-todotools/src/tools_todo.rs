@@ -27,6 +27,9 @@ pub trait TodoAccessors: Send + Sync {
     fn handoff_cue_kind(&self) -> maho_ext_prompt_preset::contract::HandoffCueKind {
         maho_ext_prompt_preset::contract::HandoffCueKind::Default
     }
+    /// Records whether a turn or background work is live (senpi#7527, ledger rows 243/244). The default keeps
+    /// implementations that draw no widget from having to answer it.
+    fn set_working(&self, _working: bool, _ctx: &dyn maho_tools::definition::ToolContext) {}
     fn sync_widget(
         &self,
         ctx: &dyn maho_tools::definition::ToolContext,

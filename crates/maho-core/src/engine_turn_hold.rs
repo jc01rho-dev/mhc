@@ -19,7 +19,8 @@ pub const SESSION_NOTICE_ENTRY_TYPE: &str = "session-notice";
 pub const SESSION_NOTICES_CONSUMED_ENTRY_TYPE: &str = "session-notices-consumed";
 pub const PAUSE_NOT_SAVED_NOTICE: &str = "Pause could not be saved; it will not survive a restart.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HoldKind {
     Unattended,
     SessionHold,
@@ -77,12 +78,15 @@ impl HoldReleaseCause {
 /// The `session_hold` key an interrupted run installs on open: a human wait, not a user Stop (senpi#4204).
 pub const INTERRUPTED_RUN_HOLD_KEY: &str = "interrupted-run";
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionHold {
     pub kind: HoldKind,
     pub key: String,
     pub since: String,
+    #[serde(default)]
     pub data: Option<Value>,
+    #[serde(default)]
     pub source_counts: BTreeMap<String, usize>,
 }
 
@@ -370,6 +374,11 @@ impl EngineTurnHold {
 
     pub fn notice_count(&self) -> usize {
         self.notices.notice_count()
+    }
+
+    /// senpi `peerDeliveryIds`: the distinct peer deliveries held now, oldest first (senpi#7588).
+    pub fn peer_delivery_ids(&self) -> Vec<String> {
+        self.notices.peer_delivery_ids()
     }
 
     pub fn holds(&self) -> Vec<SessionHold> {

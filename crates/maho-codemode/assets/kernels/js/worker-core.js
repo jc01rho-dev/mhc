@@ -7,6 +7,7 @@ import { formatValueRepr } from "./value-repr.js";
 import { createHeapProbe } from "./worker-heap.js";
 import { readProcessFootprint } from "./process-footprint.js";
 import { installKernelWebView } from "./worker-webview.js";
+import { installSecretResolverHook } from "./worker-secret-fill.js";
 import { captureGlobalBaseline, REPORTED_GLOBAL_NAMES, userGlobalNames } from "./worker-global-sizes.js";
 
 // Mirrors INTERRUPT_ACK_OP and CHILD_LIFECYCLE_OP in src/bridge/reserved.ts (this worker file cannot import TypeScript).
@@ -132,6 +133,7 @@ export function createWorkerCore(transport, options) {
 		if (message.type === "init") {
 			applySessionEnvironment(message.sessionEnv);
 			installKernelWebView(requestWebViewPort);
+			installSecretResolverHook(callTool);
 			runtime = new JsWorkerRuntime({
 				cwd: options.cwd,
 				parallelPoolWidth: options.parallelPoolWidth,
