@@ -440,6 +440,8 @@ async fn list_exits_1_on_a_config_load_failure_in_plain_mode() {
 #[tokio::test]
 async fn list_reports_a_disabled_server_without_connecting_it() {
     let root = tempfile::tempdir().unwrap();
+    let cli = Cli::new(root.path());
+    let missing = missing_server_command();
     cli.write_global(serde_json::json!({"off": {"command": missing[0], "enabled": false}}));
 
     let code = cli.run(&["list"]).await;
