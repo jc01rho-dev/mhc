@@ -1793,8 +1793,9 @@ mod tests {
     async fn a_scoped_worker_replay_reaches_only_its_attaching_connection_with_session_id() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         let mut fanout = SessionEventFanout::default();
-        let (w1, mut r1) = tokio::io::duplex(4096);
-        let (w2, r2) = tokio::io::duplex(4096);
+        let (w1, r1) = tokio::io::duplex(4096);
+        let (w2, mut r2) = tokio::io::duplex(4096);
+        let mut r1 = BufReader::new(r1);
         fanout.register("owner", test_actor(w1));
         fanout.register("other", test_actor(w2));
         fanout.attach("owner", "s1", 0.0).unwrap();
@@ -1833,14 +1834,13 @@ mod tests {
         );
         // The same record delivered untargeted (the pre-fix classification) would have broadcast;
         // pin that the targeted classification is what scopes it.
-        let mut fanout = SessionEventFanout::default();
+        let fanout = SessionEventFanout::default();
         assert_eq!(
             fanout
                 .targets
                 .targets("s1", Some("owner"), true, false, Some("extension_event")),
             vec![Some("owner".to_owned())]
         );
-        let _reader = BufReader::new(r2);
     }
 
     /// senpi#7212 review (MEDIUM 3): `enqueue_for_attachment` returns `Ok(false)` for an
