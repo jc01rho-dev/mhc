@@ -23,14 +23,8 @@ fn main() {
     // (print/json, PTY shell, tool child paths) as well as the CLI runtime - before any child can
     // spawn, so the central scrub withholds them on every child path, not only SDK-backed ones.
     {
-        let launch_env: std::collections::HashMap<String, String> = std::env::vars_os()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect();
-        if maho_core::engine_only_env::engine_only_env_listed(&launch_env) {
-            maho_process_env::env_scrub::set_engine_only_names(
-                maho_core::engine_only_env::engine_only_env_names(&launch_env),
-            );
-        }
+        let (names, active) = maho_core::engine_only_env::launch_engine_only_env();
+        maho_process_env::env_scrub::set_engine_only_env(names, active);
     }
     // senpi#4170: the cwd guard comes first, as in senpi's entries. The kill guard, the memory hook and an internal role
     // all run before `run()`, and a deleted working directory must be recovered before any of them reads it.
