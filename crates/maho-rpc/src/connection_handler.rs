@@ -2866,7 +2866,8 @@ impl RpcConnectionHandler {
             )
             .await;
         let loaded_surfaces_task = tokio::spawn(async move {
-            let mut fingerprint = None::<serde_json::Value>;
+            // senpi#7772 `loadedSurfacesFingerprint`: a SHA-256 digest, not the serialized inventory.
+            let mut fingerprint = None::<String>;
             while let Some(snapshot) = inventory_rx.recv().await {
                 let Some(session) = inventory_session() else {
                     break;
@@ -2881,7 +2882,11 @@ impl RpcConnectionHandler {
                 }).collect::<Vec<_>>();
                 let value = serde_json::json!({"extensions":extensions,"mcpServers":mcp_servers});
                 let skills = session.loaded_skills().unwrap_or_default().skills.into_iter().map(|skill| serde_json::json!({"name":skill.name,"path":skill.file_path,"sourceInfo":skill.source_info,"enabled":!skill.disable_model_invocation})).collect::<Vec<_>>();
-                let current = serde_json::json!({"skills":skills,"extensions":value["extensions"],"mcpServers":value["mcpServers"]});
+                let Ok(current) = crate::rpc_command_surface::content_digest(
+                    &serde_json::json!({"skills":skills,"extensions":value["extensions"],"mcpServers":value["mcpServers"]}),
+                ) else {
+                    continue;
+                };
                 let changed = fingerprint.as_ref().is_some_and(|prior| prior != &current);
                 fingerprint = Some(current);
                 if changed {

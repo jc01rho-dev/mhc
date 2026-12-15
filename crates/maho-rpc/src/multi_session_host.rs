@@ -248,6 +248,8 @@ pub struct HostCore {
     runtime_build_id: std::sync::OnceLock<String>,
     /// Requests in flight that carry no session (an open being admitted): a conditional drain waits for them.
     sessionless_requests: std::sync::atomic::AtomicUsize,
+    /// Requests in flight and whether the writer already took an answer for them (senpi#6545).
+    answered: AnsweredRequests,
     /// senpi `HostCoreGate.answering`: `begin_handover` requests whose answer has not been delivered yet.
     handover_answering: std::sync::atomic::AtomicUsize,
     /// Woken whenever a `begin_handover` answer was delivered.
@@ -454,6 +456,7 @@ impl HostCore {
             public_socket: std::sync::OnceLock::new(),
             runtime_build_id: std::sync::OnceLock::new(),
             sessionless_requests: std::sync::atomic::AtomicUsize::new(0),
+            answered: AnsweredRequests::default(),
             handover_answering: std::sync::atomic::AtomicUsize::new(0),
             handover_answered: tokio::sync::Notify::new(),
             inherited_handover: std::sync::Mutex::new(None),
@@ -1236,6 +1239,10 @@ impl HostCore {
     }
     /// Routes one session record through the fanout (senpi `SessionEventWriter.enqueue`).
     fn route(&self, session_id: &str, owner: Option<&str>, record: serde_json::Value) {
+        // senpi#6545: a session's own answer counts as taken too, so a handler failing after it is not answered twice.
+        if record["type"] == "response" {
+            self.answered.taken(owner, record["id"].as_str());
+        }
         route_session_record(
             &self.fanout,
             &self.default_writer,
@@ -1943,6 +1950,7 @@ impl HostCore {
         let Ok(value) = serde_json::to_value(response) else {
             return;
         };
+        self.answered.taken(connection, response.id.as_deref());
         self.respond_record(
             connection,
             response.session_id.as_deref().unwrap_or(""),
@@ -1960,6 +1968,9 @@ impl HostCore {
         mut value: serde_json::Value,
     ) {
         crate::lifecycle_delivery::observe_lifecycle_delivery(&mut value);
+        if value["type"] == "response" {
+            self.answered.taken(connection, value["id"].as_str());
+        }
         if let Some(connection) = connection {
             match self
                 .fanout
@@ -2065,6 +2076,89 @@ impl HostCore {
         connection: Option<&str>,
         line: &str,
     ) -> Result<(), String> {
+        let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+        let _answer_watch = self.answered.watch(
+            connection,
+            parsed.as_ref().and_then(|value| value["id"].as_str()),
+        );
+        match self.handle_line(connection, line).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // senpi#6545 `answerLine`: the failure is reported on stderr and answered `internal_error` for the
+                // same id, unless that id already had an answer taken for this connection.
+                if connection.is_some() {
+                    eprintln!(
+                        "senpi rpc connection {} failed: {error}",
+                        connection.unwrap_or_default()
+                    );
+                } else {
+                    eprintln!("senpi rpc stdio request failed: {error}");
+                }
+                self.answer_line_failure(connection, line, &error);
+                Ok(())
+            }
+        }
+    }
+    fn answer_line_failure(&self, connection: Option<&str>, line: &str, detail: &str) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        let Some(id) = value["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        // Check-and-claim in one lock: the failure answer takes this id's slot atomically, so a handler answer
+        // cannot slip between the check and the write and duplicate it.
+        if !self.answered.claim_answer(connection, id) {
+            return;
+        }
+        self.respond(
+            connection,
+            &crate::rpc_types::RpcResponse {
+                id: Some(id.to_owned()),
+                record_type: crate::rpc_types::ResponseRecordType::Response,
+                command: value["type"].as_str().unwrap_or_default().to_owned(),
+                session_id: value["sessionId"].as_str().map(str::to_owned),
+                result: crate::rpc_types::RpcResponseResult::Error {
+                    error: "internal_error".to_owned(),
+                    error_code: Some("internal_error".to_owned()),
+                    error_data: Some(serde_json::json!({ "detail": detail })),
+                },
+            },
+        );
+    }
+    /// Test-only commands whose handler really fails, so `handle`'s failure answer is exercised through its own
+    /// entry: one answers its request and then returns `Err`, one returns `Err` without answering.
+    #[cfg(test)]
+    fn injected_line_failure(
+        &self,
+        connection: Option<&str>,
+        value: &serde_json::Value,
+    ) -> Option<Result<(), String>> {
+        match value["type"].as_str()? {
+            "test_answer_then_fail" => {
+                let id = value["id"].as_str().map(str::to_owned);
+                self.success(connection, id, "test_answer_then_fail", None, None);
+                Some(Err("the handler failed after answering".to_owned()))
+            }
+            "test_fail_without_answer" => {
+                Some(Err("the handler failed before answering".to_owned()))
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(test))]
+    fn injected_line_failure(
+        &self,
+        _connection: Option<&str>,
+        _value: &serde_json::Value,
+    ) -> Option<Result<(), String>> {
+        None
+    }
+    async fn handle_line(
+        self: &std::sync::Arc<Self>,
+        connection: Option<&str>,
+        line: &str,
+    ) -> Result<(), String> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             // With presenters enabled a parse error never echoes the (possibly private) body.
             let message = if self.presenters.enabled() {
@@ -2078,6 +2172,9 @@ impl HostCore {
             self.error(connection, None, "parse", message, None);
             return Ok(());
         };
+        if let Some(result) = self.injected_line_failure(connection, &value) {
+            return result;
+        }
         // senpi `writer.handleMcpForm(parsed)`: private records bypass the gate, queues, snapshots and replay.
         if let Some(reply) = self.presenters.handle(&value, connection) {
             self.write_presenter_reply(connection, &reply);
@@ -2426,6 +2523,11 @@ impl HostCore {
                     .into();
                 data["capabilities"] = serde_json::json!(self.advertised_capabilities());
                 data["mode"] = "multi".into();
+                // The asking connection's own id, the value `raisedBy` and effect receipts name it by (senpi#7307);
+                // a caller without a connection (stdio) gets none.
+                if let Some(connection) = connection {
+                    data["connectionId"] = connection.into();
+                }
                 let gate = self.handover.get();
                 crate::host_handover_wire::with_host_identity(
                     &mut data,
@@ -3450,6 +3552,7 @@ impl HostCore {
         }
         Ok(())
     }
+
     async fn session_state(&self, handle: &str) -> serde_json::Value {
         let registry = self.registry.lock().await;
         registry
@@ -7336,6 +7439,84 @@ fn write_presenter_reply(
 /// blocking UI requests go to their requester only; content goes to the connections attached to
 /// the session and is remembered for late joiners; lifecycle records follow their visibility
 /// rule. With no registered connection the record takes the shared stdio lane.
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Which requests in flight already had an answer taken for writing, so the host does not give a request a second
+/// answer when its handler then fails (senpi#6545 `AnsweredRequests`).
+#[derive(Default)]
+pub(crate) struct AnsweredRequests {
+    watching: std::sync::Mutex<Vec<(String, String, bool)>>,
+}
+struct AnsweredWatch<'a> {
+    ledger: &'a AnsweredRequests,
+    connection: String,
+    id: String,
+}
+impl AnsweredRequests {
+    /// Watches one request; a request sent without an id is owed no answer and is not watched.
+    fn watch(&self, connection: Option<&str>, id: Option<&str>) -> Option<AnsweredWatch<'_>> {
+        let id = id?;
+        let connection = connection.unwrap_or_default().to_owned();
+        lock(&self.watching).push((connection.clone(), id.to_owned(), false));
+        Some(AnsweredWatch {
+            ledger: self,
+            connection,
+            id: id.to_owned(),
+        })
+    }
+    /// Whether the watched request already took an answer (asked by the one place that answers a throw).
+    #[cfg(test)]
+    fn answered(&self, watch: &AnsweredWatch<'_>) -> bool {
+        lock(&self.watching)
+            .iter()
+            .any(|(connection, id, answered)| {
+                connection == &watch.connection && id == &watch.id && *answered
+            })
+    }
+    /// Claims `connection`'s answer slot for `id` in the same lock acquisition that checks it: the one place
+    /// that answers a throw takes the slot atomically, so a handler answer racing the failure answer cannot both
+    /// be written. `false` when the slot was already taken.
+    fn claim_answer(&self, connection: Option<&str>, id: &str) -> bool {
+        let connection = connection.unwrap_or_default();
+        let mut watching = lock(&self.watching);
+        for (watched, watched_id, answered) in watching.iter_mut() {
+            if watched.as_str() == connection && watched_id == id {
+                if *answered {
+                    return false;
+                }
+                *answered = true;
+                return true;
+            }
+        }
+        // No watch is live for this id (the caller is outside `handle`'s watch span): nothing was taken, and the
+        // failure answer is the only one, so claim it outright.
+        true
+    }
+    /// `connection` took a `type:"response"` value under `id` for writing.
+    fn taken(&self, connection: Option<&str>, id: Option<&str>) {
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let connection = connection.map(str::to_owned);
+        let mut watching = lock(&self.watching);
+        for (watched, watched_id, answered) in watching.iter_mut() {
+            if Some(watched.as_str()) == connection.as_deref().or(Some("")) && watched_id == id {
+                *answered = true;
+            }
+        }
+    }
+}
+impl Drop for AnsweredWatch<'_> {
+    fn drop(&mut self) {
+        lock(&self.ledger.watching)
+            .retain(|(connection, id, _)| !(connection == &self.connection && id == &self.id));
+    }
+}
+
 fn route_session_record(
     fanout: &std::sync::Mutex<crate::session_event_fanout::SessionEventFanout>,
     writer: &crate::session_event_writer::SessionWriterActor,
@@ -11842,6 +12023,82 @@ mod tests {
         );
     }
 
+    /// senpi#7307 (rpc-retain-on-disconnect.test.ts): `get_protocol_info` names only the requesting connection's
+    /// own id, and a caller without a connection gets none.
+    /// senpi#6545 `AnsweredRequests`: a watch is told which values were taken for its connection, and a finished
+    /// line leaves nothing behind, so an id a later line reuses starts unanswered.
+    #[test]
+    fn answered_requests_stay_until_the_line_is_done() {
+        let ledger = AnsweredRequests::default();
+        let watch = ledger.watch(Some("c"), Some("r1")).expect("watch");
+        assert!(!ledger.answered(&watch));
+        ledger.taken(Some("other"), Some("r1"));
+        assert!(!ledger.answered(&watch));
+        ledger.taken(Some("c"), Some("other"));
+        assert!(!ledger.answered(&watch));
+        ledger.taken(Some("c"), Some("r1"));
+        assert!(ledger.answered(&watch));
+        // Check-and-claim is atomic: a slot the handler already took cannot be claimed for a failure answer, and
+        // a slot claimed once cannot be claimed again.
+        assert!(!ledger.claim_answer(Some("c"), "r1"));
+        let claimed = ledger.watch(Some("c"), Some("r2")).expect("watch");
+        assert!(ledger.claim_answer(Some("c"), "r2"));
+        assert!(!ledger.claim_answer(Some("c"), "r2"));
+        assert!(ledger.answered(&claimed));
+        drop(claimed);
+        drop(watch);
+        assert!(lock(&ledger.watching).is_empty());
+        assert!(ledger.watch(Some("c"), None).is_none());
+        let reused = ledger.watch(Some("c"), Some("r1")).expect("watch");
+        assert!(!ledger.answered(&reused));
+    }
+    #[tokio::test]
+    async fn protocol_info_names_only_the_requesting_connection() {
+        use tokio::io::AsyncBufReadExt;
+        let (core, client_read, _directory) = test_core();
+        for id in ["caller-a", "caller-b"] {
+            let (write, read) = tokio::io::duplex(1 << 16);
+            core.register_connection(
+                id,
+                crate::socket_event_fanout::SocketEventSinkActor::new(
+                    write,
+                    crate::socket_event_fanout::DEFAULT_QUEUE_BYTES,
+                    crate::socket_event_fanout::DEFAULT_STALL_MS,
+                    std::sync::Arc::clone(&core.blocked),
+                    |_| {},
+                ),
+            );
+            core.handle(Some(id), r#"{"id":"p","type":"get_protocol_info"}"#)
+                .await
+                .unwrap();
+            let mut lines = tokio::io::BufReader::new(read).lines();
+            let reply: serde_json::Value = serde_json::from_str(
+                &tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reply["success"], true);
+            assert_eq!(reply["data"]["connectionId"], id);
+        }
+        core.handle(None, r#"{"id":"direct","type":"get_protocol_info"}"#)
+            .await
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(client_read).lines();
+        let direct: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(direct["success"], true);
+        assert!(direct["data"].get("connectionId").is_none());
+    }
+
     #[tokio::test]
     async fn session_listing_identifies_the_serving_host_generation() {
         use tokio::io::AsyncBufReadExt;
@@ -12495,6 +12752,75 @@ mod tests {
                 empty_exit_ms: 0.
             }
         );
+    }
+    /// Every record `client` reads up to and including the answer to a sentinel `get_state` (id "z") sent through
+    /// `handle` after the line under test: one connection's answers are queued in order, so whatever that line wrote
+    /// arrives before the sentinel's answer.
+    async fn records_through_sentinel(
+        core: &std::sync::Arc<HostCore>,
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+    ) -> Vec<serde_json::Value> {
+        use tokio::io::AsyncBufReadExt;
+        core.handle(Some("c"), r#"{"id":"z","type":"get_state"}"#)
+            .await
+            .unwrap();
+        let mut records = Vec::new();
+        loop {
+            let mut line = String::new();
+            let read = client
+                .read_line(&mut line)
+                .await
+                .expect("the connection stays readable");
+            assert!(read > 0, "the connection stays open");
+            let record: serde_json::Value = serde_json::from_str(&line).expect("a JSON record");
+            let sentinel = record["id"] == "z";
+            records.push(record);
+            if sentinel {
+                return records;
+            }
+        }
+    }
+    /// senpi#6545 `answerLine` through `handle`: a handler that answers its request and then fails leaves exactly
+    /// that one answer for the id - no `internal_error` is sent after it.
+    #[tokio::test]
+    async fn handle_sends_no_failure_answer_after_a_handler_answered_and_then_failed() {
+        let (core, _stdio, _directory) = test_core();
+        let mut client = peer(&core, "c");
+        core.handle(Some("c"), r#"{"id":"a","type":"test_answer_then_fail"}"#)
+            .await
+            .unwrap();
+        let records = records_through_sentinel(&core, &mut client).await;
+        let answers: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["id"] == "a")
+            .collect();
+        assert_eq!(answers.len(), 1, "{records:?}");
+        assert_eq!(answers[0]["success"], true, "{records:?}");
+        assert_ne!(answers[0]["errorCode"], "internal_error", "{records:?}");
+        assert!(lock(&core.answered.watching).is_empty());
+    }
+    /// senpi#6545 `answerLine` through `handle`: a handler that fails without answering gets exactly one failure
+    /// answer, `internal_error` with the cause in `errorData.detail`.
+    #[tokio::test]
+    async fn handle_sends_one_failure_answer_when_a_handler_failed_without_answering() {
+        let (core, _stdio, _directory) = test_core();
+        let mut client = peer(&core, "c");
+        core.handle(Some("c"), r#"{"id":"b","type":"test_fail_without_answer"}"#)
+            .await
+            .unwrap();
+        let records = records_through_sentinel(&core, &mut client).await;
+        let answers: Vec<&serde_json::Value> = records
+            .iter()
+            .filter(|record| record["id"] == "b")
+            .collect();
+        assert_eq!(answers.len(), 1, "{records:?}");
+        assert_eq!(answers[0]["success"], false, "{records:?}");
+        assert_eq!(answers[0]["errorCode"], "internal_error", "{records:?}");
+        assert_eq!(
+            answers[0]["errorData"]["detail"], "the handler failed before answering",
+            "{records:?}"
+        );
+        assert!(lock(&core.answered.watching).is_empty());
     }
 }
 
