@@ -2811,19 +2811,20 @@ impl SessionManager {
         self.trim_mirror_to(first_kept_entry_id.as_deref(), compaction_id.as_deref());
     }
 
-    /// Trims the mirror to the window a *loaded* file's last compaction already declared (senpi#7762).
+    /// Trims the mirror to the window the active leaf's latest compaction already declared (senpi#7762).
     ///
     /// A load reads the whole file, so without this a reopen of a long session holds every pre-compaction
-    /// entry until the next compaction happens. Only the newest compaction is honoured: the window it
-    /// declares is what every later read uses, so an older one would only keep extra entries resident.
+    /// entry until the next compaction happens. Only the newest compaction on the active leaf's ancestor
+    /// chain is honoured: a compaction on an abandoned branch appended later in the file is ignored.
     fn trim_mirror_at_load(&mut self) {
         if !self.persist || !self.flushed || self.mirror_trimmed {
             return;
         }
         let last_compaction = self
-            .file_entries
-            .iter()
-            .rfind(|entry| entry_type(entry) == "compaction")
+            .resident_path_refs(self.leaf_id.as_deref())
+            .into_iter()
+            .rev()
+            .find(|entry| entry_type(entry) == "compaction")
             .cloned();
         let Some(compaction) = last_compaction else {
             return;
@@ -2840,9 +2841,13 @@ impl SessionManager {
     }
 
     /// The one trim both a live compaction and a load apply: the mirror becomes the file header, the
-    /// bookkeeping entries before the window and the window itself, re-parented as one linear history.
-    /// A window that does not resolve leaves the mirror whole, so a malformed compaction keeps the load
-    /// conservative rather than dropping entries.
+    /// bookkeeping entries retained before the window (re-chained linearly), and the kept window itself.
+    /// Within the window, entries whose `parentId` was the boundary parent right before `first_kept_entry_id`
+    /// attach to the retained prefix; all other internal tree links stay untouched.
+    ///
+    /// Conservative fallback (matching `session_loaded_tail::plan_loaded_tail`): if the window does not
+    /// resolve, `first_kept_entry_id` is not on the active leaf's branch, or any entry inside the window
+    /// points to a dropped pre-window parent other than the boundary parent, the mirror is left whole.
     fn trim_mirror_to(&mut self, first_kept_entry_id: Option<&str>, compaction_id: Option<&str>) {
         let position = |id: Option<&str>| {
             self.file_entries
@@ -2864,6 +2869,32 @@ impl SessionManager {
             .collect();
         let branch_id_refs: std::collections::HashSet<&str> =
             branch_ids.iter().map(String::as_str).collect();
+        let Some(first_kept_id) = first_kept_entry_id else {
+            return;
+        };
+        if !branch_id_refs.contains(first_kept_id) {
+            return;
+        }
+        let boundary_parent: Option<String> = self.file_entries[first_kept_index]
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let window_ids: std::collections::HashSet<&str> = self.file_entries[first_kept_index..]
+            .iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .collect();
+        for entry in &self.file_entries[first_kept_index..] {
+            if entry_type(entry) == "session" {
+                continue;
+            }
+            if let Some(parent) = entry.get("parentId").and_then(Value::as_str)
+                && Some(parent) != boundary_parent.as_deref()
+                && !window_ids.contains(parent)
+            {
+                return;
+            }
+        }
         let verbatim_start = self.file_entries.len().saturating_sub(
             self.full_entry_count
                 .saturating_sub(self.verbatim_from_count),
@@ -2885,35 +2916,19 @@ impl SessionManager {
         .into_iter()
         .cloned()
         .collect();
-        let mut parent_id = Value::Null;
-        let mut kept_ids = std::collections::HashSet::new();
+        let mut prefix_tail = Value::Null;
         for entry in &mut retained_before {
-            entry["parentId"] = parent_id;
-            if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                kept_ids.insert(id.to_owned());
-                parent_id = Value::String(id.to_owned());
-            } else {
-                parent_id = Value::Null;
-            }
+            entry["parentId"] = prefix_tail;
+            prefix_tail = entry.get("id").cloned().unwrap_or(Value::Null);
         }
         let mut retained = retained_before;
-        for (offset, mut entry) in self.file_entries[first_kept_index..]
+        for mut entry in self.file_entries[first_kept_index..]
             .iter()
+            .filter(|entry| entry_type(entry) != "session")
             .cloned()
-            .enumerate()
         {
-            let parent_dropped = entry
-                .get("parentId")
-                .and_then(Value::as_str)
-                .is_some_and(|pid| !kept_ids.contains(pid));
-            if offset == 0 || parent_dropped {
-                entry["parentId"] = parent_id.clone();
-            }
-            if let Some(id) = entry.get("id").and_then(Value::as_str) {
-                kept_ids.insert(id.to_owned());
-                parent_id = Value::String(id.to_owned());
-            } else {
-                parent_id = Value::Null;
+            if entry.get("parentId").and_then(Value::as_str) == boundary_parent.as_deref() {
+                entry["parentId"] = prefix_tail.clone();
             }
             retained.push(entry);
         }
@@ -6391,6 +6406,257 @@ mod tests {
 
         assert!(!reopened.mirror_trimmed);
         assert_eq!(reopened.file_entries.len(), whole.len() + 1);
+        assert_eq!(reopened.entries(), whole);
+    }
+
+    #[test]
+    fn a_reopen_honours_the_active_branchs_compaction_over_a_later_abandoned_branch_compaction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
+        for turn in 0..8 {
+            writer.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+        }
+        let kept = writer
+            .append_message(json!({ "role": "user", "content": "kept-active", "timestamp": 10 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        let active_compaction =
+            writer.append_compaction("active digest", &kept_id, 10, None, None, None);
+        let active_compaction_id = active_compaction["id"]
+            .as_str()
+            .expect("compaction id")
+            .to_owned();
+        let after_active = writer
+            .append_message(json!({ "role": "user", "content": "after-active", "timestamp": 11 }));
+        let after_active_id = after_active["id"]
+            .as_str()
+            .expect("after active id")
+            .to_owned();
+
+        // Branch off `kept` (inside the active window) and record a later compaction on that
+        // abandoned branch, then switch back to the active branch and append the active leaf.
+        writer.set_leaf(Some(&kept_id)).expect("branch off kept");
+        let abandoned = writer.append_message(
+            json!({ "role": "user", "content": "abandoned-branch", "timestamp": 12 }),
+        );
+        let abandoned_id = abandoned["id"].as_str().expect("abandoned id").to_owned();
+        writer.append_compaction("abandoned digest", &abandoned_id, 5, None, None, None);
+        writer
+            .set_leaf(Some(&after_active_id))
+            .expect("return to active branch");
+        let active_leaf = writer
+            .append_message(json!({ "role": "user", "content": "active-leaf", "timestamp": 13 }));
+        let active_leaf_id = active_leaf["id"]
+            .as_str()
+            .expect("active leaf id")
+            .to_owned();
+        let path = writer.session_file().expect("session file").to_owned();
+        let full_entries = writer.entries();
+        drop(writer);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+
+        assert!(reopened.mirror_trimmed);
+        assert_eq!(reopened.leaf_id(), Some(active_leaf_id.as_str()));
+        let resident_ids: Vec<&str> = reopened
+            .file_entries
+            .iter()
+            .filter(|entry| entry_type(entry) != "session")
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(resident_ids.first().copied(), Some(kept_id.as_str()));
+        assert!(resident_ids.contains(&active_compaction_id.as_str()));
+        assert_eq!(
+            reopened
+                .file_entries
+                .iter()
+                .find(|entry| entry["id"] == abandoned_id)
+                .and_then(|entry| entry["parentId"].as_str()),
+            Some(kept_id.as_str()),
+            "tree parent link inside the window stays intact"
+        );
+        assert_eq!(
+            reopened
+                .file_entries
+                .iter()
+                .find(|entry| entry["id"] == active_leaf_id)
+                .and_then(|entry| entry["parentId"].as_str()),
+            Some(after_active_id.as_str()),
+            "active leaf keeps its parent on the active branch"
+        );
+        assert_eq!(reopened.entries(), full_entries);
+    }
+
+    #[test]
+    fn branching_inside_window_keeps_tree_and_external_parent_falls_back_conservatively() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
+        let root =
+            writer.append_message(json!({ "role": "user", "content": "root", "timestamp": 1 }));
+        let root_id = root["id"].as_str().expect("root id").to_owned();
+        writer.append_message(json!({ "role": "user", "content": "pre-window", "timestamp": 2 }));
+        let kept =
+            writer.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        // Side branch inside the window pointing back to `root`, which sits before `kept` and is
+        // not `kept`'s own boundary parent: neither live compaction nor load may silently reparent it.
+        writer.set_leaf(Some(&root_id)).expect("branch to root");
+        let side =
+            writer.append_message(json!({ "role": "user", "content": "side", "timestamp": 4 }));
+        let side_id = side["id"].as_str().expect("side id").to_owned();
+        writer.set_leaf(Some(&kept_id)).expect("return to kept");
+        writer.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(
+            !writer.mirror_trimmed,
+            "live compaction leaves the mirror whole when a window entry points to a dropped parent"
+        );
+        assert_eq!(
+            writer.entry(&side_id).expect("side")["parentId"].as_str(),
+            Some(root_id.as_str())
+        );
+        let path = writer.session_file().expect("session file").to_owned();
+        let whole = writer.entries();
+        drop(writer);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+        assert!(!reopened.mirror_trimmed);
+        assert_eq!(reopened.entries(), whole);
+        assert_eq!(
+            reopened.entry(&side_id).expect("side")["parentId"].as_str(),
+            Some(root_id.as_str())
+        );
+    }
+
+    #[test]
+    fn a_trimmed_reopen_preserves_history_and_parent_links_across_append_and_second_reopen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
+        for turn in 0..10 {
+            writer.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+        }
+        let kept =
+            writer.append_message(json!({ "role": "user", "content": "kept", "timestamp": 20 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        let compaction = writer.append_compaction("digest", &kept_id, 10, None, None, None);
+        let compaction_id = compaction["id"].as_str().expect("compaction id").to_owned();
+        let path = writer.session_file().expect("session file").to_owned();
+        let initial_count = writer.entries().len();
+        drop(writer);
+
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen 1");
+        assert!(reopened.mirror_trimmed);
+        let _journal_snapshot = reopened.begin_transcript_journal();
+        let appended = reopened
+            .append_message(json!({ "role": "user", "content": "after-reopen", "timestamp": 30 }));
+        let appended_id = appended["id"].as_str().expect("appended id").to_owned();
+        assert_eq!(appended["parentId"].as_str(), Some(compaction_id.as_str()));
+        let expected_entries = reopened.entries();
+        assert_eq!(expected_entries.len(), initial_count + 1);
+        let expected_context_len = reopened.build_context(Some(&appended_id)).messages.len();
+        drop(reopened);
+
+        let second = SessionManager::open(&path, Some(&dir), None, None).expect("reopen 2");
+        assert!(second.mirror_trimmed);
+        assert_eq!(second.entries(), expected_entries);
+        assert_eq!(
+            second.entry(&appended_id).expect("appended")["parentId"].as_str(),
+            Some(compaction_id.as_str())
+        );
+        assert_eq!(
+            second.build_context(Some(&appended_id)).messages.len(),
+            expected_context_len
+        );
+    }
+
+    #[test]
+    fn a_reopen_with_malformed_compaction_window_leaves_the_mirror_whole() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
+        for turn in 0..5 {
+            writer.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+        }
+        writer.append_compaction("broken", "missing-entry-id", 10, None, None, None);
+        assert!(!writer.mirror_trimmed);
+        let path = writer.session_file().expect("session file").to_owned();
+        let whole = writer.entries();
+        drop(writer);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+        assert!(!reopened.mirror_trimmed);
+        assert_eq!(reopened.file_entries.len(), whole.len() + 1);
+        assert_eq!(reopened.entries(), whole);
+    }
+
+    #[test]
+    fn a_reopen_with_multiple_compactions_honours_only_the_newest_and_tracks_verbatim_count() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist");
+        for turn in 0..6 {
+            writer.append_message(
+                json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
+            );
+        }
+        let first_kept =
+            writer.append_message(json!({ "role": "user", "content": "k1", "timestamp": 10 }));
+        let first_kept_id = first_kept["id"].as_str().expect("k1 id").to_owned();
+        writer.append_compaction("digest 1", &first_kept_id, 10, None, None, None);
+        let mid =
+            writer.append_message(json!({ "role": "user", "content": "mid", "timestamp": 11 }));
+        let mid_id = mid["id"].as_str().expect("mid id").to_owned();
+        let before_second_window = writer.get_entry_count();
+        let second_kept =
+            writer.append_message(json!({ "role": "user", "content": "k2", "timestamp": 12 }));
+        let second_kept_id = second_kept["id"].as_str().expect("k2 id").to_owned();
+        writer.append_compaction("digest 2", &second_kept_id, 20, None, None, None);
+        let after_second_compaction = writer.get_entry_count();
+        for tail in 0..4 {
+            writer.append_message(
+                json!({ "role": "user", "content": format!("tail {tail}"), "timestamp": 20 + tail }),
+            );
+        }
+        let path = writer.session_file().expect("session file").to_owned();
+        let whole = writer.entries();
+        drop(writer);
+
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+        assert!(reopened.mirror_trimmed);
+        assert_eq!(reopened.verbatim_from_count, before_second_window);
+        assert!(reopened.appended_since(before_second_window - 1).is_none());
+        let window_tail = reopened
+            .appended_since(before_second_window)
+            .expect("resident from second_kept");
+        assert_eq!(
+            window_tail.len(),
+            6,
+            "second_kept + compaction 2 + 4 tail entries"
+        );
+        assert_eq!(window_tail[0]["id"].as_str(), Some(second_kept_id.as_str()));
+        let post_compaction = reopened
+            .appended_since(after_second_compaction)
+            .expect("resident after second compaction");
+        assert_eq!(post_compaction.len(), 4);
+        assert!(
+            reopened
+                .file_entries
+                .iter()
+                .all(|entry| entry.get("id").and_then(Value::as_str) != Some(mid_id.as_str())),
+            "entries before the second compaction are trimmed from the resident mirror"
+        );
         assert_eq!(reopened.entries(), whole);
     }
 
