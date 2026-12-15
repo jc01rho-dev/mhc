@@ -35,7 +35,6 @@ enum Which {
 }
 
 struct Cli {
-    root: PathBuf,
     cwd: PathBuf,
     agent_dir: PathBuf,
     out: std::sync::Arc<Recording>,
@@ -49,7 +48,6 @@ impl Cli {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::create_dir_all(&cwd).unwrap();
         Self {
-            root: root.to_path_buf(),
             cwd,
             agent_dir,
             out: Default::default(),
