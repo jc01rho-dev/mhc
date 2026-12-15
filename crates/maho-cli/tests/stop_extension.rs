@@ -193,8 +193,14 @@ fn the_tool_result_ends_the_turn_and_flags_a_partial_failure() {
     assert_eq!(result.is_error, Some(false));
 }
 
-#[tokio::test]
-async fn stop_all_ends_the_turn_before_stopping_owners() {
+fn stop_test_context(
+    initially_idle: bool,
+    hang_wait: bool,
+    fail_abort_once: bool,
+) -> (
+    maho_ext_api::ExtensionContext,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
     use maho_ext_api::{ModelRegistry, SessionManager, ToolSessionManager};
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -380,7 +386,11 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         fn get_system_prompt_options(&self) -> maho_ext_api::BuildSystemPromptOptions {
             maho_ext_api::BuildSystemPromptOptions::default()
         }
-        fn abort(&self, _: Option<maho_ext_api::AbortSource>) {
+        fn abort(&self, source: Option<maho_ext_api::AbortSource>) {
+            assert_eq!(
+                source, None,
+                "stop_all should run full abort (suppressing queued drain), not keep-queued"
+            );
             self.log.lock().unwrap().push("abort".into());
         }
         fn has_queued_person_input(&self) -> bool {
@@ -528,12 +538,14 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
     }
 
     let a = A {
-        idle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        idle: Arc::new(std::sync::atomic::AtomicBool::new(initially_idle)),
         log: Arc::new(Mutex::new(Vec::new())),
     };
     struct SM {
         inner: Arc<dyn SessionManager>,
         actions: Arc<dyn maho_ext_api::ExtensionContextActions>,
+        fail_abort_once: bool,
+        action_calls: std::sync::atomic::AtomicUsize,
     }
     impl ToolSessionManager for SM {
         fn session_id(&self) -> &str {
@@ -557,6 +569,13 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
             self.inner.get_session_name()
         }
         fn extension_context_actions(&self) -> Option<&dyn maho_ext_api::ExtensionContextActions> {
+            let call = self
+                .action_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // call 0: ctx.is_idle(); call 1: ctx.abort(); calls 2+: ctx.stop_session().
+            if self.fail_abort_once && call == 1 {
+                return None;
+            }
             Some(self.actions.as_ref())
         }
     }
@@ -569,6 +588,8 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         session_manager: Arc::new(SM {
             inner: Arc::new(S),
             actions: Arc::new(a.clone()),
+            fail_abort_once,
+            action_calls: std::sync::atomic::AtomicUsize::new(0),
         }),
         model_registry: Arc::new(R),
         model: None,
@@ -580,14 +601,21 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         loaded_extension_paths: Vec::new(),
         signal: None,
         steering_signal: None,
-        is_idle_fn: Arc::new(|| true),
+        is_idle_fn: {
+            let idle = a.idle.clone();
+            Arc::new(move || idle.load(std::sync::atomic::Ordering::SeqCst))
+        },
         // `ExtensionContext::wait_for_idle` waits on this closure, not on the actions trait, so the row 18
         // ordering is recorded where the host actually waits.
         wait_for_idle_fn: {
             let log = a.log.clone();
             Arc::new(move || {
                 let log = log.clone();
-                Box::pin(async move { log.lock().unwrap().push("wait".into()) })
+                if hang_wait {
+                    Box::pin(async move { std::future::pending::<()>().await })
+                } else {
+                    Box::pin(async move { log.lock().unwrap().push("wait".into()) })
+                }
             })
         },
         is_project_trusted_fn: Arc::new(|| true),
@@ -602,10 +630,56 @@ async fn stop_all_ends_the_turn_before_stopping_owners() {
         compaction_signal: Default::default(),
     };
 
+    (ctx, a.log)
+}
+
+#[tokio::test]
+async fn stop_all_ends_the_turn_before_stopping_owners() {
+    let (ctx, log) = stop_test_context(false, false, false);
     let report = maho_cli::cli::stop_extension::stop_all_for_user(&ctx)
         .await
         .unwrap();
     assert!(!report.failed());
     // row 18: end the turn in flight first (abort + wait_for_idle) before stopping owners.
-    assert_eq!(a.log.lock().unwrap().as_slice(), ["abort", "wait", "stop"]);
+    assert_eq!(log.lock().unwrap().as_slice(), ["abort", "wait", "stop"]);
+}
+
+#[tokio::test]
+async fn stop_all_skips_abort_and_wait_when_already_idle() {
+    let (ctx, log) = stop_test_context(true, false, false);
+    let report = maho_cli::cli::stop_extension::stop_all_for_user(&ctx)
+        .await
+        .unwrap();
+    assert!(!report.failed());
+    assert_eq!(log.lock().unwrap().as_slice(), ["stop"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_all_still_stops_owners_when_wait_for_idle_times_out() {
+    let (ctx, log) = stop_test_context(false, true, false);
+    let report = maho_cli::cli::stop_extension::stop_all_for_user(&ctx)
+        .await
+        .unwrap();
+    assert!(report.failed());
+    assert_eq!(log.lock().unwrap().as_slice(), ["abort", "stop"]);
+    let text = format_stop_report(&report);
+    assert!(
+        text.contains("timed out"),
+        "expected timeout failure, got: {text}"
+    );
+}
+
+#[tokio::test]
+async fn stop_all_still_stops_owners_when_abort_fails() {
+    let (ctx, log) = stop_test_context(false, false, true);
+    let report = maho_cli::cli::stop_extension::stop_all_for_user(&ctx)
+        .await
+        .unwrap();
+    assert!(report.failed());
+    assert_eq!(log.lock().unwrap().as_slice(), ["stop"]);
+    let text = format_stop_report(&report);
+    assert!(
+        text.contains("abort failed"),
+        "expected abort failure, got: {text}"
+    );
 }
