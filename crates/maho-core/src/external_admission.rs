@@ -123,6 +123,13 @@ impl AdmissionLedger {
             || self.emitted.contains(id)
             || self.failed.contains_key(id)
     }
+    /// Takes `id` for `lane`: a delivery admitted or reserved under it is the engine's to hold from here. A note its
+    /// predecessor left goes in the same step, so no reader sees the predecessor's digest and start state while the id
+    /// is held (senpi#7490).
+    fn claim(&mut self, id: &str, lane: &str) {
+        self.pending.insert(id.into(), lane.into());
+        self.notes.shift_remove(id);
+    }
 }
 impl ExternalAdmission {
     /// Releases restored reservations no longer owned. The ownership closures read custody (session manager,
@@ -350,10 +357,9 @@ impl ExternalAdmission {
         // tool boundary otherwise - and the next turn, whatever starts it, reads it.
         if input["deliverAs"] == "notice" {
             let message = delivery_message(input);
-            l.pending.insert(id.into(), "notice".into());
+            l.claim(id, "notice");
             let epoch = l.epochs.current();
             drop(l);
-            self.notes_remove(id);
             // senpi's `retain` removes the pending lane when custody refuses: a delivery left pending would be
             // answered `already_admitted` forever with nothing to write it (senpi#7964).
             if let Err(error) = deliver(message, "notice") {
@@ -406,10 +412,9 @@ impl ExternalAdmission {
             ("queued", queued_lane, queued_lane, false)
         };
         let message = delivery_message(input);
-        l.pending.insert(id.into(), pending_lane.into());
+        l.claim(id, pending_lane);
         let epoch = l.epochs.current();
         drop(l);
-        self.notes_remove(id);
         // senpi#7890 review: a failed delivery must not leave the reserved number claimed, or the next run
         // would begin at it and every later reservation would conflict. The lane is dropped first, then the
         // start refused on failure.
@@ -441,7 +446,8 @@ impl ExternalAdmission {
     /// senpi `noteDeliveryAdmitted` (senpi#7490): remember what the sender of `input` was told. The first answer under
     /// a ledger id wins, and a note whose delivery the engine let go unwritten is dropped here, so notes stay bounded
     /// by the delivery ledger itself. A redelivery re-admitted after its predecessor was let go unwritten must not
-    /// inherit the stale note: `admit` spent it (`notes_remove`), so the fresh note appends at the tail.
+    /// inherit the stale note: taking the id spent it (`AdmissionLedger::claim`), so the fresh note appends at the
+    /// tail. A delivery the engine let go between its hand-over and this call keeps no note at all.
     fn note_admitted(&self, id: &str, input: &Value, started: bool) {
         let mut guard = self
             .ledger
@@ -452,6 +458,10 @@ impl ExternalAdmission {
         ledger
             .notes
             .retain(|key, _| pending.contains_key(key) || emitted.contains(key));
+        // An id that is only an origin prefix has no raw id a prompt could reuse (`delivery_note`).
+        if !ledger.holds_live(id) || raw_delivery_id(id).is_empty() {
+            return;
+        }
         ledger
             .notes
             .entry(id.to_owned())
@@ -464,6 +474,9 @@ impl ExternalAdmission {
     /// `raw_id` (any origin prefix stripped), while the engine still holds it. A delivery the engine let go of
     /// unwritten answers nothing, and its redelivery is admitted fresh.
     pub fn delivery_note(&self, raw_id: &str) -> Option<DeliveryNote> {
+        if raw_id.is_empty() {
+            return None;
+        }
         let l = self
             .ledger
             .lock()
@@ -544,7 +557,7 @@ impl ExternalAdmission {
         }
         // Lane placeholder: `admit_with_holds` replaces it below with the real lane,
         // re-checking `accept` under the ledger lock first (senpi#6074).
-        l.pending.insert(delivery_id.to_owned(), String::new());
+        l.claim(delivery_id, "");
         ReserveOutcome::Reserved
     }
 
@@ -641,15 +654,6 @@ impl ExternalAdmission {
         }
     }
 
-    /// Drop the note of a delivery the engine let go unwritten, so a redelivery under the same ledger id re-admits
-    /// fresh (senpi#7490): the stale note's started and digest would otherwise win over the new answer.
-    fn notes_remove(&self, id: &str) {
-        self.ledger
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .notes
-            .shift_remove(id);
-    }
     pub fn observe_run_settled(&self) {
         let mut l = self
             .ledger
@@ -1315,6 +1319,82 @@ mod id_space_tests {
         admit_text(&admission, "b", "y", true);
         let notes = admission.ledger.lock().expect("ledger").notes.len();
         assert_eq!(notes, 1, "only the held delivery keeps a note");
+    }
+
+    #[test]
+    fn claiming_an_id_spends_the_note_its_predecessor_left() {
+        let mut ledger = AdmissionLedger::default();
+        ledger.notes.insert(
+            "rpc:local/T".into(),
+            DeliveryNote {
+                digest: message_digest("stale", None),
+                started: true,
+            },
+        );
+        ledger.claim("rpc:local/T", "followUp");
+        assert!(ledger.holds_live("rpc:local/T"));
+        assert!(
+            ledger.notes.is_empty(),
+            "a held id never carries its predecessor's note"
+        );
+    }
+
+    #[test]
+    fn a_reservation_spends_the_stale_note_of_an_id_nothing_holds() {
+        let admission = ExternalAdmission::default();
+        admission.ledger.lock().expect("ledger").notes.insert(
+            "rpc:local/S".into(),
+            DeliveryNote {
+                digest: message_digest("stale", None),
+                started: true,
+            },
+        );
+        assert_eq!(
+            admission.reserve_admission("rpc:local/S", || true),
+            ReserveOutcome::Reserved
+        );
+        assert_eq!(admission.delivery_note("S"), None);
+    }
+
+    #[test]
+    fn a_delivery_let_go_while_it_is_handed_over_keeps_no_note() {
+        let admission = ExternalAdmission::default();
+        let input = json!({"delivery_id":"rpc:local/G","text":"late","deliverAs":"followUp"});
+        // The engine lets the delivery go before `admit` has written its note.
+        admission
+            .admit(&input, &json!({}), false, |_, _| {
+                admission.observe_refused(&delivery_message(&input), "refused".into());
+                Ok(())
+            })
+            .expect("admit");
+        assert!(
+            admission.ledger.lock().expect("ledger").notes.is_empty(),
+            "a note for a delivery nothing holds would outlive it"
+        );
+    }
+
+    #[test]
+    fn a_delivery_under_an_id_that_is_only_an_origin_prefix_is_never_noted_or_answered() {
+        let admission = ExternalAdmission::default();
+        admit_text(&admission, "rpc:local/", "x", false);
+        assert!(
+            admission.ledger.lock().expect("ledger").notes.is_empty(),
+            "an empty raw id is not one a prompt can reuse"
+        );
+        {
+            let mut ledger = admission.ledger.lock().expect("ledger");
+            ledger
+                .pending
+                .insert("device:phone/".into(), "followUp".into());
+            ledger.notes.insert(
+                "device:phone/".into(),
+                DeliveryNote {
+                    digest: message_digest("x", None),
+                    started: false,
+                },
+            );
+        }
+        assert_eq!(admission.delivery_note(""), None);
     }
 
     #[test]
