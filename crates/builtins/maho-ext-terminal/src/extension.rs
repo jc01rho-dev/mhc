@@ -2143,7 +2143,7 @@ impl Extension for TerminalExtension {
                     if let Err(error)=sender.rpc_emit("terminal_monitor_state",&payload) {maho_ext_api::diagnostic(&format!("monitor state RPC delivery failed: {error}"));}
                     sender.events.emit("wake_source_state",&serde_json::json!({"source":"terminal-monitors","activeCount":0,"monitors":[]}));
                 }
-                if let Some(manager)=manager {crate::manager::teardown_shared(&manager).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;}
+                if let Some(manager)=manager {crate::manager::close_shared(&manager).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;}
                 crate::session_bundle::teardown_parked_bundle_async(&session_id).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;
             }
             Ok(EventResult::None)
@@ -2182,6 +2182,63 @@ mod tests {
             EventResult::SessionStop(answer) => {
                 assert!(answer.stopped.is_empty());
                 assert!(answer.failed.is_empty());
+            }
+            _ => panic!("expected SessionStop answer"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_stop_handler_stops_a_running_file_monitor_and_reports_it()
+    -> Result<(), ToolError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("terminal", tmp.path().to_path_buf(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        TerminalExtension.register(&mut api);
+        let tool_context = crate::tools::monitor::tests::stub(Ok(None));
+        let started = (api.registered.tools[5].definition.execute)(
+            maho_tools::definition::ToolCall {
+                id: "file",
+                params: json!({"description":"watch","path":tmp.path().join("file"),"persistent":true}),
+                signal: Default::default(),
+                on_update: None,
+                context: Some(&tool_context),
+            },
+        )
+        .await?;
+        let id = started.details.as_ref().unwrap()["monitor_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(id.starts_with("mon_"));
+
+        let context = super::persistence_tests::context(
+            tmp.path(),
+            Arc::new(super::persistence_tests::RecordingUi::default()),
+            None,
+        );
+        let result = api.registered.handlers[&EventKind::SessionStop][0](
+            &mut ExtensionEvent::SessionStop(SessionStopEvent {
+                source: "user".into(),
+                signal: None,
+            }),
+            &context,
+        )
+        .await
+        .map_err(|error| ToolError::Message(error.to_string()))?;
+        match result {
+            EventResult::SessionStop(answer) => {
+                assert!(
+                    answer
+                        .stopped
+                        .iter()
+                        .any(|item| item.contains("file monitor")),
+                    "the running file monitor {id} is reported as stopped: {answer:?}"
+                );
             }
             _ => panic!("expected SessionStop answer"),
         }

@@ -89,7 +89,11 @@ pub fn plan_resume_slice(
                 .filter(|id| !id.is_empty())
             {
                 let mut preview = entries.to_vec();
-                preview.push(json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false}));
+                let mut checkpoint = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
+                if let Some(pin) = maho_core::session_brief::pin_before_kept_window(entries, id) {
+                    checkpoint["firstUserMessage"] = pin;
+                }
+                preview.push(checkpoint);
                 let after = build_session_context(&preview, Some(PREVIEW_ENTRY_ID))
                     .messages
                     .iter()

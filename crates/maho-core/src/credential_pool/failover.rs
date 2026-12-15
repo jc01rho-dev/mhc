@@ -15,6 +15,8 @@ pub struct RunSlot {
     pub name: String,
     pub blocked_until: Option<u64>,
     pub block_reason: Option<String>,
+    /// senpi#7221: the server refused this slot's refresh grant, so only a new sign-in makes it available.
+    pub refused_grant: bool,
     pub failure_count: Option<u32>,
     pub lease: Option<SlotLeaseRef>,
     pub pinned: bool,
@@ -51,10 +53,12 @@ impl std::fmt::Display for CredentialFailoverError {
 impl std::error::Error for CredentialFailoverError {}
 
 pub fn is_available(slot: &RunSlot, now: u64) -> bool {
-    if matches!(
-        slot.block_reason.as_deref(),
-        Some("auth_error") | Some("account_disabled")
-    ) {
+    if slot.refused_grant
+        || matches!(
+            slot.block_reason.as_deref(),
+            Some("auth_error") | Some("account_disabled")
+        )
+    {
         return false;
     }
     if let Some(blocked_until) = slot.blocked_until
@@ -854,7 +858,12 @@ mod tests {
         assert_eq!(host.emitted, vec!["start", "delta"]);
         assert_eq!(
             host.blocked,
-            vec![("a".to_owned(), CredentialBlock::AuthError)]
+            vec![(
+                "a".to_owned(),
+                CredentialBlock::AuthError {
+                    refused_grant: false
+                }
+            )]
         );
         assert_eq!(host.rotations, 1);
         assert_eq!(host.successes, vec!["b".to_owned()]);
@@ -893,7 +902,9 @@ mod tests {
         assert_eq!(
             error.action,
             CredentialAction::Failover {
-                block: CredentialBlock::AuthError
+                block: CredentialBlock::AuthError {
+                    refused_grant: false
+                }
             }
         );
         assert_eq!(host.emitted, vec!["start", "delta"]);

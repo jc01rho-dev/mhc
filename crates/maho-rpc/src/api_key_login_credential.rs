@@ -12,7 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const REGION_LOGIN_TIMEOUT_MS: u64 = 15_000;
@@ -60,6 +60,21 @@ pub async fn api_key_login_credential(
     key: &str,
     region: Option<&str>,
 ) -> Result<ApiKeyCredential, String> {
+    api_key_login_credential_within(
+        provider,
+        key,
+        region,
+        Instant::now() + Duration::from_millis(REGION_LOGIN_TIMEOUT_MS),
+    )
+    .await
+}
+
+async fn api_key_login_credential_within(
+    provider: Option<&dyn Provider>,
+    key: &str,
+    region: Option<&str>,
+    deadline: Instant,
+) -> Result<ApiKeyCredential, String> {
     let Some(region) = region else {
         return Ok(ApiKeyCredential {
             key: Some(key.to_owned()),
@@ -90,16 +105,14 @@ pub async fn api_key_login_credential(
             region_asked: region_asked.clone(),
         }),
     );
-    let mut credential = tokio::time::timeout(
-        Duration::from_millis(REGION_LOGIN_TIMEOUT_MS),
-        api_key.login(&interaction),
-    )
-    .await
-    .map_err(|_| {
-        controller.abort(None);
-        format!("{provider_name} API key login timed out.")
-    })?
-    .map_err(|error| error.to_string())?;
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let mut credential = tokio::time::timeout(timeout, api_key.login(&interaction))
+        .await
+        .map_err(|_| {
+            controller.abort(None);
+            format!("{provider_name} API key login timed out.")
+        })?
+        .map_err(|error| error.to_string())?;
     if !region_asked.load(Ordering::SeqCst) {
         let Some(env) = credential.env.as_ref() else {
             return Err(format!(
@@ -114,6 +127,39 @@ pub async fn api_key_login_credential(
     }
     credential.key = Some(key.to_owned());
     Ok(credential)
+}
+
+/// senpi#5649 `verifyApiKeyRegionBaseUrl`: the base URL a region-tagged `verify_api_key` probes. The region is
+/// resolved through the provider's own API-key login (the answers `/login` gets, so an unknown region fails exactly
+/// as `login_api_key` fails) and then the provider's own auth resolve. Nothing is stored. `None` means the region
+/// does not move inference off the catalog host.
+pub async fn verify_api_key_region_base_url(
+    provider: Option<&dyn Provider>,
+    key: &str,
+    region: &str,
+) -> Result<Option<String>, String> {
+    let deadline = Instant::now() + Duration::from_millis(REGION_LOGIN_TIMEOUT_MS);
+    let credential = api_key_login_credential_within(provider, key, Some(region), deadline).await?;
+    let Some(api_key) = provider
+        .and_then(Provider::auth)
+        .and_then(|auth| auth.api_key.as_ref())
+    else {
+        return Ok(None);
+    };
+    let signal = AbortController::new().signal();
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let resolved = tokio::time::timeout(
+        timeout,
+        api_key.resolve(
+            &maho_ai::auth::context::default_provider_auth_context(),
+            Some(&credential),
+            &signal,
+        ),
+    )
+    .await
+    .map_err(|_| "API key region lookup timed out.".to_owned())?
+    .map_err(|error| error.to_string())?;
+    Ok(resolved.and_then(|resolved| resolved.auth.base_url))
 }
 
 #[cfg(test)]
@@ -187,13 +233,26 @@ mod tests {
             })
         }
 
+        /// Unit fixture intent: this fake keeps the login→resolve contract in-process (other answers
+        /// keep the catalog host), so it asserts resolution only. The wire probe against an actual HTTP
+        /// host is covered by the RPC integration fixture, whose different intent is documented there.
         async fn resolve(
             &self,
             _ctx: &dyn AuthContext,
-            _credential: Option<&ApiKeyCredential>,
+            credential: Option<&ApiKeyCredential>,
             _signal: &AbortSignal,
         ) -> anyhow::Result<Option<AuthResult>> {
-            Ok(None)
+            let answer = credential
+                .and_then(|credential| credential.env.as_ref())
+                .and_then(|env| env.get("ANSWERS"))
+                .filter(|answer| answer.as_str() != "mainland-cn");
+            Ok(answer.map(|answer| AuthResult {
+                auth: maho_ai::auth::types::ModelAuth {
+                    base_url: Some(format!("https://{answer}.example.test/v1")),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }))
         }
     }
 
@@ -300,5 +359,31 @@ mod tests {
             .await
             .expect("env matched");
         assert_eq!(matched.key.as_deref(), Some("sk-one"));
+    }
+
+    /// senpi#5649 (rpc-verify-api-key-region.test.ts): a region-tagged verify probes the region's host, the default
+    /// region keeps the catalog host, and a region the provider does not offer fails before any probe.
+    #[tokio::test]
+    async fn a_verify_region_resolves_through_the_providers_own_login_and_resolve() {
+        let provider = provider_asking(1, None);
+        assert_eq!(
+            verify_api_key_region_base_url(Some(&provider), "sk-one", "global").await,
+            Ok(Some("https://global.example.test/v1".to_owned()))
+        );
+        let pinned = provider_asking(
+            0,
+            Some(ProviderEnv::from([(
+                "ANSWERS".to_owned(),
+                "mainland-cn".to_owned(),
+            )])),
+        );
+        assert_eq!(
+            verify_api_key_region_base_url(Some(&pinned), "sk-one", "mainland-cn").await,
+            Ok(None)
+        );
+        let refused = verify_api_key_region_base_url(Some(&provider), "sk-one", "nowhere")
+            .await
+            .expect_err("unknown region");
+        assert!(refused.contains("Unknown region \"nowhere\""), "{refused}");
     }
 }

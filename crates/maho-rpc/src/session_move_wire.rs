@@ -16,6 +16,10 @@ pub const MOVE_INLINE_MAX_FILES: usize = 1024;
 pub const MOVE_SESSION_INLINE_MAX_BYTES_CAPABILITY: &str = "move_session_inline_max_bytes:1048576";
 pub const MOVE_SESSION_IDENTITY_CAPABILITY: &str = "move_session_identity";
 pub const MOVE_SESSION_PREPARE_REPOSITORY_CAPABILITY: &str = "move_session_prepare_repository";
+/// Capability: op `prepare` takes `session` (and `sessionDir`) and refuses `move_target_occupied` when the landing file
+/// is already taken, before the sender releases anything (senpi#6471). A host without it readies the move and ignores
+/// both fields; its import still refuses.
+pub const MOVE_SESSION_PREPARE_OCCUPIED_CAPABILITY: &str = "move_session_prepare_occupied";
 pub const MOVE_SESSION_STATUS_LANDED_PATH_CAPABILITY: &str = "move_session_status_landed_path";
 pub const MOVE_SESSION_STATUS_LANDING_CAPABILITY: &str = "move_session_status_landing";
 
@@ -48,6 +52,13 @@ pub struct RpcMoveStatusLanding {
     pub session_dir: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcMovePrepareSession {
+    pub id: String,
+    pub file_name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum RpcMoveSessionCommand {
@@ -57,6 +68,10 @@ pub enum RpcMoveSessionCommand {
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repository: Option<RpcRepositoryIdentity>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<RpcMovePrepareSession>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_dir: Option<String>,
     },
     Identity {
         #[serde(default, skip_serializing_if = "Option::is_none")]

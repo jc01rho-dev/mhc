@@ -10,7 +10,7 @@ use maho_cli::cli::extension_registry::{
 #[test]
 fn pinned_builtin_order_matches_upstream() {
     // senpi src/core/extensions/builtin/index.ts at v2026.10.27-2 adds schedule, html-render and
-    // vertex-model-garden; `stop` (senpi#7084) comes after drop (search fallback routing), before loop.
+    // vertex-model-garden; `stop` (senpi#7084) comes after goal, before loop.
     assert_eq!(BUILTIN_EXTENSION_IDS.len(), 50);
     let unique: BTreeSet<&str> = BUILTIN_EXTENSION_IDS.iter().copied().collect();
     assert_eq!(unique.len(), 50);

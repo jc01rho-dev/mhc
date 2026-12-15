@@ -170,12 +170,12 @@ fn rules() -> Box<dyn Extension> {
     Box::new(maho_ext_rules::Rules)
 }
 
-/// `goal` binds its store through the owning crate's context helper
-/// (`store_ref::goal_store_ref_from_context`).
 fn stop() -> Box<dyn Extension> {
     Box::new(crate::cli::stop_extension::StopExtension)
 }
 
+/// `goal` binds its store through the owning crate's context helper
+/// (`store_ref::goal_store_ref_from_context`).
 fn goal() -> Box<dyn Extension> {
     let reference: maho_ext_goal::accounting_hooks::GoalStoreReference =
         Arc::new(|context: &maho_ext_api::ExtensionContext| {

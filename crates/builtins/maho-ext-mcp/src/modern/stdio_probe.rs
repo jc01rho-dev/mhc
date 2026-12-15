@@ -72,7 +72,13 @@ pub async fn probe_stdio_transport(
             discovery: Some(discovery),
             ..
         } => {
-            client.speak_modern(&discovery, &version, None)?;
+            // A server that declares `logging` is asked, per request, for its messages at the configured level.
+            client.speak_modern_with_log_level(
+                &discovery,
+                &version,
+                None,
+                options.log_level.clone(),
+            )?;
             Ok(StdioProbeResult::Modern(version))
         }
         EraOutcome::Modern { error, .. } => fail(

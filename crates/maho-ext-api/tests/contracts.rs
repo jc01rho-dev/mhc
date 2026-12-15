@@ -1260,3 +1260,84 @@ fn background_task_status_serde_roundtrip_preserves_counts() {
     assert!(empty.is_empty());
     assert!(empty.is_cleared());
 }
+
+/// A host that walks its history entry by entry and refuses to materialize it whole.
+struct VisitedHistory {
+    entries: Mutex<Vec<SessionEntry>>,
+    visits: std::sync::atomic::AtomicUsize,
+}
+
+impl ToolSessionManager for VisitedHistory {
+    fn session_id(&self) -> &str {
+        "visited-history"
+    }
+    fn session_file(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+
+impl SessionManager for VisitedHistory {
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        panic!("a memoized fold walks the entries; it never materializes the whole history")
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        Vec::new()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+    fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
+        self.visits
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let entries = self.entries.lock().expect("entries").clone();
+        entries.into_iter().for_each(visit);
+    }
+}
+
+fn history_entry(id: &str) -> SessionEntry {
+    SessionEntry {
+        id: id.into(),
+        parent_id: None,
+        timestamp: "0".into(),
+        kind: "message".into(),
+        data: serde_json::json!({ "id": id }),
+    }
+}
+
+fn collect_ids_initial() -> JsonValue {
+    serde_json::json!({ "ids": [] })
+}
+
+fn collect_ids_add(state: &mut JsonValue, entry: &JsonValue) {
+    if let Some(ids) = state["ids"].as_array_mut() {
+        ids.push(entry["id"].clone());
+    }
+}
+
+/// senpi#7600: a host that cannot memoize answers `reduce_history_memoized` by walking the entries it visits once per
+/// call, from a fresh state, and never by materializing the whole history.
+#[test]
+fn default_memoized_history_fold_walks_entries_once_per_call_without_materializing_the_history() {
+    let host = VisitedHistory {
+        entries: Mutex::new(vec![history_entry("a"), history_entry("b")]),
+        visits: std::sync::atomic::AtomicUsize::new(0),
+    };
+
+    let first = host.reduce_history_memoized(7, collect_ids_initial, collect_ids_add);
+    host.entries
+        .lock()
+        .expect("entries")
+        .push(history_entry("c"));
+    let second = host.reduce_history_memoized(7, collect_ids_initial, collect_ids_add);
+
+    assert_eq!(first, serde_json::json!({ "ids": ["a", "b"] }));
+    assert_eq!(
+        second,
+        serde_json::json!({ "ids": ["a", "b", "c"] }),
+        "a host that cannot memoize folds the whole history again, from a fresh state"
+    );
+    assert_eq!(host.visits.load(std::sync::atomic::Ordering::SeqCst), 2);
+}

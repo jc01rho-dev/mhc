@@ -69,12 +69,16 @@ mod print_extension_errors;
 mod print_runner;
 #[path = "prompt_hooks.rs"]
 mod prompt_hooks;
+#[path = "read_extension_state.rs"]
+mod read_extension_state;
 #[path = "read_rpc_diagnostic.rs"]
 mod read_rpc_diagnostic;
 #[path = "reaper_timer.rs"]
 mod reaper_timer;
 #[path = "registry_admission.rs"]
 mod registry_admission;
+#[path = "retirement_refusal.rs"]
+mod retirement_refusal;
 #[path = "rpc_event_stream.rs"]
 mod rpc_event_stream;
 #[path = "rpc_faux_native.rs"]

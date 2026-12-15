@@ -408,6 +408,7 @@ fn preview_unsafe_handlers_are_reported_by_extension_path() {
         EventKind::BeforeAgentStart,
         vec![ExtensionHandlerOptions {
             preview_safe: true,
+            policy_safe: false,
             mutates_messages: None,
             tools: None,
         }],
@@ -1488,6 +1489,75 @@ async fn a_failing_stop_handler_is_listed_and_the_next_owner_still_stops() {
 }
 
 #[tokio::test]
+async fn an_owner_that_stopped_part_of_its_work_is_reported_with_both_sides() {
+    // senpi#7084: a handler answers what it stopped and what it could not; neither side is dropped, and a partial
+    // failure is not promoted to a failure of the whole handler.
+    let partial: ExtensionHandler = Arc::new(|_, _| {
+        Box::pin(async {
+            Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
+                stopped: vec!["1 background shell(s)".into()],
+                failed: vec!["remove monitor state dir m1: permission denied".into()],
+            }))
+        })
+    });
+    let mut runner = runner(vec![extension("terminal", EventKind::SessionStop, partial)]);
+
+    let report = runner.stop_session("user").await;
+
+    assert_eq!(
+        report.owners,
+        [SessionStopOwnerReport {
+            owner: "terminal".into(),
+            stopped: vec!["1 background shell(s)".into()],
+            failed: vec!["remove monitor state dir m1: permission denied".into()]
+        }]
+    );
+    assert!(report.failed());
+}
+
+#[tokio::test]
+async fn a_slow_stop_handler_warns_through_the_warning_listener() {
+    // The handler finishes once the warning was seen, so no timer race decides the outcome: the warning threshold
+    // fires on its own and the hard cap is off.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let waiting: ExtensionHandler = {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_, _| {
+            let gate = Arc::clone(&gate);
+            Box::pin(async move {
+                gate.notified().await;
+                Ok(EventResult::SessionStop(SessionStopOwnerAnswer {
+                    stopped: vec!["stopped the cells".into()],
+                    failed: Vec::new(),
+                }))
+            })
+        })
+    };
+    let mut runner = runner(vec![extension("cells", EventKind::SessionStop, waiting)]);
+    runner.shutdown_warn_ms = 10;
+    runner.shutdown_timeout_ms = 0;
+    let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+    runner.set_warning_listener(Some({
+        let warnings = Arc::clone(&warnings);
+        let gate = Arc::clone(&gate);
+        Arc::new(move |message: &str| {
+            warnings.lock().unwrap().push(message.to_owned());
+            gate.notify_one();
+        })
+    }));
+
+    let report = runner.stop_session("user").await;
+
+    assert_eq!(report.owners[0].stopped, ["stopped the cells"]);
+    let warnings = warnings.lock().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("cells") && warnings[0].contains("10ms"),
+        "{warnings:?}"
+    );
+}
+
+#[tokio::test]
 async fn extension_context_stop_session_dispatches_through_the_runner_real_path() {
     // Real path requested by review: ExtensionContext::stop_session -> ContextSessionManager -> runner.
     // During dispatch the runner installs a ContextSessionManager with provider_runner Some(self.clone()).
@@ -1955,6 +2025,7 @@ fn context_with_mutation_option(
         EventKind::Context,
         vec![ExtensionHandlerOptions {
             preview_safe: false,
+            policy_safe: false,
             mutates_messages,
             tools: None,
         }],
@@ -3279,6 +3350,170 @@ fn bus_panics_are_isolated_and_invalidation_unsubscribes() {
     runner.invalidate("reload");
     runner.events.emit("x", &JsonValue::Null);
     assert_eq!(*count.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn observable_reads_reach_only_registered_observable_handlers() {
+    // senpi#7107 `read_observable_extension_state`: only a handler registered with `{ observe }` is
+    // reachable, the handler is called with no request context, and a `session`-scoped one needs a named
+    // session. Registration goes through the public API, so the scope proves the producer that stores it.
+    let probe = |reply: &'static str| -> ExtensionRpcRequestHandler {
+        Arc::new(move |data: JsonValue| {
+            Box::pin(async move { Ok(JsonValue::String(format!("{reply}:{data}"))) })
+        })
+    };
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("probe", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    api.rpc_handle_with_observe(
+        "probe.device",
+        probe("device"),
+        Some(ExtensionRpcObserveScope::Device),
+    )
+    .unwrap();
+    api.rpc_handle_with_observe(
+        "probe.session",
+        probe("session"),
+        Some(ExtensionRpcObserveScope::Session),
+    )
+    .unwrap();
+    // Registered without an observe scope: reached by `extension_request` only.
+    api.rpc_handle("probe.write", probe("write")).unwrap();
+    let runner = runner(vec![api.registered]);
+
+    // A device-scoped read answers without a named session.
+    assert_eq!(
+        runner
+            .read_observable_state("probe.device", JsonValue::Bool(true), false)
+            .await
+            .unwrap(),
+        JsonValue::String("device:true".into())
+    );
+    // A session-scoped one is refused when the host, not the caller, chose the session.
+    let unnamed = runner
+        .read_observable_state("probe.session", JsonValue::Null, false)
+        .await
+        .unwrap_err();
+    assert_eq!(unnamed.code.as_deref(), Some(OBSERVABLE_AMBIGUOUS_REQUEST));
+    // ... and answers the session it names.
+    assert_eq!(
+        runner
+            .read_observable_state("probe.session", JsonValue::Null, true)
+            .await
+            .unwrap(),
+        JsonValue::String("session:null".into())
+    );
+    // A handler not registered as observable, and an unknown name, are refused identically, so the read
+    // cannot be used to find the handlers only `extension_request` reaches.
+    for name in ["probe.write", "probe.missing"] {
+        assert_eq!(
+            runner
+                .read_observable_state(name, JsonValue::Null, true)
+                .await
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some(OBSERVABLE_UNKNOWN_REQUEST),
+            "{name}"
+        );
+    }
+    // The same names stay reachable through `extension_request`.
+    assert_eq!(
+        runner
+            .handle_rpc_request("probe.write", JsonValue::Null)
+            .await
+            .unwrap(),
+        JsonValue::String("write:null".into())
+    );
+}
+
+fn observable_probe(reply: &'static str) -> ExtensionRpcRequestHandler {
+    Arc::new(move |data: JsonValue| {
+        Box::pin(async move { Ok(JsonValue::String(format!("{reply}:{data}"))) })
+    })
+}
+
+#[tokio::test]
+async fn a_live_observable_registration_is_reached_and_keeps_its_scope_beside_a_plain_one() {
+    // senpi#7107: a handler registered after its extension's load committed is published live, scope included,
+    // and a plain `rpc_handle` that follows on the same extension must not drop the scope published before it.
+    let mut runner = runner(vec![]);
+    let scope = runner.runtime.registration_scope();
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("<builtin:probe>", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        scope.clone(),
+    );
+    scope.commit_registration().unwrap();
+    Arc::make_mut(&mut runner.extensions).push(api.registered.clone());
+    api.rpc_handle_with_observe(
+        "probe.live",
+        observable_probe("live"),
+        Some(ExtensionRpcObserveScope::Device),
+    )
+    .unwrap();
+    api.rpc_handle("probe.plain", observable_probe("plain"))
+        .unwrap();
+
+    assert_eq!(
+        runner
+            .read_observable_state("probe.live", JsonValue::Null, false)
+            .await
+            .unwrap(),
+        JsonValue::String("live:null".into())
+    );
+    // The plain handler is live too, and still not an observable read.
+    assert_eq!(
+        runner
+            .handle_rpc_request("probe.plain", JsonValue::Null)
+            .await
+            .unwrap(),
+        JsonValue::String("plain:null".into())
+    );
+    assert_eq!(
+        runner
+            .read_observable_state("probe.plain", JsonValue::Null, true)
+            .await
+            .unwrap_err()
+            .code
+            .as_deref(),
+        Some(OBSERVABLE_UNKNOWN_REQUEST)
+    );
+}
+
+#[tokio::test]
+async fn a_name_two_extensions_registered_as_observable_is_a_conflict() {
+    // senpi#7107 `readObservableExtensionState`: two observable handlers of one name are an error, never a silent
+    // pick of the first one.
+    let register = |path: &str, reply: &'static str| {
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new(path, "/tmp".into(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        api.rpc_handle_with_observe(
+            "probe.shared",
+            observable_probe(reply),
+            Some(ExtensionRpcObserveScope::Device),
+        )
+        .unwrap();
+        api.registered
+    };
+    let runner = runner(vec![register("a", "a"), register("b", "b")]);
+    let conflict = runner
+        .read_observable_state("probe.shared", JsonValue::Null, true)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        conflict.message,
+        "Multiple extension RPC request handlers registered: probe.shared"
+    );
+    assert_eq!(conflict.code, None);
 }
 
 #[tokio::test]
