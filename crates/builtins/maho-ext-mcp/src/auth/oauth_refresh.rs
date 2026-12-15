@@ -1,8 +1,5 @@
 use super::{
-    oauth::{
-        OAuthRequestError, OAuthServerInfo, add_resource_param, normalize_resource_url,
-        request_tokens,
-    },
+    oauth::{OAuthRequestError, OAuthServerInfo, add_resource_param, request_tokens},
     oauth_provider::{
         McpOAuthProvider, OAuthTokens, merge_tokens_into_stored_auth, stored_auth_to_tokens,
     },
@@ -169,12 +166,14 @@ impl McpRefreshManager {
                     return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,message))));
                 }
                 let information=provider.client_information_for_metadata(Some(&info.authorization_server_metadata)).map_err(OAuthRequestError::Flow)?.ok_or_else(||OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::NeedsAuth,format!("MCP server {} is not registered",store.server_name)))))?;
-                let resource=current.as_ref().and_then(|record|record.resource.clone()).unwrap_or_else(||normalize_resource_url(&store.server_url));
+                // senpi#7875 D-04: the metadata's resource verbatim when it names this server (a slash-spelled
+                // stored value is rewritten below), else the stored one, else the normalized server URL.
+                let resource=super::oauth::request_resource(&store.server_url,&info,current.as_ref().and_then(|record|record.resource.clone()).as_deref(),&store.server_name)?;
                 let mut form=vec![("grant_type".into(),"refresh_token".into()),("refresh_token".into(),refresh.clone())];
                 add_resource_param(&mut form,&resource);
                 for attempt in 0..=max_retries {
                     match request_tokens(&client,&info,&information,form.clone()).await {
-                        Ok(tokens)=>{store.write_unlocked(Some(&merge_tokens_into_stored_auth(current.clone(),&tokens,&store.server_url,chrono::Utc::now().timestamp_millis() as f64,Some(authorization_server.as_str()))))?;return Ok(tokens);}
+                        Ok(tokens)=>{let mut stored=merge_tokens_into_stored_auth(current.clone(),&tokens,&store.server_url,chrono::Utc::now().timestamp_millis() as f64,Some(authorization_server.as_str()));stored.resource=Some(resource.clone());store.write_unlocked(Some(&stored))?;return Ok(tokens);}
                         Err(OAuthRequestError::Flow(error)) if error.oauth_kind==OAuthFailureKind::InvalidGrant=>{store.write_unlocked(None)?;return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(OAuthFailureKind::InvalidGrant,format!("MCP server {} refresh rejected (invalid_grant); credentials cleared, re-authentication required.",store.server_name)))));}
                         Err(error) if attempt<max_retries && match &error {
                             OAuthRequestError::Flow(flow)=>super::oauth_errors::is_transient_token_error(&serde_json::json!({"errorCode":flow.error.message,"message":flow.error.message})),
