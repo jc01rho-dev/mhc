@@ -887,6 +887,11 @@ impl HostCore {
         // choices its open named.
         entry = crate::host_handover_parked_open::complete_parked_entry(entry, live);
         entry.parked_by = Some(crate::protocol_identity::host_instance_id().to_owned());
+        // senpi#7020 / senpi#7776: a handoff park records that the session was LOADED when this host ended, which is
+        // what lets the successor's watch reopen it at all. Every other park is one the host had already put away.
+        if self.is_draining() {
+            entry.live = Some(true);
+        }
         Some(entry)
     }
     /// Writes one park record, awaited before the drain proceeds (senpi `recordHandoverParkedSession`).
@@ -10122,6 +10127,26 @@ done"#
         let reply = next(&mut client).await;
         assert_eq!(reply["error"], "session_busy_lifecycle");
         assert_eq!(reply["errorData"]["reason"], "host_draining");
+    }
+    // senpi#7020 / #7776: only a park written while the host drains records that its session was loaded, which is what
+    // lets a successor's watch reopen it; an idle sweep's or an unload's park carries no flag.
+    #[tokio::test]
+    async fn a_park_records_its_session_as_live_only_while_the_host_drains() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let core = idle_core_in(agent_dir);
+        core.set_handover_parked_dir(temp.path().join("daemon"));
+        let profile = crate::session_registry::RpcSessionLaunchProfile::default();
+        let idle_park = core
+            .park_record(true, Some("/w/s.jsonl"), Some("d"), &profile, None, None)
+            .expect("a retained session parks");
+        assert_eq!(idle_park.live, None);
+        core.begin_drain().await;
+        let drain_park = core
+            .park_record(true, Some("/w/s.jsonl"), Some("d"), &profile, None, None)
+            .expect("a retained session parks");
+        assert_eq!(drain_park.live, Some(true));
     }
     #[tokio::test]
     async fn the_idle_policy_reports_an_empty_host_once_its_window_elapses() {
