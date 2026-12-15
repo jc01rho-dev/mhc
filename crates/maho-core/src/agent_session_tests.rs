@@ -18026,10 +18026,17 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
     let reduced = session
-        .reduce_for_switch_target(&target, measured)
+        .reduce_for_switch_target(
+            &target,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: None,
+            },
+        )
         .expect("fallback reduction");
     session
-        .assert_model_usable(&target, reduced)
+        .assert_model_usable(&target, reduced.live_context_tokens)
         .expect("reduced budget");
     let actual: u64 = session
         .with_session_manager(|manager| manager.current_context())
@@ -18037,7 +18044,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .iter()
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
-    assert_eq!(actual, reduced);
+    assert_eq!(actual, reduced.live_context_tokens);
     assert!(
         session
             .with_session_manager(|manager| manager.entries())
@@ -18327,8 +18334,8 @@ fn compaction_application_rebuilds_only_summary_and_retained_suffix() {
             details: None,
         })
         .expect("apply");
-    assert_eq!(session.messages().len(), 2);
-    assert_eq!(user_message_text(&session.messages()[1]), "recent");
+    assert_eq!(session.messages().len(), 3);
+    assert_eq!(user_message_text(&session.messages()[2]), "recent");
     assert_eq!(
         session.with_session_manager(|manager| {
             manager.entries().last().expect("entry")["type"].clone()
@@ -23370,6 +23377,141 @@ mod request_prefix_admission {
         assert!(
             tokens < 10_000,
             "the usage already includes the prefix: {tokens}"
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_refuses_a_downswitch_whose_kept_first_message_outgrows_the_window() {
+        let session = keyed_test_session();
+        let mut primary = test_model();
+        primary.id = "million".to_owned();
+        primary.context_window = 1_000_000;
+        primary.max_tokens = 32_000;
+        session.agent.set_model(primary);
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text": "oversized session brief ".repeat(40_000)}],
+                "timestamp":0
+            }));
+            let mut response = maho_ai::providers::faux::faux_assistant_message(
+                "earlier response",
+                Default::default(),
+            );
+            response.provider = "faux".to_owned();
+            response.model = "faux-1".to_owned();
+            manager.append_message(serde_json::to_value(response).expect("assistant"));
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text":"continue"}],
+                "timestamp":2
+            }));
+        });
+        session.rebuild_session_context().expect("seed context");
+        let charge = session
+            .get_switch_fit_charge(&{
+                let mut target = test_model();
+                target.id = "small".to_owned();
+                target.context_window = 272_000;
+                target.max_tokens = 32_000;
+                target
+            })
+            .expect("charge");
+        assert!(charge.downswitch);
+        let mut target = test_model();
+        target.id = "small".to_owned();
+        target.context_window = 272_000;
+        target.max_tokens = 32_000;
+        let kept = session.switch_kept_first_message_tokens(charge);
+        let (budget, _) = session
+            .model_budget_charged(&target, charge.live_context_tokens, false, kept)
+            .expect("budget");
+        assert!(kept > 0);
+        let (fixed_budget, _) = session
+            .model_budget(&target, 0, false)
+            .expect("fixed budget");
+        let fixed = fixed_budget.required_tokens;
+        assert!(kept > fixed);
+        assert_eq!(
+            budget.shortfall_tokens,
+            budget.required_tokens - budget.context_window
+        );
+        let detail = session
+            .assert_model_usable_for_switch(&target, charge)
+            .expect_err("kept brief refusal");
+        assert!(detail.contains("cannot switch"), "{detail}");
+        assert!(detail.contains("first user message"), "{detail}");
+        assert_eq!(session.model().id, "million");
+        assert!(session.pending_model_switch().is_none());
+    }
+
+    #[tokio::test]
+    async fn switch_charges_the_kept_first_message_even_at_zero_live_tokens() {
+        let session = keyed_test_session();
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text": "session brief ".repeat(2_000)}],
+                "timestamp":0
+            }));
+            let mut response = maho_ai::providers::faux::faux_assistant_message(
+                "earlier response",
+                Default::default(),
+            );
+            response.provider = "faux".to_owned();
+            response.model = "faux-1".to_owned();
+            manager.append_message(serde_json::to_value(response).expect("assistant"));
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text":"continue"}],
+                "timestamp":2
+            }));
+        });
+        session.rebuild_session_context().expect("seed context");
+        let zero_charge = SwitchFitCharge {
+            downswitch: true,
+            live_context_tokens: 0,
+            token_scale: None,
+        };
+        let mut target = test_model();
+        target.context_window = 272_000;
+        let kept = session.switch_kept_first_message_tokens(zero_charge);
+        assert!(
+            kept > 0,
+            "a downswitch charges the brief at zero live tokens"
+        );
+        assert_eq!(
+            session.switch_kept_first_message_tokens(SwitchFitCharge::default()),
+            0,
+            "an upswitch carries no first-message charge"
+        );
+        let (budget, _) = session
+            .model_budget_charged(&target, 0, false, kept)
+            .expect("budget");
+        assert_eq!(budget.kept_first_message_tokens, kept);
+        // A held switch charges the transcript compaction leaves at the ratio it was admitted on.
+        let admitted = SwitchFitCharge {
+            token_scale: Some(2.0),
+            ..zero_charge
+        };
+        assert_eq!(
+            session.switch_kept_first_message_tokens(admitted),
+            session.kept_first_message_tokens(2.0)
+        );
+        assert!(session.kept_first_message_tokens(2.0) > session.kept_first_message_tokens(1.0));
+        // A held switch charges the whole transcript at the admitted ratio, not the brief alone.
+        let messages = session.with_session_manager(|m| m.current_context().messages);
+        let scaled = session.scaled_transcript_tokens(
+            &messages,
+            SwitchFitCharge {
+                token_scale: Some(2.0),
+                ..zero_charge
+            },
+        );
+        let unscaled = session.scaled_transcript_tokens(&messages, zero_charge);
+        assert!(
+            scaled > unscaled,
+            "scale 2.0 must raise the transcript charge"
         );
     }
 }
