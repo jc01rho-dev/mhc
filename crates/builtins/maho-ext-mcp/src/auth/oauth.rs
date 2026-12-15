@@ -6,6 +6,8 @@ use super::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+/// Every request to the authorization server ends within this bound (senpi#7859).
+pub const OAUTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 // Arc-wrapped payloads keep the error cloneable for the cross-caller refresh
 // single-flight (oauth-refresh.ts shares one in-flight promise with every caller).
 #[derive(Debug, Clone, thiserror::Error)]
@@ -344,6 +346,7 @@ async fn get_metadata(
 ) -> Result<reqwest::Response, OAuthRequestError> {
     Ok(client
         .get(url)
+        .timeout(OAUTH_REQUEST_TIMEOUT)
         .header("accept", "application/json")
         .header("mcp-protocol-version", "2025-11-25")
         .send()
@@ -640,6 +643,7 @@ async fn begin_authorization_inner(
                 })?;
             let registered = client
                 .post(endpoint)
+                .timeout(OAUTH_REQUEST_TIMEOUT)
                 .json(&provider.client_metadata())
                 .send()
                 .await?
@@ -843,7 +847,8 @@ pub async fn finish_authorization(
             Ok(())
         }
         Err(OAuthRequestError::Flow(error))
-            if error.oauth_kind == OAuthFailureKind::InvalidGrant =>
+            if error.oauth_kind == OAuthFailureKind::InvalidGrant
+                || super::oauth_errors::refused_authorization_code(&error) =>
         {
             provider
                 .invalidate_credentials_async(CredentialScope::Tokens)
@@ -851,13 +856,18 @@ pub async fn finish_authorization(
             provider
                 .invalidate_credentials_async(CredentialScope::Verifier)
                 .await?;
-            Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            let mut expired = OAuthFlowError::new(
                 OAuthFailureKind::ExpiredCode,
                 format!(
                     "MCP server {} authorization code was rejected or expired; restart with /mcp auth-start {}.",
                     provider.store.server_name, provider.store.server_name
                 ),
-            ))))
+            );
+            // The server's own code and description stay readable on the reported failure (senpi#7859).
+            if let Some(code) = error.oauth_error.clone() {
+                expired = expired.with_oauth_code(code, error.oauth_error_description.as_deref());
+            }
+            Err(OAuthRequestError::Flow(Box::new(expired)))
         }
         Err(error) => Err(error),
     }
@@ -866,7 +876,18 @@ pub async fn request_tokens(
     client: &reqwest::Client,
     info: &OAuthServerInfo,
     client_info: &Value,
+    form: Vec<(String, String)>,
+) -> Result<OAuthTokens, OAuthRequestError> {
+    request_tokens_with_timeout(client, info, client_info, form, OAUTH_REQUEST_TIMEOUT).await
+}
+/// `request_tokens` under a caller-chosen bound (senpi#7859): a test proves the bound with a server that never
+/// answers, instead of reading the bound out of the source.
+pub async fn request_tokens_with_timeout(
+    client: &reqwest::Client,
+    info: &OAuthServerInfo,
+    client_info: &Value,
     mut form: Vec<(String, String)>,
+    timeout: std::time::Duration,
 ) -> Result<OAuthTokens, OAuthRequestError> {
     let endpoint = info
         .authorization_server_metadata
@@ -931,29 +952,28 @@ pub async fn request_tokens(
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(&form)
         .finish();
-    let response = request.body(body).send().await?;
+    // senpi#7859: every authorization-server request ends within this bound (connecting through the body), so an
+    // unresponsive server cannot hold the cross-process token lock.
+    let response = request.timeout(timeout).body(body).send().await?;
     let status = response.status();
     let body = response.json::<Value>().await?;
     if !status.is_success() {
-        let code = body
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("token_error");
-        let kind = if [
-            "invalid_grant",
-            "invalid_token",
-            "invalid_client",
-            "unauthorized_client",
-        ]
-        .contains(&code)
-        {
-            OAuthFailureKind::InvalidGrant
-        } else {
-            OAuthFailureKind::Transient
+        // senpi#7859: the RFC 6749 section 5.2 `error` of the answer decides what a refusal drops; an answer that
+        // carries none (a proxy error page, a status-only 5xx) is a transient failure, never a refusal.
+        let code = body.get("error").and_then(Value::as_str);
+        let description = body.get("error_description").and_then(Value::as_str);
+        let kind = super::oauth_errors::classify_token_endpoint_failure(&body).into();
+        // The message stays the bare code so nothing downstream has to parse text for it; the server's own
+        // description travels beside it in `oauth_error_description`.
+        let failure = match code {
+            Some(code) => OAuthFlowError::new(kind, code).with_oauth_code(code, description),
+            // No RFC 6749 code: a status-only answer is the server being unavailable, never a refusal.
+            None => OAuthFlowError::new(
+                OAuthFailureKind::Transient,
+                format!("token endpoint answered {status}"),
+            ),
         };
-        return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
-            kind, code,
-        ))));
+        return Err(OAuthRequestError::Flow(Box::new(failure)));
     }
     Ok(serde_json::from_value(body)?)
 }
