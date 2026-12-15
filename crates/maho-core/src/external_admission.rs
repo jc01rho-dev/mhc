@@ -418,12 +418,22 @@ impl ExternalAdmission {
                     .to_owned(),
             );
         }
-        if input
-            .get("expected_turn_id")
-            .is_some_and(|e| e.as_u64() != Some(current))
-        {
-            let position = position_of(id, &held_peer_deliveries, &l);
-            return Ok(receipt("turn_conflict", current, position, &[], None));
+        // A `start` whose run has not begun opens `epochs.next()` and is what a later delivery or
+        // steer naming that turn joins (senpi#7461, senpi#7478, senpi#7481). A capped or held
+        // delivery opened no run, so only a `"start"` lane produces a pending start turn.
+        let pending_start_turn = l
+            .pending
+            .values()
+            .any(|lane| lane == "start")
+            .then(|| l.epochs.next());
+        if let Some(expected) = input.get("expected_turn_id") {
+            let matches_current = expected.as_u64() == Some(current);
+            let matches_pending_start =
+                pending_start_turn.is_some() && expected.as_u64() == pending_start_turn;
+            if !matches_current && !matches_pending_start {
+                let position = position_of(id, &held_peer_deliveries, &l);
+                return Ok(receipt("turn_conflict", current, position, &[], None));
+            }
         }
         // A follow-up a gateway reserved a turn number for opens its own run at that number, or nothing
         // happens and it waits with its sender: it never joins, queues into or is held by another run
@@ -468,12 +478,11 @@ impl ExternalAdmission {
                 json!({"kind":"queued","turn_epoch":epoch,"queue_position":position,"holds":[]}),
             );
         }
-        // Whether a run is open: a start already pending counts, though its run has not begun.
-        let run_active = busy || l.pending.values().any(|lane| lane == "start");
-        if reserved.is_some() && run_active {
+        // The caller's streaming state alone: a start whose run has not begun is not a running turn (senpi#7461).
+        let run_active = busy;
+        if reserved.is_some() && (run_active || pending_start_turn.is_some()) {
             // senpi's `busy` answer: nothing was delivered, and the sender sends again once idle. A reserved
-            // start on an idle session runs even when the caller said `whenIdle: "queue"`: the reservation
-            // is the caller's own promise that a run starts at that number.
+            // start never joins or queues into an active or already-opening run (omo#15871).
             let position = position_of(id, &held_peer_deliveries, &l);
             return Ok(receipt("busy", current, position, &[], None));
         }
@@ -485,27 +494,35 @@ impl ExternalAdmission {
         let reserved_start = reserved;
         // A start a cap keeps from opening a run records none and names the cap that stopped it (senpi#7138).
         let capped = !run_active
+            && pending_start_turn.is_none()
             && reserved_start.is_none()
             && input["whenIdle"] != "queue"
             && held_by.is_empty()
             && engine_turn_cap.is_some();
         // Row 75 review: a reserved start runs even when the caller said whenIdle:"queue" - the
-        // reservation is the caller's own promise that a run starts at that number, so queueing it
-        // would silently drop the number. `start_at` actually ran iff this branch took the reserved
-        // start; the rollback below is gated on the same condition.
+        // reservation is the caller's own promise that a run starts at that number.
         let start_reserved =
             !run_active && (reserved_start.is_some() || input["whenIdle"] != "queue");
+        let mut answer_epoch = current;
         let (kind, lane, pending_lane, held) = if capped {
             ("held", "start", "capped", true)
         } else if start_reserved {
-            if let Some(reserved) = reserved_start {
-                l.epochs.start_at(reserved);
-            }
-            if held_by.is_empty() {
-                ("started", "start", "start", false)
-            } else {
-                // Held: the lane names the hold so a later delivery joins the turn its release opens.
+            if !held_by.is_empty() {
+                // Held: a live hold takes precedence over joining a pending start so a Stop/interrupt
+                // landing before the run starts is never bypassed as `steered`.
                 ("held", "start", "held", true)
+            } else if let Some(start_turn) = pending_start_turn {
+                // This delivery joins the admitted start's first request, so messages sent together arrive
+                // in one turn (senpi#7461, senpi#7478). Upstream answers `steered` with the turn it opens.
+                answer_epoch = start_turn;
+                ("steered", "steer", "steer", false)
+            } else {
+                if let Some(reserved) = reserved_start {
+                    l.epochs.start_at(reserved);
+                }
+                // senpi#7481: an admitted start answers with the turn it opens, not the one before it.
+                answer_epoch = l.epochs.next();
+                ("started", "start", "start", false)
             }
         } else if run_active && input["deliverAs"] == "steer" {
             if input.get("expected_turn_id").is_none() {
@@ -514,7 +531,7 @@ impl ExternalAdmission {
             }
             ("steered", "steer", "steer", false)
         } else {
-            let queued_lane = if run_active {
+            let queued_lane = if run_active || pending_start_turn.is_some() {
                 "followUp"
             } else {
                 input["deliverAs"].as_str().unwrap_or("followUp")
@@ -524,7 +541,6 @@ impl ExternalAdmission {
         let message = delivery_message(input);
         // Recorded before delivery so a concurrent admission sees this id and cannot pass the cap on the same snapshot (senpi#7628); the announcement comes before any turn work it starts.
         l.claim(id, pending_lane);
-        let epoch = l.epochs.current();
         let position = position_of(id, &held_peer_deliveries, &l);
         // Drop the ledger lock before announcing: a listener reaches the session and may re-enter admission.
         drop(l);
@@ -541,14 +557,14 @@ impl ExternalAdmission {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             l.pending.shift_remove(id);
-            if !capped && start_reserved && reserved_start.is_some() {
+            if kind == "started" && reserved_start.is_some() {
                 l.epochs.clear_start_at();
             }
             return Err(error);
         }
         self.note_admitted(id, input, matches!(kind, "started" | "steered"));
         if held {
-            let mut answer = json!({"kind": "held", "holds": held_by, "turn_epoch": epoch});
+            let mut answer = json!({"kind": "held", "holds": held_by, "turn_epoch": answer_epoch});
             if capped {
                 answer["holds"] = json!([]);
                 answer["engine_turn_cap"] = engine_turn_cap.clone().unwrap_or(Value::Null);
@@ -556,7 +572,7 @@ impl ExternalAdmission {
             answer["queue_position"] = position;
             Ok(answer)
         } else {
-            let mut answer = result(kind, epoch);
+            let mut answer = result(kind, answer_epoch);
             answer["queue_position"] = position;
             answer["holds"] = json!([]);
             Ok(answer)
@@ -1260,6 +1276,134 @@ mod admitted_tests {
             .expect("admit");
         assert_eq!(admitted["kind"], "started");
         assert_eq!(*seen.lock().unwrap(), vec!["d".to_owned()]);
+    }
+
+    /// A delivery arriving before an admitted start's run begins joins that turn, and both the start
+    /// and the join answer with the turn the start opens (senpi#7461/#7478/#7481), including on a
+    /// brand-new epoch-0 session and for a steer explicitly naming that upcoming turn.
+    #[test]
+    fn a_delivery_joins_a_start_whose_run_has_not_begun() {
+        // Epoch 0 (no prior begin_turn): d1 opens turn 1 and d2 joins turn 1 instead of double-starting.
+        let fresh = ExternalAdmission::default();
+        let first_zero = fresh
+            .admit(&delivery("z1"), &json!({}), false, |_, lane| {
+                assert_eq!(lane, "start");
+                Ok(())
+            })
+            .expect("first at epoch 0");
+        assert_eq!(first_zero["kind"], "started");
+        assert_eq!(first_zero["turn_epoch"], 1);
+        let joined_zero = fresh
+            .admit(&delivery("z2"), &json!({}), false, |_, lane| {
+                assert_eq!(lane, "steer", "epoch-0 join steers the pending start");
+                Ok(())
+            })
+            .expect("second at epoch 0");
+        assert_eq!(joined_zero["kind"], "steered");
+        assert_eq!(joined_zero["turn_epoch"], 1);
+
+        // Epoch 1 -> start opens turn 2; steer naming expected_turn_id=2 is accepted before begin_turn,
+        // while a mismatched expected_turn_id still conflicts.
+        let admission = ExternalAdmission::default();
+        admission.begin_turn();
+        let first = admission
+            .admit(&delivery("d1"), &json!({}), false, |_, lane| {
+                assert_eq!(lane, "start");
+                Ok(())
+            })
+            .expect("first");
+        assert_eq!(first["kind"], "started");
+        assert_eq!(first["turn_epoch"], 2, "start answers the turn it opens");
+        let conflict = admission
+            .admit(
+                &json!({"delivery_id":"bad","text":"wrong","deliverAs":"steer","expected_turn_id":99}),
+                &json!({}),
+                false,
+                |_, _| panic!("mismatched turn must not deliver"),
+            )
+            .expect("conflict");
+        assert_eq!(conflict["kind"], "turn_conflict");
+        let joined = admission
+            .admit(
+                &json!({"delivery_id":"d2","text":"join","deliverAs":"steer","expected_turn_id":2}),
+                &json!({}),
+                false,
+                |_, lane| {
+                    assert_eq!(lane, "steer", "a joined delivery steers the pending start");
+                    Ok(())
+                },
+            )
+            .expect("second");
+        assert_eq!(
+            joined["kind"], "steered",
+            "a join is the steer kind upstream answers"
+        );
+        assert_eq!(joined["turn_epoch"], 2, "the run the start opens");
+    }
+
+    /// Pending-start interactions with holds, caps, and whenIdle=queue (senpi#7461/#7481 review).
+    #[test]
+    fn pending_start_respects_holds_allows_capped_join_and_queues_when_asked() {
+        let admission = ExternalAdmission::default();
+        admission.begin_turn();
+        let started = admission
+            .admit(&delivery("d1"), &json!({}), false, |_, lane| {
+                assert_eq!(lane, "start");
+                Ok(())
+            })
+            .expect("start");
+        assert_eq!(started["kind"], "started");
+        assert_eq!(started["turn_epoch"], 2);
+
+        // A live hold takes precedence over joining a pending start.
+        let held = admission
+            .admit_holding(
+                &delivery("d-held"),
+                false,
+                &["session_hold".into()],
+                &|| Vec::new(),
+                None,
+                |_, lane| {
+                    assert_eq!(lane, "start");
+                    Ok(())
+                },
+            )
+            .expect("held");
+        assert_eq!(held["kind"], "held");
+        assert_eq!(held["holds"], json!(["session_hold"]));
+
+        // An engine-turn cap does not block joining an already-admitted start (no new turn is opened).
+        let cap = json!({"reason":"engine_turn_cap","limit":1});
+        let joined_under_cap = admission
+            .admit_holding(
+                &delivery("d-cap"),
+                false,
+                &[],
+                &|| Vec::new(),
+                Some(cap),
+                |_, lane| {
+                    assert_eq!(lane, "steer");
+                    Ok(())
+                },
+            )
+            .expect("join under cap");
+        assert_eq!(joined_under_cap["kind"], "steered");
+        assert_eq!(joined_under_cap["turn_epoch"], 2);
+
+        // whenIdle="queue" queues as followUp instead of joining as steer.
+        let queued = admission
+            .admit(
+                &json!({"delivery_id":"d-q","text":"later","deliverAs":"steer","whenIdle":"queue"}),
+                &json!({}),
+                false,
+                |_, lane| {
+                    assert_eq!(lane, "followUp");
+                    Ok(())
+                },
+            )
+            .expect("queued");
+        assert_eq!(queued["kind"], "queued");
+        assert_eq!(queued["turn_epoch"], 1);
     }
 
     /// A cap withholds the RUN, not the write: the delivery is recorded `capped`, names its cap, and is delivered.
