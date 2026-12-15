@@ -332,7 +332,17 @@ impl GoalDelivery {
                                     .map_err(failure)?
                                     .note_monitor_wake_admitted();
                             }
-                            owner.queue(&ctx, &due.goal, due.path).await?;
+                            // senpi#4085/#7449: a provider-recovery wake re-checking a limit wait
+                            // spends no continuation budget, just like an immediate SessionStart wake.
+                            let limit_wait = due.path
+                                == crate::continuation::GoalContinuationPath::ProviderRecovery
+                                && crate::session_start_continuation::read_trailing_goal_continuations(
+                                    &ctx.session_manager.get_branch(),
+                                )
+                                .waiting_out_limit;
+                            owner
+                                .queue_limit_wait(&ctx, &due.goal, due.path, limit_wait)
+                                .await?;
                             owner.wait.lock().await.stop().await?;
                         }
                         Ok(())
@@ -900,8 +910,15 @@ impl GoalDelivery {
                     .map_err(failure)?
                     .note_monitor_wake_admitted();
             }
+            let limit_wait = due.path
+                == crate::continuation::GoalContinuationPath::ProviderRecovery
+                && crate::session_start_continuation::read_trailing_goal_continuations(
+                    &ctx.session_manager.get_branch(),
+                )
+                .waiting_out_limit;
             let goal = due.goal.clone();
-            self.queue(ctx, &goal, due.path).await?;
+            self.queue_limit_wait(ctx, &goal, due.path, limit_wait)
+                .await?;
         }
         self.reconcile(ctx).await
     }

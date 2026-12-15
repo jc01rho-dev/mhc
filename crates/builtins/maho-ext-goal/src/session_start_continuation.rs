@@ -136,7 +136,6 @@ pub fn read_trailing_provider_failure(
         let Some(newest) = newest_of_run.take() else {
             break;
         };
-        saw_assistant = false;
         if newest.stop_reason != maho_ai::types::StopReason::Error {
             break;
         }
