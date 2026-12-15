@@ -250,14 +250,9 @@ impl CurrentLookup {
                 .unwrap_or(crate::config::MCP_DEFAULT_REQUEST_TIMEOUT_MS)
                 / 1000.0,
         );
-        let tools = catalog
-            .tools
-            .iter()
-            .filter(|tool| {
-                !modern || crate::modern::tool_schema::has_supported_modern_tool_schemas(tool)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        // senpi#7229: a cached catalog is not compiled while it is read; the tool is offered and its schema
+        // checked on first use. A live listing still excludes an uncompilable tool (upstream `offerableTools`).
+        let tools = catalog.tools.clone();
         let mut entries =
             crate::catalog::cached_tools_to_catalog_entries(&entry.name, &tools, client, timeout);
         for candidate in &mut entries {

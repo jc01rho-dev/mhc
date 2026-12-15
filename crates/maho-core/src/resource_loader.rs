@@ -203,6 +203,18 @@ pub fn load_project_context_files(
     agent_dir: &str,
     limits: Option<crate::context_files::ContextFileLimits>,
 ) -> crate::context_files::ContextFiles {
+    let home = crate::config::home_dir();
+    // The user's home for the `agentDirOnly` boundary. A pure-core body so a fixture can inject a
+    // temporary home (the HOME env var is never mutated).
+    load_project_context_files_from_home(cwd, agent_dir, limits, &home)
+}
+
+pub(crate) fn load_project_context_files_from_home(
+    cwd: &str,
+    agent_dir: &str,
+    limits: Option<crate::context_files::ContextFileLimits>,
+    home: &str,
+) -> crate::context_files::ContextFiles {
     let process_cwd = std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -220,8 +232,23 @@ pub fn load_project_context_files(
     let mut ancestor_context_files: Vec<ContextFile> = Vec::new();
     let shadowed_context_file = find_shadowed_context_file(&resolved_cwd);
     let mut current_dir = resolved_cwd;
+    // senpi `instructionWalkStep` (instruction-scope.ts): with `agentDirOnly` the home directory is never
+    // read and a walk that starts inside it stops below it; `stopAt` names the last directory the walk
+    // reads. Directories compare by real path, so a symlinked spelling of either side cannot slip past.
+    let home_key = limits
+        .as_ref()
+        .is_some_and(|limits| limits.agent_dir_only && !home.is_empty())
+        .then(|| crate::context_files::instruction_path_key(home));
+    let stop_key = limits
+        .as_ref()
+        .and_then(|limits| limits.stop_at_key(&resolved_agent_dir, home));
 
     loop {
+        let dir_key = (home_key.is_some() || stop_key.is_some())
+            .then(|| crate::context_files::instruction_path_key(&current_dir));
+        if home_key.is_some() && dir_key == home_key {
+            break;
+        }
         let context_file = load_context_file_from_dir(&current_dir);
         let is_shadowed = shadowed_context_file.as_ref().is_some_and(|shadowed| {
             canonicalize_path(
@@ -239,6 +266,10 @@ pub fn load_project_context_files(
             ancestor_context_files.insert(0, context_file);
         }
 
+        // `stopAt` is inclusive: its own file was read above, nothing above it is.
+        if stop_key.is_some() && dir_key == stop_key {
+            break;
+        }
         let parent = Path::new(&current_dir)
             .parent()
             .map(|parent| parent.to_string_lossy().into_owned());
@@ -265,6 +296,8 @@ pub struct ResourceLoaderInputs {
     pub hook_resources: Vec<ResolvedResource>,
     pub no_skills: bool,
     pub no_prompt_templates: bool,
+    /// senpi `noContextFiles`: no context file is read (a session grant withholding `context.files`).
+    pub no_context_files: bool,
 }
 
 /// The skill, prompt and hook half of one senpi `DefaultResourceLoader.reload()`.
@@ -793,6 +826,235 @@ mod tests {
         let loaded =
             load_context_file_from_dir(&dir.path().to_string_lossy()).expect("context file");
         assert!(loaded.path.ends_with("AGENTS.override.md"));
+    }
+
+    /// The contents the loader returned, in prompt order.
+    fn loaded_contents(files: &crate::context_files::ContextFiles) -> Vec<&str> {
+        files.iter().map(|file| file.content.as_str()).collect()
+    }
+
+    fn only_agent_dir() -> Option<crate::context_files::ContextFileLimits> {
+        Some(crate::context_files::ContextFileLimits {
+            agent_dir_only: true,
+            ..Default::default()
+        })
+    }
+
+    fn limits_stopping_at(path: &str) -> Option<crate::context_files::ContextFileLimits> {
+        Some(crate::context_files::ContextFileLimits {
+            stop_at: Some(path.to_owned()),
+            ..Default::default()
+        })
+    }
+
+    /// senpi#7665 (row 189): with `contextFiles.agentDirOnly` the home directory's own file stays out and a
+    /// walk that starts inside the home directory stops below it, while the project files under the home
+    /// directory still load. The home is injected as an argument; the HOME environment variable is never
+    /// mutated.
+    #[test]
+    fn agent_dir_only_stops_the_walk_below_the_home_directory() {
+        let dir = crate::test_support::isolated_tempdir();
+        let home = dir.path().join("home");
+        let agent_dir = dir.path().join("agent");
+        let cwd = home.join("apps").join("workspace");
+        write(&agent_dir.join("AGENTS.md"), "agent rules");
+        write(&dir.path().join("AGENTS.md"), "above home");
+        write(&home.join("AGENTS.md"), "home rules");
+        write(&home.join("apps").join("AGENTS.md"), "apps rules");
+        write(&cwd.join("AGENTS.md"), "workspace rules");
+        let load = |limits| {
+            load_project_context_files_from_home(
+                &cwd.to_string_lossy(),
+                &agent_dir.to_string_lossy(),
+                limits,
+                &home.to_string_lossy(),
+            )
+        };
+
+        assert_eq!(
+            loaded_contents(&load(None)),
+            vec![
+                "agent rules",
+                "above home",
+                "home rules",
+                "apps rules",
+                "workspace rules"
+            ]
+        );
+        assert_eq!(
+            loaded_contents(&load(only_agent_dir())),
+            vec!["agent rules", "apps rules", "workspace rules"]
+        );
+    }
+
+    /// A walk that starts outside the home tree never meets the home directory, so `agentDirOnly` alone
+    /// still reads to the root there (senpi documents `stopAt` as the way to bound it).
+    #[test]
+    fn agent_dir_only_leaves_a_walk_outside_the_home_tree_alone() {
+        let dir = crate::test_support::isolated_tempdir();
+        let home = dir.path().join("home");
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("outside").join("workspace");
+        write(&agent_dir.join("AGENTS.md"), "agent rules");
+        write(&home.join("AGENTS.md"), "home rules");
+        write(&dir.path().join("AGENTS.md"), "root rules");
+        write(
+            &dir.path().join("outside").join("AGENTS.md"),
+            "outside rules",
+        );
+        write(&cwd.join("AGENTS.md"), "workspace rules");
+
+        let files = load_project_context_files_from_home(
+            &cwd.to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            only_agent_dir(),
+            &home.to_string_lossy(),
+        );
+        assert_eq!(
+            loaded_contents(&files),
+            vec![
+                "agent rules",
+                "root rules",
+                "outside rules",
+                "workspace rules"
+            ]
+        );
+    }
+
+    /// A repository under the home directory with `agentDirOnly` and `stopAt` together keeps its project
+    /// instructions: the exclusion is the home directory, not everything beneath it.
+    #[test]
+    fn agent_dir_only_with_stop_at_still_loads_the_project_files_under_home() {
+        let dir = crate::test_support::isolated_tempdir();
+        let home = dir.path().join("home");
+        let agent_dir = dir.path().join("agent");
+        let repo = home.join("work").join("repo");
+        let cwd = repo.join("pkg");
+        write(&agent_dir.join("AGENTS.md"), "agent rules");
+        write(&home.join("AGENTS.md"), "home rules");
+        write(&home.join("work").join("AGENTS.md"), "work rules");
+        write(&repo.join("AGENTS.md"), "repo rules");
+        write(&cwd.join("AGENTS.md"), "pkg rules");
+        let load = |limits| {
+            load_project_context_files_from_home(
+                &cwd.to_string_lossy(),
+                &agent_dir.to_string_lossy(),
+                limits,
+                &home.to_string_lossy(),
+            )
+        };
+        let bounded = Some(crate::context_files::ContextFileLimits {
+            agent_dir_only: true,
+            stop_at: Some(repo.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            loaded_contents(&load(only_agent_dir())),
+            vec!["agent rules", "work rules", "repo rules", "pkg rules"]
+        );
+        assert_eq!(
+            loaded_contents(&load(bounded)),
+            vec!["agent rules", "repo rules", "pkg rules"]
+        );
+    }
+
+    /// senpi#7665 (stopAt): the last directory an upward walk reads, inclusive. A relative value resolves
+    /// against the agent dir, so it means the same thing whatever the process or session cwd is.
+    #[test]
+    fn stop_at_is_inclusive_and_resolves_against_the_agent_dir() {
+        let dir = crate::test_support::isolated_tempdir();
+        let home = dir.path().join("home");
+        let agent_dir = dir.path().join("dori").join("agent");
+        let repo = dir.path().join("repo");
+        let cwd = repo.join("pkg").join("src");
+        write(&agent_dir.join("AGENTS.md"), "agent rules");
+        write(&dir.path().join("AGENTS.md"), "above stop");
+        write(&repo.join("AGENTS.md"), "repo rules");
+        write(&cwd.join("AGENTS.md"), "src rules");
+        let load = |stop_at: &str| {
+            load_project_context_files_from_home(
+                &cwd.to_string_lossy(),
+                &agent_dir.to_string_lossy(),
+                limits_stopping_at(stop_at),
+                &home.to_string_lossy(),
+            )
+        };
+        let bounded = vec!["agent rules", "repo rules", "src rules"];
+        let absolute = repo.to_string_lossy().into_owned();
+
+        assert_eq!(loaded_contents(&load(absolute.as_str())), bounded);
+        assert_eq!(loaded_contents(&load("../../repo")), bounded);
+    }
+
+    /// A blank `stopAt` is unset, and one the walk never reaches (it starts elsewhere) changes nothing.
+    #[test]
+    fn a_blank_stop_at_or_one_the_walk_never_reaches_changes_nothing() {
+        let dir = crate::test_support::isolated_tempdir();
+        let home = dir.path().join("home");
+        let agent_dir = dir.path().join("agent");
+        let cwd = dir.path().join("project").join("sub");
+        write(&agent_dir.join("AGENTS.md"), "agent rules");
+        write(&dir.path().join("AGENTS.md"), "above");
+        write(&cwd.join("AGENTS.md"), "cwd rules");
+        let elsewhere = dir.path().join("elsewhere").to_string_lossy().into_owned();
+
+        for stop_at in ["", "   ", elsewhere.as_str()] {
+            let files = load_project_context_files_from_home(
+                &cwd.to_string_lossy(),
+                &agent_dir.to_string_lossy(),
+                limits_stopping_at(stop_at),
+                &home.to_string_lossy(),
+            );
+            assert_eq!(
+                loaded_contents(&files),
+                vec!["agent rules", "above", "cwd rules"],
+                "stopAt {stop_at:?} must leave the walk alone"
+            );
+        }
+    }
+
+    /// Both the home directory and `stopAt` compare by real path: a symlinked spelling of either side
+    /// still finds the boundary instead of walking past it.
+    #[cfg(unix)]
+    #[test]
+    fn home_and_stop_at_compare_real_paths() {
+        let dir = crate::test_support::isolated_tempdir();
+        let agent_dir = dir.path().join("agent");
+        let real_home = dir.path().join("real-home");
+        let link_home = dir.path().join("link-home");
+        let real_repo = dir.path().join("real-repo");
+        let link_repo = dir.path().join("link-repo");
+        write(&agent_dir.join("AGENTS.md"), "agent rules");
+        write(&dir.path().join("AGENTS.md"), "above");
+        write(&real_home.join("AGENTS.md"), "home rules");
+        write(&real_home.join("proj").join("AGENTS.md"), "proj rules");
+        write(&real_repo.join("AGENTS.md"), "repo rules");
+        write(&real_repo.join("pkg").join("AGENTS.md"), "pkg rules");
+        std::os::unix::fs::symlink(&real_home, &link_home).expect("home link");
+        std::os::unix::fs::symlink(&real_repo, &link_repo).expect("repo link");
+
+        let from_home = load_project_context_files_from_home(
+            &real_home.join("proj").to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            only_agent_dir(),
+            &link_home.to_string_lossy(),
+        );
+        assert_eq!(
+            loaded_contents(&from_home),
+            vec!["agent rules", "proj rules"]
+        );
+
+        let from_repo = load_project_context_files_from_home(
+            &real_repo.join("pkg").to_string_lossy(),
+            &agent_dir.to_string_lossy(),
+            limits_stopping_at(&link_repo.to_string_lossy()),
+            &real_home.to_string_lossy(),
+        );
+        assert_eq!(
+            loaded_contents(&from_repo),
+            vec!["agent rules", "repo rules", "pkg rules"]
+        );
     }
 
     #[test]

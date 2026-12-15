@@ -24,10 +24,25 @@ pub fn agents(
     agent_dir: &std::path::Path,
     config_directory: &str,
 ) -> Option<String> {
+    let home = maho_core::config::home_dir();
+    arms_with_scope(cwd, agent_dir, config_directory, false, &home)
+}
+
+/// senpi `preset-append.ts` (`agentDirOnly`): with `contextFiles.agentDirOnly` on, the nearest
+/// AGENTS.md walk does not take the home directory's own file, so a Claude-subscription turn reads
+/// no home instruction; the agent dir's file still applies. `home` is injected so a fixture can
+/// name a temporary home (the HOME env var is never mutated).
+pub fn arms_with_scope(
+    cwd: &std::path::Path,
+    agent_dir: &std::path::Path,
+    config_directory: &str,
+    agent_dir_only: bool,
+    home: &str,
+) -> Option<String> {
     let mut current = std::path::absolute(cwd).ok()?;
     let path = loop {
         let candidate = current.join("AGENTS.md");
-        if candidate.exists() {
+        if candidate.exists() && !(agent_dir_only && candidate_is_home_file(&candidate, home)) {
             break candidate;
         }
         if !current.pop() {
@@ -46,6 +61,15 @@ pub fn agents(
     } else {
         Some(format!("# CLAUDE.md\n\n{content}"))
     }
+}
+/// Whether `path` is the home directory's own instruction file (canonicalized, lexical fallback).
+fn candidate_is_home_file(path: &std::path::Path, home: &str) -> bool {
+    if home.is_empty() {
+        return false;
+    }
+    let home = maho_core::paths::canonicalize_path(home);
+    let candidate = maho_core::paths::canonicalize_path(&path.to_string_lossy());
+    std::path::Path::new(&candidate).parent() == Some(std::path::Path::new(&home))
 }
 pub fn project_rules(prompt: Option<&str>) -> Option<&str> {
     let prompt = prompt?;
@@ -278,6 +302,40 @@ mod tests {
         std::fs::write(child.join("AGENTS.md"), "  ").expect("empty");
         assert!(agents(&child, &global, ".omo").is_none());
     }
+    /// row 161 (`preset-append.ts`): with `agentDirOnly` on, the home directory's own AGENTS.md is
+    /// not the nearest instruction file; the agent dir's file applies instead. With it off, the home
+    /// file is used exactly as before.
+    #[test]
+    fn agent_dir_only_skips_the_home_agents_file() {
+        let directory = tempfile::tempdir().expect("dir");
+        let home = directory.path().join("home");
+        let project = home.join("project");
+        let child = project.join("child");
+        let agent_dir = home.join("agent");
+        std::fs::create_dir_all(&child).expect("mkdir");
+        std::fs::create_dir_all(&agent_dir).expect("mkdir");
+        std::fs::write(home.join("AGENTS.md"), "home instructions").expect("home file");
+        std::fs::write(agent_dir.join("AGENTS.md"), "agent instructions").expect("agent file");
+        let home_str = home.to_string_lossy().into_owned();
+
+        assert_eq!(
+            arms_with_scope(&child, &agent_dir, ".omo", false, &home_str).expect("agents"),
+            "# CLAUDE.md\n\nhome instructions",
+            "flag off keeps the home file"
+        );
+        assert_eq!(
+            arms_with_scope(&child, &agent_dir, ".omo", true, &home_str).expect("agents"),
+            "# CLAUDE.md\n\nagent instructions",
+            "agentDirOnly skips the home file and falls to the agent dir"
+        );
+        // A project file below home still wins either way.
+        std::fs::write(project.join("AGENTS.md"), "project instructions").expect("project file");
+        assert_eq!(
+            arms_with_scope(&child, &agent_dir, ".omo", true, &home_str).expect("agents"),
+            "# CLAUDE.md\n\nproject instructions"
+        );
+    }
+
     #[test]
     fn reserved_region_rejects_false_candidate_and_unterminated_region() {
         let valid = "<project_rules>\n## Project Instructions\nrule\n</project_rules>";

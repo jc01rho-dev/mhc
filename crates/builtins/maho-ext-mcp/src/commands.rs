@@ -408,6 +408,20 @@ async fn reconnect_server(
             &format!("MCP reconnect {name} connected"),
             NotificationType::Info,
         ),
+        // senpi#7498: a server whose saved sign-in was rotated away can never connect until it signs in again; say
+        // so with the way back instead of reporting the refusal as a generic failure.
+        Err(error)
+            if error
+                .mcp_failure_cause()
+                .is_some_and(crate::needs_auth::is_mcp_needs_auth_error) =>
+        {
+            notify(
+                &redact(&format!(
+                    "MCP reconnect {name} needs a new sign-in: {error}\nRestart with /mcp auth-start {name}, then /mcp auth-complete {name} <redirect-url>."
+                )),
+                NotificationType::Error,
+            )
+        }
         Err(error) => notify(
             &redact(&format!("MCP reconnect {name} failed: {error}")),
             NotificationType::Error,
