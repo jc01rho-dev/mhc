@@ -259,13 +259,13 @@ mod tests {
         let hold = live_row_hold(&session).expect("a held session reports its hold");
         assert_eq!(hold.queue_depth, 1);
         let bare: crate::session_row_hold::SessionRowHold = serde_json::from_value(
-            crate::session_row_hold::session_row_hold(&session.holds(), 0).expect("the same hold"),
+            crate::session_row_hold::session_row_hold(&session.holds(), admission.pending_count())
+                .expect("the same hold"),
         )
         .expect("a readable row");
         assert_eq!(
-            (&hold.kind, &hold.key, &hold.since, &hold.data),
-            (&bare.kind, &bare.key, &bare.since, &bare.data),
-            "the pending count must move only the queue depth"
+            hold, bare,
+            "reading the pending count eagerly must give the very row the lazy path builds"
         );
 
         for id in ["delivery-2", "delivery-3"] {
@@ -284,6 +284,14 @@ mod tests {
             .restore_queued("delivery-9", owned());
         assert_eq!(unheld.external_admission().pending_count(), 1);
         assert_eq!(live_row_hold(&unheld), None);
+        assert_eq!(
+            crate::session_row_hold::session_row_hold(
+                &unheld.holds(),
+                unheld.external_admission().pending_count(),
+            ),
+            None,
+            "an unheld session reported no hold before the pending count was read lazily too"
+        );
     }
     /// senpi#7583: a worker reads the holds the session-state builder publishes - the same hold the live session
     /// reports, with the published held-input count as its queue depth.
