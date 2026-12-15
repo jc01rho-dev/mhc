@@ -10,7 +10,8 @@
 
 use std::ops::Range;
 
-/// The byte range of every parsed line of a session file, in file order.
+/// The byte range of every line of a session file, in 0-based file line order (`0` is the header
+/// line; `1+` are subsequent lines in the file, including any empty lines).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LineByteRanges {
     /// One range per line, `start..end` as byte offsets from the file's first byte, `end` exclusive and
@@ -56,11 +57,10 @@ impl LineByteRanges {
         }
     }
 
-    /// Records one appended line of `written` bytes, `\n` included, which starts where the index's
-    /// covered bytes end. This is what keeps an opened session's index true as its writer appends.
+    /// Records one appended `\n`-terminated line of `written` bytes (`\n` included), starting where
+    /// the index's covered bytes end. This is what keeps an opened session's index true as its writer appends.
     ///
-    /// A line is appended as written (one transaction plus its newline), so `written` must end with `\n`;
-    /// an unterminated append records nothing, because its end is not yet known.
+    /// Callers must pass the byte length of a complete `\n`-terminated line; a `0`-byte append is ignored.
     pub fn append_line(&mut self, written: usize) {
         if written == 0 {
             return;
@@ -146,6 +146,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_empty_interior_line_is_indexed_as_a_file_line() {
+        let content = "{\"a\":1}\n\n{\"b\":2}\n";
+        let ranges = LineByteRanges::of(content);
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(ranges.line(content, 0), Some("{\"a\":1}"));
+        assert_eq!(ranges.line(content, 1), Some(""));
+        assert_eq!(ranges.line(content, 2), Some("{\"b\":2}"));
+        assert_eq!(ranges.covered_bytes(), content.len());
+    }
+
     /// A fragment's index is still stated in the file's offsets, so it composes with the whole-file
     /// convention instead of shifting every range by the fragment's start.
     #[test]
@@ -173,7 +184,7 @@ mod tests {
         assert_eq!(ranges.covered_bytes(), 16);
         let whole = format!("{{\"a\":1}}\n{appended}");
         assert_eq!(ranges.line(&whole, 1), Some("{\"b\":2}"));
-        // An unterminated append records nothing: its end is not known yet.
+        // A zero-byte append is ignored.
         ranges.append_line(0);
         assert_eq!(ranges.len(), 2);
     }

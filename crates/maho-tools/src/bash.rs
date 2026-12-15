@@ -532,7 +532,6 @@ pub fn create_shell_tool_definition(
             }
             // senpi#7901: a name the launch declared engine-only never reaches a command the model runs,
             // over any value the engine inherited and whatever the caller's passthrough setting.
-
             crate::env_scrub::withhold_registered(&mut context.env);
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): bash runs unconfined; opt-in bwrap/sandbox-exec
             // write confinement via `bashSandbox` (default off), applied after the hook and scrub.
