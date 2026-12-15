@@ -1290,10 +1290,16 @@ impl Agent {
                 let Some(inner) = agent.upgrade() else {
                     return;
                 };
-                let listeners: Vec<_> = lock(&inner.transport_activity_listeners)
-                    .iter()
-                    .map(|(_, listener)| Arc::clone(listener))
-                    .collect();
+                let listeners: Vec<_> = {
+                    let guard = lock(&inner.transport_activity_listeners);
+                    if guard.is_empty() {
+                        return;
+                    }
+                    guard
+                        .iter()
+                        .map(|(_, listener)| Arc::clone(listener))
+                        .collect()
+                };
                 for listener in listeners {
                     listener();
                 }

@@ -15,21 +15,38 @@ pub fn with_account_auth_guidance(
 }
 
 fn model_limit_sentence(blocked: &AllAccountsBlockedError, model: &str, now: f64) -> String {
-    let subject = match &blocked.unavailable_account {
-        None => "All Anthropic Subscription accounts have".to_owned(),
-        Some(account) => format!("Claude account '{}' has", account.name),
+    let lead = match &blocked.unavailable_account {
+        None => format!(
+            "{}{model}",
+            maho_core::retry_fallback::classification_text::CLAUDE_POOL_MODEL_LIMIT_LEAD
+        ),
+        Some(account) => format!(
+            "Claude account '{}' has hit the usage limit for model {model}",
+            account.name
+        ),
     };
     let Some(until) = blocked.soonest_unblock_at.filter(|until| until.is_finite()) else {
-        return format!("{subject} hit the usage limit for model {model}.");
+        return format!("{lead}.");
     };
     let wait_ms = (until - now).max(0.0);
     let minutes = (wait_ms / 60_000.0).ceil() as u64;
     format!(
-        "{subject} hit the usage limit for model {model}; it resets in {} hours {} minutes, at {}.",
+        "{lead}; it resets in {} hours {} minutes, at {}.",
         minutes / 60,
         minutes % 60,
         crate::model_blocks::iso_ms(until)
     )
+}
+
+fn pool_block_reason(blocked: &AllAccountsBlockedError) -> &'static str {
+    match blocked.block_reason {
+        Some("auth_error") => "authentication error",
+        Some("rate_limit") => "rate limit",
+        Some("billing") => "billing error",
+        Some("org_not_allowed") => "organization restriction",
+        Some(other) => other,
+        None => "blocked accounts",
+    }
 }
 
 fn retry_after_marker(blocked: &AllAccountsBlockedError, now: f64) -> String {
@@ -59,16 +76,33 @@ pub fn with_account_auth_guidance_at(
                 blocked.soonest_unblock_at,
                 blocked.block_reason,
             )
-        } else if blocked.block_reason == Some("auth_error") {
-            format!(
-                "{}{}",
-                maho_core::retry_fallback::classification_text::CLAUDE_POOL_BLOCKED_HEADING,
-                "authentication error).\n  /login anthropic-subscription - re-authenticate to refresh the blocked account\n  /claude-account list - inspect account states"
-            )
         } else {
-            format!(
-                "{message}\n  /claude-account list - inspect account states\n  /login anthropic-subscription - add another account"
-            )
+            // senpi#4712: every pool-blocked rendering opens with `CLAUDE_POOL_BLOCKED_HEADING` so
+            // `fallback_classification_text` strips per-account names below it before classifying.
+            let mut lines = vec![format!(
+                "{}{}).",
+                maho_core::retry_fallback::classification_text::CLAUDE_POOL_BLOCKED_HEADING,
+                pool_block_reason(blocked)
+            )];
+            if blocked.block_reason != Some("auth_error") {
+                // The pool's own sentence keeps the reset instant a reader (and the goal's legacy
+                // ISO-instant fallback) relies on; it sits below the heading, so no classifier reads it.
+                lines.push(message.clone());
+            }
+            for account in &blocked.accounts {
+                lines.push(format!("  account '{}': {}", account.name, account.reason));
+            }
+            if blocked.block_reason == Some("auth_error") {
+                lines.push(
+                    "  /login anthropic-subscription - re-authenticate to refresh the blocked account"
+                        .to_owned(),
+                );
+                lines.push("  /claude-account list - inspect account states".to_owned());
+            } else {
+                lines.push("  /claude-account list - inspect account states".to_owned());
+                lines.push("  /login anthropic-subscription - add another account".to_owned());
+            }
+            lines.join("\n")
         };
         let marker = retry_after_marker(blocked, now);
         return match &blocked.limited_model {
@@ -203,5 +237,81 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with(" (retry-after-ms: 3900000)"), "{text}");
+    }
+
+    /// senpi#4712 (row 119): real output from `with_account_auth_guidance_at` carrying misleading
+    /// account names (`billing-team`, `Opus weekly limit`) keeps its fixed heading and retry marker
+    /// through `fallback_classification_text`, and never fools the billing or quota classifiers.
+    #[test]
+    fn real_pool_guidance_with_misleading_account_names_does_not_misclassify() {
+        use crate::affinity::BlockedAccountState;
+        use maho_core::retry_fallback::{
+            billing::is_billing_error_message, circuit_probes::is_quota_exhaustion_message,
+            classification_text::fallback_classification_text,
+        };
+
+        let auth_blocked = AllAccountsBlockedError {
+            soonest_unblock_at: None,
+            block_reason: Some("auth_error"),
+            unavailable_account: None,
+            limited_model: None,
+            rate_limited_until: None,
+            accounts: Box::from([
+                BlockedAccountState {
+                    name: "billing-team".into(),
+                    reason: "auth_error".into(),
+                    until: None,
+                },
+                BlockedAccountState {
+                    name: "Opus weekly limit".into(),
+                    reason: "auth_error".into(),
+                    until: None,
+                },
+            ]),
+        };
+        let rendered = with_account_auth_guidance_at(&anyhow::Error::new(auth_blocked), None, 0.0);
+        assert!(rendered.contains("billing-team"), "{rendered}");
+        assert!(rendered.contains("Opus weekly limit"), "{rendered}");
+        let classified = fallback_classification_text(Some(&rendered)).expect("classified");
+        assert!(!classified.contains("billing-team"), "{classified}");
+        assert!(!classified.contains("Opus weekly limit"), "{classified}");
+        assert!(!is_billing_error_message(Some(&rendered)), "{rendered}");
+        assert!(!is_quota_exhaustion_message(Some(&rendered)), "{rendered}");
+
+        let model_blocked = AllAccountsBlockedError {
+            soonest_unblock_at: Some(60_000.0),
+            block_reason: Some("rate_limit"),
+            unavailable_account: None,
+            limited_model: Some("claude-opus-5".into()),
+            rate_limited_until: Some(60_000.0),
+            accounts: Box::from([BlockedAccountState {
+                name: "billing-team".into(),
+                reason: "rate_limit".into(),
+                until: Some(60_000.0),
+            }]),
+        };
+        let rendered_limit =
+            with_account_auth_guidance_at(&anyhow::Error::new(model_blocked), None, 0.0);
+        assert!(rendered_limit.contains("billing-team"), "{rendered_limit}");
+        let classified_limit =
+            fallback_classification_text(Some(&rendered_limit)).expect("classified");
+        assert!(
+            !classified_limit.contains("billing-team"),
+            "{classified_limit}"
+        );
+        assert!(
+            classified_limit.starts_with(
+                maho_core::retry_fallback::classification_text::CLAUDE_POOL_MODEL_LIMIT_LEAD
+            ),
+            "{classified_limit}"
+        );
+        assert_eq!(
+            maho_ai::utils::retry_hint::parse_retry_after_ms_marker(classified_limit.as_ref()),
+            Some(60_000)
+        );
+        assert!(
+            !is_billing_error_message(Some(&rendered_limit)),
+            "{rendered_limit}"
+        );
     }
 }

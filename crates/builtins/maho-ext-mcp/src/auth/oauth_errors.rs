@@ -13,6 +13,7 @@ pub enum OAuthFailureKind {
     NoVerifier,
     Headless,
     MissingEnv,
+    ResourceMismatch,
 }
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{error}")]
@@ -35,9 +36,11 @@ impl OAuthFlowError {
             oauth_error_description: None,
         }
     }
-    /// Names the authorization server's own answer (senpi#7859), bounded for display.
+    /// Names the authorization server's own answer (senpi#7859), which decides what a refusal drops. Only an
+    /// identifier the server could have sent is kept, bounded like the description.
     pub fn with_oauth_code(mut self, code: impl Into<String>, description: Option<&str>) -> Self {
-        self.oauth_error = Some(code.into());
+        let code = bounded_oauth_text(&code.into());
+        self.oauth_error = (!code.is_empty()).then_some(code);
         self.oauth_error_description = description
             .map(bounded_oauth_text)
             .filter(|text| !text.is_empty());
@@ -91,6 +94,71 @@ pub fn is_invalid_grant(error: &Value) -> bool {
     let text = error_text(error).to_lowercase();
     text.contains("invalid_grant") || text.contains("invalid_token")
 }
+/// What a refused refresh means for the stored sign-in, by the RFC 6749 section 5.2 `error` code (senpi#7859):
+/// `grant_rejected` spends the grant (drop its tokens, keep the registration), `client_rejected` refuses the client
+/// (drop tokens and registration), `refused` needs a new sign-in but drops nothing, and `transient` is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenEndpointFailure {
+    GrantRejected,
+    ClientRejected,
+    Refused,
+    Transient,
+}
+
+/// How a token-endpoint failure reads as an `OAuthFailureKind` (senpi#7859), the same split `refused_error` reports: a
+/// spent grant is `invalid_grant` and every other refusal asks for a new sign-in. What a refusal *drops* is decided
+/// by `refused_record`, and a code exchange reads the server's own code rather than this family (`oauth.rs`).
+impl From<TokenEndpointFailure> for OAuthFailureKind {
+    fn from(failure: TokenEndpointFailure) -> Self {
+        match failure {
+            TokenEndpointFailure::GrantRejected => OAuthFailureKind::InvalidGrant,
+            TokenEndpointFailure::ClientRejected | TokenEndpointFailure::Refused => {
+                OAuthFailureKind::NeedsAuth
+            }
+            TokenEndpointFailure::Transient => OAuthFailureKind::Transient,
+        }
+    }
+}
+
+const TRANSIENT_OAUTH_CODES: [&str; 3] = ["temporarily_unavailable", "server_error", "slow_down"];
+
+pub fn classify_token_endpoint_failure(error: &Value) -> TokenEndpointFailure {
+    let Some(code) = oauth_error_code(error) else {
+        return TokenEndpointFailure::Transient;
+    };
+    if TRANSIENT_OAUTH_CODES.contains(&code) {
+        return TokenEndpointFailure::Transient;
+    }
+    if code == "invalid_grant" || code == "invalid_token" {
+        return TokenEndpointFailure::GrantRejected;
+    }
+    if code == "invalid_client" || code == "unauthorized_client" {
+        return TokenEndpointFailure::ClientRejected;
+    }
+    TokenEndpointFailure::Refused
+}
+
+/// The four terminal RFC 6749 section 5.2 codes a code exchange retires (upstream `isInvalidGrant`, senpi#7859): the
+/// authorization code it carried is spent, whether the grant or the client was refused.
+pub fn refused_authorization_code(error: &OAuthFlowError) -> bool {
+    matches!(
+        error.oauth_error.as_deref(),
+        Some("invalid_grant" | "invalid_token" | "invalid_client" | "unauthorized_client")
+    )
+}
+
+/// The machine-readable RFC 6749 section 5.2 `error` of a failed token request: an SDK-shaped value carries
+/// `errorCode`, a raw token-endpoint body carries `error` (senpi#7859). Only a bounded identifier is accepted.
+pub fn oauth_error_code(error: &Value) -> Option<&str> {
+    error
+        .get("errorCode")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("error").and_then(Value::as_str))
+        .filter(|code| {
+            !code.is_empty() && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
 pub fn is_transient_token_error(error: &Value) -> bool {
     if is_invalid_grant(error) {
         return false;

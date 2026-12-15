@@ -407,7 +407,7 @@ impl ExtensionUi for HeaderUi {
     }
 }
 #[tokio::test]
-async fn session_start_and_model_select_refresh_the_preset_header() {
+async fn session_start_sets_the_preset_header_once_and_a_model_select_leaves_it() {
     let ui = Arc::new(HeaderUi(std::sync::Mutex::new(None)));
     let mut ctx = context();
     ctx.ui = ui.clone();
@@ -455,12 +455,12 @@ async fn session_start_and_model_select_refresh_the_preset_header() {
     api.registered.handlers[&EventKind::ModelSelect][0](&mut select, &ctx)
         .await
         .unwrap();
+    // senpi#7411: the header is the transcript's first row and is set once at session start. A model switch
+    // must never rewrite it - that changes a row above the screen, which the renderer can only show by
+    // clearing the scrollback and replaying the whole transcript.
     assert!(
-        ui.0.lock()
-            .unwrap()
-            .take()
-            .expect("header refreshed")
-            .is_none()
+        ui.0.lock().unwrap().is_none(),
+        "a model switch must not touch the header"
     );
 }
 

@@ -1333,7 +1333,12 @@ impl McpClient {
             None => request,
         }
     }
-    async fn http_request(&self, value: &Value) -> Result<reqwest::Response, McpError> {
+    /// `Ok((response, token))`, `token` being the access token the request carried, so a 401 refresh never
+    /// re-presents a refused one (senpi#7859).
+    async fn http_request(
+        &self,
+        value: &Value,
+    ) -> Result<(reqwest::Response, Option<String>), McpError> {
         let ClientTransport::Http {
             client,
             url,
@@ -1358,6 +1363,7 @@ impl McpClient {
         for (name, value) in headers {
             request = request.header(name, value);
         }
+        let mut sent_access_token = None;
         if let Some(refresh) = self.auth.read().await.as_ref() {
             let tokens = refresh.ensure_fresh().await.map_err(|error| {
                 let terminal = crate::needs_auth::is_oauth_needs_auth_error(&error);
@@ -1382,6 +1388,7 @@ impl McpClient {
                     "request",
                 )
             })?;
+            sent_access_token = Some(tokens.access_token.clone());
             request = request.bearer_auth(tokens.access_token);
         }
         if let Some(id) = session.read().await.as_ref() {
@@ -1390,9 +1397,10 @@ impl McpClient {
         // Transient failures before the server ran the request are resent here; a 401/403 is never retried, so
         // the challenge handling of the caller still sees it.
         let class = crate::http_retry::classify_mcp_request(None, value);
-        crate::http_retry::send_with_mcp_retry(request, Some(class))
+        let response = crate::http_retry::send_with_mcp_retry(request, Some(class))
             .await
-            .map_err(|e| failure(&self.server, McpErrorKind::Connect, net_text(&e), "request"))
+            .map_err(|e| failure(&self.server, McpErrorKind::Connect, net_text(&e), "request"))?;
+        Ok((response, sent_access_token))
     }
     fn http_status_error(&self, status: u16, www_authenticate: Option<&str>) -> McpError {
         let mut error = failure(
@@ -1407,6 +1415,12 @@ impl McpClient {
         );
         let mut cause = json!({"status":status});
         if let Some(raw) = www_authenticate {
+            // senpi#7875: the next sign-in starts from the metadata URL this answer names.
+            if matches!(status, 401 | 403)
+                && let ClientTransport::Http { url, .. } = &self.io
+            {
+                crate::auth::oauth::record_challenge(url.as_str(), Some(raw));
+            }
             cause["wwwAuthenticate"] = Value::String(raw.into());
             if let Some(challenge) = crate::auth::challenge::parse_www_authenticate(raw)
                 && !challenge.scopes.is_empty()
@@ -1439,7 +1453,7 @@ impl McpClient {
             let mut stepped = false;
             let mut forced = false;
             let mut response = loop {
-                let response = self.http_request(value).await?;
+                let (response, sent_access_token) = self.http_request(value).await?;
                 if response.status().is_success() {
                     break response;
                 }
@@ -1485,7 +1499,13 @@ impl McpClient {
                     && let Some(auth) = &auth
                 {
                     forced = true;
-                    if auth.force_refresh().await.is_ok() {
+                    // senpi#7859: the refresh carries the refused token, so a holder whose token another session
+                    // already replaced reuses that one instead of presenting the same refresh token again.
+                    let renewed = match &sent_access_token {
+                        Some(rejected) => auth.refresh_rejected(rejected).await,
+                        None => auth.force_refresh().await,
+                    };
+                    if renewed.is_ok() {
                         continue;
                     }
                 }

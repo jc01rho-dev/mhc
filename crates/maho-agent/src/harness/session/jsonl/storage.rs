@@ -18,10 +18,11 @@ use crate::harness::session::values::{
 use crate::harness::types::FileSystem;
 
 use super::io::{
-    file_value, parse_jsonl_transaction, publish_file_atomically, publish_jsonl, read_jsonl_header,
-    serialize_jsonl_transaction,
+    file_value, parse_jsonl_transaction, publish_file_atomically, publish_jsonl_indexed,
+    read_jsonl_header, serialize_jsonl_transaction,
 };
 use super::legacy_v3::LegacyV3Source;
+use super::line_byte_ranges::LineByteRanges;
 use super::types::{JSONL_STORAGE_VERSION, JsonlStorageHeader, JsonlStorageOptions};
 
 fn split_complete_lines(content: &str) -> (Vec<&str>, bool) {
@@ -54,6 +55,10 @@ pub struct JsonlStorage {
     path: String,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
     header: JsonlStorageHeader,
+    /// senpi#7445 (ledger row 169): where each line of the file sits, as byte offsets from the file's
+    /// first byte, so one entry's body can be fetched by byte range instead of the session holding every
+    /// long string resident. Kept true as this storage appends.
+    line_ranges: std::sync::Mutex<LineByteRanges>,
     backing: std::sync::Mutex<JsonlBacking>,
     state: std::sync::Mutex<InMemoryStorageState>,
     lifecycle: std::sync::Mutex<StorageLifecycle>,
@@ -77,6 +82,52 @@ impl JsonlStorage {
         &self.header
     }
 
+    /// senpi#7445 (ledger row 169): snapshot of every indexed file line's byte range (offsets from
+    /// the file's first byte; 0-based file line index where `0` is the header and `1+` are transaction
+    /// lines). Covers the file as created/opened/upgraded plus every line appended since.
+    pub fn line_byte_ranges(&self) -> LineByteRanges {
+        self.line_ranges.lock().expect("jsonl line ranges").clone()
+    }
+
+    /// Byte range of 0-based file line `index` (`0` is the header line, `1+` are transaction lines)
+    /// without cloning the full index.
+    pub fn line_range(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        self.line_ranges
+            .lock()
+            .expect("jsonl line ranges")
+            .get(index)
+    }
+
+    /// The text of 0-based file line `index` (`0` is the header, `1+` are transaction lines) read
+    /// back from the file when the index covers it.
+    ///
+    /// The read uses the injected filesystem's whole-file read because no partial-read capability
+    /// exists on `FileSystem` yet.
+    pub async fn line_text(
+        &self,
+        index: usize,
+        context: &Context,
+    ) -> Result<Option<String>, SessionError> {
+        let range = self.line_range(index);
+        let Some(range) = range else {
+            return Ok(None);
+        };
+        let content = self
+            .file_system
+            .read_text_file(&self.path, context)
+            .await
+            .map_err(|error| {
+                SessionError::new(
+                    SessionErrorKind::Io,
+                    format!(
+                        "Failed to read JSONL storage {}: {}",
+                        self.path, error.message
+                    ),
+                )
+            })?;
+        Ok(content.get(range).map(str::to_owned))
+    }
+
     pub fn is_legacy_v3(&self) -> bool {
         matches!(
             *self.backing.lock().expect("jsonl backing"),
@@ -95,6 +146,7 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header: header.clone(),
+            line_ranges: std::sync::Mutex::new(LineByteRanges::default()),
             backing: std::sync::Mutex::new(JsonlBacking::V4),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
@@ -106,7 +158,7 @@ impl JsonlStorage {
         };
         let writes = prepared.writes.clone();
         let publish_context = context.clone();
-        publish_jsonl(
+        let published_ranges = publish_jsonl_indexed(
             options.file_system.clone(),
             options.path.clone(),
             &header,
@@ -127,6 +179,9 @@ impl JsonlStorage {
             .lock()
             .expect("jsonl state")
             .apply_validated(&prepared.writes);
+        // senpi#7445 (ledger row 169): record the exact ranges published without a post-publish re-read,
+        // so a read failure cannot fail a creation whose file is already on disk.
+        *storage.line_ranges.lock().expect("jsonl line ranges") = published_ranges;
         Ok(storage)
     }
 
@@ -167,6 +222,7 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header,
+            line_ranges: std::sync::Mutex::new(LineByteRanges::default()),
             backing: std::sync::Mutex::new(JsonlBacking::V3(source.clone())),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
@@ -191,6 +247,10 @@ impl JsonlStorage {
             &format!("Failed to read JSONL storage {}", options.path),
         )?;
         let (lines, torn) = split_complete_lines(&content);
+        // senpi#7445 (ledger row 169): when a torn tail is truncated below, index the repaired complete
+        // prefix that is published atomically so `covered_bytes()` matches the file on disk.
+        let repaired_content = torn.then(|| format!("{}\n", lines.join("\n")));
+        let line_ranges = LineByteRanges::of(repaired_content.as_deref().unwrap_or(&content));
         if header.storage_version != JSONL_STORAGE_VERSION {
             return Err(SessionError::new(
                 SessionErrorKind::Io,
@@ -205,6 +265,7 @@ impl JsonlStorage {
             path: options.path.clone(),
             now: options.now.clone().unwrap_or_else(default_now),
             header: header.clone(),
+            line_ranges: std::sync::Mutex::new(line_ranges),
             backing: std::sync::Mutex::new(JsonlBacking::V4),
             state: std::sync::Mutex::new(InMemoryStorageState::new()),
             lifecycle: std::sync::Mutex::new(StorageLifecycle::Open),
@@ -226,8 +287,7 @@ impl JsonlStorage {
                 .expect("jsonl state")
                 .advance_next_seq(next_seq)?;
         }
-        if torn {
-            let content = format!("{}\n", lines.join("\n"));
+        if let Some(content) = repaired_content {
             let file_system = options.file_system.clone();
             let path = options.path.clone();
             publish_file_atomically(
@@ -283,6 +343,13 @@ impl JsonlStorage {
                     .await,
                 &format!("Failed to append JSONL storage {}", self.path),
             )?;
+            // senpi#7445 review (ledger row 169): the index follows the writer, so an entry appended after
+            // the load is addressable on exactly the basis the loaded lines are: byte offsets from the
+            // file's first byte, the new line starting where the covered bytes end.
+            self.line_ranges
+                .lock()
+                .expect("jsonl line ranges")
+                .append_line(line.len());
         }
         let stats = self
             .state
@@ -326,7 +393,7 @@ impl JsonlStorage {
         let publish_context = context.clone();
         let committed_writes = prepared.writes.clone();
         let publish_writes = committed_writes.clone();
-        publish_jsonl(
+        let upgraded_ranges = publish_jsonl_indexed(
             self.file_system.clone(),
             self.path.clone(),
             &upgraded_header,
@@ -348,6 +415,9 @@ impl JsonlStorage {
             .lock()
             .expect("jsonl state")
             .apply_validated(&committed_writes);
+        // The upgrade rewrote the file from its header; record the published ranges and switch to V4
+        // without any fallible I/O between state application and the backing flip.
+        *self.line_ranges.lock().expect("jsonl line ranges") = upgraded_ranges;
         *self.backing.lock().expect("jsonl backing") = JsonlBacking::V4;
         Ok(CommitResult {
             first_seq: prepared.result.first_seq + 1,

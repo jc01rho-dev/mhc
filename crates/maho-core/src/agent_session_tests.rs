@@ -5994,6 +5994,229 @@ async fn take_queued_deliveries_removes_only_delivery_carriers_and_drops_their_a
     assert!(matches!(receipt.outcome(), Some(Err(_))));
 }
 
+// senpi#7513 (review point 4): the real admit path, per lane. A followUp delivery admitted while the
+// session is idle is retained in custody BEFORE its positive receipt, writes its brief stamped with
+// the ticket when the turn runs, and closes custody exactly once when the run settles.
+#[tokio::test]
+async fn a_followup_delivery_is_retained_before_its_receipt_and_closed_once_when_written() {
+    let (session, _provider) = ledger_session(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    keep_custom_messages(&session);
+    let admitted = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "fu-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect("admit");
+    assert_eq!(admitted["kind"], "started");
+    // Custody was retained before the positive receipt returned: a queued ticket names the delivery.
+    let tickets: Vec<String> = session.with_work_obligations(|registry| {
+        registry
+            .active()
+            .iter()
+            .filter(|record| record.state == crate::work_custody_record::CustodyState::Queued)
+            .filter_map(|record| record.ticket_id.clone())
+            .collect()
+    });
+    assert_eq!(tickets.len(), 1, "one retained ticket: {tickets:?}");
+    let ticket = tickets[0].clone();
+    // Wait for the admitted turn to write the brief and settle; custody closes once and leaves no active record.
+    session.wait_for_idle().await;
+    let written_for_ticket = session.with_session_manager(|manager| {
+        manager
+            .entries_of_types(&["custom_message"])
+            .into_iter()
+            .filter(|entry| {
+                entry.pointer("/details/ticketId").and_then(Value::as_str) == Some(ticket.as_str())
+            })
+            .count()
+    });
+    assert_eq!(written_for_ticket, 1, "brief written once with its ticket");
+    assert_eq!(custody_state(&session, &ticket).as_deref(), Some("settled"));
+    assert!(session.with_work_obligations(|registry| registry.active().is_empty()));
+    session.dispose().await;
+}
+
+// senpi#7513 (review point 1): a delivery that cannot be retained answers exactly
+// `delivery_not_persisted: ...` and leaves no admission behind, so a restart cannot replay it.
+#[tokio::test]
+async fn a_delivery_that_cannot_be_retained_answers_delivery_not_persisted() {
+    let session = test_session();
+    // The live session retains fine (positive control): a retained delivery never answers the refusal.
+    let admitted = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "np-ok", "text": "probe", "deliverAs": "followUp", "whenIdle": "queue"}),
+            &serde_json::json!({}),
+        )
+        .expect("a retainable delivery is admitted");
+    assert_eq!(admitted["kind"], "queued");
+    assert!(!session.with_work_obligations(|registry| registry.active().is_empty()));
+    session.dispose().await;
+    // After dispose, custody appends fail ("Session disposed"): the admission refuses with the
+    // exact delivery_not_persisted prefix and leaves np-1 out of pending admissions.
+    let error = session
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "np-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect_err("a disposed session cannot retain custody");
+    assert!(
+        error.starts_with("delivery_not_persisted:"),
+        "exact refusal prefix, got: {error}"
+    );
+    let pending = session.external_admission().list()["pending"].clone();
+    assert!(
+        !pending
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == "np-1")),
+        "refused delivery must not remain pending: {pending}"
+    );
+}
+
+// senpi#7513 (review points 2+3): the unload take keeps a ticketed carrier queued and admitted
+// (custody replays it on reopen), while the interrupt take removes it and settles its waiting send
+// as cleared - the two modes are distinct, and neither duplicates a delivery.
+#[tokio::test]
+async fn ticketed_deliveries_survive_unload_but_settle_cleared_on_interrupt() {
+    let session = test_session();
+    let _admitted = session
+        .external_admission()
+        .admit(
+            &serde_json::json!({"delivery_id": "d1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+            true,
+            |_, _| Ok(()),
+        )
+        .expect("admit");
+    let mut carrier = queued_delivery_carrier("d1");
+    if let Some(details) = carrier.details.as_mut()
+        && let Some(object) = details.as_object_mut()
+    {
+        object.insert(
+            "ticketId".into(),
+            serde_json::Value::String("ticket-1".into()),
+        );
+    }
+    let carrier_message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
+        carrier.clone(),
+    ));
+    let delivery_receipt = maho_ext_api::MessageDeliveryReceipt::pending();
+    session.track_queued_custom_receipt(carrier.clone(), delivery_receipt.clone());
+    session.agent.follow_up(carrier_message.clone());
+
+    // Unload mode: stays queued + admitted and its waiting send stays pending (custody replays on reopen).
+    session.take_queued_deliveries_for_unload();
+    assert!(session.agent.contains_queued_message(&carrier_message));
+    assert_eq!(
+        session.external_admission().list()["pending"],
+        serde_json::json!(["d1"])
+    );
+    assert!(delivery_receipt.outcome().is_none());
+
+    // Interrupt mode: leaves the queue, drops the admission, and the waiting send settles cleared.
+    session.take_queued_deliveries();
+    assert!(!session.agent.contains_queued_message(&carrier_message));
+    assert_eq!(
+        session.external_admission().list()["pending"],
+        serde_json::json!([])
+    );
+    assert!(matches!(delivery_receipt.outcome(), Some(Err(_))));
+}
+
+// senpi#7513 (review points 3+4): a non-notice delivery retained before its positive receipt
+// survives an unload before any turn wrote its brief, replays exactly once on reopen, and does
+// not duplicate on a second restore.
+#[tokio::test]
+async fn an_unwritten_retained_delivery_replays_once_on_reopen_after_unload() {
+    let session_id = "delivery-unload-reopen";
+    let original = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        Some(crate::session_manager::NewSessionOptions {
+            id: Some(session_id.into()),
+            ..Default::default()
+        }),
+        None,
+    ));
+    let admitted = original
+        .admit_external_message(
+            &serde_json::json!({"delivery_id": "d-reopen", "text": "replay me", "deliverAs": "followUp"}),
+            &serde_json::json!({}),
+        )
+        .expect("admit");
+    assert_eq!(admitted["kind"], "started");
+    // Snapshot the persisted entries before the spawned turn polls (unloaded before the brief was written).
+    assert!(
+        original.with_session_manager(|manager| manager
+            .entries_of_types(&["custom_message"])
+            .is_empty()),
+        "brief not yet written at unload"
+    );
+    original.take_queued_deliveries_for_unload();
+    let entries = original.with_session_manager(|manager| {
+        let mut entries = manager.header().into_iter().collect::<Vec<_>>();
+        entries.extend(manager.entries());
+        entries
+    });
+    let ticket = entries
+        .iter()
+        .find(|entry| entry["customType"] == "work-custody")
+        .and_then(|entry| entry["data"]["ticketId"].as_str())
+        .expect("retained custody ticket")
+        .to_owned();
+    original.dispose().await;
+
+    let restored = test_session_with_manager(SessionManager::in_memory(
+        "/tmp",
+        Some(crate::session_manager::NewSessionOptions {
+            id: Some(session_id.into()),
+            ..Default::default()
+        }),
+        Some(entries),
+    ));
+    let (restored, _provider) = attach_faux(
+        &restored,
+        vec![
+            maho_ai::providers::faux::faux_assistant_message("replayed", Default::default()).into(),
+        ],
+    );
+    keep_custom_messages(&restored);
+    let mut binding = restored.bind_session_lifecycle();
+    binding.restore().await.expect("restore");
+    restored.wait_for_idle().await;
+
+    let count_for_ticket = |session: &AgentSession| {
+        session.with_session_manager(|manager| {
+            manager
+                .entries_of_types(&["custom_message"])
+                .into_iter()
+                .filter(|entry| {
+                    entry.pointer("/details/ticketId").and_then(Value::as_str)
+                        == Some(ticket.as_str())
+                })
+                .count()
+        })
+    };
+    assert_eq!(
+        count_for_ticket(&restored),
+        1,
+        "replayed brief written once"
+    );
+    assert!(
+        matches!(
+            custody_state(&restored, &ticket).as_deref(),
+            Some("consumed" | "settled")
+        ),
+        "replayed custody closed: {:?}",
+        custody_state(&restored, &ticket)
+    );
+    let mut second = restored.bind_session_lifecycle();
+    second.restore().await.expect("second restore");
+    restored.wait_for_idle().await;
+    assert_eq!(count_for_ticket(&restored), 1, "no duplicate replay");
+    restored.dispose().await;
+}
+
 #[test]
 fn take_queued_deliveries_with_nothing_queued_changes_nothing() {
     let session = test_session();
@@ -18026,10 +18249,17 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
     let reduced = session
-        .reduce_for_switch_target(&target, measured)
+        .reduce_for_switch_target(
+            &target,
+            crate::agent_session::SwitchFitCharge {
+                downswitch: true,
+                live_context_tokens: measured,
+                token_scale: None,
+            },
+        )
         .expect("fallback reduction");
     session
-        .assert_model_usable(&target, reduced)
+        .assert_model_usable(&target, reduced.live_context_tokens)
         .expect("reduced budget");
     let actual: u64 = session
         .with_session_manager(|manager| manager.current_context())
@@ -18037,7 +18267,7 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
         .iter()
         .map(crate::compaction::compaction::estimate_tokens)
         .sum();
-    assert_eq!(actual, reduced);
+    assert_eq!(actual, reduced.live_context_tokens);
     assert!(
         session
             .with_session_manager(|manager| manager.entries())
@@ -18327,8 +18557,8 @@ fn compaction_application_rebuilds_only_summary_and_retained_suffix() {
             details: None,
         })
         .expect("apply");
-    assert_eq!(session.messages().len(), 2);
-    assert_eq!(user_message_text(&session.messages()[1]), "recent");
+    assert_eq!(session.messages().len(), 3);
+    assert_eq!(user_message_text(&session.messages()[2]), "recent");
     assert_eq!(
         session.with_session_manager(|manager| {
             manager.entries().last().expect("entry")["type"].clone()
@@ -21330,6 +21560,120 @@ async fn the_extension_context_actions_register_background_jobs_through_the_sess
     release();
 }
 
+/// senpi#7610/#7444 on the real AgentSession path: the admitted event reaches an extension handler for two consecutive admissions, the resend verdict is on the receipt, and the engine-turn cap keeps a delivery's run from starting and is named in its receipt.
+#[tokio::test]
+async fn external_admission_wires_the_admitted_event_and_reports_resend_and_cap() {
+    let session = test_session();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&seen);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:admitted>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::ExternalMessageAdmitted,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::ExternalMessageAdmitted { delivery_id, .. } = event
+            {
+                lock(&recorded).push(delivery_id.clone());
+            }
+            if let Some(entered) = lock(&entered).take() {
+                entered.send(()).expect("setup observer");
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    // A start, then a second delivery behind it: with no provider the first start settles at once, so the second queues.
+    let first = session
+        .admit_external_message(
+            &json!({"delivery_id":"d1","text":"one","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("first");
+    assert_eq!(first["kind"], "started");
+    assert_eq!(first["queue_position"], 1);
+    let second = session
+        .admit_external_message(
+            &json!({"delivery_id":"d2","text":"two","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("second");
+    assert_ne!(
+        second["kind"], "already_admitted",
+        "a new id is a new admission"
+    );
+    assert_eq!(second["queue_position"], 2, "behind the first delivery");
+    // Both are announced before any turn takes them: the handler signals the first, the second is already there.
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+        .await
+        .expect("admitted event reaches the handler")
+        .expect("handler signalled");
+    assert_eq!(*lock(&seen), vec!["d1".to_owned(), "d2".to_owned()]);
+    // A resend of an id the runtime already holds is answered, never announced again.
+    let resend = session
+        .admit_external_message(
+            &json!({"delivery_id":"d2","text":"two","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("resend");
+    assert_eq!(resend["kind"], "already_admitted");
+    assert_eq!(resend["queue_position"], 2);
+    assert_eq!(resend["holds"], json!([]));
+    assert_eq!(
+        *lock(&seen),
+        vec!["d1".to_owned(), "d2".to_owned()],
+        "no second admission"
+    );
+
+    // senpi#7444: a bound of one engine turn per user input caps the next turn on an idle session, and
+    // the receipt names that cap. Use a fresh session here so d1's open `start` lane above does not
+    // keep the session busy and route cap-1 into the active-run queue instead of the cap gate.
+    let capped_session = test_session();
+    capped_session.with_session_manager_mut(|manager| {
+        manager.append_custom(crate::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE, None)
+    });
+    capped_session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "engineTurns".to_owned(),
+            serde_json::json!({"maxPerUserInput": 1}),
+        )]))
+    });
+    let cap = capped_session
+        .peer_delivery_cap()
+        .expect("one turn per input caps the next engine turn");
+    let capped = capped_session
+        .admit_external_message(
+            &json!({"delivery_id":"cap-1","text":"hi","deliverAs":"followUp"}),
+            &json!({}),
+        )
+        .expect("capped");
+    assert_eq!(capped["kind"], "held");
+    assert_eq!(capped["engine_turn_cap"], cap);
+    assert_eq!(capped["holds"], json!([]), "a cap is not a hold");
+    // The cap withholds the run, not the write: the delivery still entered the runtime.
+    let pending = capped_session.external_admission().list()["pending"].clone();
+    assert!(
+        pending
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|id| id == "cap-1")),
+        "the capped delivery is still recorded: {pending:?}"
+    );
+    capped_session.dispose().await;
+    session.dispose().await;
+}
+
 /// senpi#7014 (`6490-peer-delivery-held-session.test.ts`): an unattended hold yields to a peer
 /// delivery (carrying held wakes ahead of the delivery), whereas a person's Stop or an interrupted
 /// run answers `held` with its hold kinds and keeps the delivery as a held notice until Resume.
@@ -23372,6 +23716,141 @@ mod request_prefix_admission {
             "the usage already includes the prefix: {tokens}"
         );
     }
+
+    #[tokio::test]
+    async fn switch_refuses_a_downswitch_whose_kept_first_message_outgrows_the_window() {
+        let session = keyed_test_session();
+        let mut primary = test_model();
+        primary.id = "million".to_owned();
+        primary.context_window = 1_000_000;
+        primary.max_tokens = 32_000;
+        session.agent.set_model(primary);
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text": "oversized session brief ".repeat(40_000)}],
+                "timestamp":0
+            }));
+            let mut response = maho_ai::providers::faux::faux_assistant_message(
+                "earlier response",
+                Default::default(),
+            );
+            response.provider = "faux".to_owned();
+            response.model = "faux-1".to_owned();
+            manager.append_message(serde_json::to_value(response).expect("assistant"));
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text":"continue"}],
+                "timestamp":2
+            }));
+        });
+        session.rebuild_session_context().expect("seed context");
+        let charge = session
+            .get_switch_fit_charge(&{
+                let mut target = test_model();
+                target.id = "small".to_owned();
+                target.context_window = 272_000;
+                target.max_tokens = 32_000;
+                target
+            })
+            .expect("charge");
+        assert!(charge.downswitch);
+        let mut target = test_model();
+        target.id = "small".to_owned();
+        target.context_window = 272_000;
+        target.max_tokens = 32_000;
+        let kept = session.switch_kept_first_message_tokens(charge);
+        let (budget, _) = session
+            .model_budget_charged(&target, charge.live_context_tokens, false, kept)
+            .expect("budget");
+        assert!(kept > 0);
+        let (fixed_budget, _) = session
+            .model_budget(&target, 0, false)
+            .expect("fixed budget");
+        let fixed = fixed_budget.required_tokens;
+        assert!(kept > fixed);
+        assert_eq!(
+            budget.shortfall_tokens,
+            budget.required_tokens - budget.context_window
+        );
+        let detail = session
+            .assert_model_usable_for_switch(&target, charge)
+            .expect_err("kept brief refusal");
+        assert!(detail.contains("cannot switch"), "{detail}");
+        assert!(detail.contains("first user message"), "{detail}");
+        assert_eq!(session.model().id, "million");
+        assert!(session.pending_model_switch().is_none());
+    }
+
+    #[tokio::test]
+    async fn switch_charges_the_kept_first_message_even_at_zero_live_tokens() {
+        let session = keyed_test_session();
+        session.with_session_manager_mut(|manager| {
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text": "session brief ".repeat(2_000)}],
+                "timestamp":0
+            }));
+            let mut response = maho_ai::providers::faux::faux_assistant_message(
+                "earlier response",
+                Default::default(),
+            );
+            response.provider = "faux".to_owned();
+            response.model = "faux-1".to_owned();
+            manager.append_message(serde_json::to_value(response).expect("assistant"));
+            manager.append_message(serde_json::json!({
+                "role":"user",
+                "content":[{"type":"text","text":"continue"}],
+                "timestamp":2
+            }));
+        });
+        session.rebuild_session_context().expect("seed context");
+        let zero_charge = SwitchFitCharge {
+            downswitch: true,
+            live_context_tokens: 0,
+            token_scale: None,
+        };
+        let mut target = test_model();
+        target.context_window = 272_000;
+        let kept = session.switch_kept_first_message_tokens(zero_charge);
+        assert!(
+            kept > 0,
+            "a downswitch charges the brief at zero live tokens"
+        );
+        assert_eq!(
+            session.switch_kept_first_message_tokens(SwitchFitCharge::default()),
+            0,
+            "an upswitch carries no first-message charge"
+        );
+        let (budget, _) = session
+            .model_budget_charged(&target, 0, false, kept)
+            .expect("budget");
+        assert_eq!(budget.kept_first_message_tokens, kept);
+        // A held switch charges the transcript compaction leaves at the ratio it was admitted on.
+        let admitted = SwitchFitCharge {
+            token_scale: Some(2.0),
+            ..zero_charge
+        };
+        assert_eq!(
+            session.switch_kept_first_message_tokens(admitted),
+            session.kept_first_message_tokens(2.0)
+        );
+        assert!(session.kept_first_message_tokens(2.0) > session.kept_first_message_tokens(1.0));
+        // A held switch charges the whole transcript at the admitted ratio, not the brief alone.
+        let messages = session.with_session_manager(|m| m.current_context().messages);
+        let scaled = session.scaled_transcript_tokens(
+            &messages,
+            SwitchFitCharge {
+                token_scale: Some(2.0),
+                ..zero_charge
+            },
+        );
+        let unscaled = session.scaled_transcript_tokens(&messages, zero_charge);
+        assert!(
+            scaled > unscaled,
+            "scale 2.0 must raise the transcript charge"
+        );
+    }
 }
 
 // senpi#5470: tool-call extension work still tracked when a run ends settles before the run's
@@ -23411,6 +23890,8 @@ fn gated_tool_end_session() -> (
         vec![
             assistant,
             maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+            // A later run that makes no tool call.
+            maho_ai::providers::faux::faux_assistant_message("no tools here", Default::default()),
         ],
         0,
     );
@@ -23565,13 +24046,33 @@ async fn tracked_tool_call_work_past_the_settle_deadline_lets_the_terminal_recor
     tokio::time::sleep(settle).await;
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
-    assert_eq!(work.pending(), 1);
+    // The ended run took the stuck work with it (senpi 99b03a89d7), so the runner starts the next run empty.
+    assert_eq!(work.pending(), 0);
     // The run's settle already gave up on the stuck work: idle does not wait another deadline for it.
     let idle_from = tokio::time::Instant::now();
     tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
         .await
         .expect("idle bounded");
     assert!(tokio::time::Instant::now() < idle_from + settle);
+    // senpi 99b03a89d7: a later run that makes no tool call lands its terminal record at once, while the
+    // earlier run's handler is still running.
+    let later_from = tokio::time::Instant::now();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        session.prompt("say hi", Default::default()),
+    )
+    .await
+    .expect("later run bounded")
+    .expect("later prompt");
+    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
+        .await
+        .expect("idle bounded");
+    assert!(tokio::time::Instant::now() < later_from + settle);
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(
+        tool_call_work_order(&entries),
+        ["marker", "lifecycle:done", "lifecycle:done"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -24784,5 +25285,196 @@ async fn an_abandoned_preflight_stops_counting_as_session_work_at_the_abort() {
         "the abandoned preflight released its session work at the abort"
     );
     gate.notify_one();
+    session.dispose().await;
+}
+
+// ---------------------------------------------------------------------------
+// Row 114 (senpi#7313/#5018): the provider-retry watchdog re-arms on every received byte and the
+// keep-alive cap bounds how long keep-alives alone may hold the retried request.
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_aborts_on_idle_timeout_without_bytes() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let start = tokio::time::Instant::now();
+    let message = wait_for_provider_retry_watchdog(activity, 1_000, Some(5_000), None).await;
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(1_000));
+    assert_eq!(
+        message,
+        provider_retry_watchdog_abort_message(Some(1_000), None)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_stays_alive_on_keep_alives_until_the_cap() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let pings = {
+        let activity = Arc::clone(&activity);
+        tokio::spawn(async move {
+            for _ in 0..30 {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                activity.notify_one();
+            }
+        })
+    };
+    let start = tokio::time::Instant::now();
+    let message =
+        wait_for_provider_retry_watchdog(Arc::clone(&activity), 1_000, Some(5_000), Some(9)).await;
+    pings.abort();
+    assert_eq!(
+        start.elapsed(),
+        std::time::Duration::from_millis(5_000),
+        "keep-alives outlive the 1s idle bound but not the 5s cap"
+    );
+    assert_eq!(
+        message,
+        provider_retry_keep_alive_abort_message(5_000, Some(9))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_cap_below_the_idle_bound_never_shortens_a_silent_wait() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let start = tokio::time::Instant::now();
+    let message = wait_for_provider_retry_watchdog(activity, 1_000, Some(200), None).await;
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(1_000));
+    assert_eq!(
+        message,
+        provider_retry_watchdog_abort_message(Some(1_000), None)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Row 192 (senpi#7363/#6868): input queued behind a failed provider request.
+
+fn queue_once_on_agent_start(
+    session: &AgentSession,
+    text: &'static str,
+) -> AgentSessionSubscription {
+    let agent = session.agent.clone();
+    let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
+        ) && !queued.swap(true, Ordering::SeqCst)
+        {
+            agent.follow_up(make_user_message(text, None, None));
+        }
+    }))
+}
+
+fn failed_response(local: bool) -> maho_ai::types::AssistantMessage {
+    let mut message = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("provider rejected the request".to_owned()),
+            ..Default::default()
+        },
+    );
+    if local {
+        message.failure_source = Some(maho_ai::types::AssistantFailureSource::Local);
+    }
+    message
+}
+
+#[tokio::test]
+async fn a_follow_up_queued_behind_a_provider_error_starts_a_new_turn() {
+    let session = retry_session(
+        vec![
+            failed_response(false),
+            maho_ai::providers::faux::faux_assistant_message(
+                "served the follow-up",
+                Default::default(),
+            ),
+        ],
+        0,
+    );
+    let _queue = queue_once_on_agent_start(&session, "queued behind the failure");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        !session.agent.has_queued_messages(),
+        "the queued input was dispatched"
+    );
+    assert!(
+        assistant_texts(&session)
+            .iter()
+            .any(|text| text == "served the follow-up"),
+        "{:?}",
+        assistant_texts(&session)
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_follow_up_queued_behind_a_local_failure_keeps_waiting() {
+    let session = retry_session(
+        vec![
+            failed_response(true),
+            maho_ai::providers::faux::faux_assistant_message("must not run", Default::default()),
+        ],
+        0,
+    );
+    let _queue = queue_once_on_agent_start(&session, "queued behind a local failure");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.agent.has_queued_messages(),
+        "a local failure leaves the input waiting"
+    );
+    assert!(
+        !assistant_texts(&session)
+            .iter()
+            .any(|text| text == "must not run")
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue() {
+    let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = errors.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ContinuationError { error_message } = event {
+            lock(&sink).push(error_message.clone());
+        }
+    }));
+    session
+        .follow_up("held behind the limit", None, QueuedInputOptions::default())
+        .await
+        .expect("follow up");
+    assert!(session.agent.has_queued_messages());
+    let refusal = session
+        .queued_usage_hold()
+        .await
+        .expect("the spent account holds the queued turn");
+    session.reject_queued_inputs_for_usage_hold(&refusal).await;
+    assert!(
+        !session.agent.has_queued_messages(),
+        "the refused input leaves the native queue"
+    );
+    assert_eq!(
+        lock(&session.last_usage_limit_refusal).as_ref(),
+        Some(&refusal)
+    );
+    assert_eq!(*lock(&errors), [refusal.message.clone()]);
     session.dispose().await;
 }

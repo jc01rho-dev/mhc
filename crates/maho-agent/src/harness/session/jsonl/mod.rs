@@ -4,6 +4,7 @@ pub mod codec;
 pub mod fork;
 pub mod io;
 pub mod legacy_v3;
+pub mod line_byte_ranges;
 pub mod repo;
 pub mod storage;
 pub mod types;

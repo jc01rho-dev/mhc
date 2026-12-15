@@ -100,6 +100,10 @@ impl ReleasableSession for AgentSessionRelease {
         self.session.take_queued_deliveries();
     }
 
+    fn take_queued_deliveries_for_unload(&self) {
+        self.session.take_queued_deliveries_for_unload();
+    }
+
     fn abort_bash(&self) {
         self.session.abort_bash();
     }

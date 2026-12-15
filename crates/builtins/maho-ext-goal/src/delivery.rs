@@ -87,6 +87,15 @@ impl GoalDelivery {
             })
         })
     }
+    /// senpi#4085/#7449: a provider-recovery wake re-checking a limit wait spends no continuation
+    /// budget, whether triggered by the timer or on `AgentSettled` after coming due while busy.
+    fn is_provider_recovery_limit_wait(ctx: &ExtensionContext, path: GoalContinuationPath) -> bool {
+        path == GoalContinuationPath::ProviderRecovery
+            && crate::session_start_continuation::read_trailing_goal_continuations(
+                &ctx.session_manager.get_branch(),
+            )
+            .waiting_out_limit
+    }
     async fn queue(
         &self,
         ctx: &ExtensionContext,
@@ -332,14 +341,7 @@ impl GoalDelivery {
                                     .map_err(failure)?
                                     .note_monitor_wake_admitted();
                             }
-                            // senpi#4085/#7449: a provider-recovery wake re-checking a limit wait
-                            // spends no continuation budget, just like an immediate SessionStart wake.
-                            let limit_wait = due.path
-                                == crate::continuation::GoalContinuationPath::ProviderRecovery
-                                && crate::session_start_continuation::read_trailing_goal_continuations(
-                                    &ctx.session_manager.get_branch(),
-                                )
-                                .waiting_out_limit;
+                            let limit_wait = Self::is_provider_recovery_limit_wait(&ctx, due.path);
                             owner
                                 .queue_limit_wait(&ctx, &due.goal, due.path, limit_wait)
                                 .await?;
@@ -910,12 +912,7 @@ impl GoalDelivery {
                     .map_err(failure)?
                     .note_monitor_wake_admitted();
             }
-            let limit_wait = due.path
-                == crate::continuation::GoalContinuationPath::ProviderRecovery
-                && crate::session_start_continuation::read_trailing_goal_continuations(
-                    &ctx.session_manager.get_branch(),
-                )
-                .waiting_out_limit;
+            let limit_wait = Self::is_provider_recovery_limit_wait(ctx, due.path);
             let goal = due.goal.clone();
             self.queue_limit_wait(ctx, &goal, due.path, limit_wait)
                 .await?;
@@ -1897,17 +1894,19 @@ mod tests {
                 assert_eq!(goal.consecutive_continuations.unwrap_or(0), 0);
                 harness.finish().await;
             }
-            // Reload keeps its re-engage path (senpi#3853): the same fixture sends at once
-            // under reload, exactly as upstream's 4085 reload case asserts.
-            let harness =
-                Reopen::start(wakes(REFUSED_WAKES, &[Answer::RateLimit]), false, None).await;
-            harness.reopen(SessionReason::Reload).await;
-            assert_eq!(
-                harness.sent(),
-                vec!["goal-continuation".to_owned()],
-                "reload re-engages at once"
-            );
-            harness.finish().await;
+            // Reload and Fork keep their immediate re-engage path (senpi#3853 / senpi#7449):
+            // neither re-arms a restart delay.
+            for reason in [SessionReason::Reload, SessionReason::Fork] {
+                let harness =
+                    Reopen::start(wakes(REFUSED_WAKES, &[Answer::RateLimit]), false, None).await;
+                harness.reopen(reason).await;
+                assert_eq!(
+                    harness.sent(),
+                    vec!["goal-continuation".to_owned()],
+                    "{reason:?} re-engages at once"
+                );
+                harness.finish().await;
+            }
         }
 
         #[tokio::test(start_paused = true)]

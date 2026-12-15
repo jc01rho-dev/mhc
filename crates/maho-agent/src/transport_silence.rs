@@ -263,7 +263,11 @@ impl TransportSilenceWatch {
             }
             guard.last_activity = Instant::now();
             guard.last_activity_ms = now_ms();
-            let listeners = guard.activity_listeners.clone();
+            let listeners = if guard.activity_listeners.is_empty() {
+                Vec::new()
+            } else {
+                guard.activity_listeners.clone()
+            };
             if guard.wait_shown {
                 guard.wait_shown = false;
                 let listener = guard.on_status.clone();

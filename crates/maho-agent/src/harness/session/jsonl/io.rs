@@ -18,6 +18,7 @@ use crate::harness::types::{FileFuture, FileResult, FileSystem, TextLineReader};
 use serde_json::Value;
 
 use super::codec::{JsonlParsedSessionHeader, parse_jsonl_session_header};
+use super::line_byte_ranges::LineByteRanges;
 use super::types::JsonlStorageHeader;
 
 /// `fileValue(result, action)`: throw the file error with the action prefix.
@@ -235,7 +236,31 @@ pub async fn publish_jsonl(
         dyn Fn(TxAppendFn) -> FileFuture<'static, Result<(), SessionError>> + Send + Sync,
     >,
 ) -> Result<(), SessionError> {
+    publish_jsonl_indexed(
+        file_system,
+        destination_path,
+        header,
+        context,
+        write_transactions,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Stream a header and complete transactions through the shared atomic publisher and return the
+/// byte-range index of every line written, in file order, without re-reading the published file.
+pub async fn publish_jsonl_indexed(
+    file_system: Arc<dyn FileSystem>,
+    destination_path: String,
+    header: &JsonlStorageHeader,
+    context: &Context,
+    write_transactions: Arc<
+        dyn Fn(TxAppendFn) -> FileFuture<'static, Result<(), SessionError>> + Send + Sync,
+    >,
+) -> Result<LineByteRanges, SessionError> {
     let header_line = format!("{}\n", serde_json::to_string(header).unwrap_or_default());
+    let ranges = Arc::new(std::sync::Mutex::new(LineByteRanges::default()));
+    let recorded = Arc::clone(&ranges);
     publish_file_atomically(
         file_system,
         destination_path,
@@ -243,16 +268,33 @@ pub async fn publish_jsonl(
         Arc::new(move |append: AppendFn| {
             let header_line = header_line.clone();
             let write_transactions = write_transactions.clone();
+            let recorded = Arc::clone(&recorded);
             Box::pin(async move {
+                let header_len = header_line.len();
                 append(header_line).await?;
+                recorded
+                    .lock()
+                    .expect("jsonl line ranges")
+                    .append_line(header_len);
                 write_transactions(Arc::new(move |writes: Vec<CommittedWrite>| {
                     let line = format!("{}\n", serialize_jsonl_transaction(&writes));
+                    let line_len = line.len();
                     let append = append.clone();
-                    Box::pin(async move { append(line).await })
+                    let recorded = Arc::clone(&recorded);
+                    Box::pin(async move {
+                        append(line).await?;
+                        recorded
+                            .lock()
+                            .expect("jsonl line ranges")
+                            .append_line(line_len);
+                        Ok(())
+                    })
                 }))
                 .await
             })
         }),
     )
-    .await
+    .await?;
+    let indexed = ranges.lock().expect("jsonl line ranges").clone();
+    Ok(indexed)
 }
