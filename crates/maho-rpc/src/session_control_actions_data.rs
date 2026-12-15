@@ -229,7 +229,7 @@ where
     // explicitly instead of relying on `tokio::join!` poll order; the remaining stop work then runs
     // concurrently with `stop()`. A post-stop pass catches any job registered between the initial take
     // and abort settling (#391); #337 then stops the rest of the session's set (senpi#7862).
-    let mut first_pass = std::pin::pin(stop_background(turn_id.clone()));
+    let mut first_pass = Box::pin(stop_background(turn_id.clone()));
     let mut background = match futures::poll!(&mut first_pass) {
         std::task::Poll::Ready(outcome) => {
             stop().await;
