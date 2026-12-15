@@ -95,6 +95,7 @@ fn failed_tool_result_has_no_paths() {
     let event = ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "c".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":"file"}),
         content: vec![],
         details: None,
@@ -108,6 +109,7 @@ fn read_paths_are_resolved_and_deduplicated() {
     let event = ToolResultEvent {
         tool_name: "read".into(),
         tool_call_id: "c".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":"file"}),
         content: vec![],
         details: Some(serde_json::json!({"filePath":"/workspace/file"})),

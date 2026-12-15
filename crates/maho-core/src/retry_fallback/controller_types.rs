@@ -7,17 +7,23 @@ use std::collections::BTreeMap;
 
 use maho_ai::types::UsageLimitScope;
 
-pub use super::controller::{ActiveFallbackState, FallbackReason};
+pub use super::controller::{ActiveFallbackState, FallbackReason, FallbackScope};
 
 impl FallbackReason {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Transient => "transient",
-            Self::Refusal => "refusal",
             Self::HardError => "hard-error",
             Self::Billing => "billing",
         }
     }
+}
+
+/// Where the revert gate runs: `Turn` is a turn boundary, `Continuation` a resume inside the turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackBoundary {
+    Turn,
+    Continuation,
 }
 
 /// Absent: the original recovered after its cooldown. `FallbackUnusable`: the fallback itself could not serve.
@@ -52,6 +58,7 @@ pub enum RetryFallbackControllerEvent {
         to: String,
         chain_key: String,
         reason: FallbackReason,
+        scope: FallbackScope,
         limit: Option<UsageLimitScope>,
     },
     Reverted {
@@ -78,13 +85,12 @@ mod tests {
     fn names_reasons_causes_and_events_with_upstream_wire_values() {
         let reasons = [
             FallbackReason::Transient,
-            FallbackReason::Refusal,
             FallbackReason::HardError,
             FallbackReason::Billing,
         ];
         assert_eq!(
             reasons.map(FallbackReason::as_str),
-            ["transient", "refusal", "hard-error", "billing"]
+            ["transient", "hard-error", "billing"]
         );
         assert_eq!(
             FallbackRevertCause::FallbackUnusable.as_str(),
@@ -95,9 +101,12 @@ mod tests {
             to: "p/b".into(),
             chain_key: "p/a".into(),
             reason: FallbackReason::Billing,
+            scope: FallbackScope::Session,
             limit: Some(UsageLimitScope::Account),
         };
         assert_eq!(applied.event_type(), "retry_fallback_applied");
+        assert_eq!(FallbackScope::Turn.as_str(), "turn");
+        assert_eq!(FallbackScope::Session.as_str(), "session");
         let reverted = RetryFallbackControllerEvent::Reverted {
             from: "p/b".into(),
             to: "p/a".into(),

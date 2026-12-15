@@ -56,6 +56,7 @@ fn config_consumer_api(env: BTreeMap<String, String>) -> ExtensionApi {
 fn read_input(input: JsonValue, is_error: bool) -> ExtensionEvent {
     ExtensionEvent::ToolResult(ToolResultEvent {
         tool_call_id: "tc-read-1".into(),
+        parent_tool_call_id: None,
         tool_name: "read".into(),
         input,
         content: vec![ToolContent::text("# Git Master\n\nMode Gate...")],

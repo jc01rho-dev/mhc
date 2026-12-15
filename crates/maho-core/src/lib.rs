@@ -78,6 +78,7 @@ pub mod retained_message_projection;
 pub mod retained_message_safety;
 pub mod retry_fallback;
 pub mod schedule;
+pub mod session_grants;
 pub mod session_manager;
 pub mod session_resident_store;
 pub mod session_title_generator;
@@ -146,6 +147,7 @@ pub mod moved_sessions;
 pub mod package_identity;
 pub mod pending_input_journal;
 pub mod pi_manifest;
+pub mod project_executable_settings;
 pub mod project_trust;
 pub mod project_trust_folder;
 pub mod prompt_cache_budget;
@@ -209,6 +211,7 @@ pub mod session_summary;
 pub mod session_summary_cache;
 pub mod session_summary_lru;
 pub mod session_thinking_memory;
+pub mod session_torn_line;
 pub mod session_transcript_file;
 pub mod session_transcript_journal;
 pub mod session_work_barrier;
@@ -226,6 +229,7 @@ pub mod shared_host_policy;
 pub mod skill_access;
 pub mod slash_commands;
 pub mod startup_branch_join;
+pub mod startup_stall_notice;
 pub mod stop_resume_directive;
 pub mod subscription_limits;
 pub mod telemetry;
@@ -234,6 +238,7 @@ pub mod terminal_settings;
 pub mod thinking_levels;
 pub mod timings;
 pub mod tool_call_display_name;
+pub mod turn_epochs;
 pub mod usage_totals;
 pub mod user_text_blocks;
 
@@ -387,6 +392,9 @@ pub(crate) mod test_support {
     }
 }
 
+/// The session's live background set (senpi#7862): detached eval cells and background bash sessions.
+pub mod background_set;
+pub mod engine_only_env;
 pub mod extensions;
 pub mod external_admission;
 pub mod file_lock;

@@ -51,6 +51,8 @@ pub struct GatewayDeliverRequest {
     /// Replaces the sender's earlier undelivered delivery to this target under the same key (omo#14428).
     pub collapse_key: Option<String>,
     pub root_id: Option<String>,
+    /// Set only by a sub-session notice (#15221 row 25).
+    pub notice: Option<String>,
 }
 
 impl GatewayDeliverRequest {
@@ -65,6 +67,7 @@ impl GatewayDeliverRequest {
             idempotency_key: None,
             collapse_key: None,
             root_id: None,
+            notice: None,
         }
     }
 }
@@ -153,6 +156,34 @@ pub fn delivery_args_hash(
     expected_turn_id: Option<i64>,
     collapse_key: Option<&str>,
 ) -> String {
+    delivery_args_hash_with_notice(target, text, mode, expected_turn_id, collapse_key, None)
+}
+
+/// `delivery_args_hash` for a sub-session notice send (#15221 row 25): the walk keys each hop by its target,
+/// so `target` is no longer in the hash for a notice send and the notice itself is. A receipt already written
+/// without the notice field hashes differently after this change; the affected key can then be reused only by
+/// the walk itself, and a conflict there is still answered as `idempotency_conflict`.
+///
+/// Which two receipts collided (found while fixing test (4)): the walk on the receiving device sends lead->root
+/// and root->grand under the walk's own key (`subsession:<notice_id>:<target>`) and that device's sender
+/// (`session:lead`, the engine's fixed sender), while the A->B relay's receipt lives on the receiving device's
+/// consumer under the relay's key and sender. The collision was between lead->root and root->grand — same key,
+/// same sender, same text and notice=(delivery id), different target — so adding the (identical) notice to the
+/// hash cannot separate that pair; it only keeps a notice send from ever answering the receipt an ordinary
+/// send under the same caller-chosen key wrote.
+///
+/// The walk instead carries the target in the key itself (`subsession:<notice>:<target>`), so each hop has its
+/// own receipt and a retry of one hop (same key, arguments and sender) still replays; notice sends therefore
+/// keep the ordinary hash and `notice` never enters it. The `notice` field below stays so a notice send is
+/// still told apart in the hash from an ordinary send that happened to use the walk's key.
+pub fn delivery_args_hash_with_notice(
+    target: &str,
+    text: &str,
+    mode: GatewayDeliveryMode,
+    expected_turn_id: Option<i64>,
+    collapse_key: Option<&str>,
+    notice: Option<&str>,
+) -> String {
     let mut fields = serde_json::Map::new();
     fields.insert("target".into(), Value::String(target.to_owned()));
     fields.insert("text".into(), Value::String(text.to_owned()));
@@ -168,6 +199,10 @@ pub fn delivery_args_hash(
             "collapse_key".into(),
             Value::String(collapse_key.to_owned()),
         );
+    }
+    if let Some(notice) = notice {
+        fields.insert("notice".into(), Value::String(notice.to_owned()));
+        fields.remove("target");
     }
     hash_args(&Value::Object(fields))
 }
@@ -272,16 +307,18 @@ impl GatewayEngine {
             expected_turn_id: request.expected_turn_id,
             receipt: ReceiptRef {
                 idempotency_key: idempotency_key.clone(),
-                args_hash: delivery_args_hash(
+                args_hash: delivery_args_hash_with_notice(
                     &target.durable_id,
                     &request.text,
                     mode,
                     request.expected_turn_id,
                     request.collapse_key.as_deref(),
+                    request.notice.as_deref(),
                 ),
             },
             endpoint_kind: endpoint.as_ref().map(|endpoint| endpoint.kind),
             collapse_key: request.collapse_key.clone(),
+            notice: request.notice.clone(),
         };
         let outcome = match self.options.store.enqueue(&enqueue) {
             Ok(outcome) => outcome,
@@ -452,6 +489,7 @@ pub fn envelope_of(row: &super::types::DeliveryRow) -> DeliveryEnvelope {
         root_id: row.envelope.root_id.clone(),
         hop: row.envelope.hop,
         delivery_id: row.envelope.delivery_id.clone(),
+        notice: row.envelope.notice.clone(),
     }
 }
 
@@ -785,6 +823,7 @@ mod tests {
             log: None,
             notify: None,
             on_admitted: None,
+            on_notice_admitted: None,
             admit_intake: None,
             wake_gated: None,
         }));

@@ -148,6 +148,8 @@ mod run_alerts_tests;
 mod same_device_wake_tests;
 #[path = "store_extension_tests.rs"]
 mod store_extension_tests;
+#[path = "subsession_notice_tests.rs"]
+mod subsession_notice_tests;
 #[path = "thread_control_tests.rs"]
 mod thread_control_tests;
 #[path = "thread_create_tests.rs"]
