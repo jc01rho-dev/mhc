@@ -310,6 +310,8 @@ pub struct AgentLoopConfig {
     /// The provider-wait status of the active request, on every route: shown after 15 s without
     /// bytes, then cleared (senpi#4608).
     pub on_transport_silence: Option<crate::transport_silence::TransportSilenceListener>,
+    /// senpi `onTransportActivity` (senpi#5018): every provider byte of the active request, keep-alives included.
+    pub on_transport_activity: Option<crate::transport_silence::TransportActivityListener>,
     /// Provider/SDK timeout override for only the first request in this loop invocation.
     pub initial_request_timeout_ms: Option<u64>,
     /// Stream-start timeout override for only the first request in this loop invocation.
@@ -364,6 +366,7 @@ impl AgentLoopConfig {
             stream_start_timeout_ms: None,
             transport_silence_timeout_ms: None,
             on_transport_silence: None,
+            on_transport_activity: None,
             initial_request_timeout_ms: None,
             initial_request_stream_start_timeout_ms: None,
             convert_to_llm,

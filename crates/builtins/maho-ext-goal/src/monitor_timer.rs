@@ -130,11 +130,14 @@ impl GoalContinuationTimer {
         ctx: ExtensionContext,
         delivery: GoalTimerDelivery,
     ) -> tokio::task::JoinHandle<Result<(), ExtensionFailure>> {
+        // Anchor the sleep deadline at arm time rather than at the spawned task's first poll:
+        // advancing a paused clock immediately after arming would otherwise shift the deadline by
+        // the advance duration.
+        let sleep = tokio::time::sleep(std::time::Duration::from_secs_f64(
+            (timer.due_at_ms - now).max(0.0) / 1000.0,
+        ));
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs_f64(
-                (timer.due_at_ms - now).max(0.0) / 1000.0,
-            ))
-            .await;
+            sleep.await;
             if let Err(error) = delivery(timer).await {
                 if crate::stale_context::is_stale_extension_context_error(&error) || !ctx.has_ui {
                     return Ok(());

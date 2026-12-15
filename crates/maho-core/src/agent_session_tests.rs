@@ -25288,6 +25288,220 @@ async fn an_abandoned_preflight_stops_counting_as_session_work_at_the_abort() {
     session.dispose().await;
 }
 
+// ---------------------------------------------------------------------------
+// Row 114 (senpi#7313/#5018): the provider-retry watchdog re-arms on every received byte and the
+// keep-alive cap bounds how long keep-alives alone may hold the retried request.
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_aborts_on_idle_timeout_without_bytes() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let start = tokio::time::Instant::now();
+    let message = wait_for_provider_retry_watchdog(activity, 1_000, Some(5_000), None).await;
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(1_000));
+    assert_eq!(
+        message,
+        provider_retry_watchdog_abort_message(Some(1_000), None)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_stays_alive_on_keep_alives_until_the_cap() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let pings = {
+        let activity = Arc::clone(&activity);
+        tokio::spawn(async move {
+            for _ in 0..30 {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                activity.notify_one();
+            }
+        })
+    };
+    let start = tokio::time::Instant::now();
+    let message =
+        wait_for_provider_retry_watchdog(Arc::clone(&activity), 1_000, Some(5_000), Some(9)).await;
+    pings.abort();
+    assert_eq!(
+        start.elapsed(),
+        std::time::Duration::from_millis(5_000),
+        "keep-alives outlive the 1s idle bound but not the 5s cap"
+    );
+    assert_eq!(
+        message,
+        provider_retry_keep_alive_abort_message(5_000, Some(9))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_cap_below_the_idle_bound_never_shortens_a_silent_wait() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let start = tokio::time::Instant::now();
+    let message = wait_for_provider_retry_watchdog(activity, 1_000, Some(200), None).await;
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(1_000));
+    assert_eq!(
+        message,
+        provider_retry_watchdog_abort_message(Some(1_000), None)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Row 192 (senpi#7363/#6868): input queued behind a failed provider request.
+
+fn queue_once_on_agent_start(
+    session: &AgentSession,
+    text: &'static str,
+) -> AgentSessionSubscription {
+    let agent = session.agent.clone();
+    let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
+        ) && !queued.swap(true, Ordering::SeqCst)
+        {
+            agent.follow_up(make_user_message(text, None, None));
+        }
+    }))
+}
+
+fn failed_response(local: bool) -> maho_ai::types::AssistantMessage {
+    let mut message = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("provider rejected the request".to_owned()),
+            ..Default::default()
+        },
+    );
+    if local {
+        message.failure_source = Some(maho_ai::types::AssistantFailureSource::Local);
+    }
+    message
+}
+
+#[tokio::test]
+async fn a_follow_up_queued_behind_a_provider_error_starts_a_new_turn() {
+    let session = retry_session(
+        vec![
+            failed_response(false),
+            maho_ai::providers::faux::faux_assistant_message(
+                "served the follow-up",
+                Default::default(),
+            ),
+        ],
+        0,
+    );
+    let _queue = queue_once_on_agent_start(&session, "queued behind the failure");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        !session.agent.has_queued_messages(),
+        "the queued input was dispatched"
+    );
+    assert!(
+        assistant_texts(&session)
+            .iter()
+            .any(|text| text == "served the follow-up"),
+        "{:?}",
+        assistant_texts(&session)
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_follow_up_queued_behind_a_local_failure_keeps_waiting() {
+    let session = retry_session(
+        vec![
+            failed_response(true),
+            maho_ai::providers::faux::faux_assistant_message("must not run", Default::default()),
+        ],
+        0,
+    );
+    let _queue = queue_once_on_agent_start(&session, "queued behind a local failure");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.agent.has_queued_messages(),
+        "a local failure leaves the input waiting"
+    );
+    assert!(
+        !assistant_texts(&session)
+            .iter()
+            .any(|text| text == "must not run")
+    );
+    session.dispose().await;
+}
+
+/// senpi#6868 `_guardAccountHolds("agent")`: a usage hold refuses the queued turn only while no fallback can
+/// serve it; once a chain names a servable model the hold yields and the queued turn is dispatched.
+#[tokio::test]
+async fn a_usage_hold_with_a_servable_fallback_dispatches_instead_of_refusing() {
+    let (session, _provider) =
+        spent_account_session(&[("roomy", 128_000)], serde_json::json!({})).await;
+    assert!(
+        session.queued_usage_hold().await.is_some(),
+        "without a chain the spent account refuses the queued turn"
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({"enabled":false,"modelFallback":true,"fallbackChains":{"faux":["roomy/roomy"]}}),
+        )]))
+    });
+    assert!(
+        session.queued_usage_hold().await.is_none(),
+        "a servable fallback takes the queued turn instead of refusing it"
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue() {
+    let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = errors.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ContinuationError { error_message } = event {
+            lock(&sink).push(error_message.clone());
+        }
+    }));
+    session
+        .follow_up("held behind the limit", None, QueuedInputOptions::default())
+        .await
+        .expect("follow up");
+    assert!(session.agent.has_queued_messages());
+    let refusal = session
+        .queued_usage_hold()
+        .await
+        .expect("the spent account holds the queued turn");
+    session.reject_queued_inputs_for_usage_hold(&refusal).await;
+    assert!(
+        !session.agent.has_queued_messages(),
+        "the refused input leaves the native queue"
+    );
+    assert_eq!(
+        lock(&session.last_usage_limit_refusal).as_ref(),
+        Some(&refusal)
+    );
+    assert_eq!(*lock(&errors), std::slice::from_ref(&refusal.message));
+    session.dispose().await;
+}
+
 // senpi#7945: the agent keeps its own copy of the transcript, so a filled value that reached it by any
 // route (a queued message, a restored transcript, a hook that wrote it back) must be masked at the one
 // gate every provider request goes through.
