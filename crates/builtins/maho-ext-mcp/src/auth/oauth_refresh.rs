@@ -241,7 +241,7 @@ impl McpRefreshManager {
                 add_resource_param(&mut form,&resource);
                 for attempt in 0..=max_retries {
                     match super::oauth::request_tokens_with_timeout(&client,&info,&information,form.clone(),request_timeout).await {
-                        Ok(tokens)=>{store.write_unlocked(Some(&merge_tokens_into_stored_auth(current.clone(),&tokens,&store.server_url,chrono::Utc::now().timestamp_millis() as f64,Some(authorization_server.as_str()))))?;return Ok(tokens);}
+                        Ok(tokens)=>{let mut stored=merge_tokens_into_stored_auth(current.clone(),&tokens,&store.server_url,chrono::Utc::now().timestamp_millis() as f64,Some(authorization_server.as_str()));stored.resource=Some(resource.clone());store.write_unlocked(Some(&stored))?;return Ok(tokens);}
                         // senpi#7859: what a refusal drops follows the RFC 6749 section 5.2 code, and only a
                         // temporary failure is retried.
                         Err(error)=>{
