@@ -7933,6 +7933,52 @@ mod handoff_tests {
         let mut response = serde_json::json!({"type":"response","id":"r1"});
         assert!(session_record_targeted(&mut response));
     }
+    /// senpi#7212: through `route_session_record`, a marked worker attach replay reaches its attaching
+    /// connection alone, tagged with `sessionId` and stripped of the marker, while a live `extension_event`
+    /// of the same session still reaches every attached connection.
+    #[tokio::test]
+    async fn route_session_record_scopes_a_marked_worker_replay_and_broadcasts_live_extension_events()
+     {
+        let core = idle_core();
+        let mut owner = peer(&core, "owner");
+        let mut other = peer(&core, "other");
+        for connection in ["owner", "other"] {
+            core.fanout
+                .lock()
+                .unwrap()
+                .attach(connection, "s", 0.)
+                .unwrap();
+        }
+        let mut replay = serde_json::json!({"type":"extension_event","name":"terminal_monitor_state","data":{"activeCount":1}});
+        replay[WORKER_REPLAY_MARKER] = serde_json::Value::Bool(true);
+        route_session_record(
+            &core.fanout,
+            &core.default_writer,
+            "s",
+            Some("owner"),
+            replay,
+        );
+        route_session_record(
+            &core.fanout,
+            &core.default_writer,
+            "s",
+            None,
+            serde_json::json!({"type":"extension_event","name":"omo.memory.updated","data":{"n":1}}),
+        );
+        let scoped = next(&mut owner).await;
+        assert_eq!(scoped["name"], "terminal_monitor_state");
+        assert_eq!(scoped["sessionId"], "s");
+        assert!(
+            scoped.get(WORKER_REPLAY_MARKER).is_none(),
+            "the marker never reaches a client"
+        );
+        assert_eq!(next(&mut owner).await["name"], "omo.memory.updated");
+        assert_eq!(
+            next(&mut other).await["name"],
+            "omo.memory.updated",
+            "the other connection gets the live event, not the scoped replay"
+        );
+    }
     #[test]
     fn presenter_pipe_paths_are_private_random_pipe_names() {
         let first = presenter_pipe_path();
