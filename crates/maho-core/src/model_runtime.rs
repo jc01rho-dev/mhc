@@ -2119,11 +2119,19 @@ impl ModelRuntime {
         .await
     }
     pub async fn refresh(&mut self, mut options: ModelsRefreshOptions) -> ModelsRefreshResult {
-        let config = ModelConfig::load_with_migration(
+        let previous = self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let loaded = ModelConfig::load_with_migration(
             self.models_path.as_deref(),
             !crate::lockfile_policy::facts_lock_broker_enabled(),
         )
         .await;
+        // senpi#3503 (#7358): a models.json that fails to load never re-enables a provider the last good config
+        // disabled; a clean load is taken as written (`keeping_disabled_providers_of` is a no-op on a clean load).
+        let config = loaded.keeping_disabled_providers_of(&previous);
         *self.config.write().unwrap_or_else(|p| p.into_inner()) = config;
         // senpi: `allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled`.
         options.allow_network = Some(options.allow_network.unwrap_or(self.model_network_enabled));
@@ -2621,6 +2629,31 @@ impl ModelRuntime {
         stream.end(Some(error));
         Some(stream)
     }
+    /// senpi#3503 (#7358): a provider disabled in models.json is refused for every request, whatever the
+    /// registry still holds or a refresh left behind.
+    fn disabled_provider_stream(&self, model: &Model) -> Option<AssistantMessageEventStream> {
+        let provider_id = normalize_provider_id(&model.provider);
+        if !self
+            .config
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_provider_disabled(&provider_id)
+        {
+            return None;
+        }
+        let message = format!(
+            "Provider {} is disabled in models.json (disabledProviders or providers.{provider_id}.disabled); enable it there to use {}/{}",
+            model.provider, model.provider, model.id
+        );
+        let error = maho_ai::utils::lazy::setup_error_message(model, &message);
+        let stream = AssistantMessageEventStream::assistant();
+        stream.push(maho_ai::types::AssistantMessageEvent::Error {
+            reason: maho_ai::types::ErrorReason::Error,
+            error: error.clone(),
+        });
+        stream.end(Some(error));
+        Some(stream)
+    }
     fn consent_error_stream(&self, model: &Model) -> Option<AssistantMessageEventStream> {
         let message =
             crate::provider_consent::consent_failure(&self.credentials, &model.provider, None)?;
@@ -2658,8 +2691,12 @@ impl ModelRuntime {
         context: &Context,
         options: Option<StreamOptions>,
     ) -> AssistantMessageEventStream {
-        if let Some(failed) =
-            Self::blocked_model_stream(model, model).or_else(|| self.consent_error_stream(model))
+        // senpi#3503 (#7358): a disabled provider is refused per request, whatever a refresh left
+        // registered; upstream checks it first, ahead of consent resolution, so a disabled provider
+        // reports "disabled" rather than demanding consent.
+        if let Some(failed) = Self::blocked_model_stream(model, model)
+            .or_else(|| self.disabled_provider_stream(model))
+            .or_else(|| self.consent_error_stream(model))
         {
             return failed;
         }
@@ -2745,8 +2782,12 @@ impl ModelRuntime {
         options: Option<SimpleStreamOptions>,
         transforms: ModelsRequestTransforms,
     ) -> AssistantMessageEventStream {
-        if let Some(failed) =
-            Self::blocked_model_stream(model, model).or_else(|| self.consent_error_stream(model))
+        // senpi#3503 (#7358): a disabled provider is refused per request, whatever a refresh left
+        // registered; upstream checks it first, ahead of consent resolution, so a disabled provider
+        // reports "disabled" rather than demanding consent.
+        if let Some(failed) = Self::blocked_model_stream(model, model)
+            .or_else(|| self.disabled_provider_stream(model))
+            .or_else(|| self.consent_error_stream(model))
         {
             return failed;
         }
@@ -4818,6 +4859,7 @@ mod tests {
     #[tokio::test]
     async fn consentless_impersonating_provider_fails_on_every_runtime_path_without_a_call() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let model = Model {
             id: "fixture".into(),
@@ -4846,6 +4888,7 @@ mod tests {
         })
         .expect("provider");
         let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
             providers: Some(vec![provider]),
             auth_path: Some(dir.path().join("auth.json")),
             agent_dir: Some(dir.path().to_path_buf()),
@@ -4906,6 +4949,7 @@ mod tests {
 
     async fn assert_gate_blocks_every_runtime_path(id: &str, upstream_model_id: Option<&str>) {
         let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let model = Model {
             id: id.into(),
@@ -4935,6 +4979,7 @@ mod tests {
         })
         .expect("provider");
         let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
             providers: Some(vec![provider]),
             auth_path: Some(dir.path().join("auth.json")),
             agent_dir: Some(dir.path().to_path_buf()),
@@ -4968,6 +5013,104 @@ mod tests {
         while let Ok(Some(_)) = stream.next().await {}
         check(stream.result().await.expect("simple result"));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "{id}");
+    }
+
+    #[tokio::test]
+    async fn a_disabled_provider_fails_on_every_runtime_path_without_a_call() {
+        // Both directions of the legacy spelling are covered: the file may name either the canonical or
+        // the legacy id, and the model may be registered under either spelling, since both sides are
+        // normalized before the gate.
+        for (disabled_id, model_provider) in [
+            ("chatgpt-subscription", "chatgpt-subscription"),
+            ("chatgpt-subscription", "openai-codex"),
+            ("openai-codex", "chatgpt-subscription"),
+            ("openai-codex", "openai-codex"),
+        ] {
+            assert_disabled_provider_blocks_every_runtime_path(disabled_id, model_provider).await;
+        }
+    }
+
+    async fn assert_disabled_provider_blocks_every_runtime_path(
+        disabled_id: &str,
+        model_provider: &str,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let models_path = dir.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            format!(r#"{{"disabledProviders":["{disabled_id}"],"providers":{{}}}}"#),
+        )
+        .expect("models config");
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let model = Model {
+            id: "some-model".into(),
+            upstream_model_id: None,
+            provider: model_provider.into(),
+            api: "openai-completions".into(),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            ..maho_ai::providers::faux::faux_provider(Default::default())
+                .expect("faux provider")
+                .get_model(None)
+                .expect("model")
+        };
+        // The disabled gate runs ahead of `prepare_request` (and of auth resolution) on every runtime
+        // path, so no stored-key auth is needed: even with a resolvable credential seeded below, the
+        // request is refused as disabled before auth is touched.
+        let provider = maho_ai::models::create_provider(maho_ai::models::CreateProviderOptions {
+            id: model_provider.into(),
+            name: None,
+            base_url: None,
+            headers: None,
+            auth: None,
+            models: vec![model.clone()],
+            fetch_models: None,
+            restore_models: None,
+            filter_models: None,
+            api: maho_ai::models::ProviderApi::Single(std::sync::Arc::new(CountingStreams(
+                calls.clone(),
+            ))),
+            images: IndexMap::new(),
+        })
+        .expect("provider");
+        let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+            models_path: Some(models_path),
+            providers: Some(vec![provider]),
+            auth_path: Some(dir.path().join("auth.json")),
+            agent_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .expect("model runtime");
+        // Keep a resolvable credential seeded: the gate must fire before auth resolution, so the
+        // request is refused even though a credential is available.
+        runtime
+            .credentials
+            .set(
+                model_provider,
+                Some(serde_json::json!({"type":"api_key","key":"k"})),
+            )
+            .expect("seed");
+        // The disabled gate runs first (upstream `prepareRequest` order), so no consent record is
+        // needed for this case: a disabled provider is refused before consent is even consulted.
+        let context = Context::default();
+        let check = |message: maho_ai::types::AssistantMessage| {
+            assert_eq!(message.stop_reason, maho_ai::types::StopReason::Error);
+            let error = message.error_message.expect("message");
+            assert!(error.contains("is disabled in models.json"), "{error}");
+        };
+        check(
+            runtime
+                .complete(&model, &context, None)
+                .await
+                .expect("stream result"),
+        );
+        let stream = runtime.stream_simple(&model, &context, None);
+        while let Ok(Some(_)) = stream.next().await {}
+        check(stream.result().await.expect("simple result"));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{model_provider}"
+        );
     }
 
     #[tokio::test]

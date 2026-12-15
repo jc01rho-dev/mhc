@@ -102,9 +102,36 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
     out
 }
 
+/// The text a shell runs for `command`, shared by every path that hands a model command to a shell
+/// (the bash tool, the terminal tools' spawn; senpi 8b1f6709a9 `commandForShell`). On a Windows machine
+/// a POSIX shell (Git Bash) gets `nul` redirects mapped to `/dev/null` (senpi#3765); cmd.exe and
+/// PowerShell keep `nul`, their own null device, and every other machine runs the command as written.
+/// `target_is_windows` is the platform of the machine the shell runs on, and the shell kind is resolved
+/// only for a command that may need the mapping.
+pub fn command_for_shell(
+    command: &str,
+    target_is_windows: bool,
+    shell_kind: impl FnOnce() -> Option<crate::shell::ShellKind>,
+) -> String {
+    let names_nul = command
+        .as_bytes()
+        .windows(3)
+        .any(|word| word.eq_ignore_ascii_case(b"nul"));
+    if !names_nul || !target_is_windows {
+        return command.to_owned();
+    }
+    match shell_kind() {
+        Some(crate::shell::ShellKind::Bash | crate::shell::ShellKind::Sh) => {
+            map_windows_nul_redirects(command)
+        }
+        _ => command.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::map_windows_nul_redirects;
+    use super::{command_for_shell, map_windows_nul_redirects};
+    use crate::shell::ShellKind;
 
     #[test]
     fn redirects_to_nul_reach_dev_null() {
@@ -165,5 +192,39 @@ mod tests {
         ] {
             assert_eq!(map_windows_nul_redirects(command), command, "{command:?}");
         }
+    }
+
+    /// senpi 8b1f6709a9: only a POSIX shell on a Windows machine gets the mapping.
+    #[test]
+    fn command_for_shell_maps_only_for_a_posix_shell_on_windows() {
+        for (target_is_windows, kind, expected) in [
+            (true, Some(ShellKind::Bash), "cmd 2>/dev/null"),
+            (true, Some(ShellKind::Sh), "cmd 2>/dev/null"),
+            (true, Some(ShellKind::Cmd), "cmd 2>nul"),
+            (true, Some(ShellKind::Powershell), "cmd 2>nul"),
+            (true, None, "cmd 2>nul"),
+            (false, Some(ShellKind::Bash), "cmd 2>nul"),
+        ] {
+            assert_eq!(
+                command_for_shell("cmd 2>nul", target_is_windows, || kind),
+                expected,
+                "windows={target_is_windows} kind={kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_for_shell_resolves_the_shell_only_for_a_command_naming_nul() {
+        let mut resolved = 0;
+        let command = command_for_shell("echo hi", true, || {
+            resolved += 1;
+            Some(ShellKind::Bash)
+        });
+        assert_eq!((command.as_str(), resolved), ("echo hi", 0));
+        let command = command_for_shell("echo hi >NUL", true, || {
+            resolved += 1;
+            Some(ShellKind::Bash)
+        });
+        assert_eq!((command.as_str(), resolved), ("echo hi >/dev/null", 1));
     }
 }

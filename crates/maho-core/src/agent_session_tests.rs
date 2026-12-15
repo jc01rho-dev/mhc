@@ -23667,6 +23667,8 @@ fn gated_tool_end_session() -> (
         vec![
             assistant,
             maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+            // A later run that makes no tool call.
+            maho_ai::providers::faux::faux_assistant_message("no tools here", Default::default()),
         ],
         0,
     );
@@ -23821,13 +23823,33 @@ async fn tracked_tool_call_work_past_the_settle_deadline_lets_the_terminal_recor
     tokio::time::sleep(settle).await;
     let entries = session.with_session_manager(|manager| manager.entries());
     assert_eq!(tool_call_work_order(&entries), ["marker", "lifecycle:done"]);
-    assert_eq!(work.pending(), 1);
+    // The ended run took the stuck work with it (senpi 99b03a89d7), so the runner starts the next run empty.
+    assert_eq!(work.pending(), 0);
     // The run's settle already gave up on the stuck work: idle does not wait another deadline for it.
     let idle_from = tokio::time::Instant::now();
     tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
         .await
         .expect("idle bounded");
     assert!(tokio::time::Instant::now() < idle_from + settle);
+    // senpi 99b03a89d7: a later run that makes no tool call lands its terminal record at once, while the
+    // earlier run's handler is still running.
+    let later_from = tokio::time::Instant::now();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        session.prompt("say hi", Default::default()),
+    )
+    .await
+    .expect("later run bounded")
+    .expect("later prompt");
+    tokio::time::timeout(std::time::Duration::from_secs(30), session.wait_for_idle())
+        .await
+        .expect("idle bounded");
+    assert!(tokio::time::Instant::now() < later_from + settle);
+    let entries = session.with_session_manager(|manager| manager.entries());
+    assert_eq!(
+        tool_call_work_order(&entries),
+        ["marker", "lifecycle:done", "lifecycle:done"]
+    );
 }
 
 #[tokio::test(start_paused = true)]

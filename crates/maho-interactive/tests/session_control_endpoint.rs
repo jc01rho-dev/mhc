@@ -326,6 +326,7 @@ async fn refuses_a_wrong_secret_before_answering_any_jsonl_command() {
             "tui_observer",
             "observe_reads",
             "entries_tail",
+            "stream_start_timeout_state",
             "snapshot_cursor",
             "ui_answer_ledger",
         ])

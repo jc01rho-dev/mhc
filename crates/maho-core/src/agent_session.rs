@@ -18348,6 +18348,21 @@ impl AgentSession {
         is_session_busy_snapshot(self.activity_snapshot())
     }
 
+    /// senpi `ownedActivity` (senpi#7283): a fresh occupancy snapshot for clients that may have missed
+    /// extension wake events - whether the session owns work, and each live wake source's count.
+    pub fn owned_activity(&self) -> (bool, std::collections::BTreeMap<String, f64>) {
+        let snapshot = self.activity_snapshot();
+        // One snapshot for both halves: `has_active_wake_source` is read off the same wake counts the caller gets.
+        let wake_sources = self.state().wake_sources.source_counts();
+        (
+            is_session_busy_snapshot(SessionActivitySnapshot {
+                has_active_wake_source: !wake_sources.is_empty(),
+                ..snapshot
+            }),
+            wake_sources,
+        )
+    }
+
     pub fn message_revision(&self) -> u64 {
         self.state().message_revision
     }
@@ -25284,9 +25299,12 @@ impl AgentSession {
 
     /// At a run's end, extension work started inside its tool calls still running holds the run's terminal
     /// lifecycle record until it settles or the settle deadline passes, then the record lands (senpi#5470).
+    /// The run takes only its own work (senpi 99b03a89d7): work still running past an earlier run's
+    /// deadline was handed over with that run and never holds this one.
     fn hold_lifecycle_for_tool_call_work(&self) {
         let Some(tool_call_work) = lock(&self.tool_call_work)
-            .clone()
+            .as_ref()
+            .map(maho_ext_host::tool_call_work::ToolCallWork::take_run)
             .filter(|work| work.pending() > 0)
         else {
             self.lifecycle_awaits_tool_call_work
