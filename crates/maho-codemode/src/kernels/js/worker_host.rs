@@ -28,12 +28,16 @@ pub fn scrub_host_env(
         maho_process_env::env_scrub::scrub_secrets(&mut scrubbed, passthrough);
         env.extend(scrubbed);
     }
-    // senpi#7901: engine-only names never reach the eval kernel child, with or without a passthrough.
-    {
-        let mut scrubbed: std::collections::BTreeMap<_, _> = env.drain().collect();
-        maho_process_env::env_scrub::withhold_registered(&mut scrubbed);
-        env.extend(scrubbed);
-    }
+}
+
+/// senpi#7901: removes the launch's engine-only names from a kernel's inherited environment, whatever the
+/// caller's `env_passthrough` setting. A no-op when `names` is empty (a process that never registered a launch's
+/// names; a registered launch always carries its list variables).
+pub fn withhold_engine_only_env(
+    env: &mut std::collections::HashMap<String, String>,
+    names: &[String],
+) {
+    maho_process_env::env_scrub::withhold_names(env, names);
 }
 
 pub fn error_from_bridge(error: &Value) -> ProcessError {
@@ -143,6 +147,8 @@ impl WorkerHost {
                 maho_ext_api::process_env::vars(),
             );
         scrub_host_env(&mut env, env_passthrough);
+        // senpi#7901: an eval kernel and its children never inherit a name the launch declared engine-only.
+        withhold_engine_only_env(&mut env, &maho_process_env::env_scrub::engine_only_names());
         let process = SubprocessProcess::spawn("bun", &args, cwd, &env)?;
         Ok(Self { mode, process })
     }

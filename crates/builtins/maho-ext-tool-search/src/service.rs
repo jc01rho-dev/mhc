@@ -5,7 +5,9 @@ use crate::{
             normalize_tool_name, tokenize_tool_text,
         },
         document::{ToolSearchDocument, ToolSearchSource},
-        marker::{RehydratableToolSearchDocument, derive_extension_registration_id, rehydrate},
+        marker::{
+            RehydratableToolSearchDocument, derive_extension_registration_id, rehydrate_markers,
+        },
     },
     tool::{HiddenToolHint, TOOL_SEARCH_TOOL_NAME},
 };
@@ -236,21 +238,51 @@ impl ToolSearchService {
             .iter()
             .any(|active| active == name))
     }
-    /// Whether `maybe_rehydrate_from_history` would scan; lets callers skip serializing history.
+    /// Whether the session-history scan would run; lets callers skip serializing history.
     pub fn needs_history_scan(&mut self) -> Result<bool, ExtensionFailure> {
         self.refresh_extension_docs()?;
         Ok(self.history_scanned_generation != Some(self.registry_generation))
     }
-    pub fn maybe_rehydrate_from_history(
+    /// `maybe_rehydrate_from_session_history` (senpi#7600): the session folds its history into the promotions it
+    /// holds and keeps them across extension generations, so a later replay reads only the entries appended since.
+    /// A host without the memo folds the entries it has once.
+    pub fn maybe_rehydrate_from_session_history(
         &mut self,
-        messages: &[Value],
+        history: &dyn maho_ext_api::SessionManager,
     ) -> Result<Vec<String>, ExtensionFailure> {
         let catalog = self.get_catalog()?;
-        if self.history_scanned_generation == Some(self.registry_generation) {
+        if catalog.is_empty() || self.history_scanned_generation == Some(self.registry_generation) {
             return Ok(vec![]);
         }
+        let state = history.reduce_history_memoized(
+            crate::activation_history::activation_markers_key(),
+            crate::activation_history::activation_markers_initial,
+            crate::activation_history::activation_markers_add,
+        );
+        let markers = crate::activation_history::activation_markers_of(&state);
+        let restored = self.rehydrate_markers(&markers, &catalog)?;
+        // Record the generation only once the fold and the activation it drove both succeeded: a failure must be
+        // retried on the next use instead of being remembered as scanned.
         self.history_scanned_generation = Some(self.registry_generation);
-        let docs = catalog
+        Ok(restored)
+    }
+    fn rehydrate_markers(
+        &mut self,
+        markers: &[crate::engine::marker::ParsedActivationMarker],
+        catalog: &[ToolSearchDocument],
+    ) -> Result<Vec<String>, ExtensionFailure> {
+        let docs = self.rehydratable_docs(catalog);
+        let restored = rehydrate_markers(markers, &docs);
+        if !restored.is_empty() {
+            self.activate_names(&restored, catalog)?;
+        }
+        Ok(restored)
+    }
+    fn rehydratable_docs(
+        &self,
+        catalog: &[ToolSearchDocument],
+    ) -> BTreeMap<String, RehydratableToolSearchDocument> {
+        catalog
             .iter()
             .map(|doc| {
                 (
@@ -262,17 +294,7 @@ impl ToolSearchService {
                     },
                 )
             })
-            .collect();
-        // senpi#3518: serialize only the messages that can hold a marker (`activationMarkerCandidates`).
-        let candidates = crate::engine::marker_candidates::activation_marker_candidates(messages)
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        let restored = rehydrate(&candidates, &docs);
-        if !restored.is_empty() {
-            self.activate_names(&restored, &catalog)?;
-        }
-        Ok(restored)
+            .collect()
     }
     fn refresh_extension_docs(&mut self) -> Result<(), ExtensionFailure> {
         let mut docs: Vec<_> = self

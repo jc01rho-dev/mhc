@@ -644,6 +644,7 @@ pub fn factories_with_mcp_registry(
             factory("webfetch", maho_ext_webfetch::index::WebfetchExtension),
             factory("rules", maho_ext_rules::Rules),
             factory("goal", maho_ext_goal::GoalExtension::default()),
+            factory("stop", crate::cli::stop_extension::StopExtension),
             factory("codemode", Codemode { parent: parent.clone() }),
             // RESERVED (assembly, sequential): the builtin-mcps owner's native MCP declaration is
             // added here once its source receipt lands; this is the MCP declaration seam the plan
@@ -810,6 +811,101 @@ impl senpi_task::host::SenpiModelRegistry for Registry {
             .map(|model| serde_json::to_value(model).expect("model serialization"))
     }
 }
+/// What one child task's cancel adds to the Task owner's `session_stop` answer (senpi#7084): a cancelled task is
+/// stopped; one that is gone, already finished or on another run epoch is no failure; a cancel that waits on the
+/// child's host or errors is listed as not stopped, so a child that may still run is never reported as ended.
+#[cfg(feature = "omo")]
+pub fn record_task_cancel(
+    answer: &mut maho_ext_api::SessionStopOwnerAnswer,
+    task_id: &str,
+    outcome: Result<senpi_task::steering::CancelOutcome, senpi_task::steering::SteeringError>,
+) {
+    use senpi_task::steering::CancelOutcome;
+    match outcome {
+        Ok(CancelOutcome::Cancelled { .. }) => answer.stopped.push(format!("task {task_id}")),
+        Ok(
+            CancelOutcome::NotFound { .. }
+            | CancelOutcome::Noop { .. }
+            | CancelOutcome::Stale { .. },
+        ) => {}
+        Ok(CancelOutcome::CancelPending { reason, .. }) => answer.failed.push(format!(
+            "task {task_id}: the cancel waits on its host ({reason})"
+        )),
+        Err(error) => answer.failed.push(format!("task {task_id}: {error}")),
+    }
+}
+#[cfg(all(test, feature = "omo"))]
+mod task_stop_tests {
+    use super::record_task_cancel;
+    use senpi_task::state::TaskStatus::{Completed, Running};
+    use senpi_task::steering::{CancelOutcome, SteeringError};
+
+    fn recorded(outcome: Result<CancelOutcome, SteeringError>) -> (Vec<String>, Vec<String>) {
+        let mut answer = maho_ext_api::SessionStopOwnerAnswer::default();
+        record_task_cancel(&mut answer, "t1", outcome);
+        (answer.stopped, answer.failed)
+    }
+
+    #[test]
+    fn a_cancelled_task_is_stopped() {
+        let (stopped, failed) = recorded(Ok(CancelOutcome::Cancelled {
+            task_id: "t1".into(),
+            previous_status: Running,
+        }));
+        assert_eq!(stopped, ["task t1"]);
+        assert!(failed.is_empty());
+    }
+
+    #[test]
+    fn a_task_that_is_gone_or_finished_is_neither_stopped_nor_failed() {
+        for outcome in [
+            CancelOutcome::NotFound {
+                reason: "gone".into(),
+            },
+            CancelOutcome::Noop {
+                task_id: "t1".into(),
+                status: Completed,
+                reason: "done".into(),
+            },
+            CancelOutcome::Stale {
+                task_id: "t1".into(),
+                status: Running,
+                run_epoch: 2,
+                reason: "epoch".into(),
+            },
+        ] {
+            assert_eq!(
+                recorded(Ok(outcome)),
+                (Vec::<String>::new(), Vec::<String>::new())
+            );
+        }
+    }
+
+    #[test]
+    fn a_pending_or_erroring_cancel_is_listed_as_not_stopped() {
+        let pending = CancelOutcome::CancelPending {
+            task_id: "t1".into(),
+            previous_status: Running,
+            reason: "connection down".into(),
+        };
+        let (stopped, failed) = recorded(Ok(pending));
+        assert!(stopped.is_empty() && failed.len() == 1, "{failed:?}");
+        assert!(
+            failed[0].contains("t1") && failed[0].contains("connection down"),
+            "{failed:?}"
+        );
+
+        let error = SteeringError::Host(senpi_task::host::HostError {
+            message: "store is locked".into(),
+        });
+        let (stopped, failed) = recorded(Err(error));
+        assert!(stopped.is_empty() && failed.len() == 1, "{failed:?}");
+        assert!(
+            failed[0].contains("t1") && failed[0].contains("store is locked"),
+            "{failed:?}"
+        );
+    }
+}
 #[cfg(feature = "omo")]
 impl Extension for Task {
     fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
@@ -935,6 +1031,38 @@ impl Extension for Task {
                         team_bounds: super::task_session::configured_team_bounds(&engine.config)?, load_runtime_state: None,
                     };
                     let manager = engine.manager.clone();
+                    let stop_manager = manager.clone();
+                    api.on(
+                        maho_ext_api::EventKind::SessionStop,
+                        Arc::new(move |_event, stop_ctx| {
+                            let stop_manager = stop_manager.clone();
+                            // The caller is the session this stop runs for, read from the stop's own context: the
+                            // extension stays registered across a session switch, so an id captured at registration
+                            // would name a session that is gone.
+                            let stop_caller = stop_ctx.session_manager.session_id().to_owned();
+                            Box::pin(async move {
+                                let records = stop_manager
+                                    .list(&senpi_task::manager::types::ListScope::ParentSession(stop_caller))
+                                    .into_iter()
+                                    .filter(|entry| entry.record.status == senpi_task::state::TaskStatus::Running || entry.record.status == senpi_task::state::TaskStatus::Pending)
+                                    .map(|entry| entry.record.task_id)
+                                    .collect::<Vec<_>>();
+                                let mut answer = maho_ext_api::SessionStopOwnerAnswer::default();
+                                for task_id in records {
+                                    let outcome = stop_manager.cancel_task(
+                                        &task_id,
+                                        Some("Stopped by session stop"),
+                                        senpi_task::steering::CancelOptions {
+                                            abort: senpi_task::steering::CancelAbort::Request,
+                                            expected_run_epoch: None,
+                                        },
+                                    );
+                                    record_task_cancel(&mut answer, &task_id, outcome);
+                                }
+                                Ok(maho_ext_api::EventResult::SessionStop(answer))
+                            })
+                        }),
+                    );
                     let tool_manager = manager.clone();
                     let tool_executor = tokio::runtime::Handle::current();
                     let spawn = senpi_task::tools::task::execute_spec::TaskToolDeps {

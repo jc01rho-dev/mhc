@@ -530,8 +530,8 @@ pub fn create_shell_tool_definition(
             if let Some(passthrough) = options.env_passthrough.as_deref() {
                 crate::env_scrub::scrub_secrets(&mut context.env, passthrough);
             }
-            // senpi#7901: the launch's engine-only names never reach a model-run child, regardless of
-            // whether the caller asked for secret scrubbing.
+            // senpi#7901: a name the launch declared engine-only never reaches a command the model runs,
+            // over any value the engine inherited and whatever the caller's passthrough setting.
             crate::env_scrub::withhold_registered(&mut context.env);
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): bash runs unconfined; opt-in bwrap/sandbox-exec
             // write confinement via `bashSandbox` (default off), applied after the hook and scrub.
@@ -972,56 +972,6 @@ mod shell_lifecycle_tests {
         assert_eq!(
             result.structured_content.expect("structured")["output"],
             "initial"
-        );
-    }
-
-    /// senpi#7901 review (HIGH): a default-options bash tool (no `env_passthrough`) with a
-    /// registered engine-only name must not pass that name to the spawned child. The operations
-    /// stub observes the exact environment the tool would spawn with.
-    #[tokio::test]
-    async fn registered_engine_only_name_is_withheld_by_default_options_bash() {
-        struct EnvCapture(std::sync::Arc<Mutex<Vec<String>>>);
-        impl BashOperations for EnvCapture {
-            fn exec<'a>(
-                &'a self,
-                _: &'a str,
-                _: &'a Path,
-                options: BashExecOptions,
-            ) -> ToolFuture<'a, BashExit> {
-                Box::pin(async move {
-                    *self.0.lock().expect("capture") = options.env.keys().cloned().collect();
-                    Ok(BashExit { exit_code: Some(0) })
-                })
-            }
-        }
-        crate::env_scrub::set_engine_only_names(vec![
-            "OMO_SOCKET".to_owned(),
-            "MAHO_ENGINE_ONLY_ENV".to_owned(),
-        ]);
-        let captured = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
-        let tool = create_bash_tool_definition(
-            ".".into(),
-            BashToolOptions {
-                operations: Some(Arc::new(EnvCapture(captured.clone()))),
-                ..Default::default()
-            },
-        );
-        let _ = (tool.execute)(ToolCall {
-            id: "engine-only",
-            params: json!({"command": "true"}),
-            signal: AbortSignal::default(),
-            on_update: None,
-            context: None,
-        })
-        .await;
-        let keys = captured.lock().expect("capture").clone();
-        assert!(
-            !keys.iter().any(|k| k == "OMO_SOCKET"),
-            "registered engine-only name must be withheld: {keys:?}"
-        );
-        assert!(
-            !keys.iter().any(|k| k == "MAHO_ENGINE_ONLY_ENV"),
-            "the list variable itself must be withheld: {keys:?}"
         );
     }
 

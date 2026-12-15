@@ -39,6 +39,8 @@ pub struct ModelUsabilityBudgetProjection {
     pub verdict: ModelUsabilityVerdict,
     pub post_compaction_required_tokens: f64,
     pub compaction_required_tokens: f64,
+    pub kept_first_message_tokens: f64,
+    pub kept_first_message_outgrows_window: bool,
 }
 pub struct ModelUsabilityBudgetInput<'a> {
     pub model: &'a Model,
@@ -48,6 +50,7 @@ pub struct ModelUsabilityBudgetInput<'a> {
     pub compaction: &'a CompactionSettings,
     pub include_speculation_lead: Option<bool>,
     pub admission: Option<ModelUsabilityAdmission>,
+    pub kept_first_message_tokens: Option<f64>,
 }
 fn matches_family_marker(id: &str, marker: &str) -> bool {
     let id = id.to_lowercase();
@@ -130,16 +133,19 @@ pub fn project_model_usability_budget(
         0.05,
     );
     let post_required = keep + base;
+    let kept_first_message_tokens = input.kept_first_message_tokens.unwrap_or(0.0);
+    let kept_first_message_required = kept_first_message_tokens + base;
+    let kept_first_message_fits = kept_first_message_required <= window;
     let admission = input.admission.unwrap_or(if live > 0.0 {
         ModelUsabilityAdmission::Switch
     } else {
         ModelUsabilityAdmission::Start
     });
-    let mut required = live + base;
+    let mut required = (live + base).max(kept_first_message_required);
     let mut shortfall = (required - window).max(0.0);
     let verdict = if shortfall == 0.0 {
         ModelUsabilityVerdict::FitsNow
-    } else if post_required <= window {
+    } else if post_required <= window && kept_first_message_fits {
         ModelUsabilityVerdict::FitsAfterCompaction
     } else {
         ModelUsabilityVerdict::Impossible
@@ -150,8 +156,11 @@ pub fn project_model_usability_budget(
         && !include_lead
         && compaction_required <= window
         && post_required <= window
+        && kept_first_message_fits
     {
-        required = compaction_required.max(post_required);
+        required = compaction_required
+            .max(post_required)
+            .max(kept_first_message_required);
         shortfall = 0.0;
     }
     ModelUsabilityBudgetProjection {
@@ -172,6 +181,10 @@ pub fn project_model_usability_budget(
         verdict,
         post_compaction_required_tokens: post_required,
         compaction_required_tokens: compaction_required,
+        kept_first_message_tokens,
+        kept_first_message_outgrows_window: verdict == ModelUsabilityVerdict::Impossible
+            && !kept_first_message_fits
+            && post_required <= window,
     }
 }
 #[derive(Clone, Debug)]
@@ -200,6 +213,19 @@ impl std::fmt::Display for ModelUsabilityBudgetError {
                 p.shortfall_tokens,
                 p.required_tokens,
                 p.live_context_tokens
+            ),
+            ModelUsabilityAdmission::Switch if p.kept_first_message_outgrows_window => write!(
+                f,
+                "Model \"{}\" cannot switch: the session's first user message ({} tokens) is kept verbatim through every compaction, so target context window {} tokens cannot hold it beside the {}-token fixed requirement ({breakdown}). Compacting cannot make this model fit; choose a model with a larger context window.",
+                p.model,
+                p.kept_first_message_tokens,
+                p.context_window,
+                p.system_prompt_tokens
+                    + p.active_tool_schema_tokens
+                    + p.output_reserve_tokens
+                    + p.compaction_reserve_tokens
+                    + p.speculation_lead_tokens
+                    + p.safety_margin_tokens
             ),
             ModelUsabilityAdmission::Switch => write!(
                 f,
@@ -237,6 +263,7 @@ mod tests {
             compaction: &settings,
             include_speculation_lead: Some(false),
             admission: None,
+            kept_first_message_tokens: None,
         });
         let expected = estimate_context_tokens(&Context {
             active_tool_names: None,

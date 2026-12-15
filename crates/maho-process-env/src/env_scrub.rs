@@ -1,4 +1,5 @@
-//! Secret scrubbing for the environment of model-run subprocesses (bash tool, eval kernel).
+//! Secret scrubbing for the environment of model-run subprocesses (bash tool, eval kernel), and the
+//! withholding of the names a launch declared engine-only (senpi#7901).
 //!
 //! SAFETY-DIVERGENCE(senpi tools/bash.ts): senpi hands the full host environment to every model-run
 //! command. maho removes secret-looking variables from the FINAL model-visible environment, right
@@ -58,63 +59,118 @@ pub fn is_secret_key(key: &str, passthrough: &[String]) -> bool {
         || numbered_oauth_token(&upper)
 }
 
-/// Every name a launch declared engine-only, registered once at startup by the engine. The scrub applies
-/// them centrally, so every model-run child that goes through it withholds them - the bash tool, the eval
-/// kernel, the PTY-backed shell and the tool child - not only the SDK's own `BashToolOptions`
-/// (senpi#7901 review: a child spawned outside the SDK leaked the name).
-static ENGINE_ONLY_NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-
-/// Records the launch's engine-only names for every later scrub. The first call wins: an extension that
-/// edits the environment later can neither shorten the list nor drop it.
-pub fn set_engine_only_names(names: Vec<String>) {
-    let _ = ENGINE_ONLY_NAMES.set(names);
-}
-
-/// The engine-only names this process withholds.
-pub fn engine_only_names() -> &'static [String] {
-    ENGINE_ONLY_NAMES.get().map(Vec::as_slice).unwrap_or(&[])
-}
-
 /// Remove secret-looking variables from `env`, keeping the `passthrough` names, and always withhold
-/// the launch's engine-only names (senpi#7901) even when the caller passes no passthrough list.
+/// the launch's engine-only names (senpi#7901), whether or not the caller asked for secret scrubbing.
 pub fn scrub_secrets(env: &mut BTreeMap<String, String>, passthrough: &[String]) {
     env.retain(|key, _| !is_secret_key(key, passthrough));
     withhold_registered(env);
 }
 
-/// Withholds the centrally registered engine-only names. Safe to call unconditionally; a no-op when no
-/// launch registered names.
-pub fn withhold_registered(env: &mut BTreeMap<String, String>) {
-    withhold_names(env, engine_only_names());
+/// The engine-only names a launch declared, and whether it declared at least one valid name.
+///
+/// senpi reads `<BRAND>_ENGINE_ONLY_ENV` once, when the first engine copy loads, and shares the result
+/// (`@code-yeongyu/senpi/engine-only-env/v1`): an extension that edits `process.env` later can neither
+/// shorten the list nor drop the list variable to let a name through. maho registers it at CLI startup
+/// (`crates/maho-cli/src/cli/runtime.rs`); a process that never registered withholds nothing.
+static ENGINE_ONLY: std::sync::RwLock<Option<(Vec<String>, bool)>> = std::sync::RwLock::new(None);
+
+fn engine_only() -> std::sync::RwLockReadGuard<'static, Option<(Vec<String>, bool)>> {
+    ENGINE_ONLY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The names a launch declared engine-only, removed from a child environment (senpi#7901). The caller reads
-/// them once from `<BRAND>_ENGINE_ONLY_ENV` (`maho_core::engine_only_env`) and passes them here, so a child
-/// the agent can reach never inherits a name only the engine and its extensions may read. The list
-/// variables themselves are withheld too, so a child cannot learn what to look for.
+fn engine_only_mut() -> std::sync::RwLockWriteGuard<'static, Option<(Vec<String>, bool)>> {
+    ENGINE_ONLY
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Records the launch's engine-only names for every later spawn path. The first call wins, as in senpi's
+/// shared registry: a later write cannot shorten the list.
+pub fn set_engine_only_env(names: Vec<String>, active: bool) {
+    let mut registered = engine_only_mut();
+    if registered.is_none() {
+        *registered = Some((names, active));
+    }
+}
+
+/// The engine-only names this process withholds; empty until the launch registered them.
+pub fn engine_only_names() -> Vec<String> {
+    engine_only()
+        .as_ref()
+        .map(|(names, _)| names.clone())
+        .unwrap_or_default()
+}
+
+/// Whether the launch listed at least one valid engine-only name. An engine that withholds any listed
+/// name must run an eval kernel in its own process: a worker or inline kernel shares this process, whose
+/// launch environment (`/proc/self/environ`) still holds the names whatever its environment view says.
+pub fn engine_only_env_is_active() -> bool {
+    engine_only().as_ref().is_some_and(|(_, active)| *active)
+}
+
+/// Withhold the registered engine-only names from `env`; a no-op when the launch registered none.
+pub fn withhold_registered<M: EnvMap>(env: &mut M) {
+    withhold_names(env, &engine_only_names());
+}
+
+/// The map operations the withholding needs, so one rule serves a `BTreeMap` (the shell and bash paths)
+/// and a `HashMap` (the tool child and the eval kernels): neither type can be spelled over the other.
+pub trait EnvMap {
+    /// Every name the map holds.
+    fn env_names(&self) -> Vec<String>;
+    /// Removes `name`; a name it does not hold is a no-op.
+    fn env_remove(&mut self, name: &str);
+}
+
+impl EnvMap for BTreeMap<String, String> {
+    fn env_names(&self) -> Vec<String> {
+        self.keys().cloned().collect()
+    }
+    fn env_remove(&mut self, name: &str) {
+        self.remove(name);
+    }
+}
+
+impl EnvMap for std::collections::HashMap<String, String> {
+    fn env_names(&self) -> Vec<String> {
+        self.keys().cloned().collect()
+    }
+    fn env_remove(&mut self, name: &str) {
+        self.remove(name);
+    }
+}
+
+/// Removes every name a launch declared engine-only from a child environment (senpi#7901), so a child the
+/// agent can reach - a shell, a PTY session, an eval kernel, the tool child - never inherits a name only
+/// the engine and its extensions may read. The list variables themselves are withheld too, so a child
+/// cannot learn what to look for.
 ///
 /// On Windows a name is matched ASCII case-insensitively, because that is how the OS matches an
 /// environment name: a declared `OMO_SOCKET` must also remove an inherited `Omo_Socket`.
-pub fn withhold_names(env: &mut BTreeMap<String, String>, names: &[String]) {
+pub fn withhold_names<M: EnvMap>(env: &mut M, names: &[String]) {
     withhold_names_on(env, names, cfg!(windows));
 }
 
-/// [`withhold_names`] with the platform comparison made explicit, so a test can exercise the Windows rule
-/// on any host.
-pub fn withhold_names_on(env: &mut BTreeMap<String, String>, names: &[String], windows: bool) {
+/// [`withhold_names`] with the platform comparison made explicit, so a test can exercise the Windows
+/// rule on any host.
+pub fn withhold_names_on<M: EnvMap>(env: &mut M, names: &[String], windows: bool) {
     if names.is_empty() {
         return;
     }
-    let matches = |key: &str| {
-        names.iter().any(|name| {
+    for key in env.env_names() {
+        let withheld = names.iter().any(|name| {
             if windows {
-                name.eq_ignore_ascii_case(key)
+                name.eq_ignore_ascii_case(&key)
             } else {
-                name == key
+                *name == key
             }
-        })
-    };
-    env.retain(|key, _| !matches(key));
+        });
+        if withheld {
+            env.env_remove(&key);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -194,23 +250,52 @@ mod tests {
         assert_eq!(vars.len(), 3);
     }
 
-    /// senpi#7901 review (HIGH): the spawn path's own function must match a Windows environment name the
-    /// way the OS does - ASCII case-insensitively - so a declared `OMO_SOCKET` also removes an inherited
-    /// `Omo_Socket`. The case-insensitive helper used elsewhere is not this function.
+    /// senpi test `engine-only-env.test.ts` "matches names case-insensitively on win32 only" (senpi#7901).
+    /// Windows matches an environment name ASCII case-insensitively, so a declared `X_SECRET_SOCKET` also
+    /// removes an inherited `x_secret_socket`; a POSIX host keeps the differently-cased name.
     #[test]
-    fn withhold_names_matches_case_insensitively_on_windows() {
-        let names = vec!["OMO_SOCKET".to_owned()];
-        let mut windows = env(&["Omo_Socket", "PATH"]);
+    fn withhold_names_matches_case_insensitively_on_windows_only() {
+        let names = vec!["X_SECRET_SOCKET".to_owned()];
+        let mut windows = env(&["x_secret_socket", "PATH"]);
         withhold_names_on(&mut windows, &names, true);
-        assert!(!windows.contains_key("Omo_Socket"), "{windows:?}");
+        assert!(!windows.contains_key("x_secret_socket"), "{windows:?}");
         assert_eq!(windows.get("PATH"), Some(&"v".to_owned()));
 
-        let mut unix = env(&["Omo_Socket", "OMO_SOCKET", "PATH"]);
-        withhold_names_on(&mut unix, &names, false);
-        assert!(
-            unix.contains_key("Omo_Socket"),
-            "a case-sensitive platform keeps the differently-cased name: {unix:?}"
+        let mut posix = env(&["x_secret_socket", "X_SECRET_SOCKET"]);
+        withhold_names_on(&mut posix, &names, false);
+        assert!(posix.contains_key("x_secret_socket"), "{posix:?}");
+        assert!(!posix.contains_key("X_SECRET_SOCKET"));
+    }
+
+    /// senpi test "the bash tool's command cannot read them": the withheld name is absent from the child's
+    /// map however the engine inherited it, and everything else survives.
+    #[test]
+    fn a_withheld_name_and_the_list_variable_leave_the_child_environment() {
+        let mut env = env(&[
+            "X_SECRET_SOCKET",
+            "SENPI_ENGINE_ONLY_ENV",
+            "ENGINE_ONLY_KEEP",
+        ]);
+        withhold_names(
+            &mut env,
+            &[
+                "X_SECRET_SOCKET".to_owned(),
+                "SENPI_ENGINE_ONLY_ENV".to_owned(),
+            ],
         );
-        assert!(!unix.contains_key("OMO_SOCKET"));
+        assert_eq!(
+            env.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["ENGINE_ONLY_KEEP"]
+        );
+    }
+
+    /// An empty name list (a process that never registered a launch's names) withholds nothing, so a child keeps
+    /// every variable it would otherwise see.
+    #[test]
+    fn an_empty_name_list_withholds_nothing() {
+        let original = env(&["PATH", "HOME", "X_SECRET_SOCKET"]);
+        let mut env = original.clone();
+        withhold_names(&mut env, &[]);
+        assert_eq!(env, original);
     }
 }
