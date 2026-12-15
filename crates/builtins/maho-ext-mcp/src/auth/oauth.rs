@@ -378,7 +378,8 @@ pub async fn assert_authorization_response_issuer(
     provider: &McpOAuthProvider,
     iss: Option<&str>,
 ) -> Result<(), OAuthRequestError> {
-    let server = &provider.store.server_name;
+    // Owned, so the mutable `consume_state` below is not blocked by a borrow of the provider.
+    let server = provider.store.server_name.clone();
     let flow = |message: String| {
         OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::NeedsAuth,
@@ -510,7 +511,12 @@ async fn begin_authorization_inner(
             query.append_pair("redirect_uri", redirect);
         }
         if let Some(scopes) = provider.effective_scopes() {
-            query.append_pair("scope", &scopes.join(" "));
+            // senpi#7855 (D-10): an OpenID Connect style server issues a refresh token only with `offline_access`,
+            // and only when it lists the scope itself.
+            let scope = authorization_scope_for(&scopes, &info.authorization_server_metadata);
+            if let Some(scope) = scope {
+                query.append_pair("scope", &scope);
+            }
         }
     }
     provider
@@ -526,22 +532,82 @@ pub async fn complete_authorization(
     redirect: &str,
     client: &reqwest::Client,
 ) -> Result<(), OAuthRequestError> {
-    // The issuer is checked BEFORE any server-supplied error text is read, so a mix-up response
-    // cannot speak for another authorization server. `parse_redirect` then trusts the already
-    // validated value.
-    let iss = authorization_response_issuer(redirect, &provider.store.server_name)?;
-    assert_authorization_response_issuer(provider, iss.as_deref()).await?;
-    let (code, state, _) = parse_redirect(redirect, &provider.store.server_name, |_| Ok(()))?;
-    if !provider.consume_state(state.as_deref()) {
+    let (code, iss) = parse_redirect(provider, redirect).await?;
+    finish_authorization(provider, &code, iss.as_deref(), client).await
+}
+/// The paste flow's answer (senpi#7859): an answer with a missing or unknown state is discarded and the pending state
+/// stays valid for the right answer; the issuer is then checked before any server-supplied `error` is believed, and a
+/// refusal shows the server's own reason.
+async fn parse_redirect(
+    provider: &mut McpOAuthProvider,
+    redirect: &str,
+) -> Result<(String, Option<String>), OAuthRequestError> {
+    // Owned, so the mutable `consume_state` below is not blocked by a borrow of the provider.
+    let server = provider.store.server_name.clone();
+    let flow = |message: String| {
+        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
+            OAuthFailureKind::NeedsAuth,
+            message,
+        )))
+    };
+    let url = url::Url::parse(redirect.trim()).map_err(|_| {
+        flow(format!(
+            "MCP server {server} received a malformed redirect URL; paste the full http://127.0.0.1/... address from your browser."
+        ))
+    })?;
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.to_string())
+    };
+    if !provider.consume_state(param("state").as_deref()) {
         return Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::StateMismatch,
             format!(
-                "MCP server {} authorization state did not match (possible CSRF or a stale/replayed link); restart with /mcp auth-start.",
-                provider.store.server_name
+                "MCP server {server} authorization state did not match (possible CSRF or a stale/replayed link); paste the redirect of the current sign-in, or restart with /mcp auth-start {server}."
             ),
         ))));
     }
-    finish_authorization(provider, &code, iss.as_deref(), client).await
+    let iss = param("iss");
+    assert_authorization_response_issuer(provider, iss.as_deref()).await?;
+    if let Some(error) = param("error") {
+        return Err(authorization_denied(
+            &server,
+            &error,
+            param("error_description").as_deref(),
+        ));
+    }
+    let code = param("code").filter(|value| !value.is_empty()).ok_or_else(|| {
+        flow(format!(
+            "MCP server {server} redirect URL has no authorization code; ensure you copied the entire address."
+        ))
+    })?;
+    Ok((code, iss))
+}
+
+/// RFC 6749 section 4.1.2.1: the authorization server refused the sign-in; its error and description are shown.
+pub fn authorization_denied(
+    server: &str,
+    error: &str,
+    description: Option<&str>,
+) -> OAuthRequestError {
+    let code = super::oauth_errors::bounded_oauth_text(error);
+    let detail = description
+        .map(super::oauth_errors::bounded_oauth_text)
+        .unwrap_or_default();
+    let failure = OAuthFlowError::new(
+        OAuthFailureKind::AuthorizationDenied,
+        format!(
+            "MCP server {server} sign-in was refused by its authorization server ({code}){}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        ),
+    )
+    .with_oauth_code(code.clone(), Some(detail.as_str()));
+    OAuthRequestError::Flow(Box::new(failure))
 }
 pub async fn finish_authorization(
     provider: &McpOAuthProvider,
@@ -736,7 +802,6 @@ pub fn logout(provider: &McpOAuthProvider) -> Result<(), OAuthRequestError> {
     provider.store.clear()?;
     Ok(())
 }
-/// `(code, state, iss)`. `trust` checks the RFC 9207 `iss` before any server-supplied error text is exposed.
 /// The `iss` of an authorization response, read without trusting anything else in the URL. The
 /// caller checks it before any server-supplied error text is exposed (RFC 9207 mix-up defense).
 pub fn authorization_response_issuer(
@@ -755,38 +820,79 @@ pub fn authorization_response_issuer(
         .find(|(key, _)| key == "iss")
         .map(|(_, value)| value.to_string()))
 }
-pub fn parse_redirect(
-    input: &str,
-    server: &str,
-    trust: impl FnOnce(Option<&str>) -> Result<(), OAuthRequestError>,
-) -> Result<(String, Option<String>, Option<String>), OAuthRequestError> {
-    let flow = |message: String| {
-        OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
-            OAuthFailureKind::NeedsAuth,
-            message,
-        )))
-    };
-    let url=url::Url::parse(input.trim()).map_err(|_|flow(format!("MCP server {server} received a malformed redirect URL; paste the full http://127.0.0.1/... address from your browser.")))?;
-    let params = url.query_pairs().collect::<Vec<_>>();
-    let first = |name: &str| {
-        params
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value.to_string())
-    };
-    let iss = first("iss");
-    trust(iss.as_deref())?;
-    if let Some(error) = first("error") {
-        return Err(flow(format!(
-            "MCP server {server} authorization failed: {error}"
-        )));
-    }
-    let code=first("code").filter(|value|!value.is_empty()).ok_or_else(||flow(format!("MCP server {server} redirect URL has no authorization code; ensure you copied the entire address.")))?;
-    Ok((code, first("state"), iss))
-}
 pub fn is_rejected_authorization_code(message: &str) -> bool {
     let message = message.to_lowercase();
     message.contains("authorization code invalid")
         || (message.contains("authorization code") && message.contains("used"))
         || message.contains("pkce verification failed")
+}
+
+/// The `scope` query value for an interactive authorization request (senpi#7855, D-10): configured/effective
+/// scopes plus `offline_access` only when the authorization server advertises it for a refresh-token grant.
+fn authorization_scope_for(
+    scopes: &[String],
+    authorization_server_metadata: &Value,
+) -> Option<String> {
+    crate::auth::scope::select_authorization_scope(&crate::auth::scope::AuthorizationScopeInput {
+        scopes_supported: Some(scopes),
+        authorization_server_scopes: crate::auth::scope::scopes_supported(
+            authorization_server_metadata,
+        ),
+        refresh_token_grant: true,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scopes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|scope| (*scope).to_owned()).collect()
+    }
+
+    /// senpi#7855 (row 74): the authorization request asks for `offline_access` only when the server offers it,
+    /// so an OpenID Connect style server can issue refresh tokens; the chosen scope is what begin_authorization
+    /// writes into the URL.
+    #[test]
+    fn the_authorization_scope_requests_offline_access_when_the_server_offers_it() {
+        let offering = serde_json::json!({
+            "scopes_supported": ["openid", "offline_access", "profile"]
+        });
+        assert_eq!(
+            authorization_scope_for(&scopes(&["mcp"]), &offering).as_deref(),
+            Some("mcp offline_access")
+        );
+        // Server does not offer offline_access: scope is sent unchanged.
+        let no_offline = serde_json::json!({
+            "scopes_supported": ["openid", "profile"]
+        });
+        assert_eq!(
+            authorization_scope_for(&scopes(&["mcp"]), &no_offline).as_deref(),
+            Some("mcp")
+        );
+        // No scope to send means no scope parameter at all (never send offline_access alone).
+        assert_eq!(authorization_scope_for(&[], &offering), None);
+    }
+
+    /// The selected scope is written into the authorization URL's `scope` query parameter.
+    #[test]
+    fn the_authorization_url_carries_the_selected_scope() {
+        let offering = serde_json::json!({
+            "scopes_supported": ["openid", "offline_access"]
+        });
+        let scope = authorization_scope_for(&scopes(&["mcp"]), &offering).expect("scope");
+        let mut url = url::Url::parse("https://auth.example.test/authorize").expect("url");
+        url.query_pairs_mut().append_pair("scope", &scope);
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert!(
+            pairs
+                .iter()
+                .any(|(k, v)| k == "scope" && v == "mcp offline_access"),
+            "{pairs:?}"
+        );
+    }
 }

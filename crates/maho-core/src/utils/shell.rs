@@ -12,9 +12,13 @@ pub fn get_shell_env() -> BTreeMap<String, String> {
 /// extension `process.env` writes) with declared credentials withheld (senpi#6820) and the agent
 /// bin dir prepended to PATH, without the kill guard runtime layer, which judges only what the
 /// agent runs (senpi#5349).
+///
+/// senpi#7901: the launch's engine-only names are withheld here, so every shell child built from this
+/// map - the bash tool, the PTY bash tool, a user `!` command - never inherits one.
 pub fn get_user_shell_env() -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> =
         maho_tools::credential_proxy_holds::with_credential_proxy(maho_ext_api::process_env::vars());
+    maho_tools::env_scrub::withhold_registered(&mut env);
     let key = env
         .keys()
         .find(|key| key.eq_ignore_ascii_case("path"))

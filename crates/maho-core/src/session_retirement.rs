@@ -67,38 +67,119 @@ pub enum RetirementFault {
     MarkerUnavailable { marker: PathBuf },
     /// The store itself is unavailable.
     StoreUnavailable { store: PathBuf },
+    /// The id is not a session id, so it names no marker and no path is ever built from it (senpi#7626).
+    SessionHeaderUnavailable,
 }
 
 impl RetirementFault {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Retired(_) => "session_retired",
-            Self::MarkerUnavailable { .. } => "retirement_marker_unavailable",
+            Self::MarkerUnavailable { .. } | Self::SessionHeaderUnavailable => {
+                "retirement_marker_unavailable"
+            }
             Self::StoreUnavailable { .. } => "retirement_store_unavailable",
         }
     }
-    /// The typed error data a refusal carries (senpi `errorData`).
-    pub fn detail(&self) -> serde_json::Value {
+    /// The action that repairs this fault, for a `{ action, ... }` detail (senpi `locations`/`readSessionRetirement`).
+    fn repair_action(&self) -> &'static str {
         match self {
-            // senpi's detail is the marker itself (`{ retiredAt, reason }`).
-            Self::Retired(retirement) => {
-                serde_json::to_value(retirement).unwrap_or_else(|_| serde_json::json!(null))
+            Self::Retired(_) => "repair_retirement_marker",
+            Self::SessionHeaderUnavailable => "repair_session_header",
+            Self::MarkerUnavailable { .. } => "repair_retirement_marker",
+            Self::StoreUnavailable { .. } => "repair_retirement_store",
+        }
+    }
+    /// The files this fault names, relative to the agent directory (senpi#7626): an RPC client may run on another
+    /// machine, so its answer never carries this host's absolute path. `None` for a fault that names no file.
+    pub fn relative_files(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::MarkerUnavailable { marker } => {
+                Some(serde_json::json!({ "marker": relative_marker_name(marker) }))
             }
-            Self::MarkerUnavailable { marker } => serde_json::json!({
-                "marker": marker.display().to_string(),
-                "action": "repair_retirement_marker",
-            }),
-            Self::StoreUnavailable { store } => serde_json::json!({
-                "store": store.display().to_string(),
-                "action": "repair_retirement_store",
-            }),
+            Self::StoreUnavailable { .. } => {
+                Some(serde_json::json!({ "store": RETIRED_SESSIONS_DIR }))
+            }
+            Self::Retired(_) | Self::SessionHeaderUnavailable => None,
+        }
+    }
+    /// The typed error data a single refusal carries (senpi `errorData`): the relative files and the repair action.
+    pub fn detail(&self) -> serde_json::Value {
+        // A `Retired` fault's detail is the marker record itself (`{ retiredAt, reason }`), which is no file name.
+        if let Self::Retired(retirement) = self {
+            return serde_json::to_value(retirement).unwrap_or_else(|_| serde_json::json!({}));
+        }
+        let mut detail = self
+            .relative_files()
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(object) = detail.as_object_mut() {
+            object.insert("action".into(), self.repair_action().into());
+        }
+        detail
+    }
+    /// The absolute store or marker path this host refused, for the host's own log only: never the client's answer.
+    pub fn host_path(&self) -> Option<&Path> {
+        match self {
+            Self::Retired(_) | Self::SessionHeaderUnavailable => None,
+            Self::MarkerUnavailable { marker } => Some(marker),
+            Self::StoreUnavailable { store } => Some(store),
         }
     }
 }
 
+/// A failed retirement as an RPC client reads it (`errorData`) and as this host's log keeps it: raw error text names
+/// host paths (senpi#7626 `describeRetirementFailure`).
+pub struct RetirementFailure {
+    pub error_data: serde_json::Value,
+    pub host_log: String,
+}
+
+/// The code a close answers when the session has no transcript to record a retirement against (senpi
+/// `retirement_write_failed`, narrowed to the one cause this host has).
+pub const RETIREMENT_TRANSCRIPT_UNAVAILABLE: &str = "retirement_transcript_unavailable";
+
+/// Describes a failed retirement for the two audiences that must never see the same text. The detail is computed
+/// once and reused; a fault whose detail is not an object still names its code (senpi `{ detail: code, ...detail }`).
+pub fn describe_retirement_failure(fault: &RetirementFault) -> RetirementFailure {
+    let detail = fault.detail();
+    // Computed once: the object is rebuilt for the answer, and the same value is what the host log quotes.
+    let mut error_data = serde_json::Map::new();
+    if let serde_json::Value::Object(object) = &detail {
+        error_data = object.clone();
+    }
+    error_data.insert("detail".into(), fault.code().into());
+    let error_data = serde_json::Value::Object(error_data);
+    RetirementFailure {
+        error_data,
+        host_log: match fault.host_path() {
+            Some(path) => format!("{} {} ({})", fault.code(), detail, path.display()),
+            None => format!("{} {}", fault.code(), detail),
+        },
+    }
+}
+
+/// The marker's name as an answer may carry it: `<store>/<id>.json`, the part below the agent directory.
+fn relative_marker_name(marker: &Path) -> String {
+    let id = marker
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("{RETIRED_SESSIONS_DIR}/{id}")
+}
+
 impl std::fmt::Display for RetirementFault {
+    /// The full refusal, as this host's own log and a local caller read it: the code, the files it names and the
+    /// repair action. A client's answer is built by [`describe_retirement_failure`], never from this text.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.code())
+        formatter.write_str(self.code())?;
+        let detail = self.detail();
+        if detail.as_object().is_some_and(|object| !object.is_empty()) {
+            write!(formatter, " {detail}")?;
+        }
+        if let Some(path) = self.host_path() {
+            write!(formatter, " ({})", path.display())?;
+        }
+        Ok(())
     }
 }
 
@@ -124,13 +205,30 @@ fn marker_file(agent_dir: &Path, id: &str) -> PathBuf {
 
 /// The recorded retirement of `id`, or `None` when it was never retired. A malformed marker or an inaccessible
 /// store is an error, never an absence (senpi `readSessionRetirement`).
+///
+/// An id that is not a session id names no marker and reads as not retired here: this is the READING contract, so a
+/// single transcript with a damaged header id can never fail a `list_sessions` or an open that only asks "is this
+/// identity retired?". A caller that must refuse such an identity outright (the handover restore, which would
+/// otherwise reopen a park whose identity it could not prove) asks [`read_session_retirement_for_repair`].
 pub fn read_session_retirement(
     agent_dir: &Path,
     id: &str,
 ) -> Result<Option<SessionRetirement>, RetirementFault> {
-    // A malformed id names no marker (senpi `validId`): a path-shaped id never reaches the filesystem.
-    if !is_valid_session_id(id) {
+    if valid_id(Some(id)).is_none() {
         return Ok(None);
+    }
+    read_marker(agent_dir, id)
+}
+
+/// [`read_session_retirement`], except that an id which is not a session id is refused for that identity alone with
+/// `retirement_marker_unavailable` and `{ action: "repair_session_header" }` (senpi#7626): no path is ever built from
+/// it. The handover restore uses this so it never reopens a park whose identity could not be settled.
+pub fn read_session_retirement_for_repair(
+    agent_dir: &Path,
+    id: &str,
+) -> Result<Option<SessionRetirement>, RetirementFault> {
+    if valid_id(Some(id)).is_none() {
+        return Err(RetirementFault::SessionHeaderUnavailable);
     }
     read_marker(agent_dir, id)
 }
@@ -352,6 +450,26 @@ fn write_marker(marker: &Path, record: &serde_json::Value) -> io::Result<()> {
     write
 }
 
+/// Why a retirement could not be recorded: the store refused it (a typed fault) or the session has no transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetirementWriteError {
+    Fault(RetirementFault),
+    /// No transcript with a durable header: nothing can be retired for this session.
+    NoTranscript,
+}
+
+impl std::fmt::Display for RetirementWriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The fault's own text names the code, the files and the repair action, so a local caller still has what
+            // it needs to repair the store.
+            Self::Fault(fault) => write!(formatter, "{fault}"),
+            Self::NoTranscript => formatter
+                .write_str("Retirement requires a session transcript with a durable header"),
+        }
+    }
+}
+
 /// Retires a transcript without starting its host or loading its extensions (senpi `retireSession`). Does not stop a
 /// live turn. With no transcript path (a memory-only session) it answers `memory_only`.
 pub async fn retire_session(
@@ -359,20 +477,32 @@ pub async fn retire_session(
     session_path: Option<&str>,
     reason: RetirementReason,
 ) -> Result<RetirementOutcome, String> {
+    record_retirement(agent_dir, session_path, reason)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// [`retire_session`] with the refusal kept typed, so an RPC answer can carry its code and relative detail instead of
+/// raw error text (senpi#7626).
+pub async fn record_retirement(
+    agent_dir: &Path,
+    session_path: Option<&str>,
+    reason: RetirementReason,
+) -> Result<RetirementOutcome, RetirementWriteError> {
     let Some(session_path) = session_path else {
         return Ok(RetirementOutcome::MemoryOnly);
     };
     let Some(id) = session_id_from_file(session_path) else {
-        return Err("Retirement requires a session transcript with a durable header".to_owned());
+        return Err(RetirementWriteError::NoTranscript);
     };
     let lock = RetirementLock::acquire(agent_dir.to_path_buf(), id)
         .await
-        .map_err(|fault| fault.to_string())?;
+        .map_err(RetirementWriteError::Fault)?;
     let outcome = lock.record(reason);
     let _released = lock.release();
     outcome
         .map(RetirementOutcome::Retired)
-        .map_err(|fault| fault.to_string())
+        .map_err(RetirementWriteError::Fault)
 }
 
 /// What [`retire_session`] answered.
@@ -539,19 +669,21 @@ mod tests {
         std::fs::write(store.join("one.json"), "{").unwrap();
         let fault = read_session_retirement(agent_dir, "one").unwrap_err();
         assert_eq!(fault.code(), "retirement_marker_unavailable");
-        assert_eq!(
-            fault.detail()["marker"],
-            store.join("one.json").display().to_string()
+        // senpi#7626: the answer names the marker relative to the agent dir; only the host log carries the path.
+        assert_eq!(fault.detail()["marker"], "retired-sessions/one.json");
+        assert_eq!(fault.host_path(), Some(store.join("one.json").as_path()));
+        assert!(
+            describe_retirement_failure(&fault)
+                .host_log
+                .contains("one.json")
         );
         assert_eq!(read_session_retirement(agent_dir, "two").unwrap(), None);
         std::fs::remove_dir_all(&store).unwrap();
         std::fs::write(&store, "not a directory").unwrap();
-        assert_eq!(
-            read_session_retirement(agent_dir, "two")
-                .unwrap_err()
-                .code(),
-            "retirement_store_unavailable"
-        );
+        let unavailable = read_session_retirement(agent_dir, "two").unwrap_err();
+        assert_eq!(unavailable.code(), "retirement_store_unavailable");
+        assert_eq!(unavailable.detail()["store"], RETIRED_SESSIONS_DIR);
+        assert_eq!(unavailable.host_path(), Some(store.as_path()));
         assert_eq!(
             retire_session(agent_dir, None, RetirementReason::Requested)
                 .await
@@ -561,8 +693,10 @@ mod tests {
     }
 
     /// A transcript whose header id is path-shaped names no marker, so a retirement can never reach outside the store.
+    /// The READING contract treats such an id as "never retired" (senpi#7626: one damaged header must never fail a
+    /// whole listing); only the caller that must refuse it (the handover restore) asks for the refusal.
     #[test]
-    fn a_path_shaped_header_id_names_no_marker() {
+    fn a_path_shaped_header_id_names_no_marker_and_only_the_repair_read_refuses_it() {
         let temp = tempfile::tempdir().unwrap();
         let hostile = temp.path().join("hostile.jsonl");
         std::fs::write(
@@ -571,11 +705,107 @@ mod tests {
         )
         .unwrap();
         assert_eq!(session_id_from_file(&hostile.to_string_lossy()), None);
+        for id in ["../escape", "a/b", "not a session id", ""] {
+            // A reader asks "is this identity retired?" and a name that is no session id is not retired.
+            assert_eq!(read_session_retirement(temp.path(), id).unwrap(), None);
+            // The restore refuses that identity alone, and builds no path from it.
+            let fault = read_session_retirement_for_repair(temp.path(), id).unwrap_err();
+            assert_eq!(fault.code(), "retirement_marker_unavailable");
+            assert_eq!(
+                fault.detail(),
+                serde_json::json!({"action": "repair_session_header"})
+            );
+            assert_eq!(fault.host_path(), None);
+            assert!(
+                !fault
+                    .to_string()
+                    .contains(temp.path().to_string_lossy().as_ref())
+            );
+        }
+    }
+
+    /// senpi#7626 `describeRetirementFailure`: the client reads `{ detail: code, ...relative files }` and the host log
+    /// keeps the absolute path; a fault whose detail is no object still names its code.
+    #[test]
+    fn a_described_failure_separates_the_client_answer_from_the_host_log() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store_dir(temp.path());
+        std::fs::create_dir(&store).unwrap();
+        std::fs::write(store.join("one.json"), "{").unwrap();
+        let fault = read_session_retirement(temp.path(), "one").unwrap_err();
+        let described = describe_retirement_failure(&fault);
         assert_eq!(
-            read_session_retirement(temp.path(), "../escape").unwrap(),
-            None
+            described.error_data,
+            serde_json::json!({
+                "detail": "retirement_marker_unavailable",
+                "marker": "retired-sessions/one.json",
+                "action": "repair_retirement_marker",
+            })
         );
-        assert_eq!(read_session_retirement(temp.path(), "a/b").unwrap(), None);
+        assert!(
+            !described
+                .error_data
+                .to_string()
+                .contains(temp.path().to_string_lossy().as_ref())
+        );
+        assert!(described.host_log.contains("one.json"));
+        assert!(
+            described
+                .host_log
+                .contains(&store.join("one.json").display().to_string())
+        );
+        // The Retired payload is itself the detail: a described one still carries the marker's record and its code.
+        let retired = RetirementFault::Retired(SessionRetirement {
+            retired_at: "1970-01-01T00:00:00.000Z".into(),
+            reason: RetirementReason::Requested,
+        });
+        assert_eq!(
+            describe_retirement_failure(&retired).error_data,
+            serde_json::json!({
+                "detail": "session_retired",
+                "retiredAt": "1970-01-01T00:00:00.000Z",
+                "reason": "requested",
+            })
+        );
+    }
+
+    /// A local caller of the public `retire_session` keeps the files and the repair action it needs: `Display` names
+    /// them, and the code is still the first word.
+    #[tokio::test]
+    async fn a_local_retirement_failure_names_its_marker_and_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let agent_dir = temp.path().join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let path = transcript(temp.path(), "repair-me");
+        std::fs::create_dir_all(store_dir(&agent_dir)).unwrap();
+        std::fs::write(store_dir(&agent_dir).join("repair-me.json"), "{").unwrap();
+
+        let described = record_retirement(&agent_dir, Some(&path), RetirementReason::Requested)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            described.starts_with("retirement_marker_unavailable"),
+            "{described}"
+        );
+        assert!(
+            described.contains("retired-sessions/repair-me.json"),
+            "{described}"
+        );
+        assert!(
+            described.contains("repair_retirement_marker"),
+            "{described}"
+        );
+        assert!(
+            described.contains(
+                &agent_dir
+                    .join("retired-sessions")
+                    .join("repair-me.json")
+                    .display()
+                    .to_string()
+            ),
+            "the local caller still reads the host path: {described}"
+        );
     }
 
     /// 7577 "keeps retirement through ordinary and failed opens; only an explicit successful reopen consumes it":

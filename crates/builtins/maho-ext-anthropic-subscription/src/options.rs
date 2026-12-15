@@ -83,8 +83,21 @@ pub fn build_query_configuration(input: QueryOptionsInput<'_>) -> anyhow::Result
     let prompt = input.context["systemPrompt"].as_str();
     let system_prompt = match mode.as_str() {
         "preset-append" => {
+            let agent_dir_only = input
+                .settings
+                .values
+                .get("contextFiles")
+                .and_then(|c| c.get("agentDirOnly"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let append = [
-                crate::prompt_append::agents(input.cwd, input.agent_dir, input.config_directory),
+                crate::prompt_append::arms_with_scope(
+                    input.cwd,
+                    input.agent_dir,
+                    input.config_directory,
+                    agent_dir_only,
+                    &maho_core::config::home_dir(),
+                ),
                 crate::prompt_append::skills_with_session(
                     prompt,
                     &input.agent_dir.join("skills"),
@@ -170,7 +183,7 @@ pub fn setting_sources(
     mode: &str,
     lane: crate::auth_lane::TokenInjection,
 ) -> Value {
-    settings
+    let sources = settings
         .values
         .get("settingSources")
         .cloned()
@@ -180,7 +193,25 @@ pub fn setting_sources(
             } else {
                 json!([])
             }
-        })
+        });
+    // senpi `claude-setting-sources.ts` (`query.scope.agentDirOnly ? sources.filter(s => s !== "user") : sources`):
+    // with `contextFiles.agentDirOnly` on, the user's own Claude settings never load into the turn.
+    let agent_dir_only = settings
+        .values
+        .get("contextFiles")
+        .and_then(|c| c.get("agentDirOnly"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if agent_dir_only && let Some(items) = sources.as_array() {
+        return Value::Array(
+            items
+                .iter()
+                .filter(|s| s.as_str() != Some("user"))
+                .cloned()
+                .collect(),
+        );
+    }
+    sources
 }
 pub fn tool_options(
     settings: &crate::settings::ProviderSettings,
@@ -484,6 +515,41 @@ mod tests {
             json!(["local"])
         );
     }
+    #[test]
+    fn agent_dir_only_drops_the_user_setting_source() {
+        use crate::auth_lane::TokenInjection::*;
+        let explicit = crate::settings::load(
+            &json!({"anthropicSubscriptionProvider":{"settingSources":["user","project"]},"contextFiles":{"agentDirOnly":true}}),
+            &Value::Null,
+            &Default::default(),
+        );
+        assert_eq!(
+            setting_sources(&explicit, "full", OAuthSlots),
+            json!(["project"]),
+            "agentDirOnly removes the user source (claude-setting-sources.ts)"
+        );
+        let defaulted = crate::settings::load(
+            &json!({"contextFiles":{"agentDirOnly":true}}),
+            &Value::Null,
+            &Default::default(),
+        );
+        assert_eq!(
+            setting_sources(&defaulted, "preset-append", Ambient),
+            json!(["project"]),
+            "the default user+project set also loses user"
+        );
+        let off = crate::settings::load(
+            &json!({"anthropicSubscriptionProvider":{"settingSources":["user","project"]}}),
+            &Value::Null,
+            &Default::default(),
+        );
+        assert_eq!(
+            setting_sources(&off, "full", OAuthSlots),
+            json!(["user", "project"]),
+            "flag off keeps the user source"
+        );
+    }
+
     #[test]
     fn tool_less_forces_strict_and_single_turn_without_exposing_tools() {
         let settings = crate::settings::load(

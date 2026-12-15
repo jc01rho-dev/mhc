@@ -1698,9 +1698,20 @@ async fn handle_session_command_with_sink(
             ("resolve_path",Ok(Some(resolved_message_path_json(maho_core::message_path_resolution::resolve_message_path(path,&cwd,root.as_deref())))))
         },
         RpcCommandBody::GetSubscriptionLimits=>("get_subscription_limits",serde_json::to_value(maho_core::subscription_limits::limit_store::subscription_limits().snapshot()).map(|accounts|Some(serde_json::json!({"accounts":accounts}))).map_err(|error|error.to_string())),
-        RpcCommandBody::VerifyApiKey{provider,key}=>{
-            let verification=maho_core::verify_api_key::verify_api_key(&session.model_registry().get_all(),provider,key,maho_core::verify_api_key::fetch_probe_status).await;
-            ("verify_api_key",Ok(Some(api_key_verification_json(verification))))
+        RpcCommandBody::VerifyApiKey{provider,key,region}=>{
+            // senpi#5649: a region moves the probe to the host the region's accounts live on; without one the
+            // catalog host is probed, as before.
+            let base_url=match region{
+                None=>Ok(None),
+                Some(region)=>crate::api_key_login_credential::verify_api_key_region_base_url(session.model_runtime().get_provider(provider).as_deref(),key,region).await,
+            };
+            match base_url{
+                Err(error)=>("verify_api_key",Err(error)),
+                Ok(base_url)=>{
+                    let verification=maho_core::verify_api_key::verify_api_key_at(&session.model_registry().get_all(),provider,key,base_url.as_deref(),maho_core::verify_api_key::fetch_probe_status).await;
+                    ("verify_api_key",Ok(Some(api_key_verification_json(verification))))
+                }
+            }
         },
         RpcCommandBody::AccountOrder{provider,names}=>{
             let result=session.model_registry().order_credential_accounts(provider,names.as_deref(),&session.agent_dir()).await;
@@ -1984,6 +1995,18 @@ async fn handle_session_command_with_sink(
                 Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"extension_request".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:error.message,error_code:error.code,error_data:default_error_data(session,"extension_request")}}),
             }}
         },
+        RpcCommandBody::ReadExtensionState{name,data,..}=>{
+            let name=name.trim();
+            if name.is_empty(){("read_extension_state",Err("Extension RPC request name cannot be empty".into()))}
+            else {
+                // A classic binding answers one session, so a `session`-scoped handler is always named here.
+                match session.extension_runner_read_observable(name,data.clone().unwrap_or(serde_json::Value::Null),true).await{
+                    Ok(value)=>("read_extension_state",Ok(Some(value))),
+                    // `unknown_observable_request` / `ambiguous_observable_request` travel as `errorCode`.
+                    Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"read_extension_state".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:error.message,error_code:error.code,error_data:default_error_data(session,"read_extension_state")}}),
+                }
+            }
+        },
         RpcCommandBody::SetClientInfo{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"set_client_info".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Success{data:None}}),
         RpcCommandBody::GetProtocolInfo=>{
             // Classic connection-handler `get_protocol_info`: the same identity as the multi host, `mode:"classic"`.
@@ -2012,6 +2035,8 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::AttachSession{..}|RpcCommandBody::ReleaseAttachment|RpcCommandBody::ReclaimSession{..}=>{let kind=match &command.body{RpcCommandBody::AttachSession{..}=>"attach_session",RpcCommandBody::ReleaseAttachment=>"release_attachment",_=>"reclaim_session"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:format!("Unknown command: {kind}"),error_code:None,error_data:None}});},
         RpcCommandBody::SubscribeSessions|RpcCommandBody::UnsubscribeSessions=>{let kind=if matches!(command.body,RpcCommandBody::SubscribeSessions){"subscribe_sessions"}else{"unsubscribe_sessions"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:format!("Unknown command: {kind}"),error_code:None,error_data:None}});},
         RpcCommandBody::ListSessions{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"list_sessions".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: list_sessions".into(),error_code:None,error_data:None}}),
+        // senpi#7862: only a multi-session host advertises the background set; the classic handler has no such command.
+        RpcCommandBody::ListBackground=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"list_background".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: list_background".into(),error_code:None,error_data:None}}),
         // senpi: a classic binding carries no agent-directory session store, so there is nothing to retire by id.
         RpcCommandBody::RetireSession{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"retire_session".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: retire_session".into(),error_code:None,error_data:None}}),
         // senpi: only a multi-session host tracks attachments per connection; the classic handler has no such command.
@@ -2809,9 +2834,10 @@ impl RpcConnectionHandler {
             mode: Some(maho_ext_api::ExtensionMode::Rpc),
             on_error: Some(std::sync::Arc::new(
                 move |error: &maho_ext_api::ExtensionError| {
-                    (sink)(
-                        serde_json::json!({"type":"extension_error","extensionPath":error.extension_path,"event":error.event,"error":error.error}),
-                    );
+                    (sink)(crate::extension_error_event::extension_error_event(
+                        error,
+                        &maho_core::extensions::error_notice::display_debug_log_path(),
+                    ));
                 },
             )),
             shutdown_handler: Some(std::sync::Arc::new(move || match &shutdown_handler {
@@ -4691,6 +4717,46 @@ mod new_session_tests {
             response["error"],
             "Extension RPC request name cannot be empty"
         );
+    }
+    // senpi#7107: a classic binding answers `read_extension_state` for its one session; an empty name is
+    // refused, and a session with no extension runner bound answers the typed `extension_runtime_unavailable`.
+    // The reads of a bound runner (answers, `unknown_observable_request`) are in `tests/read_extension_state.rs`.
+    #[tokio::test]
+    async fn read_extension_state_refuses_an_empty_name_and_an_unbound_runner() {
+        let empty = serde_json::to_value(
+            handle_session_command(
+                &session(),
+                &serde_json::from_value(
+                    serde_json::json!({"id":"r1","type":"read_extension_state","name":"  "}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty["command"], "read_extension_state");
+        assert_eq!(empty["success"], false);
+        assert_eq!(empty["error"], "Extension RPC request name cannot be empty");
+        // `session()` binds no extension runner, so there is nothing to answer the read.
+        let unbound = serde_json::to_value(
+            handle_session_command(
+                &session(),
+                &serde_json::from_value(serde_json::json!({
+                    "id":"r2",
+                    "type":"read_extension_state",
+                    "name":"probe.device",
+                    "observe":true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unbound["command"], "read_extension_state");
+        assert_eq!(unbound["success"], false);
+        assert_eq!(unbound["errorCode"], "extension_runtime_unavailable");
     }
     #[tokio::test]
     async fn unserved_owner_memory_requests_are_typed_memory_unavailable() {
