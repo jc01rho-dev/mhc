@@ -6005,7 +6005,7 @@ async fn a_followup_delivery_is_retained_before_its_receipt_and_closed_once_when
     keep_custom_messages(&session);
     let admitted = session
         .admit_external_message(
-            &serde_json::json!({"delivery_id": "fu-1", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({"delivery_id": "fu-1", "text": "probe", "deliverAs": "followUp", "whenIdle": "queue"}),
             &serde_json::json!({}),
         )
         .expect("admit");
@@ -6056,7 +6056,7 @@ async fn a_delivery_that_cannot_be_retained_answers_delivery_not_persisted() {
     // The live session retains fine (positive control): a retained delivery never answers the refusal.
     let admitted = session
         .admit_external_message(
-            &serde_json::json!({"delivery_id": "np-ok", "text": "probe", "deliverAs": "followUp"}),
+            &serde_json::json!({"delivery_id": "np-ok", "text": "probe", "deliverAs": "followUp", "whenIdle": "queue"}),
             &serde_json::json!({}),
         )
         .expect("a retainable delivery is admitted");
