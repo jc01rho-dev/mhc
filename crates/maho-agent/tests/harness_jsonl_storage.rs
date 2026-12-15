@@ -554,3 +554,240 @@ async fn scan_entries_orders_and_filters_stamped_entries() {
     storage.close(&BACKGROUND_CONTEXT).await;
     std::fs::remove_dir_all(&root).expect("cleanup");
 }
+
+/// senpi#7445 (ledger row 169, review finding (b)): the storage records where each line of the file sits
+/// on one stated basis (byte offsets from the file's first byte) and keeps it true as its writer appends,
+/// so a line appended after the load reads back by its recorded range.
+#[tokio::test]
+async fn line_byte_ranges_follow_the_writer_and_read_back_each_line() {
+    let root = temp_root("line-ranges");
+    let options = options(file_system(&root), "line-ranges.jsonl");
+    let storage = JsonlStorage::create(
+        options,
+        header("line-ranges"),
+        vec![insert_entry(user_entry("a", "first"))],
+        &BACKGROUND_CONTEXT,
+    )
+    .await
+    .expect("create");
+    let loaded = storage.line_byte_ranges();
+    // The file holds a header line and one entry line, and the index covers exactly the file's bytes.
+    let path = std::path::Path::new(&root).join("line-ranges.jsonl");
+    let opened = std::fs::read_to_string(&path).expect("read");
+    assert_eq!(loaded.len(), 2, "the header line and the entry line");
+    assert_eq!(loaded.covered_bytes(), opened.len());
+    assert_eq!(
+        loaded.line(&opened, 0).map(|line| line.starts_with('{')),
+        Some(true)
+    );
+    assert_eq!(
+        loaded.line(&opened, 1).map(|line| line.starts_with('{')),
+        Some(true)
+    );
+
+    storage
+        .commit(
+            vec![insert_entry(user_entry("b", "second"))],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("append");
+    let appended = storage.line_byte_ranges();
+    assert_eq!(appended.len(), 3, "the append extended the index");
+    let written = std::fs::read_to_string(&path).expect("read");
+    assert_eq!(appended.covered_bytes(), written.len());
+    assert_eq!(
+        appended.get(2),
+        Some(loaded.covered_bytes()..written.trim_end_matches('\n').len()),
+        "the appended line starts where the loaded bytes ended"
+    );
+    for index in 0..3 {
+        let line = appended
+            .line(&written, index)
+            .unwrap_or_else(|| panic!("line {index} reads back"));
+        assert!(line.starts_with('{'), "{line}");
+    }
+    // The same basis a load reads at: the text the storage answers for a line is that line of the file.
+    assert_eq!(
+        storage
+            .line_text(2, &BACKGROUND_CONTEXT)
+            .await
+            .expect("read"),
+        appended.line(&written, 2).map(str::to_owned)
+    );
+    storage.close(&BACKGROUND_CONTEXT).await;
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[tokio::test]
+async fn line_byte_ranges_cover_opened_v4_file_and_subsequent_appends() {
+    let root = temp_root("line-ranges-open");
+    let (_, options, prefix) = seed(&root).await;
+    let reopened = JsonlStorage::open(options, &BACKGROUND_CONTEXT)
+        .await
+        .expect("reopen");
+    let loaded = reopened.line_byte_ranges();
+    assert_eq!(loaded.len(), 2, "header and seeded entry");
+    assert_eq!(loaded.covered_bytes(), prefix.len());
+    assert_eq!(reopened.line_range(1), loaded.get(1));
+    assert_eq!(
+        reopened
+            .line_text(1, &BACKGROUND_CONTEXT)
+            .await
+            .expect("read line 1"),
+        loaded.line(&prefix, 1).map(str::to_owned)
+    );
+
+    reopened
+        .commit(
+            vec![insert_entry(user_entry("next", "after reopen"))],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("append after reopen");
+    let written = std::fs::read_to_string(format!("{root}/session.jsonl")).expect("read");
+    let updated = reopened.line_byte_ranges();
+    assert_eq!(updated.len(), 3);
+    assert_eq!(updated.covered_bytes(), written.len());
+    assert_eq!(
+        reopened
+            .line_text(2, &BACKGROUND_CONTEXT)
+            .await
+            .expect("read line 2"),
+        updated.line(&written, 2).map(str::to_owned)
+    );
+    reopened.close(&BACKGROUND_CONTEXT).await;
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[tokio::test]
+async fn line_byte_ranges_exclude_a_torn_tail_and_stay_aligned_after_append() {
+    let root = temp_root("line-ranges-torn");
+    let (fs, options, prefix) = seed(&root).await;
+    fs.append_file(
+        "session.jsonl",
+        b"{\"kind\":\"entry\",\"id\":\"torn\"",
+        &BACKGROUND_CONTEXT,
+    )
+    .await
+    .expect("append torn tail");
+
+    let reopened = JsonlStorage::open(options, &BACKGROUND_CONTEXT)
+        .await
+        .expect("reopen torn");
+    let loaded = reopened.line_byte_ranges();
+    assert_eq!(loaded.len(), 2, "torn tail must not be indexed");
+    assert_eq!(
+        loaded.covered_bytes(),
+        prefix.len(),
+        "covered bytes must match the repaired file on disk"
+    );
+    assert_eq!(
+        reopened
+            .line_text(2, &BACKGROUND_CONTEXT)
+            .await
+            .expect("no line 2"),
+        None
+    );
+
+    reopened
+        .commit(
+            vec![insert_entry(user_entry("after", "clean append"))],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("commit after torn repair");
+    let written = std::fs::read_to_string(format!("{root}/session.jsonl")).expect("read");
+    let updated = reopened.line_byte_ranges();
+    assert_eq!(updated.len(), 3);
+    assert_eq!(updated.covered_bytes(), written.len());
+    let line2 = reopened
+        .line_text(2, &BACKGROUND_CONTEXT)
+        .await
+        .expect("read line 2")
+        .expect("line 2 exists");
+    assert!(line2.contains("\"clean append\""), "{line2}");
+    assert_eq!(Some(line2.as_str()), updated.line(&written, 2));
+    reopened.close(&BACKGROUND_CONTEXT).await;
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[tokio::test]
+async fn line_byte_ranges_rebuild_after_legacy_v3_upgrade_and_subsequent_appends() {
+    let root = temp_root("line-ranges-v3");
+    let fs = file_system(&root);
+    let legacy = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": "legacy-ranges",
+            "timestamp": "2023-11-14T22:13:20.000Z",
+            "cwd": "/workspace"
+        }),
+        serde_json::json!({
+            "type": "message",
+            "id": "old-1",
+            "parentId": null,
+            "timestamp": "2023-11-14T22:13:20.000Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "from v3"}],
+                "timestamp": NOW
+            }
+        })
+    );
+    fs.write_file("legacy.jsonl", legacy.as_bytes(), &BACKGROUND_CONTEXT)
+        .await
+        .expect("write legacy");
+
+    let storage = JsonlStorage::open(options(fs, "legacy.jsonl"), &BACKGROUND_CONTEXT)
+        .await
+        .expect("open v3");
+    assert!(storage.is_legacy_v3());
+
+    storage
+        .commit(
+            vec![insert_entry(user_entry("new-1", "after upgrade"))],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("upgrade commit");
+    assert!(!storage.is_legacy_v3());
+
+    let rewritten = std::fs::read_to_string(format!("{root}/legacy.jsonl")).expect("read v4");
+    let ranges = storage.line_byte_ranges();
+    assert_eq!(ranges.covered_bytes(), rewritten.len());
+    assert_eq!(ranges.len(), rewritten.lines().count());
+    for idx in 0..ranges.len() {
+        assert_eq!(
+            storage
+                .line_text(idx, &BACKGROUND_CONTEXT)
+                .await
+                .expect("read upgraded line"),
+            ranges.line(&rewritten, idx).map(str::to_owned),
+            "line {idx}"
+        );
+    }
+
+    storage
+        .commit(
+            vec![insert_entry(user_entry("new-2", "second v4 append"))],
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("post-upgrade append");
+    let after_append = std::fs::read_to_string(format!("{root}/legacy.jsonl")).expect("read");
+    let extended = storage.line_byte_ranges();
+    assert_eq!(extended.len(), ranges.len() + 1);
+    assert_eq!(extended.covered_bytes(), after_append.len());
+    let last_idx = extended.len() - 1;
+    let last_line = storage
+        .line_text(last_idx, &BACKGROUND_CONTEXT)
+        .await
+        .expect("read appended")
+        .expect("appended line");
+    assert!(last_line.contains("\"second v4 append\""), "{last_line}");
+    storage.close(&BACKGROUND_CONTEXT).await;
+    std::fs::remove_dir_all(&root).expect("cleanup");
+}

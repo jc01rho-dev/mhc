@@ -134,10 +134,10 @@ fn grep_target(resolved: &str) -> String {
     let Some(file) = grep_selector_file(resolved) else {
         return resolved.to_owned();
     };
-    if std::fs::metadata(resolved).is_ok() {
+    if crate::path_facts::exists(resolved) {
         return resolved.to_owned();
     }
-    if std::fs::metadata(file).is_ok_and(|meta| meta.is_file()) {
+    if crate::path_facts::is_file(file) {
         file.to_owned()
     } else {
         resolved.to_owned()
@@ -564,7 +564,7 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
 /// screenshot AM/PM, NFD and curly-apostrophe spellings that exist, else the path as written.
 pub fn resolve_read_path(file_path: &str, cwd: &Path) -> String {
     use unicode_normalization::UnicodeNormalization;
-    let exists = |path: &str| std::fs::metadata(path).is_ok();
+    let exists = |path: &str| crate::path_facts::exists(path);
     let mut file_path = file_path.to_owned();
     let resolved = loop {
         let resolved = to_cwd(&file_path, cwd);

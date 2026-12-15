@@ -82,9 +82,9 @@ fn every_event_kind_roundtrips_without_duplicate_names() {
     let names: std::collections::BTreeSet<_> =
         EventKind::ALL.iter().map(|kind| kind.as_str()).collect();
     // senpi-tip packages/coding-agent/src/core/extensions/types.ts includes
-    // ui_prompt_start, ui_prompt_end, and input_disposition as well as the wake events; `session_stop` (senpi#7084)
-    // is the fifty-third.
-    assert_eq!(names.len(), 53);
+    // ui_prompt_start, ui_prompt_end, and input_disposition as well as the wake events,
+    // external_message_admitted (senpi#7610), and `session_stop` (senpi#7084) as the fifty-fourth.
+    assert_eq!(names.len(), 54);
     for kind in EventKind::ALL {
         assert_eq!(EventKind::parse(kind.as_str()), Some(kind));
     }

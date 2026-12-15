@@ -114,11 +114,12 @@ pub struct TodoWidgetComponent {
 pub fn widget_content(
     phases: &[crate::todo_types::TodoPhase],
     completed: &[TodoCompletionTransition],
+    working: bool,
     sender: tokio::sync::mpsc::UnboundedSender<
         maho_interactive::interactive_extension_ui::UiRequest,
     >,
 ) -> Option<maho_ext_api::WidgetContent> {
-    let model = crate::todo_widget::get_todo_widget_model(phases)?;
+    let model = crate::todo_widget::get_todo_widget_model_while(phases, working)?;
     let completed = completed.to_vec();
     Some(maho_interactive::widget_clock::widget_content(
         std::sync::Arc::new(move |theme| {

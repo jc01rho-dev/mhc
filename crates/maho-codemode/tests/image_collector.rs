@@ -236,6 +236,7 @@ async fn cell_handler_dispatches_native_tools_and_blocks_recursive_eval() {
     let mut handler = CellHandler::new(
         builder,
         CellBridgeRuntime {
+            resolve_secret_for_fill: None,
             completion_handles: std::sync::Arc::new(Default::default()),
             eval_handle_host: None,
             owner_session_id: None,
@@ -283,6 +284,7 @@ async fn cell_handler_dispatches_native_tools_and_blocks_recursive_eval() {
     let mut handler = CellHandler::new(
         builder,
         CellBridgeRuntime {
+            resolve_secret_for_fill: None,
             completion_handles: std::sync::Arc::new(Default::default()),
             eval_handle_host: None,
             owner_session_id: None,

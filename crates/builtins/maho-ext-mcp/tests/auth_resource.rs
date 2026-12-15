@@ -933,3 +933,130 @@ async fn client_credentials_sends_the_metadata_resource_and_configured_scopes_on
     // `Named::Origin` names the server's origin, which is sent byte for byte.
     assert_eq!(resources(&form), [fixture.base.as_str()]);
 }
+/// A server whose protected-resource and well-known discovery endpoints both answer 404, so only a configured
+/// `oauth.authServerMetadataUrl` can name an authorization server.
+async fn undiscoverable_server() -> Challenged {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test fixture");
+    let base = format!("http://{}", listener.local_addr().expect("test fixture"));
+    let hits: Arc<Mutex<Vec<String>>> = Arc::default();
+    let state = (
+        base.clone(),
+        hits.clone(),
+        json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/authorize"),
+            "token_endpoint": format!("{base}/token"),
+            "code_challenge_methods_supported": ["S256"],
+        }),
+    );
+    let app = axum::Router::new()
+        .route(
+            "/as-metadata",
+            get({
+                let state = state.clone();
+                move || {
+                    let (_, hits, metadata) = state.clone();
+                    async move {
+                        hits.lock()
+                            .expect("test fixture")
+                            .push("as-metadata".into());
+                        Json(metadata)
+                    }
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get({
+                let state = state.clone();
+                move || {
+                    let (_, hits, _) = state.clone();
+                    async move {
+                        hits.lock().expect("test fixture").push("well-known".into());
+                        StatusCode::NOT_FOUND
+                    }
+                }
+            }),
+        )
+        .route("/authorize", get(|| async { StatusCode::OK }));
+    let task = std::sync::Arc::new(tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("test fixture");
+    }));
+    Challenged { base, hits, task }
+}
+
+#[tokio::test]
+async fn the_configured_authorization_server_metadata_replaces_discovery() {
+    let server = undiscoverable_server().await;
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let server_url = format!("{}/mcp", server.base);
+    let mut provider = provider(root.path(), "configured-as", &server_url);
+    provider.scopes = None;
+    provider.auth_server_metadata_url = Some(format!("{}/as-metadata", server.base));
+
+    let begin = begin_authorization(&mut provider, &client)
+        .await
+        .expect("test fixture");
+    let authorization = begin.authorization_url.expect("test fixture");
+    // Only the configured document was read: no protected-resource or well-known lookup ran.
+    assert_eq!(server.hits(), ["as-metadata"]);
+    assert_eq!(authorization.path(), "/authorize");
+    assert_eq!(
+        authorization
+            .query_pairs()
+            .find(|(key, _)| key == "resource")
+            .map(|(_, value)| value.into_owned()),
+        Some(server_url.clone())
+    );
+}
+
+#[tokio::test]
+async fn a_configured_authorization_server_metadata_url_in_the_clear_is_refused() {
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let mut provider = provider(root.path(), "cleartext-as", "https://mcp.example.test/mcp");
+    provider.auth_server_metadata_url = Some("http://example.com/meta.json".into());
+
+    let error = begin_authorization(&mut provider, &client)
+        .await
+        .expect_err("a cleartext metadata URL off loopback is refused");
+    assert_eq!(failure_kind(&error), Some(OAuthFailureKind::NeedsAuth));
+    assert!(
+        error
+            .to_string()
+            .contains("must be https, or http on a loopback host"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_configured_authorization_server_metadata_without_an_issuer_is_refused() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test fixture");
+    let base = format!("http://{}", listener.local_addr().expect("test fixture"));
+    let app = axum::Router::new().route(
+        "/as-metadata",
+        get(move || async move { Json(json!({"token_endpoint": "http://127.0.0.1:1/token"})) }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.expect("test fixture") });
+    let root = tempfile::tempdir().expect("test fixture");
+    let client = reqwest::Client::new();
+    let mut provider = provider(root.path(), "issuerless-as", &format!("{base}/mcp"));
+    provider.auth_server_metadata_url = Some(format!("{base}/as-metadata"));
+
+    let error = begin_authorization(&mut provider, &client)
+        .await
+        .expect_err("a document without an issuer is refused");
+    assert_eq!(failure_kind(&error), Some(OAuthFailureKind::NeedsAuth));
+    assert!(
+        error
+            .to_string()
+            .contains("not a valid authorization server metadata"),
+        "{error}"
+    );
+    task.abort();
+}

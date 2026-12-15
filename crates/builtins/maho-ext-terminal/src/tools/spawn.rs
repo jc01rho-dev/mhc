@@ -58,6 +58,11 @@ fn command_options_withholding(
     shell: maho_tools::shell::ShellConfig,
     engine_only: &[String],
 ) -> std::io::Result<(maho_pty::PtySessionOptions, Option<String>)> {
+    // senpi 8b1f6709a9: the PTY shell runs the same text the bash tool would, so Git Bash on this Windows host
+    // gets `nul` redirects as `/dev/null` instead of creating a literal `nul` file.
+    let mapped =
+        maho_tools::windows_nul_redirect::command_for_shell(command, cfg!(windows), || shell.kind);
+    let command = mapped.as_str();
     let use_stdin = shell.command_transport == Some("stdin");
     let is_windows_git_bash = cfg!(windows)
         && shell.kind == Some(maho_tools::shell::ShellKind::Bash)
@@ -210,6 +215,32 @@ mod tests {
         let (options, stdin) = command_options_for_shell("echo ready", None, shell)?;
         assert_eq!(options.args, ["-s"]);
         assert_eq!(stdin, Some("echo ready\n".to_owned()));
+        Ok(())
+    }
+    /// senpi 8b1f6709a9: on a Windows host Git Bash runs `nul` redirects as `/dev/null`, written after start for a
+    /// stdin-transport bash too, while cmd.exe keeps its own `nul` device.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_posix_shell_gets_nul_redirects_as_dev_null() -> std::io::Result<()> {
+        let git_bash =
+            maho_tools::shell::shell_config_for_path("C:\\Program Files\\Git\\bin\\bash.exe");
+        let (options, _) = command_options_for_shell("echo kept 2>nul", None, git_bash)?;
+        assert_eq!(options.args, ["-lc", "echo kept 2>/dev/null"]);
+        let wsl = maho_tools::shell::shell_config_for_path("C:\\Windows\\System32\\bash.exe");
+        let (_, stdin) = command_options_for_shell("echo kept 2>nul", None, wsl)?;
+        assert_eq!(stdin, Some("echo kept 2>/dev/null\n".to_owned()));
+        let cmd = maho_tools::shell::shell_config_for_path("cmd.exe");
+        let (options, _) = command_options_for_shell("dir 2>nul", None, cmd)?;
+        assert_eq!(options.args, ["/c", "dir 2>nul"]);
+        Ok(())
+    }
+    /// Off Windows `nul` is an ordinary file name, so the command reaches the shell as written.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_non_windows_host_runs_nul_redirects_as_written() -> std::io::Result<()> {
+        let shell = maho_tools::shell::shell_config_for_path("/bin/bash");
+        let (options, _) = command_options_for_shell("echo kept 2>nul", None, shell)?;
+        assert_eq!(options.args, ["-c", "echo kept 2>nul"]);
         Ok(())
     }
     #[cfg(windows)]

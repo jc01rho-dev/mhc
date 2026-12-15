@@ -395,11 +395,51 @@ pub async fn execute_configured_bash_with_launch(
             Duration::from_secs_f64(timeout)
                 + Duration::from_millis(crate::shared::KILLED_SESSION_EXIT_GRACE_MS)
         });
+    // The stop is issued at the moment the abort or the timeout lands, while the command is still running
+    // (senpi#7863): the process-table snapshot runs on a blocking thread off the manager lock so an async
+    // worker and other terminal sessions never stall on `/proc` or `ps`.
+    let stop_manager = manager.clone();
+    let stop_id = id.clone();
+    let tree_kill = move || {
+        let stop_manager = stop_manager.clone();
+        let stop_id = stop_id.clone();
+        async move {
+            let probe = {
+                let mut manager = stop_manager
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                manager
+                    .get(&stop_id)
+                    .map(|runtime| runtime.tree_kill_probe())
+            };
+            let Some((root_live, pid, has_earlier)) = probe else {
+                return;
+            };
+            let (snapshot, table) = tokio::task::spawn_blocking(move || {
+                crate::runtime_session::TerminalRuntimeSession::collect_tree_kill_snapshot(
+                    root_live,
+                    pid,
+                    has_earlier,
+                )
+            })
+            .await
+            .unwrap_or((None, None));
+            let mut manager = stop_manager
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(runtime) = manager.get(&stop_id)
+                && let Err(error) = runtime.kill_with_snapshot(root_live, snapshot, table)
+            {
+                maho_ext_api::diagnostic(&format!("terminal tree kill failed: {error}"));
+            }
+        }
+    };
     let outcome = super::foreground_detach::foreground_outcome(
         exit,
         &call.signal,
         detach_delay,
         timeout_grace,
+        tree_kill,
     );
     tokio::pin!(outcome);
     let mut updates = if call.on_update.is_some() {
@@ -504,18 +544,15 @@ pub async fn execute_configured_bash_with_launch(
     };
     cleanup.armed = false;
     let sweep_manager = manager.clone();
-    // Interrupt is "stop now": SIGKILL the whole process group in one shot (upstream). The exited
-    // session is reaped by its own exit waiter and pruned by the manager, so no blocking exit wait
-    // runs on the async runtime here (upstream never calls manager.stop on the abort path).
+    // The tree kill already went out at the instant the abort or the timeout landed (see `tree_kill` above);
+    // this sweep only settles the session as cancelled. Killing again here would be a second group signal with
+    // no tree snapshot, because the command's shell is gone by now.
     if sweep
         && let Some(runtime) = manager
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&id)
     {
-        if let Err(error) = runtime.kill() {
-            maho_ext_api::diagnostic(&format!("terminal abort cleanup failed: {error}"));
-        }
         runtime.settle_cancelled();
     }
     let mut manager = manager
@@ -1114,10 +1151,14 @@ mod tests {
     /// keeps the PTY slave open and chattering; abort and timeout must still release the tool.
     /// Linux only: `setsid` is a util-linux binary absent on macOS.
     /// The command records the escaped pid in `pid_file` so the test can kill it afterwards.
+    /// The escaped child is `<shell> -c ...` under `setsid` from the same shell (upstream's
+    /// `TREE_COMMAND` shape): it leaves the process group, which is what the group kill misses,
+    /// while its parent chain still leads back to the command's shell, so the tree snapshot finds
+    /// it. A bare `setsid cmd` would instead be reparented away from the shell the snapshot walks.
     #[cfg(target_os = "linux")]
     fn escaped_descendant_command(pid_file: &std::path::Path) -> String {
         format!(
-            "setsid sh -c 'while :; do echo orphan-tick; sleep 0.05; done' & echo $! > '{}'; while :; do sleep 1; done",
+            "setsid sh -c 'while :; do echo orphan-tick; sleep 0.05; done' & E=$!; echo $E > '{}'; while :; do sleep 1; done",
             pid_file.display()
         )
     }
@@ -1133,11 +1174,70 @@ mod tests {
             );
         }
     }
+    /// Whether the pid the command recorded is gone: the whole tree the stop signalled took it (senpi#7863). A pid
+    /// that is still alive is reported so a leak never hides. A killed orphan can linger as a zombie under a
+    /// container init until that init reaps it, so a `/proc/<pid>/stat` state of `Z` counts as gone; without a
+    /// readable stat the `kill(pid, 0)` answer is used.
+    #[cfg(target_os = "linux")]
+    fn escaped_is_gone(pid_file: &std::path::Path) -> bool {
+        let Some(pid) = escaped_pid(pid_file) else {
+            return true;
+        };
+        if escaped_is_zombie(pid) {
+            return true;
+        }
+        matches!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        )
+    }
+    /// The escaped pid the command recorded, if it recorded one.
+    #[cfg(target_os = "linux")]
+    fn escaped_pid(pid_file: &std::path::Path) -> Option<i32> {
+        std::fs::read_to_string(pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+    }
+    /// Bounded wait for the escaped pid to die, as upstream does (`GONE_DEADLINE_MS` 5000, `POLL_MS` 50): a signal is
+    /// delivered asynchronously, so the tool returning is not the same instant as the process being gone.
+    #[cfg(target_os = "linux")]
+    fn wait_escaped_gone(pid_file: &std::path::Path) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5000);
+        loop {
+            if escaped_is_gone(pid_file) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    /// `/proc/<pid>/stat` reports `Z` (or `X`, a dying process) once the process has no code left to run.
+    #[cfg(target_os = "linux")]
+    fn escaped_is_zombie(pid: i32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let Some((_, after_comm)) = stat.rsplit_once(')') else {
+            return false;
+        };
+        matches!(after_comm.split_whitespace().next(), Some("Z" | "X" | "x"))
+    }
+    #[cfg(target_os = "linux")]
+    struct EscapedDescendantGuard(std::path::PathBuf);
+    #[cfg(target_os = "linux")]
+    impl Drop for EscapedDescendantGuard {
+        fn drop(&mut self) {
+            kill_escaped(&self.0);
+        }
+    }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn abort_releases_while_an_escaped_descendant_holds_the_pty_open() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("orphan.pid");
+        let _cleanup = EscapedDescendantGuard(pid_file.clone());
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
         let signal = maho_tools::definition::AbortSignal::default();
         let cancel = signal.clone();
@@ -1172,16 +1272,22 @@ mod tests {
         })
         .await
         .expect("abort releases the tool while the PTY is held open");
+        let gone = wait_escaped_gone(&pid_file);
         kill_escaped(&pid_file);
+        crate::manager::teardown_shared(&manager).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(text_of(&result).contains("Command aborted"));
-        crate::manager::teardown_shared(&manager).await.unwrap();
+        assert!(
+            gone,
+            "the abort must kill the escaped descendant too (senpi#7863)"
+        );
     }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn timeout_releases_while_an_escaped_descendant_holds_the_pty_open() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("orphan.pid");
+        let _cleanup = EscapedDescendantGuard(pid_file.clone());
         let manager = Arc::new(Mutex::new(TerminalManager::default()));
         let result = tokio::time::timeout(
             Duration::from_secs(15),
@@ -1193,14 +1299,19 @@ mod tests {
         .await
         .expect("timeout releases the tool while the PTY is held open")
         .unwrap();
+        let gone = wait_escaped_gone(&pid_file);
         kill_escaped(&pid_file);
+        crate::manager::teardown_shared(&manager).await.unwrap();
         assert_eq!(result.is_error, Some(true));
         assert!(
             text_of(&result).contains("Command timed out after 1 seconds"),
             "{}",
             text_of(&result)
         );
-        crate::manager::teardown_shared(&manager).await.unwrap();
+        assert!(
+            gone,
+            "the timeout must kill the escaped descendant too (senpi#7863)"
+        );
     }
     #[tokio::test]
     async fn subscribed_progress_reports_output_before_child_is_released() {

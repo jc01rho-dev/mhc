@@ -54,7 +54,7 @@ impl Extension for PromptPreset {
             EventKind::SessionStart,
             Arc::new(|_event, ctx| {
                 Box::pin(async move {
-                    refresh_header(ctx, None);
+                    set_startup_header(ctx);
                     Ok(EventResult::None)
                 })
             }),
@@ -66,7 +66,10 @@ impl Extension for PromptPreset {
                     let ExtensionEvent::ModelSelect(event) = event else {
                         return Ok(EventResult::None);
                     };
-                    refresh_header(ctx, Some(&event.model));
+                    // senpi#7411: the header is the transcript's first row and is set once at session start; a
+                    // model switch would rewrite a row far above the screen, which the renderer can only show by
+                    // clearing the scrollback and replaying the whole transcript. The model status row announces
+                    // the switch instead.
                     if has_user_system_prompt(&event.system_prompt_options) {
                         return Ok(EventResult::ModelSelect(ModelSelectEventResult {
                             system_prompt: Some(None),
@@ -121,6 +124,11 @@ fn refresh_header(ctx: &ExtensionContext, model: Option<&Model>) {
         .set_header(Some(Arc::new(move |theme: &maho_ext_api::Theme| {
             Box::new(PresetHeader(theme.fg("accent", &theme.bold(&text)))) as Box<dyn Component>
         })));
+}
+
+/// senpi#7411: set the header once, from the session's own model. A model switch never rewrites it.
+fn set_startup_header(ctx: &ExtensionContext) {
+    refresh_header(ctx, ctx.model.as_ref());
 }
 pub fn resolve_home_with(lookup: impl Fn(&str) -> Result<String, std::env::VarError>) -> String {
     lookup("HOME")

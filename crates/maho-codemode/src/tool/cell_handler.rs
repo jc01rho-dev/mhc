@@ -29,6 +29,8 @@ pub struct CellBridgeRuntime {
     pub eval_handle_host: Option<Arc<dyn EvalHandleHost>>,
     pub owner_session_id: Option<String>,
     pub completion_handles: Arc<crate::bridges::handles::CompletionHandleRegistry>,
+    /// The session's fill-by-reference hook (senpi#7945); `None` answers `unavailable`.
+    pub resolve_secret_for_fill: Option<crate::bridges::reserved_dispatch::SecretFillResolver>,
 }
 
 pub type CellCompletionHandler = Arc<
@@ -281,7 +283,7 @@ impl CellHandler {
                     runtime.tools.as_ref().map(|list| list()).transpose()
                 };
                 match tools {
-                Ok(tools)=>run_reserved_tool(name,ReservedDispatchContext {call_id,args:&message["args"],executor:runtime.executor.as_ref(),task_tool_name:&runtime.settings.task_tools.task,task_output_tool_name:&runtime.settings.task_tools.output,tools:tools.as_deref(),execute_options:options,emit_status,agent_bridge:&agent_bridge,environments:environments.as_deref().map(|environment|environment as &dyn crate::bridges::packages_install::PackagesInstallEnvironments)}).await.map(|value|(value,true,None,None)).map_err(|error| {error_code=error.code();error.to_string()}),
+                Ok(tools)=>run_reserved_tool(name,ReservedDispatchContext {call_id,args:&message["args"],executor:runtime.executor.as_ref(),task_tool_name:&runtime.settings.task_tools.task,task_output_tool_name:&runtime.settings.task_tools.output,tools:tools.as_deref(),execute_options:options,emit_status,agent_bridge:&agent_bridge,environments:environments.as_deref().map(|environment|environment as &dyn crate::bridges::packages_install::PackagesInstallEnvironments),resolve_secret_for_fill:runtime.resolve_secret_for_fill.clone()}).await.map(|value|(value,true,None,None)).map_err(|error| {error_code=error.code();error.to_string()}),
                 Err(error)=>Err(error),
             }
             } else {

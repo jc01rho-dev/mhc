@@ -596,18 +596,33 @@ pub async fn release_session(
         // A move takes the extensions' out-of-folder state with it; they write it while their runtime is still live.
         let state_attempt = if command.reason_str() == Some("move") {
             let move_id = command.move_id.as_str().unwrap_or_default();
-            let staged_state = port
-                .prepare_outgoing_state(&first.session_path, move_id)
-                .await?;
-            let state_attempt = staged_state.attempt.clone();
-            let dir = staged_state.dir.clone();
-            staged = Some(staged_state);
-            first
-                .session
-                .emit_session_move(move_id, &dir)
-                .await
-                .map_err(ReleaseWriteError::Other)?;
-            Some(state_attempt)
+            // An already-sealed move is asked-again: reuse its prior attempt and do not re-stage its state or
+            // re-emit the export event (senpi#3962, senpi#7262).
+            let entries = maho_core::session_entry_file::load_entries_from_file_async(
+                std::path::Path::new(&first.session_path),
+                None,
+            )
+            .await;
+            let sealed_prior =
+                maho_core::session_move::extension_state::sealed_attempt(&entries, move_id);
+            if let Some(prior) = sealed_prior {
+                Some(prior)
+            } else {
+                let staged_state = port
+                    .prepare_outgoing_state(&first.session_path, move_id)
+                    .await?;
+                let state_attempt = staged_state.attempt.clone();
+                let dir = staged_state.dir.clone();
+                staged = Some(staged_state);
+                first
+                    .session
+                    .emit_session_move(move_id, &dir)
+                    .await
+                    .map_err(ReleaseWriteError::Other)?;
+                // senpi#7262: the dropped-input record is written inside `claim_and_release`, after its
+                // mismatch/attached/busy checks pass, so a refused move never touches the dropped-input record.
+                Some(state_attempt)
+            }
         } else {
             None
         };
@@ -676,14 +691,97 @@ async fn claim_and_release(
         data.extend(taken.clone().unwrap_or_default());
         return Ok(refusal(id, RPC_ERROR_RELEASE_UNSUPPORTED, Some(data)));
     }
-    // From here to the close claim nothing awaits: a drain pass still running admits nothing more, so a delivery
-    // it had not admitted stays with its sender and reaches the next owner.
-    ready.session.admission_close(RELEASED_ADMISSION_CLOSED);
-    let mut entry = object(vec![("reason", command.reason.clone())]);
-    if let Some(attempt) = &state_attempt {
-        entry.insert("state_attempt".into(), json!(attempt));
-    }
+    // senpi#7262: the dropped-input reclaim runs only now that every refusal check above has passed, so a
+    // refused move never touches the session file. A move an earlier release already sealed re-owns its
+    // record to that attempt and merges this attempt's input into it; a fresh move writes this attempt's.
+    // Read the session file once here: its entries give the sealed attempt (one judgement, reused for the
+    // append decision) and the header id the record compares against (senpi#7262).
     if command.reason_str() == Some("move") {
+        let move_id = command.move_id.as_str().unwrap_or_default();
+        let session_file = std::path::Path::new(&ready.session_path);
+        let entries =
+            maho_core::session_entry_file::load_entries_from_file_async(session_file, None).await;
+        let sealed_prior =
+            maho_core::session_move::extension_state::sealed_attempt(&entries, move_id);
+        let header_session_id = maho_core::session_move::ownership::header_session_id(&entries)
+            .map(str::to_owned)
+            .unwrap_or_else(|| began.session_id.clone());
+
+        // Asked-again release: re-own the record to the prior attempt and merge this attempt's input.
+        let owed = if let Some(prior_attempt) = sealed_prior.as_deref() {
+            let prior =
+                match maho_core::session_move::dropped_input_record::read_dropped_input_record_for(
+                    session_file,
+                    move_id,
+                    &entries,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(error) => {
+                        let mut data = object(vec![("detail", json!(error.to_string()))]);
+                        data.extend(taken.clone().unwrap_or_default());
+                        data.insert(
+                        "dropped".into(),
+                        json!({"deliveries": dropped.deliveries, "user_messages": dropped.user_messages}),
+                    );
+                        ready.session.admission_reopen();
+                        return Ok(refusal(id, error.code, Some(data)));
+                    }
+                };
+            let mut combined = prior.clone();
+            combined.extend(dropped.user_messages.iter().cloned());
+            if !dropped.user_messages.is_empty() {
+                let owner = maho_core::session_move::dropped_input_record::DroppedInputOwner {
+                    session_id: header_session_id,
+                    attempt: prior_attempt.to_owned(),
+                };
+                if let Err(error) =
+                    maho_core::session_move::dropped_input_record::write_dropped_input_record(
+                        session_file,
+                        move_id,
+                        &owner,
+                        &combined,
+                    )
+                    .await
+                {
+                    ready.session.admission_reopen();
+                    return Err(ReleaseWriteError::Other(error));
+                }
+            }
+            ReleaseDropped {
+                deliveries: dropped.deliveries.clone(),
+                user_messages: combined,
+            }
+        } else {
+            if !dropped.user_messages.is_empty() {
+                let owner = maho_core::session_move::dropped_input_record::DroppedInputOwner {
+                    session_id: header_session_id,
+                    attempt: state_attempt.as_deref().unwrap_or_default().to_owned(),
+                };
+                if let Err(error) =
+                    maho_core::session_move::dropped_input_record::write_dropped_input_record(
+                        session_file,
+                        move_id,
+                        &owner,
+                        &dropped.user_messages,
+                    )
+                    .await
+                {
+                    ready.session.admission_reopen();
+                    return Err(ReleaseWriteError::Other(error));
+                }
+            }
+            dropped.clone()
+        };
+
+        // From here to the close claim nothing awaits: a drain pass still running admits nothing more, so a delivery
+        // it had not admitted stays with its sender and reaches the next owner.
+        ready.session.admission_close(RELEASED_ADMISSION_CLOSED);
+        let mut entry = object(vec![("reason", command.reason.clone())]);
+        if let Some(attempt) = &state_attempt {
+            entry.insert("state_attempt".into(), json!(attempt));
+        }
         entry.insert("move_id".into(), command.move_id.clone());
         // The export bundles only this attempt's staged state: a late write from an earlier one never travels.
         if let Some(state_attempt) = state_attempt {
@@ -694,6 +792,62 @@ async fn claim_and_release(
             json!(command.target.clone().unwrap_or_default()),
         );
         entry.insert("session_id".into(), json!(ready.session.session_id()));
+        // Record how many queued messages this seal owes, so a later NotFound on its record is a loss, not "nothing owed".
+        entry.insert(
+            "dropped_user_message_count".into(),
+            json!(owed.user_messages.len()),
+        );
+        entry.insert("interrupted".into(), json!(interrupted));
+        entry.insert("attachments".into(), json!(ready.attachments));
+        entry.insert("host_instance".into(), json!(port.host_instance()));
+        entry.insert(
+            "released_at".into(),
+            json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+        );
+        // On disk or not at all: a failed write leaves no entry a later append could chain onto. A move an
+        // earlier release of the same move already sealed is re-answered (senpi#3962's asked-again release):
+        // the seal already on the file stands, and writing a second one would be refused.
+        if sealed_prior.is_none()
+            && let Err(cause) = ready
+                .session
+                .append_custom_entry(SESSION_RELEASED_ENTRY_TYPE, Value::Object(entry))
+        {
+            ready.session.admission_reopen();
+            return Err(cause);
+        }
+        *sealed = true;
+        if !port
+            .tear_down(&command.session_id, &ready.session_path)
+            .await
+        {
+            return Ok(refusal(id, RPC_ERROR_SESSION_CLOSING, taken));
+        }
+        let mut response = Map::new();
+        if let Some(id) = id {
+            response.insert("id".into(), json!(id));
+        }
+        response.insert("type".into(), json!("response"));
+        response.insert("command".into(), json!("release_session"));
+        response.insert("success".into(), json!(true));
+        response.insert(
+            "data".into(),
+            json!({
+                "released": true,
+                "session_path": ready.session_path,
+                "session_id": ready.session.session_id(),
+                "attachments": ready.attachments,
+                "dropped": owed.to_value(),
+            }),
+        );
+        return Ok(Value::Object(response));
+    }
+
+    // Non-move path.
+    let owed = dropped.clone();
+    ready.session.admission_close(RELEASED_ADMISSION_CLOSED);
+    let mut entry = object(vec![("reason", command.reason.clone())]);
+    if let Some(attempt) = &state_attempt {
+        entry.insert("state_attempt".into(), json!(attempt));
     }
     entry.insert("interrupted".into(), json!(interrupted));
     entry.insert("attachments".into(), json!(ready.attachments));
@@ -702,7 +856,6 @@ async fn claim_and_release(
         "released_at".into(),
         json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
     );
-    // On disk or not at all: a failed write leaves no entry a later append could chain onto.
     if let Err(cause) = ready
         .session
         .append_custom_entry(SESSION_RELEASED_ENTRY_TYPE, Value::Object(entry))
@@ -731,7 +884,7 @@ async fn claim_and_release(
             "session_path": ready.session_path,
             "session_id": ready.session.session_id(),
             "attachments": ready.attachments,
-            "dropped": dropped.to_value(),
+            "dropped": owed.to_value(),
         }),
     );
     Ok(Value::Object(response))
@@ -1691,5 +1844,101 @@ mod tests {
             outgoing_state_dir("/sessions/a/s.jsonl", "m-1"),
             PathBuf::from("/sessions/a/.move-state/out/m-1")
         );
+    }
+
+    /// senpi#7262: an asked-again release of an already-sealed move re-owns its record to the prior attempt and
+    /// merges this attempt's input into it; it does not append a second seal or stage a new attempt.
+    #[tokio::test]
+    async fn an_asked_again_release_of_a_sealed_move_merges_the_prior_record_with_this_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("s.jsonl");
+        std::fs::write(
+            &session_path,
+            format!("{{\"type\":\"session\",\"id\":\"sess-1\"}}\n{{\"type\":\"custom\",\"customType\":\"{}\",\"data\":{{\"reason\":\"move\",\"move_id\":\"m-1\",\"session_id\":\"sess-1\",\"state_attempt\":\"attempt-prior\",\"target\":\"laptop\"}}}}\n", SESSION_RELEASED_ENTRY_TYPE),
+        )
+        .unwrap();
+        // Prior record owned by the sealed attempt.
+        let dropped_dir = session_path.parent().unwrap().join(".move-state/dropped");
+        std::fs::create_dir_all(&dropped_dir).unwrap();
+        std::fs::write(
+            dropped_dir.join("s.m-1.attempt-prior.json"),
+            "{\"format\":1,\"moveId\":\"m-1\",\"sessionId\":\"sess-1\",\"attempt\":\"attempt-prior\",\"userMessages\":[\"first\"]}\n",
+        )
+        .unwrap();
+
+        let fake = fake();
+        fake.id.lock().unwrap().clear();
+        *fake.id.lock().unwrap() = "sess-1".into();
+        fake.activity.lock().unwrap().is_streaming = true;
+        *fake.queued.lock().unwrap() = vec!["second".into()];
+        let mut port = port(&fake);
+        port.path = Some(session_path.to_string_lossy().into_owned());
+        let command = ReleaseSessionCommand {
+            interrupt: Some(true),
+            ..mover(json!("m-1"))
+        };
+        let answer = release_session(&port, &command).await;
+        assert_eq!(answer["success"], json!(true));
+        assert_eq!(
+            answer["data"]["dropped"]["user_messages"],
+            json!(["first", "second"])
+        );
+        // No second seal is appended; the staged attempt is reused (none newly staged).
+        assert!(fake.appended.lock().unwrap().is_empty());
+        assert!(port.staged.lock().unwrap().is_empty());
+        // The record is re-owned to the prior attempt and holds the merged list.
+        let record_text =
+            std::fs::read_to_string(dropped_dir.join("s.m-1.attempt-prior.json")).unwrap();
+        assert!(record_text.contains("\"first\""));
+        assert!(record_text.contains("\"second\""));
+    }
+
+    /// senpi#7262: a release of a move that does not hold the prior seal writes its own record under its own
+    /// attempt and appends its own seal; it does not inherit a stale record from another move.
+    #[tokio::test]
+    async fn a_release_of_a_move_that_does_not_hold_the_prior_seal_writes_its_own_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("s.jsonl");
+        // A seal for a *different* move, with its own record, must not be inherited.
+        std::fs::write(
+            &session_path,
+            format!("{{\"type\":\"session\",\"id\":\"sess-1\"}}\n{{\"type\":\"custom\",\"customType\":\"{}\",\"data\":{{\"reason\":\"move\",\"move_id\":\"m-0\",\"session_id\":\"sess-1\",\"state_attempt\":\"attempt-old\",\"target\":\"laptop\"}}}}\n", SESSION_RELEASED_ENTRY_TYPE),
+        )
+        .unwrap();
+        let dropped_dir = session_path.parent().unwrap().join(".move-state/dropped");
+        std::fs::create_dir_all(&dropped_dir).unwrap();
+        std::fs::write(
+            dropped_dir.join("s.m-0.attempt-old.json"),
+            "{\"format\":1,\"moveId\":\"m-0\",\"sessionId\":\"sess-1\",\"attempt\":\"attempt-old\",\"userMessages\":[\"old\"]}\n",
+        )
+        .unwrap();
+
+        let fake = fake();
+        fake.id.lock().unwrap().clear();
+        *fake.id.lock().unwrap() = "sess-1".into();
+        fake.activity.lock().unwrap().is_streaming = true;
+        *fake.queued.lock().unwrap() = vec!["new".into()];
+        let mut port = port(&fake);
+        port.path = Some(session_path.to_string_lossy().into_owned());
+        let command = ReleaseSessionCommand {
+            interrupt: Some(true),
+            ..mover(json!("m-1"))
+        };
+        let answer = release_session(&port, &command).await;
+        assert_eq!(answer["success"], json!(true));
+        // Its own record holds only this move's input.
+        let own_record = dropped_dir.join("s.m-1.attempt-m-1.json");
+        // The fake port stages "attempt-m-1"; the record is written under that attempt.
+        assert!(own_record.exists(), "own record should be written");
+        let text = std::fs::read_to_string(&own_record).unwrap();
+        assert!(text.contains("\"new\""));
+        assert!(!text.contains("\"old\""));
+        // The other move's record is untouched.
+        let old_text = std::fs::read_to_string(dropped_dir.join("s.m-0.attempt-old.json")).unwrap();
+        assert!(old_text.contains("\"old\""));
+        // A seal for m-1 is appended.
+        let appended = fake.appended.lock().unwrap();
+        assert_eq!(appended.len(), 1);
+        assert_eq!(appended[0].1["move_id"], json!("m-1"));
     }
 }

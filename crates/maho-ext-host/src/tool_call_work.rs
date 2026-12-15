@@ -42,14 +42,39 @@ impl Drop for WorkGuard {
 }
 
 /// Extension work started inside a tool call (senpi#5470): every tool hook and tool event handler
-/// the host runs for one, so a run's terminal lifecycle record can wait for it, bounded.
+/// the host runs for one, so a run's terminal lifecycle record can wait for it, bounded. Clones
+/// share the current run's work, and [`ToolCallWork::take_run`] hands it over (senpi 99b03a89d7).
 #[derive(Clone, Default)]
 pub struct ToolCallWork {
-    inner: Arc<Inner>,
+    run: Arc<Mutex<Arc<Inner>>>,
 }
 
 impl ToolCallWork {
-    /// Records `work` until the returned future finishes or is dropped.
+    fn inner(&self) -> Arc<Inner> {
+        Arc::clone(
+            &self
+                .run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Hands over the work of the run that just ended; work started afterwards belongs to the next
+    /// run, so a handler that outlives one run's settle wait never holds a later run's (senpi
+    /// 99b03a89d7). The returned tracker keeps the handed-over work only.
+    pub fn take_run(&self) -> ToolCallWork {
+        let taken = std::mem::take(
+            &mut *self
+                .run
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        ToolCallWork {
+            run: Arc::new(Mutex::new(taken)),
+        }
+    }
+
+    /// Records `work` under the current run until the returned future finishes or is dropped.
     pub fn track<'a, Fut>(
         &self,
         work: Fut,
@@ -57,12 +82,10 @@ impl ToolCallWork {
     where
         Fut: Future + Send + 'a,
     {
-        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        self.inner.running().insert(id);
-        let guard = WorkGuard {
-            inner: Arc::clone(&self.inner),
-            id,
-        };
+        let inner = self.inner();
+        let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
+        inner.running().insert(id);
+        let guard = WorkGuard { inner, id };
         Box::pin(async move {
             let _guard = guard;
             work.await
@@ -71,24 +94,26 @@ impl ToolCallWork {
 
     /// Handlers still running for the current run's tool calls.
     pub fn pending(&self) -> usize {
-        self.inner.running().len()
+        self.inner().running().len()
     }
 
-    /// Resolves once every tracked piece of work settled, including work started while waiting, or
-    /// when `timeout_ms` passes: then `on_timeout` hears how many are still running.
+    /// Resolves once every piece of the run's tracked work settled, including work it started while
+    /// waiting, or when `timeout_ms` passes: then `on_timeout` hears how many are still running.
     pub async fn settled(&self, timeout_ms: u64, on_timeout: impl FnOnce(usize)) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let inner = self.inner();
+        let pending = || inner.running().len();
         loop {
-            let notified = self.inner.changed.notified();
+            let notified = inner.changed.notified();
             tokio::pin!(notified);
             if notified.as_mut().enable() {
                 // A notify already fired before this waiter was armed; re-check without sleeping.
-                if self.pending() == 0 {
+                if pending() == 0 {
                     return;
                 }
                 continue;
             }
-            if self.pending() == 0 {
+            if pending() == 0 {
                 return;
             }
             tokio::select! {
@@ -96,9 +121,9 @@ impl ToolCallWork {
                 () = tokio::time::sleep_until(deadline) => break,
             }
         }
-        let pending = self.pending();
-        if pending > 0 {
-            on_timeout(pending);
+        let still_running = pending();
+        if still_running > 0 {
+            on_timeout(still_running);
         }
     }
 }
@@ -182,5 +207,27 @@ mod tests {
         assert_eq!(work.pending(), 1);
         drop(held);
         assert_eq!(work.pending(), 0);
+    }
+
+    /// senpi 99b03a89d7: the ended run takes its own work, so a handler still running from it is
+    /// neither counted nor waited on by the next run, while the taken tracker still tracks it.
+    #[tokio::test(start_paused = true)]
+    async fn a_taken_run_keeps_its_work_and_the_next_run_starts_empty() {
+        let work = ToolCallWork::default();
+        let runner_side = work.clone();
+        let earlier = work.track(std::future::pending::<()>());
+        let ended_run = work.take_run();
+        assert_eq!((ended_run.pending(), runner_side.pending()), (1, 0));
+        let later = runner_side.track(async {});
+        assert_eq!((ended_run.pending(), work.pending()), (1, 1));
+        later.await;
+        let waited_from = tokio::time::Instant::now();
+        let mut timed_out = false;
+        work.settled(TOOL_CALL_WORK_SETTLE_MS, |_| timed_out = true)
+            .await;
+        assert!(!timed_out);
+        assert_eq!(tokio::time::Instant::now(), waited_from);
+        drop(earlier);
+        assert_eq!(ended_run.pending(), 0);
     }
 }
