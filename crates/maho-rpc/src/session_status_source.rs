@@ -58,11 +58,12 @@ pub struct SessionStatusHub {
 pub fn live_row_hold(
     session: &maho_core::agent_session::AgentSession,
 ) -> Option<crate::session_row_hold::SessionRowHold> {
-    let row = crate::session_row_hold::session_row_hold(
-        &session.holds(),
-        session.external_admission().pending_count(),
-    )?;
-    serde_json::from_value(row).ok()
+    // The hold is decided first: `session_row_hold` reads the pending count only as the row's `queueDepth`, so a
+    // session with no reportable hold never counts its queue, and a held one counts it once.
+    let row = crate::session_row_hold::session_row_hold(&session.holds(), 0)?;
+    let mut hold: crate::session_row_hold::SessionRowHold = serde_json::from_value(row).ok()?;
+    hold.queue_depth = session.external_admission().pending_count();
+    Some(hold)
 }
 
 /// What a live in-process session contributes (senpi `sessionRuntimeView`).
@@ -234,6 +235,64 @@ mod tests {
         );
     }
 
+    /// senpi#7583: `live_row_hold` builds the row from `session_row_hold(&holds, 0)` and then writes the admission
+    /// ledger's pending count into it. That is only sound while `session_row_hold` reads its `queue_depth` argument
+    /// as the row's `queueDepth` and nothing else, so this pins the three cases the argument must hold for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_hold_reports_the_pending_count_it_has_not_how_it_counts() {
+        fn owned() -> maho_core::external_admission::RestoredOwnership {
+            std::sync::Arc::new(|| true)
+        }
+
+        let session = crate::connection_handler::test_support::session();
+        session.hold_automatic_turns();
+        assert_eq!(
+            live_row_hold(&session)
+                .expect("a held session reports its hold")
+                .queue_depth,
+            0
+        );
+
+        let admission = session.external_admission();
+        admission.restore_queued("delivery-1", owned());
+        let hold = live_row_hold(&session).expect("a held session reports its hold");
+        assert_eq!(hold.queue_depth, 1);
+        let bare: crate::session_row_hold::SessionRowHold = serde_json::from_value(
+            crate::session_row_hold::session_row_hold(&session.holds(), admission.pending_count())
+                .expect("the same hold"),
+        )
+        .expect("a readable row");
+        assert_eq!(
+            hold, bare,
+            "reading the pending count eagerly must give the very row the lazy path builds"
+        );
+
+        for id in ["delivery-2", "delivery-3"] {
+            admission.restore_queued(id, owned());
+        }
+        assert_eq!(
+            live_row_hold(&session)
+                .expect("a held session reports its hold")
+                .queue_depth,
+            admission.pending_count()
+        );
+
+        let unheld = crate::connection_handler::test_support::session();
+        unheld
+            .external_admission()
+            .restore_queued("delivery-9", owned());
+        assert_eq!(unheld.external_admission().pending_count(), 1);
+        assert_eq!(live_row_hold(&unheld), None);
+        assert_eq!(
+            crate::session_row_hold::session_row_hold(
+                &unheld.holds(),
+                unheld.external_admission().pending_count(),
+            ),
+            None,
+            "an unheld session reported no hold before the pending count was read lazily too"
+        );
+    }
     /// senpi#7583: a worker reads the holds the session-state builder publishes - the same hold the live session
     /// reports, with the published held-input count as its queue depth.
     #[cfg(unix)]
