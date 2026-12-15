@@ -1495,9 +1495,9 @@ async fn handle_session_command_with_sink(
             // senpi#7985: `keepQueued` cannot be combined with `clearQueue`; with `intent: "stop"` the person's
             // queued input runs next and the answer names it.
             if *keep_queued==Some(true)&&*clear_queue==Some(true){return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"abort".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"keep_queued_conflict: keepQueued cannot be combined with clearQueue".into(),error_code:Some("keep_queued_conflict".into()),error_data:Some(serde_json::json!({"reason":"clear_queue"}))}});}
-            let is_stop=intent.as_deref()==Some("stop");
+            let is_stop=intent.as_deref()==Some("stop")&&*keep_queued==Some(true);
             let mut kept_ids:Vec<String>=Vec::new();
-            let kept=if is_stop&&*keep_queued==Some(true){
+            let kept=if is_stop{
                 let kept=session.keep_person_queued_through_stop();
                 kept_ids=kept.client_message_ids.clone();
                 Some(kept)
@@ -1512,11 +1512,11 @@ async fn handle_session_command_with_sink(
                 let mut record=serde_json::json!({"type":"response","command":"abort","success":true});
                 if let Some(id)=&command.id{record["id"]=id.clone().into();}
                 if let Some(id)=&command.session_id{record["sessionId"]=id.clone().into();}
-                if is_stop&&*keep_queued==Some(true){record["data"]=serde_json::json!({"keptClientMessageIds":kept_ids});}
+                if is_stop{record["data"]=serde_json::json!({"keptClientMessageIds":kept_ids});}
                 sink(record);abort.await;return None;
             }
             if !completed{abort.await;}
-            let data=if is_stop&&*keep_queued==Some(true){Some(serde_json::json!({"keptClientMessageIds":kept_ids}))}else{None};
+            let data=if is_stop{Some(serde_json::json!({"keptClientMessageIds":kept_ids}))}else{None};
             ("abort",Ok(data))
         },
         RpcCommandBody::Reload=>("reload",session.reload().await.map(|decision|Some(reload_veto_json(&decision)))),
@@ -5929,6 +5929,43 @@ mod connection_events_tests {
         assert_eq!(response["errorData"]["reason"], "clear_queue");
         assert_eq!(session.pending_message_count(), queued);
         handler.release().await;
+    }
+
+    /// Regression for senpi#7985: a plain Stop (`intent: "stop"` without `keepQueued: true`) must
+    /// keep using `abort_future` rather than calling `session.stop()` on top of `stop_for_run`, so
+    /// no extra `"stop"` hold is stacked, `resume_session` clears the pause, and `data` omits
+    /// `keptClientMessageIds`.
+    #[tokio::test]
+    async fn plain_stop_without_keep_queued_resumes_to_unpaused() {
+        let session = session();
+        let (link, _records) = handler(&session, &[]).await;
+        assert_eq!(
+            answer(
+                &link,
+                serde_json::json!({"id":"c","type":"set_client_info","width":80,"capabilities":["interactive_user"]})
+            )
+            .await["success"],
+            true
+        );
+        let stop = answer(
+            &link,
+            serde_json::json!({"id":"s","type":"abort","intent":"stop"}),
+        )
+        .await;
+        assert_eq!(stop["success"], true);
+        assert!(
+            stop.get("data").is_none() || stop["data"].is_null(),
+            "plain stop without keepQueued should not carry keptClientMessageIds: {stop}"
+        );
+        assert!(session.paused(), "stop_for_run pauses the session");
+        assert!(
+            session.holds().iter().all(|hold| hold.key != "stop"),
+            "plain stop must not stack an extra session.stop() hold"
+        );
+        let resume = answer(&link, serde_json::json!({"id":"r","type":"resume_session"})).await;
+        assert_eq!(resume["success"], true, "resume failed: {resume}");
+        assert!(!session.paused(), "resume_session must clear the stop hold");
+        link.release().await;
     }
 
     #[tokio::test]
