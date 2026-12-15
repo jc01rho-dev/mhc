@@ -1749,6 +1749,83 @@ pub struct CompactionPreparation {
     pub settings: CompactionSettings,
 }
 
+/// Whether `[start_index, end_index)` holds a cut point a turn actually kept: a failed assistant
+/// turn is never sent, so a window holding only that is no window to keep (the same rule
+/// `find_cut_point` applies to its keep budget).
+fn has_counted_cut_point(entries: &[Value], start_index: usize, end_index: usize) -> bool {
+    let flat: Vec<Value> = (start_index..end_index.min(entries.len()))
+        .flat_map(|index| context_messages_for_compaction_entry(&entries[index]))
+        .collect();
+    let counted = counted_message_mask(&flat);
+    flat.iter()
+        .zip(counted)
+        .any(|(message, counted)| counted && is_cut_point_message(message))
+}
+
+pub fn find_cut_point_with_pinned_brief(
+    entries: &[Value],
+    start_index: usize,
+    end_index: usize,
+    keep_recent_tokens: i64,
+) -> CutPointResult {
+    let cut_point = find_cut_point(entries, start_index, end_index, keep_recent_tokens);
+    let Some(located) = crate::session_brief::find_session_brief_in_entries(
+        &entries[..end_index.min(entries.len())],
+    ) else {
+        return cut_point;
+    };
+    let brief_tokens = estimate_tokens(&located.brief.message) as i64;
+    let holder_id = located.holder.get("id").and_then(Value::as_str);
+    let brief_index = if located.holder.get("type").and_then(Value::as_str) == Some("message") {
+        holder_id.and_then(|id| {
+            entries
+                .iter()
+                .position(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+        })
+    } else {
+        None
+    };
+    let brief_in_window =
+        brief_index.is_some_and(|index| index >= cut_point.first_kept_entry_index);
+    if brief_in_window && brief_tokens < keep_recent_tokens {
+        return cut_point;
+    }
+    let window_start = if brief_in_window {
+        brief_index.expect("brief index") + 1
+    } else {
+        start_index
+    };
+    if brief_in_window && !has_counted_cut_point(entries, window_start, end_index) {
+        return cut_point;
+    }
+    let charged = find_cut_point(
+        entries,
+        window_start,
+        end_index,
+        (keep_recent_tokens - brief_tokens).max(0),
+    );
+    let newest_turn = if end_index == 0 {
+        -1
+    } else {
+        find_turn_start_index(entries, end_index - 1, window_start)
+    };
+    if !brief_in_window && (cut_point.first_kept_entry_index as i64) >= newest_turn {
+        return if charged.first_kept_entry_index > cut_point.first_kept_entry_index {
+            cut_point
+        } else {
+            charged
+        };
+    }
+    if newest_turn >= window_start as i64 && (charged.first_kept_entry_index as i64) > newest_turn {
+        return CutPointResult {
+            first_kept_entry_index: newest_turn as usize,
+            turn_start_index: -1,
+            is_split_turn: false,
+        };
+    }
+    charged
+}
+
 /// senpi prepareCompaction.
 pub fn prepare_compaction(
     path_entries: &[Value],
@@ -1788,7 +1865,7 @@ pub fn prepare_compaction(
 
     let tokens_before = estimate_projected_context_tokens(path_entries).tokens as i64;
 
-    let mut cut_point = find_cut_point(
+    let mut cut_point = find_cut_point_with_pinned_brief(
         path_entries,
         boundary_start,
         boundary_end,

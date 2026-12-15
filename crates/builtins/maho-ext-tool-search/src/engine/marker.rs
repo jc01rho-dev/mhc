@@ -133,12 +133,14 @@ pub fn parse_activation_markers(messages: &[Value]) -> Vec<ParsedActivationMarke
     }
     markers
 }
-pub fn rehydrate(
-    messages: &[Value],
+/// Replays already-parsed markers (upstream `restoreActivationMarkers`, senpi#7600): the session's fold holds the
+/// markers, so a replay restores from them without re-reading the history.
+pub fn rehydrate_markers(
+    markers: &[ParsedActivationMarker],
     docs: &BTreeMap<String, RehydratableToolSearchDocument>,
 ) -> Vec<String> {
     let mut restored = BTreeSet::new();
-    for marker in parse_activation_markers(messages) {
+    for marker in markers {
         match marker {
             ParsedActivationMarker::V2(activations) => {
                 for a in activations {
@@ -146,16 +148,16 @@ pub fn rehydrate(
                         d.allow_lazy_activation != Some(false)
                             && d.registration_id == a.registration_id
                     }) {
-                        restored.insert(a.name);
+                        restored.insert(a.name.clone());
                     }
                 }
             }
             ParsedActivationMarker::V1(names) => {
                 for name in names {
-                    if docs.get(&name).is_some_and(|d| {
+                    if docs.get(name).is_some_and(|d| {
                         d.source == ToolSearchSource::Mcp && d.allow_lazy_activation != Some(false)
                     }) {
-                        restored.insert(name);
+                        restored.insert(name.clone());
                     }
                 }
             }
@@ -198,11 +200,11 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            rehydrate(
-                &[json!(format!(
+            rehydrate_markers(
+                &parse_activation_markers(&[json!(format!(
                     "[tool_search:activated] {} {}",
                     names[0], names[1]
-                ))],
+                ))]),
                 &docs
             ),
             ["\u{10000}", "\u{e000}"]
@@ -257,7 +259,14 @@ mod tests {
                 allow_lazy_activation: None,
             },
         );
-        assert!(rehydrate(&[msg], &docs).is_empty());
-        assert!(rehydrate(&[json!("[tool_search:activated] read")], &docs).is_empty());
+        // The stored registration id is not the one the tool carries now, so ownership fails.
+        assert!(rehydrate_markers(&parse_activation_markers(&[msg]), &docs).is_empty());
+        assert!(
+            rehydrate_markers(
+                &parse_activation_markers(&[json!("[tool_search:activated] read")]),
+                &docs
+            )
+            .is_empty()
+        );
     }
 }

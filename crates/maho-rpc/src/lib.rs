@@ -104,6 +104,7 @@ pub mod host_handover_parked;
 pub mod host_handover_parked_open;
 pub mod host_handover_reopen;
 pub mod host_handover_request;
+pub mod host_handover_resume_fact;
 pub mod host_handover_wire;
 pub mod host_holder;
 pub mod host_idle_handover;

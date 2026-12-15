@@ -44,6 +44,11 @@ pub struct McpStoredAuth {
     pub pending_client_info: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    /// The `resource` this sign-in's authorization request carried (senpi#7875 D-04). The code exchange sends it
+    /// unchanged, so a metadata document that says something else by the time the answer arrives cannot turn a
+    /// successful approval into `invalid_target`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<f64>,
     /// When the token response that set `expires_at` arrived (senpi#7859): `expires_at - obtained_at` is the token
