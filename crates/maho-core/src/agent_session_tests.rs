@@ -6419,6 +6419,305 @@ async fn aborting_idle_compaction_emits_session_abort() {
     );
 }
 
+/// senpi#7985: a person's kept input runs once - however its Stop's release and the run's end race - and only for
+/// the run that Stop ended: a later abort of the same session finds no kept input to run.
+#[tokio::test]
+async fn a_kept_person_input_runs_once_and_never_on_a_later_abort() {
+    let session = test_session_with_stream_function(false);
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    let pending = Arc::new(KeptPersonPending {
+        ended: std::sync::atomic::AtomicBool::new(false),
+        released: std::sync::atomic::AtomicBool::new(false),
+        fired: std::sync::atomic::AtomicBool::new(false),
+        session: Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }),
+    });
+    *lock(&session.stop_kept_person_input) = Some(Arc::clone(&pending));
+    pending.release();
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "released before the run ended"
+    );
+    session.finish_user_abort(true).await;
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the stopped run ended"
+    );
+    assert!(lock(&session.stop_kept_person_input).is_none());
+    pending.release();
+    pending.run_ended();
+    session.finish_user_abort(true).await;
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a later abort runs nothing"
+    );
+    session.dispose().await;
+}
+
+/// senpi#7985: a Stop that joins an open agent_end boundary ends no run of its own, yet its kept input is told the
+/// run is over, so it starts once released instead of waiting for some later abort to find it.
+#[tokio::test]
+async fn a_stop_joining_an_open_agent_end_boundary_still_ends_its_kept_run() {
+    let session = test_session_with_stream_function(false);
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = runs.clone();
+    let pending = Arc::new(KeptPersonPending {
+        ended: std::sync::atomic::AtomicBool::new(false),
+        released: std::sync::atomic::AtomicBool::new(false),
+        fired: std::sync::atomic::AtomicBool::new(false),
+        session: Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }),
+    });
+    *lock(&session.stop_kept_person_input) = Some(Arc::clone(&pending));
+    pending.release();
+    let boundary = session
+        .state()
+        .abort_provenance
+        .begin_agent_end(Vec::new(), false, false);
+    session.state().abort_provenance.end_agent_end(&boundary);
+    tokio::time::timeout(std::time::Duration::from_secs(2), session.abort())
+        .await
+        .unwrap();
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the joined abort ended the stopped run"
+    );
+    assert!(lock(&session.stop_kept_person_input).is_none());
+    session.dispose().await;
+}
+
+/// senpi#7985: the kept run takes a person's steer and follow-ups in the order they arrived, not steers first, and
+/// parks every other input out of it; what it parked goes back to the queue it was in afterwards.
+#[tokio::test]
+async fn a_kept_run_takes_the_persons_inputs_in_arrival_order_and_parks_the_rest() {
+    let session = test_session();
+    let person = QueuedInputOptions {
+        source: Some(InputSource::Rpc),
+        person_started: true,
+        ..Default::default()
+    };
+    let automatic = QueuedInputOptions {
+        source: Some(InputSource::Rpc),
+        ..Default::default()
+    };
+    session
+        .follow_up("person follow-up", None, person.clone())
+        .await
+        .expect("queued");
+    session
+        .follow_up("automatic follow-up", None, automatic.clone())
+        .await
+        .expect("queued");
+    session
+        .steer("person steer", None, person)
+        .await
+        .expect("queued");
+    session
+        .steer("automatic steer", None, automatic)
+        .await
+        .expect("queued");
+    assert_eq!(
+        native_queued_texts(&session),
+        [
+            "person steer",
+            "automatic steer",
+            "person follow-up",
+            "automatic follow-up"
+        ]
+    );
+
+    let parked = session.park_non_person_queued();
+
+    assert_eq!(
+        parked
+            .iter()
+            .map(|entry| user_message_text(&entry.message))
+            .collect::<Vec<_>>(),
+        ["automatic follow-up", "automatic steer"]
+    );
+    assert_eq!(
+        native_queued_texts(&session),
+        ["person follow-up", "person steer"]
+    );
+
+    // The kept run delivers both; the parked input goes back to the queue it was in.
+    deliver_next_queued(&session).await;
+    deliver_next_queued(&session).await;
+    assert!(
+        session.state().person_queued_ids.is_empty(),
+        "delivered input leaves the person set"
+    );
+    session.restore_parked_queued(parked);
+    assert_eq!(
+        native_queued_texts(&session),
+        ["automatic steer", "automatic follow-up"]
+    );
+}
+
+/// senpi#7985: input parked for a kept run that a clear (or a session replacement) dropped meanwhile does not come
+/// back into the agent's queue.
+#[tokio::test]
+async fn parked_input_cleared_during_the_kept_run_is_not_put_back() {
+    let session = test_session();
+    session
+        .follow_up(
+            "person",
+            None,
+            QueuedInputOptions {
+                source: Some(InputSource::Rpc),
+                person_started: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queued");
+    session
+        .follow_up(
+            "automatic",
+            None,
+            QueuedInputOptions {
+                source: Some(InputSource::Rpc),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queued");
+    let parked = session.park_non_person_queued();
+    assert_eq!(parked.len(), 1);
+    session.clear_queue(false);
+    session.restore_parked_queued(parked);
+    assert!(native_queued_texts(&session).is_empty());
+    assert!(session.get_queued_input_order().is_empty());
+}
+
+/// senpi#7985: a kept run whose person input is gone by the time it holds admission admits no human input, starts
+/// no run on what is left of the queue, and parks nothing.
+#[tokio::test]
+async fn a_kept_run_with_no_person_input_left_admits_nothing_and_starts_no_run() {
+    let session = test_session();
+    session
+        .follow_up(
+            "person",
+            None,
+            QueuedInputOptions {
+                source: Some(InputSource::Rpc),
+                person_started: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queued");
+    session
+        .follow_up(
+            "automatic",
+            None,
+            QueuedInputOptions {
+                source: Some(InputSource::Rpc),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queued");
+    // The person's input reaches a turn after the pre-check passed and before the run holds admission.
+    deliver_next_queued(&session).await;
+    assert!(!session.person_input_queued());
+    assert!(session.agent.has_queued_messages());
+    assert!(!session.requires_human_continuation());
+    let admitted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = admitted.clone();
+    let _unsubscribe = session.on_human_input_admitted(std::sync::Arc::new(move |_event| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+
+    let parked = session.continue_kept_person_queue().await;
+
+    assert!(parked.is_empty());
+    assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!session.agent_run_active.load(Ordering::SeqCst));
+    assert_eq!(native_queued_texts(&session), ["automatic"]);
+}
+
+/// senpi#7985: whether a queued input is a person's follows its source: a TUI submit always is, RPC input only from
+/// a connection attributed to the user, an extension's never - through `prompt()` as through `steer`/`follow_up`.
+#[tokio::test]
+async fn queued_input_is_a_persons_by_its_source_and_attribution() {
+    let session = retry_session(Vec::new(), 0);
+    session.state().prompt_start_pending = true;
+    for (text, source, person_started) in [
+        ("rpc user prompt", Some(InputSource::Rpc), true),
+        ("rpc agent prompt", Some(InputSource::Rpc), false),
+        ("tui prompt", Some(InputSource::Interactive), false),
+        ("extension prompt", Some(InputSource::Extension), false),
+    ] {
+        let queued = session
+            .prompt(
+                text,
+                PromptOptions {
+                    streaming_behavior: Some(StreamingBehavior::FollowUp),
+                    source,
+                    person_started,
+                    client_message_id: Some(format!("id:{text}")),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(queued, Ok(PromptDisposition::Queued), "{text}");
+    }
+    session.state().prompt_start_pending = false;
+    // A prompt queued behind a turn keeps the clientMessageId it came with, as steer and follow_up do: it is what a
+    // Stop with `keepQueued` names the kept input by.
+    let recorded: Vec<(String, Option<String>)> = session
+        .get_queued_input_order()
+        .into_iter()
+        .map(|input| (input.text, input.client_message_id))
+        .collect();
+    let expected: Vec<(String, Option<String>)> = [
+        "rpc user prompt",
+        "rpc agent prompt",
+        "tui prompt",
+        "extension prompt",
+    ]
+    .into_iter()
+    .map(|text| (text.to_owned(), Some(format!("id:{text}"))))
+    .collect();
+    assert_eq!(recorded, expected);
+    session
+        .follow_up("tui follow-up", None, QueuedInputOptions::default())
+        .await
+        .expect("queued");
+    session
+        .follow_up(
+            "rpc agent follow-up",
+            None,
+            QueuedInputOptions {
+                source: Some(InputSource::Rpc),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queued");
+    let persons: Vec<String> = {
+        let state = session.state();
+        state
+            .queued_input_order
+            .iter()
+            .filter(|input| state.person_queued_ids.contains(&input.queued_id))
+            .map(|input| input.text.clone())
+            .collect()
+    };
+    assert_eq!(persons, ["rpc user prompt", "tui prompt", "tui follow-up"]);
+    session.dispose().await;
+}
+
 /// senpi#7861 rpc-abort-keep-queued.test.ts: `abort { keepQueued }` ends a hung run exactly as a plain abort, and
 /// the follow_up queued behind it starts the next turn by itself; without it the follow_up waits and no turn starts.
 #[tokio::test]

@@ -42,6 +42,8 @@ pub const INTERACTIVE_USER_CAPABILITY: &str = "interactive_user";
 /// Connection role, and the HOST capability that names it in `get_protocol_info` (senpi#7850): the connection may
 /// mark an individual `prompt` / `steer` / `follow_up` as a person's with `origin: "person"`; its unmarked input stays
 /// automatic. Declared and fixed like `interactive_user`.
+/// Connection role (senpi#3811): may send input with `origin: "person"`, which a Stop with `keepQueued` keeps
+/// (senpi#7985).
 pub const PERSON_INPUTS_CAPABILITY: &str = "person_inputs";
 /// Host accepts `record_user_activity`.
 pub const USER_ACTIVITY_CAPABILITY: &str = "user_activity";
@@ -58,6 +60,9 @@ pub const ENTRIES_TAIL_CAPABILITY: &str = "entries_tail";
 /// Session state (`get_state`, `open_session.state`, `get_snapshot.state`) carries the effective
 /// `streamStartTimeoutMs`; 0 means the guard is off (senpi#7889).
 pub const STREAM_START_TIMEOUT_STATE_CAPABILITY: &str = "stream_start_timeout_state";
+/// A Stop (`abort`/`interrupt` with `intent: "stop"`) with `keepQueued: true` keeps the person's queued input
+/// for the next turn and names it in `keptClientMessageIds` (senpi#7985).
+pub const STOP_KEEP_PERSON_QUEUED_CAPABILITY: &str = "stop_keep_person_queued";
 /// A terminal control endpoint serves the host's observe-and-drive command set (senpi#4267).
 pub const TUI_OBSERVER_CAPABILITY: &str = "tui_observer";
 /// `get_snapshot` answers state and history captured together with a `snapshot_marker` cursor.

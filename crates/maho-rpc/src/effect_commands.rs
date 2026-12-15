@@ -207,6 +207,18 @@ pub async fn run_abort(
     command: &Value,
     dispatch: BoxFuture<'static, ()>,
 ) -> Value {
+    run_abort_dispatched(ctx, command, dispatch, None).await
+}
+
+/// run_abort with dispatched: fields the dispatch decided (a Stop's kept inputs, senpi#7985) added to the
+/// answer. `dispatched` resolves once the dispatch decided them, so it is awaited only where the dispatch is
+/// spawned: a replayed abort dispatches nothing and has nothing to add.
+pub async fn run_abort_dispatched(
+    ctx: &EffectCommandContext,
+    command: &Value,
+    dispatch: BoxFuture<'static, ()>,
+    dispatched: Option<BoxFuture<'static, Value>>,
+) -> Value {
     if let Some(invalid) = invalid_grace(command) {
         return invalid;
     }
@@ -265,14 +277,20 @@ pub async fn run_abort(
             },
         )
     };
+    // What the dispatch decided (a Stop's kept inputs), once it has run.
+    let decided = futures::future::OptionFuture::from(dispatched).await;
     if !quiesced {
-        return respond(
-            id,
-            "abort",
-            status
-                .as_ref()
-                .map(|status| effect_answer(status, ctx.session_id.as_deref(), false)),
-        );
+        let data = match (&status, decided) {
+            (Some(status), Some(decided)) => {
+                let mut data = object(effect_answer(status, ctx.session_id.as_deref(), false));
+                data.extend(object(decided));
+                Some(Value::Object(data))
+            }
+            (Some(status), None) => Some(effect_answer(status, ctx.session_id.as_deref(), false)),
+            (None, Some(decided)) => Some(Value::Object(object(decided))),
+            (None, None) => None,
+        };
+        return respond(id, "abort", data);
     }
     let idle = if await_idle {
         let grace = command["graceMs"]
@@ -294,6 +312,9 @@ pub async fn run_abort(
     data.insert("stopped".into(), idle.into());
     data.insert("idle".into(), idle.into());
     data.insert("cleared".into(), cleared.into());
+    if let Some(decided) = decided {
+        data.extend(object(decided));
+    }
     respond(id, "abort", Some(Value::Object(data)))
 }
 

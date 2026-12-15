@@ -1012,6 +1012,30 @@ impl HostCore {
             self.sync_answerer_presence(&session_id);
         }
     }
+    /// senpi#7985: whether this command's input is a person's - the connection declared `interactive_user`, or it
+    /// sent `origin: "person"` from a `person_inputs` connection.
+    pub(crate) fn person_input_for(
+        &self,
+        connection: Option<&str>,
+        command: &serde_json::Value,
+    ) -> bool {
+        let roles = self
+            .connection_roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if roles.has(
+            connection,
+            crate::custom_capability::INTERACTIVE_USER_CAPABILITY,
+        ) {
+            return true;
+        }
+        command["origin"] == "person"
+            && roles.has(
+                connection,
+                crate::custom_capability::PERSON_INPUTS_CAPABILITY,
+            )
+    }
+
     /// Advertises `generation_handoff` only once a SIGUSR1 handler is actually installed (senpi
     /// `runSocketHost`): the capability IS the proof a handler exists, and a host without it is
     /// never signalled - SIGUSR1 would simply terminate it, sessions and all.
@@ -1059,6 +1083,7 @@ impl HostCore {
             SESSION_HELD_CAPABILITY,
             RESUME_SESSION_CAPABILITY,
             crate::prompt_answerer::PROMPT_ANSWERER_CAPABILITY,
+            STOP_KEEP_PERSON_QUEUED_CAPABILITY,
             STREAM_START_TIMEOUT_STATE_CAPABILITY,
             ATTENDED_CAPABILITY,
             // `get_state`/`get_entries` marked `observe` never attach, and history reads page backward too (senpi#4267).
@@ -3195,8 +3220,13 @@ impl HostCore {
                                 tool: None,
                                 job: None,
                             },
-                            CURRENT_CONNECTION
-                                .scope(connection.map(str::to_owned), binding.handle(&value)),
+                            CURRENT_CONNECTION.scope(
+                                connection.map(str::to_owned),
+                                CURRENT_PERSON_INPUT.scope(
+                                    self.person_input_for(connection, &value),
+                                    binding.handle(&value),
+                                ),
+                            ),
                         )
                         .await?;
                         // senpi `createEntrySwitchSession` -> `syncRuntimeMetadata`: a replacement in place moves
@@ -6960,6 +6990,9 @@ fn open_child_session_ids(rows: &[serde_json::Value], durable_session_id: &str) 
         .collect()
 }
 tokio::task_local! {pub(crate) static CURRENT_CONNECTION:Option<String>;}
+// Whether the connection dispatching this command declared `interactive_user` or `person_inputs` and so its
+// queued input is a person's (senpi#7985).
+tokio::task_local! {pub(crate) static CURRENT_PERSON_INPUT: bool;}
 /// The presenter control endpoint's view of this host's writer (senpi `SessionEventWriter` presenter getters).
 #[cfg(unix)]
 struct PresenterWriter {
@@ -8767,48 +8800,61 @@ mod handoff_tests {
     }
     // senpi#6484 rpc-release-after-replacement.test.ts: a release after `new_session` seals the new session's file, not
     // the replaced one, and answers that file and id.
-    #[tokio::test]
-    async fn a_release_after_a_replacement_seals_and_names_the_new_session() {
-        let temp = tempfile::tempdir().unwrap();
-        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
-        let mut client = peer(&core, "c");
-        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
-        let runtime = runtime_of(&core, &handle).await;
-        let old_file = runtime.session().session_file().unwrap();
-        core.handle(
-            Some("c"),
-            &serde_json::json!({"id":"n","type":"new_session","sessionId":handle}).to_string(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(reply_to(&mut client, "n").await["success"], true);
-        let (next_file, next_id) = (
-            runtime.session().session_file().unwrap(),
-            runtime.session().session_id(),
-        );
-        assert_ne!(next_file, old_file);
+    #[test]
+    fn a_release_after_a_replacement_seals_and_names_the_new_session() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                let temp = tempfile::tempdir().unwrap();
+                let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+                let mut client = peer(&core, "c");
+                let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+                let runtime = runtime_of(&core, &handle).await;
+                let old_file = runtime.session().session_file().unwrap();
+                core.handle(
+                    Some("c"),
+                    &serde_json::json!({"id":"n","type":"new_session","sessionId":handle}).to_string(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(reply_to(&mut client, "n").await["success"], true);
+                let (next_file, next_id) = (
+                    runtime.session().session_file().unwrap(),
+                    runtime.session().session_id(),
+                );
+                assert_ne!(next_file, old_file);
 
-        core.handle(
-            Some("c"),
-            &serde_json::json!({"id":"r","type":"release_session","sessionId":handle,"reason":"takeover"})
-                .to_string(),
-        )
-        .await
-        .unwrap();
+                core.handle(
+                    Some("c"),
+                    &serde_json::json!({"id":"r","type":"release_session","sessionId":handle,"reason":"takeover"})
+                        .to_string(),
+                )
+                .await
+                .unwrap();
 
-        let answer = reply_to(&mut client, "r").await;
-        assert_eq!(answer["success"], true, "{answer}");
-        assert_eq!(answer["data"]["session_path"], next_file.as_str());
-        assert_eq!(answer["data"]["session_id"], next_id.as_str());
-        let sealed = |file: &str| {
-            maho_core::session_manager::load_entries_from_file(file)
-                .iter()
-                .any(|entry| {
-                    entry["customType"] == crate::session_release::SESSION_RELEASED_ENTRY_TYPE
-                })
-        };
-        assert!(sealed(&next_file));
-        assert!(!sealed(&old_file));
+                let answer = reply_to(&mut client, "r").await;
+                assert_eq!(answer["success"], true, "{answer}");
+                assert_eq!(answer["data"]["session_path"], next_file.as_str());
+                assert_eq!(answer["data"]["session_id"], next_id.as_str());
+                let sealed = |file: &str| {
+                    maho_core::session_manager::load_entries_from_file(file)
+                        .iter()
+                        .any(|entry| {
+                            entry["customType"] == crate::session_release::SESSION_RELEASED_ENTRY_TYPE
+                        })
+                };
+                assert!(sealed(&next_file));
+                assert!(!sealed(&old_file));
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
     /// Sends `switch_session` for `handle` onto `path` and answers the reply.
     async fn switch(
@@ -8863,48 +8909,75 @@ mod handoff_tests {
     }
     // senpi 6495-switch-onto-held-file.test.ts: a switch onto a file no handle holds still switches, and the record of
     // the handle names that file at once.
-    #[tokio::test]
-    async fn a_switch_onto_a_file_no_handle_holds_moves_the_record_to_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
-        let mut client = peer(&core, "c");
-        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
-        let other = temp.path().join("other.jsonl");
-        let header = serde_json::json!({"type":"session","version":3,"id":"other-session","timestamp":"2026-12-08T00:00:00.000Z","cwd":temp.path().to_string_lossy()});
-        std::fs::write(&other, format!("{header}\n")).unwrap();
+    #[test]
+    fn a_switch_onto_a_file_no_handle_holds_moves_the_record_to_it() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                let temp = tempfile::tempdir().unwrap();
+                let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+                let mut client = peer(&core, "c");
+                let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+                let other = temp.path().join("other.jsonl");
+                let header = serde_json::json!({"type":"session","version":3,"id":"other-session","timestamp":"2026-12-08T00:00:00.000Z","cwd":temp.path().to_string_lossy()});
+                std::fs::write(&other, format!("{header}\n")).unwrap();
 
-        let answer = switch(&core, &mut client, &handle, &other.to_string_lossy()).await;
+                let answer = switch(&core, &mut client, &handle, &other.to_string_lossy()).await;
 
-        assert_eq!(answer["success"], true, "{answer}");
-        let runtime = runtime_of(&core, &handle).await;
-        assert_eq!(runtime.session().session_id(), "other-session");
-        assert_eq!(
-            stored_record(&core, &handle).await,
-            (
-                runtime.session().session_file(),
-                Some("other-session".to_owned())
-            )
-        );
+                assert_eq!(answer["success"], true, "{answer}");
+                let runtime = runtime_of(&core, &handle).await;
+                assert_eq!(runtime.session().session_id(), "other-session");
+                assert_eq!(
+                    stored_record(&core, &handle).await,
+                    (
+                        runtime.session().session_file(),
+                        Some("other-session".to_owned())
+                    )
+                );
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
     // senpi#6495: a switch that fails gives back the file it reserved, so a later open of that file is not refused.
-    #[tokio::test]
-    async fn a_failed_switch_gives_back_the_file_it_reserved() {
-        let temp = tempfile::tempdir().unwrap();
-        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
-        let mut client = peer(&core, "c");
-        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
-        let missing = temp.path().join("missing.jsonl");
+    #[test]
+    fn a_failed_switch_gives_back_the_file_it_reserved() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let temp = tempfile::tempdir().unwrap();
+                        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+                        let mut client = peer(&core, "c");
+                        let handle = open_at(&core, &mut client, temp.path(), "s1").await;
+                        let missing = temp.path().join("missing.jsonl");
 
-        let answer = switch(&core, &mut client, &handle, &missing.to_string_lossy()).await;
+                        let answer =
+                            switch(&core, &mut client, &handle, &missing.to_string_lossy()).await;
 
-        assert_eq!(answer["success"], false, "{answer}");
-        assert_ne!(answer["errorCode"], "session_path_in_use");
-        let opened = open_at(&core, &mut client, temp.path(), "missing").await;
-        assert_ne!(opened, handle);
-        assert_eq!(
-            stored_record(&core, &handle).await.0,
-            runtime_of(&core, &handle).await.session().session_file()
-        );
+                        assert_eq!(answer["success"], false, "{answer}");
+                        assert_ne!(answer["errorCode"], "session_path_in_use");
+                        let opened = open_at(&core, &mut client, temp.path(), "missing").await;
+                        assert_ne!(opened, handle);
+                        assert_eq!(
+                            stored_record(&core, &handle).await.0,
+                            runtime_of(&core, &handle).await.session().session_file()
+                        );
+                    });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
     // senpi 50d042c49a: an unpersisted session switches onto no file at all, so that refusal stands before the held-file
     // check, even for a file another handle holds.

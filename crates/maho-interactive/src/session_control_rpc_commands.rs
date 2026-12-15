@@ -328,11 +328,31 @@ async fn abort(
     if stop && !interactive {
         return failure(command.get("id"), "abort", STOP_REQUIRES_INTERACTIVE_CLIENT);
     }
+    // senpi#7985: `keepQueued` cannot be combined with `clearQueue`, a Stop or not; a Stop with `keepQueued`
+    // keeps the person's queued input and names it in the answer.
+    if command["keepQueued"] == true && command["clearQueue"] == true {
+        return failure(
+            command.get("id"),
+            "abort",
+            "keep_queued_conflict: keepQueued cannot be combined with clearQueue",
+        );
+    }
+    let keep_person = stop && command["keepQueued"] == true;
     let session = context.session.clone();
+    // The dispatch decides the kept inputs and hands their ids over once decided; the answer waits for that.
+    let (kept_tx, kept_rx) = tokio::sync::oneshot::channel::<Vec<String>>();
     let dispatch: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
         // The abort completes on its own; a host reports a failure out of band and never waits on it.
         if stop {
+            let kept = keep_person.then(|| session.keep_person_queued_through_stop());
+            if let Some(kept) = &kept {
+                let _sent = kept_tx.send(kept.client_message_ids.clone());
+            }
             session.stop().await;
+            // The kept input starts once the Stop's own work is done, never before it (senpi#7985).
+            if let Some(kept) = kept {
+                (kept.release)();
+            }
         } else {
             session.abort().await;
         }
@@ -346,9 +366,20 @@ async fn abort(
             return refused;
         }
         tokio::spawn(dispatch);
-        return success(command.get("id"), "abort", None);
+        let data = if keep_person {
+            // A dispatch that never ran drops its sender: nothing was kept.
+            Some(json!({"keptClientMessageIds": kept_rx.await.unwrap_or_default()}))
+        } else {
+            None
+        };
+        return success(command.get("id"), "abort", data);
     };
-    maho_rpc::effect_commands::run_abort(&effects, command, dispatch).await
+    // Awaited only where the dispatch runs: a replayed abort dispatches nothing, so it decides no kept input.
+    let decided: Option<futures::future::BoxFuture<'static, Value>> = keep_person.then(|| {
+        Box::pin(async move { json!({"keptClientMessageIds": kept_rx.await.unwrap_or_default()}) })
+            as futures::future::BoxFuture<'static, Value>
+    });
+    maho_rpc::effect_commands::run_abort_dispatched(&effects, command, dispatch, decided).await
 }
 
 /// `get_effect_status`: the host's ledger read, served once this session has an effect ledger.
