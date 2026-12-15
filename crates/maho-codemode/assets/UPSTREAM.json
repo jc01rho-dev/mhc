@@ -285,8 +285,8 @@
       "path": "kernels/js/worker-secret-fill.js",
       "status": "local",
       "upstreamCommit": null,
-      "change": "the JS kernel's end of fill by secret reference (senpi#7945): installs the session resolver hook the cell's browser library calls through callTool, imported by worker-core.js at init",
-      "sha256": "8ec9e19f36416309b00b2c774fad60d8f55f28ebd7eb6913008b6710c9b2742c"
+      "change": "the JS kernel's end of fill by secret reference (senpi#7945): installs the session resolver hook the cell's browser library calls through callTool, imported by worker-core.js at init; a repeated init keeps the installed hook instead of redefining the non-configurable property",
+      "sha256": "3e5b9154dd795a1df9a98c15a5dcac697e94316f793ac656ddf2d7327d762b26"
     },
     {
       "path": "kernels/js/worker-webview-client.js",
