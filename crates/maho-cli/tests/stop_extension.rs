@@ -308,6 +308,7 @@ fn stop_test_context(
     struct A {
         idle: Arc<std::sync::atomic::AtomicBool>,
         log: Arc<Mutex<Vec<String>>>,
+        saw_is_idle: Arc<std::sync::atomic::AtomicBool>,
     }
     impl maho_ext_api::ExtensionSessionSettings for A {
         fn get_retry_fallback_settings(&self) -> maho_ext_api::RetryFallbackSettings {
@@ -372,6 +373,8 @@ fn stop_test_context(
             std::env::temp_dir()
         }
         fn is_idle(&self) -> bool {
+            self.saw_is_idle
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             self.idle.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn is_project_trusted(&self) -> bool {
@@ -391,7 +394,7 @@ fn stop_test_context(
                 source, None,
                 "stop_all should run full abort (suppressing queued drain), not keep-queued"
             );
-            self.log.lock().unwrap().push("abort".into());
+            self.log.lock().expect("lock log").push("abort".into());
         }
         fn has_queued_person_input(&self) -> bool {
             false
@@ -531,21 +534,23 @@ fn stop_test_context(
         ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::SessionStopReport> {
             let log = self.log.clone();
             Box::pin(async move {
-                log.lock().unwrap().push("stop".into());
+                log.lock().expect("lock log").push("stop".into());
                 Ok(maho_ext_api::SessionStopReport::default())
             })
         }
     }
 
+    let saw_is_idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let a = A {
         idle: Arc::new(std::sync::atomic::AtomicBool::new(initially_idle)),
         log: Arc::new(Mutex::new(Vec::new())),
+        saw_is_idle: saw_is_idle.clone(),
     };
     struct SM {
         inner: Arc<dyn SessionManager>,
         actions: Arc<dyn maho_ext_api::ExtensionContextActions>,
         fail_abort_once: bool,
-        action_calls: std::sync::atomic::AtomicUsize,
+        saw_is_idle: Arc<std::sync::atomic::AtomicBool>,
     }
     impl ToolSessionManager for SM {
         fn session_id(&self) -> &str {
@@ -569,11 +574,13 @@ fn stop_test_context(
             self.inner.get_session_name()
         }
         fn extension_context_actions(&self) -> Option<&dyn maho_ext_api::ExtensionContextActions> {
-            let call = self
-                .action_calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // call 0: ctx.is_idle(); call 1: ctx.abort(); calls 2+: ctx.stop_session().
-            if self.fail_abort_once && call == 1 {
+            // Once `ctx.is_idle()` has observed the busy turn through `A::is_idle()`, refuse the
+            // very next action lookup (`ctx.abort()`) so the test proves `stop_session()` still runs.
+            if self.fail_abort_once
+                && self
+                    .saw_is_idle
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
                 return None;
             }
             Some(self.actions.as_ref())
@@ -589,7 +596,7 @@ fn stop_test_context(
             inner: Arc::new(S),
             actions: Arc::new(a.clone()),
             fail_abort_once,
-            action_calls: std::sync::atomic::AtomicUsize::new(0),
+            saw_is_idle,
         }),
         model_registry: Arc::new(R),
         model: None,
@@ -614,7 +621,7 @@ fn stop_test_context(
                 if hang_wait {
                     Box::pin(async move { std::future::pending::<()>().await })
                 } else {
-                    Box::pin(async move { log.lock().unwrap().push("wait".into()) })
+                    Box::pin(async move { log.lock().expect("lock log").push("wait".into()) })
                 }
             })
         },
