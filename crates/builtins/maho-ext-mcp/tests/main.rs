@@ -10,6 +10,8 @@ pub mod auth;
 pub mod auth_announcement;
 #[path = "callback.rs"]
 pub mod callback;
+#[path = "cli.rs"]
+pub mod cli;
 #[path = "commands.rs"]
 pub mod commands;
 #[path = "config.rs"]

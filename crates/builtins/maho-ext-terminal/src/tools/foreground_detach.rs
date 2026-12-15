@@ -6,12 +6,25 @@ pub enum ForegroundOutcome {
     TimedOut,
     Detached,
 }
-pub async fn foreground_outcome(
+/// Waits for one foreground command to settle, detach, time out or be aborted (upstream `runForeground`).
+///
+/// `on_stop` fires at the instant an abort is observed and again at the instant the timeout grace elapses — while
+/// the command is still running — so the caller can tree-kill it then (senpi#7863). A kill issued only after this
+/// future settles is too late for a tree snapshot: by then the shell has been reaped or has exited, its pid no
+/// longer names the command, and the descendants it spawned have been reparented where no parent-chain walk can
+/// reach them.
+#[allow(clippy::too_many_arguments)]
+pub async fn foreground_outcome<F, Fut>(
     mut exit: tokio::sync::watch::Receiver<Option<Result<PtyExit, String>>>,
     signal: &AbortSignal,
     delay: std::time::Duration,
     timeout_grace: Option<std::time::Duration>,
-) -> Result<ForegroundOutcome, String> {
+    mut on_stop: F,
+) -> Result<ForegroundOutcome, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let deadline = async move {
         if delay == std::time::Duration::MAX {
             std::future::pending::<()>().await;
@@ -30,23 +43,26 @@ pub async fn foreground_outcome(
     tokio::pin!(grace);
     loop {
         if signal.is_aborted() {
+            on_stop().await;
             return Ok(ForegroundOutcome::Aborted);
         }
         if let Some(result) = exit.borrow_and_update().clone() {
             return result.map(ForegroundOutcome::Exit);
         }
         tokio::select! {biased;
-            _=signal.cancelled()=>return Ok(ForegroundOutcome::Aborted),
+            _=signal.cancelled()=>{ on_stop().await; return Ok(ForegroundOutcome::Aborted); },
             changed=exit.changed()=>{changed.map_err(|error|error.to_string())?;},
             _=&mut grace=>{
                 tokio::task::yield_now().await;
-                if signal.is_aborted() {return Ok(ForegroundOutcome::Aborted);}
+                if signal.is_aborted() { on_stop().await; return Ok(ForegroundOutcome::Aborted);}
                 if let Some(result)=exit.borrow_and_update().clone() {return result.map(ForegroundOutcome::Exit);}
+                // Still running at the timeout: stop it now, while its tree is still walkable from its shell.
+                on_stop().await;
                 return Ok(ForegroundOutcome::TimedOut);
             }
             _=&mut deadline=>{
                 tokio::task::yield_now().await;
-                if signal.is_aborted() {return Ok(ForegroundOutcome::Aborted);}
+                if signal.is_aborted() { on_stop().await; return Ok(ForegroundOutcome::Aborted);}
                 if let Some(result)=exit.borrow_and_update().clone() {return result.map(ForegroundOutcome::Exit);}
                 return Ok(ForegroundOutcome::Detached);
             }
@@ -65,14 +81,20 @@ mod tests {
         })));
         let signal = AbortSignal::default();
         assert!(matches!(
-            foreground_outcome(exit.clone(), &signal, std::time::Duration::ZERO, None)
-                .await
-                .unwrap(),
+            foreground_outcome(
+                exit.clone(),
+                &signal,
+                std::time::Duration::ZERO,
+                None,
+                || async {}
+            )
+            .await
+            .unwrap(),
             ForegroundOutcome::Exit(_)
         ));
         signal.abort();
         assert!(matches!(
-            foreground_outcome(exit, &signal, std::time::Duration::ZERO, None)
+            foreground_outcome(exit, &signal, std::time::Duration::ZERO, None, || async {})
                 .await
                 .unwrap(),
             ForegroundOutcome::Aborted
@@ -95,7 +117,7 @@ mod tests {
             std::future::pending::<()>().await;
         });
         assert!(
-            matches!(foreground_outcome(exit,&AbortSignal::default(),window,None).await.unwrap(),ForegroundOutcome::Exit(exit) if exit.exit_code==Some(0))
+            matches!(foreground_outcome(exit,&AbortSignal::default(),window,None, || async {}).await.unwrap(),ForegroundOutcome::Exit(exit) if exit.exit_code==Some(0))
         );
     }
     /// "linearizes an abort exactly at the window ahead of detachment": an abort due at the same
@@ -111,7 +133,7 @@ mod tests {
             aborter.abort();
         });
         assert!(matches!(
-            foreground_outcome(exit, &signal, window, None)
+            foreground_outcome(exit, &signal, window, None, || async {})
                 .await
                 .unwrap(),
             ForegroundOutcome::Aborted
@@ -125,7 +147,8 @@ mod tests {
                 exit,
                 &AbortSignal::default(),
                 std::time::Duration::ZERO,
-                None
+                None,
+                || async {}
             )
             .await
             .unwrap(),
@@ -140,7 +163,8 @@ mod tests {
                 exit,
                 &AbortSignal::default(),
                 std::time::Duration::MAX,
-                Some(std::time::Duration::ZERO)
+                Some(std::time::Duration::ZERO),
+                || async {}
             )
             .await
             .unwrap(),
@@ -159,7 +183,8 @@ mod tests {
                 exit,
                 &AbortSignal::default(),
                 std::time::Duration::MAX,
-                Some(std::time::Duration::ZERO)
+                Some(std::time::Duration::ZERO),
+                || async {}
             )
             .await
             .unwrap(),
@@ -173,7 +198,8 @@ mod tests {
                 exit,
                 &signal,
                 std::time::Duration::MAX,
-                Some(std::time::Duration::ZERO)
+                Some(std::time::Duration::ZERO),
+                || async {}
             )
             .await
             .unwrap(),
