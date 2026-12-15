@@ -35,7 +35,9 @@ pub fn bundled_resource_roots(agent_dir: &Path) -> Vec<PathBuf> {
 /// A root whose own entry is a symlink is not a bundled root: whoever controls the link would
 /// decide which files are auto-approved.
 fn is_trusted_root(root: &Path) -> bool {
-    !std::fs::symlink_metadata(root).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    // senpi#7574 (ledger row 159): the probe runs on the path-identity worker, not the caller's thread. A
+    // worker that cannot answer says `true` (a link), so an unprobeable root stays untrusted.
+    !crate::path_facts::is_symlink(&root.to_string_lossy())
 }
 
 fn uniq(values: impl IntoIterator<Item = String>) -> Vec<String> {

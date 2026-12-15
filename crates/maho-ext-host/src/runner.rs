@@ -521,6 +521,29 @@ impl ExtensionContextActions for ContextSessionManager {
     fn assert_active(&self) -> Result<(), ExtensionFailure> {
         self.runtime.assert_active()
     }
+    /// senpi `ctx.resolveSecretForFill`: the session's own hook, resolved through the runtime's resolvers
+    /// (senpi#7945). The session scrub already holds the value when this returns. A retired generation's ctx
+    /// resolves nothing: it must not reach the current generation's resolvers.
+    fn resolve_secret_for_fill(
+        &self,
+        request: maho_ext_api::SecretFillRequest,
+        signal: Option<maho_ext_api::SecretFillSignal>,
+    ) -> maho_ext_api::ExtensionFuture<'static, maho_ext_api::SecretFillResolution> {
+        if self.runtime.assert_active().is_err() {
+            return Box::pin(async {
+                Ok(maho_ext_api::SecretFillResolution::Refused(
+                    maho_ext_api::SecretResolutionCode::Resolver(
+                        maho_ext_api::SecretResolverCode::Unavailable,
+                    ),
+                ))
+            });
+        }
+        let actions = Arc::clone(&self.actions);
+        Box::pin(async move {
+            // The session's hook itself decides from its own scrub; the adapter only forwards.
+            actions.resolve_secret_for_fill(request, signal).await
+        })
+    }
     fn set_approved_monitor_parent(
         &self,
         tool_call_id: &str,

@@ -317,6 +317,18 @@ pub(crate) fn ambient_env() -> BTreeMap<String, String> {
     lossy_env(std::env::vars_os())
 }
 
+/// Applies optional secret-scrubbing passthrough and always withholds the given engine-only names.
+fn scrub_bash_env(
+    env: &mut BTreeMap<String, String>,
+    passthrough: Option<&[String]>,
+    engine_only: &[String],
+) {
+    if let Some(passthrough) = passthrough {
+        crate::env_scrub::scrub_secrets(env, passthrough);
+    }
+    crate::env_scrub::withhold_names(env, engine_only);
+}
+
 /// Converts an environment iterator into a map, replacing non-Unicode bytes instead of panicking.
 pub(crate) fn lossy_env<I>(env: I) -> BTreeMap<String, String>
 where
@@ -537,12 +549,13 @@ pub fn create_shell_tool_definition(
                 options.shell_env.as_ref(),
             )?;
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): scrub the FINAL environment, after the spawn hook.
-            if let Some(passthrough) = options.env_passthrough.as_deref() {
-                crate::env_scrub::scrub_secrets(&mut context.env, passthrough);
-            }
             // senpi#7901: a name the launch declared engine-only never reaches a command the model runs,
             // over any value the engine inherited and whatever the caller's passthrough setting.
-            crate::env_scrub::withhold_registered(&mut context.env);
+            scrub_bash_env(
+                &mut context.env,
+                options.env_passthrough.as_deref(),
+                &crate::env_scrub::engine_only_names(),
+            );
             // SAFETY-DIVERGENCE(senpi tools/bash.ts): bash runs unconfined; opt-in bwrap/sandbox-exec
             // write confinement via `bashSandbox` (default off), applied after the hook and scrub.
             if let Some(mode) = options
@@ -982,6 +995,65 @@ mod shell_lifecycle_tests {
         assert_eq!(
             result.structured_content.expect("structured")["output"],
             "initial"
+        );
+    }
+
+    /// senpi#7901: engine-only names present in the child environment are removed whether or not
+    /// `env_passthrough` is configured, and without mutating process-global registration state.
+    #[test]
+    fn engine_only_names_are_withheld_from_seeded_bash_env_without_global_state() {
+        let engine_only = vec!["OMO_SOCKET".to_owned(), "MAHO_ENGINE_ONLY_ENV".to_owned()];
+        let seeded = || {
+            BTreeMap::from([
+                ("OMO_SOCKET".to_owned(), "/tmp/sock".to_owned()),
+                ("MAHO_ENGINE_ONLY_ENV".to_owned(), "OMO_SOCKET".to_owned()),
+                ("KEEP_ME".to_owned(), "visible".to_owned()),
+            ])
+        };
+
+        // Default options (no env_passthrough): engine-only names still removed, unrelated keys kept.
+        let mut default_env = seeded();
+        scrub_bash_env(&mut default_env, None, &engine_only);
+        assert!(!default_env.contains_key("OMO_SOCKET"), "{default_env:?}");
+        assert!(
+            !default_env.contains_key("MAHO_ENGINE_ONLY_ENV"),
+            "{default_env:?}"
+        );
+        assert_eq!(
+            default_env.get("KEEP_ME").map(String::as_str),
+            Some("visible")
+        );
+
+        // Even when an explicit passthrough lists an engine-only name, withholding still strips it.
+        let mut passthrough_env = seeded();
+        scrub_bash_env(
+            &mut passthrough_env,
+            Some(&["OMO_SOCKET".to_owned()]),
+            &engine_only,
+        );
+        assert!(
+            !passthrough_env.contains_key("OMO_SOCKET"),
+            "{passthrough_env:?}"
+        );
+        assert!(
+            !passthrough_env.contains_key("MAHO_ENGINE_ONLY_ENV"),
+            "{passthrough_env:?}"
+        );
+        assert_eq!(
+            passthrough_env.get("KEEP_ME").map(String::as_str),
+            Some("visible")
+        );
+
+        // Windows case-insensitive matching strips alternate-case spellings too.
+        let mut windows_env = BTreeMap::from([
+            ("Omo_Socket".to_owned(), "/tmp/sock".to_owned()),
+            ("KEEP_ME".to_owned(), "visible".to_owned()),
+        ]);
+        crate::env_scrub::withhold_names_on(&mut windows_env, &engine_only, true);
+        assert!(!windows_env.contains_key("Omo_Socket"), "{windows_env:?}");
+        assert_eq!(
+            windows_env.get("KEEP_ME").map(String::as_str),
+            Some("visible")
         );
     }
 

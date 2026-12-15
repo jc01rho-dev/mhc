@@ -1187,3 +1187,201 @@ fn collect_bundle_files(dir: &Path, base: &Path, out: &mut Vec<String>) {
         }
     }
 }
+
+#[tokio::test]
+async fn reclaim_of_a_lost_release_reply_restores_each_message_exactly_once() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let sender = root.path().join("sender/session.jsonl");
+    std::fs::create_dir_all(sender.parent().expect("parent")).expect("sender dir");
+    std::fs::write(
+        &sender,
+        format!("{}\n", json!({"type":"session","id":"s1","cwd":"/old"})),
+    )
+    .expect("session");
+    append_custom(
+        &sender,
+        "repository-identity",
+        json!({"rootCommits":["a".repeat(40)]}),
+    )
+    .await
+    .expect("identity");
+    // Simulate a release that sealed the move and recorded two queued messages, whose reply was lost.
+    append_custom(
+        &sender,
+        ownership::SESSION_RELEASED,
+        json!({"reason":"move","move_id":"m1","session_id":"s1","state_attempt":"att-1","target":"receiver","dropped_user_message_count":2}),
+    )
+    .await
+    .expect("seal");
+    let owner = dropped_input_record::DroppedInputOwner {
+        session_id: "s1".into(),
+        attempt: "att-1".into(),
+    };
+    dropped_input_record::write_dropped_input_record(
+        &sender,
+        "m1",
+        &owner,
+        &["alpha".into(), "beta".into()],
+    )
+    .await
+    .expect("record");
+    let bundle = root.path().join("bundle"); // no bundle: export never completed
+    finish::finish_move(finish::FinishMoveOptions {
+        session_file: &sender,
+        bundle_dir: &bundle,
+        move_id: "m1",
+        answer: &MoveStatus::Failed {
+            reason: move_ledger::FailReason::ImportFailed,
+        },
+        guard: None,
+    })
+    .await
+    .expect("finish");
+    assert_eq!(
+        entries(&sender)
+            .await
+            .iter()
+            .filter(|e| {
+                e["customType"] == "pending_input_transition"
+                    && e["data"]["input"]["clientMessageId"] == "move:m1:0"
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries(&sender)
+            .await
+            .iter()
+            .filter(|e| {
+                e["customType"] == "pending_input_transition"
+                    && e["data"]["input"]["clientMessageId"] == "move:m1:1"
+            })
+            .count(),
+        1
+    );
+    // Repeat finish must not add a second copy of either message.
+    finish::finish_move(finish::FinishMoveOptions {
+        session_file: &sender,
+        bundle_dir: &bundle,
+        move_id: "m1",
+        answer: &MoveStatus::Failed {
+            reason: move_ledger::FailReason::ImportFailed,
+        },
+        guard: None,
+    })
+    .await
+    .expect("repeat finish");
+    assert_eq!(
+        entries(&sender)
+            .await
+            .iter()
+            .filter(|e| {
+                e["customType"] == "pending_input_transition"
+                    && e["data"]["input"]["clientMessageId"] == "move:m1:0"
+            })
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries(&sender)
+            .await
+            .iter()
+            .filter(|e| {
+                e["customType"] == "pending_input_transition"
+                    && e["data"]["input"]["clientMessageId"] == "move:m1:1"
+            })
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_export_that_failed_before_its_manifest_still_reclaims_from_the_dropped_record() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let sender = root.path().join("sender/session.jsonl");
+    std::fs::create_dir_all(sender.parent().expect("parent")).expect("sender dir");
+    std::fs::write(
+        &sender,
+        format!("{}\n", json!({"type":"session","id":"s1","cwd":"/old"})),
+    )
+    .expect("session");
+    append_custom(
+        &sender,
+        ownership::SESSION_RELEASED,
+        json!({"reason":"move","move_id":"m1","session_id":"s1","state_attempt":"att-1","target":"receiver","dropped_user_message_count":1}),
+    )
+    .await
+    .expect("seal");
+    let owner = dropped_input_record::DroppedInputOwner {
+        session_id: "s1".into(),
+        attempt: "att-1".into(),
+    };
+    dropped_input_record::write_dropped_input_record(&sender, "m1", &owner, &["only".into()])
+        .await
+        .expect("record");
+    // Bundle directory exists but holds no manifest (export failed before writing it).
+    let bundle = root.path().join("bundle");
+    std::fs::create_dir_all(&bundle).expect("bundle dir");
+    finish::finish_move(finish::FinishMoveOptions {
+        session_file: &sender,
+        bundle_dir: &bundle,
+        move_id: "m1",
+        answer: &MoveStatus::Failed {
+            reason: move_ledger::FailReason::ImportFailed,
+        },
+        guard: None,
+    })
+    .await
+    .expect("finish");
+    assert_eq!(
+        entries(&sender)
+            .await
+            .iter()
+            .filter(|e| {
+                e["customType"] == "pending_input_transition"
+                    && e["data"]["input"]["clientMessageId"] == "move:m1:0"
+            })
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_corrupted_dropped_record_is_refused() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let session = root.path().join("session.jsonl");
+    std::fs::write(
+        &session,
+        format!("{}\n", json!({"type":"session","id":"s1"})),
+    )
+    .expect("session");
+    append_custom(
+        &session,
+        ownership::SESSION_RELEASED,
+        json!({"reason":"move","move_id":"m1","session_id":"s1","state_attempt":"att-1","dropped_user_message_count":2}),
+    )
+    .await
+    .expect("seal");
+    let dir = session.parent().unwrap().join(".move-state/dropped");
+    std::fs::create_dir_all(&dir).expect("dir");
+    // corrupt JSON
+    std::fs::write(dir.join("session.m1.att-1.json"), "{not json").expect("write");
+    let err = dropped_input_record::read_dropped_input_record(&session, "m1")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, dropped_input_record::DROPPED_INPUT_RECORD_CODE);
+    // missing record with owed>0 and no requeue → refused
+    std::fs::remove_file(dir.join("session.m1.att-1.json")).unwrap();
+    let err = dropped_input_record::read_dropped_input_record(&session, "m1")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, dropped_input_record::DROPPED_INPUT_RECORD_CODE);
+    // a record whose attempt disagrees with the seal, while owed>0, is refused
+    let bad =
+        r#"{"format":1,"moveId":"m1","sessionId":"s1","attempt":"other","userMessages":["x"]}"#;
+    std::fs::write(dir.join("session.m1.att-1.json"), bad).expect("write");
+    let err = dropped_input_record::read_dropped_input_record(&session, "m1")
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, dropped_input_record::DROPPED_INPUT_RECORD_CODE);
+}

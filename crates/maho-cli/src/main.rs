@@ -19,6 +19,9 @@ const POST_SESSION_BLOCKING_GRACE: std::time::Duration = std::time::Duration::fr
 const ENTRY_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
+    // senpi#7901: register the launch's engine-only names at binary entry before any child can
+    // spawn, sharing the registration helper with `cli::runtime::run`.
+    maho_cli::cli::runtime::register_launch_engine_only_env();
     // senpi#4170: the cwd guard comes first, as in senpi's entries. The kill guard, the memory hook and an internal role
     // all run before `run()`, and a deleted working directory must be recovered before any of them reads it.
     if let Err(error) = maho_cli::valid_cwd::ensure_valid_cwd() {
@@ -1053,9 +1056,14 @@ fn run() -> Result<i32, String> {
         if let Some(error) = runtime.get_error() {
             eprintln!("Warning: errors loading models.json:\n{error}");
         }
+        // senpi#7891: the renderer reads the listing from the model registry, whose available set is what
+        // each row's `available` reports; the printed table is unchanged.
         output(&format!(
             "{}\n",
-            maho_cli::cli::list_models::list_models(&runtime, Some(search))
+            maho_cli::cli::list_models::list_models(
+                &maho_core::model_registry::ModelRegistry::new(runtime),
+                Some(search),
+            )
         ))?;
         return Ok(0);
     }

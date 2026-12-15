@@ -20,13 +20,7 @@ const SAFE_HIDDEN_NAMES: &[&str] = &[
     ".markdownlint.json",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TargetKind {
-    File,
-    Directory,
-    Missing,
-    Other,
-}
+pub use crate::path_facts::TargetKind;
 
 fn lexical_resolve(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
@@ -84,13 +78,9 @@ fn project_root(cwd: &Path) -> Option<PathBuf> {
 
 /// Whether something, even a dangling symlink, exists at `target` itself; git looks at the name.
 pub fn exists_at_name(target: &Path) -> bool {
-    match std::fs::symlink_metadata(target) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        // A name the filesystem refuses (too long, a loop, no permission) is not a plain ref either:
-        // report it as existing so the caller checks it as a path, and that check asks.
-        Err(_) => true,
-    }
+    // senpi#7574 (ledger row 159): the probe runs on the path-identity worker. A name the worker could not
+    // probe answers `true`, so the caller checks it as a path and that check asks.
+    crate::path_facts::exists_at_name(&target.to_string_lossy())
 }
 
 /// Whether `cwd` is a root `auto` approves anything in (see `project_root`).
@@ -103,13 +93,8 @@ pub fn target_kind(target: &Path) -> TargetKind {
     let Some(physical) = physical_path(target) else {
         return TargetKind::Other;
     };
-    match std::fs::symlink_metadata(&physical) {
-        Ok(stats) if stats.is_file() => TargetKind::File,
-        Ok(stats) if stats.is_dir() => TargetKind::Directory,
-        Ok(_) => TargetKind::Other,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => TargetKind::Missing,
-        Err(_) => TargetKind::Other,
-    }
+    // senpi#7574 (ledger row 159): the kind probe runs on the path-identity worker.
+    crate::path_facts::kind(&physical.to_string_lossy())
 }
 
 /// Whether `auto` may touch the absolute path `target` that a tool resolved: after following every
