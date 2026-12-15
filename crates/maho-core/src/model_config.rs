@@ -279,4 +279,16 @@ mod tests {
                 .is_some_and(|error| error.contains("/tmp/models.json"))
         );
     }
+
+    /// senpi#3503 (#7358): a legacy spelling in `disabledProviders` describes the same provider the registry
+    /// now holds under its canonical id, because the config normalizes both sides.
+    #[test]
+    fn a_legacy_spelling_in_disabled_providers_disables_the_canonical_provider() {
+        let config = ModelConfig::parse(
+            r#"{"providers":{},"disabledProviders":["openai-codex"]}"#,
+            "/tmp/models.json",
+        );
+        assert!(config.get_error().is_none());
+        assert!(config.is_provider_disabled("chatgpt-subscription"));
+    }
 }

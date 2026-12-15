@@ -16482,6 +16482,8 @@ impl InteractiveMode {
         if let Some(widget) = &mut self.async_question_widget {
             lines.extend(widget.render(width));
         }
+        // Render the below-editor section first so `dialog_rows_below` reflects this frame's real rows before
+        // the dialog (which may be a model picker) renders and fits itself above them (senpi#7411).
         let mut below = self.render_below_editor(width);
         self.dialog_rows_below.set(below.len());
         lines.extend(

@@ -2130,12 +2130,8 @@ impl ModelRuntime {
         )
         .await;
         // senpi#3503 (#7358): a models.json that fails to load never re-enables a provider the last good config
-        // disabled; a clean load is taken as written.
-        let config = if loaded.get_error().is_some() {
-            loaded.keeping_disabled_providers_of(&previous)
-        } else {
-            loaded
-        };
+        // disabled; a clean load is taken as written (`keeping_disabled_providers_of` is a no-op on a clean load).
+        let config = loaded.keeping_disabled_providers_of(&previous);
         *self.config.write().unwrap_or_else(|p| p.into_inner()) = config;
         // senpi: `allowNetwork: options.allowNetwork ?? this.modelNetworkEnabled`.
         options.allow_network = Some(options.allow_network.unwrap_or(self.model_network_enabled));
@@ -2695,13 +2691,13 @@ impl ModelRuntime {
         context: &Context,
         options: Option<StreamOptions>,
     ) -> AssistantMessageEventStream {
-        if let Some(failed) =
-            Self::blocked_model_stream(model, model).or_else(|| self.consent_error_stream(model))
+        // senpi#3503 (#7358): a disabled provider is refused per request, whatever a refresh left
+        // registered; upstream checks it first, ahead of consent resolution, so a disabled provider
+        // reports "disabled" rather than demanding consent.
+        if let Some(failed) = Self::blocked_model_stream(model, model)
+            .or_else(|| self.disabled_provider_stream(model))
+            .or_else(|| self.consent_error_stream(model))
         {
-            return failed;
-        }
-        // senpi#3503 (#7358): a disabled provider is refused per request, whatever a refresh left registered.
-        if let Some(failed) = self.disabled_provider_stream(model) {
             return failed;
         }
         let mut options = options.unwrap_or_default();
@@ -2786,13 +2782,13 @@ impl ModelRuntime {
         options: Option<SimpleStreamOptions>,
         transforms: ModelsRequestTransforms,
     ) -> AssistantMessageEventStream {
-        if let Some(failed) =
-            Self::blocked_model_stream(model, model).or_else(|| self.consent_error_stream(model))
+        // senpi#3503 (#7358): a disabled provider is refused per request, whatever a refresh left
+        // registered; upstream checks it first, ahead of consent resolution, so a disabled provider
+        // reports "disabled" rather than demanding consent.
+        if let Some(failed) = Self::blocked_model_stream(model, model)
+            .or_else(|| self.disabled_provider_stream(model))
+            .or_else(|| self.consent_error_stream(model))
         {
-            return failed;
-        }
-        // senpi#3503 (#7358): a disabled provider is refused per request, whatever a refresh left registered.
-        if let Some(failed) = self.disabled_provider_stream(model) {
             return failed;
         }
         let mut options = options.unwrap_or_default();
@@ -5021,18 +5017,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_disabled_provider_fails_on_every_runtime_path_without_a_call() {
-        // The second case reaches the provider only through its legacy spelling.
-        for model_provider in ["chatgpt-subscription", "openai-codex"] {
-            assert_disabled_provider_blocks_every_runtime_path(model_provider).await;
+        // Both directions of the legacy spelling are covered: the file may name either the canonical or
+        // the legacy id, and the model may be registered under either spelling, since both sides are
+        // normalized before the gate.
+        for (disabled_id, model_provider) in [
+            ("chatgpt-subscription", "chatgpt-subscription"),
+            ("chatgpt-subscription", "openai-codex"),
+            ("openai-codex", "chatgpt-subscription"),
+            ("openai-codex", "openai-codex"),
+        ] {
+            assert_disabled_provider_blocks_every_runtime_path(disabled_id, model_provider).await;
         }
     }
 
-    async fn assert_disabled_provider_blocks_every_runtime_path(model_provider: &str) {
+    async fn assert_disabled_provider_blocks_every_runtime_path(
+        disabled_id: &str,
+        model_provider: &str,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let models_path = dir.path().join("models.json");
         std::fs::write(
             &models_path,
-            r#"{"disabledProviders":["chatgpt-subscription"]}"#,
+            format!(r#"{{"disabledProviders":["{disabled_id}"],"providers":{{}}}}"#),
         )
         .expect("models config");
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5047,46 +5053,15 @@ mod tests {
                 .get_model(None)
                 .expect("model")
         };
-        // A provider without api-key/oauth auth never resolves the stored credential
-        // (`resolve_provider_auth` returns `Ok(None)`), so the request would fail with
-        // "Provider is not configured" before the disabled gate is even consulted.
-        // Give the fixture provider a minimal stored-key auth, the way the consent-case
-        // fixture below reaches its provider once consent is recorded.
-        struct StoredKeyAuth;
-        #[async_trait::async_trait]
-        impl maho_ai::auth::types::ApiKeyAuth for StoredKeyAuth {
-            fn name(&self) -> &str {
-                "stored-key"
-            }
-            async fn resolve(
-                &self,
-                _ctx: &dyn maho_ai::auth::types::AuthContext,
-                credential: Option<&ApiKeyCredential>,
-                _signal: &maho_ai::utils::abort::AbortSignal,
-            ) -> anyhow::Result<Option<maho_ai::auth::types::AuthResult>> {
-                Ok(credential
-                    .and_then(|credential| credential.key.as_ref())
-                    .map(|key| maho_ai::auth::types::AuthResult {
-                        ambient: false,
-                        auth: maho_ai::auth::types::ModelAuth {
-                            api_key: Some(key.clone()),
-                            ..Default::default()
-                        },
-                        env: None,
-                        request_time_auth: false,
-                        ..Default::default()
-                    }))
-            }
-        }
+        // The disabled gate runs ahead of `prepare_request` (and of auth resolution) on every runtime
+        // path, so no stored-key auth is needed: even with a resolvable credential seeded below, the
+        // request is refused as disabled before auth is touched.
         let provider = maho_ai::models::create_provider(maho_ai::models::CreateProviderOptions {
             id: model_provider.into(),
             name: None,
             base_url: None,
             headers: None,
-            auth: Some(maho_ai::auth::types::ProviderAuth {
-                api_key: Some(std::sync::Arc::new(StoredKeyAuth)),
-                oauth: None,
-            }),
+            auth: None,
             models: vec![model.clone()],
             fetch_models: None,
             restore_models: None,
@@ -5105,6 +5080,8 @@ mod tests {
             ..Default::default()
         })
         .expect("model runtime");
+        // Keep a resolvable credential seeded: the gate must fire before auth resolution, so the
+        // request is refused even though a credential is available.
         runtime
             .credentials
             .set(
@@ -5112,15 +5089,8 @@ mod tests {
                 Some(serde_json::json!({"type":"api_key","key":"k"})),
             )
             .expect("seed");
-        // The consent gate runs before the disabled gate on every runtime path
-        // (`stream` / `stream_simple_with_transforms`), and `chatgpt-subscription`
-        // is consent-gated, so record consent first: only then does the request
-        // reach the disabled check this case is about.
-        std::fs::write(
-            dir.path().join("settings.json"),
-            r#"{"providerRiskConsent":{"chatgpt-subscription":"2026-01-01T00:00:00.000Z"}}"#,
-        )
-        .expect("consent settings");
+        // The disabled gate runs first (upstream `prepareRequest` order), so no consent record is
+        // needed for this case: a disabled provider is refused before consent is even consulted.
         let context = Context::default();
         let check = |message: maho_ai::types::AssistantMessage| {
             assert_eq!(message.stop_reason, maho_ai::types::StopReason::Error);

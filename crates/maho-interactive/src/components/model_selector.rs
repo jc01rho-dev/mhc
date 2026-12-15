@@ -500,8 +500,8 @@ impl ModelSelectorComponent {
             .min(self.filtered_models.len().saturating_sub(1));
     }
 
-    /// The list never shrinks below one model (senpi#7411): at phone width the picker's own hint lines wrap and
-    /// leave room for only a couple of models on a short screen.
+    /// Hands the picker the rows the screen keeps below it (widgets and footer), so `render` can shorten the
+    /// list until the whole picker fits above them (senpi#7411).
     pub fn set_rows_below(&mut self, rows_below: std::rc::Rc<std::cell::Cell<usize>>) {
         self.rows_below = Some(rows_below);
     }
@@ -1033,8 +1033,10 @@ mod tests {
         let rows_below = std::rc::Rc::new(std::cell::Cell::new(2));
         component.set_rows_below(rows_below);
         let lines = component.render(80);
+        // The true invariant is picker + rows below <= terminal rows (24 - 2 = 22); a 23/24-row picker would
+        // still pass the old `< 24` bound.
         assert!(
-            lines.len() <= 24,
+            lines.len() + 2 <= 24,
             "the picker must fit one screen, got {} rows",
             lines.len()
         );
@@ -1042,11 +1044,19 @@ mod tests {
             component.shown_model_rows >= MIN_VISIBLE_MODELS,
             "the list never shrinks below one model"
         );
-        // A taller screen grows the list back (a phone keyboard closing).
+        // A taller screen grows the list back (a phone keyboard closing): the fitted list must be
+        // strictly longer than on the phone screen.
         let fitted = component.fitted_max_visible;
+        let shown = component.shown_model_rows;
         component.terminal_rows = Some(60);
         let grown = component.render(80);
         assert!(grown.len() <= 60);
+        assert!(
+            component.shown_model_rows > shown,
+            "a taller screen must grow the list back (was {}, now {})",
+            shown,
+            component.shown_model_rows
+        );
         assert!(
             component.fitted_max_visible >= fitted,
             "a taller screen never keeps the shorter list"
