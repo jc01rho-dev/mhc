@@ -832,19 +832,27 @@ pub async fn finish_authorization(
     // registrations (a staged client is what an interactive sign-in registered for its own redirect URI,
     // senpi#6339). A record from before the flow stored its client falls back to what this provider would
     // authenticate with now.
-    let client_info = match flow.client_id.as_deref() {
+    let (client_info, exchanged_staged) = match flow.client_id.as_deref() {
         Some(wanted) => {
             let record = provider.store.read_async().await?;
-            provider
+            let staged = record
+                .as_ref()
+                .and_then(|r| r.pending_client_info.as_ref())
+                .map(|info| super::oauth_provider::names_client(info, wanted))
+                .unwrap_or(false);
+            let info = provider
                 .client_named(&info.authorization_server_metadata, record.as_ref(), wanted)
-                .map_err(OAuthRequestError::Flow)?
+                .map_err(OAuthRequestError::Flow)?;
+            (info, staged)
         }
         None => {
-            provider
+            let info = provider
                 .client_information_async(&info.authorization_server_metadata)
-                .await?
+                .await?;
+            (info, false)
         }
-    }
+    };
+    let client_info = client_info
     .ok_or_else(|| {
         OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
             OAuthFailureKind::NeedsAuth,
@@ -853,13 +861,11 @@ pub async fn finish_authorization(
             ),
         )))
     })?;
+    let verifier = provider.code_verifier_async().await?;
     let mut form = vec![
         ("grant_type".into(), "authorization_code".into()),
         ("code".into(), code.into()),
-        (
-            "code_verifier".into(),
-            provider.code_verifier_async().await?,
-        ),
+        ("code_verifier".into(), verifier.clone()),
     ];
     // The exchange carries the resource the authorization request carried (senpi#7875 D-04 & senpi#7859):
     // the flow's recorded resource first, else any stored authorization_resource, else the normal selection,
@@ -891,11 +897,6 @@ pub async fn finish_authorization(
     if let Some(redirect) = flow.redirect_uri.clone().or(provider.redirect_url.clone()) {
         form.push(("redirect_uri".into(), redirect));
     }
-    let exchanged = client_info
-        .get("client_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
     match request_tokens(client, &info, &client_info, form).await {
         Ok(tokens) => {
             // The staged client replaces the signed-in one in the write that saves its tokens (senpi#6339), so the
@@ -905,13 +906,18 @@ pub async fn finish_authorization(
                     &tokens,
                     chrono::Utc::now().timestamp_millis() as f64,
                     Some(issuer.as_str()),
-                    &exchanged,
+                    client_info.clone(),
+                    exchanged_staged,
                     Some(resource.as_str()),
                 )
                 .await?;
-            // The answer is redeemed: its verifier and flow record are spent.
+            // The answer is redeemed: its verifier and flow record are spent, but only
+            // when the stored verifier is the one this exchange actually used.
             provider
-                .invalidate_credentials_async(CredentialScope::Verifier)
+                .invalidate_credentials_async_with_verifier(
+                    CredentialScope::Verifier,
+                    Some(verifier.as_str()),
+                )
                 .await?;
             Ok(())
         }
@@ -920,10 +926,17 @@ pub async fn finish_authorization(
         {
             // A refused code is spent; a refused client cannot sign in again. Stored tokens are another grant's.
             if oauth_error_is_rejected_client(&error) {
-                provider.drop_refused_client_async(&exchanged).await?;
+                let refused = client_info
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                provider.drop_refused_client_async(refused).await?;
             }
             provider
-                .invalidate_credentials_async(CredentialScope::Verifier)
+                .invalidate_credentials_async_with_verifier(
+                    CredentialScope::Verifier,
+                    Some(verifier.as_str()),
+                )
                 .await?;
             Err(OAuthRequestError::Flow(Box::new(OAuthFlowError::new(
                 OAuthFailureKind::ExpiredCode,

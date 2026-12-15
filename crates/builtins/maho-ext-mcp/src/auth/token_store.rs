@@ -265,6 +265,16 @@ impl McpTokenStore {
         })?;
         self.write_index(true)
     }
+    /// Clears the stored record while the caller already holds this store's lock (senpi#7827): removing the
+    /// tokens, the legacy URL-keyed record and the index entry in one lock boundary, so an `All` scope never
+    /// wipes a record another flow staged between two separate locks.
+    pub fn clear_unlocked(&self) -> Result<(), TokenStoreError> {
+        self.ensure_lock_owned()?;
+        remove_file(&self.tokens_path())?;
+        remove_file(&self.legacy_dir().join("tokens.json"))?;
+        self.write_index(true)?;
+        Ok(())
+    }
     fn write_index(&self, remove: bool) -> Result<(), TokenStoreError> {
         let path = self.root_dir().join("index.json");
         if remove && !path.exists() {

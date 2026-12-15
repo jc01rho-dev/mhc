@@ -30,7 +30,7 @@ pub struct OAuthTokens {
     pub expires_in: Option<f64>,
 }
 /// Whether a registration is the client `wanted`.
-fn names_client(info: &Value, wanted: &str) -> bool {
+pub fn names_client(info: &Value, wanted: &str) -> bool {
     info.get("client_id").and_then(Value::as_str) == Some(wanted)
 }
 /// The flow runs on a staged client (upstream `usesStagedRegistration`, senpi#6339): the signed-in client does not name
@@ -353,8 +353,8 @@ impl McpOAuthProvider {
                 .pending_client_info
                 .filter(|info| in_flight && registration_names_redirect(info, redirect.as_deref()));
             Ok(signed_in
-                .map(|info| Self::with_configured_secret(info, secret.as_deref()))
-                .or(staged))
+                .or(staged)
+                .map(|info| Self::with_configured_secret(info, secret.as_deref())))
         })
         .await
     }
@@ -366,17 +366,23 @@ impl McpOAuthProvider {
         record: Option<&McpStoredAuth>,
         wanted: &str,
     ) -> Result<Option<Value>, Box<OAuthFlowError>> {
-        if let Some(staged) = record
-            .and_then(|record| record.pending_client_info.as_ref())
-            .filter(|info| names_client(info, wanted))
-        {
-            return Ok(Some(staged.clone()));
-        }
+        // A configured client wins over a stale staged registration, exactly as
+        // `client_information_async` does, so a configured secret and registration
+        // policy are never bypassed by a leftover `pending_client_info`.
         if let Some(configured) = self
             .configured_client_information(Some(metadata))?
             .filter(|info| names_client(info, wanted))
         {
             return Ok(Some(configured));
+        }
+        if let Some(staged) = record
+            .and_then(|record| record.pending_client_info.clone())
+            .filter(|info| names_client(info, wanted))
+        {
+            return Ok(Some(Self::with_configured_secret(
+                staged,
+                self.client_secret.as_deref(),
+            )));
         }
         Ok(record
             .and_then(|record| record.client_info.clone())
@@ -533,6 +539,7 @@ impl McpOAuthProvider {
             now,
             issuer,
             None,
+            false,
             resource,
         )
     }
@@ -557,6 +564,7 @@ impl McpOAuthProvider {
                 now,
                 issuer.as_deref(),
                 None,
+                false,
                 resource.as_deref(),
             )
         })
@@ -572,14 +580,16 @@ impl McpOAuthProvider {
         tokens: &OAuthTokens,
         now: f64,
         issuer: Option<&str>,
-        exchanged_client_id: &str,
+        exchanged_client_info: Value,
+        exchanged_staged: bool,
         resource: Option<&str>,
     ) -> Result<(), OAuthRequestError> {
         let store = self.store.clone();
         let logger = self.logger.clone();
         let tokens = tokens.clone();
         let issuer = issuer.map(str::to_owned);
-        let exchanged = exchanged_client_id.to_owned();
+        let exchanged = exchanged_client_info;
+        let staged = exchanged_staged;
         let resource = resource.map(str::to_owned);
         spawn_store(move || {
             Self::save_tokens_with_issuer_in(
@@ -588,7 +598,8 @@ impl McpOAuthProvider {
                 &tokens,
                 now,
                 issuer.as_deref(),
-                Some(exchanged.as_str()),
+                Some(exchanged),
+                staged,
                 resource.as_deref(),
             )
         })
@@ -600,22 +611,42 @@ impl McpOAuthProvider {
         tokens: &OAuthTokens,
         now: f64,
         issuer: Option<&str>,
-        exchanged_client_id: Option<&str>,
+        exchanged_client_info: Option<Value>,
+        exchanged_staged: bool,
         resource: Option<&str>,
     ) -> Result<(), TokenStoreError> {
         store.update(|r| {
             let mut current = r;
-            if let Some(exchanged) = exchanged_client_id
-                && let Some(record) = current.as_mut()
-                && record
-                    .pending_client_info
-                    .as_ref()
-                    .and_then(|info| info.get("client_id"))
-                    .and_then(Value::as_str)
-                    == Some(exchanged)
-            {
-                record.client_info = record.pending_client_info.take();
-                record.refresh_token = None;
+            if let Some(exchanged) = exchanged_client_info.as_ref() {
+                let exchanged_id = exchanged.get("client_id").and_then(Value::as_str);
+                if let Some(record) = current.as_mut() {
+                    // (a) A grant issued to another client must never keep the previous
+                    // client's refresh token: clear it whenever the client differs.
+                    let existing_id = record
+                        .client_info
+                        .as_ref()
+                        .and_then(|info| info.get("client_id"))
+                        .and_then(Value::as_str);
+                    if existing_id != exchanged_id {
+                        record.refresh_token = None;
+                    }
+                    // (b) A staged exchange promotes the staged client to the signed-in
+                    // slot, but only that flow's client_info is written; a concurrent
+                    // staging is preserved by clearing pending only when it still names
+                    // the same client.
+                    if exchanged_staged {
+                        record.client_info = Some(exchanged.clone());
+                        if record
+                            .pending_client_info
+                            .as_ref()
+                            .and_then(|info| info.get("client_id"))
+                            .and_then(Value::as_str)
+                            == exchanged_id
+                        {
+                            record.pending_client_info = None;
+                        }
+                    }
+                }
             }
             let mut next =
                 merge_tokens_into_stored_auth(current, tokens, &store.server_url, now, issuer);
@@ -812,21 +843,46 @@ impl McpOAuthProvider {
         url::Url::parse(resource.unwrap_or(server_url))
     }
     pub fn invalidate_credentials(&self, scope: CredentialScope) -> Result<(), TokenStoreError> {
-        let own_verifier = self.spend_flow_state(scope);
+        let own_verifier = self
+            .flow_verifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         Self::invalidate_credentials_in(
             &self.store,
             scope,
             own_verifier.as_deref(),
             self.require_registered_redirect
                 .then_some(self.redirect_url.as_deref()),
-        )
+        )?;
+        // Memory state is spent only after the store write succeeds, so a failed write can be retried.
+        if matches!(scope, CredentialScope::All | CredentialScope::Verifier)
+            && let Some(verifier) = own_verifier.as_deref()
+        {
+            let mut flow_verifier = self
+                .flow_verifier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if flow_verifier.as_deref() == Some(verifier) {
+                *flow_verifier = None;
+                *self
+                    .flow_record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        Ok(())
     }
     /// `invalidate_credentials` on a blocking thread: the store update waits on the file lock.
     pub async fn invalidate_credentials_async(
         &self,
         scope: CredentialScope,
     ) -> Result<(), OAuthRequestError> {
-        let own_verifier = self.spend_flow_state(scope);
+        let own_verifier = self
+            .flow_verifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let store = self.store.clone();
         let staging = self
             .require_registered_redirect
@@ -839,7 +895,68 @@ impl McpOAuthProvider {
                 staging.as_ref().map(Option::as_deref),
             )
         })
-        .await
+        .await?;
+        if matches!(scope, CredentialScope::All | CredentialScope::Verifier)
+            && let Some(verifier) = own_verifier.as_deref()
+        {
+            let mut flow_verifier = self
+                .flow_verifier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if flow_verifier.as_deref() == Some(verifier) {
+                *flow_verifier = None;
+                *self
+                    .flow_record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        Ok(())
+    }
+    /// Like `invalidate_credentials_async`, but the store's copy is cleared only when it matches `verifier`
+    /// (senpi#7827): a finisher that holds no in-memory flow state must not delete a verifier another flow stored.
+    pub async fn invalidate_credentials_async_with_verifier(
+        &self,
+        scope: CredentialScope,
+        verifier: Option<&str>,
+    ) -> Result<(), OAuthRequestError> {
+        let own_verifier = self
+            .flow_verifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // The verifier actually used for the owns-check: the caller's when supplied, else this instance's.
+        let used = verifier.map(str::to_owned).or(own_verifier.clone());
+        let store = self.store.clone();
+        let staging = self
+            .require_registered_redirect
+            .then(|| self.redirect_url.clone());
+        spawn_store(move || {
+            Self::invalidate_credentials_in(
+                &store,
+                scope,
+                used.as_deref(),
+                staging.as_ref().map(Option::as_deref),
+            )
+        })
+        .await?;
+        if matches!(scope, CredentialScope::All | CredentialScope::Verifier)
+            && own_verifier.is_some()
+            && own_verifier.as_deref() == used.as_deref()
+        {
+            let mut flow_verifier = self
+                .flow_verifier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if flow_verifier.as_deref() == used.as_deref() {
+                *flow_verifier = None;
+                *self
+                    .flow_record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            }
+        }
+        Ok(())
     }
     /// The authorization server refused the client `client_id` itself: that registration is dropped - the staged one
     /// when it is the refused client, the signed-in one when it is - in one store update, so a refusal never costs a
@@ -874,27 +991,6 @@ impl McpOAuthProvider {
         })
         .await
     }
-    /// Forgets this instance's verifier and flow record when `scope` spends them, and returns the verifier it held:
-    /// the store's copy is cleared only when it is this instance's own (senpi#7827), so a flow that ends never takes
-    /// the verifier of another flow with it.
-    fn spend_flow_state(&self, scope: CredentialScope) -> Option<String> {
-        let own = self
-            .flow_verifier
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if matches!(scope, CredentialScope::All | CredentialScope::Verifier) {
-            *self
-                .flow_verifier
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            *self
-                .flow_record
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        }
-        own
-    }
     /// Whether the verifier stored in `record` is the caller's own, or the caller holds none (senpi#7827).
     fn owns_stored_flow(record: &McpStoredAuth, own_verifier: Option<&str>) -> bool {
         own_verifier.is_none() || record.code_verifier.as_deref() == own_verifier
@@ -914,11 +1010,14 @@ impl McpOAuthProvider {
             super::oauth::reset_discovery_cache();
             return Ok(());
         }
-        let mut wipe = false;
-        store.update(|current| {
+        store.with_lock(|locked| {
+            let current = locked.read()?;
             let Some(mut next) = current else {
-                wipe = matches!(scope, CredentialScope::All);
-                return None;
+                // Nothing stored: an `All` clear still tidies the index/legacy record.
+                if matches!(scope, CredentialScope::All) {
+                    locked.clear_unlocked()?;
+                }
+                return Ok(());
             };
             let staged_flow = staging
                 .is_some_and(|redirect| uses_staged_registration(&next, redirect))
@@ -937,32 +1036,36 @@ impl McpOAuthProvider {
                     next.authorization_resource = None;
                     next.authorization_flow = None;
                 }
-                return Some(next);
+                locked.write_unlocked(Some(&next))?;
+                return Ok(());
             }
             match scope {
-                CredentialScope::All => wipe = true,
+                // A single lock removes the record instead of marking it and clearing in
+                // a second lock, so a concurrent staging cannot be wiped in between.
+                CredentialScope::All => locked.clear_unlocked()?,
                 CredentialScope::Tokens => {
                     next.access_token = None;
                     next.refresh_token = None;
                     next.expires_at = None;
                     next.obtained_at = None;
+                    locked.write_unlocked(Some(&next))?;
                 }
-                CredentialScope::Client => next.client_info = None,
+                CredentialScope::Client => {
+                    next.client_info = None;
+                    locked.write_unlocked(Some(&next))?;
+                }
                 CredentialScope::Verifier => {
                     if Self::owns_stored_flow(&next, own_verifier) {
                         next.code_verifier = None;
                         next.authorization_resource = None;
                         next.authorization_flow = None;
                     }
+                    locked.write_unlocked(Some(&next))?;
                 }
                 CredentialScope::Discovery => (),
             }
-            Some(next)
-        })?;
-        if wipe {
-            store.clear()?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 #[derive(Debug, thiserror::Error)]
