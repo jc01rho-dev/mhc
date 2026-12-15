@@ -1415,6 +1415,12 @@ impl McpClient {
         );
         let mut cause = json!({"status":status});
         if let Some(raw) = www_authenticate {
+            // senpi#7875: the next sign-in starts from the metadata URL this answer names.
+            if matches!(status, 401 | 403)
+                && let ClientTransport::Http { url, .. } = &self.io
+            {
+                crate::auth::oauth::record_challenge(url.as_str(), Some(raw));
+            }
             cause["wwwAuthenticate"] = Value::String(raw.into());
             if let Some(challenge) = crate::auth::challenge::parse_www_authenticate(raw)
                 && !challenge.scopes.is_empty()

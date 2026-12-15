@@ -599,21 +599,39 @@ pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
                     .unwrap_or_default(),
             )]
         }
-        "compaction" => vec![create_compaction_summary_message(
-            entry
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            entry
-                .get("tokensBefore")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            entry
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            entry.get("details").cloned(),
-        )],
+        "compaction" => {
+            let summary = create_compaction_summary_message(
+                entry
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                entry
+                    .get("tokensBefore")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                entry
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                entry.get("details").cloned(),
+            );
+            let system = entry.get("systemMessage").cloned().map(|mut m| {
+                m["timestamp"] = Value::from(parse_entry_timestamp(entry));
+                m
+            });
+            let pinned = entry
+                .get("firstUserMessage")
+                .and_then(|pin| pin.get("message"))
+                .cloned();
+            [
+                system.into_iter().collect::<Vec<_>>(),
+                pinned.into_iter().collect::<Vec<_>>(),
+                vec![summary],
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -2767,6 +2785,9 @@ impl SessionManager {
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
         }
+        if let Some(brief) = self.brief_before_kept_window(first_kept_entry_id) {
+            entry.insert("firstUserMessage".to_owned(), brief);
+        }
         for (field, value) in reply_language.into_iter().flatten() {
             entry.insert(field, value);
         }
@@ -2774,6 +2795,51 @@ impl SessionManager {
         self.append_entry(entry.clone());
         self.trim_mirror_after_compaction(&entry);
         entry
+    }
+
+    fn brief_before_kept_window(&self, first_kept_entry_id: &str) -> Option<Value> {
+        let path = self.current_branch();
+        let located = crate::session_brief::find_session_brief_in_entries(&path)?;
+        if located.holder.get("type").and_then(Value::as_str) == Some("message")
+            && !first_kept_entry_id.is_empty()
+        {
+            let kept_index = path.iter().position(|entry| {
+                entry.get("id").and_then(Value::as_str) == Some(first_kept_entry_id)
+            });
+            let holder_index = path.iter().position(|entry| {
+                entry.get("id").and_then(Value::as_str)
+                    == located.holder.get("id").and_then(Value::as_str)
+            });
+            if let (Some(kept), Some(holder)) = (kept_index, holder_index)
+                && holder >= kept
+            {
+                return None;
+            }
+        }
+        let holder = self
+            .materialize_refs(std::iter::once(&located.holder))
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| located.holder.clone());
+        let brief = if holder.get("type").and_then(Value::as_str) == Some("compaction") {
+            holder.get("firstUserMessage").cloned()
+        } else if holder.get("type").and_then(Value::as_str) == Some("message") {
+            holder.get("message").and_then(|message| {
+                (message.get("role").and_then(Value::as_str) == Some("user")).then(|| {
+                    json!({
+                        "entryId": holder.get("id").and_then(Value::as_str).unwrap_or_default(),
+                        "message": message.clone(),
+                    })
+                })
+            })
+        } else {
+            None
+        }?;
+        let message = brief.get("message")?.clone();
+        Some(json!({
+            "entryId": brief.get("entryId").and_then(Value::as_str).unwrap_or_default(),
+            "message": self.resident_store.materialize(&message),
+        }))
     }
 
     fn trim_mirror_after_compaction(&mut self, compaction: &Value) {
@@ -6229,7 +6295,7 @@ mod tests {
             "old"
         );
         let context = manager.build_context(after["id"].as_str());
-        assert_eq!(context.messages.len(), 3);
+        assert_eq!(context.messages.len(), 4);
         assert_eq!(context.thinking_level, "high");
         manager
             .set_leaf(Some(&first_id))

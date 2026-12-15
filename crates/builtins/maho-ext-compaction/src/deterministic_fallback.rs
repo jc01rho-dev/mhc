@@ -467,6 +467,27 @@ pub fn create_required_compaction_fallback(
         .iter()
         .map(|(_, message)| message.clone())
         .collect();
+    let brief = maho_core::session_brief::find_session_brief_in_entries(branch_entries);
+    let brief_tokens = brief
+        .as_ref()
+        .map_or(0, |located| estimate_tokens(&located.brief.message));
+    // Only a brief that is still a plain message entry can sit in the retained suffix: the
+    // projection above keeps just the latest (synthetic) checkpoint and drops every earlier
+    // compaction entry, so a brief an earlier compaction pinned is never in the suffix and the new
+    // checkpoint always has to pin it again.
+    let retained_brief_position = brief.as_ref().and_then(|located| {
+        if located
+            .holder
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            != Some("message")
+        {
+            return None;
+        }
+        projected.iter().position(|(entry_id, _)| {
+            entry_id.as_str() == located.holder.get("id").and_then(serde_json::Value::as_str)
+        })
+    });
     let mut retained_positions = Vec::new();
     for (index, message) in projected_messages.iter().enumerate() {
         if message["role"] == "assistant"
@@ -576,6 +597,10 @@ pub fn create_required_compaction_fallback(
         } else if !complete_tool_chains(&canonical) {
             Some("atomic-tool-chain-cut")
         } else {
+            let pinned_brief_tokens = match retained_brief_position {
+                Some(position) if start.is_some_and(|start| position >= start) => 0,
+                _ => brief_tokens,
+            };
             let tokens: u64 = canonical
                 .iter()
                 .chain(std::iter::once(summary_message))
@@ -600,7 +625,8 @@ pub fn create_required_compaction_fallback(
                         ) + image_tokens,
                     )
                 })
-                .sum();
+                .sum::<u64>()
+                .saturating_add(pinned_brief_tokens);
             rejection_details["estimatedTokens"] = json!(tokens);
             if tokens > diagnostics.budget_tokens {
                 diagnostics.budget_exceeded = true;

@@ -29,6 +29,8 @@ pub struct HostProtocolInfo {
     pub server_version: String,
     pub capabilities: Vec<String>,
     pub instance_id: Option<String>,
+    /// The asking connection's own id on a multi-session host; absent on classic and older hosts (senpi#7307).
+    pub connection_id: Option<String>,
     pub generation: Option<f64>,
     pub engine_version: Option<String>,
     pub engine_ordinal: Option<[f64; 5]>,
@@ -105,6 +107,10 @@ pub fn parse_host_protocol_info(data: &Value) -> Option<HostProtocolInfo> {
         capabilities,
         instance_id: object
             .get("instanceId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        connection_id: object
+            .get("connectionId")
             .and_then(Value::as_str)
             .map(str::to_owned),
         generation: object
@@ -198,6 +204,7 @@ mod tests {
         let data = json!({"serverVersion":"info","protocolVersion":1,"capabilities":["multi_session"],"instanceId":"host","generation":-1,"engineVersion":"build","engineOrdinal":[2026,9,16,3,0],"launch_profile":{"profile_id":"profile","core":{"extensions":["/plugin"],"multi_session":true,"session_runtime":"worker"}}});
         let host = parse_host_protocol_info(&data).unwrap();
         assert_eq!(host.instance_id.as_deref(), Some("host"));
+        assert_eq!(host.connection_id, None);
         assert_eq!(host.engine_ordinal, Some([2026.0, 9.0, 16.0, 3.0, 0.0]));
         assert_eq!(
             host.launch_profile.unwrap().core.session_runtime,
@@ -237,5 +244,20 @@ mod tests {
         assert_eq!(host.lifecycle, None);
         assert_eq!(host.memory_pressure, None);
         assert_eq!(host.handover, None);
+    }
+
+    /// senpi#7307 `parseHostProtocolInfo`: a string `connectionId` is kept, anything else dropped.
+    #[test]
+    fn keeps_a_string_connection_id_only() {
+        let host = parse_host_protocol_info(
+            &json!({"serverVersion":"v","capabilities":[],"connectionId":"rpc-client"}),
+        )
+        .unwrap();
+        assert_eq!(host.connection_id.as_deref(), Some("rpc-client"));
+        let malformed = parse_host_protocol_info(
+            &json!({"serverVersion":"v","capabilities":[],"connectionId":7}),
+        )
+        .unwrap();
+        assert_eq!(malformed.connection_id, None);
     }
 }

@@ -7892,6 +7892,7 @@ pub struct ModelBudget {
     pub required_tokens: u64,
     pub shortfall_tokens: u64,
     pub safety_margin_profile: Option<String>,
+    pub kept_first_message_tokens: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolHookName {
