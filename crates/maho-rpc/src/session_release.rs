@@ -807,7 +807,7 @@ async fn claim_and_release(
         // On disk or not at all: a failed write leaves no entry a later append could chain onto. A move an
         // earlier release of the same move already sealed is re-answered (senpi#3962's asked-again release):
         // the seal already on the file stands, and writing a second one would be refused.
-        if !sealed_prior.is_some()
+        if sealed_prior.is_none()
             && let Err(cause) = ready
                 .session
                 .append_custom_entry(SESSION_RELEASED_ENTRY_TYPE, Value::Object(entry))
