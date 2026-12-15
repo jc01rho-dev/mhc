@@ -76,9 +76,8 @@ pub fn register_mcp_prompt_commands(
                         let server_present = snapshot
                             .iter()
                             .any(|candidate| candidate.server == server.server);
-                        let Some((live_server, live_entry)) =
-                            live_prompt(&snapshot, &server.server, &name)
-                                .map(|(server, prompt)| (server.clone(), prompt.clone()))
+                        let Some((live_server, _)) = live_prompt(&snapshot, &server.server, &name)
+                            .map(|(server, prompt)| (server.clone(), prompt.clone()))
                         else {
                             let message = if server_present {
                                 format!(
@@ -95,25 +94,23 @@ pub fn register_mcp_prompt_commands(
                             return Ok(());
                         };
                         let server = live_server;
-                        let prompt = live_entry;
                         if let Some(bind) = &server.bind_presentation {
                             bind(&ctx.ui);
                         }
                         // Refresh the connection/catalog before reading the current argument list, so a
                         // catalog update made by `ensure_fresh` is reflected in the arguments collected.
-                        if server.request_origin.is_some() {
-                            if let Err(error) = crate::health::ensure_mcp_tool_call_connection(
+                        if server.request_origin.is_some()
+                            && let Err(error) = crate::health::ensure_mcp_tool_call_connection(
                                 &server.connection,
                                 server.ensure_fresh.as_ref(),
                             )
                             .await
-                            {
-                                ctx.ui.notify(
-                                    &format!("MCP prompt {name} failed: {error}"),
-                                    NotificationType::Error,
-                                );
-                                return Ok(());
-                            }
+                        {
+                            ctx.ui.notify(
+                                &format!("MCP prompt {name} failed: {error}"),
+                                NotificationType::Error,
+                            );
+                            return Ok(());
                         }
                         // Re-read the live catalog after the refresh so the argument list is current.
                         let snapshot = live
