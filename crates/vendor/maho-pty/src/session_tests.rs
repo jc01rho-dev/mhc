@@ -1,7 +1,7 @@
 use super::{PtySession, PtySessionOptions};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 #[cfg(unix)]
