@@ -287,25 +287,29 @@ impl WorkerControls {
         &mut self,
         control: crate::session_worker_protocol::WorkerControlKind,
     ) -> Option<crate::session_worker_protocol::HostToSessionWorker> {
-        self.control_done(control == crate::session_worker_protocol::WorkerControlKind::Display)
-            .map(|control| match control {
-                WorkerControl::Display(display) => {
-                    crate::session_worker_protocol::HostToSessionWorker::Display { display }
+        // Only Display and CancelUi hold a debt slot; a replay's ControlDone settles neither, so it must not
+        // release an in-flight cancel (which would let a second CancelUi out before the first is answered).
+        let display = match control {
+            crate::session_worker_protocol::WorkerControlKind::Display => true,
+            crate::session_worker_protocol::WorkerControlKind::CancelUi => false,
+            crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState => return None,
+        };
+        self.control_done(display).map(|control| match control {
+            WorkerControl::Display(display) => {
+                crate::session_worker_protocol::HostToSessionWorker::Display { display }
+            }
+            WorkerControl::CancelUi => {
+                crate::session_worker_protocol::HostToSessionWorker::CancelUi
+            }
+            WorkerControl::AnswererPresence(present) => {
+                crate::session_worker_protocol::HostToSessionWorker::AnswererPresence { present }
+            }
+            WorkerControl::ReplayExtensionState(connection) => {
+                crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
+                    connection,
                 }
-                WorkerControl::CancelUi => {
-                    crate::session_worker_protocol::HostToSessionWorker::CancelUi
-                }
-                WorkerControl::AnswererPresence(present) => {
-                    crate::session_worker_protocol::HostToSessionWorker::AnswererPresence {
-                        present,
-                    }
-                }
-                WorkerControl::ReplayExtensionState(connection) => {
-                    crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
-                        connection,
-                    }
-                }
-            })
+            }
+        })
     }
 }
 pub fn worker_busy(active_requests: usize, snapshot: Option<&WorkerSnapshot>) -> bool {
@@ -1995,13 +1999,11 @@ mod tests {
     }
 
     /// senpi#7212: `replay_extension_state(Some(conn))` posts exactly one
-    /// `HostToSessionWorker::ReplayExtensionState { connection: Some(conn) }` envelope. The control queue
-    /// is a coalescing lane, not a FIFO: a replay posts immediately, does not occupy the display/cancel debt
-    /// slots, and its `ControlDone` releases a pending display's latest revision while a following cancel
-    /// still posts on its own. (Display/AnswererPresence/ReplayExtensionState never occupy a debt slot —
-    /// only Display and CancelUi coalesce, so a replay ControlDone cannot gate the next control.)
+    /// `HostToSessionWorker::ReplayExtensionState { connection: Some(conn) }` envelope. A replay holds no debt
+    /// slot (only Display and CancelUi coalesce), so its `ControlDone` settles neither an in-flight display nor
+    /// an in-flight cancel, and the next control still proceeds.
     #[tokio::test]
-    async fn replay_extension_state_posts_the_scoped_request_and_its_control_done_releases_the_display_debt()
+    async fn replay_extension_state_posts_the_scoped_request_and_its_control_done_settles_no_other_debt()
      {
         let (client, mut outbox) = SessionWorkerClient::detached_for_test();
         client.replay_extension_state(Some("owner".to_owned()));
@@ -2021,26 +2023,48 @@ mod tests {
             outbox.try_recv().is_err(),
             "exactly one replay envelope is posted"
         );
-        // Queue semantics, on a fresh queue and through the client's own receive path: while a display is
-        // in flight a second display coalesces, and the replay's ControlDone lets the latest revision out.
+        // A replay's ControlDone does not settle an in-flight cancel: a second cancel still coalesces until the
+        // cancel's own ControlDone arrives.
         let mut controls = WorkerControls::default();
         assert_eq!(
-            controls.post_envelope(WorkerControl::ReplayExtensionState(Some(
-                "owner".to_owned()
-            ))),
-            Some(
-                crate::session_worker_protocol::HostToSessionWorker::ReplayExtensionState {
-                    connection: Some("owner".to_owned()),
-                }
-            )
+            controls.post(WorkerControl::CancelUi),
+            Some(WorkerControl::CancelUi)
         );
+        assert!(controls.post(WorkerControl::CancelUi).is_none());
+        assert_eq!(
+            controls.receive_control_done(
+                crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState
+            ),
+            None
+        );
+        assert!(
+            controls.post(WorkerControl::CancelUi).is_none(),
+            "a replay's ControlDone leaves the cancel debt in place"
+        );
+        assert_eq!(
+            controls
+                .receive_control_done(crate::session_worker_protocol::WorkerControlKind::CancelUi),
+            None
+        );
+        assert_eq!(
+            controls.post(WorkerControl::CancelUi),
+            Some(WorkerControl::CancelUi)
+        );
+        // Nor an in-flight display: the coalesced revision waits for the display's own ControlDone.
+        let mut controls = WorkerControls::default();
         assert_eq!(controls.post(display(1.)), Some(display(1.)));
         assert!(controls.post(display(2.)).is_none());
-        controls.control_done(false);
         assert_eq!(
-            controls.post(display(3.)),
-            Some(display(3.)),
-            "a non-display ControlDone also settles the display debt"
+            controls.receive_control_done(
+                crate::session_worker_protocol::WorkerControlKind::ReplayExtensionState
+            ),
+            None
+        );
+        assert!(
+            controls
+                .receive_control_done(crate::session_worker_protocol::WorkerControlKind::Display)
+                .is_some(),
+            "the display's own ControlDone releases the coalesced revision"
         );
         let mut controls = WorkerControls::default();
         assert_eq!(
