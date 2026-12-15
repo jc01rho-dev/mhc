@@ -22,15 +22,6 @@ pub fn may_hold_activation_marker(message: &Value) -> bool {
     }
 }
 
-/// senpi `activationMarkerCandidates`, without the event-loop slicer: the Rust history scan runs
-/// on a blocking caller, so there is no host loop to yield to between messages.
-pub fn activation_marker_candidates(messages: &[Value]) -> Vec<&Value> {
-    messages
-        .iter()
-        .filter(|message| may_hold_activation_marker(message))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,16 +64,5 @@ mod tests {
                 may_hold_activation_marker(message)
             );
         }
-    }
-
-    #[test]
-    fn candidates_keep_only_marker_messages_in_order() {
-        let v2 = v2_marker();
-        let mut history: Vec<Value> = (0..500)
-            .map(|index| json!({"role": "user", "content": format!("message {index}")}))
-            .collect();
-        history.push(json!({"role": "toolResult", "content": [{"type": "text", "text": v2}]}));
-        let candidates = activation_marker_candidates(&history);
-        assert_eq!(candidates, vec![&history[500]]);
     }
 }
