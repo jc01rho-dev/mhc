@@ -809,7 +809,10 @@ mod tests {
             }
         }
 
-        let worker = PathWorker::new(Arc::new(PanickingProbe), Duration::from_secs(1));
+        // The panic hook prints a captured backtrace (RUST_BACKTRACE=1 on CI) before unwinding drops the
+        // reply sender, which can take longer than a second. The bound only guards against a hang, so it
+        // is wide enough that the disconnect always arrives first.
+        let worker = PathWorker::new(Arc::new(PanickingProbe), Duration::from_secs(30));
         let crashed = worker.ask(Ask::Facts(PathBuf::from("/mnt/panic")));
         assert_eq!(crashed.unwrap_err(), ErrorKind::Other);
 
