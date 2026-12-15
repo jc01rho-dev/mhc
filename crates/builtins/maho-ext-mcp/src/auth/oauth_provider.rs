@@ -605,6 +605,7 @@ impl McpOAuthProvider {
         })
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     fn save_tokens_with_issuer_in(
         store: &McpTokenStore,
         logger: Option<&std::sync::Mutex<crate::log::McpLogger>>,
