@@ -1,7 +1,7 @@
 use crate::session_threads::spawn_timeout;
 use portable_pty::ChildKiller;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, mpsc};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 #[derive(Debug)]

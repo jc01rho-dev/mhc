@@ -1,5 +1,5 @@
 use crate::session_input::PtyInput;
-use crate::session_threads::{TimeoutGuard, TimeoutKillHook, spawn_reader, spawn_timeout};
+use crate::session_threads::{spawn_reader, spawn_timeout, TimeoutGuard, TimeoutKillHook};
 use crate::signals::{kill_signal, process_group, send_signal, signal_signal};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::fmt::{Display, Formatter};
