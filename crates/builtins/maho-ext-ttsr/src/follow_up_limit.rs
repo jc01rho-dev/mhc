@@ -34,7 +34,10 @@ pub fn rule_already_corrected(entries: &[Value], rule: &str) -> bool {
             return false;
         }
         // senpi#4621: a manual continue is the user asking for a fresh turn, so it re-arms the budget just like
-        // any other user-directed input - a repeat stops the current run, never every later one.
+        // any other user-directed input - a repeat stops the current run, never every later one. A bare "."
+        // submission is what writes such an entry (`maho_core::agent_session` sends
+        // `manual_continue::MANUAL_CONTINUE_CUSTOM_TYPE` as a display-false custom message), so this branch is
+        // reachable rather than dead.
         if entry.get("type").and_then(Value::as_str) == Some("custom_message")
             && entry.get("customType").and_then(Value::as_str) == Some("manual-continue")
         {
