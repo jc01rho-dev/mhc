@@ -5,27 +5,39 @@ fn ends_redirect_target(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | ')' | '<' | '>')
 }
 
+/// A character after which `#` starts a comment (`/[\s;&|()]/`).
+fn starts_comment_after(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')')
+}
+
+/// Shell syntax the scanner does not track: ANSI-C strings, `[[ ]]` tests, arithmetic (`(( ))`,
+/// `$[ ]`), parameter expansions and here-documents. Each can hold a `>` that is no redirect, or
+/// quotes the scanner would misread, so a command containing one runs as written.
+const UNTRACKED_SYNTAX: [&str; 6] = ["$'", "[[", "((", "$[", "${", "<<"];
+
 /// Rewrites output redirects whose target is the cmd.exe device name `nul` (`>nul`, `2>nul`,
-/// `&>nul`, `>>NUL`, `>|nul`) to `/dev/null`. Git Bash runs the bash tool on Windows, and it creates
-/// a literal `nul` file for them, which git cannot index (senpi#3765). Only an unquoted redirect
-/// target that is exactly `nul` (any case) changes; quoted text, comments, words such as `nullable`
-/// or `nul.txt`, and input redirects stay as written. A command with a here-document is returned
-/// unchanged.
+/// `&>nul`, `>>NUL`, `>|nul`) to `/dev/null`. Git Bash creates a literal `nul` file for them, which
+/// git cannot index (senpi#3765). Only an unquoted redirect target that is exactly `nul` (any case)
+/// changes; quoted text, comments, words such as `nullable` or `nul.txt`, and input redirects stay
+/// as written. A command with syntax the scanner does not track (`UNTRACKED_SYNTAX`, or a command
+/// substitution inside double quotes) is returned unchanged.
 pub fn map_windows_nul_redirects(command: &str) -> String {
-    if command.contains("<<") {
+    if UNTRACKED_SYNTAX
+        .iter()
+        .any(|syntax| command.contains(syntax))
+    {
         return command.to_owned();
     }
     let chars: Vec<char> = command.chars().collect();
     let mut out = String::with_capacity(command.len());
     let mut quote: Option<char> = None;
-    // Arithmetic contexts (`$((a > nul))`, `((a > nul))`, `[[ a > nul ]]`) compare with `>`, they do not
-    // redirect: track nesting depth so those `>` are left alone.
-    let mut arithmetic_depth: usize = 0;
-    let mut bracket_depth: usize = 0;
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
         if let Some(open) = quote {
+            if open == '"' && (ch == '`' || (ch == '$' && chars.get(i + 1) == Some(&'('))) {
+                return command.to_owned();
+            }
             out.push(ch);
             if ch == '\\' && open == '"' && i + 1 < chars.len() {
                 i += 1;
@@ -38,9 +50,8 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
         }
         if ch == '\\' && i + 1 < chars.len() {
             out.push(ch);
-            i += 1;
-            out.push(chars[i]);
-            i += 1;
+            out.push(chars[i + 1]);
+            i += 2;
             continue;
         }
         if ch == '\'' || ch == '"' {
@@ -49,61 +60,13 @@ pub fn map_windows_nul_redirects(command: &str) -> String {
             i += 1;
             continue;
         }
-        if ch == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+        if ch == '#' && (i == 0 || starts_comment_after(chars[i - 1])) {
             let end = chars[i..]
                 .iter()
                 .position(|c| *c == '\n')
                 .map_or(chars.len(), |offset| i + offset);
             out.extend(&chars[i..end]);
             i = end;
-            continue;
-        }
-        // Track arithmetic contexts before redirect handling.
-        if (ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'('))
-            || (ch == '(' && chars.get(i + 1) == Some(&'('))
-        {
-            arithmetic_depth += 1;
-            out.extend(&chars[i..i + 2]);
-            i += 2;
-            continue;
-        }
-        if ch == '[' && chars.get(i + 1) == Some(&'[') {
-            bracket_depth += 1;
-            out.extend(&chars[i..i + 2]);
-            i += 2;
-            continue;
-        }
-        if arithmetic_depth > 0 {
-            if ch == '(' {
-                arithmetic_depth += 1;
-            } else if ch == ')' {
-                arithmetic_depth -= 1;
-                if chars.get(i + 1) == Some(&')') && arithmetic_depth > 0 {
-                    arithmetic_depth -= 1;
-                    out.extend(&chars[i..i + 2]);
-                    i += 2;
-                    continue;
-                }
-            }
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if bracket_depth > 0 {
-            if ch == '[' && chars.get(i + 1) == Some(&'[') {
-                bracket_depth += 1;
-                out.extend(&chars[i..i + 2]);
-                i += 2;
-                continue;
-            }
-            if ch == ']' && chars.get(i + 1) == Some(&']') {
-                bracket_depth -= 1;
-                out.extend(&chars[i..i + 2]);
-                i += 2;
-                continue;
-            }
-            out.push(ch);
-            i += 1;
             continue;
         }
         if ch != '>' {
@@ -153,6 +116,11 @@ mod tests {
             ("cmd >>nul; next", "cmd >>/dev/null; next"),
             ("cmd >|nul", "cmd >|/dev/null"),
             ("cmd 2>&1 >nul|tee x", "cmd 2>&1 >/dev/null|tee x"),
+            ("echo $(pwd) 2>nul", "echo $(pwd) 2>/dev/null"),
+            (
+                "echo hi;# note\ncmd 2>nul",
+                "echo hi;# note\ncmd 2>/dev/null",
+            ),
             (
                 "echo kept 2>nul; ls missing-path >NUL 2>&1; echo tail >>nul",
                 "echo kept 2>/dev/null; ls missing-path >/dev/null 2>&1; echo tail >>/dev/null",
@@ -174,10 +142,26 @@ mod tests {
             "echo nul",
             "cmd # 2>nul",
             "cat <<EOF\n2>nul\nEOF",
-            // Arithmetic and conditional contexts compare with `>`, they do not redirect.
-            "echo $((a > nul))",
-            "((a > nul)) && echo yes",
-            "[[ $a > nul ]] && echo yes",
+            "echo $'foo\\' >nul '",
+            "echo $'a\\'b' 'literal >nul x'",
+            "echo \"$(echo \"a\" && echo \"b >nul c\")\"",
+            "echo \"`echo \"b >nul c\"`\"",
+            "echo hi;# >nul",
+            "echo hi&# >nul",
+            "echo hi|# >nul",
+            "(# >nul\n)",
+            "echo hi;# don't\necho 'keep >nul x'",
+            "(true)# don't\necho 'x >nul y'",
+            "case $x in a)# don't\necho 'x >nul y'",
+            "echo $[ 1 > nul ]",
+            "[[ \"$x\" > nul ]]",
+            "(( a > nul ))",
+            "(( a >> nul ))",
+            "echo ${x:-foo>nul bar}",
+            // A command holding untracked syntax runs as written even where a redirect follows it.
+            "[[ $line =~ ^(#.*) ]] && echo ok 2>nul",
+            "echo $(( $(echo 16)#ff )) 2>nul",
+            "echo ${x:-a;#b} 2>nul",
         ] {
             assert_eq!(map_windows_nul_redirects(command), command, "{command:?}");
         }

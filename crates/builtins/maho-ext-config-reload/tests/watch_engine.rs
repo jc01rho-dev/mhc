@@ -43,9 +43,46 @@ fn scan_omits_symlinks_dependencies_and_unallowed_dot_directories() {
     }
     std::os::unix::fs::symlink(root.path().join("nested"), root.path().join("alias")).unwrap();
     let engine = ConfigReloadWatchEngine::new(vec![target(root.path())]).unwrap();
+    // Row 149 review: the child loop no longer skips a symlink outright, but this fixture's only
+    // link ("alias") points at a directory, which scan_entry leaves unwatched (only a file target
+    // is followed), so the baseline still holds exactly the one regular file's hash.
     assert_eq!(engine.get_baseline_snapshot().len(), 1);
+    assert!(
+        !engine
+            .get_baseline_snapshot()
+            .keys()
+            .any(|key| key.to_string_lossy().contains("alias")),
+        "a directory link is not hashed: {:?}",
+        engine.get_baseline_snapshot().keys().collect::<Vec<_>>()
+    );
     assert_eq!(engine.watched_directories().len(), 2);
 }
+/// senpi#7796 (ledger row 149) review: a symlinked settings file is followed to its regular-file target and
+/// watched there, so a changed target reloads; a link to a directory or a dangling link is not watched.
+#[test]
+#[cfg(unix)]
+fn a_symlinked_file_is_followed_and_a_dangling_or_directory_link_is_not() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target_file = outside.path().join("settings.json");
+    fs::write(&target_file, "{\"a\":1}").unwrap();
+    let link = root.path().join("settings.json");
+    std::os::unix::fs::symlink(&target_file, &link).unwrap();
+    let dir_link = root.path().join("linked-dir");
+    std::os::unix::fs::symlink(outside.path(), &dir_link).unwrap();
+    let dangling = root.path().join("dangling.json");
+    std::os::unix::fs::symlink(outside.path().join("gone.json"), &dangling).unwrap();
+
+    let mut engine = ConfigReloadWatchEngine::new(vec![target(root.path())]).unwrap();
+    // The file link is hashed (watched); the directory and dangling links are not.
+    assert_eq!(
+        engine.get_baseline_snapshot().len(),
+        1,
+        "only the symlinked file is watched"
+    );
+    engine.close();
+}
+
 #[test]
 fn scan_reports_bad_path_and_continues_other_targets() {
     let root = tempfile::tempdir().unwrap();
