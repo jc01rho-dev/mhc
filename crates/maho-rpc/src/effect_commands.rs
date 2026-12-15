@@ -230,11 +230,11 @@ pub async fn run_abort_dispatched(
     match begin_if_effect(ctx, EffectCommandKind::Abort, command).await {
         Err(response) => return response,
         Ok(Some(EffectBegin::Replay(status))) => {
-            let mut data = object(effect_answer(&status, ctx.session_id.as_deref(), true));
-            if let Some(decided) = dispatched.take() {
-                data.extend(object(decided()));
-            }
-            return respond(id, "abort", Some(Value::Object(data)));
+            return respond(
+                id,
+                "abort",
+                Some(effect_answer(&status, ctx.session_id.as_deref(), true)),
+            );
         }
         Ok(_) => {}
     }
