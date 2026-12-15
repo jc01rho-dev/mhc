@@ -543,7 +543,7 @@ fn refresh_manager(fixture: &Fixture) -> McpRefreshManager {
     McpRefreshManager::new(Arc::new(fixture.provider(None)), fixture.client.clone())
 }
 async fn sign_in(fixture: &Fixture) {
-    sign_in_as(fixture, Some("static-client")).await
+    sign_in_registered(fixture).await
 }
 /// A sign-in whose provider configures no client, so the fixture's registration endpoint registers one.
 async fn sign_in_registered(fixture: &Fixture) {
