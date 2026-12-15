@@ -185,6 +185,8 @@ pub fn import_omo_token(
         client_info,
         code_verifier: None,
         resource: None,
+        // An imported token never carries a sign-in's authorization resource: none is in flight.
+        authorization_resource: None,
         expires_at: token.expires_at.map(|seconds| seconds * 1000.0),
         // The original store records only the absolute expiry, so the lifetime the refresh leeway is derived from
         // (senpi#7859) is unknown for an imported token: it gets the unknown-lifetime leeway.

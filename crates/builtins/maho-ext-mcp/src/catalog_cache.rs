@@ -106,9 +106,9 @@ fn normalize_cached_server(value: &Value) -> Option<McpCachedServerCatalog> {
         {
             object.remove("outputSchema");
         }
-        if !modern || crate::modern::tool_schema::has_supported_modern_tool_schemas(&normalized) {
-            tools.push(normalized);
-        }
+        // senpi#7229: a catalog read compiles nothing, so an unsupported schema cannot hide its siblings; the
+        // schema is checked (and refused) on first use instead.
+        tools.push(normalized);
     }
     Some(McpCachedServerCatalog {
         modern,

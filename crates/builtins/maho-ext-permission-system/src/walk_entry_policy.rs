@@ -242,3 +242,29 @@ mod row153_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+
+    /// senpi#7796 (ledger row 153) review: an entry whose identity cannot be resolved is left out even when
+    /// no rule would match its spelling, so a link into a denied directory is refused rather than walked.
+    #[test]
+    fn an_unresolvable_entry_is_excluded_before_any_rule_is_consulted() {
+        let service = PermissionService::new(
+            Vec::new(),
+            Vec::new(),
+            crate::events::PermissionEventEmitter::default(),
+        );
+        // A path under a directory that is not a directory: canonicalize fails with NotADirectory, which is
+        // not NotFound, so the answer is a deny regardless of the rules.
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").expect("write");
+        let through_a_file = file.join("child");
+        assert!(
+            excludes(&service, &through_a_file, None, "read"),
+            "an identity that cannot be proven is excluded"
+        );
+    }
+}

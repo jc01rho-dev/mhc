@@ -67,6 +67,8 @@ pub struct SessionStatusEntryView {
 /// What the live runtime contributes; absent while the session is opening or after it was torn down.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionStatusRuntimeView {
+    /// Why the session is paused, since when, and how many peer deliveries wait behind the hold (senpi#7583).
+    pub hold: Option<crate::session_row_hold::SessionRowHold>,
     pub is_streaming: bool,
     pub is_compacting: bool,
     pub model: Option<(String, String)>,
@@ -75,8 +77,6 @@ pub struct SessionStatusRuntimeView {
     pub follow_up: usize,
     pub pending_questions: usize,
     pub waiting: Option<maho_core::retry_wait::RetryWait>,
-    /// The hold the row reports (senpi `sessionRowHold`, senpi#7583/#8003); absent for a session no hold pauses.
-    pub hold: Option<Value>,
 }
 
 /// One session's views as the stream reads them.
@@ -149,6 +149,15 @@ pub fn derive_session_status(
     if let Some(level) = runtime.and_then(|runtime| runtime.thinking_level.as_ref()) {
         record.insert("thinkingLevel".into(), level.clone().into());
     }
+    // senpi#7583: a paused session reports its hold on open (non-terminal) entries; a blocked-by-history
+    // hold (senpi#8003) carries its bounded public data on the same row.
+    if entry.state == crate::session_registry::RpcSessionState::Open
+        && terminal.is_none()
+        && let Some(hold) = runtime.and_then(|runtime| runtime.hold.as_ref())
+        && let Ok(value) = serde_json::to_value(hold)
+    {
+        record.insert("hold".into(), value);
+    }
     record.insert(
         "pendingQueue".into(),
         json!({"steering":runtime.map_or(0,|runtime|runtime.steering),"followUp":runtime.map_or(0,|runtime|runtime.follow_up)}),
@@ -158,14 +167,6 @@ pub fn derive_session_status(
         && let Ok(value) = serde_json::to_value(waiting)
     {
         record.insert("waiting".into(), value);
-    }
-    // senpi#7583: a paused session's row names the hold a peer cannot release first; a blocked-by-history hold
-    // (senpi#8003) carries its public data.
-    if terminal.is_none()
-        && entry.state == RpcSessionState::Open
-        && let Some(hold) = runtime.and_then(|runtime| runtime.hold.clone())
-    {
-        record.insert("hold".into(), hold);
     }
     record.insert("context".into(), Value::Object(entry.context.clone()));
     record
@@ -205,6 +206,7 @@ pub fn cause_of_record(record: &Value) -> Option<SessionStatusCause> {
         "agent_start" => "prompt",
         "agent_end" => "agent_end",
         "agent_idle" => "agent_idle",
+        "session_paused" | "session_resumed" | "session_notice" => "hold",
         "session_abort" => "abort",
         "queue_update" => "queue",
         "model_changed" | "thinking_level_changed" => "set_model",
@@ -313,7 +315,15 @@ mod tests {
         assert!(!closed_with_wait.contains_key("waiting"));
         // senpi#8003/#8017: a paused session's row reports the blocked hold with its public data; a terminal row
         // reports none.
-        let blocked = json!({"kind": "blocked_by_history", "key": "blocked-by-history", "since": "2026-12-02T00:00:00.000Z", "queueDepth": 1, "data": {"model": "faux/m", "refusals": 2, "since": "2026-12-02T00:00:00.000Z"}});
+        let blocked = crate::session_row_hold::SessionRowHold {
+            kind: "blocked_by_history".into(),
+            key: "blocked-by-history".into(),
+            since: Some("2026-12-02T00:00:00.000Z".into()),
+            queue_depth: 1,
+            data: Some(
+                json!({"model": "faux/m", "refusals": 2, "since": "2026-12-02T00:00:00.000Z"}),
+            ),
+        };
         let held = derive_session_status(
             &open,
             Some(&SessionStatusRuntimeView {
@@ -325,7 +335,7 @@ mod tests {
             None,
         );
         assert_eq!(held["status"], "idle");
-        assert_eq!(held["hold"], blocked);
+        assert_eq!(held["hold"], serde_json::to_value(&blocked).unwrap());
         let terminal_row = derive_session_status(
             &open,
             Some(&SessionStatusRuntimeView {

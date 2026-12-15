@@ -51,19 +51,31 @@ pub struct HeaderStub {
 
 impl HeaderStub {
     pub async fn start() -> Self {
+        Self::start_with(|_| true).await
+    }
+
+    /// `start`, asking `on_initialize` with the `Authorization` of every `initialize` request whether to answer it; a
+    /// refused `initialize` gets a JSON-RPC error, so that connect fails.
+    pub async fn start_with(
+        on_initialize: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
+    ) -> Self {
         let authorizations = Arc::new(Mutex::new(Vec::new()));
         let observed = authorizations.clone();
+        let on_initialize = Arc::new(on_initialize);
         let app = Router::new().route(
             "/mcp",
             post(move |headers: HeaderMap, Json(request): Json<Value>| {
                 let observed = observed.clone();
+                let on_initialize = on_initialize.clone();
                 async move {
-                    observed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(
-                        headers
-                            .get("authorization")
-                            .and_then(|value| value.to_str().ok())
-                            .map(str::to_owned),
-                    );
+                    let authorization = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned);
+                    observed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(authorization.clone());
                     if request.get("id").is_none() {
                         return axum::http::StatusCode::ACCEPTED.into_response();
                     }
@@ -73,6 +85,9 @@ impl HeaderStub {
                     }
                     let result = match method {
                         "initialize" => {
+                            if !on_initialize(authorization.as_deref()) {
+                                return Json(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"fixture refuses this initialize"}})).into_response();
+                            }
                             json!({"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"reference","version":"1"}})
                         }
                         _ => json!({"tools":[],"resources":[],"prompts":[]}),

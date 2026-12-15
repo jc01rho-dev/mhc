@@ -100,6 +100,9 @@ pub struct ModernHttpTransport {
     client_info: ModernClientInfo,
     client_capabilities: Value,
     pub protocol_version: String,
+    /// The configured log level, carried on requests to a server that declares `logging` (senpi#7883). Set at
+    /// construction from the discovered capabilities: a server that does not declare `logging` gets `None` here.
+    log_level: Option<String>,
     parameter_headers: ModernParameterHeaders,
     auth: Option<Arc<crate::auth::oauth_refresh::McpRefreshManager>>,
     warn: Arc<dyn Fn(&str) + Send + Sync>,
@@ -113,6 +116,7 @@ impl ModernHttpTransport {
         client_info: ModernClientInfo,
         client_capabilities: Value,
         protocol_version: String,
+        log_level: Option<String>,
         auth: Option<Arc<crate::auth::oauth_refresh::McpRefreshManager>>,
         warn: Arc<dyn Fn(&str) + Send + Sync>,
     ) -> Result<Self, McpError> {
@@ -126,6 +130,7 @@ impl ModernHttpTransport {
             client_info,
             client_capabilities,
             protocol_version,
+            log_level,
             parameter_headers: ModernParameterHeaders::default(),
             auth,
             warn,
@@ -181,6 +186,8 @@ impl ModernHttpTransport {
                 &self.client_capabilities,
                 &self.protocol_version,
                 message.get("params"),
+                // Never on a notification: only a request asking for an answer names a log level.
+                id.as_ref().and(self.log_level.as_deref()),
             );
             headers.extend(derive_modern_headers(&request));
             if method == "tools/call" {
@@ -239,6 +246,14 @@ impl ModernHttpTransport {
                 .map_err(|_| transport_failed())?;
             let status = response.status().as_u16();
             if status == 401 || status == 403 {
+                // senpi#7875: the next sign-in starts from the metadata URL this answer names.
+                if let Some(raw) = response
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|value| value.to_str().ok())
+                {
+                    crate::auth::oauth::record_challenge(self.url.as_str(), Some(raw));
+                }
                 let mut failure = McpError::new(
                     McpErrorKind::Auth,
                     "MCP server needs authentication; use /mcp auth-start.",

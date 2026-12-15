@@ -22,7 +22,7 @@ use maho_ext_host::loader::{LoadExtensionsResult, NativeExtensionFactory, load_e
 pub const GLOBAL_DEFAULT_EXTENSION_IDS: [&str; 4] = ["diff", "files", "prompt-url-widget", "tps"];
 
 /// Builtin order, with search fallback routing before provider payload injection.
-pub const BUILTIN_EXTENSION_IDS: [&str; 49] = [
+pub const BUILTIN_EXTENSION_IDS: [&str; 50] = [
     "loop-guard",
     "kill-guard",
     "hooks",
@@ -56,6 +56,7 @@ pub const BUILTIN_EXTENSION_IDS: [&str; 49] = [
     "nested-agents-md",
     "rules",
     "goal",
+    "stop",
     "loop",
     "schedule",
     "cache-keepalive",
@@ -169,6 +170,10 @@ fn rules() -> Box<dyn Extension> {
     Box::new(maho_ext_rules::Rules)
 }
 
+fn stop() -> Box<dyn Extension> {
+    Box::new(crate::cli::stop_extension::StopExtension)
+}
+
 /// `goal` binds its store through the owning crate's context helper
 /// (`store_ref::goal_store_ref_from_context`).
 fn goal() -> Box<dyn Extension> {
@@ -244,7 +249,7 @@ fn vertex_model_garden() -> Box<dyn Extension> {
 }
 
 /// Linked builtin factories, in the pinned `builtinExtensions` relative order.
-static BUILTIN_FACTORIES: [NativeExtension; 31] = [
+static BUILTIN_FACTORIES: [NativeExtension; 32] = [
     NativeExtension {
         id: "loop-guard",
         crate_name: "maho-ext-loop-guard",
@@ -354,6 +359,11 @@ static BUILTIN_FACTORIES: [NativeExtension; 31] = [
         id: "goal",
         crate_name: "maho-ext-goal",
         factory: goal,
+    },
+    NativeExtension {
+        id: "stop",
+        crate_name: "maho-cli",
+        factory: stop,
     },
     NativeExtension {
         id: "loop",

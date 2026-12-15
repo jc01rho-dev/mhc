@@ -28,8 +28,8 @@ pub use compaction::{
     build_summarization_context, cache_friendly_context_fits, calculate_context_tokens,
     cjk_extra_chars, combine_usage, compact, complete_summarization,
     context_messages_for_compaction_entry, create_summarization_options, estimate_context_tokens,
-    estimate_cut_point_tokens, estimate_messages_media_bytes, estimate_tokens,
-    estimate_unmeasured_context_tokens, find_cut_point, find_turn_start_index,
+    estimate_cut_point_tokens, estimate_messages_media_bytes, estimate_request_prefix_tokens,
+    estimate_tokens, estimate_unmeasured_context_tokens, find_cut_point, find_turn_start_index,
     find_valid_cut_points, generate_summary, generate_summary_with_usage, get_assistant_usage,
     get_last_assistant_usage, get_message_from_entry_for_compaction, get_summarization_failure,
     is_cjk_codepoint, is_cut_point_message, is_turn_start_message, prepare_compaction,
@@ -65,3 +65,4 @@ pub use warm_anchor::{
 
 pub mod compaction_execution;
 pub mod overflow_retry;
+pub mod summarization_input_text;
