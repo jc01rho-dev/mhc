@@ -124,7 +124,9 @@ async fn a_prompt_the_live_catalog_dropped_is_reported_instead_of_called() {
         .expect("the command is registered");
     let ui = Arc::new(RecordingUi::default());
     let ctx = extension_context(ui.clone());
-    handler("", &ctx).await;
+    handler("", &ctx)
+        .await
+        .expect("the gone-prompt command answers without failing");
     let notes = ui.notes.lock().unwrap().clone();
     assert_eq!(
         notes,
@@ -221,7 +223,7 @@ fn extension_context(ui: Arc<RecordingUi>) -> ExtensionContext {
         is_project_trusted_fn: Arc::new(|| true),
         is_compacting_fn: Arc::new(|| false),
         get_system_prompt_fn: Arc::new(|| "base".into()),
-        get_system_prompt_options_fn: Arc::new(|| Default::default()),
+        get_system_prompt_options_fn: Arc::new(Default::default),
         registered_mcp_servers: Vec::new(),
         update_tool_hook_status: None,
         idle_coordinator: None,
