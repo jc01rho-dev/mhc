@@ -40,6 +40,10 @@ rustix = { version = "=1.1.6", features = ["process"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
+# senpi#7986 review (PR #391): the real-session interrupt test drives `maho_rpc::interrupt_running_turn`
+# against a session built from `maho_core`/`maho_agent` and a real detached codemode cell.
+maho-core = { path = "../maho-core" }
+maho-rpc = { path = "../maho-rpc" }
 
 [lints]
 workspace = true

@@ -327,6 +327,7 @@ async fn returns_task_output_from_a_real_javascript_cell() {
         resolve_secret_for_fill: None,
         eval_handle_host: None,
         owner_session_id: None,
+        register_detached_cell_job: None,
         kernel_manager: Arc::new(Manager(kernel.clone())),
         executor: Arc::new(Shared(fixture.clone())),
         list_tools: None,

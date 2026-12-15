@@ -127,6 +127,7 @@ async fn test_active_tool_kernel_prelude_js_execution() {
         resolve_secret_for_fill: None,
         eval_handle_host: None,
         owner_session_id: None,
+        register_detached_cell_job: None,
         kernel_manager: session.clone(),
         executor: executor.clone(),
         list_tools: None,

@@ -1,3 +1,4 @@
+use super::detached_cell_manager::{EvalDetachedCellManager, ManagedCellHandle};
 use super::{
     cell_execution::CellExecution,
     cell_handler::{CellBridgeRuntime, CellHandler},
@@ -722,6 +723,7 @@ pub async fn run_eval_cell(
             result=&mut result_rx=>break result.map_err(|_|"Eval execution task ended without a result".to_string())?,
             changed=detached.wait_for(|detached|*detached)=>{
                 changed.map_err(|_|"Eval detach signal closed".to_string())?;
+                register_detached_cell_job(&options, &invocation, &manager, &cell);
                 let manager=manager.lock().expect("cell manager lock");
                 break Ok(result_after_detach(&manager.peek(&invocation.cell_id)?,&invocation.input,manager.live_cells(None,Some(&invocation.cell_id)).len()));
             }
@@ -827,6 +829,53 @@ fn load_at_start(
             )
         })
     }))
+}
+
+/// Records a detached cell as a job of the running turn (senpi#7986) and releases the registration
+/// once the cell settles.
+fn register_detached_cell_job(
+    options: &CreateEvalToolOptions,
+    invocation: &EvalCellInvocation,
+    manager: &Arc<Mutex<EvalDetachedCellManager>>,
+    cell: &ManagedCellHandle,
+) {
+    let Some(register) = options.register_detached_cell_job.as_ref() else {
+        return;
+    };
+    let mut terminal = cell.lock().expect("managed cell lock").terminal.subscribe();
+    let terminal_for_stop = terminal.clone();
+    let stop: maho_ext_api::RunBackgroundJobStop = {
+        let manager = manager.clone();
+        let cell_id = invocation.cell_id.clone();
+        Arc::new(move |_turn_id| {
+            let manager = manager.clone();
+            let cell_id = cell_id.clone();
+            let terminal = terminal_for_stop.clone();
+            Box::pin(async move {
+                match super::detached_cell_manager::EvalDetachedCellManager::stop(
+                    &manager,
+                    &cell_id,
+                    "stopped by interrupt",
+                )
+                .await
+                {
+                    Ok(_) => Ok(()),
+                    // If the turn's abort raced and settled the cell while stop ran, treat the
+                    // stop as idempotent so the cell is named as stopped rather than failed.
+                    Err(_) if terminal.borrow().is_some() => Ok(()),
+                    Err(error) => Err(maho_ext_api::ExtensionFailure::new(error)),
+                }
+            })
+        })
+    };
+    let description = Some(invocation.input.summary.clone()).filter(|summary| !summary.is_empty());
+    let release = register(invocation.cell_id.clone(), description, stop);
+    tokio::spawn(async move {
+        if terminal.borrow().is_none() {
+            let _ = terminal.changed().await;
+        }
+        release();
+    });
 }
 
 #[cfg(test)]

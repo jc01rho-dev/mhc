@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunBackgroundJobKind {
+    #[serde(rename = "bash")]
     Bash,
     /// A detached eval cell (senpi#7984); `senpi-codemode` records one when the cell outlives its turn.
     EvalCell,
