@@ -37,13 +37,13 @@ async fn settle_move(options: &FinishMoveOptions<'_>) -> Result<FinishOutcome, S
         // An export that failed before its manifest leaves a bundle directory with nothing to read; the record is
         // then the only copy of the input this move took, so a missing or unreadable manifest is not a reason to
         // fail here (senpi#7262).
-        if let Ok(manifest) = super::bundle::read_manifest(bundle_dir) {
-            if manifest.move_id != *move_id {
-                return Err(format!(
-                    "move_mismatch: the kept bundle belongs to {} not {move_id}",
-                    manifest.move_id
-                ));
-            }
+        if let Ok(manifest) = super::bundle::read_manifest(bundle_dir)
+            && manifest.move_id != *move_id
+        {
+            return Err(format!(
+                "move_mismatch: the kept bundle belongs to {} not {move_id}",
+                manifest.move_id
+            ));
         }
     }
     let entries = super::entries(session_file).await;
@@ -160,20 +160,20 @@ pub async fn requeue_dropped_input(
     bundle: &Path,
     move_id: &str,
 ) -> Result<(), String> {
-    if super::path_exists(bundle).await {
-        if let Ok(manifest) = super::bundle::read_manifest(bundle) {
-            let recorded =
-                super::dropped_input_record::read_dropped_input_record(file, &manifest.move_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            if !recorded.is_empty() {
-                super::requeue::requeue_input(file, &manifest.move_id, &recorded).await?;
-                return Ok(());
-            }
-            super::requeue::requeue_input(file, &manifest.move_id, &manifest.dropped_user_messages)
-                .await?;
+    if super::path_exists(bundle).await
+        && let Ok(manifest) = super::bundle::read_manifest(bundle)
+    {
+        let recorded =
+            super::dropped_input_record::read_dropped_input_record(file, &manifest.move_id)
+                .await
+                .map_err(|e| e.to_string())?;
+        if !recorded.is_empty() {
+            super::requeue::requeue_input(file, &manifest.move_id, &recorded).await?;
             return Ok(());
         }
+        super::requeue::requeue_input(file, &manifest.move_id, &manifest.dropped_user_messages)
+            .await?;
+        return Ok(());
     }
     // Bundle missing or unreadable: reclaim only this move's recorded input (senpi#7262). The move_id comes
     // from the caller so a stale seal for another move never hands its messages back to this session.

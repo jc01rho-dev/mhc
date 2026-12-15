@@ -138,10 +138,10 @@ pub async fn write_dropped_input_record(
             return Err(e.to_string());
         }
     }
-    if let Some(parent) = target.parent() {
-        if let Ok(dir) = tokio::fs::File::open(parent).await {
-            let _ = dir.sync_all().await;
-        }
+    if let Some(parent) = target.parent()
+        && let Ok(dir) = tokio::fs::File::open(parent).await
+    {
+        let _ = dir.sync_all().await;
     }
     Ok(())
 }

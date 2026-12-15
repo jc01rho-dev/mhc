@@ -598,9 +598,11 @@ pub async fn release_session(
             let move_id = command.move_id.as_str().unwrap_or_default();
             // An already-sealed move is asked-again: reuse its prior attempt and do not re-stage its state or
             // re-emit the export event (senpi#3962, senpi#7262).
-            let entries =
-                maho_core::session_entry_file::load_entries_from_file_async(&first.session_path)
-                    .await;
+            let entries = maho_core::session_entry_file::load_entries_from_file_async(
+                &first.session_path,
+                None,
+            )
+            .await;
             let sealed_prior =
                 maho_core::session_move::extension_state::sealed_attempt(&entries, move_id);
             if let Some(prior) = sealed_prior {
@@ -698,7 +700,8 @@ async fn claim_and_release(
         let move_id = command.move_id.as_str().unwrap_or_default();
         let session_file = std::path::Path::new(&ready.session_path);
         let entries =
-            maho_core::session_entry_file::load_entries_from_file_async(&ready.session_path).await;
+            maho_core::session_entry_file::load_entries_from_file_async(&ready.session_path, None)
+                .await;
         let sealed_prior =
             maho_core::session_move::extension_state::sealed_attempt(&entries, move_id);
         let header_session_id = maho_core::session_move::ownership::header_session_id(&entries)
