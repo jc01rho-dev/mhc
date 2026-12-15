@@ -13,6 +13,7 @@ pub enum OAuthFailureKind {
     NoVerifier,
     Headless,
     MissingEnv,
+    ResourceMismatch,
 }
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{error}")]
