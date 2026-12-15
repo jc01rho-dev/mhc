@@ -1,5 +1,5 @@
 use super::{
-    oauth::{OAuthRequestError, OAuthServerInfo, add_resource_param, normalize_resource_url},
+    oauth::{OAuthRequestError, OAuthServerInfo, add_resource_param},
     oauth_provider::{
         McpOAuthProvider, OAuthTokens, merge_tokens_into_stored_auth, stored_auth_to_tokens,
     },
