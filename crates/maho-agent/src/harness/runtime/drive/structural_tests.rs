@@ -1270,6 +1270,46 @@ async fn fails_an_overflow_without_compacting_when_compaction_cannot_run() {
 }
 
 #[tokio::test]
+async fn fails_an_overflow_without_compacting_when_the_brief_alone_fills_the_window() {
+    let fixture = create_fixture().await;
+    let window = usize::try_from(context_window(&fixture)).expect("window");
+    let ready = assistant_ready(
+        &fixture,
+        json!({"enabled": true, "reserveTokens": 1_000, "keepRecentTokens": 1}),
+    );
+    install_operation(
+        &fixture,
+        &ready,
+        json!({"kind": "run", "promptEntryIds": ["tip"]}),
+        Install::entries(vec![
+            message_entry("question", None, user(&"b".repeat(window * 5))),
+            message_entry("answer", Some("question"), assistant("answer")),
+            message_entry("tip", Some("answer"), user("large prompt")),
+        ]),
+    )
+    .await;
+    fixture
+        .faux
+        .set_responses(vec![failure("prompt exceeds the context window").into()]);
+
+    bounded(run_generation(
+        fixture.lane.as_ref(),
+        &fixture.drive,
+        &decode(&ready),
+    ))
+    .await
+    .expect("generation");
+    assert_eq!(fixture.count("compaction_start"), 0);
+    assert!(
+        fixture
+            .events()
+            .iter()
+            .any(|event| event["type"] == "run_end" && event["status"] == "failed")
+    );
+    assert_eq!(fixture.faux.state().call_count, 1);
+}
+
+#[tokio::test]
 async fn does_not_compact_again_on_usage_measured_before_the_newest_compaction() {
     let fixture = create_fixture().await;
     let window = context_window(&fixture);
@@ -1419,6 +1459,58 @@ async fn publishes_a_hook_compaction_and_terminal_cleanup_atomically_without_ass
     assert_eq!(last["type"], "compaction_end");
     assert_eq!(last["reason"], "manual");
     assert_eq!(last["status"], "completed");
+}
+
+#[tokio::test]
+async fn pins_the_stored_brief_on_a_hook_compaction_entry() {
+    for (retained, pinned) in [("tail", true), ("the brief", false)] {
+        let fixture = create_fixture().await;
+        let deciding = summary_deciding(
+            default_scope(),
+            json!({"taskId": "task", "customInstructions": "focus", "boundary": {"kind": "finish"}}),
+        );
+        install_operation(
+            &fixture,
+            &deciding,
+            json!({"kind": "compaction", "customInstructions": "focus"}),
+            Install::prepared(
+                vec![message_entry("tip", None, user("history"))],
+                compaction_preparation(json!({"firstUserMessage": user("the brief")})),
+            ),
+        )
+        .await;
+        fixture.on_hook(HookName::BeforeCompaction, move |_| {
+            let mut value = compaction_hook("hook summary");
+            value["retainedTail"] = json!([user(retained)]);
+            provide(value)
+        });
+
+        bounded(run_structural_decision(
+            &fixture.lane,
+            &fixture.drive,
+            &deciding_of(decode(&deciding)),
+        ))
+        .await
+        .expect("decision");
+        let state = fixture.lane.state();
+        let entry = fixture
+            .entry(state.tip_id.as_deref().expect("tip"))
+            .await
+            .expect("compaction entry");
+        assert_eq!(entry["type"], "compaction");
+        if pinned {
+            assert_eq!(entry["firstUserMessage"]["role"], "user");
+            assert!(
+                entry["firstUserMessage"].to_string().contains("the brief"),
+                "the stored brief is pinned verbatim: {entry}"
+            );
+        } else {
+            assert!(
+                entry.get("firstUserMessage").is_none(),
+                "a brief the retained tail already holds is not pinned twice"
+            );
+        }
+    }
 }
 
 #[tokio::test]

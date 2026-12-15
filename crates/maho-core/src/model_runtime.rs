@@ -3213,6 +3213,7 @@ mod tests {
                 name: name.into(),
                 blocked_until: None,
                 block_reason: None,
+                refused_grant: false,
                 failure_count: None,
                 lease: None,
                 pinned: false,
@@ -5843,6 +5844,7 @@ mod tests {
                         last_success_at: None,
                         credential_revision: None,
                         lease: None,
+                        refused_grant: false,
                     })
                 })
                 .await

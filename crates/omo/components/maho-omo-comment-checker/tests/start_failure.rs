@@ -221,6 +221,7 @@ async fn two_edits(
     let mut event1 = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "write".into(),
         tool_call_id: "tool-1".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path": "src/a.ts", "content": "x"}),
         content: vec![],
         details: None,
@@ -234,6 +235,7 @@ async fn two_edits(
     let mut event2 = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "edit".into(),
         tool_call_id: "tool-2".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path": "src/other.ts", "edits": []}),
         content: vec![],
         details: None,

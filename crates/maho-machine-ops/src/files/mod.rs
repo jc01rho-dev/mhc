@@ -8,4 +8,5 @@ pub mod grep;
 pub mod local_files;
 pub mod mount_table;
 pub mod path_lock;
+pub mod privacy_protected;
 pub mod realpath_without_open;

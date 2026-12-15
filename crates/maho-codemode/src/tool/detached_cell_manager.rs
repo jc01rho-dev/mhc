@@ -338,6 +338,78 @@ impl EvalDetachedCellManager {
             None => format!("Unknown detached eval cell \"{cell_id}\""),
         }
     }
+}
+
+/// Whether a stop failed because the cell was already gone: `stop` answers with this, not a typed error, and a
+/// Whether a stop failed because the cell was already gone: `stop` answers with this, not a typed error, and a
+/// whole-set stop counts a cell another caller already finished as stopped.
+fn is_unknown_cell(error: &str) -> bool {
+    error.starts_with("Unknown detached eval cell")
+}
+
+impl EvalDetachedCellManager {
+    /// Stops every live detached cell (senpi#7862 `eval_cells.stop_all`): a whole-set `background: "stop"` ends the
+    /// eval cells too, with or without a running turn. Cells that cannot stop are named with their reason.
+    ///
+    /// It re-reads the live set until nothing is left, so a cell started while the call runs is not missed. The
+    /// stops run together (senpi `Promise.allSettled`), so one cell that never settles cannot hold the cells behind
+    /// it. A cell already stopped by another caller counts as stopped, not as an error.
+    pub async fn stop_all(
+        manager: &Arc<Mutex<Self>>,
+        reason: &str,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        /// How many times the live set is re-read before the call answers what it has: a caller that starts a new
+        /// cell on every pass cannot keep this one here forever.
+        const MAX_SNAPSHOTS: usize = 8;
+        let mut stopped = Vec::new();
+        let mut failed = Vec::new();
+        for _ in 0..MAX_SNAPSHOTS {
+            let ids: Vec<String> = manager
+                .lock()
+                .expect("cell manager lock")
+                .live_cells(None, None)
+                .into_iter()
+                .map(|cell| cell.cell_id)
+                .filter(|id| !stopped.contains(id) && !failed.iter().any(|(done, _)| done == id))
+                .collect();
+            if ids.is_empty() {
+                return (stopped, failed);
+            }
+            // senpi `Promise.allSettled`: the stops run together, so a cell that never settles cannot hold the
+            // cells behind it. Each stop is its own task; a panic or cancel is that cell's failure, never the set's.
+            let mut tasks = tokio::task::JoinSet::new();
+            for id in &ids {
+                let manager = Arc::clone(manager);
+                let id = id.clone();
+                let reason = reason.to_owned();
+                tasks.spawn(async move {
+                    let result = Self::stop(&manager, &id, &reason).await;
+                    (id, result)
+                });
+            }
+            while let Some(joined) = tasks.join_next().await {
+                match joined {
+                    Ok((id, Ok(_))) => stopped.push(id),
+                    // Another caller finished this cell first: it is stopped, which is what was asked.
+                    Ok((id, Err(error))) if is_unknown_cell(&error) => stopped.push(id),
+                    Ok((id, Err(error))) => failed.push((id, error)),
+                    // A panicking stop is that cell's failure, named from the set it came from: the tasks that
+                    // joined cleanly are already recorded, so the first cell not yet recorded is the one that died.
+                    Err(error) => {
+                        let next = ids
+                            .iter()
+                            .find(|id| {
+                                !stopped.contains(id) && !failed.iter().any(|(done, _)| done == *id)
+                            })
+                            .cloned()
+                            .unwrap_or_default();
+                        failed.push((next, format!("stop task failed: {error}")));
+                    }
+                }
+            }
+        }
+        (stopped, failed)
+    }
 
     pub async fn stop(
         manager: &Arc<Mutex<Self>>,
@@ -603,4 +675,33 @@ fn closest_cell_id<'a>(cell_id: &str, known: impl Iterator<Item = &'a str>) -> O
         }
     }
     if tied { None } else { best }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// senpi#7862 review 7: a whole-set stop re-reads the live set and answers once it is empty, so a cell another
+    /// caller is already stopping is counted as stopped rather than reported as an error. An empty manager answers
+    /// the empty pair instead of looping, and a second call after it is still empty.
+    #[tokio::test]
+    async fn the_whole_set_stop_answers_once_nothing_is_live_and_again_when_still_empty() {
+        let manager = Arc::new(Mutex::new(EvalDetachedCellManager::new(
+            DetachedCellManagerOptions::default(),
+        )));
+        let (stopped, failed) = EvalDetachedCellManager::stop_all(&manager, "whole set").await;
+        assert!(stopped.is_empty());
+        assert!(failed.is_empty());
+        let (stopped, failed) = EvalDetachedCellManager::stop_all(&manager, "whole set").await;
+        assert!(stopped.is_empty(), "an empty set stays empty");
+        assert!(failed.is_empty());
+    }
+
+    /// A cell that is already gone is stopped, not failed: `stop` answers `Unknown detached eval cell`, and a
+    /// whole-set stop counts that as the stop it asked for (senpi `Promise.allSettled` with a finished cell).
+    #[test]
+    fn a_cell_another_caller_already_finished_counts_as_stopped() {
+        assert!(is_unknown_cell("Unknown detached eval cell \"cell_1\""));
+        assert!(!is_unknown_cell("kernel did not answer"));
+    }
 }

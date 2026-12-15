@@ -872,7 +872,10 @@ fn to_provider_tool_declaration(tool: &Tool) -> Tool {
     }
 }
 
-fn provider_tools(
+/// senpi#2095: a model that accepts an allowed-tools restriction receives every declared tool plus the
+/// callable subset by name; any other model receives the callable tools alone, as before. Admission
+/// estimates read the same selection so they count exactly the schemas the request sends (senpi#3159).
+pub fn provider_tools(
     context: &AgentContext,
     model: Option<&maho_ai::types::Model>,
 ) -> (Option<Vec<Tool>>, Option<Vec<String>>) {
@@ -2991,6 +2994,60 @@ mod provider_context_tests {
         let (tools, active) = provider_tools(&context, Some(&model));
         assert_eq!(tools.expect("active only").len(), 1);
         assert!(active.is_none());
+    }
+
+    #[test]
+    fn inactive_declared_schema_is_counted_only_on_an_allowed_tools_route() {
+        // senpi#3159: projection-only admission reads provider_tools, so the declared-but-inactive
+        // schema is counted exactly on the routes whose request sends it.
+        let mut context = context();
+        let mut declared = context.tools.clone().expect("active tools");
+        let mut inactive = declared[0].clone();
+        inactive.tool.name = "inactive".into();
+        inactive.tool.description = "x".repeat(48_000);
+        declared.push(inactive);
+        context.declared_tools = Some(declared);
+        let allowed_route = |base_url: &str, supports_allowed_tools: bool| {
+            let mut model = crate::agent::default_model();
+            model.base_url = base_url.into();
+            model.compat = Some(
+                serde_json::from_value(
+                    serde_json::json!({"supportsAllowedTools": supports_allowed_tools}),
+                )
+                .expect("compat"),
+            );
+            model
+        };
+
+        // Given: an inactive declared tool, on a model whose request declares it (senpi#2095).
+        let model = allowed_route("https://api.openai.com/v1", true);
+        let (tools, active) = provider_tools(&context, Some(&model));
+        // Then: the admission-facing selection carries the inactive schema, execution names stay callable-only.
+        let names: Vec<&str> = tools
+            .as_deref()
+            .expect("declarations")
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(names, ["current", "inactive"]);
+        assert_eq!(tools.expect("declarations").len(), 2);
+        assert_eq!(active, Some(vec!["current".to_owned()]));
+
+        // Given: the same tools, but a route whose request omits the inactive schema.
+        for model in [
+            allowed_route("https://api.openai.com/v1", false),
+            allowed_route("https://gateway.invalid/v1", true),
+            {
+                let mut model = crate::agent::default_model();
+                model.base_url = "https://api.openai.com/v1".into();
+                model.compat = None;
+                model
+            },
+        ] {
+            let (tools, active) = provider_tools(&context, Some(&model));
+            assert_eq!(tools.expect("active only").len(), 1);
+            assert!(active.is_none());
+        }
     }
 
     fn tool(name: &str) -> Tool {

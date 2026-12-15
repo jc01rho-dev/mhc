@@ -272,18 +272,10 @@ pub fn register_session_hooks(
             Box::pin(async move {
                 let mut service = service.lock().await;
                 service.begin_session()?;
-                // PERF-DIVERGENCE(senpi mcp service): upstream copies every session entry and then
-                // keeps the marker candidates; this visits the entries one at a time and keeps only
-                // the candidates. Same candidates, same restored tools.
+                // senpi#7600: the session folds its history into the promotions it holds and keeps them across
+                // extension generations, so a reload folds only the entries appended since.
                 if service.needs_history_scan()? {
-                    let mut candidates = Vec::new();
-                    ctx.session_manager.for_each_entry(&mut |entry| {
-                        if crate::engine::marker_candidates::may_hold_activation_marker(&entry.data)
-                        {
-                            candidates.push(entry.data);
-                        }
-                    });
-                    service.maybe_rehydrate_from_history(&candidates)?;
+                    service.maybe_rehydrate_from_session_history(ctx.session_manager.as_ref())?;
                 }
                 Ok(maho_ext_api::EventResult::None)
             })
@@ -301,23 +293,17 @@ pub fn register_session_hooks(
         })
     }));
     // `{ mutatesMessages: false }`: the replay only reads the context, so the host may skip the copy.
+    // Replay from the session's fold (senpi#7600): the session keeps promotions across extension generations and
+    // folds only entries appended since the last scan.
     api.on_with_options(
         maho_ext_api::EventKind::Context,
-        std::sync::Arc::new(move |event, _ctx| {
+        std::sync::Arc::new(move |_event, ctx| {
             let service = service.clone();
             Box::pin(async move {
-                if let maho_ext_api::ExtensionEvent::Context { messages, .. } = event {
-                    let mut service = service.lock().await;
-                    if service.needs_history_scan()? {
-                        let messages = messages
-                            .iter()
-                            .map(serde_json::to_value)
-                            .collect::<Result<Vec<_>, _>>()
-                            .map_err(|error| {
-                                maho_ext_api::ExtensionFailure::new(error.to_string())
-                            })?;
-                        service.maybe_rehydrate_from_history(&messages)?;
-                    }
+                let mut service = service.lock().await;
+                if service.needs_history_scan()? {
+                    let _ = service
+                        .maybe_rehydrate_from_session_history(ctx.session_manager.as_ref())?;
                 }
                 Ok(maho_ext_api::EventResult::None)
             })

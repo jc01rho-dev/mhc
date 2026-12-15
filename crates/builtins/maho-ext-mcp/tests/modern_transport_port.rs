@@ -122,6 +122,7 @@ fn transport(
         client_capabilities(),
         protocol_version.unwrap_or(MODERN_PROTOCOL_VERSION).into(),
         None,
+        None,
         Arc::new(|_| {}),
     )
     .unwrap()

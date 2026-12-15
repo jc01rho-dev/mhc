@@ -571,6 +571,48 @@ pub type ReadClassifier =
     Arc<dyn Fn(&Path, &Path) -> Option<CompactReadClassification> + Send + Sync>;
 pub type ExtensionRpcRequestHandler =
     Arc<dyn Fn(JsonValue) -> ExtensionFuture<'static, JsonValue> + Send + Sync>;
+/// How far an observable read's answer reaches (senpi#7107 `ExtensionRpcObserveScope`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionRpcObserveScope {
+    /// The answer is the same from every session of this host, so a read that names no session may ask it.
+    Device,
+    /// The answer depends on the session that gives it, so the read must name that session.
+    Session,
+}
+impl ExtensionRpcObserveScope {
+    /// The wire word (`"device"` / `"session"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Session => "session",
+        }
+    }
+}
+/// The two codes an observable read refuses with (senpi `ObservableReadRefusal`).
+pub const OBSERVABLE_UNKNOWN_REQUEST: &str = "unknown_observable_request";
+pub const OBSERVABLE_AMBIGUOUS_REQUEST: &str = "ambiguous_observable_request";
+/// What `read_extension_state` answers when no loaded session with a bound extension runner can give the read; the
+/// host never loads or reopens a session for it (senpi `extension_runtime_unavailable`).
+pub const EXTENSION_RUNTIME_UNAVAILABLE: &str = "extension_runtime_unavailable";
+/// The typed refusal of `read_extension_state`: a handler that was not registered as observable is refused
+/// exactly like an unknown name, so the read cannot be used to find the handlers only `extension_request`
+/// reaches (senpi#7107). `ambiguous` is a `session`-scoped handler asked without a named session.
+pub fn observable_read_refusal(name: &str, ambiguous: bool) -> ExtensionFailure {
+    let (code, message) = if ambiguous {
+        (
+            OBSERVABLE_AMBIGUOUS_REQUEST,
+            format!("{name} answers for one session; name the session to read it"),
+        )
+    } else {
+        (
+            OBSERVABLE_UNKNOWN_REQUEST,
+            format!("No extension answers {name} as an observable read"),
+        )
+    };
+    let mut failure = ExtensionFailure::new(message);
+    failure.code = Some(code.into());
+    failure
+}
 pub type ProviderStream = Arc<
     dyn Fn(
             &Model,
@@ -799,6 +841,8 @@ pub struct ExtensionFailure {
     pub code: Option<String>,
     /// Original cancellation reason; its native payload preserves identity across clones.
     pub abort_reason: Option<Box<maho_ai::utils::abort::AbortReason>>,
+    /// The user-facing contract (senpi `userFacing`): what happened and what to do, shown instead of the raw message. Boxed: most failures carry none, and this is the `Err` type of the API.
+    pub user_facing: Option<Box<crate::user_facing_error::UserFacingErrorInfo>>,
 }
 impl ExtensionFailure {
     pub fn from_abort_reason(reason: maho_ai::utils::abort::AbortReason) -> Self {
@@ -808,6 +852,7 @@ impl ExtensionFailure {
             class: Some(reason.name.clone()),
             code: None,
             abort_reason: Some(Box::new(reason)),
+            user_facing: None,
         }
     }
 
@@ -818,6 +863,7 @@ impl ExtensionFailure {
             class: None,
             code: None,
             abort_reason: None,
+            user_facing: None,
         }
     }
     /// senpi `errorKind` = `${error.name}/${error.code}`: keep the machine classification (for
@@ -833,6 +879,7 @@ impl ExtensionFailure {
             class,
             code,
             abort_reason: None,
+            user_facing: None,
         }
     }
 }
@@ -869,6 +916,8 @@ pub enum EventKind {
     SessionCompact,
     SessionCompactFailed,
     SessionShutdown,
+    /// `session_stop` (senpi#7084): a full stop, where every owner must end its work for good.
+    SessionStop,
     SessionAbort,
     SessionMoveExport,
     SessionMoveImport,
@@ -909,7 +958,7 @@ pub enum EventKind {
     HeldWakesReleased,
 }
 impl EventKind {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::ProjectTrust,
         Self::ResourcesDiscover,
         Self::SessionStart,
@@ -924,6 +973,7 @@ impl EventKind {
         Self::SessionCompact,
         Self::SessionCompactFailed,
         Self::SessionShutdown,
+        Self::SessionStop,
         Self::SessionAbort,
         Self::SessionMoveExport,
         Self::SessionMoveImport,
@@ -979,6 +1029,7 @@ impl EventKind {
             Self::SessionCompact => "session_compact",
             Self::SessionCompactFailed => "session_compact_failed",
             Self::SessionShutdown => "session_shutdown",
+            Self::SessionStop => "session_stop",
             Self::SessionAbort => "session_abort",
             Self::SessionMoveExport => "session_move_export",
             Self::SessionMoveImport => "session_move_import",
@@ -1131,6 +1182,10 @@ pub struct ResourcesDiscoverResult {
     pub prompt_paths: Vec<ResourceDiscoverEntry>,
     pub theme_paths: Vec<ResourceDiscoverEntry>,
     pub hook_paths: Vec<ResourceDiscoverEntry>,
+    /// Names of the only skills to list, whatever their source (senpi#7777): default roots, packages, the CLI,
+    /// any extension's `skill_paths`. Every list returned narrows the set (their intersection); each reload starts
+    /// from none.
+    pub skill_allow_list: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiscoveredResources {
@@ -1138,7 +1193,33 @@ pub struct DiscoveredResources {
     pub prompt_paths: Vec<DiscoveredResourceEntry>,
     pub theme_paths: Vec<DiscoveredResourceEntry>,
     pub hook_paths: Vec<DiscoveredResourceEntry>,
+    /// The intersection of every `resources_discover` handler's skill allow-list; `None` lists every skill
+    /// (senpi#7777).
+    pub skill_allow_list: Option<Vec<String>>,
 }
+/// A skill allow-list after one more extension returned `next` (senpi `narrowSkillAllowList`, senpi#7777): each list
+/// can only narrow the set, so the result is the intersection with what was there (`next` itself when nothing was).
+pub fn narrow_skill_allow_list(current: Option<&[String]>, next: &[String]) -> Vec<String> {
+    let mut narrowed = Vec::new();
+    match current {
+        None => {
+            for name in next {
+                if !narrowed.contains(name) {
+                    narrowed.push(name.clone());
+                }
+            }
+        }
+        Some(current) => {
+            for name in current {
+                if next.contains(name) && !narrowed.contains(name) {
+                    narrowed.push(name.clone());
+                }
+            }
+        }
+    }
+    narrowed
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Theme {
     pub name: Option<String>,
@@ -1490,6 +1571,19 @@ pub trait SessionManager: ToolSessionManager {
     ) -> JsonValue {
         self.get_entries().iter().fold(initial, &mut *reduce)
     }
+    /// Folds a keyed, memoized fold over the whole history (senpi#7600): the session keeps the state across
+    /// extension generations, so a later replay folds only the entries appended since. `key` addresses the fold's
+    /// state and the fold identity; a host that cannot memoize answers by folding once (no full-history clone).
+    fn reduce_history_memoized(
+        &self,
+        _key: usize,
+        initial: fn() -> JsonValue,
+        add: fn(&mut JsonValue, &JsonValue),
+    ) -> JsonValue {
+        let mut state = initial();
+        self.for_each_entry(&mut |entry| add(&mut state, &entry.data));
+        state
+    }
     fn get_usage_totals(&self) -> Option<JsonValue> {
         None
     }
@@ -1813,6 +1907,10 @@ pub trait ExtensionContextActions: Send + Sync {
     fn get_session_env(&self) -> Option<BTreeMap<String, String>> {
         None
     }
+    /// senpi `getSessionGrants` (senpi#7944): the session's grant policy verbatim; `None` is unrestricted.
+    fn get_session_grants(&self) -> Option<std::collections::BTreeSet<String>> {
+        None
+    }
     /// senpi: the shell environment a kernel child of this session gets, with the kill-guard layer for this
     /// session's own agent dir already applied; `Err` refuses the layer instead of starting unguarded (senpi#7311).
     fn get_kill_guard_session_env(
@@ -1908,6 +2006,32 @@ pub trait ExtensionContextActions: Send + Sync {
     fn is_compacting(&self) -> bool;
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision>;
     fn shutdown(&self);
+    /// senpi `ctx.stopSession()` (senpi#7084): ask every `session_stop` handler to end the work it owns for
+    /// good — a task engine's children, a codemode cell — and hand back what each owner answered. Bounded by
+    /// the `session_shutdown` handler budget; a failing or hung handler is reported in the report.
+    fn stop_session(&self, source: &str) -> ExtensionFuture<'_, SessionStopReport> {
+        let _ = source;
+        Box::pin(async {
+            Err(ExtensionFailure::new(
+                "This session cannot be stopped from an extension",
+            ))
+        })
+    }
+    /// senpi `ctx.reportToolResult()` (senpi#7232): run the session's `tool_result` handlers for work a tool
+    /// already did outside the pipeline. Hosts that cannot reach the dispatch refuse instead of pretending.
+    fn report_tool_result(
+        &self,
+        caller_id: &str,
+        ordinal: u32,
+        report: ReportedToolResult,
+    ) -> ExtensionFuture<'_, ReportedToolResultOutcome> {
+        let _ = (caller_id, ordinal, report);
+        Box::pin(async {
+            Err(ExtensionFailure::new(
+                "This host cannot report a tool result from an extension",
+            ))
+        })
+    }
     fn get_context_usage(&self) -> Option<ContextUsage>;
     fn get_compaction_settings(&self) -> CompactionSettings;
     /// senpi `ctx.getCompactionModel()`: the summarizer model (`compaction.model` override when usable).
@@ -2750,6 +2874,13 @@ impl ExtensionContext {
             None => false,
         })
     }
+    /// senpi `ctx.session.grants` (senpi#7944): the session's grant policy verbatim; `None` is unrestricted.
+    /// A fresh copy on every read, so an extension cannot mutate the session's policy.
+    pub fn session_grants(
+        &self,
+    ) -> Result<Option<std::collections::BTreeSet<String>>, ExtensionFailure> {
+        Ok(self.actions()?.get_session_grants())
+    }
     pub fn get_pause_state(&self) -> Result<JsonValue, ExtensionFailure> {
         Ok(self.actions()?.get_pause_state())
     }
@@ -2876,6 +3007,45 @@ impl ExtensionContext {
     pub fn shutdown(&self) -> Result<(), ExtensionFailure> {
         self.actions()?.shutdown();
         Ok(())
+    }
+    /// senpi `ctx.stopSession()` (senpi#7084): every `session_stop` handler ends the work it owns, and the
+    /// report names each owner's answer. An owner's failure is listed in the report; the call itself fails only when
+    /// this session cannot be stopped from an extension (the host has no stop support, or the session is no longer
+    /// active).
+    pub async fn stop_session(&self, source: &str) -> Result<SessionStopReport, ExtensionFailure> {
+        let report = self.actions()?.stop_session(source).await?;
+        self.actions()?;
+        Ok(report)
+    }
+    /// senpi `ctx.reportToolResult()` (senpi#7232): run the session's `tool_result` handlers for work this call
+    /// already did outside the tool pipeline, for example a file a codemode cell wrote on its own. No tool runs and
+    /// no `tool_call` handler is asked, so nothing is written twice, prompted twice or blocked. The event carries
+    /// the id `<calling id>/reported-<n>` and the calling id as its parent. Never fails for a handler: a handler
+    /// that throws, times out or is interrupted is listed in `failures` while the others still run.
+    pub async fn report_tool_result(
+        &self,
+        caller_id: &str,
+        ordinal: u32,
+        report: ReportedToolResult,
+    ) -> Result<ReportedToolResultOutcome, ExtensionFailure> {
+        let inactive = || {
+            ExtensionFailure::new(
+                "This session is no longer active; its tool result cannot be reported",
+            )
+        };
+        let actions = self.actions().map_err(|_| inactive())?;
+        let result = actions
+            .report_tool_result(caller_id, ordinal, report)
+            .await
+            .map_err(|e| {
+                if self.actions().is_err() {
+                    inactive()
+                } else {
+                    e
+                }
+            })?;
+        self.actions().map_err(|_| inactive())?;
+        Ok(result)
     }
     pub fn get_context_usage(&self) -> Result<Option<ContextUsage>, ExtensionFailure> {
         Ok(self.actions()?.get_context_usage())
@@ -3263,6 +3433,9 @@ pub struct SetActiveToolsOptions {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtensionHandlerOptions {
     pub preview_safe: bool,
+    /// senpi `{ policySafe: true }` (senpi#7944): without the `extensions.prompt` grant, only a policy-safe
+    /// handler's system-prompt change is kept; every handler still runs.
+    pub policy_safe: bool,
     pub mutates_messages: Option<bool>,
     /// Exact tool names a `tool_call` or `tool_result` handler serves (senpi `ToolHookOptions.tools`).
     /// `None` observes every call; calls to other tools skip the handler without building its context or
@@ -3296,6 +3469,10 @@ pub struct ToolCallEventResult {
 #[derive(Clone, Debug)]
 pub struct ToolResultEvent {
     pub tool_call_id: String,
+    /// The call whose result this is when it is not the call itself: a nested `executeTool` result carries the
+    /// calling id (`<calling id>/<n>`), and a reported result carries it too (`<calling id>/reported-<n>`). `None` for
+    /// the result of the call the model issued (senpi#7232).
+    pub parent_tool_call_id: Option<String>,
     pub tool_name: String,
     pub input: JsonValue,
     pub content: Vec<ToolContent>,
@@ -3457,6 +3634,49 @@ pub struct SessionStartEvent {
     /// Whether a human is attending this session (`None` = unknown).
     pub attended: Option<bool>,
 }
+/// What one `session_stop` handler stopped (senpi#7084). Stopping nothing is the default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionStopOwnerAnswer {
+    /// Human-readable lines naming what this owner stopped; the report prints them.
+    pub stopped: Vec<String>,
+    /// Why this owner could not stop something; a non-empty list marks the whole stop as failed.
+    pub failed: Vec<String>,
+}
+
+/// One `session_stop` handler's answer (senpi#7084): what it stopped, or why it could not.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStopOwnerReport {
+    /// The extension path that owns the stopped work.
+    pub owner: String,
+    /// Human-readable lines naming what this owner stopped.
+    pub stopped: Vec<String>,
+    /// Why this owner could not stop something; a non-empty list marks the whole stop as failed.
+    pub failed: Vec<String>,
+}
+
+/// What a full stop stopped, owner by owner (senpi#7084).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SessionStopReport {
+    pub owners: Vec<SessionStopOwnerReport>,
+}
+
+impl SessionStopReport {
+    /// Whether an owner left work it could not stop.
+    pub fn failed(&self) -> bool {
+        self.owners.iter().any(|owner| !owner.failed.is_empty())
+    }
+}
+
+/// `session_stop` (senpi#7084): what one stop asked for and what each owner answered.
+#[derive(Clone, Debug)]
+pub struct SessionStopEvent {
+    /// Who asked: a person through `/stop all`, or the `stop_session` tool.
+    pub source: String,
+    /// Aborts a handler still working when the stop's budget runs out.
+    pub signal: Option<AbortSignal>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionShutdownEvent {
     pub reason: SessionReason,
@@ -3477,12 +3697,16 @@ pub struct ResourcesDiscoverEvent {
 /// Additive: `session_before_compact` is unchanged (senpi#3354).
 #[derive(Clone, Debug)]
 pub struct SessionCompactRequestedEvent {
-    /// Always `"manual"`: only a manual `/compact` asks an owner (senpi#3354).
+    /// `"manual"` for `/compact` and RPC, `"extension"` for an extension's `ctx.compact()` (senpi#3354).
     pub reason: &'static str,
+    /// The compaction request this event serves; `compaction_start` and `compaction_end` carry the same id.
+    pub request_id: String,
     /// Why native preparation produced nothing: `"already-compacted"` or `"too-small"`.
     pub native_outcome: &'static str,
     pub branch_entries: Vec<SessionEntry>,
     pub custom_instructions: Option<String>,
+    /// Aborted when the compaction is aborted or superseded; an owner stops its own summarization on it.
+    pub signal: AbortSignal,
 }
 
 #[derive(Clone, Debug)]
@@ -3552,6 +3776,9 @@ pub enum ExtensionEvent {
         from_extension: bool,
     },
     SessionShutdown(SessionShutdownEvent),
+    /// `session_stop` (senpi#7084): every owner ends its work for good; the answers are the dispatch's
+    /// outcome, not part of the event.
+    SessionStop(SessionStopEvent),
     SessionAbort,
     SessionMoveExport {
         move_id: String,
@@ -3727,6 +3954,7 @@ impl ExtensionEvent {
             Self::SessionCompact(_) => EventKind::SessionCompact,
             Self::SessionCompactFailed { .. } => EventKind::SessionCompactFailed,
             Self::SessionShutdown(_) => EventKind::SessionShutdown,
+            Self::SessionStop(_) => EventKind::SessionStop,
             Self::SessionAbort => EventKind::SessionAbort,
             Self::SessionMoveExport { .. } => EventKind::SessionMoveExport,
             Self::SessionMoveImport { .. } => EventKind::SessionMoveImport,
@@ -3923,6 +4151,10 @@ pub enum EventResult {
         result: Option<maho_tools::bash_executor::BashResult>,
     },
     Input(InputEventResult),
+    /// A `session_stop` handler's answer (senpi#7084): the work it stopped and the part it could not stop
+    /// (`SessionStopOwnerAnswer::failed`, listed under its owner in the report). A handler that stops nothing
+    /// returns `None`; one that errors, hangs or overruns the budget is reported by the host as that owner's failure.
+    SessionStop(SessionStopOwnerAnswer),
 }
 pub type ExtensionHandler = Arc<
     dyn for<'a> Fn(&'a mut ExtensionEvent, &'a ExtensionContext) -> ExtensionFuture<'a, EventResult>
@@ -4608,6 +4840,37 @@ pub trait ExtensionActions: Send + Sync {
     }
 }
 
+/// Work a running tool did outside the tool pipeline, reported as the result of a call that never ran
+/// (senpi#7232).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportedToolResult {
+    /// The tool the result stands for, for example `write`.
+    pub tool_name: String,
+    /// The arguments such a call would have carried; `tool_result` handlers read them as the event's input.
+    pub input: JsonValue,
+    pub content: Vec<ToolContent>,
+    pub details: Option<JsonValue>,
+    pub is_error: bool,
+}
+
+/// One `tool_result` handler that did not complete for a reported result (senpi#7232).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedToolResultFailure {
+    pub extension_path: String,
+    pub error: String,
+}
+
+/// What `report_tool_result` ran and what the handlers answered (senpi#7232).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReportedToolResultOutcome {
+    /// The id the event carried: `<calling id>/reported-<n>`.
+    pub tool_call_id: String,
+    /// What the handlers changed; `None` when none changed anything.
+    pub result: Option<ToolResultEventResult>,
+    /// Handlers that threw, timed out or were interrupted; the others still ran.
+    pub failures: Vec<ReportedToolResultFailure>,
+}
+
 #[derive(Clone, Default)]
 pub struct ExecuteToolOptions {
     pub signal: Option<maho_ai::utils::abort::AbortSignal>,
@@ -5212,6 +5475,10 @@ pub struct LoadedExtension {
     pub native_tool_search_injection_failure_sources: Vec<NativeToolSearchInjectionFailureSource>,
     pub markdown_transformer: Option<MarkdownTransformer>,
     pub rpc_handlers: BTreeMap<String, ExtensionRpcRequestHandler>,
+    /// The handlers registered as observable reads, by name, with the scope they answer over (senpi#7107
+    /// `LoadedExtension.rpcObserveScopes`). A name here is also in `rpc_handlers`: `observe` only widens
+    /// which callers may reach it.
+    pub rpc_observe_scopes: BTreeMap<String, ExtensionRpcObserveScope>,
     pub command_context_handlers: BTreeMap<String, CommandContextHandler>,
     pub command_argument_completions: BTreeMap<String, CommandArgumentCompletions>,
     pub tool_renderers: BTreeMap<String, Arc<dyn std::any::Any + Send + Sync>>,
@@ -5247,6 +5514,7 @@ impl LoadedExtension {
             native_tool_search_injection_failure_sources: Vec::new(),
             markdown_transformer: None,
             rpc_handlers: BTreeMap::new(),
+            rpc_observe_scopes: BTreeMap::new(),
             command_context_handlers: BTreeMap::new(),
             command_argument_completions: BTreeMap::new(),
             tool_renderers: BTreeMap::new(),
@@ -5278,6 +5546,7 @@ struct RuntimeState {
     live_shortcuts: BTreeMap<String, BTreeMap<String, ExtensionShortcut>>,
     live_markdown_transformers: BTreeMap<String, MarkdownTransformer>,
     live_rpc_handlers: BTreeMap<String, BTreeMap<String, ExtensionRpcRequestHandler>>,
+    live_rpc_observe_scopes: BTreeMap<String, BTreeMap<String, ExtensionRpcObserveScope>>,
     live_flags: BTreeMap<String, Vec<ExtensionFlag>>,
     live_tools: BTreeMap<String, Vec<RegisteredTool>>,
     live_mcp_servers: BTreeMap<String, Vec<RegisteredMcpServerDeclaration>>,
@@ -5669,6 +5938,7 @@ impl ExtensionRuntime {
         state.live_shortcuts.clear();
         state.live_markdown_transformers.clear();
         state.live_rpc_handlers.clear();
+        state.live_rpc_observe_scopes.clear();
         state.live_flags.clear();
         state.live_tools.clear();
         state.live_tool_renderers.clear();
@@ -5701,12 +5971,11 @@ impl ExtensionRuntime {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .provider_errors
-                    .push(ExtensionError {
-                        extension_path: path,
-                        event: "register_provider".into(),
-                        error: error.message,
-                        stack: error.stack,
-                    });
+                    .push(ExtensionError::from_failure(
+                        path,
+                        "register_provider",
+                        &error,
+                    ));
             } else {
                 self.state
                     .lock()
@@ -5809,6 +6078,19 @@ impl ExtensionRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .live_rpc_handlers
+            .get(path)
+            .cloned()
+    }
+    /// The observe scopes a live extension published, by handler name (senpi#7107); `None` when the
+    /// extension published no live registrations.
+    pub fn live_rpc_observe_scopes(
+        &self,
+        path: &str,
+    ) -> Option<BTreeMap<String, ExtensionRpcObserveScope>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_rpc_observe_scopes
             .get(path)
             .cloned()
     }
@@ -6388,6 +6670,16 @@ impl ExtensionApi {
         name: &str,
         handler: ExtensionRpcRequestHandler,
     ) -> Result<(), ExtensionFailure> {
+        self.rpc_handle_with_observe(name, handler, None)
+    }
+    /// `pi.rpc.handle(name, handler, { observe })` (senpi#7107): a handler registered with an observe scope
+    /// is also reachable by `read_extension_state`, a session-less read that calls it with no request context.
+    pub fn rpc_handle_with_observe(
+        &mut self,
+        name: &str,
+        handler: ExtensionRpcRequestHandler,
+        observe: Option<ExtensionRpcObserveScope>,
+    ) -> Result<(), ExtensionFailure> {
         self.runtime.assert_active()?;
         let name = name.trim();
         if name.is_empty() {
@@ -6401,6 +6693,11 @@ impl ExtensionApi {
             )));
         }
         self.registered.rpc_handlers.insert(name.into(), handler);
+        if let Some(scope) = observe {
+            self.registered
+                .rpc_observe_scopes
+                .insert(name.into(), scope);
+        }
         if self
             .runtime
             .registration_pending
@@ -6408,14 +6705,23 @@ impl ExtensionApi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_none()
         {
-            self.runtime
+            let mut state = self
+                .runtime
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
                 .live_rpc_handlers
                 .entry(self.registered.identity.path.clone())
                 .or_default()
                 .extend(self.registered.rpc_handlers.clone());
+            // The scopes publish alongside, whether or not this call set one: an earlier observable handler of
+            // this extension must not lose its scope when a later plain `rpc_handle` lands.
+            state
+                .live_rpc_observe_scopes
+                .entry(self.registered.identity.path.clone())
+                .or_default()
+                .extend(self.registered.rpc_observe_scopes.clone());
         }
         Ok(())
     }
@@ -7311,7 +7617,10 @@ pub struct ExtensionError {
     pub extension_path: String,
     pub event: String,
     pub error: String,
+    /// Kept for programmatic listeners and the debug log; hosts never render it (senpi#4990).
     pub stack: Option<String>,
+    /// Present when the failure carried the user-facing contract (see `UserFacingError`).
+    pub user_facing: Option<crate::user_facing_error::UserFacingErrorInfo>,
 }
 
 /// Additional session-owned events from agent-session.ts:312-494. Agent lifecycle events
