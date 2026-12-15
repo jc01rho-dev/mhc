@@ -73,24 +73,16 @@ pub fn register_mcp_prompt_commands(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        let server_present = snapshot
-                            .iter()
-                            .any(|candidate| candidate.server == server.server);
                         let Some((live_server, _)) = live_prompt(&snapshot, &server.server, &name)
                             .map(|(server, prompt)| (server.clone(), prompt.clone()))
                         else {
-                            let message = if server_present {
-                                format!(
+                            ctx.ui.notify(
+                                &format!(
                                     "MCP prompt {name} is no longer offered by {}.",
                                     server.server
-                                )
-                            } else {
-                                format!(
-                                    "MCP prompt {name} is unavailable: server {} is not connected.",
-                                    server.server
-                                )
-                            };
-                            ctx.ui.notify(&message, NotificationType::Warning);
+                                ),
+                                NotificationType::Warning,
+                            );
                             return Ok(());
                         };
                         let server = live_server;
@@ -117,25 +109,17 @@ pub fn register_mcp_prompt_commands(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clone();
-                        let server_present = snapshot
-                            .iter()
-                            .any(|candidate| candidate.server == server.server);
                         let Some((live_server, live_entry)) =
                             live_prompt(&snapshot, &server.server, &name)
                                 .map(|(server, prompt)| (server.clone(), prompt.clone()))
                         else {
-                            let message = if server_present {
-                                format!(
-                                    "MCP prompt {name} is no longer offered by {}.",
-                                    server.server
-                                )
-                            } else {
-                                format!(
+                            ctx.ui.notify(
+                                &format!(
                                     "MCP prompt {name} is unavailable: server {} is not connected.",
                                     server.server
-                                )
-                            };
-                            ctx.ui.notify(&message, NotificationType::Warning);
+                                ),
+                                NotificationType::Warning,
+                            );
                             return Ok(());
                         };
                         let server = live_server;
