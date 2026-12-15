@@ -4,10 +4,12 @@ use super::{
     schema_bridge::{EvalSchemaToolInfo, SchemaError, run_eval_schema},
 };
 use crate::bridge::reserved::{
-    RESERVED_AGENT_TOOL, RESERVED_OUTPUT_TOOL, RESERVED_PACKAGES_INSTALL_TOOL, RESERVED_SCHEMA_TOOL,
+    RESERVED_AGENT_TOOL, RESERVED_OUTPUT_TOOL, RESERVED_PACKAGES_INSTALL_TOOL,
+    RESERVED_SCHEMA_TOOL, RESERVED_SECRET_FILL_TOOL,
 };
 use maho_ext_api::ExecuteToolOptions;
 use serde_json::Value;
+use std::sync::Arc;
 
 pub struct ReservedDispatchContext<'a> {
     pub call_id: &'a str,
@@ -20,7 +22,21 @@ pub struct ReservedDispatchContext<'a> {
     pub emit_status: Option<AgentStatusEmitter>,
     pub agent_bridge: &'a AgentBridge,
     pub environments: Option<&'a dyn crate::bridges::packages_install::PackagesInstallEnvironments>,
+    /// The session's `ctx.resolveSecretForFill` (senpi#7945). The cell route carries it, which is the
+    /// only route that does; a cell an embedding caller starts without it answers `unavailable`.
+    pub resolve_secret_for_fill: Option<SecretFillResolver>,
 }
+
+/// The session's fill-by-reference hook (senpi#7945). The value goes to the calling library only; the
+/// session's scrub already holds it by the time this returns.
+pub type SecretFillResolver = Arc<
+    dyn Fn(
+            maho_ext_api::SecretFillRequest,
+            Option<maho_ext_api::SecretFillSignal>,
+        ) -> maho_ext_api::ExtensionFuture<'static, maho_ext_api::SecretFillResolution>
+        + Send
+        + Sync,
+>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReservedDispatchError {
@@ -47,6 +63,7 @@ pub fn is_reserved_tool_name(name: &str) -> bool {
             | RESERVED_OUTPUT_TOOL
             | RESERVED_SCHEMA_TOOL
             | RESERVED_PACKAGES_INSTALL_TOOL
+            | RESERVED_SECRET_FILL_TOOL
     )
 }
 
@@ -124,6 +141,48 @@ pub async fn run_reserved_tool(
             )
             .await?)
         }
+        RESERVED_SECRET_FILL_TOOL => Ok(serde_json::to_value(
+            run_secret_fill(
+                context.args,
+                context.resolve_secret_for_fill.as_ref(),
+                context.execute_options.signal.clone(),
+            )
+            .await,
+        )?),
         _ => Err(ReservedDispatchError::NotReserved(name.into())),
     }
+}
+
+fn secret_fill_field(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn secret_fill_unavailable() -> maho_ext_api::SecretFillResolution {
+    maho_ext_api::SecretFillResolution::Refused(maho_ext_api::SecretResolutionCode::Resolver(
+        maho_ext_api::SecretResolverCode::Unavailable,
+    ))
+}
+
+/// `runSecretFill` (senpi#7945): resolve a reference for the origin the browser reports. A caller without
+/// the session's hook is answered `unavailable`, never a value.
+async fn run_secret_fill(
+    args: &Value,
+    resolve: Option<&SecretFillResolver>,
+    signal: Option<maho_ext_api::SecretFillSignal>,
+) -> maho_ext_api::SecretFillResolution {
+    let (Some(reference), Some(origin)) = (
+        secret_fill_field(args, "ref"),
+        secret_fill_field(args, "origin"),
+    ) else {
+        return secret_fill_unavailable();
+    };
+    let Some(resolve) = resolve else {
+        return secret_fill_unavailable();
+    };
+    resolve(
+        maho_ext_api::SecretFillRequest { reference, origin },
+        signal,
+    )
+    .await
+    .unwrap_or_else(|_| secret_fill_unavailable())
 }

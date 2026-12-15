@@ -192,6 +192,10 @@ const ENGINE_ANSWERS: &[(&str, Shape)] = &[
                 field("max_out", Shape::Number),
                 field("thinking", BOOL),
                 field("images", BOOL),
+                // senpi#7891 (ledger row 76): whether its provider has configured auth - the models
+                // `engine.models.set`/`set_model` accepts. The listing's own `available` count is not
+                // part of the answer: only the per-model flag crosses the contract.
+                field("available", BOOL),
             ]),
             0,
         ),

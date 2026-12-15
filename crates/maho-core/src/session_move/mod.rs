@@ -4,6 +4,7 @@
 //! whole-file read, a directory walk or a copy (senpi v2026.10.27-2, no-sync move path).
 pub mod bundle;
 pub mod copy;
+pub mod dropped_input_record;
 pub mod export;
 pub mod extension_state;
 pub mod finish;
@@ -12,6 +13,7 @@ pub mod import;
 pub mod import_staging;
 pub mod inline_bundle;
 pub mod landed_file;
+pub mod landing_occupied;
 pub mod landing_target;
 pub mod move_landing;
 pub mod move_ledger;

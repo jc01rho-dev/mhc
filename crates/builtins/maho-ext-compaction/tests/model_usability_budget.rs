@@ -23,6 +23,7 @@ fn project(
         compaction: &default_compaction_settings(),
         include_speculation_lead: None,
         admission: None,
+        kept_first_message_tokens: None,
     })
 }
 #[test]
@@ -80,6 +81,7 @@ fn resume_relaxation_requires_both_reduction_geometries_to_fit() {
         compaction: &settings,
         include_speculation_lead: Some(false),
         admission: Some(ModelUsabilityAdmission::Resume),
+        kept_first_message_tokens: None,
     });
     assert!(p.usable);
     assert_eq!(p.verdict, ModelUsabilityVerdict::FitsAfterCompaction);
@@ -97,6 +99,7 @@ fn disabled_compaction_omits_reserve_and_lead() {
         compaction: &settings,
         include_speculation_lead: None,
         admission: None,
+        kept_first_message_tokens: None,
     });
     assert_eq!(p.compaction_reserve_tokens, 0.);
     assert_eq!(p.speculation_lead_tokens, 0.);
@@ -126,7 +129,7 @@ fn pending_switch_targets_its_own_keep_recent_geometry() {
 #[test]
 fn resume_slice_fits_without_mutating_transcript() {
     let p = project("faux", "small", 64000, 8000, 25000.);
-    let entries:Vec<_>=(0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {None} else {Some(format!("e{}",i-1))},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"x".repeat(6000),"timestamp":i}})).collect();
+    let entries:Vec<_>=(0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {None} else {Some(format!("e{}",i-1))},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":if i==0 {"brief".to_owned()} else {"x".repeat(6000)},"timestamp":i}})).collect();
     let before = entries.clone();
     let slice = maho_ext_compaction::resume_slice::plan_resume_slice(&entries, &p).expect("slice");
     let overhead = p.required_tokens - p.live_context_tokens;
@@ -142,7 +145,12 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
     let path = directory.path().to_str().unwrap();
     let mut session = SessionManager::create(path, Some(path), None);
     for index in 0..20 {
-        session.append_message(json!({"role":"user","content":"x".repeat(6000),"timestamp":index}));
+        let content = if index == 0 {
+            "brief".to_owned()
+        } else {
+            "x".repeat(6000)
+        };
+        session.append_message(json!({"role":"user","content":content,"timestamp":index}));
     }
     session.append_message(json!({"role":"assistant","content":[{"type":"text","text":"recorded"}],"api":"faux-completion","provider":"faux","model":"small","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":20}));
     let file = session.session_file().unwrap().to_owned();
@@ -165,9 +173,13 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
         &restored.entries()[..transcript.len()],
         transcript.as_slice()
     );
-    let measured: u64 = restored
-        .build_context(None)
-        .messages
+    let restored_messages = restored.build_context(None).messages;
+    // The persisted checkpoint pins the first message, and the preview counted that same pin.
+    assert!(restored_messages.iter().any(|message| {
+        message.get("role").and_then(serde_json::Value::as_str) == Some("user")
+            && message.get("content").and_then(serde_json::Value::as_str) == Some("brief")
+    }));
+    let measured: u64 = restored_messages
         .iter()
         .map(maho_core::compaction::compaction::estimate_tokens)
         .sum();
@@ -180,4 +192,49 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
         restored.entries().last().unwrap()["firstKeptEntryId"],
         plan.first_kept_entry_id
     );
+}
+
+fn project_kept(window: u64, max: u64, live: f64, kept: f64) -> ModelUsabilityBudgetProjection {
+    project_model_usability_budget(ModelUsabilityBudgetInput {
+        model: &model("faux", "kept", window, max),
+        system_prompt: "You are a coding agent operating on a fixed session budget.",
+        tools: &tools(),
+        live_context_tokens: Some(live),
+        compaction: &default_compaction_settings(),
+        include_speculation_lead: Some(false),
+        admission: Some(ModelUsabilityAdmission::Switch),
+        kept_first_message_tokens: Some(kept),
+    })
+}
+
+#[test]
+fn kept_first_message_floors_the_requirement_before_fits_now() {
+    let p = project_kept(272_000, 32_000, 200_000.0, 400_000.0);
+    assert!(!p.usable);
+    assert_eq!(p.verdict, ModelUsabilityVerdict::Impossible);
+    assert!(p.kept_first_message_outgrows_window);
+    assert!(p.required_tokens > p.context_window);
+    assert_eq!(p.shortfall_tokens, p.required_tokens - p.context_window);
+    let plain = project_kept(272_000, 32_000, 100_000.0, 0.0);
+    assert!(plain.usable);
+    assert_eq!(plain.verdict, ModelUsabilityVerdict::FitsNow);
+}
+
+#[test]
+fn kept_first_message_blocks_fits_after_compaction_only_when_it_outgrows_the_window() {
+    let p = project_kept(272_000, 32_000, 900_000.0, 400_000.0);
+    assert_eq!(p.verdict, ModelUsabilityVerdict::Impossible);
+    assert!(p.kept_first_message_outgrows_window);
+    assert!(p.post_compaction_required_tokens <= p.context_window);
+    let small = project_kept(272_000, 32_000, 900_000.0, 10.0);
+    assert_eq!(small.verdict, ModelUsabilityVerdict::FitsAfterCompaction);
+    assert!(!small.kept_first_message_outgrows_window);
+}
+
+#[test]
+fn kept_first_message_refusal_names_the_kept_message() {
+    let p = project_kept(272_000, 32_000, 200_000.0, 400_000.0);
+    let message = ModelUsabilityBudgetError { projection: p }.to_string();
+    assert!(message.contains("first user message"));
+    assert!(message.contains("cannot switch"));
 }

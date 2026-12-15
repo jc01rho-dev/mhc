@@ -1,0 +1,582 @@
+//! senpi#8057 and senpi#8061 (ledger rows 49 and 51), ported from `test/rpc-handoff-activity.test.ts`
+//! ("does not park while an acknowledged prompt is still in its preflight"),
+//! `test/suite/regressions/8061-admission-stall-abandon.test.ts` ("answers a failure and never starts the
+//! prompt when %s stalls past the handoff grace") and `8061-acked-prompt-handoff.test.ts` (the
+//! acknowledged prompt either lands in the successor's transcript or fails explicitly across a handoff).
+//!
+//! NATIVE-DIVERGENCE(senpi#8057): senpi answers `queued` before the preflight runs the turn, so its drain can
+//! only see the still-owed prompt through `binding.pendingPrompts`. The fork answers `started` after the
+//! preflight, so its `prompt` request is still in flight here as well; the session's preflight registry
+//! (`prompt_preflights`) is what both drains consult, so the stated contract is the same while the prompt
+//! request itself is additionally still outstanding in the fork.
+//!
+//! The drain-side contract these tests assert: the session is kept while the prompt is unanswered; the prompt
+//! either runs here (its message in the transcript) or is abandoned with `handoff_preflight_expired` once the
+//! grace passed (nothing of it recorded); the session is handed over only after that.
+
+use maho_rpc::multi_session_host::HostCore;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The in-process host of `multi_session_host`'s own tests: faux provider, one scripted response whose turn
+/// waits on `gate`, and a persisted manager at every open's `sessionPath`.
+fn gated_core(
+    dir: &std::path::Path,
+) -> (
+    Arc<HostCore>,
+    tokio::sync::watch::Sender<bool>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (gate, gate_rx) = tokio::sync::watch::channel(false);
+    let (calls_tx, calls) = tokio::sync::mpsc::unbounded_channel();
+    let cwd = dir.to_string_lossy().into_owned();
+    let factory_cwd = cwd.clone();
+    let create_runtime: maho_rpc::multi_session_host::HostRuntimeFactory = std::sync::Arc::new(
+        move |profile: maho_rpc::session_registry::RpcSessionLaunchProfile| {
+            let cwd = factory_cwd.clone();
+            let session_path = profile.session_path;
+            let gate_rx = gate_rx.clone();
+            let calls_tx = calls_tx.clone();
+            Box::pin(async move {
+                use maho_ai::providers::faux::{
+                    FauxAssistantMessageOptions, FauxTokenSize, RegisterFauxProviderOptions,
+                    faux_assistant_message, faux_provider,
+                };
+                use maho_core::settings_manager::{InMemorySettingsStorage, SettingsManager};
+                let provider = faux_provider(RegisterFauxProviderOptions {
+                    api: Some("faux".to_owned()),
+                    token_size: Some(FauxTokenSize {
+                        min: Some(1),
+                        max: Some(1),
+                    }),
+                    scheduler_hook: Some(std::sync::Arc::new(move || {
+                        let _ = calls_tx.send(());
+                        let mut gate = gate_rx.clone();
+                        Box::pin(async move {
+                            while !*gate.borrow_and_update() {
+                                if gate.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                    })),
+                    ..Default::default()
+                })
+                .map_err(|error| error.to_string())?;
+                let model = provider
+                    .get_model(Some("faux-1"))
+                    .ok_or("the faux provider registers faux-1")?;
+                provider.set_responses(vec![
+                    faux_assistant_message("done", FauxAssistantMessageOptions::default()).into(),
+                ]);
+                let credentials =
+                    maho_core::auth_storage::AuthStorage::in_memory(Default::default());
+                credentials.set(
+                    &model.provider,
+                    Some(json!({"type":"api_key","key":"faux-test"})),
+                )?;
+                let dir = std::path::PathBuf::from(&cwd);
+                let mut models = maho_core::model_runtime::ModelRuntime::create_sync(
+                    maho_core::model_runtime::CreateModelRuntimeOptions {
+                        models_path: Some(dir.join("models.json")),
+                        auth_path: Some(dir.join("auth.json")),
+                        credentials: Some(Arc::new(credentials)),
+                        providers: Some(vec![provider.provider.clone()]),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+                models.register_provider(
+                    &model.provider,
+                    maho_core::provider_composer::ProviderConfigInput {
+                        config: maho_core::model_config_schema::ModelsJsonProvider {
+                            api_key: Some("faux-test".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )?;
+                let session = maho_core::sdk::create_agent_session(
+                    maho_core::sdk::CreateAgentSessionOptions {
+                        cwd: Some(cwd.clone()),
+                        agent_dir: Some(cwd.clone()),
+                        model_runtime: Some(models),
+                        model: Some(model),
+                        session_manager: Some(match session_path.as_deref() {
+                            Some(path) => maho_core::session_manager::SessionManager::open(
+                                path,
+                                None,
+                                Some(cwd.as_str()),
+                                None,
+                            )?,
+                            None => maho_core::session_manager::SessionManager::in_memory(
+                                &cwd, None, None,
+                            ),
+                        }),
+                        settings_manager: Some(SettingsManager::from_storage(
+                            Box::new(InMemorySettingsStorage::default()),
+                            false,
+                        )),
+                        no_tools: Some(maho_core::sdk::NoToolsMode::All),
+                        auto_title_sessions: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?
+                .session;
+                let registry = session.model_registry().clone();
+                let services = maho_core::agent_session_services::AgentSessionServices {
+                    cwd: cwd.clone(),
+                    agent_dir: cwd,
+                    auth_storage: std::sync::Arc::clone(&registry.auth_storage),
+                    model_registry: registry,
+                    settings_manager: SettingsManager::from_storage(
+                        Box::new(InMemorySettingsStorage::default()),
+                        false,
+                    ),
+                    diagnostics: vec![],
+                };
+                Ok(maho_core::agent_session_runtime::AgentSessionRuntime::new(
+                    session,
+                    services,
+                    vec![],
+                    None,
+                    None,
+                ))
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Result<
+                                    maho_core::agent_session_runtime::AgentSessionRuntime,
+                                    String,
+                                >,
+                            > + Send,
+                    >,
+                >
+        },
+    );
+    let writer = std::sync::Arc::new(maho_rpc::session_event_writer::SessionWriterActor::new(
+        tokio::io::sink(),
+    ));
+    let core = std::sync::Arc::new(HostCore::new(
+        maho_rpc::multi_session_host::HostCoreOptions {
+            agent_dir: dir.to_path_buf(),
+            cwd,
+            create_runtime,
+            capabilities: Vec::new(),
+            close_grace_ms: 10_000,
+            on_telemetry_containment_lost: None,
+        },
+        writer,
+    ));
+    (core, gate, calls)
+}
+
+/// Whether this host still holds the session loaded (the registry is the host's own open-session set).
+async fn loaded(core: &HostCore, session_id: &str) -> bool {
+    core.registry.lock().await.get(session_id).is_some()
+}
+
+fn peer(core: &HostCore, id: &str) -> tokio::io::BufReader<tokio::io::DuplexStream> {
+    let (write, read) = tokio::io::duplex(64 * 1024);
+    core.register_connection(
+        id,
+        maho_rpc::socket_event_fanout::SocketEventSinkActor::new(
+            write,
+            4096,
+            30_000,
+            core.blocked.clone(),
+            |error| panic!("{error}"),
+        ),
+    );
+    tokio::io::BufReader::new(read)
+}
+
+async fn next(reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>) -> Value {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        reader.read_line(&mut line),
+    )
+    .await
+    .expect("a record within the bound")
+    .expect("the connection stays open");
+    serde_json::from_str(&line).expect("a JSONL record")
+}
+
+async fn reply_to(reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>, id: &str) -> Value {
+    loop {
+        let record = next(reader).await;
+        if record["id"] == id {
+            return record;
+        }
+    }
+}
+
+/// The `user` texts of the transcript at `path`, read back from disk: what a successor would reopen.
+fn user_texts(path: &std::path::Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut texts = Vec::new();
+    for line in raw.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let message = &record["message"];
+        if message["role"] != "user" {
+            continue;
+        }
+        match &message["content"] {
+            Value::String(text) => texts.push(text.clone()),
+            Value::Array(blocks) => {
+                for block in blocks {
+                    if let Some(text) = block["text"].as_str() {
+                        texts.push(text.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    texts
+}
+
+async fn open_session(
+    core: &Arc<HostCore>,
+    reader: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+    path: &std::path::Path,
+) -> String {
+    let cwd = path
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    core.handle(
+        Some("c"),
+        &json!({
+            "id": "o",
+            "type": "open_session",
+            "cwd": cwd,
+            "sessionPath": path.to_string_lossy().into_owned(),
+        })
+        .to_string(),
+    )
+    .await
+    .expect("handle");
+    reply_to(reader, "o").await["data"]["sessionId"]
+        .as_str()
+        .expect("opened")
+        .to_owned()
+}
+
+/// A UI that answers nothing: the hold below only blocks, it never dialogs.
+struct NoopUi;
+impl maho_ext_api::ExtensionUi for NoopUi {
+    fn select<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn confirm<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn input<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: maho_ext_api::ExtensionUiDialogOptions,
+    ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn notify(&self, _: &str, _: maho_ext_api::NotificationType) {}
+    fn set_status(&self, _: &str, _: Option<&str>) {}
+    fn set_widget(
+        &self,
+        _: &str,
+        _: Option<maho_ext_api::WidgetContent>,
+        _: maho_ext_api::ExtensionWidgetOptions,
+    ) {
+    }
+    fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+    fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+    fn set_title(&self, _: &str) {}
+    fn paste_to_editor(&self, _: &str) {}
+    fn set_editor_text(&self, _: &str) {}
+    fn get_editor_text(&self) -> String {
+        String::new()
+    }
+    fn custom(
+        &self,
+        _: maho_ext_api::ComponentFactory,
+        _: maho_ext_api::CustomUiOptions,
+    ) -> maho_ext_api::ExtensionFuture<'_, Value> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+    fn theme(&self) -> maho_ext_api::Theme {
+        Default::default()
+    }
+}
+
+/// The held preflight: a `before_agent_start` handler that announces `entered` and then waits on `gate` —
+/// senpi's `startPreflightHold` HTTP hold, as a native extension.
+struct Hold {
+    entered: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Notify>,
+}
+impl maho_ext_api::Extension for Hold {
+    fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
+        let entered = Arc::clone(&self.entered);
+        let gate = Arc::clone(&self.gate);
+        api.on(
+            maho_ext_api::EventKind::BeforeAgentStart,
+            Arc::new(move |_event, _| {
+                let entered = Arc::clone(&entered);
+                let gate = Arc::clone(&gate);
+                Box::pin(async move {
+                    entered.notify_one();
+                    gate.notified().await;
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            }),
+        );
+    }
+}
+
+/// Installs the held preflight on the session behind `handle`.
+async fn install_hold(
+    core: &Arc<HostCore>,
+    handle: &str,
+    extension: Box<dyn maho_ext_api::Extension>,
+) {
+    let session = {
+        let registry = core.registry.lock().await;
+        let entry = registry.get(handle).expect("open session");
+        let runtime = entry.runtime.as_ref().expect("live runtime");
+        runtime.session().clone()
+    };
+    let context = session.extension_context(Arc::new(NoopUi));
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::from_static(
+            vec![extension],
+            context,
+        ))
+        .await;
+}
+
+fn hold() -> (
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+    Box<dyn maho_ext_api::Extension>,
+) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    (
+        Arc::clone(&entered),
+        Arc::clone(&gate),
+        Box::new(Hold { entered, gate }) as Box<dyn maho_ext_api::Extension>,
+    )
+}
+
+/// senpi#8061 (the fail arm): a prompt whose preflight outlives the handoff grace is cancelled before its
+/// turn starts, answered `handoff_preflight_expired`, and its session handed over unrecorded.
+#[tokio::test]
+async fn a_prompt_whose_preflight_outlives_the_grace_is_failed_and_never_started() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, _gate, _calls) = gated_core(temp.path());
+    let mut client = peer(&core, "c");
+    let session_path = temp.path().join("acked.jsonl");
+    let session_id = open_session(&core, &mut client, &session_path).await;
+
+    let (entered, hold_gate, hold) = hold();
+    install_hold(&core, &session_id, hold).await;
+
+    let core_for_prompt = Arc::clone(&core);
+    let session_for_prompt = session_id.clone();
+    let prompt = tokio::spawn(async move {
+        core_for_prompt
+            .handle(
+                Some("c"),
+                &json!({
+                    "id": "prompt",
+                    "type": "prompt",
+                    "sessionId": session_for_prompt,
+                    "message": "held across the handoff",
+                })
+                .to_string(),
+            )
+            .await
+    });
+    // The preflight is registered (and held in its hung step) before the drain starts: the witness is the
+    // extension's own entry, subscribed before the prompt was sent.
+    tokio::time::timeout(BOUND, entered.notified())
+        .await
+        .expect("the preflight reached its held step");
+    // A zero grace: the drain's first pass already abandons the still-held preflight.
+    core.begin_drain_with_grace(0.).await;
+    let failure = reply_to(&mut client, "prompt").await;
+    assert_eq!(failure["success"], false, "{failure}");
+    assert_eq!(
+        failure["errorCode"].as_str(),
+        Some("handoff_preflight_expired"),
+        "{failure}"
+    );
+    // The prompt itself settled: the abandoned preflight was answered once, and nothing answers it again.
+    tokio::time::timeout(BOUND, prompt)
+        .await
+        .expect("the abandoned prompt settled")
+        .expect("join")
+        .expect("the abandoned prompt's dispatch ends without a second answer");
+    hold_gate.notify_one();
+
+    // The session parks on a later pass, and nothing of the prompt is in the transcript.
+    for _ in 0..100 {
+        if !loaded(&core, &session_id).await {
+            break;
+        }
+        core.drain_sweep().await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !loaded(&core, &session_id).await,
+        "the session is handed over"
+    );
+    assert!(
+        user_texts(&session_path)
+            .iter()
+            .all(|text| text != "held across the handoff"),
+        "nothing of the abandoned prompt was recorded"
+    );
+}
+
+/// senpi#8057 (the land arm): while the acknowledged prompt's preflight is held, the drain keeps the
+/// session; once released the prompt runs here as this generation's last turn — its message in the
+/// transcript — and only then does the session park.
+#[tokio::test]
+async fn a_drain_keeps_a_session_whose_acknowledged_prompt_is_still_in_preflight() {
+    let temp = tempfile::tempdir().unwrap();
+    let (core, gate, _calls) = gated_core(temp.path());
+    let mut client = peer(&core, "c");
+    let session_path = temp.path().join("prompt.jsonl");
+    let session_id = open_session(&core, &mut client, &session_path).await;
+
+    let (entered, hold_gate, hold) = hold();
+    install_hold(&core, &session_id, hold).await;
+
+    let core_for_prompt = Arc::clone(&core);
+    let session_for_prompt = session_id.clone();
+    let prompt = tokio::spawn(async move {
+        core_for_prompt
+            .handle(
+                Some("c"),
+                &json!({
+                    "id": "p",
+                    "type": "prompt",
+                    "sessionId": session_for_prompt,
+                    "message": "hi",
+                })
+                .to_string(),
+            )
+            .await
+    });
+    tokio::time::timeout(BOUND, entered.notified())
+        .await
+        .expect("the preflight reached its held step");
+
+    core.begin_drain_with_grace(600_000.).await;
+    assert!(
+        !core.drain_sweep().await,
+        "the drain waits on the open preflight"
+    );
+    assert!(
+        loaded(&core, &session_id).await,
+        "the session is still held"
+    );
+    {
+        let registry = core.registry.lock().await;
+        assert_eq!(
+            registry.get(&session_id).map(|entry| entry.close.state),
+            Some(maho_rpc::session_registry::RpcSessionState::Open),
+            "an acknowledged, unstarted prompt is never dropped by the park"
+        );
+    }
+
+    hold_gate.notify_one();
+    gate.send(true).unwrap();
+    let answer = reply_to(&mut client, "p").await;
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(
+        answer["data"]["disposition"].as_str(),
+        Some("started"),
+        "the released prompt ran here: {answer}"
+    );
+    tokio::time::timeout(BOUND, prompt)
+        .await
+        .expect("the released prompt settled")
+        .expect("join")
+        .expect("handle");
+    assert!(
+        user_texts(&session_path).iter().any(|text| text == "hi"),
+        "the released prompt's message reached the transcript: {:?}",
+        user_texts(&session_path)
+    );
+
+    for _ in 0..100 {
+        if !loaded(&core, &session_id).await {
+            break;
+        }
+        core.drain_sweep().await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !loaded(&core, &session_id).await,
+        "the settled session parks"
+    );
+}
+
+/// The abandonment wire shape at the registry the drain drives, without a host (senpi#8061's
+/// `PromptPreflights` contract): answered exactly once, with `handoff_preflight_expired`.
+#[test]
+fn an_abandoned_preflight_answers_once_with_its_error_code() {
+    use maho_rpc::prompt_preflights::{
+        PreflightCancel, PromptPreflights, preflight_abandoned_response,
+    };
+    let preflights = Arc::new(PromptPreflights::default());
+    let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = Arc::clone(&answers);
+    let cancel = Arc::new(PreflightCancel::default());
+    let cancellation = Arc::clone(&cancel);
+    let ticket = preflights.track(move || {
+        cancellation.abort();
+        if let Ok(mut locked) = observed.lock() {
+            locked.push(preflight_abandoned_response(Some("prompt"), Some("rpc-1")));
+        }
+    });
+    assert_eq!(preflights.open_count(), 1);
+    preflights.abandon_all();
+    ticket.settle();
+    preflights.abandon_all();
+    assert!(cancel.signal().aborted(), "the preflight was cancelled");
+    let answers = answers.lock().unwrap();
+    assert_eq!(
+        answers.len(),
+        1,
+        "an abandoned preflight was answered exactly once"
+    );
+    assert_eq!(answers[0]["errorCode"], "handoff_preflight_expired");
+    assert_eq!(answers[0]["success"], false);
+    assert_eq!(answers[0]["id"], "prompt");
+    assert_eq!(answers[0]["sessionId"], "rpc-1");
+}

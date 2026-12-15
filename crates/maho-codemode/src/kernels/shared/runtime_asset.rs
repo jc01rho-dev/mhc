@@ -313,6 +313,13 @@ const EMBEDDED_RUNTIME_ASSETS: &[(&str, &str)] = &[
         )),
     ),
     (
+        "kernels/js/worker-secret-fill.js",
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/kernels/js/worker-secret-fill.js"
+        )),
+    ),
+    (
         "kernels/js/worker-runtime.js",
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -496,6 +503,8 @@ mod tests {
             );
         }
         assert!(root.join("kernels/js/worker-core.js").is_file());
+        // worker-core.js imports this sibling, so a missing one breaks every JS kernel at load.
+        assert!(root.join("kernels/js/worker-secret-fill.js").is_file());
         assert_eq!(
             extract_embedded_runtime_assets(base.path()).expect("re-extract"),
             root

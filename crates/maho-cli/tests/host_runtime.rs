@@ -1092,6 +1092,12 @@ mod supervisor_policy {
     /// Root of the isolated fixture a probe runs in; set only by [`run_isolated`].
     const PROBE_ROOT_ENV: &str = "MAHO_HOST_RUNTIME_PROBE_ROOT";
 
+    /// Stack the probe's test thread gets. The mount chain in a policy probe runs close to the
+    /// default test-thread stack, so a small change elsewhere in the tree tips it into a stack
+    /// overflow; the assertion is unchanged, the child just gets room.
+    const PROBE_STACK_ENV: &str = "RUST_MIN_STACK";
+    const PROBE_STACK_BYTES: &str = "16777216";
+
     /// The mount reads the process env and cwd (HOME, `~/.omo` config, the memory root, agent dir), so
     /// each policy probe runs as an `#[ignore]` test of this binary in a child process with a cleared
     /// environment, an isolated HOME whose `~/.omo/omo.json` pins memory on, and the fixture project as
@@ -1132,6 +1138,7 @@ mod supervisor_policy {
             .env("HOME", &home)
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env(PROBE_ROOT_ENV, dir.path())
+            .env(PROBE_STACK_ENV, PROBE_STACK_BYTES)
             .current_dir(dir.path().join("project"));
         if cfg!(windows) {
             // Windows resolves the home and temp directories from these, not HOME; a child process
@@ -2591,6 +2598,76 @@ async fn a_persona_text_survives_a_replacement_and_an_sdk_create() {
             .contains("SDK-FILE-CONTENT-MUST-NOT-APPEAR")
     );
     created.session.dispose().await;
+}
+
+/// senpi#7944 review HIGH 2: `open_session.persona.grants` is in force before the session's resources load, and the
+/// policy follows the session through an in-place replacement (`new_session`).
+#[tokio::test]
+async fn a_persona_grant_policy_is_in_force_at_open_and_through_a_replacement() {
+    use maho_rpc::session_persona::SessionPersona;
+    let (dir, _provider, runtime, _settings) = scoped_fixture();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    std::fs::write(dir.path().join("AGENTS.md"), "PERSONA-GRANTS-CONTEXT").expect("context file");
+    let config = CliRuntimeConfiguration {
+        cwd: cwd.clone(),
+        agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+        session_dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        app_mode: AppMode::Rpc,
+        ..Default::default()
+    };
+    let factory = maho_cli::cli::host_runtime::host_runtime_factory(config, runtime);
+    let open =
+        |persona: Option<SessionPersona>| maho_rpc::session_registry::RpcSessionLaunchProfile {
+            runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                cwd: cwd.clone(),
+                creation_model: Some(("faux".into(), "qa-beta".into())),
+                ..Default::default()
+            },
+            persona,
+            ..Default::default()
+        };
+    let control = factory(open(None)).await.expect("unrestricted runtime");
+    assert_eq!(control.session().session_grants(), None);
+    assert!(
+        control
+            .session()
+            .system_prompt()
+            .contains("PERSONA-GRANTS-CONTEXT")
+    );
+    control.dispose().await;
+
+    let mut granted = factory(open(Some(SessionPersona {
+        grants: Some(vec!["skills".into()]),
+        ..Default::default()
+    })))
+    .await
+    .expect("runtime under grants");
+    let policy = Some(std::collections::BTreeSet::from(["skills".to_owned()]));
+    assert_eq!(granted.session().session_grants(), policy);
+    assert!(granted.session().project_context_files().is_empty());
+    assert!(
+        !granted
+            .session()
+            .system_prompt()
+            .contains("PERSONA-GRANTS-CONTEXT")
+    );
+    granted
+        .new_session(maho_ext_api::NewSessionOptions::default())
+        .await
+        .expect("new session");
+    assert_eq!(
+        granted.session().session_grants(),
+        policy,
+        "the policy follows the session through the replacement"
+    );
+    assert!(granted.session().project_context_files().is_empty());
+    assert!(
+        !granted
+            .session()
+            .system_prompt()
+            .contains("PERSONA-GRANTS-CONTEXT")
+    );
+    granted.dispose().await;
 }
 
 /// Review LOW 5: reopening a persona file that names no persona restores its literal instructions into the system

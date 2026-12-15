@@ -37,6 +37,7 @@ async fn apply_patch_checks_each_changed_file() -> Result<(), Box<dyn std::error
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "apply_patch".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"patchText":"*** Begin Patch\n*** Update File: a.rs\n@@\n-old\n+new\n*** Update File: b.rs\n@@\n-before\n+after\n*** End Patch"}),
         content: vec![],
         details: None,
@@ -101,6 +102,7 @@ async fn injected_hook_preserves_metadata_status_and_original_content()
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "write".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":"dir/../file.rs","content":"// hello"}),
         content: vec![ToolContent::text("original")],
         details: Some(serde_json::json!({"retained":true})),
@@ -158,6 +160,7 @@ async fn clean_result_has_no_feedback_patch() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "edit".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":"file"}),
         content: vec![ToolContent::text("edited")],
         details: None,
@@ -201,6 +204,7 @@ async fn absent_binary_cached_for_session() {
         let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
             tool_name: "edit".into(),
             tool_call_id: "id".into(),
+            parent_tool_call_id: None,
             input: serde_json::json!({"path":path}),
             content: vec![],
             details: None,
@@ -240,6 +244,7 @@ async fn non_mutations_and_missing_path_do_not_resolve() {
         let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
             tool_name: name.into(),
             tool_call_id: "id".into(),
+            parent_tool_call_id: None,
             input,
             content: vec![],
             details: None,
@@ -273,6 +278,7 @@ async fn failed_mutation_does_not_resolve_binary() {
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "write".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":"file"}),
         content: vec![],
         details: None,
@@ -315,6 +321,7 @@ async fn feedback_once_per_normalized_path_and_reset_per_turn()
         let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
             tool_name: "write".into(),
             tool_call_id: "id".into(),
+            parent_tool_call_id: None,
             input: serde_json::json!({"path":path,"content":"// comment"}),
             content: vec![ToolContent::text("original")],
             details: None,
@@ -332,6 +339,7 @@ async fn feedback_once_per_normalized_path_and_reset_per_turn()
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "write".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path":"file.rs","content":"// comment"}),
         content: vec![],
         details: None,
@@ -372,6 +380,7 @@ async fn unresolvable_binary_logs_inert_notice_once_and_never_runs()
         let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
             tool_name: "edit".into(),
             tool_call_id: id.into(),
+            parent_tool_call_id: None,
             input: serde_json::json!({"path": path, "edits": []}),
             content: vec![],
             details: None,
@@ -423,6 +432,7 @@ async fn non_mutation_tool_result_reports_no_live_status() -> Result<(), Box<dyn
     let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
         tool_name: "bash".into(),
         tool_call_id: "id".into(),
+        parent_tool_call_id: None,
         input: serde_json::json!({"path": "src/file.ts"}),
         content: vec![],
         details: None,

@@ -5,6 +5,7 @@
 
 pub mod branch_summarization;
 pub mod compaction;
+pub mod session_brief;
 pub mod utils;
 
 #[cfg(test)]

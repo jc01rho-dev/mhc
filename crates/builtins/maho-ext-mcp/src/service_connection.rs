@@ -13,6 +13,9 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+/// A handle to one session's connection: every field is shared, so a clone names the same connection and is
+/// compared by `Arc::ptr_eq` to tell whether a re-key replaced it (upstream `#connectionForName`).
+#[derive(Clone)]
 pub struct McpSessionConnection {
     pub entry: Arc<tokio::sync::Mutex<McpConnectionEntry>>,
     pub lifecycle: Option<Arc<McpConnectionLifecycle>>,
@@ -200,6 +203,7 @@ fn create_session_connection(
         list_changed_tasks: Vec::new(),
         dispatch_owner: maho_ext_api::ToolDispatchOwner::new(),
         list_changed_coalescer: None,
+        state_forwarder: None,
     }));
     if let Some(authority) = crate::project_skill_policy::get_project_mcp_authority(&config) {
         let weak = Arc::downgrade(&connection);
@@ -309,6 +313,12 @@ fn create_session_connection(
         credentials_current: Arc::new(|| true),
     })
 }
+impl McpSessionConnection {
+    /// Upstream `entry.isCurrent`: the credential identity this connection was admitted under is still the live one.
+    pub fn credentials_current(&self) -> bool {
+        (self.credentials_current)()
+    }
+}
 pub async fn dispose_entry_connection(
     entry: &McpSessionConnection,
     registry: &HostMcpRegistry,
@@ -318,6 +328,9 @@ pub async fn dispose_entry_connection(
         let mut entry = entry.entry.lock().await;
         for task in entry.list_changed_tasks.drain(..) {
             task.abort();
+        }
+        if let Some(forwarder) = entry.state_forwarder.take() {
+            forwarder.abort();
         }
         if let Some(coalescer) = entry.list_changed_coalescer.take() {
             coalescer.dispose();

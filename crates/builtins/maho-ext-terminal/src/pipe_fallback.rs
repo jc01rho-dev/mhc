@@ -80,6 +80,16 @@ impl PipeFallbackSession {
         options: &PtySessionOptions,
         on_chunk: impl FnMut(&[u8]) + Send + 'static,
     ) -> PtyResult<Self> {
+        Self::start_with_timeout_descendants(options, on_chunk, None)
+    }
+
+    pub(crate) fn start_with_timeout_descendants(
+        options: &PtySessionOptions,
+        on_chunk: impl FnMut(&[u8]) + Send + 'static,
+        signalled_descendants: Option<
+            Arc<Mutex<Option<crate::process_descendants::DescendantSnapshot>>>,
+        >,
+    ) -> PtyResult<Self> {
         if options.timeout.is_some_and(|timeout| timeout.is_zero()) {
             return Err(PtyError::from(std::io::Error::other(
                 "Invalid timeoutMs: must be a finite positive number",
@@ -169,10 +179,33 @@ impl PipeFallbackSession {
                     && !finished.load(Ordering::SeqCst)
                 {
                     timed_out.store(true, Ordering::SeqCst);
+                    let snapshot = (!cfg!(windows))
+                        .then(|| {
+                            crate::process_descendants::snapshot_descendants(
+                                pid,
+                                crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+                            )
+                        })
+                        .flatten();
                     if let Err(error) = terminate_child_tree(pid, "SIGTERM") {
                         maho_ext_api::diagnostic(&format!(
                             "pipe fallback timeout kill failed: {error}"
                         ));
+                    }
+                    if let Some(snapshot) = snapshot {
+                        // Re-verify start instants after `terminate_child_tree` so a pid reused
+                        // between the snapshot and the descendant signal is never hit.
+                        let _ = crate::process_descendants::signal_surviving_descendants(
+                            &snapshot,
+                            "SIGTERM",
+                            crate::process_descendants::DESCENDANT_SNAPSHOT_TIMEOUT_MS,
+                        );
+                        if let Some(slot) = &signalled_descendants {
+                            let mut guard = slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.get_or_insert_default().pids.extend(snapshot.pids);
+                        }
                     }
                 }
             });

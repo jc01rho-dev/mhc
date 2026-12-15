@@ -53,7 +53,12 @@ pub fn oauth_fetch_body(content_type: Option<&str>, text: String) -> String {
 pub async fn oauth_fetch(
     request: reqwest::RequestBuilder,
 ) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, String), reqwest::Error> {
-    let response = request.send().await?;
+    // Every authorization-server request ends within this bound (senpi#7859). reqwest's per-request timeout spans
+    // connecting through the end of the body, so a server that sends headers and then stalls is bounded too.
+    let response = request
+        .timeout(crate::auth::oauth::OAUTH_REQUEST_TIMEOUT)
+        .send()
+        .await?;
     let status = response.status();
     let headers = response.headers().clone();
     let content_type = headers
@@ -61,6 +66,7 @@ pub async fn oauth_fetch(
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let text = response.text().await?;
+
     Ok((
         status,
         headers,

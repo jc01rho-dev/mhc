@@ -26,9 +26,23 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process"] }
 
-[lints]
-workspace = true
+# Cargo will not inherit workspace lints and override one in the same manifest, so the workspace
+# lint set is restated here with only unsafe_code relaxed to deny: `darwin_process_table`'s libproc/`sysctl`
+# binding (`target_os = "macos"`) calls `libc` under a module-scoped allow with SAFETY notes, as `maho-core`
+# and `maho-rpc` do for their own darwin and Win32 probes. `scripts/check-workspace-lints.py` fails when the
+# workspace lint set changes without this restatement following it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
 
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# senpi#7901 (ledger row 52): its own binary, because the engine-only registry is process-global and the
+# other integration modules assert what a spawn environment carries.
+[[test]]
+name = "engine_only_env"
+path = "tests/engine_only_env.rs"

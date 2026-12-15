@@ -122,6 +122,11 @@ impl<'a> UnusableEntries<'a> {
         self.is_spent(model) || self.cooldowns.is_suppressed(&entry_key(model))
     }
 
+    /// The clock this snapshot's deadlines are on.
+    pub fn now(&self) -> f64 {
+        self.cooldowns.now()
+    }
+
     /// Every account noted spent, with the deadline its cooldown lifts at and the raw error that spent it.
     /// An account-scoped note always carries a non-empty error, so `account_errors` names every spent account.
     pub fn spent_accounts(&self) -> SpentAccounts {
@@ -142,6 +147,15 @@ impl<'a> UnusableEntries<'a> {
                     self.cooldowns
                         .expires_at(key)
                         .map(|expires_at| (key.clone(), (expires_at, error.clone())))
+                })
+                .collect(),
+            stated_reset_by_provider: self
+                .account_errors
+                .keys()
+                .filter_map(|provider| {
+                    self.cooldowns
+                        .stated_reset_at(&account_key(provider))
+                        .map(|at| (provider.clone(), at))
                 })
                 .collect(),
         }
@@ -193,6 +207,9 @@ fn upstream_of(
 pub struct SpentAccounts {
     by_provider: HashMap<String, (f64, String)>,
     by_upstream: HashMap<String, (f64, String)>,
+    /// senpi `statedResetAt` per account: the wall-clock instant the provider said its limit resets,
+    /// present only for a hold whose length the provider stated.
+    stated_reset_by_provider: HashMap<String, f64>,
 }
 
 impl SpentAccounts {
@@ -209,6 +226,14 @@ impl SpentAccounts {
             .get(provider)
             .filter(|(expires_at, _)| now < *expires_at)
             .map(|(_, error)| error.clone())
+    }
+
+    /// senpi `accountResetAt`: the wall-clock instant the provider said its account limit resets;
+    /// `None` when the hold's length was a guessed default.
+    pub fn account_reset_at(&self, provider: &str, now: f64) -> Option<f64> {
+        self.is_spent(provider, now)
+            .then(|| self.stated_reset_by_provider.get(provider).copied())
+            .flatten()
     }
 
     fn upstream_hold(&self, model: &Model, now: f64) -> Option<&(f64, String)> {
