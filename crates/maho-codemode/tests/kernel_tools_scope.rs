@@ -131,6 +131,7 @@ async fn real_eval_consumer_retains_live_capability_and_nested_scope_restores_ou
     let consumer = Arc::new(Consumer(Mutex::new(None)));
     let options = Arc::new(CreateEvalToolOptions {
         completion_handles: std::sync::Arc::new(Default::default()),
+        resolve_secret_for_fill: None,
         eval_handle_host: None,
         owner_session_id: None,
         kernel_manager: Arc::new(Manager(kernel.clone())),

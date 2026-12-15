@@ -558,6 +558,7 @@ fn install_eval(
 ) -> Result<(), ExtensionFailure> {
     let settled_state = Arc::downgrade(state);
     let execution_state = Arc::downgrade(state);
+    let fill_state = Arc::downgrade(state);
     let mut state = state.lock().expect("extension state");
     let runtime = &state.runtime;
     let mut settings = runtime
@@ -730,6 +731,23 @@ fn install_eval(
             .as_ref()
             .map(|context| context.session_manager.session_id().to_owned()),
         completion_handles: state.completion_handles.clone(),
+        // senpi `cell-reserved-dispatch.ts`: the JS kernel's fill route carries the codemode session's own
+        // `ctx.resolveSecretForFill`, read at each call so a reload's context answers (senpi#7945).
+        resolve_secret_for_fill: Some(Arc::new(move |request, signal| {
+            let context = fill_state
+                .upgrade()
+                .and_then(|state| state.lock().expect("extension state").context.clone());
+            Box::pin(async move {
+                match context {
+                    Some(context) => context.resolve_secret_for_fill(request, signal).await,
+                    None => Ok(maho_ext_api::secret_fill::SecretFillResolution::Refused(
+                        maho_ext_api::secret_fill::SecretResolutionCode::Resolver(
+                            maho_ext_api::secret_fill::SecretResolverCode::Unavailable,
+                        ),
+                    )),
+                }
+            })
+        })),
     }))
     .map_err(ExtensionFailure::new)?;
     state.eval_execute = Some(definition.execute.clone());

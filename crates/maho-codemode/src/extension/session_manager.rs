@@ -190,6 +190,7 @@ impl CodemodeSessionManager {
                                 emit_status: None,
                                 agent_bridge: &agent_bridge,
                                 environments: Some(environments.as_ref()),
+                                resolve_secret_for_fill: None,
                             },
                         )
                         .await

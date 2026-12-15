@@ -101,6 +101,7 @@ async fn callable_eval_uses_each_invocations_model_for_display_images() {
     );
     let options = Arc::new(CreateEvalToolOptions {
         completion_handles: std::sync::Arc::new(Default::default()),
+        resolve_secret_for_fill: None,
         eval_handle_host: None,
         owner_session_id: None,
         kernel_manager: Arc::new(Manager(kernel.clone())),
