@@ -1159,6 +1159,9 @@ pub struct SessionManager {
     resident_store: crate::session_resident_store::ResidentStringStore,
     resident_blobs_dir: Arc<Mutex<Option<String>>>,
     mirror_trimmed: bool,
+    /// Whether a load (set_session_file) folds the history before the latest compaction. Disabled for
+    /// reloads that exist to bring trimmed entries back into the resident mirror (e.g. set_leaf).
+    trim_at_load: bool,
     /// senpi `fullEntryCount`: non-header entries in the full history, kept across mirror trims.
     full_entry_count: usize,
     /// `full_entry_count` at the latest mirror trim: entries before it may be missing from the mirror.
@@ -1284,6 +1287,7 @@ impl SessionManager {
             resident_store,
             resident_blobs_dir,
             mirror_trimmed: false,
+            trim_at_load: true,
             full_entry_count: 0,
             trimmed_entry_count: 0,
             write_fence: crate::session_write_fence::SessionWriteFence::new(),
@@ -1750,7 +1754,12 @@ impl SessionManager {
         {
             return Ok(());
         }
-        self.set_session_file(&session_file, None)
+        // A reload exists to bring entries that a mirror trim dropped (e.g. a set_leaf onto a
+        // pre-compaction entry) back into the resident mirror, so the load must not trim again.
+        self.trim_at_load = false;
+        let result = self.set_session_file(&session_file, None);
+        self.trim_at_load = true;
+        result
     }
 
     pub fn set_session_file(
@@ -1781,6 +1790,7 @@ impl SessionManager {
         self.session_file = Some(resolved_file);
         self.transcript_file.reset();
         self.mirror_trimmed = false;
+        self.trim_at_load = true;
         self.trimmed_entry_count = 0;
         self.resident_store.clear();
         let Some(current) = self.session_file.clone() else {
@@ -1978,6 +1988,7 @@ impl SessionManager {
         self.verbatim_from_count = 0;
         self.invalidate_entries_cache();
         self.mirror_trimmed = false;
+        self.trim_at_load = true;
         self.trimmed_entry_count = 0;
         self.full_entry_count = 0;
         self.resident_store.clear();
@@ -2805,7 +2816,7 @@ impl SessionManager {
     /// entry until the next compaction happens. Only the newest compaction is honoured: the window it
     /// declares is what every later read uses, so an older one would only keep extra entries resident.
     fn trim_mirror_at_load(&mut self) {
-        if !self.persist || !self.flushed || self.mirror_trimmed {
+        if !self.persist || !self.flushed || self.mirror_trimmed || !self.trim_at_load {
             return;
         }
         let last_compaction = self
@@ -2857,9 +2868,11 @@ impl SessionManager {
                 .saturating_sub(self.verbatim_from_count),
         );
         if first_kept_index >= verbatim_start {
+            // The retained window now runs from the first kept entry to the end of the file, so its
+            // length (and thus the verbatim tail) includes the entries appended after the compaction.
             self.verbatim_from_count = self
                 .full_entry_count
-                .saturating_sub(compaction_index + 1 - first_kept_index);
+                .saturating_sub(self.file_entries.len().saturating_sub(first_kept_index));
         }
         let header = self
             .file_entries
@@ -2872,11 +2885,7 @@ impl SessionManager {
         )
         .into_iter()
         .cloned()
-        .chain(
-            self.file_entries[first_kept_index..=compaction_index]
-                .iter()
-                .cloned(),
-        )
+        .chain(self.file_entries[first_kept_index..].iter().cloned())
         .collect();
         let mut parent_id = Value::Null;
         for entry in &mut retained {
@@ -6295,6 +6304,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
         let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist header");
         for turn in 0..20 {
             writer.append_message(
                 json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
@@ -6342,6 +6352,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
         let mut writer = SessionManager::create(&dir, Some(&dir), None);
+        writer.persist_header_now().expect("persist header");
         for turn in 0..5 {
             writer.append_message(
                 json!({ "role": "user", "content": format!("turn {turn}"), "timestamp": turn }),
