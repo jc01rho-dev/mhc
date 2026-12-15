@@ -616,6 +616,13 @@ impl WorkerState {
                     control: crate::session_worker_protocol::WorkerControlKind::CancelUi,
                 }))
             }
+            H::AnswererPresence { present } => {
+                let binding = lock(&self.binding).clone();
+                if let Some(binding) = binding {
+                    binding.set_answerer_presence(present);
+                }
+                Ok(None)
+            }
             H::SubscriptionLimits { accounts } => {
                 crate::session_worker_limit_mirror::adopt_wire(&accounts);
                 Ok(None)

@@ -214,6 +214,7 @@ enum SecurityRelay {
 pub enum WorkerControl {
     Display(WorkerDisplay),
     CancelUi,
+    AnswererPresence(bool),
 }
 #[derive(Default)]
 pub struct WorkerControls {
@@ -241,6 +242,7 @@ impl WorkerControls {
                 }
                 self.cancel_pending = true;
             }
+            WorkerControl::AnswererPresence(_) => {}
         }
         Some(control)
     }
@@ -269,6 +271,9 @@ impl WorkerControls {
             WorkerControl::CancelUi => {
                 crate::session_worker_protocol::HostToSessionWorker::CancelUi
             }
+            WorkerControl::AnswererPresence(present) => {
+                crate::session_worker_protocol::HostToSessionWorker::AnswererPresence { present }
+            }
         })
     }
     pub fn receive_control_done(
@@ -282,6 +287,11 @@ impl WorkerControls {
                 }
                 WorkerControl::CancelUi => {
                     crate::session_worker_protocol::HostToSessionWorker::CancelUi
+                }
+                WorkerControl::AnswererPresence(present) => {
+                    crate::session_worker_protocol::HostToSessionWorker::AnswererPresence {
+                        present,
+                    }
                 }
             })
     }
@@ -1273,6 +1283,10 @@ impl SessionWorkerClient {
     }
     pub fn cancel_pending_extension_ui_requests(&self) {
         self.inner.post(WorkerControl::CancelUi);
+    }
+    /// senpi#7572: tells the worker whether one of the run's designated answerers is attached.
+    pub fn set_answerer_presence(&self, present: bool) {
+        self.inner.post(WorkerControl::AnswererPresence(present));
     }
     pub fn rerender_components(&self) {
         let display = self.inner.display();

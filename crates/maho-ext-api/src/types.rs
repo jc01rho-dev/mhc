@@ -2536,6 +2536,11 @@ pub struct CustomUiOptions {
     pub overlay_options: Option<JsonValue>,
 }
 pub trait ExtensionUi: Send + Sync {
+    /// Whether this run's designated answerer is attached (senpi `capabilities.answerer`, senpi#7572): `None`
+    /// for a run without the rule, `Some("absent")` while none of its answerers is connected. Read at ask time.
+    fn answerer(&self) -> Option<&'static str> {
+        None
+    }
     /// Optional capability: host implements private secret collection and typed refusal (`secretInput`).
     fn supports_secret_input(&self) -> bool {
         false

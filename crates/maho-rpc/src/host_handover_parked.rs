@@ -86,6 +86,10 @@ pub struct HandoverParkedEntry {
     /// generation (senpi#3485). Absent on entries an older generation wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_by: Option<String>,
+    /// senpi#7572: the run asked for a designated answerer; its successor reopens it with no answerer. The flag
+    /// only - never the key or its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub designated_answerer: Option<bool>,
     /// senpi#7020 / senpi#7776: the session was LOADED when its host ended, so it is this watch's to reopen. An
     /// absent flag is a park the host had already put away (an idle sweep, an unload): it stays parked on this
     /// generation and every later one, and loads when a client opens or prompts it.

@@ -24,6 +24,9 @@ pub struct RpcSessionLaunchProfile {
     /// The validated ancestry of a child session, merged into the launch profile (senpi `spawnedBy`) for the
     /// runtime factory to write into the new session's header.
     pub spawned_by: Option<maho_core::session_lifecycle_types::SpawnedBy>,
+    /// senpi#7572: the opener asked that only the run's designated answerer resolve its prompts. The flag only,
+    /// never the key.
+    pub designated_answerer: Option<bool>,
     /// The `session_start` reason the open's runtime starts with (senpi `buildOpeningEntry` `sessionStartEvent`):
     /// `Resume` when the open names an existing file, `Startup` for an unattended create, `None` otherwise.
     pub session_start_reason: Option<maho_ext_api::SessionReason>,

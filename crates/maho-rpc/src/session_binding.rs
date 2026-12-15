@@ -617,7 +617,12 @@ pub struct RpcSessionBinding {
             PresenterReply,
         )>,
     >,
+    /// senpi#7572: this run's designated-answerer registry, shared with the host that binds it.
+    answerers: Option<std::sync::Arc<crate::prompt_answerer::PromptAnswerers>>,
+    /// Whether `connection` is attached to this session (senpi `sessionsByConnection`).
+    attached_to: Option<AttachmentPredicate>,
 }
+pub type AttachmentPredicate = std::sync::Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>;
 /// Writes one private `mcp_form_reply` raw to the sending connection, outside every session queue.
 pub type PresenterReply = std::sync::Arc<dyn Fn(Option<&str>, &serde_json::Value) + Send + Sync>;
 /// The connection roles one host (or one worker isolate) keeps, shared with every binding it creates (senpi#3811).
@@ -735,9 +740,26 @@ pub async fn create_rpc_session_binding(
         connection_roles,
         mcp_forms: Default::default(),
         presenters: Default::default(),
+        answerers: None,
+        attached_to: None,
     }
 }
 impl RpcSessionBinding {
+    pub fn set_answerer_presence(&self, present: bool) {
+        self.handler.set_answerer_presence(present);
+    }
+    /// senpi#7572: the host's answerer registry and attachment view this binding gates answers by.
+    pub fn with_answerers(
+        self,
+        answerers: std::sync::Arc<crate::prompt_answerer::PromptAnswerers>,
+        attached_to: AttachmentPredicate,
+    ) -> Self {
+        Self {
+            answerers: Some(answerers),
+            attached_to: Some(attached_to),
+            ..self
+        }
+    }
     /// senpi session-binding.ts `writeStructured` (only when `structuredLaneEnabled()`): the session's structured
     /// records, tagged with this routing handle, go to `lanes` while `scope` is open; never to a legacy destination.
     pub fn install_structured_lane(
@@ -849,6 +871,34 @@ impl RpcSessionBinding {
             write(connection.as_deref(), &reply);
             return Ok(());
         }
+        // senpi#7572 `answererGate`: only this run's designated answerer (or a carrier of its key) may answer its
+        // prompts; anyone else is refused before the session sees it, and the prompt stays pending. A frame's own
+        // `secret` flag exempts nothing: a secret input is the most sensitive prompt, and the flag is the client's.
+        if matches!(
+            command["type"].as_str(),
+            Some("extension_ui_response" | "extension_ui_progress")
+        ) && let Some(answerers) = self.answerers.as_ref()
+        {
+            let attached = self
+                .attached_to
+                .as_ref()
+                .is_none_or(|attached| attached(connection.as_deref()));
+            if !answerers.admits(
+                &self.session_id,
+                connection.as_deref(),
+                attached,
+                command["answerKey"].as_str(),
+            ) {
+                (self.sink)(crate::prompt_answerer::answerer_refusal(
+                    command,
+                    &self.session_id,
+                    answerers.unavailable(&self.session_id),
+                ));
+                return Ok(());
+            }
+        }
+        let admitted = crate::prompt_answerer::without_answer_key(command);
+        let command: &serde_json::Value = &admitted;
         let line = serde_json::to_string(command).map_err(|error| error.to_string())?;
         if command["type"] == "extension_ui_response"
             && let Some(connection) = &connection

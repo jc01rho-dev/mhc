@@ -3,6 +3,7 @@
 pub mod abort_grace;
 pub mod accepted_transcript;
 pub mod agent_effect_session;
+pub mod answerer_presence;
 pub mod api_key_login_credential;
 pub mod attach_ledger;
 pub mod attach_takeover;
@@ -206,6 +207,7 @@ pub mod ownership_safe_lock;
 pub mod pause_command_validation;
 pub mod print_mode;
 pub mod process_start_identity;
+pub mod prompt_answerer;
 pub mod prompt_preflights;
 pub mod protocol_identity;
 pub mod provider_native_rendering;

@@ -256,11 +256,23 @@ pub enum RpcCommandBody {
         data: Option<Value>,
         error: Option<String>,
     },
-    /// senpi `{ type: "abort"; keepQueued? }`: `keep_queued` keeps the input queued behind the ended run for the next
-    /// turn (capability `abort_keep_queued`, senpi#7861).
     Abort {
+        /// `true`: queued input behind the ended run starts the next turn (`abort_keep_queued`); with
+        /// `intent: "stop"` only the person's queued input does (`stop_keep_person_queued`, senpi#7985).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_queued: Option<bool>,
+        /// `stop` is a user Stop (senpi#3811); `abort` is a plain abort.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intent: Option<String>,
+        /// Drain the queue before the abort (with the effect receipts); conflicts with `keepQueued`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_queue: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effect_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        await_idle: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grace_ms: Option<Value>,
     },
     AbortCompaction,
     Reload,
@@ -409,7 +421,8 @@ pub enum RpcCommandBody {
         intent: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         background: Option<String>,
-        /// As on `abort`; refused with `intent: "stop"` (senpi#7861).
+        /// As on `abort`; with `intent: "stop"` the person's queued input runs next (`stop_keep_person_queued`,
+        /// senpi#7985).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_queued: Option<bool>,
     },
@@ -704,6 +717,9 @@ pub enum RpcCommandBody {
             skip_serializing_if = "Option::is_none"
         )]
         persistence: Option<Value>,
+        /// senpi#7572: only this run's designated answerer resolves its prompts; the opener's reply carries its key.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        designated_answerer: Option<bool>,
     },
     ParkSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -869,6 +885,9 @@ pub enum RpcCommandBody {
     /// Live-only, identity-fenced attach to an open session (senpi `attach_session`); the session id travels in
     /// the routing envelope. Ids stay raw so a malformed one is refused with `session_identity_mismatch`.
     AttachSession {
+        /// The run's answer key from its `open_session` reply: the caller becomes the run's answerer (senpi#7572).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_key: Option<String>,
         #[serde(default)]
         durable_session_id: Value,
         /// The attacher's telemetry answer (senpi#7446): kept raw so a malformed value is refused

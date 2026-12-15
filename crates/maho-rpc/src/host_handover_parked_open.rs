@@ -91,6 +91,9 @@ pub fn parked_entry_from_profile(
         telemetry_consent: profile.and_then(|profile| profile.telemetry_consent),
         persona: profile.and_then(|profile| profile.persona.clone()),
         parked_by: None,
+        designated_answerer: profile
+            .and_then(|profile| profile.designated_answerer)
+            .filter(|designated| *designated),
     }
 }
 
@@ -272,6 +275,12 @@ pub fn parked_open_command(entry: &HandoverParkedEntry) -> Value {
         "persona",
         entry.persona.as_ref().map(|persona| json!(persona)),
     );
+    put(
+        "designatedAnswerer",
+        entry
+            .designated_answerer
+            .map(|designated| json!(designated)),
+    );
     command.insert(
         "retain_on_disconnect".into(),
         json!(entry.retain_on_disconnect),
@@ -305,6 +314,7 @@ mod tests {
                 ("host_socket".to_owned(), "/old.sock".to_owned()),
             ])),
             attended: None,
+            designated_answerer: None,
             prompt_surface: Some("app".into()),
             browser_engine: Some("builtin".into()),
             retry_fallback: None,
