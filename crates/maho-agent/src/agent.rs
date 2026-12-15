@@ -196,6 +196,9 @@ pub struct AgentOptions {
     /// Optional bound on a provider request that receives no bytes at all, on routes that send
     /// keep-alives (senpi#4608).
     pub transport_silence_timeout_ms: Option<u64>,
+    /// Optional bound on how long keep-alives alone may hold a provider request without content
+    /// (senpi#5018).
+    pub stream_keep_alive_timeout_ms: Option<u64>,
     pub max_retry_delay_ms: Option<u64>,
     pub tool_execution: Option<ToolExecutionMode>,
     pub removed_tool_hints: Option<BTreeMap<String, String>>,
@@ -418,6 +421,11 @@ struct AgentInner {
     next_transport_silence_id: AtomicU64,
     transport_silence_listeners:
         Mutex<Vec<(u64, crate::transport_silence::TransportSilenceListener)>>,
+    /// senpi `Agent.onTransportActivity` (senpi#5018): called for every provider byte the active request
+    /// received, keep-alives included, so a caller bounding that request's wait reads them as liveness.
+    transport_activity_listeners:
+        Mutex<Vec<(u64, crate::transport_silence::TransportActivityListener)>>,
+    next_transport_activity_id: AtomicU64,
     steering_queue: Mutex<PendingMessageQueue>,
     follow_up_queue: Mutex<PendingMessageQueue>,
     /// The last run ended in a provider error with follow-ups queued: the next run takes them at its first turn.
@@ -448,6 +456,7 @@ struct AgentSettings {
     stream_start_timeout_ms: Option<u64>,
     listener_timeout_ms: u64,
     transport_silence_timeout_ms: Option<u64>,
+    stream_keep_alive_timeout_ms: Option<u64>,
     max_retry_delay_ms: Option<u64>,
     tool_execution: ToolExecutionMode,
     removed_tool_hints: BTreeMap<String, String>,
@@ -518,6 +527,7 @@ impl Agent {
             stream_start_timeout_ms: options.stream_start_timeout_ms,
             listener_timeout_ms,
             transport_silence_timeout_ms: options.transport_silence_timeout_ms,
+            stream_keep_alive_timeout_ms: options.stream_keep_alive_timeout_ms,
             max_retry_delay_ms: options.max_retry_delay_ms,
             tool_execution: options
                 .tool_execution
@@ -539,6 +549,8 @@ impl Agent {
                 detached_listener_work: Arc::new(tokio::sync::watch::Sender::new(BTreeMap::new())),
                 next_transport_silence_id: AtomicU64::new(0),
                 transport_silence_listeners: Mutex::new(Vec::new()),
+                transport_activity_listeners: Mutex::new(Vec::new()),
+                next_transport_activity_id: AtomicU64::new(0),
                 steering_queue: Mutex::new(PendingMessageQueue::new(
                     options.steering_mode.unwrap_or(QueueMode::OneAtATime),
                 )),
@@ -1271,6 +1283,28 @@ impl Agent {
             }));
         }
         config.initial_request_timeout_ms = options.initial_request_timeout_ms;
+        {
+            // Weak: the loop config must not keep the agent alive through its own callback.
+            let agent = Arc::downgrade(&self.inner);
+            config.on_transport_activity = Some(Arc::new(move || {
+                let Some(inner) = agent.upgrade() else {
+                    return;
+                };
+                let listeners: Vec<_> = {
+                    let guard = lock(&inner.transport_activity_listeners);
+                    if guard.is_empty() {
+                        return;
+                    }
+                    guard
+                        .iter()
+                        .map(|(_, listener)| Arc::clone(listener))
+                        .collect()
+                };
+                for listener in listeners {
+                    listener();
+                }
+            }));
+        }
         config.initial_request_stream_start_timeout_ms =
             options.initial_request_stream_start_timeout_ms;
         config.tool_execution = Some(settings.tool_execution);
@@ -2010,6 +2044,15 @@ impl Agent {
         lock(&self.inner.settings).transport_silence_timeout_ms = timeout_ms;
     }
 
+    /// `Agent.streamKeepAliveTimeoutMs` (senpi#5018): how long keep-alives alone may hold a request.
+    pub fn stream_keep_alive_timeout_ms(&self) -> Option<u64> {
+        lock(&self.inner.settings).stream_keep_alive_timeout_ms
+    }
+
+    pub fn set_stream_keep_alive_timeout_ms(&self, timeout_ms: Option<u64>) {
+        lock(&self.inner.settings).stream_keep_alive_timeout_ms = timeout_ms;
+    }
+
     /// The provider-wait status of the active request (senpi#4608). Returns the subscription.
     pub fn on_transport_silence(
         &self,
@@ -2025,6 +2068,24 @@ impl Agent {
 
     pub fn remove_transport_silence_listener(&self, subscription: &TransportSilenceSubscription) {
         lock(&self.inner.transport_silence_listeners).retain(|(id, _)| *id != subscription.id);
+    }
+
+    /// senpi `Agent.onTransportActivity` (senpi#5018): subscribed to every byte of the active provider request,
+    /// keep-alives included, so a caller bounding that request's wait reads them as liveness.
+    pub fn on_transport_activity(
+        &self,
+        listener: crate::transport_silence::TransportActivityListener,
+    ) -> TransportSilenceSubscription {
+        let id = self
+            .inner
+            .next_transport_activity_id
+            .fetch_add(1, Ordering::SeqCst);
+        lock(&self.inner.transport_activity_listeners).push((id, listener));
+        TransportSilenceSubscription { id }
+    }
+
+    pub fn remove_transport_activity_listener(&self, subscription: &TransportSilenceSubscription) {
+        lock(&self.inner.transport_activity_listeners).retain(|(id, _)| *id != subscription.id);
     }
 
     /// `Agent.maxRetryDelayMs`.

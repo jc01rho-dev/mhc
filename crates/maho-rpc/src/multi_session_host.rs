@@ -768,19 +768,19 @@ impl HostCore {
             entry.context_overlay.as_ref(),
             reserved_handle,
         )
-            .await
-            .map(|reply| {
-                // senpi#7572: a run the host reopens on its own has no answerer - no key survives a generation
-                // change, so every answer is refused with `host_handover` until it is closed and reopened.
-                let session_id = reply["sessionId"].as_str().unwrap_or_default().to_owned();
-                if designated {
-                    self.answerers.open_after_handover(&session_id);
-                } else {
-                    self.answerers.forget_session(&session_id);
-                }
-                self.sync_answerer_presence(&session_id);
-            })
-            .map_err(|refusal| refused(refusal.message, refusal.code))
+        .await
+        .map(|reply| {
+            // senpi#7572: a run the host reopens on its own has no answerer - no key survives a generation
+            // change, so every answer is refused with `host_handover` until it is closed and reopened.
+            let session_id = reply["sessionId"].as_str().unwrap_or_default().to_owned();
+            if designated {
+                self.answerers.open_after_handover(&session_id);
+            } else {
+                self.answerers.forget_session(&session_id);
+            }
+            self.sync_answerer_presence(&session_id);
+        })
+        .map_err(|refusal| refused(refusal.message, refusal.code))
     }
     /// senpi `wakeForCommand`: a command naming a listed dormant row's handle loads that session first (senpi#7609).
     /// Returns the refusal that answered the command when the wake failed, `None` when there is nothing to wake (a
@@ -13430,6 +13430,7 @@ mod tests {
             confirmation.await,
             "the designated answerer's answer resolves the prompt"
         );
+    }
     /// Every record `client` reads up to and including the answer to a sentinel `get_state` (id "z") sent through
     /// `handle` after the line under test: one connection's answers are queued in order, so whatever that line wrote
     /// arrives before the sentinel's answer.

@@ -540,6 +540,56 @@ impl SessionPendingInputs {
         self.clears.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// senpi `rejectBeforeDispatch` (senpi#6868): record the refusal of `client_message_ids` in the journal first,
+    /// then remove the native copies (via `remove_native`), so a reopen never queues an input the session already
+    /// refused. The native removal happens after the commit, not inside the same transaction; if the write fails
+    /// the inputs stay queued and the caller hears about it.
+    pub async fn reject_before_dispatch(
+        &self,
+        client_message_ids: &[String],
+        reason: &str,
+        code: Option<&str>,
+        remove_native: impl FnOnce(),
+    ) -> Result<(), String> {
+        let Some(opening) = self.opening() else {
+            remove_native();
+            return Ok(());
+        };
+        if client_message_ids.is_empty() {
+            remove_native();
+            return Ok(());
+        }
+        let store = opening.await.map_err(|error| error.to_string())?;
+        let ids = client_message_ids.to_vec();
+        let reason = reason.to_owned();
+        let code = code.map(str::to_owned);
+        // The journal record lands before the native copies come out: if the write fails the inputs stay queued
+        // and the caller hears about it, rather than a refusal that never recorded.
+        match store
+            .transaction(move |tx| async move {
+                let changes: Vec<PendingInputChange> = ids
+                    .into_iter()
+                    .map(|client_message_id| PendingInputChange {
+                        client_message_id,
+                        event: PendingInputEvent::RejectBeforeDispatch {
+                            reason: reason.clone(),
+                            code: code.clone(),
+                        },
+                    })
+                    .collect();
+                tx.apply_all(changes).await?;
+                Ok::<(), PendingInputError>(())
+            })
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(error) => return Err(error.to_string()),
+        }
+        remove_native();
+        Ok(())
+    }
+
     /// Records an explicit clear (Stop, `clear_queue`, unload with clearQueue) of identified inputs that just
     /// left the native queue: each still-queued one is removed, so a reopen never queues it again.
     pub async fn record_cleared(
@@ -1264,6 +1314,80 @@ mod tests {
             Err("disk full".to_owned())
         );
         assert_eq!(native_changed.load(Ordering::SeqCst), 0);
+    }
+
+    /// senpi#6868 (row 192): a usage-hold refusal lands in the journal with its typed code, and only then
+    /// does the native copy leave the queue.
+    #[tokio::test]
+    async fn a_refusal_before_dispatch_records_its_code_then_removes_the_native_copy() {
+        let journal = Arc::new(MemoryJournal::default());
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        assert!(
+            inputs
+                .admit(identified("c-1", "draft"), |_| {})
+                .await
+                .is_ok()
+        );
+        let removed = Arc::new(AtomicU64::new(0));
+        let counted = removed.clone();
+        let code = crate::retry_fallback::usage_limit::AccountUsageLimitRefusal::CODE;
+        inputs
+            .reject_before_dispatch(
+                &["c-1".to_owned()],
+                "limit reached",
+                Some(code),
+                move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await
+            .expect("the refusal is recorded");
+        assert_eq!(removed.load(Ordering::SeqCst), 1);
+        let snapshot = inputs
+            .snapshot(&["c-1".to_owned()])
+            .await
+            .expect("snapshot");
+        let failure = snapshot
+            .inputs
+            .iter()
+            .find(|input| input.client_message_id == "c-1")
+            .and_then(|input| input.failure.clone())
+            .expect("the refused input carries its failure");
+        assert_eq!(failure.code.as_deref(), Some(code));
+        assert_eq!(failure.reason, "limit reached");
+    }
+
+    /// The journal record lands before the native copy leaves: a refusal whose record cannot be saved
+    /// leaves the input queued and tells the caller.
+    #[tokio::test]
+    async fn a_refusal_before_dispatch_that_cannot_be_saved_keeps_the_native_copy() {
+        let journal = Arc::new(MemoryJournal::default());
+        let inputs = inputs_over(Arc::default(), Some(journal.clone()));
+        assert!(
+            inputs
+                .admit(identified("c-1", "draft"), |_| {})
+                .await
+                .is_ok()
+        );
+        journal.fail_when(|_| true);
+        let removed = Arc::new(AtomicU64::new(0));
+        let counted = removed.clone();
+        let result = inputs
+            .reject_before_dispatch(
+                &["c-1".to_owned()],
+                "limit reached",
+                Some(crate::retry_fallback::usage_limit::AccountUsageLimitRefusal::CODE),
+                move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert_eq!(result, Err("disk full".to_owned()));
+        assert_eq!(
+            removed.load(Ordering::SeqCst),
+            0,
+            "the native copy stays queued"
+        );
     }
 
     #[tokio::test]

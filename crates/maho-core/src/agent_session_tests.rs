@@ -10177,6 +10177,79 @@ async fn extension_prompt_stays_queued_after_pending_compaction_fails() {
     assert!(!session.work_barrier.has_active_work());
 }
 
+/// senpi#7582 (ledger row 197): a client's queued answer is written before the queue update announcing it, so a client
+/// that binds its ledger after subscribing never sees the update first. The order is asserted against the event stream
+/// itself, so it proves the emission order and not just that both happened.
+#[tokio::test]
+async fn a_queued_answer_precedes_the_queue_update_announcing_it() {
+    use std::{future::Future, task::Poll};
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "must not run",
+            Default::default(),
+        )],
+        0,
+    );
+    // `order` records both sides in the one sequence they happen in: a queued update from the session event stream and
+    // the admission receipt the client would have answered on.
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&order);
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::QueueUpdate { .. }) {
+            lock(&recorded).push("queue_update");
+        }
+    }));
+    let admission = session.prompt_admission.lock().await;
+    let mut compact = Box::pin(session.compact(None));
+    std::future::poll_fn(|cx| {
+        assert!(compact.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let receipt = Arc::clone(&order);
+    let mut prompt = Box::pin(session.prompt(
+        "answer me",
+        PromptOptions {
+            source: Some(InputSource::Extension),
+            prompt_admitted: Some(Arc::new(move |disposition| {
+                if disposition == PromptDisposition::Queued {
+                    lock(&receipt).push("answer");
+                }
+            })),
+            ..Default::default()
+        },
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(prompt.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(admission);
+    let (compacted, prompted) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(compact, prompt)
+    })
+    .await
+    .expect("released admission");
+    assert!(
+        compacted.is_err(),
+        "the compaction failed, so the input queues"
+    );
+    assert_eq!(
+        prompted.expect("retained prompt"),
+        PromptDisposition::Queued
+    );
+    // Snapshot before clearing: `clear_queue` emits its own `queue_update`, which must not be counted in the
+    // answer→update ordering the test pins.
+    let seen = lock(&order).clone();
+    session.clear_queue(false);
+    session.dispose().await;
+    assert_eq!(
+        seen,
+        vec!["answer".to_owned(), "queue_update".to_owned()],
+        "the answer goes out before the update announcing the input"
+    );
+}
+
 #[tokio::test]
 async fn extension_prompt_runs_after_pending_compaction_succeeds() {
     use std::{future::Future, task::Poll};
@@ -14059,6 +14132,222 @@ async fn runtime_shutdown_carries_replacement_target_and_live_signal() {
         .emit_session_shutdown(maho_ext_api::SessionReason::Resume)
         .await;
     assert_eq!(*lock(&observed), [Some("target.jsonl".to_owned()), None]);
+}
+
+/// senpi#7785 (ledger row 150): a bare `dispose()` delivers `session_shutdown` exactly once to the bound generation,
+/// before the runner is invalidated, so a handler that re-locks `extension_runner` through its ctx does not deadlock
+/// dispose. A quit that already delivered one is not delivered to again.
+#[tokio::test]
+async fn dispose_delivers_session_shutdown_once_before_invalidating() {
+    let session = test_session();
+    let captured = Arc::downgrade(&session.inner);
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&order);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:dispose-shutdown>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionShutdown,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionShutdown(event) = event else {
+                panic!("shutdown");
+            };
+            let inner = captured.upgrade().expect("live session");
+            let session = AgentSession { inner };
+            let recorded = Arc::clone(&recorded);
+            Box::pin(async move {
+                // Re-locking the runner from inside the handler is what a `dispose()` holding the guard would deadlock
+                // on; the session-level flag read is the same reentrancy through a different door.
+                lock(&recorded).push("started".to_owned());
+                let live = session
+                    .extension_runner
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|runner| runner.runtime.assert_active().is_ok());
+                lock(&recorded).push(if live {
+                    "live".to_owned()
+                } else {
+                    "retired".to_owned()
+                });
+                lock(&recorded).push(format!("{:?}", event.reason));
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let disposed = tokio::time::timeout(std::time::Duration::from_secs(1), session.dispose()).await;
+    disposed.expect("a handler that re-locks the runner must not deadlock dispose");
+    assert_eq!(
+        *lock(&order),
+        vec![
+            "started".to_owned(),
+            "live".to_owned(),
+            // The event was delivered before `invalidate`, so the handler still saw the bound runner.
+            format!("{:?}", maho_ext_api::SessionReason::Quit),
+        ],
+        "one delivery, before retirement"
+    );
+}
+
+#[tokio::test]
+async fn dispose_after_a_quit_shutdown_does_not_redeliver() {
+    let session = test_session();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let captured = observed.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:quit-once>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionShutdown,
+        vec![Arc::new(move |event, _| {
+            let maho_ext_api::ExtensionEvent::SessionShutdown(event) = event else {
+                panic!("shutdown");
+            };
+            lock(&captured).push(event.reason);
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session.emit_session_shutdown_for_quit(false).await;
+    session.dispose().await;
+    assert_eq!(
+        *lock(&observed),
+        vec![maho_ext_api::SessionReason::Quit],
+        "a quit path already delivered it; dispose must not deliver a second one"
+    );
+}
+
+#[tokio::test]
+async fn a_new_runner_generation_gets_its_own_shutdown_on_dispose() {
+    // A replacement binds a new generation to the same session; the old generation already delivered its shutdown, so
+    // the flag must not carry over (senpi#7785): dispose still delivers one to the new generation.
+    let session = test_session();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let make = |marker: &'static str| {
+        let captured = Arc::clone(&observed);
+        let mut extension = maho_ext_api::LoadedExtension::new(
+            "<inline:generation-shutdown>",
+            session.cwd().into(),
+            Default::default(),
+        );
+        extension.handlers.insert(
+            maho_ext_api::EventKind::SessionShutdown,
+            vec![Arc::new(move |event, _| {
+                let maho_ext_api::ExtensionEvent::SessionShutdown(event) = event else {
+                    panic!("shutdown");
+                };
+                lock(&captured).push(format!("{marker}:{:?}", event.reason));
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            })],
+        );
+        maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        )
+    };
+    session.set_extension_runner(make("first")).await;
+    session
+        .emit_session_shutdown(maho_ext_api::SessionReason::Reload)
+        .await;
+    // A reload installs the next generation.
+    session.set_extension_runner(make("second")).await;
+    session.dispose().await;
+    assert_eq!(
+        *lock(&observed),
+        vec![
+            format!("first:{:?}", maho_ext_api::SessionReason::Reload),
+            format!("second:{:?}", maho_ext_api::SessionReason::Quit),
+        ],
+        "the new generation still gets its shutdown"
+    );
+}
+
+#[tokio::test]
+async fn a_restored_session_refuses_a_closed_tickets_resend() {
+    // A session whose file holds a closed work-custody record: the lifecycle fold drops the record and keeps only its
+    // ticket hash, so the restored registry must answer `closed` to a resend of that ticket (senpi#7621, row 234).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut manager =
+        SessionManager::create("/tmp", Some(dir.path().to_str().expect("utf8")), None);
+    let session_id = manager.session_id().to_owned();
+    manager.append_custom(
+        "work-custody",
+        Some(json!({
+            "sessionId": session_id,
+            "id": "custody-1",
+            "key": "delivery:peer-1",
+            "kind": "background",
+            "state": "passive",
+            "ticketId": "closed-ticket",
+        })),
+    );
+    let session = test_session_with_manager(manager);
+    // The fold itself keeps the ticket after dropping the record: that is what the registry is handed.
+    let folded = session.with_session_manager(|manager| {
+        let session_id = manager.session_id().to_owned();
+        manager
+            .reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY)
+            .closed_tickets(&session_id)
+    });
+    assert!(
+        folded.has("closed-ticket"),
+        "the fold keeps the closed ticket after dropping its record"
+    );
+    let folded_entries = session.with_session_manager(|manager| {
+        manager
+            .reduce_history(&crate::lifecycle_history::LIFECYCLE_HISTORY)
+            .entries()
+    });
+    // Narrow to custody: a session-lifecycle record may be written at session creation, so only custody entries
+    // must be empty after the fold drops the closed record.
+    assert!(
+        folded_entries
+            .iter()
+            .filter(|e| e["customType"] == "work-custody")
+            .count()
+            == 0,
+        "the closed custody record left the fold: only its ticket is left"
+    );
+    assert_eq!(
+        session.with_work_obligations(|registry| registry.admission("closed-ticket")),
+        crate::work_obligations::TicketAdmission::Closed,
+        "the folded closed ticket answers closed after restore"
+    );
+    let refused = session.send_work_ticket(
+        "closed-ticket",
+        crate::work_custody_record::CustodyPayload {
+            message: json!({"customType":"work","content":"resend","display":false}),
+            deliver_as: None,
+            item_ids: None,
+        },
+        false,
+    );
+    assert!(
+        refused.is_err(),
+        "a closed ticket's resend is refused after restore"
+    );
+    session.dispose().await;
 }
 
 #[tokio::test]
@@ -25584,6 +25873,220 @@ async fn an_abandoned_preflight_stops_counting_as_session_work_at_the_abort() {
         "the abandoned preflight released its session work at the abort"
     );
     gate.notify_one();
+    session.dispose().await;
+}
+
+// ---------------------------------------------------------------------------
+// Row 114 (senpi#7313/#5018): the provider-retry watchdog re-arms on every received byte and the
+// keep-alive cap bounds how long keep-alives alone may hold the retried request.
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_aborts_on_idle_timeout_without_bytes() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let start = tokio::time::Instant::now();
+    let message = wait_for_provider_retry_watchdog(activity, 1_000, Some(5_000), None).await;
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(1_000));
+    assert_eq!(
+        message,
+        provider_retry_watchdog_abort_message(Some(1_000), None)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_stays_alive_on_keep_alives_until_the_cap() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let pings = {
+        let activity = Arc::clone(&activity);
+        tokio::spawn(async move {
+            for _ in 0..30 {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                activity.notify_one();
+            }
+        })
+    };
+    let start = tokio::time::Instant::now();
+    let message =
+        wait_for_provider_retry_watchdog(Arc::clone(&activity), 1_000, Some(5_000), Some(9)).await;
+    pings.abort();
+    assert_eq!(
+        start.elapsed(),
+        std::time::Duration::from_millis(5_000),
+        "keep-alives outlive the 1s idle bound but not the 5s cap"
+    );
+    assert_eq!(
+        message,
+        provider_retry_keep_alive_abort_message(5_000, Some(9))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_watchdog_cap_below_the_idle_bound_never_shortens_a_silent_wait() {
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let start = tokio::time::Instant::now();
+    let message = wait_for_provider_retry_watchdog(activity, 1_000, Some(200), None).await;
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(1_000));
+    assert_eq!(
+        message,
+        provider_retry_watchdog_abort_message(Some(1_000), None)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Row 192 (senpi#7363/#6868): input queued behind a failed provider request.
+
+fn queue_once_on_agent_start(
+    session: &AgentSession,
+    text: &'static str,
+) -> AgentSessionSubscription {
+    let agent = session.agent.clone();
+    let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            AgentSessionEvent::Agent(maho_agent::types::AgentEvent::AgentStart)
+        ) && !queued.swap(true, Ordering::SeqCst)
+        {
+            agent.follow_up(make_user_message(text, None, None));
+        }
+    }))
+}
+
+fn failed_response(local: bool) -> maho_ai::types::AssistantMessage {
+    let mut message = maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("provider rejected the request".to_owned()),
+            ..Default::default()
+        },
+    );
+    if local {
+        message.failure_source = Some(maho_ai::types::AssistantFailureSource::Local);
+    }
+    message
+}
+
+#[tokio::test]
+async fn a_follow_up_queued_behind_a_provider_error_starts_a_new_turn() {
+    let session = retry_session(
+        vec![
+            failed_response(false),
+            maho_ai::providers::faux::faux_assistant_message(
+                "served the follow-up",
+                Default::default(),
+            ),
+        ],
+        0,
+    );
+    let _queue = queue_once_on_agent_start(&session, "queued behind the failure");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        !session.agent.has_queued_messages(),
+        "the queued input was dispatched"
+    );
+    assert!(
+        assistant_texts(&session)
+            .iter()
+            .any(|text| text == "served the follow-up"),
+        "{:?}",
+        assistant_texts(&session)
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_follow_up_queued_behind_a_local_failure_keeps_waiting() {
+    let session = retry_session(
+        vec![
+            failed_response(true),
+            maho_ai::providers::faux::faux_assistant_message("must not run", Default::default()),
+        ],
+        0,
+    );
+    let _queue = queue_once_on_agent_start(&session, "queued behind a local failure");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("go", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
+        .await
+        .expect("bounded idle");
+    assert!(
+        session.agent.has_queued_messages(),
+        "a local failure leaves the input waiting"
+    );
+    assert!(
+        !assistant_texts(&session)
+            .iter()
+            .any(|text| text == "must not run")
+    );
+    session.dispose().await;
+}
+
+/// senpi#6868 `_guardAccountHolds("agent")`: a usage hold refuses the queued turn only while no fallback can
+/// serve it; once a chain names a servable model the hold yields and the queued turn is dispatched.
+#[tokio::test]
+async fn a_usage_hold_with_a_servable_fallback_dispatches_instead_of_refusing() {
+    let (session, _provider) =
+        spent_account_session(&[("roomy", 128_000)], serde_json::json!({})).await;
+    assert!(
+        session.queued_usage_hold().await.is_some(),
+        "without a chain the spent account refuses the queued turn"
+    );
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "retry".to_owned(),
+            serde_json::json!({"enabled":false,"modelFallback":true,"fallbackChains":{"faux":["roomy/roomy"]}}),
+        )]))
+    });
+    assert!(
+        session.queued_usage_hold().await.is_none(),
+        "a servable fallback takes the queued turn instead of refusing it"
+    );
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue() {
+    let (session, _provider) = spent_account_session(&[], serde_json::json!({})).await;
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = errors.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ContinuationError { error_message } = event {
+            lock(&sink).push(error_message.clone());
+        }
+    }));
+    session
+        .follow_up("held behind the limit", None, QueuedInputOptions::default())
+        .await
+        .expect("follow up");
+    assert!(session.agent.has_queued_messages());
+    let refusal = session
+        .queued_usage_hold()
+        .await
+        .expect("the spent account holds the queued turn");
+    session.reject_queued_inputs_for_usage_hold(&refusal).await;
+    assert!(
+        !session.agent.has_queued_messages(),
+        "the refused input leaves the native queue"
+    );
+    assert_eq!(
+        lock(&session.last_usage_limit_refusal).as_ref(),
+        Some(&refusal)
+    );
+    assert_eq!(*lock(&errors), std::slice::from_ref(&refusal.message));
     session.dispose().await;
 }
 

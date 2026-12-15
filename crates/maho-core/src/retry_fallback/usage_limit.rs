@@ -35,7 +35,9 @@ fn pattern_matches(pattern: &std::sync::LazyLock<Option<regex::Regex>>, text: &s
 /// senpi `usageLimitScope(errorMessage)`: who a usage limit named only in prose binds. `Model`: the provider
 /// refused this model only; `Account`: the credential itself is spent.
 pub fn usage_limit_scope_text(error_message: Option<&str>) -> Option<UsageLimitScope> {
-    let error_message = error_message?;
+    // senpi#4712: a pool refusal's account names are display-only, so they are never classified.
+    let classified = super::classification_text::fallback_classification_text(error_message);
+    let error_message = classified.as_deref()?;
     // Claude Code's "You've reached your Fable limit. Switch to another model" names the family it binds.
     if crate::credential_pool::model_scope::rate_limit_model_family(error_message).is_some() {
         return Some(UsageLimitScope::Model);

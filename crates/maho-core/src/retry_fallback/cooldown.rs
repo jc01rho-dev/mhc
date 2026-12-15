@@ -118,7 +118,12 @@ impl SelectorCooldowns {
         if let Some(stated) = self.stated_duration_for(failure) {
             return stated;
         }
-        let message = failure.error_message.unwrap_or_default().to_lowercase();
+        // senpi#4712: a pool refusal's account names are display-only, so they pick no duration either. The
+        // classifier reads the fixed heading the renderer writes, which is case-sensitive, so the text is
+        // classified as written and only its result is lowercased for the duration patterns.
+        let classified =
+            super::classification_text::fallback_classification_text(failure.error_message);
+        let message = classified.as_deref().unwrap_or_default().to_lowercase();
         for (index, (pattern, duration)) in self.patterns.iter().enumerate() {
             if pattern.is_match(&message) {
                 return duration
@@ -210,6 +215,27 @@ mod tests {
             time.store(duration, Ordering::SeqCst);
             assert!(!cooldowns.is_suppressed("a/m"), "{message}");
         }
+    }
+
+    #[test]
+    fn pool_refusal_account_names_pick_no_duration() {
+        // senpi#4712: the blocked-account list is display text. Its account names ("Opus weekly limit",
+        // "rate_limit") must not be read as the failure's own limit, and the heading match is
+        // case-sensitive, so classification has to run on the message as written before lowercasing.
+        let message = "All Claude accounts for anthropic-subscription are currently blocked (authentication error).\n  account 'billing-team': auth_error\n  account 'Opus weekly limit': rate_limit\n  /login anthropic-subscription - re-authenticate to refresh the blocked account\n  /claude-account list - inspect account states (retry-after-ms: 60000)";
+        let (time, mut cooldowns) = clock(0.0);
+        cooldowns.note(
+            "a/m",
+            SelectorFailure {
+                error_message: Some(message),
+                ..Default::default()
+            },
+        );
+        // Not the 30s rate-limit duration the account list would otherwise select; the generic default.
+        time.store(299_999, Ordering::SeqCst);
+        assert!(cooldowns.is_suppressed("a/m"));
+        time.store(300_000, Ordering::SeqCst);
+        assert!(!cooldowns.is_suppressed("a/m"));
     }
 
     #[test]

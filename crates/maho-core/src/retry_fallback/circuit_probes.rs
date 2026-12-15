@@ -43,7 +43,9 @@ static QUOTA_EXHAUSTION_PATTERN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 
 /// senpi ai `isQuotaExhaustionMessage`.
 pub fn is_quota_exhaustion_message(error_message: Option<&str>) -> bool {
-    let Some(error_message) = error_message else {
+    // senpi#4712: a pool refusal's account names are display-only, so they are never classified.
+    let error_message = super::classification_text::fallback_classification_text(error_message);
+    let Some(error_message) = error_message.as_deref() else {
         return false;
     };
     let stripped = maho_ai::utils::retry::strip_provider_request_ids(error_message);
