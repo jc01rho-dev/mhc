@@ -735,6 +735,7 @@ fn normalize_retained_entry(
         } => EntryKind::Compaction {
             summary: summary.clone(),
             retained_tail,
+            first_user_message: None,
             tokens_before: *tokens_before,
             details: details.clone(),
             usage: *usage,

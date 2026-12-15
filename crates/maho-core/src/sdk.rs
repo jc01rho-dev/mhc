@@ -65,6 +65,8 @@ pub struct CreateAgentSessionOptions {
     pub prompt_surface: Option<maho_ext_api::PromptSurface>,
     /// senpi `browserEngine`: absent means none was chosen.
     pub browser_engine: Option<String>,
+    /// senpi `sessionGrants` (senpi#7944): the session's grant policy; `None` is unrestricted.
+    pub session_grants: Option<Vec<String>>,
 }
 
 /// `noTools` suppression mode.
@@ -791,6 +793,11 @@ pub async fn create_agent_session(
     }
     if let Some(engine) = options.browser_engine.clone() {
         session.set_browser_engine(engine);
+    }
+    // senpi#7944: the session's grant policy is applied at construction, before resources load, so a
+    // policy-governed session withholds context files, skills and prompt templates its grants omit.
+    if options.session_grants.is_some() {
+        session.set_session_grants(options.session_grants.clone());
     }
     session.set_no_builtin_tools(options.no_tools == Some(NoToolsMode::Builtin));
     // `modelRuntime.setSettingsManager(settings)`: provider concurrency limits follow live settings.

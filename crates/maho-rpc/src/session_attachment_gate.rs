@@ -17,6 +17,8 @@ pub const ATTACH_GATE_EXEMPT: &[&str] = &[
     "attach_session",
     "reclaim_session",
     "get_effect_status",
+    // senpi#7107: a session-less observing read of extension state never attaches.
+    "read_extension_state",
     "get_state",
     "get_snapshot",
     "get_messages",
@@ -157,5 +159,35 @@ mod tests {
                 "{read} must reach an unattached observer"
             );
         }
+    }
+
+    // senpi#7107: a session-less observing read of extension state reaches an unattached observer, refreshes
+    // no session's activity and starts no work (it passes the held guard too).
+    #[test]
+    fn the_extension_read_is_an_observing_read_everywhere() {
+        let env = HashMap::new();
+        let read = "read_extension_state";
+        assert!(
+            ATTACH_GATE_EXEMPT.contains(&read),
+            "{read} must stay exempt from the attach gate"
+        );
+        assert_eq!(
+            attachment_gate(Some("stranger"), read, Some("s"), false, || env.clone()),
+            AttachmentGate::Pass,
+            "{read} must reach an unattached observer"
+        );
+        assert_eq!(
+            crate::method_effects::method_effect(read),
+            Some(crate::method_effects::MethodEffect::Read),
+            "{read} must be an effect-free read"
+        );
+        assert!(
+            !crate::session_command_activity::refreshes_session_activity(read),
+            "{read} must not refresh a session's idle clock"
+        );
+        assert!(
+            !crate::session_held::requires_session_held_check(read),
+            "{read} must not be refused as new work on a held session"
+        );
     }
 }

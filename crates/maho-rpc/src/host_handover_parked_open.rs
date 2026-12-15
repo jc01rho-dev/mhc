@@ -531,6 +531,7 @@ mod tests {
             append_system_prompt: Some("SYNTHETIC-PERSONA".into()),
             tools: Some(vec!["read".into()]),
             exclude_tools: Some(vec!["write".into()]),
+            grants: None,
         };
         let mut with_persona = profile();
         with_persona.persona = Some(persona.clone());

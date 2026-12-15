@@ -84,10 +84,7 @@ pub fn plan_loaded_tail(entries: &[Value]) -> Option<LoadedTail> {
     }
 
     let header = entries.iter().find(|entry| kind(entry) == "session");
-    let prefix: Vec<&Value> = entries[..first_kept_index]
-        .iter()
-        .filter(|entry| kind(entry) != "session" && keeps_before_window(entry, &path_ids))
-        .collect();
+    let prefix = retained_before_window(&entries[..first_kept_index], &path_ids);
     let mut retained: Vec<Value> = header.into_iter().cloned().collect();
     let mut parent_id: Option<&str> = None;
     for entry in &prefix {
@@ -119,13 +116,70 @@ pub fn plan_loaded_tail(entries: &[Value]) -> Option<LoadedTail> {
     })
 }
 
-/// Before the window, the mirror keeps the leaf path's non-message entries and every label and
-/// session name, which describe the whole session rather than one branch.
-fn keeps_before_window(entry: &Value, path_ids: &HashSet<&str>) -> bool {
-    if matches!(kind(entry), "label" | "session_info") {
-        return true;
+/// What the resident mirror keeps from before a compaction's kept window, after a live compaction
+/// and on reopen alike, in file order: every label and session name, which describe the whole
+/// session rather than one branch, and of the leaf path's other entries the newest of each kind
+/// (each `customType` for a custom entry) - the model and thinking level the window starts from,
+/// the latest compaction, an extension's latest state marker, which is what a branch reader
+/// walking back for the newest one finds. Conversation (`message`, `custom_message`) is what the
+/// compaction summarized, and lifecycle bookkeeping is folded from the whole history (senpi#7596);
+/// both, and every older marker of a kind, stay in the file, where full-history reads and
+/// `reduceHistory` folds get them. Without the newest-per-kind bound the mirror grew with the
+/// session's age: a 32-compaction orchestrator kept 11,486 pre-window entries, 54.6 MB of live
+/// heap against 9.4 MB (senpi#8168).
+pub fn retained_before_window<'a>(prefix: &'a [Value], path_ids: &HashSet<&str>) -> Vec<&'a Value> {
+    let mut newest_of_kind: HashMap<String, &str> = HashMap::new();
+    for entry in prefix {
+        let entry_kind = kind(entry);
+        if entry_kind == "session" || !is_state_before_window(entry) {
+            continue;
+        }
+        let Some(id) = id_of(entry) else { continue };
+        if !path_ids.contains(id) {
+            continue;
+        }
+        let key = if entry_kind == "custom" {
+            format!(
+                "custom:{}",
+                entry
+                    .get("customType")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            )
+        } else {
+            entry_kind.to_owned()
+        };
+        newest_of_kind.insert(key, id);
     }
-    kind(entry) != "message" && id_of(entry).is_some_and(|id| path_ids.contains(id))
+    let kept: HashSet<&str> = newest_of_kind.into_values().collect();
+    prefix
+        .iter()
+        .filter(|entry| {
+            let entry_kind = kind(entry);
+            entry_kind != "session"
+                && (matches!(entry_kind, "label" | "session_info")
+                    || id_of(entry).is_some_and(|id| kept.contains(id)))
+        })
+        .collect()
+}
+
+fn is_state_before_window(entry: &Value) -> bool {
+    !matches!(kind(entry), "message" | "custom_message") && !is_lifecycle_bookkeeping(entry)
+}
+
+const LIFECYCLE_BOOKKEEPING_TYPES: &[&str] = &[
+    "session-lifecycle",
+    "work-custody",
+    "child-lifecycle",
+    "interrupted-run",
+];
+
+fn is_lifecycle_bookkeeping(entry: &Value) -> bool {
+    kind(entry) == "custom"
+        && entry
+            .get("customType")
+            .and_then(Value::as_str)
+            .is_some_and(|custom_type| LIFECYCLE_BOOKKEEPING_TYPES.contains(&custom_type))
 }
 
 fn leaf_path<'a>(leaf: Option<&'a Value>, by_id: &HashMap<&str, &'a Value>) -> Vec<&'a Value> {
@@ -160,6 +214,30 @@ mod tests {
             message("b", Some("a")),
         ];
         assert_eq!(plan_loaded_tail(&entries), None);
+    }
+
+    #[test]
+    fn retained_before_window_keeps_only_the_newest_marker_of_each_kind() {
+        fn custom(id: &str, custom_type: &str) -> Value {
+            json!({ "type": "custom", "id": id, "customType": custom_type, "data": {} })
+        }
+        let entries = vec![
+            json!({ "type": "session", "id": "s" }),
+            message("u1", None),
+            custom("c1", "my-ext.state"),
+            custom("c2", "engine-turn-start"),
+            custom("c3", "my-ext.state"),
+            json!({ "type": "custom_message", "id": "cm1", "content": "delivered", "display": true }),
+            json!({ "type": "label", "id": "l1", "targetId": "u1", "label": "first round" }),
+            custom("lc1", "session-lifecycle"),
+            json!({ "type": "thinking_level_change", "id": "t1", "thinkingLevel": "high" }),
+            json!({ "type": "model_change", "id": "m1", "provider": "p", "modelId": "m" }),
+            custom("c4", "my-ext.state"),
+        ];
+        let path_ids: HashSet<&str> = entries.iter().filter_map(id_of).collect();
+        let kept = retained_before_window(&entries, &path_ids);
+        let kept_ids: Vec<&str> = kept.iter().filter_map(|entry| id_of(entry)).collect();
+        assert_eq!(kept_ids, vec!["c2", "l1", "t1", "m1", "c4"]);
     }
 
     #[test]
