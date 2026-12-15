@@ -115,14 +115,75 @@ fn format_match_row(row: &Value, theme: &Theme) -> String {
     }
 }
 
+fn quoted(value: &str) -> String {
+    serde_json::Value::String(value.into()).to_string()
+}
+
+/// The first line of an incomplete search: why it stopped short, how much of the ordered walk it covered,
+/// and how to continue. None for a complete search; tolerates details from before these fields existed.
+fn incomplete_headline(details: &Value) -> Option<String> {
+    if details.get("status").and_then(Value::as_str) != Some("partial") {
+        return None;
+    }
+    let scan = details.get("scan").unwrap_or(&Value::Null);
+    let why = match details.get("timeoutMs").and_then(Value::as_u64) {
+        Some(timeout) if scan.get("timedOut").and_then(Value::as_bool) == Some(true) => {
+            format!("timed out after {timeout} ms")
+        }
+        _ if scan.get("timedOut").and_then(Value::as_bool) == Some(true) => "timed out".into(),
+        _ => String::new(),
+    };
+    let searched = scan
+        .get("filesSearched")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let covered = match scan.get("filesTotal").and_then(Value::as_u64) {
+        Some(total) => format!("searched {searched} of {total} candidate files"),
+        None => {
+            format!("searched {searched} files before the file walk finished (total unknown)")
+        }
+    };
+    let unread = unread_files(details);
+    let next = match details.get("resume").and_then(Value::as_str) {
+        Some(cursor) => format!("continue with resume: {}", quoted(cursor)),
+        None if unread > 0 => {
+            format!("grep the {unread} file(s) listed without lines directly to read them")
+        }
+        None if scan.get("timedOut").and_then(Value::as_bool) == Some(true) => {
+            "raise timeoutMs or narrow path/glob to cover the rest".into()
+        }
+        None => "read those files directly to see the content that was not searched".into(),
+    };
+    Some(format!("INCOMPLETE ({why}): {covered}; {next}."))
+}
+
+/// Matching files whose lines the timed-out second phase never read; listed by path with no count.
+fn unread_files(details: &Value) -> usize {
+    if details.get("matchCount").is_some_and(Value::is_null) {
+        return 0;
+    }
+    details
+        .get("fileMatches")
+        .and_then(Value::as_array)
+        .map_or(0, |files| {
+            files
+                .iter()
+                .filter(|file| file.get("count").is_some_and(Value::is_null))
+                .count()
+        })
+}
+
 fn no_match_text(details: &Value) -> String {
     match details.get("status").and_then(Value::as_str) {
         Some("pageEnd") => format!(
             "No more results (skip={})",
             details.get("skip").and_then(Value::as_u64).unwrap_or(0)
         ),
-        Some("partial") => String::from("No matches found in searched portion"),
-        _ => String::from("No matches found"),
+        Some("partial") => String::from("0 matches in the files searched so far."),
+        _ => match details.get("resumedAfter").and_then(Value::as_str) {
+            Some(cursor) => format!("No matches found after {}", quoted(cursor)),
+            None => String::from("No matches found"),
+        },
     }
 }
 
@@ -201,6 +262,9 @@ fn format_grouped_result(
     cwd: &str,
 ) -> String {
     let mut lines: Vec<String> = Vec::new();
+    if let Some(headline) = incomplete_headline(details) {
+        lines.push(theme.fg(ThemeColor::Warning, &headline));
+    }
     let groups = groups_from_details(details);
     if groups.is_empty() {
         lines.push(theme.fg(ThemeColor::ToolOutput, &no_match_text(details)));
@@ -315,7 +379,6 @@ fn format_grep_result(
 
 #[derive(Default)]
 pub struct GrepRenderers;
-
 impl ToolRenderers for GrepRenderers {
     fn is_built_in(&self) -> bool {
         true
@@ -338,5 +401,138 @@ impl ToolRenderers for GrepRenderers {
     ) -> Option<RenderedComponent> {
         let text = format_grep_result(result, options, theme, context.show_images, context.cwd);
         Some(Rc::new(RefCell::new(Text::with_padding(text, 0, 0))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn theme() -> Theme {
+        Theme::builtin("dark", crate::theme::ColorMode::Truecolor).expect("builtin theme")
+    }
+
+    fn incomplete() -> Value {
+        serde_json::json!({
+            "version": 1,
+            "engine": "native",
+            "status": "partial",
+            "complete": false,
+            "resume": "logs/0398.jsonl",
+            "resumedAfter": null,
+            "timeoutMs": 30000,
+            "cwd": "/tmp/project",
+            "paths": ["/tmp/project"],
+            "matches": [],
+            "fileMatches": [],
+            "matchCount": 0,
+            "fileCount": 0,
+            "skip": 0,
+            "nextSkip": null,
+            "fileLimitReached": false,
+            "perFileLimitReached": false,
+            "totalLimitReached": false,
+            "scan": {
+                "counts": {"matches": 0, "files": 0, "exact": false},
+                "filesSearched": 398,
+                "filesTotal": 1533,
+                "resumeAfter": "logs/0398.jsonl",
+                "limitReached": false,
+                "perFileLimitReached": false,
+                "skippedBinary": 0,
+                "missingPaths": [],
+                "warnings": [],
+                "timedOut": true,
+                "elapsedMs": 5,
+                "effectivePattern": "needle",
+                "patternKind": "regex",
+                "regexEngine": "rust"
+            },
+            "linesTruncated": false
+        })
+    }
+
+    /// senpi test/grep/renderer.test.ts: an incomplete no-match search never shows a no-match headline.
+    #[test]
+    fn an_incomplete_no_match_search_leads_with_the_shared_incomplete_headline() {
+        let details = incomplete();
+        let theme = theme();
+        let text = format_grouped_result(
+            &details,
+            ToolRenderResultOptions {
+                expanded: true,
+                is_partial: false,
+            },
+            &theme,
+            "/tmp/project",
+        );
+        let plain = maho_tui::utils::strip_terminal_sequences(&text);
+        let first = plain.trim_start().lines().next().unwrap_or_default();
+        assert_eq!(
+            first,
+            "INCOMPLETE (timed out after 30000 ms): searched 398 of 1533 candidate files; continue with resume: \"logs/0398.jsonl\"."
+        );
+        assert!(!plain.contains("No matches"));
+    }
+
+    /// A complete search keeps the plain no-match headline, unless it continued from a cursor.
+    #[test]
+    fn a_complete_search_keeps_the_plain_no_match_headline() {
+        for (resumed_after, expected) in [
+            (Value::Null, "No matches found"),
+            (Value::from("b.ts"), "No matches found after \"b.ts\""),
+        ] {
+            let details = serde_json::json!({
+                "version": 1,
+                "engine": "native",
+                "status": "noMatch",
+                "complete": true,
+                "resume": null,
+                "resumedAfter": resumed_after,
+                "timeoutMs": 30000,
+                "cwd": "/tmp/project",
+                "paths": ["/tmp/project"],
+                "matches": [],
+                "fileMatches": [],
+                "matchCount": 0,
+                "fileCount": 0,
+                "skip": 0,
+                "nextSkip": null,
+                "fileLimitReached": false,
+                "perFileLimitReached": false,
+                "totalLimitReached": false,
+                "scan": {
+                    "counts": {"matches": 0, "files": 0, "exact": true},
+                    "filesSearched": 4,
+                    "filesTotal": 4,
+                    "resumeAfter": null,
+                    "limitReached": false,
+                    "perFileLimitReached": false,
+                    "skippedBinary": 0,
+                    "missingPaths": [],
+                    "warnings": [],
+                    "timedOut": false,
+                    "elapsedMs": 5,
+                    "effectivePattern": "needle",
+                    "patternKind": "regex",
+                    "regexEngine": "rust"
+                },
+                "linesTruncated": false
+            });
+            let text = format_grouped_result(
+                &details,
+                ToolRenderResultOptions {
+                    expanded: false,
+                    is_partial: false,
+                },
+                &theme(),
+                "/tmp/project",
+            );
+            let plain = maho_tui::utils::strip_terminal_sequences(&text);
+            assert_eq!(
+                plain.trim_start().lines().next().unwrap_or_default(),
+                expected
+            );
+        }
     }
 }

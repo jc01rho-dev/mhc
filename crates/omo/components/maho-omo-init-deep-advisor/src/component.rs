@@ -208,6 +208,7 @@ impl maho_ext_api::Extension for InitDeepAdvisorComponent {
             }),
             maho_ext_api::ExtensionHandlerOptions {
                 preview_safe: true,
+                policy_safe: false,
                 mutates_messages: None,
                 tools: None,
             },

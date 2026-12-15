@@ -114,6 +114,39 @@ fn given_cancelled_node_when_send_outcome_is_not_continuable_then_retry_remedy_i
 }
 
 #[test]
+fn given_an_uncertain_send_when_folded_then_node_delivery_uncertain() {
+    let (_harness, options, record) = lease_fixture(
+        crate::dag::types::DagRunStatus::Running,
+        DagNodeState::Completed,
+    );
+    let node = record.nodes[0].clone();
+    let outcome = SendOutcome::Uncertain {
+        task_id: "task-1".into(),
+        run_epoch: 1,
+        reason: "Delivery is uncertain; do not resend.".into(),
+    };
+    let error = match fold_send_outcome(&options, &record, &node, "task-1", outcome) {
+        Ok(result) => panic!(
+            "expected node_delivery_uncertain, got {:?}",
+            result.delivery
+        ),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, DagNodeControlErrorCode::NodeDeliveryUncertain);
+    assert!(
+        error
+            .message
+            .contains("Delivery is uncertain; do not resend."),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        DagNodeControlErrorCode::NodeDeliveryUncertain.as_str(),
+        "node_delivery_uncertain"
+    );
+}
+
+#[test]
 fn given_retried_child_is_revived_when_watcher_settles_then_node_is_folded_once() {
     let _record = test_record(
         crate::dag::types::DagRunStatus::Failed,

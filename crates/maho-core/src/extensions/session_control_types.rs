@@ -3,10 +3,12 @@ use futures::future::BoxFuture;
 use maho_ext_api::AbortSignal;
 use serde_json::{Value, json};
 pub const SESSION_CONTROL_DELIVERY_TYPE: &str = "session_control_delivery";
+/// How a delivery reaches a session: `steer` and `followUp` start a turn on an idle session or join the running one;
+/// `notice` never starts a turn and never adds one (senpi#7964).
 pub fn is_session_control_delivery_details(v: &Value) -> bool {
     v["delivery_id"].is_string()
         && v["source"] == "session_control"
-        && ["steer", "followUp"].contains(&v["deliverAs"].as_str().unwrap_or(""))
+        && ["steer", "followUp", "notice"].contains(&v["deliverAs"].as_str().unwrap_or(""))
 }
 pub fn session_control_sender_of(details: &Value) -> Option<Value> {
     if !is_session_control_delivery_details(details) {
@@ -50,6 +52,16 @@ pub trait SessionControlActions: Send + Sync {
     fn admission_gate(&self) -> Value;
     fn admit_external_message(&self, input: Value) -> Result<Value, String>;
     fn list_admitted_deliveries(&self) -> Value;
+    /// senpi `pi.session.reserveTurnsThrough` (omo#15871): numbers up to `epoch` are promised to queued
+    /// follow-ups, so no other run takes them. A value that is not a positive turn number is refused.
+    fn reserve_turns_through(&self, _epoch: Value) -> Result<(), String> {
+        Err("this session does not issue turn numbers".to_owned())
+    }
+    /// senpi `pi.session.restoreTurnEpoch`: the session issued numbers up to `epoch` before this engine
+    /// started, so none of them is issued again.
+    fn restore_turn_epoch(&self, _epoch: Value) -> Result<(), String> {
+        Err("this session does not issue turn numbers".to_owned())
+    }
     fn persist_header_now(&self) -> BoxFuture<'_, Result<(), String>>;
     fn relocation_offered(&self) -> bool {
         false

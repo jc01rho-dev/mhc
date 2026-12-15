@@ -246,6 +246,62 @@ async fn registered_session_dispatch_get_state_correlates_and_preserves_runtime_
     session.dispose().await;
 }
 
+/// senpi#7944 review HIGH 2: a session opened under `persona.grants` runs under that policy once its runtime is
+/// installed in the registry, for a factory that did not apply it while building the session.
+#[tokio::test]
+async fn installing_a_runtime_puts_it_under_the_open_personas_grants() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = session_in(&temp).await;
+    let cwd = session.cwd();
+    let models = session.model_registry().clone();
+    let services = maho_core::agent_session_services::AgentSessionServices {
+        cwd: cwd.clone(),
+        agent_dir: session.agent_dir(),
+        auth_storage: std::sync::Arc::clone(&models.auth_storage),
+        model_registry: models,
+        settings_manager: SettingsManager::from_storage(
+            Box::new(InMemorySettingsStorage::default()),
+            false,
+        ),
+        diagnostics: vec![],
+    };
+    let runtime = std::sync::Arc::new(maho_core::agent_session_runtime::AgentSessionRuntime::new(
+        session.clone(),
+        services,
+        vec![],
+        None,
+        None,
+    ));
+    let mut registry = RpcSessionRegistry::default();
+    let OpenAdmission::Create(handle) = registry
+        .admit_open(
+            RpcSessionLaunchProfile {
+                runtime: maho_core::agent_session_runtime::AgentSessionLaunchProfile {
+                    cwd: cwd.clone(),
+                    ..Default::default()
+                },
+                persona: Some(maho_rpc::session_persona::SessionPersona {
+                    grants: Some(vec!["skills".to_owned()]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            false,
+            0.0,
+        )
+        .unwrap()
+    else {
+        panic!("expected create admission")
+    };
+    assert_eq!(session.session_grants(), None);
+    registry.install_runtime(&handle, runtime).unwrap();
+    assert_eq!(
+        session.session_grants(),
+        Some(std::collections::BTreeSet::from(["skills".to_owned()]))
+    );
+    session.dispose().await;
+}
+
 /// senpi#7283 (3733-rpc-session-activity.test.ts): `activity` reports the current wake-source counts to a
 /// client that did not see the transition, and returns to idle when the source drains.
 #[tokio::test]

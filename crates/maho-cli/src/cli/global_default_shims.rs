@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use maho_core::generated_shim_banner::{generated_shim_banner, has_generated_shim_banner};
+use maho_core::generated_shim_banner::{generated_shim_banner, is_generated_shim};
 
 use super::extension_registry::GLOBAL_DEFAULT_EXTENSION_IDS;
 
@@ -50,7 +50,7 @@ pub fn active_global_default_extension_ids(agent_dir: &Path) -> BTreeSet<&'stati
         .copied()
         .filter(|extension_id| {
             std::fs::read_to_string(global_default_extension_shim_path(agent_dir, extension_id))
-                .is_ok_and(|content| has_generated_shim_banner(&content))
+                .is_ok_and(|content| is_generated_shim(&content))
         })
         .collect()
 }

@@ -16,6 +16,10 @@ pub const SESSION_STATUS_CAPABILITY: &str = "session_status";
 /// Host capability: `subscribe_sessions { dialogs: true }` observes dialog registration and settlement
 /// (`ui_request_pending`/`ui_request_settled`) without receiving command replies (senpi#4266).
 pub const DIALOG_OBSERVER_CAPABILITY: &str = "dialog_observer";
+/// Host capability: `list_sessions` lists every retained session parked on this endpoint as a `dormant: true` row
+/// (senpi#7609), and `list_background` answers the session's live background set (senpi#7862). One flag: both read
+/// the retained/loaded background residency the host already keeps.
+pub const BACKGROUND_SET_CAPABILITY: &str = "background_set";
 pub const WARM_CAPABILITY: &str = "warm";
 pub const PARK_CLAIM_CAPABILITY: &str = "park_claim";
 pub const MOVED_PATH_GUARD_CAPABILITY: &str = "moved_path_guard";
@@ -32,6 +36,9 @@ pub const ABORT_KEEP_QUEUED_CAPABILITY: &str = "abort_keep_queued";
 /// HOST capability: each caller of a session answers for its own telemetry (senpi#7446) on `open_session.telemetry`,
 /// `attach_session.telemetry` and `set_telemetry_consent`; the host's own setting AND every caller's grant decide.
 pub const TELEMETRY_CONSENT_CAPABILITY: &str = "telemetry_consent";
+/// Host capability: `admit_external_message` takes `deliverAs: "notice"` (senpi#7964), a delivery that never starts
+/// a turn and never adds one. A caller that must not wake a session sends a notice only to a host that names this.
+pub const DELIVERY_NOTICE_CAPABILITY: &str = "delivery_notice";
 /// Host supports explicit held-wake release; its command reply acknowledges admission.
 pub const RESUME_SESSION_CAPABILITY: &str = "resume_session";
 /// Host honors `open_session.attended:false` instead of silently starting unattended work.

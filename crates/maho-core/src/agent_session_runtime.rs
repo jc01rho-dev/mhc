@@ -1232,6 +1232,11 @@ impl AgentSessionRuntime {
             append_system_prompt,
             // A session's own persona instructions follow it through every replacement (senpi launch profile).
             append_system_prompt_text: self.session.append_system_prompt_text(),
+            // So does its grant policy: a replacement that dropped it would run unrestricted (senpi#7944).
+            session_grants: self
+                .session
+                .session_grants()
+                .map(|held| held.into_iter().collect()),
             cwd: Some(cwd.clone()),
             agent_dir: Some(self.services.agent_dir.clone()),
             model_runtime: Some(self.services.model_runtime().clone()),

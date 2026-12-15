@@ -26,6 +26,9 @@ pub enum HoldKind {
     SessionHold,
     RunFence,
     InheritedHold,
+    /// The session's history, not its newest input, is what the model's provider refuses (senpi#8003). It holds
+    /// automatic turns only: a person's input, Stop and a model switch stay open.
+    BlockedByHistory,
 }
 
 impl HoldKind {
@@ -35,6 +38,7 @@ impl HoldKind {
             Self::SessionHold => "session_hold",
             Self::RunFence => "run_fence",
             Self::InheritedHold => "inherited_hold",
+            Self::BlockedByHistory => "blocked_by_history",
         }
     }
 
@@ -44,6 +48,7 @@ impl HoldKind {
             "session_hold" => Some(Self::SessionHold),
             "run_fence" => Some(Self::RunFence),
             "inherited_hold" => Some(Self::InheritedHold),
+            "blocked_by_history" => Some(Self::BlockedByHistory),
             _ => None,
         }
     }

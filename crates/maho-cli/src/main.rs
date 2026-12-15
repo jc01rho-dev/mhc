@@ -19,6 +19,13 @@ const POST_SESSION_BLOCKING_GRACE: std::time::Duration = std::time::Duration::fr
 const ENTRY_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
+    // senpi#4170: the cwd guard comes first, as in senpi's entries. The kill guard, the memory hook and an internal role
+    // all run before `run()`, and a deleted working directory must be recovered before any of them reads it.
+    if let Err(error) = maho_cli::valid_cwd::ensure_valid_cwd() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{error}");
+        std::process::exit(1);
+    }
     let early_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = maho_cli::cli::kill_guard_command::dispatch_kill_guard_command(&early_args)
     {
@@ -194,7 +201,6 @@ fn run() -> Result<i32, String> {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // senpi main.ts `main()`: `resetTimings()` opens the startup phase timeline (`PI_TIMING=1`).
     maho_core::timings::reset_timings(maho_core::timings::TimingLabel::Main);
-    maho_cli::valid_cwd::ensure_valid_cwd().map_err(|e| e.to_string())?;
     // senpi rpc-entry.ts: the `<app>-rpc` entry is `main(["--mode", "rpc", ...argv])`; the single native
     // binary answers it when invoked through an argv0 ending in `-rpc` (a symlink or copy).
     if std::env::args_os()
@@ -1042,11 +1048,16 @@ fn run() -> Result<i32, String> {
     // MIT profile: first-run setup prompts before the first interactive session on a terminal.
     #[cfg(not(feature = "omo"))]
     maho_cli::cli::first_run::first_run_gate(&parsed);
+    // senpi#7494: the OSC 7577 token is read and removed here, on the single-threaded entry thread and before the
+    // runtime, `AgentSession`, or any child exists. Doing it inside the interactive loop would race `getenv`/spawn on
+    // a multithreaded process and would leave children spawned earlier holding the token; only interactive mode can
+    // write the report, so non-interactive runs just lose it from their environment.
+    let resume_token = maho_tui::program_resume_reporter::take_program_resume_token();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(maho_cli::cli::runtime::run(parsed));
+    let result = runtime.block_on(maho_cli::cli::runtime::run(parsed, resume_token));
     // senpi returns as soon as `dispose()` resolves; Rust's `Runtime::drop` waits forever for
     // `spawn_blocking` closures, so a memory settle save that outlived its deadline kept mhc alive
     // after the TUI had already stopped and printed its resume hint. Bound that wait here.

@@ -124,31 +124,50 @@ fn earlier_cut(full_text: &str) -> Option<(&str, f64)> {
         .then(|| (text, maho_ai::utils::js::string_to_number(digits)))
 }
 
+/// The cuttable text of a request: a user message's text, or a shell command's output.
+fn request_text(request: &Value) -> Option<String> {
+    match role(request) {
+        Some("bashExecution") => request["output"].as_str().map(str::to_owned),
+        Some("user") => match &request["content"] {
+            Value::String(text) => Some(text.clone()),
+            Value::Array(blocks) => Some(
+                blocks
+                    .iter()
+                    .map(|block| {
+                        if block["type"] == "text" {
+                            block["text"].as_str().unwrap_or_default()
+                        } else {
+                            ""
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `request` with its cuttable text replaced; a shell command keeps its command line.
+fn with_request_text(request: &Value, text: &str) -> Value {
+    let mut next = request.clone();
+    match role(request) {
+        Some("bashExecution") => next["output"] = Value::String(text.to_owned()),
+        Some("user") => next["content"] = Value::String(text.to_owned()),
+        _ => {}
+    }
+    next
+}
+
 fn truncate_request_to_budget(messages: &[Value], target_tokens: u64) -> Option<Vec<Value>> {
     let index = last_user_like_index(messages);
     let request = messages.get(index)?;
-    if role(request) != Some("user") {
-        return None;
-    }
+    let full_text = request_text(request)?;
     let request_tokens = estimate_wire_tokens(request);
     if request_tokens <= target_tokens {
         return None;
     }
-    let full_text = match &request["content"] {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .map(|block| {
-                if block["type"] == "text" {
-                    block["text"].as_str().unwrap_or_default()
-                } else {
-                    ""
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    };
     let (text, already_cut) = earlier_cut(&full_text).unwrap_or((&full_text, 0.0));
     // JS measures/slices UTF-16 code units. A cut between a surrogate pair leaves a lone
     // surrogate in JS; it decodes to U+FFFD here, still one unit, so lengths and estimates match.
@@ -158,20 +177,21 @@ fn truncate_request_to_budget(messages: &[Value], target_tokens: u64) -> Option<
     }
     let available = target_tokens
         .saturating_sub(estimate_total_tokens(messages).saturating_sub(request_tokens));
-    let mut text_request = request.clone();
-    text_request["content"] = Value::String(text.into());
+    let text_request = with_request_text(request, text);
     let text_tokens = estimate_wire_tokens(&text_request).max(1);
     let mut keep =
         (units.len().saturating_sub(1)).min(TRUNCATED_REQUEST_MIN_CHARS.max(
             ((units.len() as u128 * u128::from(available)) / u128::from(text_tokens)) as usize,
         ));
     loop {
-        let mut truncated = request.clone();
-        truncated["content"] = Value::String(format!(
-            "{}\n\n[... {} more characters truncated]",
-            String::from_utf16_lossy(&units[..keep]),
-            maho_ai::utils::js::number_to_string((units.len() - keep) as f64 + already_cut)
-        ));
+        let truncated = with_request_text(
+            request,
+            &format!(
+                "{}\n\n[... {} more characters truncated]",
+                String::from_utf16_lossy(&units[..keep]),
+                maho_ai::utils::js::number_to_string((units.len() - keep) as f64 + already_cut)
+            ),
+        );
         if estimate_wire_tokens(&truncated) <= available || keep <= TRUNCATED_REQUEST_MIN_CHARS {
             let mut result = messages.to_vec();
             result[index] = truncated;
@@ -345,5 +365,17 @@ mod tests {
         assert_eq!(bound_summarization_input(&messages, 8000, 0), messages[..1]);
         let custom = vec![json!({"role":"custom","content":"x".repeat(40000)})];
         assert_eq!(bound_summarization_input(&custom, 8000, 0), custom);
+    }
+    #[test]
+    fn a_shell_output_request_is_cut_and_keeps_its_command() {
+        let request = json!({"role":"bashExecution","command":"cat huge.log","output":format!("log {}","z".repeat(200_000)),"exitCode":0,"timestamp":0});
+        let bounded = bound_summarization_input(std::slice::from_ref(&request), 8000, 100);
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0]["role"], "bashExecution");
+        assert_eq!(bounded[0]["command"], "cat huge.log");
+        let output = bounded[0]["output"].as_str().expect("output");
+        assert!(output.starts_with("log z"));
+        assert!(output.ends_with(" more characters truncated]"));
+        assert!(estimate_total_tokens(&bounded) <= summarization_history_budget(8000, 100));
     }
 }

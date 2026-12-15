@@ -47,3 +47,9 @@ workspace = true
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# senpi#7901 (ledger row 52): its own binary, because registering an engine-only list forces `process` JS
+# isolation for every kernel in the process and would change what the other integration modules observe.
+[[test]]
+name = "engine_only_env"
+path = "tests/engine_only_env.rs"

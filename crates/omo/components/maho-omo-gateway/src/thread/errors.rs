@@ -50,6 +50,8 @@ pub const THREAD_ERROR_CODES: &[&str] = &[
     "relay_requires_paid_plan",
     "alias_taken",
     "gateway_schema_too_new",
+    "not_creator",
+    "metadata_too_large",
     "not_applied",
 ];
 

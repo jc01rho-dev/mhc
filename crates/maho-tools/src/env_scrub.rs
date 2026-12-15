@@ -1,6 +1,9 @@
 //! Secret scrubbing for model-run bash environments; the implementation lives in
 //! `maho-process-env` so `maho-codemode` can share it without depending on `maho-tools`.
-pub use maho_process_env::env_scrub::{is_secret_key, scrub_secrets};
+pub use maho_process_env::env_scrub::{
+    EnvMap, engine_only_names, is_secret_key, scrub_secrets, set_engine_only_env, withhold_names,
+    withhold_names_on, withhold_registered,
+};
 
 #[cfg(test)]
 mod tests {

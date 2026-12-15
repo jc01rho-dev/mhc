@@ -12,7 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const REGION_LOGIN_TIMEOUT_MS: u64 = 15_000;
@@ -60,6 +60,21 @@ pub async fn api_key_login_credential(
     key: &str,
     region: Option<&str>,
 ) -> Result<ApiKeyCredential, String> {
+    api_key_login_credential_within(
+        provider,
+        key,
+        region,
+        Instant::now() + Duration::from_millis(REGION_LOGIN_TIMEOUT_MS),
+    )
+    .await
+}
+
+async fn api_key_login_credential_within(
+    provider: Option<&dyn Provider>,
+    key: &str,
+    region: Option<&str>,
+    deadline: Instant,
+) -> Result<ApiKeyCredential, String> {
     let Some(region) = region else {
         return Ok(ApiKeyCredential {
             key: Some(key.to_owned()),
@@ -90,16 +105,14 @@ pub async fn api_key_login_credential(
             region_asked: region_asked.clone(),
         }),
     );
-    let mut credential = tokio::time::timeout(
-        Duration::from_millis(REGION_LOGIN_TIMEOUT_MS),
-        api_key.login(&interaction),
-    )
-    .await
-    .map_err(|_| {
-        controller.abort(None);
-        format!("{provider_name} API key login timed out.")
-    })?
-    .map_err(|error| error.to_string())?;
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    let mut credential = tokio::time::timeout(timeout, api_key.login(&interaction))
+        .await
+        .map_err(|_| {
+            controller.abort(None);
+            format!("{provider_name} API key login timed out.")
+        })?
+        .map_err(|error| error.to_string())?;
     if !region_asked.load(Ordering::SeqCst) {
         let Some(env) = credential.env.as_ref() else {
             return Err(format!(
@@ -125,7 +138,8 @@ pub async fn verify_api_key_region_base_url(
     key: &str,
     region: &str,
 ) -> Result<Option<String>, String> {
-    let credential = api_key_login_credential(provider, key, Some(region)).await?;
+    let deadline = Instant::now() + Duration::from_millis(REGION_LOGIN_TIMEOUT_MS);
+    let credential = api_key_login_credential_within(provider, key, Some(region), deadline).await?;
     let Some(api_key) = provider
         .and_then(Provider::auth)
         .and_then(|auth| auth.api_key.as_ref())
@@ -133,8 +147,9 @@ pub async fn verify_api_key_region_base_url(
         return Ok(None);
     };
     let signal = AbortController::new().signal();
+    let timeout = deadline.saturating_duration_since(Instant::now());
     let resolved = tokio::time::timeout(
-        Duration::from_millis(REGION_LOGIN_TIMEOUT_MS),
+        timeout,
         api_key.resolve(
             &maho_ai::auth::context::default_provider_auth_context(),
             Some(&credential),
@@ -218,7 +233,9 @@ mod tests {
             })
         }
 
-        /// A region answered at login routes to that region's host; none keeps the catalog host.
+        /// Unit fixture intent: this fake keeps the login→resolve contract in-process (other answers
+        /// keep the catalog host), so it asserts resolution only. The wire probe against an actual HTTP
+        /// host is covered by the RPC integration fixture, whose different intent is documented there.
         async fn resolve(
             &self,
             _ctx: &dyn AuthContext,

@@ -667,6 +667,16 @@ impl SettingsStorage for InMemorySettingsStorage {
     }
 }
 
+/// senpi `envFlag` (instruction-scope.ts): `1`/`true`/`yes`/`on` is true, `0`/`false`/`no`/`off` is false, and
+/// any other value is unset, so the setting decides.
+fn context_files_env_flag(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 pub fn is_mergeable_object(value: &Value) -> bool {
     matches!(value, Value::Object(_))
 }
@@ -767,6 +777,10 @@ pub struct SettingsManager {
     /// senpi `trustFolder`: the folder this manager decides trust for, bound by the session that owns the manager. A
     /// throwaway reader has none and answers from its decision.
     trust_folder: Option<crate::project_trust_folder::ProjectTrustFolder>,
+    /// The project folder and agent dir this manager reads for the executable-key gate (senpi#6362).
+    /// `None` for an in-memory manager, which has no project scope to gate.
+    project_cwd: Option<String>,
+    project_agent_dir: Option<String>,
     /// senpi `projectTrustLocked`: the launch named the project trust, so a "Do not trust" saved later never withdraws it.
     project_trust_locked: bool,
     global_settings_load_error: Option<String>,
@@ -851,6 +865,8 @@ impl SettingsManager {
             trust_from_full_access: false,
             trust_epoch: 0,
             trust_folder: None,
+            project_cwd: None,
+            project_agent_dir: None,
             project_trust_locked: false,
             global_settings_load_error: global_load.1,
             project_settings_load_error: project_load.1,
@@ -870,7 +886,19 @@ impl SettingsManager {
         project_trusted: bool,
     ) -> SettingsManager {
         let storage = FileSettingsStorage::new(cwd, agent_dir, home_dir);
-        SettingsManager::from_storage(Box::new(storage), project_trusted)
+        let mut manager = SettingsManager::from_storage(Box::new(storage), project_trusted);
+        // senpi#6362/#7633/#7636: the manager may have loaded the project scope as trusted before the
+        // person's saved decision for this folder was known. When that saved decision is "untrusted", the
+        // keys that name an executable are dropped and reported here, so a reload or a later trust change
+        // cannot resurrect them.
+        manager.project_cwd = Some(cwd.to_owned());
+        manager.project_agent_dir = Some(agent_dir.to_owned());
+        manager.apply_project_executable_gate();
+        manager.settings = deep_merge_settings(
+            &deep_merge_settings(&manager.global_settings, &manager.project_settings),
+            &manager.overrides,
+        );
+        manager
     }
 
     /// Pinned `SettingsManager.inMemory(globalSettings, { projectTrusted })`: a manager backed by
@@ -1103,6 +1131,9 @@ impl SettingsManager {
         self.project_settings_load_error = error.clone();
         self.record_load_error(SettingsScope::Project, error);
         self.record_warnings(SettingsScope::Project, warnings);
+        // senpi#7636: a trust change re-applies the gate, so a project whose saved decision is still
+        // "untrusted" never gets its executable-naming keys back.
+        self.apply_project_executable_gate();
         self.settings = deep_merge_settings(
             &deep_merge_settings(&self.global_settings, &self.project_settings),
             &self.overrides,
@@ -1111,6 +1142,19 @@ impl SettingsManager {
 
     pub fn errors(&self) -> &[SettingsError] {
         &self.errors
+    }
+
+    /// senpi `dropUntrustedProjectKeys` (#6362, #7633, #7636): re-reads the person's saved decision for
+    /// this project and drops the project scope's executable-naming keys when it is "untrusted". Every
+    /// load, reload and trust change calls it, so the keys cannot come back.
+    pub fn drop_untrusted_project_keys(&mut self) -> bool {
+        let before = self.project_settings.len();
+        self.apply_project_executable_gate();
+        self.settings = deep_merge_settings(
+            &deep_merge_settings(&self.global_settings, &self.project_settings),
+            &self.overrides,
+        );
+        self.project_settings.len() != before
     }
 
     pub fn global_settings_load_error(&self) -> Option<&str> {
@@ -1314,11 +1358,49 @@ impl SettingsManager {
         self.set(SettingsScope::Global, &values)
     }
 
-    /// senpi `contextFiles` settings (`contextFiles.*` size limits).
+    /// senpi `contextFiles` settings: the size limits from the merged settings, and the instruction scope
+    /// (`agentDirOnly`, `stopAt`) as senpi `getInstructionScope` resolves it (omo#15455).
     pub fn get_context_files_limits(&self) -> Option<crate::context_files::ContextFileLimits> {
-        self.get_value("contextFiles")
+        self.get_context_files_limits_with_env(&std::env::vars().collect())
+    }
+
+    /// `get_context_files_limits` against an explicit environment. The scope takes the brand
+    /// `CONTEXT_FILES_AGENT_DIR_ONLY` / `CONTEXT_FILES_STOP_AT` value first (a set value wins; an unrecognised
+    /// flag falls back to the setting), then the session overrides and the global settings. A project's
+    /// settings never decide where the user's own instructions come from, so that layer is skipped.
+    pub(crate) fn get_context_files_limits_with_env(
+        &self,
+        env: &HashMap<String, String>,
+    ) -> Option<crate::context_files::ContextFileLimits> {
+        let mut limits: crate::context_files::ContextFileLimits = self
+            .get_value("contextFiles")
             .cloned()
             .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default();
+        limits.agent_dir_only = context_files_env_flag(
+            crate::brand::env_value("CONTEXT_FILES_AGENT_DIR_ONLY", env).as_deref(),
+        )
+        .or_else(|| {
+            self.user_context_files_value("agentDirOnly")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+        limits.stop_at = crate::brand::env_value("CONTEXT_FILES_STOP_AT", env)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                self.user_context_files_value("stopAt")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            });
+        (limits != crate::context_files::ContextFileLimits::default()).then_some(limits)
+    }
+
+    /// One `contextFiles.<key>` value from the user's own layers: the session overrides, then the global settings.
+    fn user_context_files_value(&self, key: &str) -> Option<&Value> {
+        [&self.overrides, &self.global_settings]
+            .into_iter()
+            .find_map(|layer| layer.get("contextFiles")?.get(key))
     }
 
     /// `handoffHint` settings with their defaults (senpi#3230).
@@ -1764,7 +1846,7 @@ impl SettingsManager {
         )
     }
 
-    /// senpi `setFallbackRevertPolicy`: `cooldown-expiry` or `never`.
+    /// senpi `setFallbackRevertPolicy`: `turn` (the default), `cooldown-expiry` or `never`.
     pub fn set_fallback_revert_policy(&mut self, policy: &str) -> Result<(), String> {
         self.set_nested(
             SettingsScope::Global,
@@ -2234,6 +2316,7 @@ impl SettingsManager {
     /// identity (listeners, overrides) and re-reads the project scope from the new cwd.
     pub fn rebind_cwd(&mut self, cwd: &str) {
         self.storage.rebind_cwd(cwd);
+        self.project_cwd = Some(cwd.to_owned());
         self.settings_paths.remove(&SettingsScope::Project);
         self.selected_sources.remove(&SettingsScope::Project);
         self.reload();
@@ -2273,11 +2356,69 @@ impl SettingsManager {
         self.project_settings = project_load.0;
         self.global_settings_load_error = global_load.1;
         self.project_settings_load_error = project_load.1;
+        // senpi#6362/#7636: the gate runs on every load, so a reload cannot resurrect an untrusted project's
+        // executable-naming keys.
+        self.apply_project_executable_gate();
         self.settings = deep_merge_settings(
             &deep_merge_settings(&self.global_settings, &self.project_settings),
             &self.overrides,
         );
         self.notify_provider_settings();
+    }
+
+    /// senpi `dropUntrustedProjectKeys`, applied wherever the project scope was (re)loaded: the person's
+    /// saved decision for this project is "untrusted", so the project scope's executable-naming keys are
+    /// dropped and the drop is reported, named by the file's path relative to the project.
+    ///
+    /// A trust store that cannot be read or parsed fails closed (the keys are dropped), since an unreadable
+    /// decision must never open the gate.
+    fn apply_project_executable_gate(&mut self) {
+        let (Some(cwd), Some(agent_dir)) =
+            (self.project_cwd.clone(), self.project_agent_dir.clone())
+        else {
+            return;
+        };
+        let Some(settings_path) = self.settings_paths.get(&SettingsScope::Project).cloned() else {
+            return;
+        };
+        // The saved decision, read fresh. A store that cannot be read fails closed: an unreadable trust
+        // file must never open the gate.
+        let store = crate::trust_manager::ProjectTrustStore::new(&agent_dir);
+        // The store answers `Some(decision)` for a saved entry and `None` for no entry.
+        let untrusted = match store.get(&cwd) {
+            Ok(saved) => saved == Some(false),
+            Err(_) => true,
+        };
+        if !untrusted {
+            return;
+        }
+        let ignored = crate::project_executable_settings::executable_setting_paths_in(
+            &Value::Object(self.project_settings.clone()),
+        );
+        if ignored.is_empty() {
+            return;
+        }
+        self.project_settings = crate::project_executable_settings::without_setting_paths(
+            &Value::Object(self.project_settings.clone()),
+            &ignored,
+        )
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+        if let Some(notice) = crate::project_executable_settings::ignored_project_settings_notice(
+            std::path::Path::new(&cwd),
+            std::path::Path::new(&settings_path),
+            &ignored,
+        ) {
+            self.errors.push(SettingsError {
+                scope: SettingsScope::Project,
+                path: Some(crate::project_executable_settings::project_relative_path(
+                    std::path::Path::new(&cwd),
+                    std::path::Path::new(&settings_path),
+                )),
+                error: notice,
+            });
+        }
     }
 }
 
@@ -2515,6 +2656,117 @@ pub fn serialize_settings(settings: &Settings) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// senpi tests `6362-untrusted-project-executable-settings.test.ts` (senpi#6362, #7633, #7636): under a
+    /// saved "untrusted" decision, the project's executable-naming keys are dropped from the merged settings
+    /// while every other project key survives, and the report names the file relative to the project.
+    #[test]
+    fn a_saved_untrusted_decision_drops_the_project_executable_keys() {
+        let dir = tempfile::tempdir().expect("project");
+        let project = dir.path();
+        let agent = project.join("agent");
+        let scope_dir = project.join(config_dir_name());
+        std::fs::create_dir_all(&scope_dir).expect("settings dir");
+        std::fs::write(
+            scope_dir.join("settings.json"),
+            r#"{"shellPath":"/bin/zsh","theme":"dark"}"#,
+        )
+        .expect("settings");
+        std::fs::create_dir_all(&agent).expect("agent dir");
+        let decisions = {
+            let mut decisions = std::collections::BTreeMap::new();
+            decisions.insert(
+                crate::trust_manager::normalize_cwd(&project.to_string_lossy()),
+                Some(false),
+            );
+            decisions
+        };
+        crate::trust_manager::write_trust_file(
+            &crate::project_executable_settings::project_trust_file_path(&agent).to_string_lossy(),
+            &decisions,
+        )
+        .expect("trust file");
+
+        let manager = SettingsManager::create(
+            &project.to_string_lossy(),
+            &agent.to_string_lossy(),
+            &project.to_string_lossy(),
+            true,
+        );
+        // `create` sees the saved "untrusted" decision and drops the file's executable keys itself.
+        assert!(
+            !manager.settings.contains_key("shellPath"),
+            "an untrusted project's shellPath is dropped"
+        );
+        assert_eq!(
+            manager.settings.get("theme"),
+            Some(&json!("dark")),
+            "every other project key survives"
+        );
+        let notice = manager
+            .errors()
+            .iter()
+            .find(|error| error.scope == SettingsScope::Project)
+            .map(|error| error.error.clone())
+            .expect("a project-scope notice");
+        assert!(notice.contains("shellPath"), "{notice}");
+        assert!(
+            notice.contains(&format!("{}/settings.json", config_dir_name())),
+            "the notice names the file as the project knows it: {notice}"
+        );
+    }
+
+    /// senpi#7636 (ledger row 214) review (HIGH): the gate runs on every load, so a reload cannot bring an
+    /// untrusted project's executable-naming keys back.
+    #[test]
+    fn a_reload_does_not_resurrect_an_untrusted_projects_executable_keys() {
+        let dir = tempfile::tempdir().expect("project");
+        let project = dir.path();
+        let agent = project.join("agent");
+        let scope_dir = project.join(config_dir_name());
+        std::fs::create_dir_all(&scope_dir).expect("settings dir");
+        std::fs::write(
+            scope_dir.join("settings.json"),
+            r#"{"shellPath":"/bin/zsh","theme":"dark"}"#,
+        )
+        .expect("settings");
+        std::fs::create_dir_all(&agent).expect("agent dir");
+        let decisions = {
+            let mut decisions = std::collections::BTreeMap::new();
+            decisions.insert(
+                crate::trust_manager::normalize_cwd(&project.to_string_lossy()),
+                Some(false),
+            );
+            decisions
+        };
+        crate::trust_manager::write_trust_file(
+            &crate::project_executable_settings::project_trust_file_path(&agent).to_string_lossy(),
+            &decisions,
+        )
+        .expect("trust file");
+
+        let mut manager = SettingsManager::create(
+            &project.to_string_lossy(),
+            &agent.to_string_lossy(),
+            &project.to_string_lossy(),
+            true,
+        );
+        assert!(!manager.settings.contains_key("shellPath"));
+        // A reload re-reads the file; the gate must drop the key again.
+        manager.reload();
+        assert!(
+            !manager.settings.contains_key("shellPath"),
+            "a reload does not resurrect the untrusted project's shellPath"
+        );
+        assert_eq!(manager.settings.get("theme"), Some(&json!("dark")));
+        // A trust change re-applies it too.
+        manager.set_project_trusted(false);
+        manager.set_project_trusted(true);
+        assert!(
+            !manager.settings.contains_key("shellPath"),
+            "a trust change does not resurrect the untrusted project's shellPath"
+        );
+    }
 
     #[test]
     fn builtin_extension_allowlist_and_denylist_read_merged_settings() {
@@ -3102,6 +3354,109 @@ mod tests {
             manager.settings_path(SettingsScope::Global),
             Some(agent.join("settings.json").to_string_lossy().as_ref())
         );
+    }
+
+    fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// A file-backed manager over a global and a project settings file, trusted so both layers load.
+    fn manager_over_files(global: &str, project: &str) -> (tempfile::TempDir, SettingsManager) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let agent = home.join(".omo").join("agent");
+        let project_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        std::fs::create_dir_all(project_dir.join(".omo")).expect("mkdir");
+        std::fs::write(agent.join("settings.json"), global).expect("write");
+        std::fs::write(project_dir.join(".omo/settings.json"), project).expect("write");
+        let manager = SettingsManager::create(
+            &project_dir.to_string_lossy(),
+            &agent.to_string_lossy(),
+            &home.to_string_lossy(),
+            true,
+        );
+        (tmp, manager)
+    }
+
+    /// senpi `getInstructionScope` (omo#15455, row 189): the scope comes from the environment, then the
+    /// user's own settings; the size limits still merge across layers.
+    #[test]
+    fn the_instruction_scope_comes_from_the_environment_then_the_user_settings() {
+        let (_tmp, manager) = manager_over_files(
+            r#"{"contextFiles":{"agentDirOnly":true,"stopAt":"/user/stop","maxBytesPerFile":2048}}"#,
+            r#"{"contextFiles":{"agentDirOnly":false,"stopAt":"/project/stop","maxTotalBytes":4096}}"#,
+        );
+
+        let limits = manager
+            .get_context_files_limits_with_env(&env_of(&[]))
+            .expect("limits");
+        assert!(limits.agent_dir_only);
+        assert_eq!(limits.stop_at.as_deref(), Some("/user/stop"));
+        assert_eq!(limits.max_bytes_per_file, Some(2048.0));
+        assert_eq!(limits.max_total_bytes, Some(4096.0));
+
+        let from_env = manager
+            .get_context_files_limits_with_env(&env_of(&[
+                ("SENPI_CONTEXT_FILES_AGENT_DIR_ONLY", "off"),
+                ("SENPI_CONTEXT_FILES_STOP_AT", " /env/stop "),
+            ]))
+            .expect("limits");
+        assert!(
+            !from_env.agent_dir_only,
+            "a set environment flag wins over the setting"
+        );
+        assert_eq!(from_env.stop_at.as_deref(), Some("/env/stop"));
+
+        let unrecognised = manager
+            .get_context_files_limits_with_env(&env_of(&[(
+                "SENPI_CONTEXT_FILES_AGENT_DIR_ONLY",
+                "maybe",
+            )]))
+            .expect("limits");
+        assert!(
+            unrecognised.agent_dir_only,
+            "an unrecognised flag falls back to the setting"
+        );
+    }
+
+    #[test]
+    fn a_projects_settings_never_set_the_instruction_scope() {
+        let (_tmp, manager) = manager_over_files(
+            "{}",
+            r#"{"contextFiles":{"agentDirOnly":true,"stopAt":"/project/stop"}}"#,
+        );
+
+        assert_eq!(
+            manager.get_context_files_limits_with_env(&env_of(&[])),
+            None
+        );
+        let from_env = manager
+            .get_context_files_limits_with_env(&env_of(&[(
+                "SENPI_CONTEXT_FILES_AGENT_DIR_ONLY",
+                "1",
+            )]))
+            .expect("limits");
+        assert!(from_env.agent_dir_only);
+        assert_eq!(from_env.stop_at, None);
+    }
+
+    #[test]
+    fn session_overrides_win_over_the_global_instruction_scope() {
+        let mut manager = SettingsManager::in_memory(
+            settings(r#"{"contextFiles":{"agentDirOnly":false,"stopAt":"/global/stop"}}"#),
+            false,
+        );
+        manager.apply_overrides(&settings(r#"{"contextFiles":{"agentDirOnly":true}}"#));
+
+        let limits = manager
+            .get_context_files_limits_with_env(&env_of(&[]))
+            .expect("limits");
+        assert!(limits.agent_dir_only);
+        assert_eq!(limits.stop_at.as_deref(), Some("/global/stop"));
     }
 
     #[test]

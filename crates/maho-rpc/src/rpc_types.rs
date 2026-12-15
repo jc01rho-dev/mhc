@@ -47,6 +47,10 @@ pub const RPC_ERROR_SESSION_CLOSING: &str = "session_closing";
 pub const RPC_ERROR_SESSION_PATH_IN_USE: &str = "session_path_in_use";
 pub const RPC_ERROR_SESSION_RESERVATION_LIMIT: &str = "session_reservation_limit";
 pub const RPC_ERROR_MISSING_SESSION_ID: &str = "missing_session_id";
+/// A `read_extension_state` no loaded session can answer (senpi#7107): the host never loads or reopens one
+/// for it.
+pub const RPC_ERROR_EXTENSION_RUNTIME_UNAVAILABLE: &str =
+    maho_ext_api::EXTENSION_RUNTIME_UNAVAILABLE;
 pub const RPC_ERROR_MULTI_SESSION_DISABLED: &str = "multi_session_disabled";
 pub const RPC_ERROR_INVALID_PATH: &str = "invalid_path";
 pub const RPC_ERROR_OPEN_FAILED: &str = "open_failed";
@@ -82,6 +86,10 @@ pub const RPC_ERROR_RELEASE_UNSUPPORTED: &str = "release_unsupported";
 pub const RPC_ERROR_RELEASE_FAILED: &str = "release_failed";
 /// A draining host parks every session itself; `release_session` and `open_session` are refused meanwhile.
 pub const RPC_ERROR_HOST_DRAINING: &str = "host_draining";
+/// A draining host's `prompt` answer when the prompt was still in preflight as the handoff grace ended: it was
+/// cancelled before its turn started and nothing of it was recorded, so the client sends it again to the successor
+/// (senpi#8061).
+pub const RPC_ERROR_HANDOFF_PREFLIGHT_EXPIRED: &str = "handoff_preflight_expired";
 /// `release_session.expectSessionId` names another session than the one behind the route now (it was replaced):
 /// nothing was released. `errorData.expected` repeats the caller's id; after an interrupt, `taken_from` says the input
 /// in `dropped` came out of that session, which the handle no longer names (senpi#6484).
@@ -114,6 +122,16 @@ pub const RPC_ERROR_EVAL_CELLS_UNAVAILABLE: &str = "eval_cells_unavailable";
 pub const RPC_ERROR_PROVIDER_CREDENTIALS_MISSING: &str = "provider_credentials_missing";
 pub const RPC_ERROR_PROVIDER_CREDENTIALS_EXPIRED: &str = "provider_credentials_expired";
 pub const RPC_ERROR_NO_MODEL_SELECTED: &str = "no_model_selected";
+/// `retire_session` names no durable id, or a blank one (senpi `retire-session.ts`).
+/// An id two session files of this host carry (senpi `session_ambiguous`), an id none carries, and a host that keeps
+/// no session files are its other refusals.
+pub const RPC_ERROR_SESSION_LIVE: &str = "session_live";
+/// `retire_session` names an id two session files of this host carry.
+pub const RPC_ERROR_SESSION_AMBIGUOUS: &str = "session_ambiguous";
+/// `retire_session` names an id no session file of this host carries.
+pub const RPC_ERROR_SESSION_NOT_FOUND: &str = "session_not_found";
+/// `retire_session` on a host that keeps no agent directory (and so no session files).
+pub const RPC_ERROR_RETIRE_SESSION_UNSUPPORTED: &str = "retire_session_unsupported";
 pub const RPC_ERROR_UNKNOWN_COMMAND: &str = "unknown_command";
 pub const RPC_ERROR_HOST_STOPPING: &str = "host_stopping";
 /// A sealed (overflowed) session's output cannot be reattached; the client unloads and reopens it.
@@ -523,6 +541,16 @@ pub enum RpcCommandBody {
         #[serde(skip_serializing_if = "Option::is_none")]
         data: Option<Value>,
     },
+    /// An observing read of extension state (senpi#7107): reaches only a handler registered with
+    /// `observe`, never attaches, and without `sessionId` is answered by the oldest loaded session.
+    ReadExtensionState {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+        /// Accepted for wire parity; the read is observing whether or not it is set.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observe: Option<bool>,
+    },
     GetAuthProviders,
     LoginStart {
         provider: String,
@@ -884,10 +912,19 @@ pub enum RpcCommandBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retire: Option<bool>,
     },
+    /// Retires a session this host holds only as a file, by its durable id, without opening it (senpi
+    /// `retire_session`, oh-my-openagent#15268). A session an engine of this host holds is refused `session_live`.
+    RetireSession {
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        durable_session_id: Value,
+    },
     ListSessions {
         #[serde(rename = "include_workers", skip_serializing_if = "Option::is_none")]
         include_workers: Option<bool>,
     },
+    /// The session's live background work (senpi#7862): detached eval cells and background bash sessions, the work
+    /// that outlives its turn. An observing read: it never refreshes the session's activity.
+    ListBackground,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1007,6 +1044,9 @@ pub enum RpcExtensionUiRequestBody {
     Select {
         title: String,
         options: Vec<String>,
+        /// Login choices: stable provider ids in the same order as the display labels (senpi `optionIds`, senpi#1783).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        option_ids: Option<Vec<String>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         timeout: Option<f64>,
     },

@@ -5,15 +5,9 @@ use serde_json::{Map, Value, json};
 use super::failures::folder_failure;
 use super::thread_worktree::{ThreadWorktree, WorktreeOutcome, WorktreeRequest};
 use super::worktree_rpc::THREAD_WORKTREE_RPC;
-use crate::thread::control::close_ladder::{RecordAnswer, SESSION_GONE, close_ladder};
-use crate::thread::control::open_reply::{open_refusal, opened_engine_id};
-use crate::thread::control::port::{CloseOptions, CloseOutcome, ControlError};
 use crate::thread::errors::{ThreadToolFailure, is_thread_error_code, thread_tool_failure};
-use crate::thread::remote::outcome::relay_outcome_failure;
-use crate::thread::remote::ports::{
-    RemoteCommandOutcome, RemoteLocateOutcome, RemoteThreadSurface, SessionCommandOptions,
-};
-use crate::thread::remote::remote_ops::{not_signed_in_failure, reply_data};
+use crate::thread::remote::far_request::far_extension_request;
+use crate::thread::remote::ports::RemoteThreadSurface;
 
 fn unsupported(device: &str, message: impl Into<String>, next: &str) -> ThreadToolFailure {
     thread_tool_failure(
@@ -77,129 +71,26 @@ fn far_outcome(data: &Map<String, Value>, device: &str) -> WorktreeOutcome {
     )))
 }
 
-struct FarAnswered {
-    data: Map<String, Value>,
-    left_open: Option<String>,
-}
-
+/// One worktree request to another device's omo (`far_extension_request`, `omo.thread.worktree`,
+/// `worktree_rpc.rs`).
 async fn far_worktree_request(
     remote: &RemoteThreadSurface,
     device: &str,
     cwd: &str,
     request: Value,
-) -> Result<FarAnswered, Box<ThreadToolFailure>> {
-    let opened = remote
-        .sessions
-        .endpoint_command(
-            device.to_owned(),
-            json!({ "type": "open_session", "retain_on_disconnect": true, "cwd": cwd }),
-        )
-        .await;
-    let (response, located_hint) = match &opened {
-        RemoteCommandOutcome::Ok {
-            response, located, ..
-        } => (response, located.clone()),
-        _ => {
-            return Err(Box::new(open_refusal(
-                &opened,
-                device,
-                Some(cwd),
-                None,
-                None,
-            )));
-        }
-    };
-    let data = reply_data(response);
-    let state = data
-        .get("state")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let Some(engine_id) = opened_engine_id(&data, &state) else {
-        return Err(Box::new(unsupported(
-            device,
-            format!("Device {device} opened no session for the worktree request."),
-            "Update omo on that device.",
-        )));
-    };
-    let key = match located_hint {
-        Some(key) => key,
-        None => match remote.sessions.locate(device.to_owned(), engine_id).await {
-            RemoteLocateOutcome::Located { session_id } => session_id,
-            RemoteLocateOutcome::Refused { reason } => {
-                return Err(not_signed_in_failure(&reason, device).unwrap_or_else(|| {
-                    Box::new(unsupported(
-                        device,
-                        format!(
-                            "Device {device} could not address its worktree session ({reason})."
-                        ),
-                        "Update omo on that device.",
-                    ))
-                }));
-            }
-        },
-    };
-    let answered = remote
-        .sessions
-        .session_command(
-            device.to_owned(),
-            key.clone(),
-            json!({ "type": "extension_request", "sessionId": key, "name": THREAD_WORKTREE_RPC, "data": request }),
-            SessionCommandOptions::default(),
-        )
-        .await;
-    let result: Result<Map<String, Value>, Box<ThreadToolFailure>> = match &answered {
-        RemoteCommandOutcome::Ok { response, .. } => Ok(reply_data(response)),
-        RemoteCommandOutcome::Refused { reason, .. } if reason.contains(THREAD_WORKTREE_RPC) => {
-            Err(Box::new(unsupported(
-                device,
-                format!("omo on device {device} cannot create worktrees yet."),
-                "Update omo on that device, then retry.",
-            )))
-        }
-        other => Err(relay_outcome_failure(other, device)),
-    };
-    let closed = close_ladder(
-        &key,
-        |rpc, _wait_ms| {
-            let key = key.clone();
-            async move {
-                let outcome = remote
-                    .sessions
-                    .session_command(
-                        device.to_owned(),
-                        key,
-                        rpc,
-                        SessionCommandOptions::default(),
-                    )
-                    .await;
-                match outcome {
-                    RemoteCommandOutcome::Ok { response, .. } => {
-                        Ok(RecordAnswer::Ok(reply_data(&response)))
-                    }
-                    RemoteCommandOutcome::Refused { reason, .. }
-                        if SESSION_GONE.contains(&reason.as_str()) =>
-                    {
-                        Ok(RecordAnswer::Gone(reason))
-                    }
-                    other => Err(ControlError::Refused(relay_outcome_failure(&other, device))),
-                }
-            }
-        },
-        CloseOptions::default(),
-        None,
+) -> Result<crate::thread::remote::far_request::FarAnswered, Box<ThreadToolFailure>> {
+    far_extension_request(
+        remote,
+        device,
+        cwd,
+        THREAD_WORKTREE_RPC,
+        request,
+        (
+            &format!("omo on device {device} cannot create worktrees yet."),
+            "Update omo on that device, then retry.",
+        ),
     )
-    .await;
-    let data = result?;
-    let left_open = match closed {
-        Ok(answer) if matches!(answer.outcome, CloseOutcome::Closed | CloseOutcome::NotLive) => {
-            None
-        }
-        Ok(_) => Some(format!("{key} (held_elsewhere)")),
-        Err(ControlError::Refused(failure)) => Some(format!("{key} ({})", failure.code.as_str())),
-        Err(ControlError::Transport(message)) => Some(format!("{key} ({message})")),
-    };
-    Ok(FarAnswered { data, left_open })
+    .await
 }
 
 /// Creates a thread's worktree on another device (`far_worktree_request`).

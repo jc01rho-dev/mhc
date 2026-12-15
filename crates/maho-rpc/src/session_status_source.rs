@@ -54,20 +54,18 @@ pub struct SessionStatusHub {
     pub source: HostStatusSource,
 }
 
-/// What a live in-process session contributes (senpi `sessionRuntimeView`).
 /// Why a held session is held, with how many peer deliveries wait behind the hold (senpi#7583).
 pub fn live_row_hold(
     session: &maho_core::agent_session::AgentSession,
 ) -> Option<crate::session_row_hold::SessionRowHold> {
-    // The hold is decided first: `session_row_hold` reads the pending count only as the row's `queueDepth`, so a
-    // session with no reportable hold never counts its queue, and a held one counts it once.
-    let hold = crate::session_row_hold::session_row_hold(&session.holds(), 0)?;
-    Some(crate::session_row_hold::SessionRowHold {
-        queue_depth: session.external_admission().pending_count(),
-        ..hold
-    })
+    let row = crate::session_row_hold::session_row_hold(
+        &session.holds(),
+        session.external_admission().pending_count(),
+    )?;
+    serde_json::from_value(row).ok()
 }
 
+/// What a live in-process session contributes (senpi `sessionRuntimeView`).
 pub fn session_runtime_view(
     session: &maho_core::agent_session::AgentSession,
 ) -> SessionStatusRuntimeView {
@@ -86,7 +84,8 @@ pub fn session_runtime_view(
     }
 }
 
-/// What a worker's last published state contributes (senpi `runtimeView` over `worker.snapshot.state`).
+/// What a worker's last published state contributes (senpi `runtimeView` over `worker.snapshot.state`). A
+/// snapshot's own `hold` (senpi#7583) rides here, since the worker publishes no separate `snapshot.hold`.
 pub fn worker_runtime_view(state: &Value) -> SessionStatusRuntimeView {
     let count = |key: &str| state[key].as_array().map_or(0, Vec::len);
     SessionStatusRuntimeView {
