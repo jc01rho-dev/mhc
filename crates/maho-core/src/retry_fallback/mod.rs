@@ -3,6 +3,7 @@ pub mod candidates;
 pub mod chains;
 pub mod circuit;
 pub mod circuit_probes;
+pub mod classification_text;
 pub mod controller;
 pub mod controller_types;
 pub mod cooldown;

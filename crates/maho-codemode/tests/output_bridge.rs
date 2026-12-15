@@ -324,6 +324,7 @@ async fn returns_task_output_from_a_real_javascript_cell() {
     }
     let tool = create_eval_tool(Arc::new(CreateEvalToolOptions {
         completion_handles: Arc::new(Default::default()),
+        resolve_secret_for_fill: None,
         eval_handle_host: None,
         owner_session_id: None,
         register_detached_cell_job: None,

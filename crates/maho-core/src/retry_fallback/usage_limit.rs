@@ -35,7 +35,9 @@ fn pattern_matches(pattern: &std::sync::LazyLock<Option<regex::Regex>>, text: &s
 /// senpi `usageLimitScope(errorMessage)`: who a usage limit named only in prose binds. `Model`: the provider
 /// refused this model only; `Account`: the credential itself is spent.
 pub fn usage_limit_scope_text(error_message: Option<&str>) -> Option<UsageLimitScope> {
-    let error_message = error_message?;
+    // senpi#4712: a pool refusal's account names are display-only, so they are never classified.
+    let classified = super::classification_text::fallback_classification_text(error_message);
+    let error_message = classified.as_deref()?;
     // Claude Code's "You've reached your Fable limit. Switch to another model" names the family it binds.
     if crate::credential_pool::model_scope::rate_limit_model_family(error_message).is_some() {
         return Some(UsageLimitScope::Model);
@@ -126,13 +128,56 @@ fn describe_account_limit(provider: &str, raw: &str) -> String {
     }
 }
 
+/// senpi `AccountUsageLimitError` (senpi#7843, senpi#7870): a spent account with nowhere to route.
+/// `resets_at` is the epoch ms the provider stated the limit resets at (a guessed hold never sets
+/// it), so an RPC client can say when it lifts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountUsageLimitRefusal {
+    pub message: String,
+    pub resets_at: Option<i64>,
+}
+
+impl AccountUsageLimitRefusal {
+    /// The `errorCode` an RPC refusal answers with (senpi#7843).
+    pub const CODE: &'static str = "account_usage_limit";
+}
+
+/// The provider whose account advice `text` is, when it has the shape `describe_account_limit` writes.
+/// A binding that only receives the failure as a string uses it to recover the refusal's code.
+pub fn account_advice_provider(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("The ")?;
+    let (provider, _) = rest.split_once(" account usage limit has been reached")?;
+    (!provider.is_empty())
+        .then(|| provider.to_owned())
+        .filter(|_| text.contains(". Switch to another provider with /model"))
+}
+
 /// senpi `AccountUsageLimitError`: a spent account with nowhere to route, phrased as the account advice.
 pub fn account_usage_limit_error(provider: &str, raw: Option<&str>) -> String {
-    describe_account_limit(
-        provider,
-        raw.filter(|raw| !raw.is_empty())
-            .unwrap_or("usage limit reached"),
-    )
+    account_usage_limit_refusal(provider, raw, None).message
+}
+
+/// The refusal `provider` answers with when `raw` (the spent account's own error) names no usable model:
+/// the advice of `describe_account_limit`, plus `resets_at` - the epoch ms the account's stated hold
+/// lifts at (senpi#7870). `None` when the hold's length was a guessed default.
+pub fn account_usage_limit_refusal(
+    provider: &str,
+    raw: Option<&str>,
+    resets_at: Option<f64>,
+) -> AccountUsageLimitRefusal {
+    AccountUsageLimitRefusal {
+        message: describe_account_limit(
+            provider,
+            raw.filter(|raw| !raw.is_empty())
+                .unwrap_or("usage limit reached"),
+        ),
+        resets_at: resets_at
+            .filter(|at| at.is_finite() && *at > 0.0)
+            .map(|at| {
+                // Epoch ms fits i64 for any instant a provider could state; a wild clock saturates.
+                at as i64
+            }),
+    }
 }
 
 pub fn describe_usage_limit_entry(mut entry: Value) -> Value {
@@ -223,6 +268,49 @@ mod tests {
             scope: UsageLimitScope::Model,
         });
         assert_eq!(describe_usage_limit_message(&message), message);
+    }
+
+    /// senpi#7870: the refusal carries the reset instant the account's hold stated, and none for a
+    /// guessed hold, so a client is never told a time the provider did not give.
+    #[test]
+    fn the_refusal_carries_the_stated_reset_and_the_code() {
+        let stated = account_usage_limit_refusal(
+            "anthropic-subscription",
+            Some("You've hit your session limit · resets 3pm"),
+            Some(1_800_000_000_000.0),
+        );
+        assert_eq!(
+            stated.message,
+            "The anthropic-subscription account usage limit has been reached (resets 3pm). Switch to another provider with /model, or configure another provider in retry.fallbackChains."
+        );
+        assert_eq!(stated.resets_at, Some(1_800_000_000_000));
+        assert_eq!(AccountUsageLimitRefusal::CODE, "account_usage_limit");
+        // A hold whose length was a guessed default states no instant.
+        let guessed = account_usage_limit_refusal("faux", Some("usage limit reached"), None);
+        assert_eq!(guessed.resets_at, None);
+        // The thin wrapper stays the message alone.
+        assert_eq!(
+            account_usage_limit_error("faux", Some("usage limit reached")),
+            guessed.message
+        );
+    }
+
+    /// The code is recoverable from the advice text alone, for a binding that only receives the string.
+    #[test]
+    fn the_account_advice_names_its_provider() {
+        let advice = account_usage_limit_error("faux", Some("usage limit reached"));
+        assert_eq!(account_advice_provider(&advice).as_deref(), Some("faux"));
+        assert_eq!(
+            account_advice_provider(
+                "The anthropic-subscription account usage limit has been reached (resets 3:20am). Switch to another provider with /model, or configure another provider in retry.fallbackChains."
+            )
+            .as_deref(),
+            Some("anthropic-subscription")
+        );
+        assert_eq!(
+            account_advice_provider("Authentication failed for \"faux\"."),
+            None
+        );
     }
 
     /// senpi c2bef0ffa4: a model_config cause is not a usage limit and yields no scope.

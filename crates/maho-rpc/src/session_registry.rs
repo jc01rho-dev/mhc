@@ -202,6 +202,35 @@ impl RpcSessionRegistry {
             .filter(|entry| !entry.speculative)
             .count()
     }
+    /// senpi `reserveHandle`: a handle a dormant row is listed under, distinct from every open entry's. The entry
+    /// it names later is the one an open of the same path creates, so a client that listed a parked session keeps
+    /// the handle it listed.
+    pub fn reserve_handle(&mut self) -> String {
+        self.next_handle += 1;
+        format!("rpc-{}", self.next_handle)
+    }
+    /// The oldest OPEN, loaded session of this registry (senpi#7107 `registry.list().find(row => row.status ===
+    /// "open")`, whose binding must exist to answer): handles are `rpc-<n>` in open order, so the numerically
+    /// smallest one is the oldest. Speculative entries, sessions still opening, closing ones and entries with no
+    /// runtime never answer.
+    pub fn oldest_open_session_id(&self) -> Option<String> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| {
+                !entry.speculative
+                    && entry.close.state == RpcSessionState::Open
+                    && entry.runtime.is_some()
+            })
+            .min_by_key(|(handle, _)| Self::handle_ordinal(handle.as_str()))
+            .map(|(handle, _)| handle.clone())
+    }
+    /// A handle's open-order number (`rpc-<n>`); a handle of any other shape sorts last.
+    fn handle_ordinal(handle: &str) -> u64 {
+        handle
+            .strip_prefix("rpc-")
+            .and_then(|n| n.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    }
     fn size_changed(&self) {
         if let Some(hook) = &self.on_size_change {
             hook(self.size());
@@ -459,10 +488,23 @@ impl RpcSessionRegistry {
     }
     pub fn admit_open_with_policy(
         &mut self,
+        profile: RpcSessionLaunchProfile,
+        retain: bool,
+        now: f64,
+        attach_only: bool,
+    ) -> Result<OpenAdmission, RpcSessionRegistryError> {
+        self.admit_open_under_handle(profile, retain, now, attach_only, None)
+    }
+    /// [`Self::admit_open_with_policy`] with the handle the new entry takes chosen by the caller: a wake of a dormant
+    /// row opens under the handle that row was listed with, so the session a client listed keeps its handle
+    /// (senpi `openUnderDormantHandle`). `None` allocates one, as every other open does.
+    pub fn admit_open_under_handle(
+        &mut self,
         mut profile: RpcSessionLaunchProfile,
         retain: bool,
         now: f64,
         attach_only: bool,
+        reserved_handle: Option<String>,
     ) -> Result<OpenAdmission, RpcSessionRegistryError> {
         validate_profile_paths(&profile)?;
         if let Some(path) = &profile.session_path {
@@ -564,7 +606,7 @@ impl RpcSessionRegistry {
             }
         }
         self.next_handle += 1;
-        let handle = format!("rpc-{}", self.next_handle);
+        let handle = reserved_handle.unwrap_or_else(|| format!("rpc-{}", self.next_handle));
         let opening = crate::session_registry_opening::build_opening_entry(
             crate::session_registry_opening::OpeningInput {
                 profile: &profile,
@@ -670,6 +712,16 @@ impl RpcSessionRegistry {
         if let Some(session_env) = &entry.profile.session_env {
             runtime.session().set_session_env(session_env.clone());
         }
+        // senpi#7944: a session opened under a grant policy runs under it from its first turn: withholding
+        // is applied last over the host's own resource inputs, and the extensions read it verbatim.
+        if let Some(grants) = entry
+            .profile
+            .persona
+            .as_ref()
+            .and_then(|persona| persona.grants.clone())
+        {
+            runtime.session().set_session_grants(Some(grants));
+        }
         entry.close.writing = true;
         entry.close.state = RpcSessionState::Open;
         entry.runtime = Some(runtime);
@@ -737,8 +789,8 @@ impl RpcSessionRegistry {
             if let Some(path)=&entry.session_path{row["sessionPath"]=path.clone().into();}
             if let Some(name)=entry.runtime.as_ref().and_then(|runtime|runtime.session().session_name()){row["name"]=name.into();}
             if let Some(runtime)=&entry.runtime && runtime.session().is_streaming() && let Some(wait)=runtime.session().retry_wait() && let Ok(redacted)=serde_json::to_value(maho_core::retry_wait::redacted_retry_wait(&wait)){row["waiting"]=redacted;}
-            // senpi#7583: a paused session reports why, since when, and how many peer deliveries wait behind the hold.
-            if let Some(runtime)=&entry.runtime && let Some(hold)=crate::session_status_source::live_row_hold(runtime.session()) && let Ok(value)=serde_json::to_value(&hold){row["hold"]=value;}
+            // senpi#7583/#8017: a paused session reports why, since when, and how many peer deliveries wait behind the hold.
+            if let Some(runtime)=&entry.runtime && let Some(hold)=crate::session_row_hold::live_row_hold(runtime.session()){row["hold"]=hold;}
             if include_workers{row["context"]=serde_json::Value::Object(crate::session_context_patch::published_session_context(&entry.identity.context,entry.context_overlay.as_ref()));}
             row
         }).collect()
@@ -994,6 +1046,40 @@ mod tests {
         entry.close.state = state;
         entry.close.attachments = attachments;
         registry
+    }
+    // senpi#7107: a session-less extension read goes to the oldest session that is open AND loaded. The entries
+    // here have no runtime, so each is skipped (open but unloaded, still opening, closing, speculative); the
+    // loaded pick is covered through a real host in `tests/read_extension_state.rs`.
+    #[test]
+    fn an_entry_that_is_not_open_and_loaded_is_never_the_oldest_open_session() {
+        let mut registry = RpcSessionRegistry::default();
+        for (state, speculative) in [
+            (RpcSessionState::Opening, false),
+            (RpcSessionState::Closing, false),
+            (RpcSessionState::Open, true),
+            (RpcSessionState::Open, false),
+        ] {
+            let mut profile = RpcSessionLaunchProfile::default();
+            profile.runtime.cwd = if cfg!(windows) { "C:\\cwd" } else { "/cwd" }.into();
+            let OpenAdmission::Create(handle) = registry.admit_open(profile, true, 0.).unwrap()
+            else {
+                panic!("a fresh open creates");
+            };
+            let entry = registry.get_mut(&handle).unwrap();
+            entry.close.state = state;
+            entry.speculative = speculative;
+        }
+        assert_eq!(registry.oldest_open_session_id(), None);
+    }
+    // senpi#7107: the oldest session is the numerically smallest `rpc-<n>`, not the first in text order.
+    #[test]
+    fn handles_order_by_open_number_not_by_text() {
+        assert!(
+            RpcSessionRegistry::handle_ordinal("rpc-2")
+                < RpcSessionRegistry::handle_ordinal("rpc-10")
+        );
+        assert_eq!(RpcSessionRegistry::handle_ordinal("elsewhere-1"), u64::MAX);
+        assert_eq!(RpcSessionRegistry::handle_ordinal("rpc-x"), u64::MAX);
     }
     /// senpi `onSizeChange`: an admitted open and a rolled-back one each tell the hook the entry count.
     #[tokio::test]

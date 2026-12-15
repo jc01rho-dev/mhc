@@ -7,6 +7,23 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+/// What one authorization flow redirected the user with, recorded before the redirect next to its PKCE verifier
+/// (RFC 9207, senpi#7859): the answer is checked against, and its code redeemed at, this authorization server only,
+/// whatever discovery names by the time the answer arrives.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuthorizationFlow {
+    pub issuer: String,
+    pub authorization_server_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization_server_metadata: Option<Value>,
+    pub iss_parameter_supported: bool,
+    pub resource: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+}
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStoredAuth {
@@ -18,8 +35,20 @@ pub struct McpStoredAuth {
     pub client_info: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code_verifier: Option<String>,
+    /// The flow record written with `code_verifier` by the flow that started this sign-in (senpi#7859).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_flow: Option<McpAuthorizationFlow>,
+    /// A registration a flow staged for its own redirect URI (senpi#6339): the signed-in client and its grant keep
+    /// refreshing until that flow's code exchange succeeds, so an abandoned sign-in costs nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_client_info: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    /// The `resource` this sign-in's authorization request carried (senpi#7875 D-04). The code exchange sends it
+    /// unchanged, so a metadata document that says something else by the time the answer arrives cannot turn a
+    /// successful approval into `invalid_target`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorization_resource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<f64>,
     /// When the token response that set `expires_at` arrived (senpi#7859): `expires_at - obtained_at` is the token
@@ -235,6 +264,16 @@ impl McpTokenStore {
             Ok(())
         })?;
         self.write_index(true)
+    }
+    /// Clears the stored record while the caller already holds this store's lock (senpi#7827): removing the
+    /// tokens, the legacy URL-keyed record and the index entry in one lock boundary, so an `All` scope never
+    /// wipes a record another flow staged between two separate locks.
+    pub fn clear_unlocked(&self) -> Result<(), TokenStoreError> {
+        self.ensure_lock_owned()?;
+        remove_file(&self.tokens_path())?;
+        remove_file(&self.legacy_dir().join("tokens.json"))?;
+        self.write_index(true)?;
+        Ok(())
     }
     fn write_index(&self, remove: bool) -> Result<(), TokenStoreError> {
         let path = self.root_dir().join("index.json");

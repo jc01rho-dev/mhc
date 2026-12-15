@@ -920,6 +920,7 @@ mod tests {
                 append_system_prompt: Some("be brief".into()),
                 tools: Some(vec![]),
                 exclude_tools: Some(vec!["write".into()]),
+                grants: None,
             }),
             memory_only: true,
             speculative: false,

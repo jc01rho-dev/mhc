@@ -1,4 +1,5 @@
-use maho_core::model_runtime::ModelRuntime;
+use maho_core::model_registry::ModelRegistry;
+
 pub fn format_token_count(count: u64) -> String {
     let count = count as f64;
     let (value, suffix) = if count >= 1_000_000.0 {
@@ -18,22 +19,29 @@ pub fn format_token_count(count: u64) -> String {
     }
     format!("{value:.1}{suffix}")
 }
-pub fn list_models(runtime: &ModelRuntime, search: Option<&str>) -> String {
-    let mut models = runtime.get_models(None);
+/// senpi `listModels`: the table over the engine's shared listing (senpi#7891, ledger row 76). The registry
+/// is the listing's source because every record now says whether its provider has configured auth; the
+/// printed columns are unchanged.
+pub fn list_models(registry: &ModelRegistry, search: Option<&str>) -> String {
+    let listing = maho_core::model_listing::list_models_of(
+        registry,
+        &maho_core::model_listing::ModelsListInput {
+            pattern: search.map(str::to_owned),
+            available_only: false,
+        },
+    );
     // senpi `listModels`: an empty catalog answers the no-models guidance before any search applies.
-    if models.is_empty() {
+    if listing.catalog_size == 0 {
         return maho_core::auth_guidance::format_no_models_available_message();
     }
-    if let Some(search) = search.filter(|s| !s.is_empty()) {
-        models = maho_tui::fuzzy::fuzzy_filter(&models, search, |model| {
-            format!("{} {}", model.provider, model.id)
-        });
-    }
-    if models.is_empty() {
+    if listing.models.is_empty() {
         return format!("No models matching \"{}\"", search.unwrap_or_default());
     }
+    // The table keeps the CLI's own collation order (senpi `listModels` sorts with the collator, not
+    // bytes): a mixed-case id such as `Beta` sorts beside `alpha`, as a reader expects.
     let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
         .expect("compiled collation data is available");
+    let mut models = listing.models;
     models.sort_by(|left, right| {
         collator
             .compare(&left.provider, &right.provider)
@@ -54,12 +62,7 @@ pub fn list_models(runtime: &ModelRuntime, search: Option<&str>) -> String {
             format_token_count(model.context_window),
             format_token_count(model.max_tokens),
             if model.reasoning { "yes" } else { "no" }.to_owned(),
-            if model.input.contains(&maho_ai::types::InputModality::Image) {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_owned(),
+            if model.images { "yes" } else { "no" }.to_owned(),
         ]);
     }
     let widths: [usize; 6] = std::array::from_fn(|i| {

@@ -306,7 +306,7 @@ impl LegacySse {
                     "request",
                 )
             })?;
-            let response = self.send_attempt(owner, attempt, auth.as_deref()).await?;
+            let (response, sent_token) = self.send_attempt(owner, attempt, auth.as_deref()).await?;
             let status = response.status().as_u16();
             if response.status().is_success() {
                 return Ok(response);
@@ -351,17 +351,24 @@ impl LegacySse {
                     continue;
                 }
             }
-            refresh.force_refresh().await.map_err(|_| error)?;
+            // senpi#7859: refresh with the token the server refused, so another session's newer token is reused.
+            match &sent_token {
+                Some(rejected) => refresh.refresh_rejected(rejected).await,
+                None => refresh.force_refresh().await,
+            }
+            .map_err(|_| error)?;
         }
     }
 
+    /// Sends one attempt and reports the access token it carried, so a 401 refresh never re-presents a refused one.
     async fn send_attempt(
         &self,
         owner: &McpClient,
         request: RequestBuilder,
         auth: Option<&crate::auth::oauth_refresh::McpRefreshManager>,
-    ) -> Result<Response, McpError> {
+    ) -> Result<(Response, Option<String>), McpError> {
         let mut headers = self.headers.clone();
+        let mut sent_token = None;
         if let Some(refresh) = auth {
             let tokens = refresh
                 .ensure_fresh()
@@ -402,15 +409,17 @@ impl LegacySse {
                 )?;
             value.set_sensitive(true);
             headers.insert(header::AUTHORIZATION, value);
+            sent_token = Some(tokens.access_token);
         }
-        request.headers(headers).send().await.map_err(|_| {
+        let response = request.headers(headers).send().await.map_err(|_| {
             failure(
                 &owner.server,
                 McpErrorKind::Connect,
                 "SSE HTTP request failed",
                 "request",
             )
-        })
+        })?;
+        Ok((response, sent_token))
     }
 }
 

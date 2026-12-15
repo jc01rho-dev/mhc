@@ -234,7 +234,13 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                 if let Some(language) = message.get("userLanguage").and_then(Value::as_str) {
                     text.push_str(&format!(
                         "\n\n{}",
-                        crate::user_language::reply_language_note(language)
+                        crate::user_language::reply_language_note(
+                            language,
+                            message
+                                .get("userLanguageRequested")
+                                .and_then(Value::as_bool)
+                                == Some(true)
+                        )
                     ));
                 }
                 converted.push(with_context_provenance(
@@ -789,7 +795,7 @@ mod tests {
         ];
         let converted = convert_to_llm(&messages);
         let text = converted[0]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains(&crate::user_language::reply_language_note("Korean")));
+        assert!(text.contains(&crate::user_language::reply_language_note("Korean", false)));
     }
 
     #[test]
@@ -810,7 +816,7 @@ mod tests {
             .collect();
         assert_eq!(
             notes,
-            vec![crate::user_language::reply_language_note("Korean")]
+            vec![crate::user_language::reply_language_note("Korean", false)]
         );
         assert_eq!(converted.last().unwrap()["role"], "user");
     }

@@ -25,10 +25,57 @@ fn sanitizer_normalizes_line_endings_and_horizontal_space() {
 }
 
 #[test]
-fn sanitizer_strips_controls_from_error_attribution() {
-    let result = format_extension_error_headline("/ext\x1b]52;c;Zm9v\x07.ts", None, "boom");
-    assert!(!result.chars().any(char::is_control));
-    assert!(result.contains("/ext.ts"));
+fn extension_error_notice_spec_strips_controls_a_failure_can_smuggle_in() {
+    let failure = maho_ext_api::ExtensionError {
+        extension_path: "/ext\x1b]52;c;Zm9v\x07.ts".to_owned(),
+        event: "tool\x1b[31m_call".to_owned(),
+        error: "Overloaded\x1b]0;pwned\x1b\\\x1b[31mred\x1b[0m\u{9b}2Jtail\0".to_owned(),
+        stack: Some("Error\n    at hidden (/ext.rs:1:1)".to_owned()),
+        user_facing: None,
+    };
+    let notice = maho_core::extensions::error_notice::describe_extension_error(
+        &failure,
+        Some("~/.maho/agent/maho-debug.log"),
+    );
+    let spec = extension_error_notice_spec(&notice);
+    let lines: Vec<&str> = [spec.title.as_str(), spec.why.as_str()]
+        .into_iter()
+        .chain(spec.extra.iter().map(|line| line.text.as_str()))
+        .collect();
+    assert!(
+        lines
+            .iter()
+            .all(|line| !line.chars().any(|c| c.is_control() && c != '\n'))
+    );
+    assert!(spec.why.contains("Overloadedredtail"));
+    assert!(spec.why.contains("tool_call"));
+    assert!(lines.iter().all(|line| !line.contains("hidden")));
+    assert!(spec.tone.is_some());
+}
+
+#[test]
+fn extension_error_notice_spec_carries_a_coded_failure_as_title_and_action() {
+    let failure = maho_ext_api::ExtensionError {
+        extension_path: "/opt/app/omo.js".to_owned(),
+        event: "tool_activated".to_owned(),
+        error: "raw text".to_owned(),
+        stack: None,
+        user_facing: Some(maho_ext_api::UserFacingErrorInfo {
+            code: "QUOTA_EXHAUSTED".to_owned(),
+            message: "The image quota is used up.".to_owned(),
+            action: Some("Wait until 09:00.".to_owned()),
+            docs_url: None,
+        }),
+    };
+    let notice = maho_core::extensions::error_notice::describe_extension_error(&failure, None);
+    let spec = extension_error_notice_spec(&notice);
+    assert_eq!(spec.title, "The image quota is used up.");
+    assert_eq!(spec.why, "Wait until 09:00.");
+    assert!(
+        spec.extra
+            .last()
+            .is_some_and(|line| line.text.contains("QUOTA_EXHAUSTED"))
+    );
 }
 
 #[test]

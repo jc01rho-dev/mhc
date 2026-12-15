@@ -550,3 +550,376 @@ async fn wire_status_reports_the_failed_connection_last_error() {
     service.dispose().await.unwrap();
     registry.dispose().await.unwrap();
 }
+
+/// senpi#7271: disposal waits for a startup continuation still in flight within the disposal deadline; it is never
+/// reported as settled, and the wait is abandoned, not skipped, when the deadline passes.
+#[tokio::test]
+async fn disposal_waits_for_a_pending_startup_continuation() {
+    let deferred = maho_ext_mcp::startup_race::McpDeferredAttach::default();
+    let settled = Arc::new(tokio::sync::Notify::new());
+    let signal = settled.clone();
+    deferred.track(async move {
+        signal.notified().await;
+    });
+    assert_eq!(
+        deferred.wait(std::time::Duration::from_millis(50)).await,
+        maho_ext_mcp::startup_race::McpStartupRaceResult::Timeout,
+        "a pending continuation is not settled"
+    );
+    settled.notify_one();
+    assert_eq!(
+        deferred.wait(std::time::Duration::from_secs(5)).await,
+        maho_ext_mcp::startup_race::McpStartupRaceResult::Settled
+    );
+}
+
+/// senpi#7498: reconnecting an OAuth server whose saved sign-in is gone reports needs_auth with the way back, never a
+/// generic failure.
+#[tokio::test]
+async fn reconnect_of_a_server_without_a_saved_sign_in_reports_needs_auth() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    let declaration = maho_ext_api::RegisteredMcpServerDeclaration {
+        name: "oauth-gone".into(),
+        config: maho_ext_api::McpServerDeclaration {
+            transport: Some(maho_ext_api::McpTransport::Http),
+            url: Some("http://127.0.0.1:9/mcp".into()),
+            oauth: Some(maho_ext_api::McpOAuth {
+                client_id: Some("fixture-client".into()),
+                callback_port: None,
+                scopes: None,
+                client_metadata_url: None,
+                auth_server_metadata_url: None,
+                flow: None,
+            }),
+            lifecycle: Some(maho_ext_api::McpLifecycle::Lazy),
+            ..Default::default()
+        },
+        extension_path: "fixture-extension".into(),
+        registration_cwd: cwd.path().into(),
+    };
+    service
+        .attach_session(
+            cwd.path(),
+            root.path(),
+            &BTreeMap::new(),
+            true,
+            std::slice::from_ref(&declaration),
+        )
+        .await
+        .unwrap();
+    let result = service.reconnect_server("oauth-gone").await;
+    let Err(error) = result else {
+        panic!("a server with no saved sign-in cannot reconnect");
+    };
+    assert!(
+        error
+            .mcp_failure_cause()
+            .is_some_and(maho_ext_mcp::needs_auth::is_mcp_needs_auth_error),
+        "{error}"
+    );
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+/// service.ts `reconnectServer`: a reconnect for a server that is not configured names it instead of resolving
+/// quietly.
+#[tokio::test]
+async fn reconnect_of_an_unknown_server_names_it() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    service
+        .attach_session(cwd.path(), root.path(), &BTreeMap::new(), true, &[])
+        .await
+        .unwrap();
+    let Err(error) = service.reconnect_server("absent").await else {
+        panic!("unknown server cannot reconnect");
+    };
+    assert!(error.to_string().contains("Unknown MCP server"), "{error}");
+    service.dispose().await.unwrap();
+    registry.dispose().await.unwrap();
+}
+
+/// senpi#7271 (review MEDIUM 2): `dispose()` itself waits for a startup continuation still in flight — it is not
+/// reported as settled — and returns only once the continuation has settled.
+#[tokio::test]
+async fn dispose_waits_for_a_pending_startup_continuation_before_it_returns() {
+    use maho_ext_mcp::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    service
+        .attach_session(
+            cwd.path(),
+            root.path(),
+            &BTreeMap::from([(
+                MCP_DEFERRED_DISPOSE_TIMEOUT_ENV.to_owned(),
+                "5000".to_owned(),
+            )]),
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+    let pending = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (released, entered, done) = (pending.clone(), started.clone(), finished.clone());
+    service.deferred_attach().track(async move {
+        entered.notify_one();
+        released.notified().await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    // Wait for the continuation to actually start, then dispose: the assertions are event-driven, not timed.
+    started.notified().await;
+    let dispose = tokio::spawn(async move {
+        service.dispose().await.unwrap();
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !dispose.is_finished(),
+        "disposal returned while a startup continuation was still pending"
+    );
+    assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+    pending.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), dispose)
+        .await
+        .expect("disposal returns once the continuation settles")
+        .expect("dispose task");
+    assert!(
+        finished.load(std::sync::atomic::Ordering::SeqCst),
+        "the continuation was awaited, not abandoned"
+    );
+    registry.dispose().await.unwrap();
+}
+
+/// senpi#7271 (service.ts `whenAttachSettled`): disposal waits for the startup continuations within the disposal
+/// deadline, never for the registrations they queued: those first take the service lock, which disposal holds (index.rs
+/// disposes under it), so waiting for one could only spend the deadline. A continuation that settles 400ms in ends the
+/// wait there, with a registration still pending.
+#[tokio::test(start_paused = true)]
+async fn dispose_waits_for_startup_work_but_not_for_the_registrations_it_queued() {
+    use maho_ext_mcp::startup_race::MCP_DEFERRED_DISPOSE_TIMEOUT_ENV;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 1);
+    service
+        .attach_session(
+            cwd.path(),
+            root.path(),
+            &BTreeMap::from([(
+                MCP_DEFERRED_DISPOSE_TIMEOUT_ENV.to_owned(),
+                "1000".to_owned(),
+            )]),
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+    service.deferred_attach().track(async {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    });
+    let pending = Arc::new(tokio::sync::Notify::new());
+    let never = pending.clone();
+    service.deferred_registration().track(async move {
+        never.notified().await;
+    });
+    let started = tokio::time::Instant::now();
+    service.dispose().await.unwrap();
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(400)
+            && waited < std::time::Duration::from_millis(1000),
+        "disposal waits for the startup work only: {waited:?}"
+    );
+    registry.dispose().await.unwrap();
+}
+
+fn rekey_secret(tag: &str, generation: usize) -> String {
+    format!("synthetic/{tag} rekey {generation}")
+}
+
+/// Where a reconnect through re-keys starts.
+#[derive(Clone, Copy)]
+enum ReconnectStart {
+    /// The startup connect failed, so the reconnect's own attempt connects and meets the first re-key. An HTTP
+    /// server's connection is shared, and a connected shared one is renewed without a new `initialize`.
+    Failed,
+    /// The credential was rotated before the reconnect started.
+    Stale,
+}
+
+fn rekey_env_name(tag: &str) -> String {
+    format!("MCP_REKEY_{}_TOKEN", tag.replace('-', "_"))
+}
+
+/// One manual reconnect through credential re-keys (senpi#7650/#7655/#7663): an eager HTTP bearer server
+/// (`bearerTokenEnv`), so the credential identity `credentialsCurrent` reads is the token, not a file reference.
+/// Once the reconnect starts, the stub rotates the token each time it answers an `initialize`, `rekeys` times, so
+/// every re-key lands inside a connect the reconnect waits on. Returns the outcome, the bearer token of every
+/// `initialize` the reconnect caused, and the credential that is current at the end.
+async fn reconnect_through_rekeys(
+    tag: &str,
+    start: ReconnectStart,
+    rekeys: usize,
+) -> (
+    Result<(), maho_ext_mcp::service::McpServiceError>,
+    Vec<String>,
+    String,
+) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let agent = tempfile::tempdir().expect("agent dir");
+    let env_name = rekey_env_name(tag);
+    // The token lives in the process environment only: a session-env value takes precedence where the transport and
+    // the credential identity read it (transport.rs create_mcp_transport_spec, catalog_identity.rs credential_material),
+    // so rotating the process value would change nothing.
+    maho_process_env::apply(
+        &std::collections::HashMap::new(),
+        &std::collections::HashMap::from([(env_name.clone(), rekey_secret(tag, 0))]),
+    );
+    let armed = Arc::new(AtomicBool::new(false));
+    let remaining = Arc::new(AtomicUsize::new(0));
+    let generation = Arc::new(AtomicUsize::new(0));
+    let initializes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let refuse_startup = matches!(start, ReconnectStart::Failed);
+    let stub = {
+        let (tag, env_name, armed, remaining, generation, initializes) = (
+            tag.to_owned(),
+            env_name.clone(),
+            armed.clone(),
+            remaining.clone(),
+            generation.clone(),
+            initializes.clone(),
+        );
+        crate::reference_support::HeaderStub::start_with(move |authorization| {
+            if !armed.load(Ordering::SeqCst) {
+                return !refuse_startup;
+            }
+            initializes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(
+                    authorization
+                        .and_then(|value| value.strip_prefix("Bearer "))
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+            if remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                let next = generation.fetch_add(1, Ordering::SeqCst) + 1;
+                // `apply` diffs against the snapshot, so only this key is written; each token name is unique to its test.
+                maho_process_env::apply(
+                    &std::collections::HashMap::from([(
+                        env_name.clone(),
+                        rekey_secret(&tag, next - 1),
+                    )]),
+                    &std::collections::HashMap::from([(
+                        env_name.clone(),
+                        rekey_secret(&tag, next),
+                    )]),
+                );
+            }
+            true
+        })
+        .await
+    };
+    std::fs::write(
+        agent.path().join("mcp.json"),
+        serde_json::json!({"mcpServers":{"fx":{
+            "type":"http","url":stub.url,"bearerTokenEnv":env_name,
+            "exposure":"direct","lifecycle":"eager","connectTimeoutMs":5000,"startupTimeoutMs":30000
+        }}})
+        .to_string(),
+    )
+    .expect("write mcp.json");
+    let registry = Arc::new(HostMcpRegistry::default());
+    let mut service = McpService::new(registry.clone(), 7655);
+    service
+        .attach_session(agent.path(), agent.path(), &BTreeMap::new(), true, &[])
+        .await
+        .expect("attach");
+    // The attach's startup connect has settled (connected, or refused for `Failed`), so no `initialize` of the setup
+    // reaches the record.
+    assert_eq!(
+        service
+            .deferred_attach()
+            .wait(std::time::Duration::from_secs(30))
+            .await,
+        maho_ext_mcp::startup_race::McpStartupRaceResult::Settled
+    );
+    if matches!(start, ReconnectStart::Stale) {
+        generation.store(1, Ordering::SeqCst);
+        maho_process_env::apply(
+            &std::collections::HashMap::from([(env_name.clone(), rekey_secret(tag, 0))]),
+            &std::collections::HashMap::from([(env_name.clone(), rekey_secret(tag, 1))]),
+        );
+    }
+    remaining.store(rekeys, Ordering::SeqCst);
+    armed.store(true, Ordering::SeqCst);
+    let result = service.reconnect_server("fx").await;
+    let seen = initializes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let current = rekey_secret(tag, generation.load(Ordering::SeqCst));
+    service.dispose().await.expect("dispose");
+    registry.dispose().await.expect("dispose registry");
+    stub.close().await;
+    (result, seen, current)
+}
+
+/// senpi#7655/#7663: a manual reconnect of a server whose startup connect failed connects in its own attempt; a re-key
+/// that lands during that attempt retires the connection it acted on, so the reconnect follows the connection that is
+/// current and acts on it with the rotated credential.
+#[tokio::test]
+async fn reconnect_follows_a_rekey_that_lands_during_its_attempt() {
+    let (result, seen, current) =
+        reconnect_through_rekeys("7655-live", ReconnectStart::Failed, 1).await;
+    result.unwrap();
+    assert_eq!(current, rekey_secret("7655-live", 1));
+    assert_eq!(
+        seen.first(),
+        Some(&rekey_secret("7655-live", 0)),
+        "{seen:?}"
+    );
+    assert_eq!(seen.last(), Some(&current), "{seen:?}");
+}
+
+/// senpi#7650: re-keying a connection that was already stale when the reconnect started spends none of the re-key
+/// budget, so two re-keys during the reconnect are still followed to the live connection.
+#[tokio::test]
+async fn reconnect_of_a_stale_connection_keeps_its_whole_rekey_budget() {
+    let (result, seen, current) =
+        reconnect_through_rekeys("7650-budget", ReconnectStart::Stale, 2).await;
+    result.unwrap();
+    assert_eq!(current, rekey_secret("7650-budget", 3));
+    assert_eq!(seen.last(), Some(&current), "{seen:?}");
+}
+
+/// senpi#7650 (fixes #7648): past three re-keys in a row the reconnect stops acting on a moving target and names the
+/// way back.
+#[tokio::test]
+async fn reconnect_gives_up_after_three_rekeys_in_a_row() {
+    let (result, seen, current) =
+        reconnect_through_rekeys("7650-bound", ReconnectStart::Stale, 3).await;
+    let Err(error) = result else {
+        panic!("a reconnect whose credentials keep re-keying must not report success: {seen:?}");
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("kept re-keying its credentials during the reconnect (3 times in a row)")
+            && message.contains("run /mcp reconnect fx again"),
+        "{message}"
+    );
+    assert!(!seen.contains(&current), "{seen:?}");
+}

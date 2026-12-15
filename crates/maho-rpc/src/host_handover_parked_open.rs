@@ -57,6 +57,7 @@ pub fn parked_entry_from_profile(
         durable_session_id: session.durable_session_id.map(str::to_owned),
         retain_on_disconnect: true,
         context_overlay: session.context_overlay.cloned(),
+        live: None,
         // `profile?.cwd`: the profile's cwd is a required string, so it is present whenever a profile is.
         cwd: runtime.map(|runtime| runtime.cwd.clone()),
         model: runtime
@@ -541,6 +542,7 @@ mod tests {
             append_system_prompt: Some("SYNTHETIC-PERSONA".into()),
             tools: Some(vec!["read".into()]),
             exclude_tools: Some(vec!["write".into()]),
+            grants: None,
         };
         let mut with_persona = profile();
         with_persona.persona = Some(persona.clone());

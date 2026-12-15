@@ -71,6 +71,7 @@ pub mod list_models;
 pub mod list_tips;
 #[cfg(not(feature = "omo"))]
 pub mod long_term_memory;
+pub mod mcp_command;
 pub mod mcp_local_presenter;
 pub mod memory_report_build;
 pub mod memory_report_registry;
@@ -109,6 +110,7 @@ pub mod startup;
 pub mod startup_loading_indicator;
 pub mod startup_ui;
 pub mod stdout_guard;
+pub mod stop_extension;
 pub mod supervisor_work_tools;
 #[cfg(feature = "omo")]
 pub mod task_host;

@@ -74,6 +74,47 @@ enum Lookup {
     Ambiguous,
 }
 
+/// [`Lookup`] as the shared `sessionFilesCarrying` consumers read it: the file and the folder its header names, with
+/// `open` saying an engine of this host holds it, or why there is no one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionFileLookup {
+    Unknown,
+    Found {
+        session_path: String,
+        cwd: String,
+        open: bool,
+    },
+    Ambiguous,
+}
+
+/// The one durable-id lookup `find_session`, `retire_session` and `open_session { forkFrom }` share: the hosted rows
+/// first (an engine holds those), then the session files named for the id whose header carries it, or when none does
+/// every session file whose header carries it (senpi#7136). One file answers `found`; two answer `ambiguous` and name
+/// neither. `Err` is the too-many detail, and no file is read before that bound is decided.
+pub async fn lookup_session_file(
+    agent_dir: &Path,
+    durable_session_id: &str,
+    hosted: &[Value],
+) -> Result<SessionFileLookup, String> {
+    find_session_file(
+        agent_dir,
+        durable_session_id,
+        hosted,
+        FIND_SESSION_FILE_LIMIT,
+    )
+    .await
+    .map(|lookup| match lookup {
+        Lookup::Unknown => SessionFileLookup::Unknown,
+        Lookup::Ambiguous => SessionFileLookup::Ambiguous,
+        Lookup::Found(only) => SessionFileLookup::Found {
+            session_path: only.session_path,
+            cwd: only.cwd,
+            open: only.open,
+        },
+    })
+    .map_err(|too_many| too_many.detail())
+}
+
 /// The file's first line, read whole or not at all; anything that is not a session header is not a candidate.
 /// Returns the header's `id` and `cwd` (empty when the header names none).
 async fn header_of(file: &Path) -> Option<(String, String)> {

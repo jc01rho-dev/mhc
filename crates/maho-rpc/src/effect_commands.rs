@@ -211,15 +211,14 @@ pub async fn run_abort(
 }
 
 /// run_abort with dispatched: fields the dispatch decided (a Stop's kept inputs, senpi#7985) added to the
-/// answer.
+/// answer. `dispatched` resolves once the dispatch decided them, so it is awaited only where the dispatch is
+/// spawned: a replayed abort dispatches nothing and has nothing to add.
 pub async fn run_abort_dispatched(
     ctx: &EffectCommandContext,
     command: &Value,
     dispatch: BoxFuture<'static, ()>,
-    dispatched: Option<Box<dyn FnOnce() -> Value + Send>>,
+    dispatched: Option<BoxFuture<'static, Value>>,
 ) -> Value {
-    // Evaluated at each answer below, never before the dispatch runs: the kept ids are decided by the dispatch.
-    let mut dispatched = dispatched;
     if let Some(invalid) = invalid_grace(command) {
         return invalid;
     }
@@ -278,18 +277,17 @@ pub async fn run_abort_dispatched(
             },
         )
     };
+    // What the dispatch decided (a Stop's kept inputs), once it has run.
+    let decided = futures::future::OptionFuture::from(dispatched).await;
     if !quiesced {
-        let data = match (&status, &dispatched) {
-            (Some(status), Some(_)) => {
+        let data = match (&status, decided) {
+            (Some(status), Some(decided)) => {
                 let mut data = object(effect_answer(status, ctx.session_id.as_deref(), false));
-                data.extend(object(dispatched.take().expect("dispatched raced")()));
+                data.extend(object(decided));
                 Some(Value::Object(data))
             }
             (Some(status), None) => Some(effect_answer(status, ctx.session_id.as_deref(), false)),
-            (None, Some(_)) => Some(Value::Object(object(dispatched
-                .take()
-                .expect("dispatched raced")(
-            )))),
+            (None, Some(decided)) => Some(Value::Object(object(decided))),
             (None, None) => None,
         };
         return respond(id, "abort", data);
@@ -314,8 +312,8 @@ pub async fn run_abort_dispatched(
     data.insert("stopped".into(), idle.into());
     data.insert("idle".into(), idle.into());
     data.insert("cleared".into(), cleared.into());
-    if let Some(decided) = dispatched.take() {
-        data.extend(object(decided()));
+    if let Some(decided) = decided {
+        data.extend(object(decided));
     }
     respond(id, "abort", Some(Value::Object(data)))
 }

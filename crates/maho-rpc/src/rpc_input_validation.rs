@@ -25,6 +25,8 @@ pub const EFFECT_TOOLS_DENY: &str = "deny";
 pub const TOOLS_EXCLUDE_CONTEXT_KEY: &str = "tools_exclude";
 pub const SUPERVISOR_TOOLS_CONTEXT_KEY: &str = "supervisor_tools";
 pub const SUPERVISOR_TOOLS_WORK: &str = "work";
+pub const APPROVALS_CONTEXT_KEY: &str = "approvals";
+pub const APPROVALS_REFUSE: &str = "refuse";
 pub const TOOLS_EXCLUDE_MAX_NAMES: usize = 128;
 pub const TOOL_NAME_MAX_CHARS: usize = 64;
 
@@ -359,6 +361,16 @@ pub fn session_policy_error(
     {
         return Some(format!(
             "context {SUPERVISOR_TOOLS_CONTEXT_KEY} must be \"{SUPERVISOR_TOOLS_WORK}\", got \"{value}\"."
+        ));
+    }
+    // Row 267: `approvals` accepts only `"refuse"`; `maho-ext-permission-system` reads the session
+    // profile's context and binds it into both `authorize_tool_call` and `PermissionService::set_refuse_approvals`.
+    if let Some(value) = context
+        .get(APPROVALS_CONTEXT_KEY)
+        .filter(|value| value.as_str() != APPROVALS_REFUSE)
+    {
+        return Some(format!(
+            "context {APPROVALS_CONTEXT_KEY} must be \"{APPROVALS_REFUSE}\", got \"{value}\"."
         ));
     }
     context
@@ -768,6 +780,19 @@ mod tests {
         assert_eq!(session_policy_error(None), None);
         assert!(session_context_error(Some(&json!({"memory_write":"maybe"}))).is_some());
     }
+    #[test]
+    fn approvals_accepts_only_refuse() {
+        assert_eq!(policy(&[("approvals", "refuse")]), None);
+        for value in [
+            "ask", "allow", "deny", "", "Refuse", " refuse", "true", "garbage",
+        ] {
+            let error = policy(&[("approvals", value)])
+                .unwrap_or_else(|| panic!("approvals={value:?} must be rejected"));
+            assert!(error.contains("approvals"), "{error}");
+            assert!(error.contains("refuse"), "{error}");
+        }
+    }
+
     #[test]
     fn tools_exclude_trims_and_deduplicates() {
         assert_eq!(

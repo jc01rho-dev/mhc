@@ -1229,6 +1229,74 @@ impl Extension for TerminalExtension {
             flush_restore_digest(&digests,&sender,ctx,ctx.model.is_some());
             Ok(EventResult::None)
         })}));
+        {
+            // senpi#7084: a full stop ends every monitor (persistent ones included, so none is restored after a
+            // restart) and every background shell this session owns, and says what it stopped. Unlike shutdown,
+            // the session's manifest is not flushed for a restore: the stop is for good.
+            let stop_monitors = monitors.clone();
+            let stop_manager = manager.clone();
+            api.on(
+                EventKind::SessionStop,
+                Arc::new(move |_event, ctx| {
+                    let stop_monitors = stop_monitors.clone();
+                    let stop_manager = stop_manager.clone();
+                    // The terminal state directory is a per-session path, so it is resolved here from the stop's
+                    // own context rather than captured: the `SessionStart` handler's copy is scoped to that closure.
+                    let stop_dir = terminal_state_dir(ctx).map(|(_, dir)| dir);
+                    Box::pin(async move {
+                        let mut stopped: Vec<String> = Vec::new();
+                        let mut failed = Vec::new();
+                        let (monitor_ids, file_count, rpc_count, command_count) = {
+                            let mut monitors = stop_monitors
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let ids = monitors
+                                .snapshot()
+                                .iter()
+                                .filter_map(|entry| entry.monitor_id.clone())
+                                .collect::<Vec<String>>();
+                            let files = monitors.stop_all_files();
+                            let rpc = monitors.stop_all_rpc();
+                            let commands = monitors.stop_all_commands();
+                            (ids, files, rpc, commands)
+                        };
+                        if file_count > 0 {
+                            stopped.push(format!("{file_count} file monitor(s)"));
+                        }
+                        if rpc_count > 0 {
+                            stopped.push(format!("{rpc_count} rpc monitor(s)"));
+                        }
+                        if command_count > 0 {
+                            stopped.push(format!("{command_count} command monitor(s)"));
+                        }
+                        for monitor_id in &monitor_ids {
+                            if let Some(dir) = stop_dir.as_ref()
+                                && let Err(error) =
+                                    crate::monitor_state_dir::remove_monitor_state_dir_sync(
+                                        dir, monitor_id,
+                                    )
+                            {
+                                failed.push(format!(
+                                    "remove monitor state dir {monitor_id}: {error}"
+                                ));
+                            }
+                        }
+                        let shell_count = stop_manager
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .size();
+                        if let Err(error) = crate::manager::teardown_shared(&stop_manager).await {
+                            failed.push(format!("stop background shells: {error}"));
+                        } else if shell_count > 0 {
+                            stopped.push(format!("{shell_count} background shell(s)"));
+                        }
+                        Ok(EventResult::SessionStop(
+                            maho_ext_api::SessionStopOwnerAnswer { stopped, failed },
+                        ))
+                    })
+                }),
+            );
+        }
         let shutdown_lifecycle = state_lifecycle.clone();
         let shutdown_monitors = monitors.clone();
         let shutdown_keeper = lease_keeper.clone();
@@ -2115,7 +2183,7 @@ impl Extension for TerminalExtension {
                     if let Err(error)=sender.rpc_emit("terminal_monitor_state",&payload) {maho_ext_api::diagnostic(&format!("monitor state RPC delivery failed: {error}"));}
                     sender.events.emit("wake_source_state",&serde_json::json!({"source":"terminal-monitors","activeCount":0,"monitors":[]}));
                 }
-                if let Some(manager)=manager {crate::manager::teardown_shared(&manager).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;}
+                if let Some(manager)=manager {crate::manager::close_shared(&manager).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;}
                 crate::session_bundle::teardown_parked_bundle_async(&session_id).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;
             }
             Ok(EventResult::None)
@@ -2126,6 +2194,97 @@ impl Extension for TerminalExtension {
 mod tests {
     use super::*;
     use maho_ext_api::types::*;
+    #[tokio::test]
+    async fn session_stop_handler_reports_idle_terminal_state() -> Result<(), ToolError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("terminal", tmp.path().to_path_buf(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        TerminalExtension.register(&mut api);
+        let context = super::persistence_tests::context(
+            tmp.path(),
+            Arc::new(super::persistence_tests::RecordingUi::default()),
+            None,
+        );
+        let result = api.registered.handlers[&EventKind::SessionStop][0](
+            &mut ExtensionEvent::SessionStop(SessionStopEvent {
+                source: "user".into(),
+                signal: None,
+            }),
+            &context,
+        )
+        .await
+        .map_err(|error| ToolError::Message(error.to_string()))?;
+        match result {
+            EventResult::SessionStop(answer) => {
+                assert!(answer.stopped.is_empty());
+                assert!(answer.failed.is_empty());
+            }
+            _ => panic!("expected SessionStop answer"),
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_stop_handler_stops_a_running_file_monitor_and_reports_it()
+    -> Result<(), ToolError> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new("terminal", tmp.path().to_path_buf(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        TerminalExtension.register(&mut api);
+        let tool_context = crate::tools::monitor::tests::stub(Ok(None));
+        let started = (api.registered.tools[5].definition.execute)(
+            maho_tools::definition::ToolCall {
+                id: "file",
+                params: json!({"description":"watch","path":tmp.path().join("file"),"persistent":true}),
+                signal: Default::default(),
+                on_update: None,
+                context: Some(&tool_context),
+            },
+        )
+        .await?;
+        let id = started.details.as_ref().unwrap()["monitor_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(id.starts_with("mon_"));
+
+        let context = super::persistence_tests::context(
+            tmp.path(),
+            Arc::new(super::persistence_tests::RecordingUi::default()),
+            None,
+        );
+        let result = api.registered.handlers[&EventKind::SessionStop][0](
+            &mut ExtensionEvent::SessionStop(SessionStopEvent {
+                source: "user".into(),
+                signal: None,
+            }),
+            &context,
+        )
+        .await
+        .map_err(|error| ToolError::Message(error.to_string()))?;
+        match result {
+            EventResult::SessionStop(answer) => {
+                assert!(
+                    answer
+                        .stopped
+                        .iter()
+                        .any(|item| item.contains("file monitor")),
+                    "the running file monitor {id} is reported as stopped: {answer:?}"
+                );
+            }
+            _ => panic!("expected SessionStop answer"),
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn registered_file_monitor_accessor_error_creates_no_registration()
     -> Result<(), ToolError> {
@@ -2649,7 +2808,7 @@ mod persistence_tests {
     use std::path::{Path, PathBuf};
 
     #[derive(Default)]
-    struct RecordingUi {
+    pub(super) struct RecordingUi {
         notes: Mutex<Vec<String>>,
         statuses: Mutex<Vec<(String, Option<String>)>>,
     }
@@ -2792,7 +2951,11 @@ mod persistence_tests {
             .clone()
     }
 
-    fn context(dir: &Path, ui: Arc<RecordingUi>, model: Option<Model>) -> ExtensionContext {
+    pub(super) fn context(
+        dir: &Path,
+        ui: Arc<RecordingUi>,
+        model: Option<Model>,
+    ) -> ExtensionContext {
         ExtensionContext {
             ui,
             mode: ExtensionMode::Tui,

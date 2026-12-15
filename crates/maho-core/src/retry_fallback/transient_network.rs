@@ -28,7 +28,9 @@ pub fn is_transport_failure_text(normalized_message: &str) -> bool {
 }
 
 pub fn is_pure_network_transient(error_message: Option<&str>) -> bool {
-    let Some(error_message) = error_message else {
+    // senpi#4712: a pool refusal's account names are display-only, so they are never classified.
+    let error_message = super::classification_text::fallback_classification_text(error_message);
+    let Some(error_message) = error_message.as_deref() else {
         return false;
     };
     let message = normalize(error_message);

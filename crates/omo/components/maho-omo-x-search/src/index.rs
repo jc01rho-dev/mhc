@@ -150,6 +150,7 @@ impl Extension for XSearchComponent {
                     prompt_paths: Vec::new(),
                     theme_paths: Vec::new(),
                     hook_paths: Vec::new(),
+                    skill_allow_list: None,
                 };
 
                 if let ContributedSkill::Contributed { ref path } = skill {

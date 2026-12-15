@@ -149,7 +149,8 @@ pub fn derive_session_status(
     if let Some(level) = runtime.and_then(|runtime| runtime.thinking_level.as_ref()) {
         record.insert("thinkingLevel".into(), level.clone().into());
     }
-    // senpi#7583: a paused session reports its hold on open (non-terminal) entries.
+    // senpi#7583: a paused session reports its hold on open (non-terminal) entries; a blocked-by-history
+    // hold (senpi#8003) carries its bounded public data on the same row.
     if entry.state == crate::session_registry::RpcSessionState::Open
         && terminal.is_none()
         && let Some(hold) = runtime.and_then(|runtime| runtime.hold.as_ref())
@@ -312,6 +313,40 @@ mod tests {
             None,
         );
         assert!(!closed_with_wait.contains_key("waiting"));
+        // senpi#8003/#8017: a paused session's row reports the blocked hold with its public data; a terminal row
+        // reports none.
+        let blocked = crate::session_row_hold::SessionRowHold {
+            kind: "blocked_by_history".into(),
+            key: "blocked-by-history".into(),
+            since: Some("2026-12-02T00:00:00.000Z".into()),
+            queue_depth: 1,
+            data: Some(
+                json!({"model": "faux/m", "refusals": 2, "since": "2026-12-02T00:00:00.000Z"}),
+            ),
+        };
+        let held = derive_session_status(
+            &open,
+            Some(&SessionStatusRuntimeView {
+                hold: Some(blocked.clone()),
+                ..Default::default()
+            }),
+            0,
+            None,
+            None,
+        );
+        assert_eq!(held["status"], "idle");
+        assert_eq!(held["hold"], serde_json::to_value(&blocked).unwrap());
+        let terminal_row = derive_session_status(
+            &open,
+            Some(&SessionStatusRuntimeView {
+                hold: Some(blocked),
+                ..Default::default()
+            }),
+            0,
+            Some(&closed),
+            None,
+        );
+        assert!(!terminal_row.contains_key("hold"));
     }
 
     #[test]

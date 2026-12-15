@@ -1219,6 +1219,9 @@ pub struct InteractiveMode {
     side_column_widget_bounds: Option<(usize, usize)>,
     mounted_side_column: Option<crate::side_column::MountedSideColumn>,
     terminal_dimensions: Rc<std::cell::Cell<(u16, u16)>>,
+    /// senpi `ModelSelectorLayout.rowsBelow` (senpi#7411): the rows this frame keeps below a mounted selector.
+    /// Written by `render_below_editor` before the selector renders, so the picker fits one screen.
+    dialog_rows_below: Rc<std::cell::Cell<usize>>,
     custom_overlay: Option<maho_tui::tui::OverlayHandle>,
     debug_log_path: Option<String>,
     changelog_markdown: Option<String>,
@@ -3162,6 +3165,7 @@ impl InteractiveMode {
                 80,
                 u16::try_from(host.terminal_rows()).unwrap_or(u16::MAX),
             ))),
+            dialog_rows_below: Rc::new(std::cell::Cell::new(0)),
             mounted_renderer: None,
             custom_overlay: None,
             debug_log_path: None,
@@ -3521,7 +3525,7 @@ impl InteractiveMode {
     /// Remote-authoritative synchronous reads. When a shared host is mounted these come from the
     /// mirrored `RpcSessionState`; otherwise from the local session. A mounted host never reads the
     /// stale local value, so the view follows the remote.
-    fn host_cwd(&self) -> String {
+    pub fn host_cwd(&self) -> String {
         self.with_remote_state(|state| state.cwd.clone())
             .flatten()
             .unwrap_or_else(|| self.session.cwd())
@@ -3581,7 +3585,7 @@ impl InteractiveMode {
         }
     }
 
-    fn host_session_file(&self) -> Option<String> {
+    pub fn host_session_file(&self) -> Option<String> {
         match self.with_remote_state(|state| state.session_file.clone()) {
             Some(file) => file,
             None => self.session.session_file(),
@@ -5589,9 +5593,16 @@ impl InteractiveMode {
         let abort_session = self.session.weak_accessor();
         // Captured here (async context) so an off-runtime ctx.abort() still schedules (gate M3).
         let abort_runtime = tokio::runtime::Handle::try_current().ok();
+        let error_ui = self.extension_ui.clone();
         let bindings = maho_core::agent_session::ExtensionBindings {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
+            // senpi `bindExtensions({ onError })`: failures reach the chat through the UI request queue.
+            on_error: Some(Arc::new(move |error: &maho_ext_api::ExtensionError| {
+                drop(error_ui.sender.send(
+                    crate::interactive_extension_ui::UiRequest::ExtensionError(error.clone()),
+                ));
+            })),
             // senpi#5239/#7861: the TUI extension abort handler routes through
             // keep-queued abort so queued input is delivered, never drafted. Same path as
             // ctx.abort(User): the begin and live-run sample happen synchronously here, so a
@@ -11094,6 +11105,7 @@ impl InteractiveMode {
                 },
                 None,
             );
+            selector.set_rows_below(self.dialog_rows_below.clone());
             let pending_settings = self.pending_settings_writes.clone();
             selector.set_default_model_change_handler(Box::new(move |model| {
                 let values = [
@@ -11109,6 +11121,11 @@ impl InteractiveMode {
                     .push_back(PendingSettingsWrite { values });
             }));
             self.ui_dialog = Some(Box::new(selector));
+            // senpi#7411: a selector is usually taller than the editor and can push the last status row above the
+            // screen. The status its choice reports ("Model: ...") must then append a row: rewriting that row in
+            // place changes a row above the screen, which the renderer can only show by replaying the whole
+            // transcript.
+            self.last_status = None;
             return Ok(true);
         }
         if text == "/thinking" {
@@ -12239,6 +12256,18 @@ impl InteractiveMode {
         self.editor_host.request_render();
     }
 
+    /// senpi `showExtensionError`: an extension failure as a calm notice, what happened and what to do, or
+    /// "Something went wrong" plus where the details are. The stack is in the debug log (senpi#4990), never on screen.
+    fn show_extension_error(&mut self, error: &maho_ext_api::ExtensionError) {
+        let notice = maho_core::extensions::error_notice::describe_extension_error(
+            error,
+            Some(&maho_core::extensions::error_notice::display_debug_log_path()),
+        );
+        self.show_notice_box(crate::extension_error_format::extension_error_notice_spec(
+            &notice,
+        ));
+    }
+
     /// senpi `showRiskyMainModelWarning`.
     fn show_risky_main_model_warning(&mut self, model: &maho_ai::model::Model) {
         if !crate::risky_main_model_warning::is_risky_main_model(model) {
@@ -12949,18 +12978,6 @@ impl InteractiveMode {
         let reason = match reason {
             maho_ext_api::CompactionReason::Manual => CompactionStatusReason::Manual,
             maho_ext_api::CompactionReason::Threshold => CompactionStatusReason::Threshold,
-            // The session compacts a pre-output refusal on the overflow route; name the real cause.
-            maho_ext_api::CompactionReason::Overflow
-                if self
-                    .session
-                    .messages()
-                    .iter()
-                    .rev()
-                    .find_map(maho_agent::types::AgentMessage::as_assistant)
-                    .is_some_and(maho_ai::utils::stop_details::is_pre_output_refusal) =>
-            {
-                CompactionStatusReason::Refusal
-            }
             maho_ext_api::CompactionReason::Overflow => CompactionStatusReason::Overflow,
             maho_ext_api::CompactionReason::PrePrompt => CompactionStatusReason::PrePrompt,
             maho_ext_api::CompactionReason::Branch => CompactionStatusReason::Branch,
@@ -13083,10 +13100,16 @@ impl InteractiveMode {
                 }
             }
             // senpi `retry_fallback_applied` / `_succeeded` / `_reverted` / `_exhausted` / `server_fallback_aborted`.
-            AgentSessionEvent::RetryFallbackApplied { from, to, reason, .. } => {
+            AgentSessionEvent::RetryFallbackApplied { from, to, reason, scope, .. } => {
                 self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {
                     title: format!("⇄ Model fallback · {from} → {to}"), tone: Some(crate::theme::ThemeColor::Warning),
-                    why: format!("Retry switched models ({reason}); the turn continues on {to}."), extra: Vec::new(), expanded_line: None,
+                    why: if scope == "turn" {
+                        // senpi#7989: a fallback ends with its turn unless the settings opt into staying.
+                        format!("Retry switched models ({reason}); the turn continues on {to} and the next turn starts on {from} again.")
+                    } else {
+                        format!("Retry switched models ({reason}); the turn continues on {to}.")
+                    },
+                    extra: Vec::new(), expanded_line: None,
                 });
                 self.fallback_applied_before_retry_start = true;
                 self.set_extension_status(FALLBACK_STATUS_KEY, Some(format!("fallback: {to}").as_str()));
@@ -13567,6 +13590,7 @@ impl InteractiveMode {
                 self.editor_host.request_render();
             }
             UiRequest::ResetExtensionUi => self.reset_extension_ui(),
+            UiRequest::ExtensionError(error) => self.show_extension_error(&error),
             UiRequest::WidgetFactory(key, factory, options) => {
                 let host = crate::interactive_ui_host::InteractiveUiHost(
                     self.editor_host.clone(),
@@ -13865,7 +13889,7 @@ impl InteractiveMode {
                 {
                     self.queued_questions.push_back(UiRequest::Question {
                         request,
-                        options,
+                        options: options.clone(),
                         reply,
                     });
                     return;
@@ -13898,7 +13922,7 @@ impl InteractiveMode {
                     || !request.wait_for_answer
                 {
                     let request = convert(request);
-                    self.show_async_question(request, options, reply);
+                    self.show_async_question(request, *options, reply);
                     return;
                 }
                 let request = convert(request);
@@ -16326,6 +16350,55 @@ impl InteractiveMode {
             }
         }
     }
+    /// senpi `ModelSelectorLayout.rowsBelow` (senpi#7411): the rows this mode keeps below the editor - the
+    /// below-editor widgets and the footer. A mounted picker sizes itself against them so it never pushes its
+    /// own top rows into the scrollback; closing it would then shrink a document whose first changed row is
+    /// above the screen, which the renderer can only show by replaying the whole transcript.
+    fn render_below_editor(&mut self, width: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (_, widget, placement) in &mut self.widgets {
+            if *placement == maho_ext_api::WidgetPlacement::BelowEditor {
+                lines.extend(widget.render(width));
+            }
+        }
+        let mut footer = crate::components::footer::FooterComponent::new(self.footer_snapshot());
+        footer.now_ms = self.clock_ms();
+        footer.set_auto_compact_enabled(self.host_auto_compaction_enabled());
+        footer.set_compaction_delegated(self.compaction_delegated);
+        footer.snapshot.extension_statuses = self
+            .extension_ui
+            .statuses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        lines.extend(if let Some(custom) = &mut self.footer {
+            custom.render(width)
+        } else if let Some(chrome) = &self.chrome {
+            // senpi `InteractiveMode` with a chrome: the chrome's footer replaces the standard one.
+            if self.chrome_footer.is_none() {
+                let session: std::rc::Rc<dyn crate::grok::footer::GrokFooterSession> =
+                    std::rc::Rc::new(ModeGrokFooterSession {
+                        cwd: self.host_cwd(),
+                        model_id: Some(self.host_model().id),
+                    });
+                self.chrome_footer = Some(chrome.create_footer(session, self.theme.clone()));
+            }
+            let auto_compact = self.host_auto_compaction_enabled();
+            let delegated = self.compaction_delegated;
+            match &mut self.chrome_footer {
+                Some(chrome_footer) => {
+                    chrome_footer.set_auto_compact_enabled(auto_compact);
+                    chrome_footer.set_compaction_delegated(delegated);
+                    chrome_footer.render(width)
+                }
+                None => footer.render(width, &self.theme).expect("footer layout"),
+            }
+        } else {
+            footer.render(width, &self.theme).expect("footer layout")
+        });
+        lines
+    }
+
     pub(crate) fn render_dock(&mut self, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
         let now = self.clock.elapsed().as_secs_f64() * 1000.0;
@@ -16409,6 +16482,10 @@ impl InteractiveMode {
         if let Some(widget) = &mut self.async_question_widget {
             lines.extend(widget.render(width));
         }
+        // Render the below-editor section first so `dialog_rows_below` reflects this frame's real rows before
+        // the dialog (which may be a model picker) renders and fits itself above them (senpi#7411).
+        let mut below = self.render_below_editor(width);
+        self.dialog_rows_below.set(below.len());
         lines.extend(
             if self.async_question_widget.is_none()
                 && let Some(question) = &mut self.question
@@ -16430,46 +16507,7 @@ impl InteractiveMode {
                 self.render_prompt_editor(width)
             },
         );
-        for (_, widget, placement) in &mut self.widgets {
-            if *placement == maho_ext_api::WidgetPlacement::BelowEditor {
-                lines.extend(widget.render(width));
-            }
-        }
-        let mut footer = crate::components::footer::FooterComponent::new(self.footer_snapshot());
-        footer.now_ms = self.clock_ms();
-        footer.set_auto_compact_enabled(self.host_auto_compaction_enabled());
-        footer.set_compaction_delegated(self.compaction_delegated);
-        footer.snapshot.extension_statuses = self
-            .extension_ui
-            .statuses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        lines.extend(if let Some(custom) = &mut self.footer {
-            custom.render(width)
-        } else if let Some(chrome) = &self.chrome {
-            // senpi `InteractiveMode` with a chrome: the chrome's footer replaces the standard one.
-            if self.chrome_footer.is_none() {
-                let session: std::rc::Rc<dyn crate::grok::footer::GrokFooterSession> =
-                    std::rc::Rc::new(ModeGrokFooterSession {
-                        cwd: self.host_cwd(),
-                        model_id: Some(self.host_model().id),
-                    });
-                self.chrome_footer = Some(chrome.create_footer(session, self.theme.clone()));
-            }
-            let auto_compact = self.host_auto_compaction_enabled();
-            let delegated = self.compaction_delegated;
-            match &mut self.chrome_footer {
-                Some(chrome_footer) => {
-                    chrome_footer.set_auto_compact_enabled(auto_compact);
-                    chrome_footer.set_compaction_delegated(delegated);
-                    chrome_footer.render(width)
-                }
-                None => footer.render(width, &self.theme).expect("footer layout"),
-            }
-        } else {
-            footer.render(width, &self.theme).expect("footer layout")
-        });
+        lines.append(&mut below);
         lines
     }
 

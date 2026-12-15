@@ -255,6 +255,7 @@ impl CreateSurface for ToolCreateSurface {
                 caller_name,
                 &idempotency_key,
                 Value::Object(args),
+                None,
             )
             .await)
         })
@@ -284,10 +285,25 @@ impl CreateSurface for ToolCreateSurface {
         let record = ThreadCreationRecord {
             creator_durable_id: creator.to_owned(),
             created_durable_id: created.to_owned(),
+            creator_device: None,
+            created_device: None,
         };
         self.options
             .store
             .record_thread_creation(&record, self.options.store.now())
+            .map_err(|error| error.message())
+    }
+
+    fn set_creation_metadata(
+        &self,
+        created: &str,
+        value: &Value,
+        updated_by: Option<&str>,
+    ) -> Result<(), String> {
+        self.options
+            .store
+            .set_thread_metadata(created, value, updated_by, self.options.store.now())
+            .map(|_| ())
             .map_err(|error| error.message())
     }
 }

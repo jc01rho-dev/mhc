@@ -187,7 +187,9 @@ fn process_token(state: &mut ControlLeakState, token: ControlToken) {
         .tracker
         .observe_text(&token.text.encode_utf16().collect::<Vec<_>>());
     if let Some(active) = &state.run
-        && active.count >= threshold(active.context)
+        // senpi#4621: one DSML tag outside a quotation is already a leak - a marker is never ordinary prose.
+        && ((active.family == TokenFamily::Dsml && active.context != LeakContextKind::Quotation)
+            || active.count >= threshold(active.context))
     {
         let context = match active.context {
             LeakContextKind::Start => "start",
@@ -290,7 +292,7 @@ impl StreamDetector<ControlLeakState> for ControlLeakDetector {
                     }
                     CandidateOutcome::Token { token } => {
                         if context.source == TtsrStreamSource::Tool
-                            && token.family == TokenFamily::Sgml
+                            && matches!(token.family, TokenFamily::Sgml | TokenFamily::Dsml)
                         {
                             let text = token.text.encode_utf16().collect::<Vec<_>>();
                             process_reject(state, &text, token.start_offset);
@@ -474,5 +476,39 @@ mod tests {
             detector.check_delta(&mut state, &[unit], &tool);
         }
         assert!(state.latched.is_some());
+    }
+
+    /// senpi#4621: a DSML tag outside a quotation is a leak on its first occurrence, and a quoted example is not.
+    #[test]
+    fn a_dsml_tag_leaks_after_one_occurrence_outside_a_quotation() {
+        let detector = create_control_leak_detector();
+        let mut state = detector.create_state();
+        let tag = "<｜DSML｜invoke name=\"read\">";
+        for unit in tag.encode_utf16() {
+            detector.check_delta(
+                &mut state,
+                &[unit],
+                &DetectorContext {
+                    source: TtsrStreamSource::Thinking,
+                    stream_key: "thinking:1".into(),
+                    generation: 1,
+                },
+            );
+        }
+        assert!(state.latched.is_some(), "one DSML tag is already a leak");
+        // The same tag inside a fenced quotation is an example: no run reaches the threshold.
+        let mut state = detector.create_state();
+        let text = DetectorContext {
+            source: TtsrStreamSource::Text,
+            stream_key: "text:1".into(),
+            generation: 1,
+        };
+        for unit in format!("```xml\n{tag}\n```").encode_utf16() {
+            detector.check_delta(&mut state, &[unit], &text);
+        }
+        assert!(
+            state.latched.is_none(),
+            "a quoted DSML example is left alone"
+        );
     }
 }

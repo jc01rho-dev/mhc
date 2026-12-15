@@ -90,6 +90,11 @@ pub struct HandoverParkedEntry {
     /// only - never the key or its digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub designated_answerer: Option<bool>,
+    /// senpi#7020 / senpi#7776: the session was LOADED when its host ended, so it is this watch's to reopen. An
+    /// absent flag is a park the host had already put away (an idle sweep, an unload): it stays parked on this
+    /// generation and every later one, and loads when a client opens or prompts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<bool>,
 }
 
 const PERMISSION_PRESET_NAMES: [&str; 7] = [
@@ -106,13 +111,30 @@ fn record_dir(daemon_dir: &Path) -> PathBuf {
 }
 
 fn entry_file(daemon_dir: &Path, session_path: &str) -> PathBuf {
-    let digest = Sha256::digest(session_path.as_bytes());
+    let key = normalized_session_key(session_path);
+    let digest = Sha256::digest(key.as_bytes());
     let name: String = digest
         .iter()
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect();
     record_dir(daemon_dir).join(format!("{name}.json"))
+}
+
+/// The one key every spelling of a session path converges to: the path resolved through its nearest
+/// existing ancestor (see [`crate::session_registry::canonical_path`]), so write and clear agree even
+/// when one side named the file through a symlinked temp root. On canonicalization failure the plain
+/// spelling is used and the failure is recorded to stderr rather than silently diverging.
+fn normalized_session_key(session_path: &str) -> String {
+    match crate::session_registry::canonical_path(Path::new(session_path)) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(error) => {
+            eprintln!(
+                "senpi rpc handover-parked: cannot canonicalize {session_path} for its park key ({error}); using the plain spelling"
+            );
+            session_path.to_owned()
+        }
+    }
 }
 
 /// The name a park is set aside under while its reopen runs.
@@ -333,6 +355,51 @@ pub async fn restore_handover_parked_claim(daemon_dir: &Path, session_path: &str
     }
 }
 
+/// `clearParkedSessionIfUnchanged`: clears the park `read` only while the entry on disk is still exactly `read`, so an
+/// open that re-recorded the session in between (an explicit reopen of a retired session) keeps its new record
+/// (senpi#8094 review). The mutations of one host run one at a time, as every other write here does.
+pub async fn clear_parked_session_if_unchanged(daemon_dir: &Path, read: &HandoverParkedEntry) {
+    let _guard = MUTATIONS.lock().await;
+    let file = entry_file(daemon_dir, &read.session_path);
+    let recorded = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    // Compared on the record as this version reads and writes it, so a file byte-spelling difference is not a rewrite.
+    let unchanged = recorded
+        .and_then(|recorded| {
+            let read = serde_json::to_value(read).ok()?;
+            Some(recorded == read)
+        })
+        .unwrap_or(false);
+    if unchanged {
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+/// `parkWithoutWork` (senpi#7776): rewrites a live park as the plain park a host that had already put the session
+/// away leaves (no `live` flag), so this generation and every later one leave it parked until a client loads it. The
+/// rewrite is conditional on the park still being the one the watch read, compared as typed records like the claim
+/// is. A claimed park a host that died mid-reopen left behind is rewritten too: the plain park takes its place and
+/// the claim ends, so it is not left claimed for ever.
+pub async fn park_without_work(daemon_dir: &Path, read: &HandoverParkedEntry) -> bool {
+    let _guard = MUTATIONS.lock().await;
+    let file = entry_file(daemon_dir, &read.session_path);
+    let claimed = claimed_file(&file);
+    let claimed_is_read = !file.exists() && stored_entry(&claimed).as_ref() == Some(read);
+    if stored_entry(&file).as_ref() != Some(read) && !claimed_is_read {
+        return false;
+    }
+    let mut plain = read.clone();
+    plain.live = None;
+    if write_entry_file(daemon_dir, &plain).is_err() {
+        return false;
+    }
+    if claimed_is_read {
+        let _ = std::fs::remove_file(&claimed);
+    }
+    true
+}
+
 /// `dropHandoverParkedSessionIfFileGone`.
 pub async fn drop_handover_parked_session_if_file_gone(daemon_dir: &Path, session_path: &str) {
     if Path::new(session_path).exists() {
@@ -385,6 +452,11 @@ impl HandoverParkedStore for FileHandoverParkedStore {
         Box::pin(
             async move { restore_handover_parked_claim(&self.daemon_dir, &session_path).await },
         )
+    }
+    fn park_without_work(&self, read: &HandoverParkedEntry) -> BoxFuture<'_, bool> {
+        let dir = self.daemon_dir.clone();
+        let read = read.clone();
+        Box::pin(async move { park_without_work(&dir, &read).await })
     }
 }
 
@@ -538,6 +610,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clears_the_one_it_read_and_keeps_a_record_rewritten_since() {
+        let dir = tempfile::tempdir().unwrap();
+        record_handover_parked_session(dir.path(), &entry("/unchanged.jsonl"))
+            .await
+            .unwrap();
+        record_handover_parked_session(dir.path(), &entry("/rewritten.jsonl"))
+            .await
+            .unwrap();
+        let read = read_handover_parked_sessions(dir.path()).await;
+        let unchanged = read
+            .iter()
+            .find(|parked| parked.session_path == "/unchanged.jsonl")
+            .unwrap()
+            .clone();
+        let rewritten = read
+            .iter()
+            .find(|parked| parked.session_path == "/rewritten.jsonl")
+            .unwrap()
+            .clone();
+        // An explicit reopen re-records the session between the read and the clear.
+        let mut reopened = rewritten.clone();
+        reopened.cwd = Some("/elsewhere".into());
+        record_handover_parked_session(dir.path(), &reopened)
+            .await
+            .unwrap();
+
+        clear_parked_session_if_unchanged(dir.path(), &unchanged).await;
+        clear_parked_session_if_unchanged(dir.path(), &rewritten).await;
+
+        let left: Vec<HandoverParkedEntry> = read_handover_parked_sessions(dir.path())
+            .await
+            .into_iter()
+            .filter(|parked| parked.session_path == "/rewritten.jsonl")
+            .collect();
+        assert_eq!(left, vec![reopened]);
+        assert!(
+            !read_handover_parked_sessions(dir.path())
+                .await
+                .iter()
+                .any(|parked| parked.session_path == "/unchanged.jsonl")
+        );
+    }
+
+    #[tokio::test]
     async fn clearing_one_entry_leaves_the_others_and_a_missing_one_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
         record_handover_parked_session(dir.path(), &entry("/a.jsonl"))
@@ -554,6 +670,51 @@ mod tests {
             .map(|parked| parked.session_path)
             .collect();
         assert_eq!(left, vec!["/b.jsonl".to_owned()]);
+    }
+
+    /// Writes under the unresolved spelling and clears under the resolved one (and the reverse):
+    /// both spellings converge on the one normalized key, so no orphan park remains.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_park_written_under_one_spelling_is_cleared_under_the_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let link_root = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_root, &link_root).unwrap();
+        let unresolved = link_root.join("s.jsonl").to_string_lossy().into_owned();
+        let resolved = real_root.join("s.jsonl").to_string_lossy().into_owned();
+        assert_ne!(unresolved, resolved);
+        // Park unresolved, clear resolved.
+        record_handover_parked_session(dir.path(), &entry(&unresolved))
+            .await
+            .unwrap();
+        assert_eq!(read_handover_parked_sessions(dir.path()).await.len(), 1);
+        clear_handover_parked_session(dir.path(), &resolved).await;
+        assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
+        // Park resolved, clear unresolved, including a claimed park.
+        record_handover_parked_session(dir.path(), &entry(&resolved))
+            .await
+            .unwrap();
+        let read = read_handover_parked_sessions(dir.path()).await;
+        assert!(claim_handover_parked_session(dir.path(), &read[0]).await);
+        clear_handover_parked_session(dir.path(), &unresolved).await;
+        assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
+    }
+
+    /// A session path whose parent cannot be canonicalized still files and clears under the plain
+    /// spelling (the fallback records the failure instead of diverging silently).
+    #[tokio::test]
+    async fn a_park_for_an_unresolvable_path_still_round_trips_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("no-such-dir").join("s.jsonl");
+        let gone = gone.to_string_lossy().into_owned();
+        record_handover_parked_session(dir.path(), &entry(&gone))
+            .await
+            .unwrap();
+        assert_eq!(read_handover_parked_sessions(dir.path()).await.len(), 1);
+        clear_handover_parked_session(dir.path(), &gone).await;
+        assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
     }
 
     #[tokio::test]
@@ -704,6 +865,100 @@ mod tests {
         assert_eq!(
             read_handover_parked_sessions(dir.path()).await,
             vec![parked]
+        );
+    }
+
+    // senpi#7776: a live park with no work becomes the plain park an idle sweep leaves: no `live` flag, on disk too.
+    #[tokio::test]
+    async fn a_live_park_without_work_is_rewritten_as_a_plain_park() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parked = entry("/w/live.jsonl");
+        parked.live = Some(true);
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        let read = read_handover_parked_sessions(dir.path()).await.remove(0);
+        assert_eq!(read.live, Some(true));
+        assert!(park_without_work(dir.path(), &read).await);
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![HandoverParkedEntry {
+                live: None,
+                ..parked
+            }]
+        );
+        let text = std::fs::read_to_string(file_of(dir.path(), "/w/live.jsonl")).unwrap();
+        assert!(
+            !text.contains("\"live\""),
+            "a plain park carries no flag: {text}"
+        );
+    }
+
+    // A park written again, or removed by an explicit close, since the watch read it is not the park to rewrite.
+    #[tokio::test]
+    async fn a_park_that_changed_since_the_read_is_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parked = entry("/w/changed.jsonl");
+        parked.live = Some(true);
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        let read = read_handover_parked_sessions(dir.path()).await.remove(0);
+        parked.thinking_level = Some("high".into());
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(!park_without_work(dir.path(), &read).await);
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![parked]
+        );
+        clear_handover_parked_session(dir.path(), "/w/changed.jsonl").await;
+        assert!(!park_without_work(dir.path(), &read).await);
+        assert!(read_handover_parked_sessions(dir.path()).await.is_empty());
+    }
+
+    // The comparison is on typed records: a stored park with a field this version does not know is still the park read.
+    #[tokio::test]
+    async fn a_park_with_a_field_this_version_does_not_know_is_still_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = write_raw(
+            dir.path(),
+            "/future.jsonl",
+            &json!({"sessionPath":"/future.jsonl","retainOnDisconnect":true,"live":true,"hologram":{"depth":3}}),
+        );
+        let read = read_handover_parked_sessions(dir.path()).await;
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].live, Some(true));
+        assert!(park_without_work(dir.path(), &read[0]).await);
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await[0].live,
+            None
+        );
+        assert!(file.exists());
+    }
+
+    // A claimed park a host left behind when it died mid-reopen is rewritten as the plain park, and its claim ends.
+    #[tokio::test]
+    async fn a_claimed_park_without_work_becomes_a_plain_park_and_its_claim_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut parked = entry("/w/claimed.jsonl");
+        parked.live = Some(true);
+        record_handover_parked_session(dir.path(), &parked)
+            .await
+            .unwrap();
+        assert!(claim_handover_parked_session(dir.path(), &parked).await);
+        assert!(!file_of(dir.path(), "/w/claimed.jsonl").exists());
+        let read = read_handover_parked_sessions(dir.path()).await.remove(0);
+        assert!(park_without_work(dir.path(), &read).await);
+        assert!(!claimed_of(dir.path(), "/w/claimed.jsonl").exists());
+        assert!(file_of(dir.path(), "/w/claimed.jsonl").exists());
+        assert_eq!(
+            read_handover_parked_sessions(dir.path()).await,
+            vec![HandoverParkedEntry {
+                live: None,
+                ..parked
+            }]
         );
     }
 

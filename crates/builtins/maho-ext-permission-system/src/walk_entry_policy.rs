@@ -67,16 +67,32 @@ pub fn create_walk_entry_policy(source: WalkEntrySource) -> FilesystemPolicy {
 }
 
 /// Whether `walked` is left out: its decision under any of the walk's permissions is a deny.
+///
+/// senpi#7574 (ledger row 159): the path probe runs on the identity worker, so no synchronous filesystem
+/// call for a path a tool call supplied touches the thread the host decides on. A probe the worker could not
+/// answer (it never started, or the path's identity is unknown) fails closed, so a link into a denied
+/// directory is refused instead of matching by spelling (senpi#7796). A merely missing path stays judged by
+/// spelling, which keeps row 153's boundary.
 pub fn excludes(
     service: &PermissionService,
     walked: &Path,
     cwd: Option<&Path>,
     tool: &str,
 ) -> bool {
-    // A missing or unreadable entry is judged as walked.
-    let resolved = std::fs::canonicalize(walked).ok();
-    let spellings = walk_entry_spellings(walked, resolved.as_deref(), cwd);
-    let canonical = resolved.as_deref().map(canonical_identity);
+    let Some(facts) = crate::path_facts::path_facts(walked) else {
+        return true;
+    };
+    if facts.unresolved {
+        return true;
+    }
+    let spellings = walk_entry_spellings(walked, facts.canonical.as_deref(), cwd);
+    let canonical = facts
+        .canonical
+        .as_deref()
+        .map(|resolved| CanonicalIdentity {
+            path: resolved.to_string_lossy().into_owned(),
+            folds_case: facts.folds_case,
+        });
     walk_permissions(tool).iter().any(|permission| {
         service.decide_walked(permission, &spellings, canonical.as_ref()) == Action::Deny
     })
@@ -153,6 +169,9 @@ pub fn canonical_identity(resolved: &Path) -> CanonicalIdentity {
 
 /// Whether the volume holding `path` opens a name under another case: the deepest component whose
 /// case can change is looked up under the swapped case and compared by filesystem identity.
+///
+/// senpi#7574 (ledger row 159): both probes run on the path-identity worker, so deciding an entry's case
+/// folding never blocks the host's thread on a mount.
 fn volume_folds_case(path: &Path) -> bool {
     if cfg!(windows) {
         return true;
@@ -171,13 +190,98 @@ fn volume_folds_case(path: &Path) -> bool {
         if swapped == name {
             continue;
         }
-        let (Ok(identity), Ok(other)) = (
+        let (identity, other) = (
             lstat_identity(&ancestor.to_string_lossy()),
             lstat_identity(&parent.join(&swapped).to_string_lossy()),
-        ) else {
+        );
+        if let Err(ref error) = identity
+            && crate::path_facts::is_worker_unavailable(error)
+        {
+            return true;
+        }
+        if let Err(ref error) = other
+            && crate::path_facts::is_worker_unavailable(error)
+        {
+            return true;
+        }
+        let (Ok(identity), Ok(other)) = (identity, other) else {
             return false;
         };
         return identity == other;
     }
     false
+}
+
+#[cfg(test)]
+mod row153_tests {
+    use super::*;
+    use crate::events::PermissionEventEmitter;
+
+    fn service_with(action: Action, pattern: &str) -> PermissionService {
+        PermissionService::new(
+            vec![crate::types::Rule {
+                permission: "read".into(),
+                pattern: pattern.into(),
+                action,
+                preset: false,
+            }],
+            vec![],
+            PermissionEventEmitter::default(),
+        )
+    }
+
+    /// Row 153: a path whose identity cannot be resolved (here ENOTDIR: a regular file used as a
+    /// directory) fails closed - excluded even under an allow-all rule, instead of matching by spelling.
+    #[test]
+    fn an_unresolvable_identity_fails_closed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("afile");
+        std::fs::write(&file, "x").expect("write");
+        let impossible = file.join("child");
+        let allow_all = service_with(Action::Allow, "*");
+        assert!(
+            excludes(&allow_all, &impossible, Some(dir.path()), "grep"),
+            "unresolvable identity must fail closed"
+        );
+    }
+
+    /// Row 153 boundary: a merely missing path (ENOENT) is judged by spelling, not blanket-denied.
+    #[test]
+    fn a_missing_path_is_judged_by_spelling() {
+        let dir = tempfile::tempdir().expect("dir");
+        let missing = dir.path().join("nope.txt");
+        let deny = service_with(Action::Deny, &missing.to_string_lossy());
+        assert!(excludes(&deny, &missing, Some(dir.path()), "grep"));
+        let allow = service_with(Action::Allow, "*");
+        assert!(
+            !excludes(&allow, &missing, Some(dir.path()), "grep"),
+            "a missing path under an allow rule is not excluded"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fail_closed_tests {
+    use super::*;
+
+    /// senpi#7796 (ledger row 153) review: an entry whose identity cannot be resolved is left out even when
+    /// no rule would match its spelling, so a link into a denied directory is refused rather than walked.
+    #[test]
+    fn an_unresolvable_entry_is_excluded_before_any_rule_is_consulted() {
+        let service = PermissionService::new(
+            Vec::new(),
+            Vec::new(),
+            crate::events::PermissionEventEmitter::default(),
+        );
+        // A path under a directory that is not a directory: canonicalize fails with NotADirectory, which is
+        // not NotFound, so the answer is a deny regardless of the rules.
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "x").expect("write");
+        let through_a_file = file.join("child");
+        assert!(
+            excludes(&service, &through_a_file, None, "read"),
+            "an identity that cannot be proven is excluded"
+        );
+    }
 }

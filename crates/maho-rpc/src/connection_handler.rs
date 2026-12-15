@@ -757,6 +757,17 @@ pub fn build_rpc_session_state_with_dialogs(
     if let Some(turn_id) = session.current_turn_id() {
         state["currentTurnId"] = turn_id.into();
     }
+    // senpi#8003: present while two policy refusals in a row on one model hold automatic turns on the history.
+    if let Some(blocked) = session.blocked_by_history()
+        && let Ok(value) = serde_json::to_value(blocked)
+    {
+        state["blockedByHistory"] = value;
+    }
+    // senpi#7583/#8017: the worker publishes its row hold in its state snapshot (upstream `snapshot.hold` rides
+    // above the state; the fork's snapshot carries the state only, so the status source reads it here).
+    if let Some(hold) = crate::session_row_hold::live_row_hold(session) {
+        state["hold"] = hold;
+    }
     if let Some(context_usage) = session.get_context_usage() {
         state["contextUsage"] = serde_json::json!({"tokens":context_usage.tokens,"contextWindow":context_usage.context_window,"percent":context_usage.percent});
     }
@@ -806,6 +817,8 @@ const CLASSIC_CAPABILITIES: [&str; 23] = [
     crate::custom_capability::STOP_KEEP_PERSON_QUEUED_CAPABILITY,
     crate::custom_capability::STREAM_START_TIMEOUT_STATE_CAPABILITY,
     crate::custom_capability::ENTRIES_TAIL_CAPABILITY,
+    // `admit_external_message { deliverAs: "notice" }`: a delivery that never starts or adds a turn (senpi#7964).
+    crate::custom_capability::DELIVERY_NOTICE_CAPABILITY,
 ];
 /// The abort an `abort` / `interrupt` runs: with `keepQueued` the input queued behind the ended run starts the next
 /// turn (senpi#7861).
@@ -1268,6 +1281,11 @@ async fn run_prompt_command(
                     }
                 }),
                 source: Some(maho_ext_api::InputSource::Rpc),
+                // senpi#7985: input from an `interactive_user` connection, or marked `origin: "person"` by a
+                // `person_inputs` one, is a person's - a Stop with `keepQueued` keeps it when the prompt queues.
+                person_started: crate::multi_session_host::CURRENT_PERSON_INPUT
+                    .try_with(|person| *person)
+                    .unwrap_or(false),
                 ..Default::default()
             })
         })();
@@ -1279,21 +1297,71 @@ async fn run_prompt_command(
             unknown_command_as_text: unknown_command_as_text.unwrap_or(false),
             ..Default::default()
         };
+        // senpi#8057/#8061: a `prompt` answers `queued` before its preflight runs the turn, so the request settles
+        // while the preparation continues. A draining host keeps such a session and, once the handoff grace passed,
+        // abandons the preparation: it is cancelled before the turn can start, nothing of it is recorded, and the
+        // client is answered `handoff_preflight_expired` instead of losing it.
+        let preflights = crate::prompt_preflights::current_session_preflights();
+        let cancel = std::sync::Arc::new(crate::prompt_preflights::PreflightCancel::default());
+        // The failure answers its requester only (a `response` record is delivered to the connection in scope), and the
+        // drain that abandons the preflight runs outside that scope, so the requester is captured here.
+        let requester = crate::multi_session_host::CURRENT_CONNECTION
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
+        let ticket = preflights.as_ref().map(|preflights| {
+            let cancellation = std::sync::Arc::clone(&cancel);
+            let abandoned_sink = sink.clone();
+            let response = crate::prompt_preflights::preflight_abandoned_response(
+                command.id.as_deref(),
+                command.session_id.as_deref(),
+            );
+            std::sync::Arc::new(preflights.track(move || {
+                cancellation.abort();
+                // The abandoned prompt never answers for itself: its failure is on the wire now.
+                if let Some(sink) = abandoned_sink {
+                    crate::multi_session_host::CURRENT_CONNECTION
+                        .sync_scope(requester, || sink(response));
+                }
+            }))
+        });
         let result = match options {
             Err(error) => Err(error),
             Ok(mut options) => {
+                if preflights.is_some() {
+                    options.preflight_abort = Some(cancel.signal());
+                }
+                // The turn start claims the ticket atomically: a drain that abandoned first wins (the prompt then fails
+                // as abandoned), otherwise the abandonment finds the ticket settled and cuts nothing short.
+                if let Some(ticket) = &ticket {
+                    let claiming = std::sync::Arc::clone(ticket);
+                    options.preflight_claim =
+                        Some(std::sync::Arc::new(move || claiming.try_settle()));
+                }
                 if let Some(sink) = sink {
                     let admitted = admitted.clone();
                     let id = command.id.clone();
                     let session_id = command.session_id.clone();
+                    let settle = ticket.clone();
                     options.prompt_admitted = Some(std::sync::Arc::new(move |disposition| {
                         if admitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
                             return;
                         }
                         let disposition = match disposition {
-                            maho_core::agent_session::PromptDisposition::Started => "started",
+                            maho_core::agent_session::PromptDisposition::Started => {
+                                // The turn is running: the drain may no longer abandon this prompt.
+                                if let Some(ticket) = &settle {
+                                    ticket.settle();
+                                }
+                                "started"
+                            }
                             maho_core::agent_session::PromptDisposition::Queued => "queued",
-                            maho_core::agent_session::PromptDisposition::Handled => "handled",
+                            maho_core::agent_session::PromptDisposition::Handled => {
+                                if let Some(ticket) = &settle {
+                                    ticket.settle();
+                                }
+                                "handled"
+                            }
                         };
                         let mut record = serde_json::json!({"type":"response","command":"prompt","success":true,"data":{"disposition":disposition}});
                         if let Some(id) = &id {
@@ -1310,6 +1378,11 @@ async fn run_prompt_command(
             }
         };
         if admitted.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        // senpi client-input-handler.ts: an abandoned preflight was already answered with its failure; the prompt's
+        // own future unwinds without a second answer (senpi `if (cancel.signal.aborted) return`).
+        if cancel.signal().aborted() || ticket.as_ref().is_some_and(|ticket| ticket.abandoned()) {
             return None;
         }
         // senpi client-input-handler: a refusal carries its own error code and data so a client can
@@ -1354,8 +1427,35 @@ async fn run_prompt_command(
                 error_data,
             ));
         }
+        if let Err(error) = &result
+            && let Some(response) = usage_limit_refusal_response(session, command, "prompt", error)
+        {
+            return Some(response);
+        }
         Some(command_response(session, command, "prompt", result))
     }
+}
+/// senpi#7843/#7870: a refusal no account can serve answers its `errorCode`, and the reset the provider stated
+/// as `errorData.resetsAt` when there is one, so a client can tell a definite refusal from a lost frame and say
+/// when the limit lifts.
+fn usage_limit_refusal_response(
+    session: &AgentSession,
+    command: &RpcCommand,
+    kind: &str,
+    error: &str,
+) -> Option<RpcResponse> {
+    let refusal = session.usage_limit_refusal_for(error)?;
+    let error_data = refusal
+        .resets_at
+        .map(|resets_at| serde_json::json!({ "resetsAt": resets_at }));
+    Some(command_response_coded(
+        session,
+        command,
+        kind,
+        Err(error.to_owned()),
+        Some(maho_core::retry_fallback::usage_limit::AccountUsageLimitRefusal::CODE),
+        error_data,
+    ))
 }
 fn command_response(
     session: &AgentSession,
@@ -1489,10 +1589,10 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::Abort{keep_queued,intent,clear_queue,..}=>{
             // senpi#7985: `keepQueued` cannot be combined with `clearQueue`; with `intent: "stop"` the person's
             // queued input runs next and the answer names it.
-            if *keep_queued==Some(true)&&*clear_queue==Some(true){return Some(coded_error(command,"abort","keep_queued_conflict: keepQueued cannot be combined with clearQueue".into(),"keep_queued_conflict"));}
-            let is_stop=intent.as_deref()==Some("stop");
+            if *keep_queued==Some(true)&&*clear_queue==Some(true){return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"abort".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"keep_queued_conflict: keepQueued cannot be combined with clearQueue".into(),error_code:Some("keep_queued_conflict".into()),error_data:Some(serde_json::json!({"reason":"clear_queue"}))}});}
+            let is_stop=intent.as_deref()==Some("stop")&&*keep_queued==Some(true);
             let mut kept_ids:Vec<String>=Vec::new();
-            let kept=if is_stop&&*keep_queued==Some(true){
+            let kept=if is_stop{
                 let kept=session.keep_person_queued_through_stop();
                 kept_ids=kept.client_message_ids.clone();
                 Some(kept)
@@ -1507,11 +1607,11 @@ async fn handle_session_command_with_sink(
                 let mut record=serde_json::json!({"type":"response","command":"abort","success":true});
                 if let Some(id)=&command.id{record["id"]=id.clone().into();}
                 if let Some(id)=&command.session_id{record["sessionId"]=id.clone().into();}
-                if is_stop&&*keep_queued==Some(true){record["data"]=serde_json::json!({"keptClientMessageIds":kept_ids});}
+                if is_stop{record["data"]=serde_json::json!({"keptClientMessageIds":kept_ids});}
                 sink(record);abort.await;return None;
             }
             if !completed{abort.await;}
-            let data=if is_stop&&*keep_queued==Some(true){Some(serde_json::json!({"keptClientMessageIds":kept_ids}))}else{None};
+            let data=if is_stop{Some(serde_json::json!({"keptClientMessageIds":kept_ids}))}else{None};
             ("abort",Ok(data))
         },
         RpcCommandBody::Reload=>("reload",session.reload().await.map(|decision|Some(reload_veto_json(&decision)))),
@@ -1591,13 +1691,22 @@ async fn handle_session_command_with_sink(
                 Ok(None)
             });("set_thinking_level",result)
         },
-        RpcCommandBody::Compact{custom_instructions}=>("compact",session.compact(custom_instructions.as_deref()).await.map(|result|{
-            let mut value=serde_json::json!({"summary":result.summary,"firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before});
-            if let Some(tokens)=result.estimated_tokens_after{value["estimatedTokensAfter"]=tokens.into();}
-            if let Some(usage)=result.usage{value["usage"]=serde_json::json!(usage);}
-            if let Some(details)=result.details{value["details"]=details;}
-            Some(value)
-        })),
+        RpcCommandBody::Compact{custom_instructions}=>("compact",{
+            let result=session.compact(custom_instructions.as_deref()).await;
+            // senpi#7843/#7870: a usage-limit refusal answers its code and the stated reset, not a bare failure.
+            if let Err(error)=&result
+                && let Some(response)=usage_limit_refusal_response(session,command,"compact",error)
+            {
+                return Some(response);
+            }
+            result.map(|result|{
+                let mut value=serde_json::json!({"summary":result.summary,"firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before});
+                if let Some(tokens)=result.estimated_tokens_after{value["estimatedTokensAfter"]=tokens.into();}
+                if let Some(usage)=result.usage{value["usage"]=serde_json::json!(usage);}
+                if let Some(details)=result.details{value["details"]=details;}
+                Some(value)
+            })
+        }),
         RpcCommandBody::GetAvailableModels=>{let models=session.model_registry().get_available().into_iter().map(|model|{let mut value=serde_json::json!(model);value["supportedThinkingLevels"]=serde_json::json!(maho_core::thinking_levels::get_supported_thinking_levels(&model));value}).collect::<Vec<_>>();("get_available_models",Ok(Some(serde_json::json!({"models":models}))))},
         RpcCommandBody::SetModel{provider,model_id}=>{
             let model=session.model_registry().get_available().into_iter().find(|model|&model.provider==provider&&&model.id==model_id);
@@ -1958,6 +2067,18 @@ async fn handle_session_command_with_sink(
                 Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"extension_request".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:error.message,error_code:error.code,error_data:default_error_data(session,"extension_request")}}),
             }}
         },
+        RpcCommandBody::ReadExtensionState{name,data,..}=>{
+            let name=name.trim();
+            if name.is_empty(){("read_extension_state",Err("Extension RPC request name cannot be empty".into()))}
+            else {
+                // A classic binding answers one session, so a `session`-scoped handler is always named here.
+                match session.extension_runner_read_observable(name,data.clone().unwrap_or(serde_json::Value::Null),true).await{
+                    Ok(value)=>("read_extension_state",Ok(Some(value))),
+                    // `unknown_observable_request` / `ambiguous_observable_request` travel as `errorCode`.
+                    Err(error)=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"read_extension_state".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:error.message,error_code:error.code,error_data:default_error_data(session,"read_extension_state")}}),
+                }
+            }
+        },
         RpcCommandBody::SetClientInfo{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"set_client_info".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Success{data:None}}),
         RpcCommandBody::GetProtocolInfo=>{
             // Classic connection-handler `get_protocol_info`: the same identity as the multi host, `mode:"classic"`.
@@ -1986,6 +2107,10 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::AttachSession{..}|RpcCommandBody::ReleaseAttachment|RpcCommandBody::ReclaimSession{..}=>{let kind=match &command.body{RpcCommandBody::AttachSession{..}=>"attach_session",RpcCommandBody::ReleaseAttachment=>"release_attachment",_=>"reclaim_session"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:format!("Unknown command: {kind}"),error_code:None,error_data:None}});},
         RpcCommandBody::SubscribeSessions|RpcCommandBody::UnsubscribeSessions=>{let kind=if matches!(command.body,RpcCommandBody::SubscribeSessions){"subscribe_sessions"}else{"unsubscribe_sessions"};return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:kind.into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:format!("Unknown command: {kind}"),error_code:None,error_data:None}});},
         RpcCommandBody::ListSessions{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"list_sessions".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: list_sessions".into(),error_code:None,error_data:None}}),
+        // senpi#7862: only a multi-session host advertises the background set; the classic handler has no such command.
+        RpcCommandBody::ListBackground=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"list_background".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: list_background".into(),error_code:None,error_data:None}}),
+        // senpi: a classic binding carries no agent-directory session store, so there is nothing to retire by id.
+        RpcCommandBody::RetireSession{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"retire_session".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: retire_session".into(),error_code:None,error_data:None}}),
         // senpi: only a multi-session host tracks attachments per connection; the classic handler has no such command.
         RpcCommandBody::Warm{..}=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"warm".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: warm".into(),error_code:None,error_data:None}}),
         RpcCommandBody::DetachConnection=>return Some(RpcResponse{id:command.id.clone(),record_type:ResponseRecordType::Response,command:"detach_connection".into(),session_id:command.session_id.clone(),result:RpcResponseResult::Error{error:"Unknown command: detach_connection".into(),error_code:None,error_data:None}}),
@@ -2425,8 +2550,17 @@ impl maho_ext_api::ExtensionUi for RpcExtensionUi {
         options: &'a [String],
         opts: maho_ext_api::ExtensionUiDialogOptions,
     ) -> maho_ext_api::UiFuture<'a, Option<String>> {
-        self.ask(&opts,None,serde_json::json!({"method":"select","title":title,"options":options,"timeout":opts.timeout_ms}),|response|{
-            if response["cancelled"].as_bool()==Some(true){None}else{response["value"].as_str().map(str::to_owned)}
+        // senpi#1783: a login's stable option ids ride beside the labels, in the same order, and only when given.
+        let mut frame = serde_json::json!({"method":"select","title":title,"options":options,"timeout":opts.timeout_ms});
+        if let Some(option_ids) = opts.option_ids.as_deref().filter(|ids| !ids.is_empty()) {
+            frame["optionIds"] = serde_json::json!(option_ids);
+        }
+        self.ask(&opts, None, frame, |response| {
+            if response["cancelled"].as_bool() == Some(true) {
+                None
+            } else {
+                response["value"].as_str().map(str::to_owned)
+            }
         })
     }
     fn confirm<'a>(
@@ -2805,9 +2939,10 @@ impl RpcConnectionHandler {
             mode: Some(maho_ext_api::ExtensionMode::Rpc),
             on_error: Some(std::sync::Arc::new(
                 move |error: &maho_ext_api::ExtensionError| {
-                    (sink)(
-                        serde_json::json!({"type":"extension_error","extensionPath":error.extension_path,"event":error.event,"error":error.error}),
-                    );
+                    (sink)(crate::extension_error_event::extension_error_event(
+                        error,
+                        &maho_core::extensions::error_notice::display_debug_log_path(),
+                    ));
                 },
             )),
             shutdown_handler: Some(std::sync::Arc::new(move || match &shutdown_handler {
@@ -4382,7 +4517,8 @@ mod new_session_tests {
                 "person_inputs",
                 "stop_keep_person_queued",
                 "stream_start_timeout_state",
-                "entries_tail"
+                "entries_tail",
+                "delivery_notice"
             ]
         );
         let open = serde_json::to_value(
@@ -4712,6 +4848,46 @@ mod new_session_tests {
             response["error"],
             "Extension RPC request name cannot be empty"
         );
+    }
+    // senpi#7107: a classic binding answers `read_extension_state` for its one session; an empty name is
+    // refused, and a session with no extension runner bound answers the typed `extension_runtime_unavailable`.
+    // The reads of a bound runner (answers, `unknown_observable_request`) are in `tests/read_extension_state.rs`.
+    #[tokio::test]
+    async fn read_extension_state_refuses_an_empty_name_and_an_unbound_runner() {
+        let empty = serde_json::to_value(
+            handle_session_command(
+                &session(),
+                &serde_json::from_value(
+                    serde_json::json!({"id":"r1","type":"read_extension_state","name":"  "}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty["command"], "read_extension_state");
+        assert_eq!(empty["success"], false);
+        assert_eq!(empty["error"], "Extension RPC request name cannot be empty");
+        // `session()` binds no extension runner, so there is nothing to answer the read.
+        let unbound = serde_json::to_value(
+            handle_session_command(
+                &session(),
+                &serde_json::from_value(serde_json::json!({
+                    "id":"r2",
+                    "type":"read_extension_state",
+                    "name":"probe.device",
+                    "observe":true
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unbound["command"], "read_extension_state");
+        assert_eq!(unbound["success"], false);
+        assert_eq!(unbound["errorCode"], "extension_runtime_unavailable");
     }
     #[tokio::test]
     async fn unserved_owner_memory_requests_are_typed_memory_unavailable() {
@@ -5987,6 +6163,43 @@ mod connection_events_tests {
         handler.release().await;
     }
 
+    /// Regression for senpi#7985: a plain Stop (`intent: "stop"` without `keepQueued: true`) must
+    /// keep using `abort_future` rather than calling `session.stop()` on top of `stop_for_run`, so
+    /// no extra `"stop"` hold is stacked, `resume_session` clears the pause, and `data` omits
+    /// `keptClientMessageIds`.
+    #[tokio::test]
+    async fn plain_stop_without_keep_queued_resumes_to_unpaused() {
+        let session = session();
+        let (link, _records) = handler(&session, &[]).await;
+        assert_eq!(
+            answer(
+                &link,
+                serde_json::json!({"id":"c","type":"set_client_info","width":80,"capabilities":["interactive_user"]})
+            )
+            .await["success"],
+            true
+        );
+        let stop = answer(
+            &link,
+            serde_json::json!({"id":"s","type":"abort","intent":"stop"}),
+        )
+        .await;
+        assert_eq!(stop["success"], true);
+        assert!(
+            stop.get("data").is_none() || stop["data"].is_null(),
+            "plain stop without keepQueued should not carry keptClientMessageIds: {stop}"
+        );
+        assert!(session.paused(), "stop_for_run pauses the session");
+        assert!(
+            session.holds().iter().all(|hold| hold.key != "stop"),
+            "plain stop must not stack an extra session.stop() hold"
+        );
+        let resume = answer(&link, serde_json::json!({"id":"r","type":"resume_session"})).await;
+        assert_eq!(resume["success"], true, "resume failed: {resume}");
+        assert!(!session.paused(), "resume_session must clear the stop hold");
+        link.release().await;
+    }
+
     #[tokio::test]
     async fn extension_shutdown_marks_the_connection_without_disposing() {
         let session = session();
@@ -6417,6 +6630,98 @@ mod client_message_id_wire_tests {
                 client_message_id, ..
             } => assert_eq!(client_message_id.as_deref(), Some("sl:C1:1.3")),
             other => panic!("expected a steer, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod usage_limit_refusal_tests {
+    use super::*;
+
+    fn command(kind: &str) -> RpcCommand {
+        // `prompt` requires a message; `compact`'s only field is optional.
+        let body = match kind {
+            "prompt" => serde_json::json!({"id":"ul","type":kind,"message":"hi"}),
+            _ => serde_json::json!({"id":"ul","type":kind}),
+        };
+        serde_json::from_value(body).expect("command decodes")
+    }
+
+    /// senpi#7843 (row 128) and senpi#7870 (row 22): a refusal no account can serve answers
+    /// `errorCode: "account_usage_limit"`, and the reset the provider stated as `errorData.resetsAt`
+    /// so a client tells a definite refusal from a lost frame and says when the limit lifts.
+    #[tokio::test]
+    async fn a_usage_limit_refusal_answers_its_code_and_the_stated_reset() {
+        let session = new_session_tests::session();
+        let advice = "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+        // The refusal a turn ended on, recorded with its stated instant.
+        let recorded = session
+            .record_usage_limit_refusal(advice, Some(1_800_000_000_000.0))
+            .expect("the advice is a usage-limit refusal");
+        assert_eq!(recorded.resets_at, Some(1_800_000_000_000));
+        for kind in ["prompt", "compact"] {
+            let response = serde_json::to_value(
+                usage_limit_refusal_response(&session, &command(kind), kind, advice)
+                    .expect("a typed refusal"),
+            )
+            .expect("wire");
+            assert_eq!(response["success"], false, "{response}");
+            assert_eq!(response["command"], kind);
+            assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+            assert_eq!(
+                response["errorData"]["resetsAt"], 1_800_000_000_000i64,
+                "{response}"
+            );
+            assert_eq!(response["error"], advice);
+        }
+        // The same advice with no stated instant: the code still travels, the data does not.
+        let session = new_session_tests::session();
+        let guessed = "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.";
+        let response = serde_json::to_value(
+            usage_limit_refusal_response(&session, &command("prompt"), "prompt", guessed)
+                .expect("a typed refusal"),
+        )
+        .expect("wire");
+        assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+        // A guessed hold states no instant, so `errorData` is absent rather than an empty object.
+        assert!(
+            response["errorData"].is_null()
+                && !response.as_object().unwrap().contains_key("errorData"),
+            "{response}"
+        );
+        // An unrelated failure keeps its bare response.
+        assert!(
+            usage_limit_refusal_response(
+                &session,
+                &command("prompt"),
+                "prompt",
+                "Authentication failed for \"faux\"."
+            )
+            .is_none()
+        );
+    }
+
+    /// A refusal read from the advice text alone answers in the text verbatim: `message == error` holds, so a
+    /// client comparing the two never sees a re-phrased advice (senpi#7870).
+    #[tokio::test]
+    async fn a_text_only_refusal_carries_the_text_verbatim() {
+        let session = new_session_tests::session();
+        for advice in [
+            "The faux account usage limit has been reached (resets in 5 hours). Switch to another provider with /model, or configure another provider in retry.fallbackChains.",
+            "The faux account usage limit has been reached. Switch to another provider with /model, or configure another provider in retry.fallbackChains.",
+        ] {
+            let response = serde_json::to_value(
+                usage_limit_refusal_response(&session, &command("prompt"), "prompt", advice)
+                    .expect("the advice names the refusal"),
+            )
+            .expect("wire");
+            assert_eq!(response["errorCode"], "account_usage_limit", "{response}");
+            assert_eq!(response["error"], advice, "{response}");
+            // The text alone states no instant, so no data rides along.
+            assert!(
+                !response.as_object().unwrap().contains_key("errorData"),
+                "{response}"
+            );
         }
     }
 }

@@ -43,7 +43,9 @@ pub async fn modern_http_fetch(
     };
     let client =
         within_origin_client().map_err(|error| ProbeFetchError::Transport(error.to_string()))?;
-    let send = |force: bool| {
+    // senpi#7859: the 401 resend refreshes with the token the server refused, so another session's newer token is
+    // reused instead of the same refresh token being presented twice.
+    let send = |force: bool, rejected: Option<String>| {
         let client = client.clone();
         let request = request.clone();
         async move {
@@ -51,15 +53,22 @@ pub async fn modern_http_fetch(
             strip_protocol_headers(&mut merged);
             merged.extend(request.headers.clone());
             merged.retain(|name, _| !name.eq_ignore_ascii_case("mcp-session-id"));
+            if !merged
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("content-type"))
+            {
+                merged.insert("Content-Type".into(), "application/json".into());
+            }
             let mut builder = client
                 .post(url.clone())
                 .timeout(timeout)
                 .body(request.body.clone());
+            let mut sent_token: Option<String> = None;
             if let Some(auth) = auth {
-                let tokens = if force {
-                    auth.force_refresh().await.map(Some)
-                } else {
-                    auth.ensure_fresh().await
+                let tokens = match (force, rejected.as_deref()) {
+                    (true, Some(rejected)) => auth.refresh_rejected(rejected).await.map(Some),
+                    (true, None) => auth.force_refresh().await.map(Some),
+                    (false, _) => auth.ensure_fresh().await,
                 };
                 let tokens = tokens.map_err(|error| {
                     // Same split as the legacy request path: only a terminal refresh failure means needs_auth.
@@ -70,6 +79,7 @@ pub async fn modern_http_fetch(
                     failure.phase = Some("auth".into());
                     ProbeFetchError::NeedsAuth(Box::new(failure))
                 })?;
+                sent_token = tokens.as_ref().map(|tokens| tokens.access_token.clone());
                 if let Some(tokens) = tokens {
                     builder = builder.bearer_auth(tokens.access_token);
                 }
@@ -101,17 +111,22 @@ pub async fn modern_http_fetch(
                     body,
                 },
                 www,
+                sent_token,
             ))
         }
     };
-    let (response, www) = send(false).await?;
+    let (response, www, sent_token) = send(false, None).await?;
+    // senpi#7875: a 401/403 names where this deployment publishes its metadata; the next sign-in reads it there.
+    if matches!(response.status, 401 | 403) {
+        crate::auth::oauth::record_challenge(url.as_str(), www.as_deref());
+    }
     if authorize_resend && auth.is_some() && (response.status == 401 || response.status == 403) {
         let insufficient = www
             .as_deref()
             .and_then(crate::auth::challenge::parse_www_authenticate)
             .is_some_and(|challenge| challenge.error.as_deref() == Some("insufficient_scope"));
         if response.status == 401 || insufficient {
-            let (retried, _) = send(true).await?;
+            let (retried, _, _) = send(true, sent_token).await?;
             if retried.status == 401 {
                 let mut failure = McpError::new(
                     McpErrorKind::Auth,
