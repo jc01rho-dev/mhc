@@ -976,7 +976,6 @@ mod shell_lifecycle_tests {
         );
     }
 
-
     #[tokio::test]
     async fn custom_null_exit_is_an_execution_failure() {
         let tool = create_bash_tool_definition(

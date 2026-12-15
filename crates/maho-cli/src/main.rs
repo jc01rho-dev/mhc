@@ -19,7 +19,6 @@ const POST_SESSION_BLOCKING_GRACE: std::time::Duration = std::time::Duration::fr
 const ENTRY_THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 fn main() {
-
     // senpi#4170: the cwd guard comes first, as in senpi's entries. The kill guard, the memory hook and an internal role
     // all run before `run()`, and a deleted working directory must be recovered before any of them reads it.
     if let Err(error) = maho_cli::valid_cwd::ensure_valid_cwd() {
