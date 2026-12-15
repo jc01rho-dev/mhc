@@ -184,6 +184,8 @@ pub fn import_omo_token(
         refresh_token: token.refresh_token,
         client_info,
         code_verifier: None,
+        authorization_flow: None,
+        pending_client_info: None,
         resource: None,
         // An imported token never carries a sign-in's authorization resource: none is in flight.
         authorization_resource: None,
