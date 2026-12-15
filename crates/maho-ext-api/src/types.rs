@@ -8168,6 +8168,15 @@ mod memory_reporter_tests {
         assert!(runtime.memory_reporters("<memory-test>").is_empty());
     }
 
+    fn api_for_path(path: &str, runtime: ExtensionRuntime) -> ExtensionApi {
+        ExtensionApi::new(
+            LoadedExtension::new(path, PathBuf::new(), SourceInfo::default()),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            runtime,
+        )
+    }
+
     // A prefix another extension already owns is refused while staging, not only at commit: a commit-time
     // refusal would come after the state it already wrote.
     #[test]
@@ -8177,32 +8186,26 @@ mod memory_reporter_tests {
         };
 
         let runtime = ExtensionRuntime::default();
-        let first = api(runtime.registration_scope());
+        let mut first = api_for_path("first", runtime.registration_scope());
         first
-            .register_secret_resolver(
-                "first",
-                SecretResolverRegistration {
-                    prefix: "test://code/".into(),
-                    resolve: Arc::new(|_| {
-                        Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
-                    }),
-                    extension_path: "first".into(),
-                },
-            )
+            .register_secret_resolver(SecretResolverRegistration {
+                prefix: "test://code/".into(),
+                resolve: Arc::new(|_| {
+                    Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
+                }),
+                extension_path: "first".into(),
+            })
             .expect("stage first");
         first.runtime.commit_registration().expect("commit first");
 
-        let second = api(runtime.registration_scope());
-        let refused = second.register_secret_resolver(
-            "second",
-            SecretResolverRegistration {
-                prefix: "test://code/".into(),
-                resolve: Arc::new(|_| {
-                    Box::pin(async { Ok(SecretResolverAnswer::Value("000000".into())) })
-                }),
-                extension_path: "second".into(),
-            },
-        );
+        let mut second = api_for_path("second", runtime.registration_scope());
+        let refused = second.register_secret_resolver(SecretResolverRegistration {
+            prefix: "test://code/".into(),
+            resolve: Arc::new(|_| {
+                Box::pin(async { Ok(SecretResolverAnswer::Value("000000".into())) })
+            }),
+            extension_path: "second".into(),
+        });
         assert!(refused.is_err(), "the owner is checked at staging time");
         assert!(validate_secret_prefix("test://code/").is_ok());
     }
@@ -8213,17 +8216,14 @@ mod memory_reporter_tests {
         use crate::secret_fill::{SecretResolverAnswer, SecretResolverRegistration};
 
         let runtime = ExtensionRuntime::default();
-        let api = api(runtime.registration_scope());
-        api.register_secret_resolver(
-            "<memory-test>",
-            SecretResolverRegistration {
-                prefix: "test://code/".into(),
-                resolve: Arc::new(|_| {
-                    Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
-                }),
-                extension_path: "<memory-test>".into(),
-            },
-        )
+        let mut api = api(runtime.registration_scope());
+        api.register_secret_resolver(SecretResolverRegistration {
+            prefix: "test://code/".into(),
+            resolve: Arc::new(|_| {
+                Box::pin(async { Ok(SecretResolverAnswer::Value("493817".into())) })
+            }),
+            extension_path: "<memory-test>".into(),
+        })
         .expect("stage");
         api.runtime.commit_registration().expect("commit");
         assert!(
