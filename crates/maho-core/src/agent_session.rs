@@ -8364,31 +8364,6 @@ impl AgentSession {
         sources.push((message.clone(), source));
     }
 
-    /// Marks the just-queued input a person started (senpi `inputPersonStarted`): the newest queued input with
-    /// `client_message_id`, or the queue's tail when it carried none.
-    fn mark_queued_person_started(&self, client_message_id: Option<&str>) {
-        let queued_id = {
-            let state = self.state();
-            let found = client_message_id.and_then(|id| {
-                state
-                    .queued_input_order
-                    .iter()
-                    .rev()
-                    .find(|input| input.client_message_id.as_deref() == Some(id))
-                    .map(|input| input.queued_id.clone())
-            });
-            found.or_else(|| {
-                state
-                    .queued_input_order
-                    .last()
-                    .map(|input| input.queued_id.clone())
-            })
-        };
-        if let Some(queued_id) = queued_id {
-            self.state().person_queued_ids.insert(queued_id);
-        }
-    }
-
     fn take_input_source(&self, message: &AgentMessage) -> Option<InputSource> {
         let mut sources = lock(&self.user_input_sources);
         let index = sources
