@@ -529,13 +529,13 @@ fn refresh_requests(fixture: &Fixture) -> usize {
         .count()
 }
 fn refresh_manager(fixture: &Fixture) -> McpRefreshManager {
-    McpRefreshManager::new(
-        Arc::new(fixture.provider(Some("static-client"))),
-        fixture.client.clone(),
-    )
+    // A dynamic registration, so the refresh uses the stored registration the test asserts on.
+    McpRefreshManager::new(Arc::new(fixture.provider(None)), fixture.client.clone())
 }
 async fn sign_in(fixture: &Fixture) {
-    let mut provider = fixture.provider(Some("static-client"));
+    // No static client id: begin_authorization registers one (DCR) and stores `client_info`, which is what
+    // `a_refused_refresh_drops_only_what_its_rfc_code_says` means by "a registration".
+    let mut provider = fixture.provider(None);
     let begin = begin_authorization(&mut provider, &fixture.client)
         .await
         .unwrap();
