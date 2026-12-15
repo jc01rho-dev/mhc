@@ -172,9 +172,15 @@ impl McpOAuthProvider {
         self.expected_state = Some(state.clone());
         Ok(state)
     }
+    // Single-use CSRF check: the expected state is spent only by the answer that carries it. Any other state is
+    // discarded and leaves the sign-in waiting for its own answer (spec 2026-07-28 security considerations).
     pub fn consume_state(&mut self, candidate: Option<&str>) -> bool {
-        let expected = self.expected_state.take();
-        expected.as_deref().is_some_and(|s| Some(s) == candidate)
+        let expected = self.expected_state.as_deref();
+        if expected.is_none() || expected != candidate {
+            return false;
+        }
+        self.expected_state = None;
+        true
     }
     /// Upstream `selectClient`: a configured client wins; `cimd` refuses a server that does not support metadata
     /// documents (or a config without `clientMetadataUrl`); the document is used only where the server advertises
@@ -183,7 +189,7 @@ impl McpOAuthProvider {
     pub fn configured_client_information(
         &self,
         metadata: Option<&Value>,
-    ) -> Result<Option<Value>, OAuthFlowError> {
+    ) -> Result<Option<Value>, Box<OAuthFlowError>> {
         use crate::config_schema::ClientRegistration;
         if let Some(id) = &self.client_id {
             if self.client_secret.is_some() {
@@ -198,13 +204,13 @@ impl McpOAuthProvider {
                         )
                     })
                 {
-                    return Err(OAuthFlowError::needs_auth(
+                    return Err(Box::new(OAuthFlowError::needs_auth(
                         format!(
                             "MCP server {} authorization server accepts no client secret at its token endpoint.",
                             self.server_name
                         ),
                         Some(self.server_name.clone()),
-                    ));
+                    )));
                 }
             }
             return Ok(Some(self.client_with(id)));
@@ -212,13 +218,13 @@ impl McpOAuthProvider {
         if self.client_registration == Some(ClientRegistration::Cimd)
             && self.client_metadata_url.is_none()
         {
-            return Err(OAuthFlowError::needs_auth(
+            return Err(Box::new(OAuthFlowError::needs_auth(
                 format!(
                     "MCP server {} sets oauth.clientRegistration to cimd without oauth.clientMetadataUrl.",
                     self.server_name
                 ),
                 Some(self.server_name.clone()),
-            ));
+            )));
         }
         if self.client_registration == Some(ClientRegistration::Dcr) {
             return Ok(None);
@@ -237,13 +243,13 @@ impl McpOAuthProvider {
             return Ok(Some(self.client_with(document)));
         }
         if self.client_registration == Some(ClientRegistration::Cimd) {
-            return Err(OAuthFlowError::needs_auth(
+            return Err(Box::new(OAuthFlowError::needs_auth(
                 format!(
                     "MCP server {} authorization server does not support client metadata documents (oauth.clientRegistration is cimd).",
                     self.server_name
                 ),
                 Some(self.server_name.clone()),
-            ));
+            )));
         }
         Ok(None)
     }
@@ -263,14 +269,14 @@ impl McpOAuthProvider {
     pub fn client_information_for_metadata(
         &self,
         metadata: Option<&Value>,
-    ) -> Result<Option<Value>, OAuthFlowError> {
+    ) -> Result<Option<Value>, Box<OAuthFlowError>> {
         if let Some(info) = self.configured_client_information(metadata)? {
             return Ok(Some(info));
         }
         Ok(self
             .store
             .read()
-            .map_err(OAuthFlowError::from_token_store)?
+            .map_err(|error| Box::new(OAuthFlowError::from_token_store(error)))?
             .and_then(|r| r.client_info)
             .map(|info| Self::with_configured_secret(info, self.client_secret.as_deref())))
     }
@@ -282,7 +288,7 @@ impl McpOAuthProvider {
     ) -> Result<Option<Value>, OAuthRequestError> {
         if let Some(info) = self
             .configured_client_information(Some(metadata))
-            .map_err(|error| OAuthRequestError::Flow(Box::new(error)))?
+            .map_err(OAuthRequestError::Flow)?
         {
             return Ok(Some(info));
         }
@@ -388,16 +394,25 @@ impl McpOAuthProvider {
         spawn_store(move || Ok(stored_auth_to_tokens(store.read()?.as_ref(), now))).await
     }
     pub fn save_tokens(&self, tokens: &OAuthTokens, now: f64) -> Result<(), TokenStoreError> {
-        self.save_tokens_with_issuer(tokens, now, None)
+        self.save_tokens_with_issuer(tokens, now, None, None)
     }
-    /// `save_tokens` with the validated issuer stamped on the grant (senpi#4194).
+    /// `save_tokens` with the validated issuer stamped on the grant (senpi#4194) and, when the protected
+    /// resource metadata named the resource, that string stamped verbatim (senpi#7875 D-04).
     pub fn save_tokens_with_issuer(
         &self,
         tokens: &OAuthTokens,
         now: f64,
         issuer: Option<&str>,
+        resource: Option<&str>,
     ) -> Result<(), TokenStoreError> {
-        Self::save_tokens_with_issuer_in(&self.store, self.logger.as_deref(), tokens, now, issuer)
+        Self::save_tokens_with_issuer_in(
+            &self.store,
+            self.logger.as_deref(),
+            tokens,
+            now,
+            issuer,
+            resource,
+        )
     }
     /// `save_tokens_with_issuer` on a blocking thread: the store update waits on the file lock.
     pub async fn save_tokens_with_issuer_async(
@@ -405,11 +420,13 @@ impl McpOAuthProvider {
         tokens: &OAuthTokens,
         now: f64,
         issuer: Option<&str>,
+        resource: Option<&str>,
     ) -> Result<(), OAuthRequestError> {
         let store = self.store.clone();
         let logger = self.logger.clone();
         let tokens = tokens.clone();
         let issuer = issuer.map(str::to_owned);
+        let resource = resource.map(str::to_owned);
         spawn_store(move || {
             Self::save_tokens_with_issuer_in(
                 &store,
@@ -417,6 +434,7 @@ impl McpOAuthProvider {
                 &tokens,
                 now,
                 issuer.as_deref(),
+                resource.as_deref(),
             )
         })
         .await
@@ -427,15 +445,14 @@ impl McpOAuthProvider {
         tokens: &OAuthTokens,
         now: f64,
         issuer: Option<&str>,
+        resource: Option<&str>,
     ) -> Result<(), TokenStoreError> {
         store.update(|r| {
-            Some(merge_tokens_into_stored_auth(
-                r,
-                tokens,
-                &store.server_url,
-                now,
-                issuer,
-            ))
+            let mut next = merge_tokens_into_stored_auth(r, tokens, &store.server_url, now, issuer);
+            if let Some(resource) = resource {
+                next.resource = Some(resource.to_owned());
+            }
+            Some(next)
         })?;
         if let Some(logger) = logger {
             let _ = logger
@@ -457,6 +474,27 @@ impl McpOAuthProvider {
             Some(next)
         })?;
         Ok(())
+    }
+    /// Records the verifier together with the `resource` the authorization request carried (senpi#7875 D-04), in one
+    /// write: the code exchange sends that value back unchanged.
+    pub async fn save_code_verifier_and_resource_async(
+        &self,
+        verifier: &str,
+        resource: &str,
+    ) -> Result<(), OAuthRequestError> {
+        let store = self.store.clone();
+        let verifier = verifier.to_owned();
+        let resource = resource.to_owned();
+        spawn_store(move || {
+            store.update(|record| {
+                let mut next = record.unwrap_or_default();
+                next.code_verifier = Some(verifier);
+                next.authorization_resource = Some(resource);
+                Some(next)
+            })?;
+            Ok(())
+        })
+        .await
     }
     /// `save_code_verifier` on a blocking thread: the store update waits on the file lock.
     pub async fn save_code_verifier_async(&self, verifier: &str) -> Result<(), OAuthRequestError> {

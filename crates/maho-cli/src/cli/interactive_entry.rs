@@ -86,6 +86,17 @@ impl Component for LinesBuffer {
     fn invalidate(&mut self) {}
 }
 
+/// senpi `interactive-mode.ts:7160-7161`: only an explicit user exit (not a signal shutdown, and not a failed
+/// exit) clears the terminal resume record; signal shutdowns and error exits keep it.
+fn clear_resume_record_on_exit(
+    keep_record: bool,
+    resume_reporter: &mut Option<maho_tui::program_resume_reporter::ProgramResumeReporter>,
+) {
+    if !keep_record && let Some(reporter) = resume_reporter.as_mut() {
+        reporter.clear();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     session: Arc<maho_core::agent_session::AgentSession>,
@@ -98,6 +109,9 @@ pub async fn run(
     migrated_providers: Vec<String>,
     model_fallback_message: Option<String>,
     startup_benchmark: bool,
+    // senpi#7494: read and removed from the process environment on the single-threaded entry thread in
+    // `main::run`, before the runtime and any child exist. `None` when the terminal exported no usable token.
+    resume_token: Option<String>,
 ) -> Result<(), String> {
     use maho_interactive::{
         interactive_mode::{InteractiveMode, InteractiveModeOptions},
@@ -388,7 +402,52 @@ pub async fn run(
     ) {
         mode.show_warning(&notice);
     }
+    // senpi#7494 (row 239): report the current session to a supporting terminal via OSC 7577.
+    // Token was already removed from the process environment at startup (take_program_resume_token).
+    let app_command = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_else(|| "maho".to_owned());
+    let mut resume_reporter = resume_token.map(|token| {
+        maho_tui::program_resume_reporter::ProgramResumeReporter::new(
+            token,
+            std::process::id(),
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
+            },
+            |sequence| {
+                maho_tui::process_stdio::stdout_write(sequence);
+            },
+        )
+    });
+    let mut last_resume_session_file: Option<String> = None;
+    let sync_resume =
+        |mode: &maho_interactive::interactive_mode::InteractiveMode,
+         reporter: &mut Option<maho_tui::program_resume_reporter::ProgramResumeReporter>,
+         last: &mut Option<String>,
+         refresh: bool| {
+            let Some(reporter) = reporter.as_mut() else {
+                return;
+            };
+            // One read per call: the file is the same value the change test and the target use.
+            let session_file = mode.host_session_file();
+            let cwd = std::path::PathBuf::from(mode.host_cwd());
+            let target = maho_tui::program_resume_reporter::program_resume_target(
+                &app_command,
+                session_file.as_deref().map(std::path::Path::new),
+                &cwd,
+            );
+            let changed = *last != session_file;
+            if changed {
+                *last = session_file;
+            }
+            reporter.sync(target.as_ref(), refresh || changed);
+        };
     let mut progress_active = false;
+    let mut signal_exit = false;
     let result = async {
         if let Some(error) = binding_error { return Err(error); }
         // senpi main.ts:1355-1370 `PI_STARTUP_BENCHMARK`: once the TUI is initialized, give stdin a
@@ -405,6 +464,8 @@ pub async fn run(
         if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
         let clock = std::time::Instant::now();
+        // senpi#7494: initial report once the session is ready (refresh on resume).
+        sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, true);
         let parked_wake = std::sync::Arc::new(ParkedWake::default());
         let parked_waker = std::task::Waker::from(parked_wake.clone());
         let mut installed_native_renderers = Vec::new();
@@ -421,6 +482,7 @@ pub async fn run(
                 let (terminate, hangup) = &mut signals;
                 if terminate.poll_recv(&mut context).is_ready() || hangup.poll_recv(&mut context).is_ready() {
                     crate::utils::shell::kill_tracked_detached_children();
+                    signal_exit = true;
                     mode.shutdown_requested = true;
                     break;
                 }
@@ -588,6 +650,8 @@ pub async fn run(
             screen.set_fullscreen_wheel_scroll_lines(mode.fullscreen_wheel_scroll_lines());
             mode.poll_terminal_theme(&mut screen, &mut terminal);
             mode.pump_turn().await;
+            // senpi#7494: keep OSC 7577 resume record in sync (session file may change on switch/new/resume).
+            sync_resume(&mode, &mut resume_reporter, &mut last_resume_session_file, false);
             // senpi `showHardwareCursor` / `clearOnShrink` (re-applied on settings changes), the
             // OSC 9;4 progress indicator and the window title.
             let (show_hardware_cursor, clear_on_shrink, _) = mode.terminal_settings();
@@ -674,6 +738,10 @@ pub async fn run(
     }.await;
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
+    // Clear the terminal resume command only on an explicit user exit, where the turn ended and the user chose to
+    // stop. A signal exit (hangup/SIGTERM) keeps it, because the record is what a restart resumes; an error exit
+    // keeps it too, so a crashed or failed session can still be reopened rather than losing its resume target.
+    clear_resume_record_on_exit(signal_exit || result.is_err(), &mut resume_reporter);
     mode.dispose_session_control().await;
     // senpi `shutdown`: drain in-flight Kitty key release events before stopping, so escape
     // sequences cannot leak to the parent shell over slow SSH (signal and interactive quit alike).
@@ -1349,5 +1417,46 @@ mod tests {
             } => assert_eq!(failure, "boom"),
             _ => panic!("a failed install keeps its reason for the warning"),
         }
+    }
+
+    fn resume_target() -> maho_tui::program_resume_reporter::ProgramResumeTarget {
+        maho_tui::program_resume_reporter::ProgramResumeTarget {
+            argv: vec![
+                "/usr/local/bin/maho".into(),
+                "--session".into(),
+                "s.jsonl".into(),
+            ],
+            cwd: "/work".into(),
+        }
+    }
+
+    fn resume_reporter_with_record() -> maho_tui::program_resume_reporter::ProgramResumeReporter {
+        const TOKEN: &str = "abcdefghijklmnopqrstuv";
+        let target = resume_target();
+        let mut reporter = maho_tui::program_resume_reporter::ProgramResumeReporter::new(
+            TOKEN.to_string(),
+            1,
+            || 1_800_000_000,
+            |sequence| {
+                let _ = sequence;
+            },
+        );
+        reporter.sync(Some(&target), false);
+        assert!(reporter.is_reporting());
+        reporter
+    }
+
+    #[test]
+    fn clear_resume_record_on_exit_clears_only_on_user_exit() {
+        // A signal or error exit keeps the resume record.
+        let reporter = resume_reporter_with_record();
+        let mut kept = Some(reporter);
+        clear_resume_record_on_exit(true, &mut kept);
+        assert!(kept.as_ref().expect("reporter").is_reporting());
+        // A user exit clears the record.
+        let reporter = resume_reporter_with_record();
+        let mut released = Some(reporter);
+        clear_resume_record_on_exit(false, &mut released);
+        assert!(!released.as_ref().expect("reporter").is_reporting());
     }
 }

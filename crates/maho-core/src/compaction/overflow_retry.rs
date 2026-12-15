@@ -1,4 +1,4 @@
-use super::compaction::estimate_tokens;
+use super::compaction::{cjk_extra_chars, estimate_tokens};
 use serde_json::Value;
 use std::collections::HashSet;
 pub const MAX_SUMMARIZATION_OVERFLOW_RETRIES: u32 = 3;
@@ -28,8 +28,38 @@ impl std::error::Error for SummarizationOverflowExhaustedError {}
 fn estimate_wire_tokens(message: &Value) -> u64 {
     let base = estimate_tokens(message);
     let serialized = message.to_string();
-    let extra:usize=serialized.chars().filter(|ch|matches!(u32::from(*ch),0x1100..=0x11ff|0x2e80..=0x9fff|0xac00..=0xd7af|0xf900..=0xfaff|0xff00..=0xffef|0x20000..=0x2fa1f)).map(|ch|ch.len_utf16()*2).sum();
+    let extra = cjk_extra_chars(&serialized);
     base.saturating_add(u64::try_from(extra.div_ceil(4)).unwrap_or(u64::MAX))
+}
+
+/// Tokens of text exactly as it is sent (a serialized summary input): chars/4 plus the same CJK correction as the
+/// per-message estimate, so a fit check and the bound agree on CJK-heavy input (senpi#4079).
+pub fn estimate_serialized_tokens(text: &str) -> u64 {
+    u64::try_from((text.encode_utf16().count() + cjk_extra_chars(text)).div_ceil(4))
+        .unwrap_or(u64::MAX)
+}
+
+/// A request the bound cut carries the fingerprint of the message it was cut from. A pruning pass changes array
+/// positions and a JSON value has no identity, so the origin is tracked by content (FNV-1a over the message JSON)
+/// where senpi keeps a `WeakMap` from the cut copy to its source (senpi#4079).
+const TRUNCATED_FROM_HASH_KEY: &str = "_cutFromHash";
+
+fn message_fingerprint(message: &Value) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in serde_json::to_string(message).unwrap_or_default().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Whether `kept`, an element of a bounded summary input, is `source` itself or the copy of it the bound cut
+/// (senpi `summarizationInputOrigin(kept) === source`).
+pub fn is_summarization_input_of(kept: &Value, source: &Value) -> bool {
+    match kept.get(TRUNCATED_FROM_HASH_KEY).and_then(Value::as_str) {
+        Some(origin) => origin == message_fingerprint(source),
+        None => kept == source,
+    }
 }
 pub fn estimate_total_tokens(messages: &[Value]) -> u64 {
     messages.iter().map(estimate_wire_tokens).sum()
@@ -149,30 +179,56 @@ fn prune_summarization_input_to_budget(messages: &[Value], target: u64) -> Vec<V
     }
     pruned
 }
+/// The cuttable text of a request: a user message's text, or a shell command's output.
+fn request_text(request: &Value) -> Option<String> {
+    match role(request) {
+        Some("bashExecution") => request.get("output")?.as_str().map(str::to_owned),
+        Some("user") => match request.get("content")? {
+            Value::String(text) => Some(text.clone()),
+            Value::Array(blocks) => Some(
+                blocks
+                    .iter()
+                    .map(|block| {
+                        if block.get("type").and_then(Value::as_str) == Some("text") {
+                            block
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                        } else {
+                            ""
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `request` with its cuttable text replaced; a shell command keeps its command line.
+fn with_request_text(request: &Value, text: &str) -> Value {
+    let mut next = request.clone();
+    match role(&next) {
+        Some("bashExecution") => {
+            next["output"] = Value::String(text.to_owned());
+        }
+        Some("user") => {
+            next["content"] = Value::String(text.to_owned());
+        }
+        _ => {}
+    }
+    next
+}
+
 fn truncate_request_to_budget(messages: &[Value], target: u64) -> Option<Vec<Value>> {
     let index = last_user_like(messages);
     let request = messages.get(index)?;
-    if role(request) != Some("user") || estimate_wire_tokens(request) <= target {
+    let full = request_text(request)?;
+    if estimate_wire_tokens(request) <= target {
         return None;
     }
-    let full = match request.get("content")? {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .map(|block| {
-                if block.get("type").and_then(Value::as_str) == Some("text") {
-                    block
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                } else {
-                    ""
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => return None,
-    };
     let mut text = full.as_str();
     let mut already_cut = 0;
     if let Some((prefix, suffix)) = full.rsplit_once("\n\n[... ")
@@ -190,18 +246,25 @@ fn truncate_request_to_budget(messages: &[Value], target: u64) -> Option<Vec<Val
     let available = target.saturating_sub(
         estimate_total_tokens(messages).saturating_sub(estimate_wire_tokens(request)),
     );
-    let mut plain = request.clone();
-    plain["content"] = Value::String(text.to_owned());
+    let plain = with_request_text(request, text);
     let mut keep = (chars.len() as u64 * available / estimate_wire_tokens(&plain).max(1))
         .max(200)
         .min(chars.len() as u64 - 1) as usize;
     loop {
-        let mut truncated = request.clone();
-        truncated["content"] = Value::String(format!(
-            "{}\n\n[... {} more characters truncated]",
-            chars[..keep].iter().collect::<String>(),
-            chars.len() - keep + already_cut
-        ));
+        let mut truncated = with_request_text(
+            request,
+            &format!(
+                "{}\n\n[... {} more characters truncated]",
+                chars[..keep].iter().collect::<String>(),
+                chars.len() - keep + already_cut
+            ),
+        );
+        let origin_hash = request
+            .get(TRUNCATED_FROM_HASH_KEY)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| message_fingerprint(request));
+        truncated[TRUNCATED_FROM_HASH_KEY] = Value::String(origin_hash);
         if estimate_wire_tokens(&truncated) <= available || keep <= 200 {
             let mut next = messages.to_vec();
             next[index] = truncated;
@@ -337,5 +400,24 @@ mod tests {
         let cjk = json!({"role":"user","content":"\u{ac00}".repeat(100)});
         assert_eq!(estimate_total_tokens(&[ascii]), 25);
         assert_eq!(estimate_total_tokens(&[cjk]), 75);
+    }
+    #[test]
+    fn bash_execution_output_is_cut_like_a_user_request() {
+        let request = json!({"role":"bashExecution","command":"cat huge.log","output":format!("log {}","z".repeat(200_000)),"exitCode":0,"timestamp":0});
+        let bounded = bound_summarization_input(std::slice::from_ref(&request), 8000, 100);
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0]["role"], "bashExecution");
+        assert_eq!(bounded[0]["command"], "cat huge.log");
+        let output = bounded[0]["output"].as_str().expect("output");
+        assert!(output.starts_with("log z"), "output was cut");
+        assert!(output.ends_with(" more characters truncated]"));
+        assert!(estimate_total_tokens(&bounded) <= summarization_history_budget(8000, 100));
+    }
+    #[test]
+    fn serialized_tokens_weigh_cjk_like_the_bound() {
+        let korean = "\u{ac00}".repeat(400);
+        let ascii = "x".repeat(400);
+        assert_eq!(estimate_serialized_tokens(&ascii), 100);
+        assert!(estimate_serialized_tokens(&korean) > estimate_serialized_tokens(&ascii) * 2);
     }
 }

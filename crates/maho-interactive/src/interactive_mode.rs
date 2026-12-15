@@ -3521,7 +3521,7 @@ impl InteractiveMode {
     /// Remote-authoritative synchronous reads. When a shared host is mounted these come from the
     /// mirrored `RpcSessionState`; otherwise from the local session. A mounted host never reads the
     /// stale local value, so the view follows the remote.
-    fn host_cwd(&self) -> String {
+    pub fn host_cwd(&self) -> String {
         self.with_remote_state(|state| state.cwd.clone())
             .flatten()
             .unwrap_or_else(|| self.session.cwd())
@@ -3581,7 +3581,7 @@ impl InteractiveMode {
         }
     }
 
-    fn host_session_file(&self) -> Option<String> {
+    pub fn host_session_file(&self) -> Option<String> {
         match self.with_remote_state(|state| state.session_file.clone()) {
             Some(file) => file,
             None => self.session.session_file(),
@@ -5589,9 +5589,16 @@ impl InteractiveMode {
         let abort_session = self.session.weak_accessor();
         // Captured here (async context) so an off-runtime ctx.abort() still schedules (gate M3).
         let abort_runtime = tokio::runtime::Handle::try_current().ok();
+        let error_ui = self.extension_ui.clone();
         let bindings = maho_core::agent_session::ExtensionBindings {
             ui_context: Some(self.extension_ui.clone()),
             mode: Some(maho_ext_api::ExtensionMode::Tui),
+            // senpi `bindExtensions({ onError })`: failures reach the chat through the UI request queue.
+            on_error: Some(Arc::new(move |error: &maho_ext_api::ExtensionError| {
+                drop(error_ui.sender.send(
+                    crate::interactive_extension_ui::UiRequest::ExtensionError(error.clone()),
+                ));
+            })),
             // senpi#5239/#7861: the TUI extension abort handler routes through
             // keep-queued abort so queued input is delivered, never drafted. Same path as
             // ctx.abort(User): the begin and live-run sample happen synchronously here, so a
@@ -12239,6 +12246,18 @@ impl InteractiveMode {
         self.editor_host.request_render();
     }
 
+    /// senpi `showExtensionError`: an extension failure as a calm notice, what happened and what to do, or
+    /// "Something went wrong" plus where the details are. The stack is in the debug log (senpi#4990), never on screen.
+    fn show_extension_error(&mut self, error: &maho_ext_api::ExtensionError) {
+        let notice = maho_core::extensions::error_notice::describe_extension_error(
+            error,
+            Some(&maho_core::extensions::error_notice::display_debug_log_path()),
+        );
+        self.show_notice_box(crate::extension_error_format::extension_error_notice_spec(
+            &notice,
+        ));
+    }
+
     /// senpi `showRiskyMainModelWarning`.
     fn show_risky_main_model_warning(&mut self, model: &maho_ai::model::Model) {
         if !crate::risky_main_model_warning::is_risky_main_model(model) {
@@ -13561,6 +13580,7 @@ impl InteractiveMode {
                 self.editor_host.request_render();
             }
             UiRequest::ResetExtensionUi => self.reset_extension_ui(),
+            UiRequest::ExtensionError(error) => self.show_extension_error(&error),
             UiRequest::WidgetFactory(key, factory, options) => {
                 let host = crate::interactive_ui_host::InteractiveUiHost(
                     self.editor_host.clone(),

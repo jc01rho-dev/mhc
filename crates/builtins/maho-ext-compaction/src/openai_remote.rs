@@ -732,8 +732,14 @@ pub fn mark_openai_remote_replay_boundary(
     }
     let checkpoint_ids: Vec<String> = checkpoint_context_entries(branch_entries, &remote)
         .iter()
-        .filter(|entry| !session_entry_to_context_messages(entry).is_empty())
-        .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+        .flat_map(|entry| {
+            let id = entry.get("id").and_then(Value::as_str).map(str::to_owned);
+            session_entry_to_context_messages(entry)
+                .iter()
+                .map(move |_| id.clone())
+                .collect::<Vec<_>>()
+        })
+        .flatten()
         .collect();
     if checkpoint_ids.is_empty()
         || messages.len() < checkpoint_ids.len()

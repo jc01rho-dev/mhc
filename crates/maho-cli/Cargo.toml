@@ -225,3 +225,7 @@ workspace = true
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+[[test]]
+name = "stop_extension"
+path = "tests/stop_extension.rs"
