@@ -25475,6 +25475,6 @@ async fn a_usage_hold_refuses_queued_input_with_its_code_and_empties_the_queue()
         lock(&session.last_usage_limit_refusal).as_ref(),
         Some(&refusal)
     );
-    assert_eq!(*lock(&errors), [refusal.message.clone()]);
+    assert_eq!(*lock(&errors), std::slice::from_ref(&refusal.message));
     session.dispose().await;
 }
