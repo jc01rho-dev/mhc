@@ -895,7 +895,8 @@ impl TerminalRuntimeSession {
         Option<crate::process_descendants::DescendantSnapshot>,
         Option<crate::process_descendants::ProcessTable>,
     ) {
-        if cfg!(windows) || (!(root_live && pid.is_some()) && !has_earlier) {
+        let has_live_root = root_live && pid.is_some();
+        if cfg!(windows) || !(has_live_root || has_earlier) {
             return (None, None);
         }
         let Some(table) = crate::process_descendants::read_process_table(
