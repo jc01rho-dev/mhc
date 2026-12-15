@@ -23182,11 +23182,16 @@ async fn resume_session_releases_the_stop_hold_left_by_a_keep_queued_stop() {
     let session = keep_queued_session(Some(started));
     let stop = async {
         starts.recv().await.expect("first request started");
+        // A person's follow-up (RPC input from a user-attributed connection), so the Stop keeps it.
         session
             .follow_up(
                 "held by stop until resume",
                 None,
-                QueuedInputOptions::default(),
+                QueuedInputOptions {
+                    source: Some(InputSource::Rpc),
+                    person_started: true,
+                    ..Default::default()
+                },
             )
             .await
             .expect("follow up");
@@ -23205,18 +23210,27 @@ async fn resume_session_releases_the_stop_hold_left_by_a_keep_queued_stop() {
     .await
     .expect("bounded held stop");
     assert!(session.automatic_input_hold_live(), "the Stop hold is live");
-    session.resume_session().await.expect("resume");
-    assert!(
-        !session.automatic_input_hold_live(),
-        "resume releases the Stop hold"
-    );
+    // The kept run: the RPC Stop arm releases `KeptPersonInput` after its own work, which continues the
+    // person's kept queue through the Stop's hold (`automatic_input_hold_live_after_stop` excludes it).
+    let parked = session.continue_kept_person_queue().await;
+    assert!(parked.is_empty());
     tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_idle())
         .await
         .expect("bounded idle");
     assert!(
         session.get_follow_up_messages().is_empty(),
-        "the kept follow-up delivered after resume"
+        "the kept follow-up ran"
     );
+    assert!(
+        session.automatic_input_hold_live(),
+        "the kept run leaves the Stop hold in place"
+    );
+    session.resume_session().await.expect("resume");
+    assert!(
+        !session.automatic_input_hold_live(),
+        "resume releases the Stop hold"
+    );
+    assert!(!session.paused(), "resume unpauses the session");
 }
 
 #[tokio::test]

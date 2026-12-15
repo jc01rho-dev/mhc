@@ -9032,14 +9032,22 @@ mod handoff_tests {
         )
         .await
         .unwrap();
-        let attach_reply = reply_to(&mut second, "a1").await;
-        assert_eq!(attach_reply["success"], true, "{attach_reply}");
-        let replay = loop {
+        // The replay runs inside `attach_connection`, before the caller writes the attach reply, so it
+        // can precede that reply on the wire; read until both have arrived, in either order.
+        let (mut attach_reply, mut replay) = (None, None);
+        while attach_reply.is_none() || replay.is_none() {
             let record = next(&mut second).await;
-            if record["type"] == "extension_event" {
-                break record;
+            if record["id"] == "a1" {
+                attach_reply = Some(record);
+            } else if record["type"] == "extension_event" {
+                replay = Some(record);
             }
-        };
+        }
+        let (attach_reply, replay) = (
+            attach_reply.expect("attach reply"),
+            replay.expect("replay record"),
+        );
+        assert_eq!(attach_reply["success"], true, "{attach_reply}");
         assert_eq!(
             replay,
             serde_json::json!({
