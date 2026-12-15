@@ -44,13 +44,21 @@ impl Drop for TimeoutGuard {
     }
 }
 
+/// Hook run on session timeout with the child's pid and a closure that signals the process group
+/// (`kill_group`). Callers that need to snapshot descendants before the root exits can do so,
+/// invoke `kill_group()`, and then signal any escaped descendants (senpi#7863).
+pub type TimeoutKillHook = Box<dyn FnOnce(Option<u32>, &mut dyn FnMut()) + Send>;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_timeout(
     timeout: Duration,
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
+    pid: Option<u32>,
     process_group: Option<i32>,
     mut killer: Box<dyn ChildKiller + Send + Sync>,
+    on_timeout_kill: Option<TimeoutKillHook>,
 ) -> TimeoutGuard {
     let state = Arc::new((Mutex::new(false), Condvar::new()));
     let thread_state = Arc::clone(&state);
@@ -78,7 +86,14 @@ pub(crate) fn spawn_timeout(
         }
         timed_out.store(true, Ordering::SeqCst);
         cancelled.store(true, Ordering::SeqCst);
-        let _ = send_signal(process_group, kill_signal(), &mut *killer);
+        let mut kill_group = || {
+            let _ = send_signal(process_group, kill_signal(), &mut *killer);
+        };
+        if let Some(hook) = on_timeout_kill {
+            hook(pid, &mut kill_group);
+        } else {
+            kill_group();
+        }
     });
     TimeoutGuard {
         state,
