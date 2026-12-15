@@ -156,7 +156,8 @@ pub mod auth_refresh_coalescing;
 #[path = "auth_resource.rs"]
 pub mod auth_resource;
 #[path = "support/mod.rs"]
-pub use crate::support; // senpi#3858 configuration reference ports.
+pub mod support;
+// senpi#3858 configuration reference ports.
 #[path = "command_notify_redaction.rs"]
 pub mod command_notify_redaction;
 #[path = "config_reference_admission.rs"]
