@@ -632,3 +632,125 @@ fn description_teaches_resolved_run_budget_and_detached_capacity() {
         tool.description
     );
 }
+
+/// senpi#7986 review: exercises the real detached-cell job registration, invokes its stop closure
+/// through `EvalDetachedCellManager::stop`, asserts the cell terminates and releases its job
+/// registration, and verifies a second stop after settlement is idempotent.
+#[tokio::test]
+async fn detached_eval_cell_job_stop_terminates_cell_and_is_idempotent() {
+    let kernel = Arc::new(
+        JavaScriptKernel::start(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            "interrupt-stop-lifecycle",
+            4,
+            None,
+        )
+        .await
+        .expect("kernel"),
+    );
+    let cells = Arc::new(Mutex::new(EvalDetachedCellManager::new(Default::default())));
+    let (entered, mut host_calls) = tokio::sync::mpsc::unbounded_channel();
+    let (settled, mut settlements) = tokio::sync::mpsc::unbounded_channel();
+    let (registered, mut registrations) = tokio::sync::mpsc::unbounded_channel();
+    let (released, mut releases) = tokio::sync::mpsc::unbounded_channel();
+    let mut options = CreateEvalToolOptions::new(
+        Arc::new(Manager(kernel.clone())),
+        Arc::new(Executor(entered)),
+        cells.clone(),
+        Arc::new(Images),
+    );
+    options.mode = "tui".into();
+    options.on_cell_settled = Some(Arc::new(move |event| {
+        settled.send(event).expect("settled receiver");
+    }));
+    options.register_detached_cell_job = Some(Arc::new(move |id, description, stop| {
+        registered
+            .send((id, description, stop))
+            .expect("registration receiver");
+        let released = released.clone();
+        Box::new(move || {
+            released.send(()).expect("release receiver");
+        })
+    }));
+    let options = Arc::new(options);
+    let _tool = create_eval_tool(options.clone()).expect("eval tool");
+    let steering = maho_ext_api::AbortSignal::default();
+    let steering_signal = steering.clone();
+    let run = tokio::spawn(async move {
+        maho_codemode::tool::run_eval_cell::run_eval_cell(
+            options,
+            EvalCellInvocation {
+                cell_id: "stop-cell".into(),
+                input: EvalToolInput {
+                    language: EvalLanguage::Js,
+                    code: "await tool.park({})".into(),
+                    summary: "watch work".into(),
+                    action: None,
+                    timeout: None,
+                    on_timeout: Some(TimeoutBehavior::Detach),
+                    reset: None,
+                    isolate: None,
+                },
+                signal: maho_ai::utils::abort::AbortController::new().signal(),
+                steering_signal: Some(steering_signal),
+                on_update: None,
+                context: None,
+                model: None,
+                mode: "tui".into(),
+                owner_session_id: None,
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), host_calls.recv())
+        .await
+        .expect("host started")
+        .expect("host event");
+    steering.abort();
+    let result = tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("detached")
+        .expect("join")
+        .expect("result");
+    assert_eq!(result.details["cells"][0]["status"], "detached");
+
+    let (job_id, description, stop_fn) =
+        tokio::time::timeout(Duration::from_secs(5), registrations.recv())
+            .await
+            .expect("job registered")
+            .expect("registration payload");
+    assert_eq!(job_id, "stop-cell");
+    assert_eq!(description.as_deref(), Some("watch work"));
+
+    tokio::time::timeout(Duration::from_secs(10), stop_fn("turn-1".into()))
+        .await
+        .expect("stop bounded")
+        .expect("detached cell stop succeeds");
+
+    tokio::time::timeout(Duration::from_secs(10), settlements.recv())
+        .await
+        .expect("settled")
+        .expect("settlement event");
+    tokio::time::timeout(Duration::from_secs(5), releases.recv())
+        .await
+        .expect("job released")
+        .expect("release event");
+
+    let state = cells
+        .lock()
+        .expect("cells")
+        .peek("stop-cell")
+        .expect("snapshot")
+        .state;
+    assert_eq!(
+        state,
+        maho_codemode::tool::detached_cell_contract::EvalDetachedCellState::Cancelled
+    );
+
+    // Calling the stop closure again once settled stays idempotent (no spurious failure under abort race).
+    tokio::time::timeout(Duration::from_secs(5), stop_fn("turn-1".into()))
+        .await
+        .expect("idempotent stop bounded")
+        .expect("idempotent stop after settlement");
+    kernel.close().await.expect("close kernel");
+}

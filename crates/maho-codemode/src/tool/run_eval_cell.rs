@@ -826,8 +826,8 @@ fn load_at_start(
     }))
 }
 
-/// Records a detached cell as a job of the running turn (senpi#7986) and releases it when the turn's abort
-/// ends the cell, as senpi-codemode's cells are ended by their turn's abort signal too.
+/// Records a detached cell as a job of the running turn (senpi#7986) and releases the registration
+/// once the cell settles.
 fn register_detached_cell_job(
     options: &CreateEvalToolOptions,
     invocation: &EvalCellInvocation,
@@ -838,31 +838,36 @@ fn register_detached_cell_job(
         return;
     };
     let mut terminal = cell.lock().expect("managed cell lock").terminal.subscribe();
+    let terminal_for_stop = terminal.clone();
     let stop: maho_ext_api::RunBackgroundJobStop = {
         let manager = manager.clone();
         let cell_id = invocation.cell_id.clone();
         Arc::new(move |_turn_id| {
             let manager = manager.clone();
             let cell_id = cell_id.clone();
+            let terminal = terminal_for_stop.clone();
             Box::pin(async move {
-                super::detached_cell_manager::EvalDetachedCellManager::stop(
+                match super::detached_cell_manager::EvalDetachedCellManager::stop(
                     &manager,
                     &cell_id,
                     "stopped by interrupt",
                 )
                 .await
-                .map(|_| ())
-                .map_err(maho_ext_api::ExtensionFailure::new)
+                {
+                    Ok(_) => Ok(()),
+                    // If the turn's abort raced and settled the cell while stop ran, treat the
+                    // stop as idempotent so the cell is named as stopped rather than failed.
+                    Err(_) if terminal.borrow().is_some() => Ok(()),
+                    Err(error) => Err(maho_ext_api::ExtensionFailure::new(error)),
+                }
             })
         })
     };
     let description = Some(invocation.input.summary.clone()).filter(|summary| !summary.is_empty());
     let release = register(invocation.cell_id.clone(), description, stop);
     tokio::spawn(async move {
-        let settled = terminal.borrow().is_some();
-        if !settled && terminal.changed().await.is_err() {
-            release();
-            return;
+        if terminal.borrow().is_none() {
+            let _ = terminal.changed().await;
         }
         release();
     });
