@@ -7851,7 +7851,7 @@ fn route_session_record(
 ) {
     // Every copy, socket or stdio, is stamped where the host enqueues it (senpi `observeLifecycleDelivery`).
     crate::lifecycle_delivery::observe_lifecycle_delivery(&mut record);
-    let targeted = session_record_targeted(&mut record);
+    let targeted = session_record_targeted(&record);
     let delivered = fanout
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
